@@ -4,14 +4,19 @@
 //! `create` does: directories are collapsed to non-overlapping parents, and any
 //! configured file that falls under a configured directory is dropped.
 
-use crate::{db::sqlite::SqliteCatalog, engine::create::get_unique_dir_parents};
+use crate::{
+    db::sqlite::SqliteCatalog,
+    engine::create::{ensure_absolute_sources, get_unique_dir_parents},
+};
 use anyhow::{Result, anyhow};
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 pub struct EditBackupRequest {
     pub name: String,
     pub config_dir: PathBuf,
+    /// Source directories to add, as absolute paths (canonical from the CLI).
     pub add_directories: Vec<PathBuf>,
+    /// Source files to add, as absolute paths (canonical from the CLI).
     pub add_files: Vec<PathBuf>,
     pub add_destinations: Vec<String>,
     pub remove_directories: Vec<PathBuf>,
@@ -23,13 +28,18 @@ pub struct EditBackupResult {
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub destinations: Vec<String>,
+    /// Removals that named nothing in the backup, as they were given.
+    pub unmatched_removals: Vec<String>,
 }
 
 /// Apply edits to a backup's configuration and return the resulting sets.
 ///
 /// # Errors
-/// Returns an error if the backup database is missing or cannot be updated.
+/// Returns an error if an added source path is relative, or if the backup database
+/// is missing or cannot be updated.
 pub fn edit(request: EditBackupRequest) -> Result<EditBackupResult> {
+    ensure_absolute_sources(request.add_directories.iter().chain(&request.add_files))?;
+
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
     if !db_path.exists() {
@@ -41,26 +51,44 @@ pub fn edit(request: EditBackupRequest) -> Result<EditBackupResult> {
 
     let catalog = SqliteCatalog::open(&db_path)?;
 
+    let mut unmatched_removals = Vec::new();
+
     // Directories: (existing ∪ added) \ removed, then collapse to unique parents.
-    let directories = get_unique_dir_parents(merge(
-        catalog.configured_directories()?,
-        request.add_directories,
-        &request.remove_directories,
-    ));
+    let existing = catalog.configured_directories()?;
+    let remove = removal_targets(
+        &existing,
+        &request.add_directories,
+        request.remove_directories,
+        &mut unmatched_removals,
+    );
+    let directories = get_unique_dir_parents(merge(existing, request.add_directories, &remove));
 
     // Files: (existing ∪ added) \ removed, then drop any now covered by a dir.
-    let files = merge(
-        catalog.configured_files()?,
-        request.add_files,
-        &request.remove_files,
-    )
-    .into_iter()
-    .filter(|file| !directories.iter().any(|dir| file.starts_with(dir)))
-    .collect::<Vec<_>>();
+    let existing = catalog.configured_files()?;
+    let remove = removal_targets(
+        &existing,
+        &request.add_files,
+        request.remove_files,
+        &mut unmatched_removals,
+    );
+    let files = merge(existing, request.add_files, &remove)
+        .into_iter()
+        .filter(|file| !directories.iter().any(|dir| file.starts_with(dir)))
+        .collect::<Vec<_>>();
 
     // Destinations are independent targets (no parent/child collapsing).
+    let existing = catalog.configured_destinations()?;
+    unmatched_removals.extend(
+        request
+            .remove_destinations
+            .iter()
+            .filter(|target| {
+                !existing.contains(target) && !request.add_destinations.contains(target)
+            })
+            .cloned(),
+    );
     let destinations = merge_strings(
-        catalog.configured_destinations()?,
+        existing,
         request.add_destinations,
         &request.remove_destinations,
     );
@@ -73,7 +101,40 @@ pub fn edit(request: EditBackupRequest) -> Result<EditBackupResult> {
         directories,
         files,
         destinations,
+        unmatched_removals,
     })
+}
+
+/// Resolve the paths to remove against what the backup holds (or is about to).
+///
+/// A removal names a stored path exactly as stored, so an entry can be dropped
+/// after it is gone from disk. Sources are stored in canonical form, so a path
+/// that matches nothing as typed but still exists is also tried in that form
+/// (`--rm-dir ./src`, or the symlink that was given to `-d`). A removal that
+/// matches neither way is added to `unmatched`.
+fn removal_targets(
+    existing: &[PathBuf],
+    added: &[PathBuf],
+    remove: Vec<PathBuf>,
+    unmatched: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let is_known = |path: &PathBuf| existing.contains(path) || added.contains(path);
+
+    remove
+        .into_iter()
+        .filter_map(|path| {
+            if is_known(&path) {
+                return Some(path);
+            }
+            if let Ok(canonical) = fs::canonicalize(&path)
+                && is_known(&canonical)
+            {
+                return Some(canonical);
+            }
+            unmatched.push(path.display().to_string());
+            None
+        })
+        .collect()
 }
 
 /// Combine `existing` with `add`, drop anything in `remove`, and de-duplicate
@@ -200,6 +261,112 @@ mod tests {
 
         // Adding /data should subsume the standalone file.
         let result = edit(request(temp_dir.path(), &name, &["/data"], &[], &[], &[]))?;
+        assert_eq!(result.directories, vec![PathBuf::from("/data")]);
+        assert_eq!(result.files, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_matches_the_canonical_form_of_a_path_that_exists() -> Result<()> {
+        let sources = tempfile::tempdir()?;
+        let root = fs::canonicalize(sources.path())?;
+        let real = root.join("real");
+        let file = root.join("file.txt");
+        fs::create_dir(&real)?;
+        fs::write(&file, b"x")?;
+        std::os::unix::fs::symlink(&real, root.join("link"))?;
+
+        // Stored in canonical form, as `new` and `edit` do.
+        let stored_dir = real.to_string_lossy().into_owned();
+        let stored_file = file.to_string_lossy().into_owned();
+        let (temp_dir, name) = setup(&[&stored_dir], &[&stored_file])?;
+
+        // Removed through the symlink and through a `..` spelling.
+        let typed_dir = root.join("link").to_string_lossy().into_owned();
+        let typed_file = real
+            .join("..")
+            .join("file.txt")
+            .to_string_lossy()
+            .into_owned();
+        let result = edit(request(
+            temp_dir.path(),
+            &name,
+            &[],
+            &[],
+            &[&typed_dir],
+            &[&typed_file],
+        ))?;
+
+        assert_eq!(result.directories, Vec::<PathBuf>::new());
+        assert_eq!(result.files, Vec::<PathBuf>::new());
+        assert_eq!(result.unmatched_removals, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    #[test]
+    fn removal_that_matches_nothing_is_reported() -> Result<()> {
+        let (temp_dir, name) = setup(&["/data"], &["/etc/hosts"])?;
+
+        let mut req = request(
+            temp_dir.path(),
+            &name,
+            &[],
+            &[],
+            &["/gone/dir"],
+            &["/gone/file"],
+        );
+        req.remove_destinations = vec!["/nowhere".to_string()];
+        let result = edit(req)?;
+
+        assert_eq!(result.directories, vec![PathBuf::from("/data")]);
+        assert_eq!(result.files, vec![PathBuf::from("/etc/hosts")]);
+        assert_eq!(
+            result.unmatched_removals,
+            vec![
+                "/gone/dir".to_string(),
+                "/gone/file".to_string(),
+                "/nowhere".to_string()
+            ]
+        );
+
+        // A stored entry that is gone from disk is still removed by its stored form.
+        let result = edit(request(
+            temp_dir.path(),
+            &name,
+            &[],
+            &[],
+            &["/data"],
+            &["/etc/hosts"],
+        ))?;
+        assert_eq!(result.directories, Vec::<PathBuf>::new());
+        assert_eq!(result.files, Vec::<PathBuf>::new());
+        assert_eq!(result.unmatched_removals, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    #[test]
+    fn relative_sources_are_refused() -> Result<()> {
+        let (temp_dir, name) = setup(&["/data"], &[])?;
+
+        for (dirs, files) in [(vec!["relative/dir"], vec![]), (vec![], vec!["file.txt"])] {
+            let error = edit(request(temp_dir.path(), &name, &dirs, &files, &[], &[]))
+                .err()
+                .ok_or_else(|| anyhow!("a relative source was accepted"))?;
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("Source path must be absolute: ")
+            );
+        }
+        assert!(setup(&["relative/dir"], &[]).is_err());
+        assert!(setup(&[], &["file.txt"]).is_err());
+
+        // Nothing was stored.
+        let result = edit(request(temp_dir.path(), &name, &[], &[], &[], &[]))?;
         assert_eq!(result.directories, vec![PathBuf::from("/data")]);
         assert_eq!(result.files, Vec::<PathBuf>::new());
 

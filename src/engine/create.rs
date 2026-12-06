@@ -11,7 +11,9 @@ use tracing::debug;
 pub struct CreateBackupRequest {
     pub name: String,
     pub config_dir: PathBuf,
+    /// Source directories, as absolute paths. The CLI passes them in canonical form.
     pub directories: Vec<PathBuf>,
+    /// Source files, as absolute paths. The CLI passes them in canonical form.
     pub files: Vec<PathBuf>,
     pub destinations: Vec<String>,
 }
@@ -21,11 +23,28 @@ pub struct CreateBackupResult {
     pub db_path: PathBuf,
 }
 
+/// Refuse a relative source: it would name a different file or directory in every
+/// working directory `run` is started from.
+///
+/// # Errors
+/// Returns an error naming the first relative path.
+pub(crate) fn ensure_absolute_sources<'a>(
+    sources: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    match sources.into_iter().find(|path| !path.is_absolute()) {
+        Some(path) => Err(anyhow!("Source path must be absolute: {}", path.display())),
+        None => Ok(()),
+    }
+}
+
 /// Create a backup definition and initialize its metadata catalog.
 ///
 /// # Errors
-/// Returns an error if the backup database cannot be created or initialized.
+/// Returns an error if a source path is relative, or if the backup database cannot
+/// be created or initialized.
 pub fn create(request: CreateBackupRequest) -> Result<CreateBackupResult> {
+    ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
+
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
     if db_path.exists() {

@@ -59,8 +59,16 @@ backup edit mybackup --rm-dir /home/user2      # remove a directory
 backup edit mybackup --rm-file /etc/hosts      # remove a file
 ```
 
-Added paths must exist (same checks as `new`); removed paths are matched by
-string, so you can drop entries that no longer exist on disk. After editing,
+Added paths must exist (same checks as `new`) and are stored as canonical
+absolute paths, with symlinks, `.` and `..` resolved, so a backup scans the same
+files wherever `run` is started from. A source given through a symlink is
+therefore stored as what the link pointed to at that moment; if the link is later
+pointed somewhere else, add the new target with `edit`.
+
+Removed paths are matched against the stored form that `show` prints, so you can
+drop entries that no longer exist on disk. A path that still exists also matches
+through its canonical form (`--rm-dir ./src`, or the symlink you added). A
+removal that matches nothing is reported and changes nothing. After editing,
 directories are collapsed to non-overlapping parents and any file now covered by
 a directory is dropped — the same rules `new` applies. Running `edit mybackup`
 with no flags just prints the current configuration.

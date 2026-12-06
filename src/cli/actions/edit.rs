@@ -31,6 +31,9 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         })?;
 
         if !globals.quiet {
+            for removal in &result.unmatched_removals {
+                eprintln!("Not in the backup, nothing removed: {removal}");
+            }
             print_config(&name, &result);
         }
     }
