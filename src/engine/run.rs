@@ -116,10 +116,10 @@ struct QueuedScan {
     /// Entries that could not be read. Their state is unknown, so the run must
     /// not record anything as deleted.
     skipped_entries: usize,
-    /// Configured files (`-f/--file`) that are gone while the directory that held
-    /// them is still there. They are reported in the skipped log, but they are
-    /// known to be deleted, so they do not stop the run from closing deleted files.
-    missing_files: usize,
+    /// Entries that are reported in the skipped log although their state is known:
+    /// symlinks, which are not followed, and configured files (`-f/--file`) that
+    /// were deleted. They do not stop the run from closing deleted files.
+    reported_entries: usize,
 }
 
 struct ScanResults {
@@ -174,7 +174,7 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
     if let Some(progress) = &request.progress {
         progress(RunProgress::FilesDiscovered(queued_scan.queued_files));
     }
-    let missing_files = queued_scan.missing_files;
+    let reported_entries = queued_scan.reported_entries;
 
     let scan_results = collect_scan_results(
         queued_scan.tasks,
@@ -208,7 +208,7 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
 
     // Reported with the other skipped entries, after the decision to close
     // deleted files, which they must not block.
-    skipped_entries += missing_files;
+    skipped_entries += reported_entries;
 
     if skipped_entries == 0 {
         cleanup_skipped_log(&skipped_files_log).await?;
@@ -420,6 +420,17 @@ async fn seal_one(
     path: &Path,
     skipped_files_log: &Path,
 ) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+    // Same check as before hashing: never read through a path that has become a
+    // symlink since the scan.
+    if !is_regular_file(path).await {
+        log_skipped_entry(
+            skipped_files_log,
+            &format!("Changed during backup, skipped: {}", path.display()),
+        )
+        .await?;
+        return Ok(None);
+    }
+
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -508,7 +519,7 @@ async fn queue_scan_tasks(
         tasks: FuturesUnordered::new(),
         queued_files: 0,
         skipped_entries: 0,
-        missing_files: 0,
+        reported_entries: 0,
     };
     // Configured files not queued yet; a directory walk that reaches one takes it
     // out, so no file is scanned twice.
@@ -519,13 +530,17 @@ async fn queue_scan_tasks(
         .collect();
 
     for directory in directories {
-        if !directory.exists() {
-            return Err(anyhow!("Directory does not exist: {}", directory.display()));
-        }
+        check_source_directory(directory).await?;
 
         for file_result in walk_directory(directory, ignore_rules) {
             match file_result {
-                Ok(file_path) => {
+                Ok(Walked::Symlink(link)) => {
+                    pending_files.remove(link.as_path());
+                    let message = format!("Symlink not followed: {}", link.display());
+                    log_skipped_entry(skipped_files_log, &message).await?;
+                    queued.reported_entries += 1;
+                }
+                Ok(Walked::File(file_path)) => {
                     // Reached by the walk: whatever happens to it is reported here.
                     pending_files.remove(file_path.as_path());
                     if file_path.exists() {
@@ -563,7 +578,12 @@ async fn queue_scan_tasks(
             ConfiguredFile::Deleted => {
                 let message = format!("Missing configured file: {}", file.display());
                 log_skipped_entry(skipped_files_log, &message).await?;
-                queued.missing_files += 1;
+                queued.reported_entries += 1;
+            }
+            ConfiguredFile::Symlink => {
+                let message = format!("Symlink not followed: {}", file.display());
+                log_skipped_entry(skipped_files_log, &message).await?;
+                queued.reported_entries += 1;
             }
             ConfiguredFile::Unknown(message) => {
                 log_skipped_entry(skipped_files_log, &message).await?;
@@ -575,10 +595,68 @@ async fn queue_scan_tasks(
     Ok(queued)
 }
 
+/// A source directory is scanned only while it is a directory that is still its
+/// own canonical path. A relative path, or one that now leads through a symlink,
+/// names something else than what was configured, and scanning it would record
+/// another tree, or an empty one, under the configured name.
+///
+/// # Errors
+/// Returns an error that stops the run, as a missing source directory does.
+async fn check_source_directory(directory: &Path) -> Result<()> {
+    let canonical = match tokio::fs::canonicalize(directory).await {
+        Ok(canonical) => canonical,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(anyhow!("Directory does not exist: {}", directory.display()));
+        }
+        Err(err) => {
+            return Err(anyhow!(
+                "Cannot read directory {}: {err}",
+                directory.display()
+            ));
+        }
+    };
+
+    if canonical != directory {
+        return Err(anyhow!(
+            "Source directory {} now resolves to {}. Add that path with `edit -d` \
+             and remove the old entry with `edit --rm-dir`.",
+            directory.display(),
+            canonical.display()
+        ));
+    }
+
+    if !tokio::fs::metadata(directory).await?.is_dir() {
+        return Err(anyhow!(
+            "Source is not a directory: {}",
+            directory.display()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Whether `path` is a regular file itself, not a symlink to one.
+async fn is_regular_file(path: &Path) -> bool {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Whether `path` is a regular file reached without any symlink on the way, so
+/// reading it reads the file the catalog recorded under that path.
+pub(crate) async fn is_plain_source_file(path: &Path) -> bool {
+    tokio::fs::canonicalize(path)
+        .await
+        .is_ok_and(|canonical| canonical == path)
+        && is_regular_file(path).await
+}
+
 /// What the scan found at a configured file's path.
 enum ConfiguredFile {
     /// A regular file: scan it.
     Regular,
+    /// A symlink, which is not followed.
+    Symlink,
     /// Gone, while the directory that held it is still there.
     Deleted,
     /// It cannot be scanned and cannot be told to be deleted either; the message
@@ -586,14 +664,15 @@ enum ConfiguredFile {
     Unknown(String),
 }
 
-/// Look at a configured file. Like the directory walk, this follows symlinks.
+/// Look at a configured file, without following a symlink.
 ///
 /// A file that is not found counts as deleted only when the directory that held it
 /// can be opened and does not list it. If that directory is gone as well (a volume
 /// that is not mounted, a renamed parent) the file may still exist, so its state
-/// is unknown, like any other entry that could not be read. A relative path, which
-/// only a catalog made by an earlier version can hold, names a different file in
-/// every working directory and is never looked up.
+/// is unknown, like any other entry that could not be read. The same holds when
+/// its directory now leads through a symlink: what is there is not the configured
+/// file. A relative path, which only a catalog made by an earlier version can
+/// hold, names a different file in every working directory and is never looked up.
 async fn configured_file_state(file: &Path) -> ConfiguredFile {
     if !file.is_absolute() {
         return ConfiguredFile::Unknown(format!(
@@ -602,14 +681,31 @@ async fn configured_file_state(file: &Path) -> ConfiguredFile {
         ));
     }
 
+    let unreachable =
+        || ConfiguredFile::Unknown(format!("Configured file not reachable: {}", file.display()));
+
+    // Nothing is concluded about the file, least of all that it was deleted,
+    // unless its directory is there and is still its own canonical path.
+    let Some(parent) = file.parent() else {
+        return unreachable();
+    };
+    match tokio::fs::canonicalize(parent).await {
+        Ok(canonical) if canonical == parent => {}
+        Ok(_) => {
+            return ConfiguredFile::Unknown(format!(
+                "Configured file is reached through a symlink, add it again with `edit -f`: {}",
+                file.display()
+            ));
+        }
+        Err(_) => return unreachable(),
+    }
+
     if let Some(state) = found_configured_file(file).await {
         return state;
     }
 
     // Not found by its path. That alone does not tell a deleted file from a
     // directory that was away for a moment, so ask the directory itself.
-    let unreachable =
-        || ConfiguredFile::Unknown(format!("Configured file not reachable: {}", file.display()));
     let Some(listed) = directory_lists(file).await else {
         return unreachable();
     };
@@ -619,14 +715,9 @@ async fn configured_file_state(file: &Path) -> ConfiguredFile {
     // case-insensitive one the entry may be spelled differently).
     match found_configured_file(file).await {
         Some(state) => state,
-        // Listed, yet not readable: a dangling symlink, or the directory left again.
+        // Listed, yet not found: the directory left again.
         None if listed => unreachable(),
-        // Not listed under this spelling. Only an entry that is absent without
-        // following a link is deleted; a symlink whose target is away is not.
-        None => match tokio::fs::symlink_metadata(file).await {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => ConfiguredFile::Deleted,
-            _ => unreachable(),
-        },
+        None => ConfiguredFile::Deleted,
     }
 }
 
@@ -645,10 +736,11 @@ async fn directory_lists(file: &Path) -> Option<bool> {
     }
 }
 
-/// What is at `file`, or `None` when nothing is.
+/// What is at `file` itself (a symlink is not followed), or `None` when nothing is.
 async fn found_configured_file(file: &Path) -> Option<ConfiguredFile> {
-    match tokio::fs::metadata(file).await {
+    match tokio::fs::symlink_metadata(file).await {
         Ok(metadata) if metadata.is_file() => Some(ConfiguredFile::Regular),
+        Ok(metadata) if metadata.is_symlink() => Some(ConfiguredFile::Symlink),
         Ok(_) => Some(ConfiguredFile::Unknown(format!(
             "Not a regular file: {}",
             file.display()
@@ -750,16 +842,31 @@ async fn collect_scan_results(
     })
 }
 
-// Returns an iterator over files in a directory, using backup-specific ignore rules by default.
+/// An entry the directory walk reports.
+enum Walked {
+    /// A regular file to scan.
+    File(PathBuf),
+    /// A symlink. It is not followed: its target is neither read nor descended
+    /// into, whether it lies inside or outside the backed-up directory.
+    Symlink(PathBuf),
+}
+
+/// Walk a directory with the backup's ignore rules (`.backupignore` by default),
+/// yielding its regular files and its symlinks. Directories are descended into
+/// and special files (sockets, devices, pipes) are left out. An entry that the
+/// ignore rules exclude is not reported at all, symlink or not.
 fn walk_directory(
     base_dir: &Path,
     ignore_rules: IgnoreRules,
-) -> impl Iterator<Item = Result<PathBuf, ignore::Error>> {
+) -> impl Iterator<Item = Result<Walked, ignore::Error>> {
     let mut builder = WalkBuilder::new(base_dir);
 
     builder
-        .follow_links(true)
+        .follow_links(false)
         .hidden(false)
+        // `.ignore` files are another tool's convention: only the rules that the
+        // options name are read.
+        .ignore(false)
         .git_exclude(false)
         .git_global(false)
         .git_ignore(ignore_rules.gitignore)
@@ -771,8 +878,17 @@ fn walk_directory(
     }
 
     builder.build().filter_map(|entry| match entry {
-        Ok(e) if e.path().is_file() => Some(Ok(e.into_path())),
-        Ok(_) => None,
+        Ok(entry) => {
+            // The type of the entry itself: the walk does not follow links.
+            let file_type = entry.file_type()?;
+            if file_type.is_file() {
+                Some(Ok(Walked::File(entry.into_path())))
+            } else if file_type.is_symlink() {
+                Some(Ok(Walked::Symlink(entry.into_path())))
+            } else {
+                None
+            }
+        }
         Err(err) => Some(Err(err)),
     })
 }
@@ -791,14 +907,22 @@ async fn process_file(
         });
     }
 
-    let hash = match calculate_hash(file_path.clone(), naming_key).await {
-        Ok(h) => h,
-        Err(e) => {
-            log_skipped_entry(
-                &skipped_files_log,
-                &format!("Hash error for {}: {e}", file_path.display()),
-            )
-            .await?;
+    // The walk saw a regular file; make sure it still is one just before reading
+    // it, so a path that became a symlink meanwhile is not read through.
+    let hashed = if is_regular_file(&file_path).await {
+        calculate_hash(file_path.clone(), naming_key)
+            .await
+            .map_err(|err| format!("Hash error for {}: {err}", file_path.display()))
+    } else {
+        Err(format!(
+            "Changed during backup, skipped: {}",
+            file_path.display()
+        ))
+    };
+    let hash = match hashed {
+        Ok(hash) => hash,
+        Err(message) => {
+            log_skipped_entry(&skipped_files_log, &message).await?;
             if let Some(progress) = &progress {
                 progress(RunProgress::WorkerFinished(worker_id));
             }
@@ -848,6 +972,8 @@ async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
         .open(log_file)
         .await?;
 
+    // One entry per line, even for a path with a line break in its name.
+    let message = message.replace('\n', "\\n").replace('\r', "\\r");
     file.write_all(format!("{message}\n").as_bytes()).await?;
     // tokio hands the write to a blocking thread: without the flush the entry may
     // land after this returns, and after a later entry.
@@ -861,6 +987,7 @@ mod tests {
     use super::*;
     use crate::{
         db::sqlite::{RestoreEntry, SqliteCatalog},
+        engine::testing::TempRoot,
         utils::crypto::{
             content_key_aad, content_keypair, decrypt, generate_naming_key, seal_naming_key,
         },
@@ -1257,7 +1384,7 @@ mod tests {
 
     #[tokio::test]
     async fn ten_filesystem_versions_match_restore_snapshots() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = TempRoot::new()?;
         let name = "metadata";
         let catalog = SqliteCatalog::initialize(&temp_dir.path().join(format!("{name}.db")))?;
         let paths = TestPaths::new(temp_dir.path());
@@ -1318,8 +1445,8 @@ mod tests {
         Ok(())
     }
 
-    fn test_catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
-        let temp_dir = tempfile::tempdir()?;
+    fn test_catalog() -> Result<(TempRoot, SqliteCatalog)> {
+        let temp_dir = TempRoot::new()?;
         let catalog = SqliteCatalog::initialize(&temp_dir.path().join("test.db"))?;
 
         Ok((temp_dir, catalog))
@@ -1356,6 +1483,10 @@ mod tests {
         let mut files = walk_directory(root, ignore_rules)
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
+            .filter_map(|walked| match walked {
+                Walked::File(path) => Some(path),
+                Walked::Symlink(_) => None,
+            })
             .map(|path| {
                 path.strip_prefix(root)
                     .map(Path::to_path_buf)
@@ -1370,7 +1501,7 @@ mod tests {
 
     #[test]
     fn backupignore_is_default_ignore_file() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = TempRoot::new()?;
         let root = temp_dir.path();
 
         fs::write(root.join(BACKUP_IGNORE_FILE), "ignored.txt\n")?;
@@ -1394,7 +1525,7 @@ mod tests {
 
     #[test]
     fn gitignore_is_only_used_when_enabled() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = TempRoot::new()?;
         let root = temp_dir.path();
 
         fs::write(root.join(BACKUP_IGNORE_FILE), "backup-ignored.txt\n")?;
@@ -1423,7 +1554,7 @@ mod tests {
 
     #[test]
     fn no_ignore_disables_backupignore_and_gitignore() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = TempRoot::new()?;
         let root = temp_dir.path();
 
         fs::write(root.join(BACKUP_IGNORE_FILE), "backup-ignored.txt\n")?;
@@ -1513,7 +1644,7 @@ mod tests {
             utils::crypto::open_content,
         };
 
-        let tmp = tempfile::tempdir()?;
+        let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
         let dest = tmp.path().join("dest");
@@ -1596,7 +1727,7 @@ mod tests {
             utils::crypto::open_content,
         };
 
-        let tmp = tempfile::tempdir()?;
+        let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
         let dest = tmp.path().join("dest");
@@ -1652,7 +1783,7 @@ mod tests {
     /// A backup named "t" with one source directory holding `a.txt`, one configured
     /// file outside every directory, and one filesystem destination.
     struct FileBackup {
-        _tmp: tempfile::TempDir,
+        tmp: TempRoot,
         cfg: PathBuf,
         src: PathBuf,
         configured_file: PathBuf,
@@ -1667,7 +1798,7 @@ mod tests {
                 wkey,
             };
 
-            let tmp = tempfile::tempdir()?;
+            let tmp = TempRoot::new()?;
             let cfg = tmp.path().join("cfg");
             let src = tmp.path().join("src");
             let extra = tmp.path().join("extra");
@@ -1690,7 +1821,7 @@ mod tests {
                 Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
 
             Ok(Self {
-                _tmp: tmp,
+                tmp,
                 cfg,
                 src,
                 configured_file,
@@ -1709,6 +1840,23 @@ mod tests {
                 naming_key: self.naming_key.clone(),
             })
             .await
+        }
+
+        /// A file with `contents` outside the source directory and the configured
+        /// file's directory.
+        fn outside_file(&self, contents: &[u8]) -> Result<PathBuf> {
+            let outside = self.tmp.path().join("outside");
+            fs::create_dir_all(&outside)?;
+            let file = outside.join("secret.txt");
+            fs::write(&file, contents)?;
+            Ok(file)
+        }
+
+        /// Whether `contents` reached the catalog or the destination.
+        async fn is_stored(&self, contents: &[u8]) -> Result<bool> {
+            let id = blake3_keyed_bytes(contents, &self.naming_key);
+            let catalog = SqliteCatalog::open(&self.cfg.join("t.db"))?;
+            Ok(catalog.is_stored(&id)? || LocalStore::new(&self.dest).exists(&id).await?)
         }
 
         fn restored_paths(&self, version: i64) -> Result<Vec<PathBuf>> {
@@ -1862,14 +2010,262 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn configured_file_still_listed_in_its_directory_is_not_deleted() -> Result<()> {
+    async fn symlink_to_a_file_outside_the_root_is_not_read_or_stored() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let backup = FileBackup::new()?;
+        let outside = backup.outside_file(b"outside the backup")?;
+        let link = backup.src.join("link.txt");
+        symlink(&outside, &link)?;
+
+        let result = backup.run().await?;
+
+        // The link is reported; only the two regular files are scanned and stored.
+        assert_eq!(result.scanned_files, 2);
+        assert_eq!(result.stored_blobs, 2);
+        assert_eq!(result.skipped_entries, 1);
+        assert_eq!(
+            fs::read_to_string(&result.skipped_files_log)?,
+            format!("Symlink not followed: {}\n", link.display())
+        );
+        assert_eq!(
+            backup.restored_paths(result.version)?,
+            vec![backup.configured_file.clone(), backup.src.join("a.txt")]
+        );
+        assert!(!backup.is_stored(b"outside the backup").await?);
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_to_a_directory_is_not_descended_into() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let backup = FileBackup::new()?;
+        let outside = backup.outside_file(b"outside the backup")?;
+        let outside_dir = outside
+            .parent()
+            .ok_or_else(|| anyhow!("outside file has no parent"))?;
+        // One link leaves the backed-up directory, the other loops back into it.
+        let leaves = backup.src.join("outside-dir");
+        let loops = backup.src.join("loop");
+        symlink(outside_dir, &leaves)?;
+        symlink(&backup.src, &loops)?;
+
+        let result = backup.run().await?;
+
+        assert_eq!(result.scanned_files, 2);
+        assert_eq!(result.skipped_entries, 2);
+        let logged = fs::read_to_string(&result.skipped_files_log)?;
+        let mut lines: Vec<&str> = logged.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            vec![
+                format!("Symlink not followed: {}", loops.display()),
+                format!("Symlink not followed: {}", leaves.display()),
+            ]
+        );
+        assert_eq!(
+            backup.restored_paths(result.version)?,
+            vec![backup.configured_file.clone(), backup.src.join("a.txt")]
+        );
+        assert!(!backup.is_stored(b"outside the backup").await?);
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_replaced_by_a_symlink_is_closed_like_a_deleted_file() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
         let backup = FileBackup::new()?;
         let first = backup.run().await?;
 
-        // The path cannot be read (a dangling symlink), but its directory still
-        // lists the name: that is not a deletion.
-        fs::remove_file(&backup.configured_file)?;
-        std::os::unix::fs::symlink(backup.cfg.join("no-such-target"), &backup.configured_file)?;
+        // Both the directory file and the configured file become symlinks, and a
+        // third file is deleted outright: the links must not keep it open.
+        let outside = backup.outside_file(b"outside the backup")?;
+        fs::write(backup.src.join("b.txt"), b"second")?;
+        let second = backup.run().await?;
+        for path in [&backup.src.join("a.txt"), &backup.configured_file] {
+            fs::remove_file(path)?;
+            symlink(&outside, path)?;
+        }
+        fs::remove_file(backup.src.join("b.txt"))?;
+        let third = backup.run().await?;
+
+        assert_eq!(third.scanned_files, 0);
+        assert_eq!(third.skipped_entries, 2);
+        assert_eq!(
+            fs::read_to_string(&third.skipped_files_log)?,
+            format!(
+                "Symlink not followed: {}\nSymlink not followed: {}\n",
+                backup.src.join("a.txt").display(),
+                backup.configured_file.display()
+            )
+        );
+        assert_eq!(backup.restored_paths(third.version)?, Vec::<PathBuf>::new());
+        assert!(!backup.is_stored(b"outside the backup").await?);
+
+        // Earlier versions keep what they recorded.
+        assert_eq!(
+            backup.restored_paths(first.version)?,
+            vec![backup.configured_file.clone(), backup.src.join("a.txt")]
+        );
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            vec![
+                backup.configured_file.clone(),
+                backup.src.join("a.txt"),
+                backup.src.join("b.txt")
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_reports_links_and_reads_no_ignore_file_but_its_own() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempRoot::new()?;
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("sub"))?;
+        fs::write(root.join("f.txt"), b"f")?;
+        fs::write(root.join("sub").join("g.txt"), b"g")?;
+        fs::write(root.join("hidden-by-backupignore.txt"), b"h")?;
+        symlink(root.join("f.txt"), root.join("link-to-file"))?;
+        symlink(root.join("sub"), root.join("link-to-dir"))?;
+        symlink(tmp.path().join("nowhere"), root.join("dangling"))?;
+        symlink(root.join("f.txt"), root.join("ignored-link"))?;
+        // `.ignore` belongs to other tools and must not hide anything.
+        fs::write(root.join(".ignore"), "f.txt\n")?;
+        fs::write(
+            root.join(".backupignore"),
+            "hidden-by-backupignore.txt\nignored-link\n",
+        )?;
+
+        let mut files = Vec::new();
+        let mut links = Vec::new();
+        for walked in walk_directory(&root, IgnoreRules::backupignore_only()) {
+            match walked? {
+                Walked::File(path) => files.push(path),
+                Walked::Symlink(path) => links.push(path),
+            }
+        }
+        files.sort();
+        links.sort();
+
+        assert_eq!(
+            files,
+            vec![
+                root.join(".backupignore"),
+                root.join(".ignore"),
+                root.join("f.txt"),
+                root.join("sub").join("g.txt"),
+            ]
+        );
+        assert_eq!(
+            links,
+            vec![
+                root.join("dangling"),
+                root.join("link-to-dir"),
+                root.join("link-to-file"),
+            ]
+        );
+
+        // Without ignore rules `.ignore` is still only a file.
+        let all = relative_walked_files(&root, IgnoreRules::none())?;
+        assert!(all.contains(&PathBuf::from("f.txt")));
+        assert!(all.contains(&PathBuf::from("hidden-by-backupignore.txt")));
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn source_directory_must_be_a_canonical_directory() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempRoot::new()?;
+        let real = tmp.path().join("real");
+        fs::create_dir(&real)?;
+        fs::write(real.join("f.txt"), b"f")?;
+        let link = tmp.path().join("link");
+        symlink(&real, &link)?;
+        let link_to_file = tmp.path().join("link-to-file");
+        symlink(real.join("f.txt"), &link_to_file)?;
+        let log = tmp.path().join("skipped.log");
+        let naming_key: NamingKey = Arc::new(generate_naming_key());
+
+        let rejected = [
+            (link, "now resolves to"),
+            (link_to_file, "now resolves to"),
+            (real.join("f.txt"), "Source is not a directory"),
+            (tmp.path().join("absent"), "Directory does not exist"),
+            // Relative: whatever it names depends on the working directory.
+            (PathBuf::from("."), "now resolves to"),
+        ];
+        for (directory, expected) in rejected {
+            let error = queue_scan_tasks(
+                std::slice::from_ref(&directory),
+                &[],
+                IgnoreRules::none(),
+                None,
+                &log,
+                &naming_key,
+            )
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("{} was scanned", directory.display()))?;
+            assert!(
+                error.to_string().contains(expected),
+                "{}: {error}",
+                directory.display()
+            );
+        }
+        // Nothing was scanned or reported for any of them.
+        assert!(!log.exists());
+
+        let queued = queue_scan_tasks(
+            std::slice::from_ref(&real),
+            &[],
+            IgnoreRules::none(),
+            None,
+            &log,
+            &naming_key,
+        )
+        .await?;
+        assert_eq!(queued.queued_files, 1);
+        collect_scan_results(queued.tasks, None, &log, 0).await?;
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_file_behind_a_symlinked_directory_is_not_read() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+
+        // The directory that held the configured file is replaced by a link to
+        // another one, holding a file of the same name.
+        let outside = backup.outside_file(b"outside the backup")?;
+        let outside_dir = outside
+            .parent()
+            .ok_or_else(|| anyhow!("outside file has no parent"))?;
+        fs::rename(&outside, outside_dir.join("only.txt"))?;
+        let parent = backup
+            .configured_file
+            .parent()
+            .ok_or_else(|| anyhow!("configured file has no parent"))?;
+        fs::remove_dir_all(parent)?;
+        symlink(outside_dir, parent)?;
         fs::remove_file(backup.src.join("a.txt"))?;
         let second = backup.run().await?;
 
@@ -1878,59 +2274,32 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&second.skipped_files_log)?,
             format!(
-                "Configured file not reachable: {}\n",
+                "Configured file is reached through a symlink, add it again with `edit -f`: {}\n",
                 backup.configured_file.display()
             )
         );
+        // Its state is unknown: nothing is recorded as deleted, nothing is read.
         assert_eq!(
             backup.restored_paths(second.version)?,
             backup.restored_paths(first.version)?
         );
+        assert!(!backup.is_stored(b"outside the backup").await?);
 
         Ok(())
     }
 
-    /// `path` spelled relative to the current directory, wherever that is.
-    fn relative_to_current_dir(path: &Path) -> Result<PathBuf> {
-        let current = fs::canonicalize(std::env::current_dir()?)?;
-        let mut relative: PathBuf = current.ancestors().skip(1).map(|_| "..").collect();
-        relative.extend(fs::canonicalize(path)?.components().skip(1));
-        Ok(relative)
-    }
-
     #[tokio::test]
-    async fn relative_configured_file_is_reported_even_under_a_walked_directory() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        fs::write(tmp.path().join("f.txt"), b"x")?;
+    async fn skipped_log_keeps_one_line_per_entry() -> Result<()> {
+        let tmp = TempRoot::new()?;
         let log = tmp.path().join("skipped.log");
-        let naming_key: NamingKey = Arc::new(generate_naming_key());
 
-        // A catalog made by an earlier version can hold a relative directory and a
-        // relative file below it. The walk reaches the file; the row is still
-        // reported, so the run records nothing as deleted.
-        let directory = relative_to_current_dir(tmp.path())?;
-        let file = directory.join("f.txt");
-        let queued = queue_scan_tasks(
-            std::slice::from_ref(&directory),
-            std::slice::from_ref(&file),
-            IgnoreRules::none(),
-            None,
-            &log,
-            &naming_key,
-        )
-        .await?;
+        log_skipped_entry(&log, "Symlink not followed: /a/two\nlines\r").await?;
+        log_skipped_entry(&log, "Symlink not followed: /a/b").await?;
 
-        assert_eq!(queued.queued_files, 1);
-        assert_eq!(queued.skipped_entries, 1);
-        assert_eq!(queued.missing_files, 0);
         assert_eq!(
             fs::read_to_string(&log)?,
-            format!(
-                "Relative configured file skipped, add it again with `edit -f`: {}\n",
-                file.display()
-            )
+            "Symlink not followed: /a/two\\nlines\\r\nSymlink not followed: /a/b\n"
         );
-        collect_scan_results(queued.tasks, None, &log, 0).await?;
 
         Ok(())
     }
@@ -1967,7 +2336,7 @@ mod tests {
 
     #[tokio::test]
     async fn configured_files_are_queued_once_and_bypass_ignore_rules() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
+        let tmp = TempRoot::new()?;
         let src = tmp.path().join("src");
         fs::create_dir_all(&src)?;
         fs::write(src.join(".backupignore"), "ignored*.txt\n")?;
@@ -2006,7 +2375,7 @@ mod tests {
 
         assert_eq!(queued.queued_files, 3);
         assert_eq!(queued.skipped_entries, 3);
-        assert_eq!(queued.missing_files, 1);
+        assert_eq!(queued.reported_entries, 1);
 
         let scanned = collect_scan_results(queued.tasks, None, &log, 0).await?;
         let mut paths: Vec<PathBuf> = scanned.files.into_iter().map(|file| file.path).collect();

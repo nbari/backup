@@ -203,16 +203,40 @@ no longer exists, the run still completes and lists it in the skipped log:
 - `Missing configured file`: the file is gone and its directory is still there.
   It is recorded as deleted in the new version, unless another entry in that run
   was left in an unknown state (unreadable, changed during the backup, or one of
-  the two cases below).
+  the cases below).
 - `Configured file not reachable`: its directory is gone too (for example a
   volume that is not mounted). The file may still exist, so, as with any entry
   that could not be read, the run records nothing as deleted.
+- `Configured file is reached through a symlink`: a directory on the way to the
+  file has been replaced by a symlink, so what is there now is not the file that
+  was added. It is not read and the run records nothing as deleted; add the file
+  again with `edit -f` and remove the old entry.
 - `Relative configured file skipped`: a relative path stored by an earlier
   version, which would name a different file in every working directory. It is
   not scanned and the run records nothing as deleted; add the file again with
   `edit -f` and remove the relative entry with `edit --rm-file`.
 
 Remove the file from the backup with `edit --rm-file` to stop the report.
+
+**Symlinks are not followed.** A symlink found during the scan, whether it points
+to a file or a directory, inside or outside the backed-up tree, is listed in the
+skipped log as `Symlink not followed`. Its target is not read or descended into,
+and the link is not part of the version yet (recording the link itself, with its
+target, comes with file attributes). A path that an earlier version recorded as
+a file and that is a symlink now is recorded as deleted, under the same condition
+as a missing configured file above. Symlinks in the log do not stop the run from
+recording deleted files. A symlink that the ignore rules exclude is not listed.
+
+The directories and files you add with `-d` and `-f` are resolved once, when they
+are added (see `edit` above), and `run` checks that they still are what was
+added. If a source directory has since become a symlink, or leads through one,
+`run` stops and tells you which path to add instead, as it does for a source
+directory that no longer exists.
+
+Each file is checked again just before it is read, so a path that turns into a
+symlink while the backup runs is skipped (`Changed during backup`). `backup` does
+not take a snapshot of the tree: on files that are being replaced during a run
+this check narrows the window, it does not close it.
 
 ## Ignore rules
 
@@ -223,7 +247,8 @@ it (nested `.backupignore` files in subdirectories also apply). Ignore rules
 apply to directory scans only: a file added with `-f/--file` that lies outside
 every configured directory is always backed up. A file inside a configured
 directory is not kept as a separate entry (see `edit` above), so that
-directory's ignore rules decide.
+directory's ignore rules decide. An ignore file that is itself a symlink is still
+read as an ignore file. `.ignore` files, which other tools use, are not read.
 
 Syntax (same as `.gitignore`):
 

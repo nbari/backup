@@ -229,7 +229,9 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   manifest/chunks — not re-read.
 - **New/changed** files are recorded with their signature and marked **pending**,
   along with their **type and attributes** (§6.8); **symlinks are recorded, not
-  followed**.
+  followed**. (Today the scan already does not follow them, but there is no entry
+  type to record them with yet: a symlink is written to the skipped log and left
+  out of the version until the `Entries` table exists.)
 The version's *file set* is pinned the instant `run` finishes; the first run
 treats everything as new (a full backup).
 
@@ -275,7 +277,10 @@ A faithful restore needs more than bytes:
 - **Directories**, including **empty** ones, are recorded with their mode/owner,
   so the tree is reproduced exactly (the model is no longer file-only).
 - **Symlinks** are stored as the link itself (target string); the scan does
-  **not** follow them — avoiding duplicated data and loops.
+  **not** follow them — avoiding duplicated data and loops. Not following is
+  implemented; storing the link is not yet, so a symlink is only reported in the
+  skipped log. A source directory or file is resolved to its canonical path once,
+  when it is configured.
 - **Special files** (device/fifo/socket) are recorded as metadata only (no
   content); **sparse files** restore their holes where the OS supports it.
 - **Hardlinks** are detected by (device, inode) and re-created as links on

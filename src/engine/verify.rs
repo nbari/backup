@@ -12,7 +12,7 @@
 
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::run::{NamingKey, scan_worker_count},
+    engine::run::{NamingKey, is_plain_source_file, scan_worker_count},
     storage::local::LocalStore,
     utils::{crypto::seal_content, hash::blake3_keyed_bytes},
 };
@@ -237,10 +237,13 @@ async fn reseal_and_store(
         return Ok(false);
     };
 
-    // Find a source file that still exists and whose content matches the id.
+    // Find a source file that still exists and whose content matches the id. A
+    // path that is now a symlink, or leads through one, is not read: the scan does
+    // not follow links.
     let mut bytes = None;
     for path in sources {
-        if let Ok(data) = tokio::fs::read(path).await
+        if is_plain_source_file(path).await
+            && let Ok(data) = tokio::fs::read(path).await
             && blake3_keyed_bytes(&data, naming_key) == id
         {
             bytes = Some(data);
@@ -270,6 +273,7 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, create},
             run::{IgnoreRules, RunBackupRequest, run},
+            testing::TempRoot,
             wkey,
         },
         utils::crypto::{content_key_aad, decrypt, open_content},
@@ -279,7 +283,7 @@ mod tests {
     use std::{fs, sync::Arc};
 
     struct Fixture {
-        _tmp: tempfile::TempDir,
+        _tmp: TempRoot,
         cfg: PathBuf,
         src: PathBuf,
         dests: Vec<PathBuf>,
@@ -295,7 +299,7 @@ mod tests {
     /// (to exercise the "skip unsupported backend" path) but is not returned in
     /// `Fixture::dests`, since there is no local store to inspect for it.
     async fn build(files: &[(&str, &[u8])], dest_count: usize, with_s3: bool) -> Result<Fixture> {
-        let tmp = tempfile::tempdir()?;
+        let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
         fs::create_dir_all(&cfg)?;
@@ -464,6 +468,28 @@ mod tests {
         let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
 
         assert_eq!(report.repaired_by_copy, 0);
+        assert_eq!(report.repaired_by_reseal, 0);
+        assert_eq!(report.unrecoverable, vec![id]);
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reseal_does_not_read_a_source_through_a_symlink() -> Result<()> {
+        let fx = setup(1).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        fx.store(0)?.remove(&id).await?;
+
+        // The only source with that content is now a symlink to a file with the
+        // same bytes outside the backed-up directory.
+        let outside = fx.cfg.join("outside.txt");
+        fs::write(&outside, b"hello world")?;
+        fs::remove_file(fx.src.join("a.txt"))?;
+        std::os::unix::fs::symlink(&outside, fx.src.join("a.txt"))?;
+
+        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+
         assert_eq!(report.repaired_by_reseal, 0);
         assert_eq!(report.unrecoverable, vec![id]);
 
