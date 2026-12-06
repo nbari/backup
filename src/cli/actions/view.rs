@@ -98,6 +98,26 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
 
 fn format_timestamp(timestamp: Option<i64>) -> String {
     timestamp
-        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-        .map_or_default(|dt| format!(" ({})", dt.format("%Y-%m-%d %H:%M:%S UTC")))
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+        .map_or_default(|ts| format!(" ({})", ts.strftime("%Y-%m-%d %H:%M:%S UTC")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_timestamp;
+
+    #[test]
+    fn formats_timestamp_in_utc() {
+        assert_eq!(format_timestamp(Some(0)), " (1970-01-01 00:00:00 UTC)");
+        assert_eq!(
+            format_timestamp(Some(1_780_931_696)),
+            " (2026-06-08 15:14:56 UTC)"
+        );
+    }
+
+    #[test]
+    fn missing_or_out_of_range_timestamp_is_empty() {
+        assert_eq!(format_timestamp(None), "");
+        assert_eq!(format_timestamp(Some(i64::MAX)), "");
+    }
 }
