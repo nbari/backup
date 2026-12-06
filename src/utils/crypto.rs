@@ -6,13 +6,11 @@ use chacha20poly1305::{
 use hkdf::Hkdf;
 use rand::Rng;
 use sha2::Sha256;
-use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret, StaticSecret};
 use zeroize::Zeroizing;
 
 /// HKDF label for the X25519 content keypair derived from the mnemonic seed.
 const CONTENT_KEY_INFO: &[u8] = b"backup x25519 content v1";
-/// HKDF label for the key-wrapping KEK derived from an ECDH shared secret.
-const WRAP_KEK_INFO: &[u8] = b"backup wrap";
 /// AAD bound when wrapping the naming key (domain-separated from content keys).
 const NAMING_KEY_AAD: &[u8] = b"backup:naming-key:v1";
 
@@ -38,6 +36,8 @@ const CODEC_ZSTD: u8 = 1;
 const ZSTD_LEVEL: i32 = 3;
 /// ChaCha20-Poly1305 nonce length.
 const NONCE_LEN: usize = 12;
+/// Both wrap bodies contain a nonce, an encrypted 32-byte key, and a 16-byte tag.
+const WRAP_BODY_LEN: usize = NONCE_LEN + 32 + 16;
 /// Blob header length: `version || codec`.
 const BLOB_HEADER_LEN: usize = 2;
 
@@ -93,51 +93,68 @@ pub fn content_keypair(mnemonic: &bip39::Mnemonic) -> Result<(StaticSecret, Publ
     Ok((secret, public))
 }
 
+/// V1 is the untagged 0.1.x format. V2 starts with a `0x02` version byte.
+#[derive(Clone, Copy)]
+enum WrapVersion {
+    V1 = 1,
+    V2 = 2,
+}
+
+/// Derive the key-encryption key from the X25519 shared secret with HKDF-SHA256.
+/// V1 uses `b"backup wrap"` as info. V2 uses `b"backup wrap v2"` followed by the
+/// ephemeral and recipient public keys. Returns an error if the shared secret is non-contributory.
+fn wrap_kek(
+    version: WrapVersion,
+    shared: &SharedSecret,
+    ephemeral: &PublicKey,
+    recipient: &PublicKey,
+) -> Result<Zeroizing<[u8; 32]>> {
+    if !shared.was_contributory() {
+        return Err(anyhow!("non-contributory X25519 shared secret"));
+    }
+
+    let hkdf = Hkdf::<Sha256>::new(None, shared.as_bytes());
+    let mut kek = Zeroizing::new([0u8; 32]);
+    match version {
+        WrapVersion::V1 => hkdf.expand(b"backup wrap", kek.as_mut()),
+        WrapVersion::V2 => hkdf.expand_multi_info(
+            &[
+                b"backup wrap v2",
+                ephemeral.as_bytes(),
+                recipient.as_bytes(),
+            ],
+            kek.as_mut(),
+        ),
+    }
+    .map_err(|err| anyhow!("Error during KEK HKDF expansion: {err}"))?;
+    Ok(kek)
+}
+
 /// Encrypt (wrap) a 32-byte key for the provided public key.
 ///
 /// `aad` is bound as associated data so the wrapped key is cryptographically tied
 /// to its context (e.g. its content id), and must be supplied identically to
-/// [`decrypt`]. Returns the wrapped payload (`nonce || ciphertext`) and the
-/// ephemeral public key needed to unwrap it.
+/// [`decrypt`]. Returns the 61-byte payload (`0x02 || nonce(12) || ciphertext(48)`)
+/// and the ephemeral public key needed to unwrap it.
 ///
 /// # Errors
 /// Returns an error if key derivation or encryption fails.
 pub fn encrypt(key: &[u8; 32], public_key: &PublicKey, aad: &[u8]) -> Result<(Vec<u8>, [u8; 32])> {
-    // 1. generate ephemeral key pair
     let e_secret = EphemeralSecret::random();
     let e_public = PublicKey::from(&e_secret);
-
-    // 2. shared secret
     let shared_secret = e_secret.diffie_hellman(public_key);
-
-    // 3. Derive KEK (key encryption key) via HKDF
-    let mut kek = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, shared_secret.as_bytes())
-        .expand(WRAP_KEK_INFO, kek.as_mut())
-        .map_err(|err| anyhow!("Error during KEK HKDF expansion: {err}"))?;
-
-    // Encrypt the key using ChaCha20Poly1305
+    let kek = wrap_kek(WrapVersion::V2, &shared_secret, &e_public, public_key)?;
     let cipher = cipher_for(kek.as_ref())?;
-
-    // Generate a random nonce and use it as part of the ciphertext (prefix)
     let nonce = random_nonce()?;
 
-    cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: key.as_ref(),
-                aad,
-            },
-        )
-        .map_or_else(
-            |_| Err(anyhow!("Failed to encrypt data")),
-            |ciphertext| {
-                let mut encrypted_data = nonce.to_vec();
-                encrypted_data.extend_from_slice(&ciphertext);
-                Ok((encrypted_data, e_public.to_bytes()))
-            },
-        )
+    let ciphertext = cipher
+        .encrypt(&nonce, Payload { msg: key, aad })
+        .map_err(|_| anyhow!("Failed to encrypt data"))?;
+    let mut wrapped = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
+    wrapped.push(WrapVersion::V2 as u8);
+    wrapped.extend_from_slice(&nonce);
+    wrapped.extend_from_slice(&ciphertext);
+    Ok((wrapped, e_public.to_bytes()))
 }
 
 /// Decrypt (unwrap) a wrapped key using the recovery mnemonic.
@@ -153,26 +170,28 @@ pub fn decrypt(
     mnemonic: &bip39::Mnemonic,
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if encrypted_data.len() < 12 {
-        return Err(anyhow!("Encrypted data too short to contain nonce"));
-    }
-
-    // Derive the private key from the mnemonic (same derivation as content_keypair).
-    let (private_key, _) = content_keypair(mnemonic)?;
-
+    // Legacy wraps start with an arbitrary nonce byte, so check length first.
+    let (version, body) = match encrypted_data {
+        body if body.len() == WRAP_BODY_LEN => (WrapVersion::V1, body),
+        [version, body @ ..] if body.len() == WRAP_BODY_LEN => {
+            if *version != WrapVersion::V2 as u8 {
+                return Err(anyhow!("unsupported key-wrap version {version}"));
+            }
+            (WrapVersion::V2, body)
+        }
+        _ => {
+            return Err(anyhow!(
+                "invalid key-wrap length {} (expected 60 or 61 bytes)",
+                encrypted_data.len()
+            ));
+        }
+    };
+    let (private_key, recipient) = content_keypair(mnemonic)?;
     let eph_pub = PublicKey::from(*eph_pub_bytes);
-
-    // shared secret
     let shared = private_key.diffie_hellman(&eph_pub);
-
-    // derive KEK
-    let mut kek = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, shared.as_bytes())
-        .expand(WRAP_KEK_INFO, kek.as_mut())
-        .map_err(|err| anyhow!("Error during KEK HKDF expansion: {err}"))?;
-
+    let kek = wrap_kek(version, &shared, &eph_pub, &recipient)?;
     let cipher = cipher_for(kek.as_ref())?;
-    let (nonce_bytes, ciphertext) = encrypted_data.split_at(12);
+    let (nonce_bytes, ciphertext) = body.split_at(NONCE_LEN);
     let nonce = nonce_from(nonce_bytes)?;
 
     let plaintext = cipher
@@ -190,8 +209,8 @@ pub fn decrypt(
 
 /// Seal a naming key to the backup public key.
 ///
-/// The returned blob is `ephemeral_public_key (32 bytes) || wrapped_key`, ready
-/// to be stored in the catalog.
+/// The 93-byte catalog value is `ephemeral_public_key(32) || wrapped_key(61)`,
+/// where [`encrypt`] supplies the version 2 wrapped key.
 ///
 /// # Errors
 /// Returns an error if sealing fails.
@@ -234,7 +253,7 @@ pub fn unseal_naming_key(sealed: &[u8], mnemonic: &bip39::Mnemonic) -> Result<Ze
 pub struct SealedContent {
     /// `version || codec || nonce || ciphertext` — stored opaque in the blob store.
     pub blob: Vec<u8>,
-    /// The content key wrapped to the backup public key (`nonce || ciphertext`).
+    /// The content key wrapped to the backup public key (`0x02 || nonce(12) || ciphertext(48)`).
     pub wrapped_key: Vec<u8>,
     /// Ephemeral public key needed to unwrap `wrapped_key`.
     pub ephemeral_public_key: [u8; 32],
@@ -362,6 +381,8 @@ mod tests {
         let aad = b"backup:content-key:v1:abcd";
 
         let (encrypted_data, eph_pub_bytes) = encrypt(&message, &public_key, aad)?;
+        assert_eq!(encrypted_data.len(), 61);
+        assert_eq!(encrypted_data.first(), Some(&0x02));
 
         let decrypted_message = decrypt(&encrypted_data, &eph_pub_bytes, &mnemonic, aad)?;
 
@@ -396,6 +417,8 @@ mod tests {
 
         let naming_key = generate_naming_key();
         let sealed = seal_naming_key(&naming_key, &public_key)?;
+        assert_eq!(sealed.len(), 93);
+        assert_eq!(sealed.get(32), Some(&0x02));
 
         let recovered = unseal_naming_key(&sealed, &mnemonic)?;
 
@@ -530,6 +553,179 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    mod wrap_v2 {
+        use super::*;
+        use hex::FromHex;
+
+        // Generated once with the issue #31 implementation for known_answers::PHRASE:
+        // seal_naming_key(&[7; 32], ...) and seal_content(b"payload", ..., TEST_ID).
+        const SEALED_NAMING_KEY: &str = concat!(
+            "902c4ae1502852b98a6802babd590f56a42426cc499d314a3a9d7a23127fa85d",
+            "023648994588cf9091bd8095d14008973c3e5bfa7ee6e56d99afeac1eb5247a9bb",
+            "80e64dd7d2ec6fd4c1d3a178f9f637785a1f3b0fd60f3dc8550d81b9",
+        );
+        const BLOB: &str =
+            "0100e1e6f47e01d4897da7d115adc134810390448fff821179bfd8c3bbcca4b70975f5042a";
+        const WRAPPED_KEY: &str = concat!(
+            "0257f71f09b23cf8fe5b562cae38817858938ad04a11208ca3ee994dc221ffa589",
+            "0e1e8c02a33cf95d914c32aa35ad5952623643760a43b53eaca95d95",
+        );
+        const EPHEMERAL: &str = "b76a21a60609b747810c8d1ae72e5f30533b346bb399b234a60156e738f6a879";
+        const CONTENT_KEY: &str =
+            "633814cbccc9c3fef6c9de5f117c9f4d437e18abe2b7e0f9ab4894c19f6f5b0a";
+
+        fn mnemonic() -> Result<Mnemonic> {
+            Ok(Mnemonic::parse_in_normalized(
+                Language::English,
+                known_answers::PHRASE,
+            )?)
+        }
+
+        #[test]
+        fn opens_v2_known_answers() -> Result<()> {
+            let mnemonic = mnemonic()?;
+            let naming = unseal_naming_key(&hex::decode(SEALED_NAMING_KEY)?, &mnemonic)?;
+            assert_eq!(*naming, [7; 32]);
+
+            let content = decrypt(
+                &hex::decode(WRAPPED_KEY)?,
+                &FromHex::from_hex(EPHEMERAL)?,
+                &mnemonic,
+                &content_key_aad(TEST_ID),
+            )?;
+            assert_eq!(hex::encode(content.as_slice()), CONTENT_KEY);
+            let blob = open_content(&hex::decode(BLOB)?, TEST_ID, content.as_slice().try_into()?)?;
+            assert_eq!(blob.as_slice(), b"payload");
+            Ok(())
+        }
+
+        #[test]
+        fn independent_hkdf_opens_v2_wrap() -> Result<()> {
+            let (secret, recipient) = content_keypair(&mnemonic()?)?;
+            let ephemeral = PublicKey::from(<[u8; 32]>::from_hex(EPHEMERAL)?);
+            let shared = secret.diffie_hellman(&ephemeral);
+            let mut info = b"backup wrap v2".to_vec();
+            info.extend_from_slice(ephemeral.as_bytes());
+            info.extend_from_slice(recipient.as_bytes());
+            let mut kek = Zeroizing::new([0u8; 32]);
+            Hkdf::<Sha256>::new(None, shared.as_bytes()).expand(&info, kek.as_mut())?;
+
+            let wrapped = hex::decode(WRAPPED_KEY)?;
+            let (nonce, ciphertext) = wrapped
+                .strip_prefix(&[0x02])
+                .and_then(<[u8]>::split_first_chunk::<12>)
+                .ok_or_else(|| anyhow!("invalid v2 fixture"))?;
+            let plaintext = Zeroizing::new(cipher_for(kek.as_ref())?.decrypt(
+                nonce.into(),
+                Payload {
+                    msg: ciphertext,
+                    aad: &content_key_aad(TEST_ID),
+                },
+            )?);
+            assert_eq!(hex::encode(plaintext.as_slice()), CONTENT_KEY);
+            Ok(())
+        }
+
+        #[test]
+        fn public_key_substitution_fails() -> Result<()> {
+            let mnemonic = mnemonic()?;
+            let other = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
+            let aad = content_key_aad(TEST_ID);
+            let wrapped = hex::decode(WRAPPED_KEY)?;
+            let ephemeral = <[u8; 32]>::from_hex(EPHEMERAL)?;
+            let other_ephemeral = <[u8; 32]>::from_hex(known_answers::RAW_EPHEMERAL)?;
+            assert_error(
+                decrypt(&wrapped, &other_ephemeral, &mnemonic, &aad),
+                "Failed to decrypt data",
+            );
+            assert_error(
+                decrypt(&wrapped, &ephemeral, &other, &aad),
+                "Failed to decrypt data",
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn kek_changes_when_either_public_key_changes() -> Result<()> {
+            let (secret, recipient) = content_keypair(&mnemonic()?)?;
+            let ephemeral = PublicKey::from(<[u8; 32]>::from_hex(EPHEMERAL)?);
+            let shared = secret.diffie_hellman(&ephemeral);
+            let replacement = PublicKey::from(<[u8; 32]>::from_hex(known_answers::RAW_EPHEMERAL)?);
+            let kek = wrap_kek(WrapVersion::V2, &shared, &ephemeral, &recipient)?;
+            let changed_recipient = wrap_kek(WrapVersion::V2, &shared, &ephemeral, &replacement)?;
+            let changed_ephemeral = wrap_kek(WrapVersion::V2, &shared, &replacement, &recipient)?;
+            assert_ne!(*kek, *changed_recipient);
+            assert_ne!(*kek, *changed_ephemeral);
+            Ok(())
+        }
+
+        fn assert_error<T>(result: Result<T>, expected: &str) {
+            assert_eq!(
+                result.err().map(|e| e.to_string()).as_deref(),
+                Some(expected)
+            );
+        }
+
+        #[test]
+        fn retagged_wraps_fail_authentication() -> Result<()> {
+            let mnemonic = mnemonic()?;
+            let aad = content_key_aad(TEST_ID);
+            let v2 = hex::decode(WRAPPED_KEY)?;
+            let stripped = v2
+                .strip_prefix(&[0x02])
+                .ok_or_else(|| anyhow!("missing version in fixture"))?;
+            assert_error(
+                decrypt(stripped, &FromHex::from_hex(EPHEMERAL)?, &mnemonic, &aad),
+                "Failed to decrypt data",
+            );
+
+            let mut tagged = vec![0x02];
+            tagged.extend(hex::decode(known_answers::RAW_WRAPPED_KEY)?);
+            assert_error(
+                decrypt(
+                    &tagged,
+                    &FromHex::from_hex(known_answers::RAW_EPHEMERAL)?,
+                    &mnemonic,
+                    &aad,
+                ),
+                "Failed to decrypt data",
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_unknown_version_and_wrong_lengths() -> Result<()> {
+            let mnemonic = mnemonic()?;
+            let ephemeral = <[u8; 32]>::from_hex(EPHEMERAL)?;
+            assert_error(
+                decrypt(&[3; 61], &ephemeral, &mnemonic, b""),
+                "unsupported key-wrap version 3",
+            );
+            for length in [0, 59, 62] {
+                assert_error(
+                    decrypt(&vec![2; length], &ephemeral, &mnemonic, b""),
+                    &format!("invalid key-wrap length {length} (expected 60 or 61 bytes)"),
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_non_contributory_shared_secrets() -> Result<()> {
+            let mnemonic = mnemonic()?;
+            let aad = content_key_aad(TEST_ID);
+            let expected = "non-contributory X25519 shared secret";
+            assert_error(encrypt(&[7; 32], &PublicKey::from([0; 32]), &aad), expected);
+            for wrapped in [known_answers::RAW_WRAPPED_KEY, WRAPPED_KEY] {
+                assert_error(
+                    decrypt(&hex::decode(wrapped)?, &[0; 32], &mnemonic, &aad),
+                    expected,
+                );
+            }
+            Ok(())
+        }
     }
 
     #[test]

@@ -128,16 +128,23 @@ catalog + naming key); no round-trip to the store.
 - **Compression (#5):** zstd ~3 by default, recorded with a **1-byte codec tag**
   so codecs are pluggable (e.g. xz/lzma as a higher-ratio option) and
   incompressible chunks can be stored raw.
-- **Encryption (#4):** `ChaCha20-Poly1305` by default with a **per-chunk random
-  content key**. The **codec tag, cipher tag, and `chunk_id` are bound as
-  associated data**, so a tampering store cannot downgrade the codec/cipher or
-  swap a chunk undetected. A **1-byte cipher tag** allows an **AES-256-GCM**
-  alternative for AES-NI hardware (benchmark ChaCha20 vs AES per platform). The
-  content key is **wrapped to the public key** (the same envelope `Files` uses
-  today); single-use, so a fixed nonce is safe (XChaCha20-Poly1305 optional).
-  The wrap derives its KEK with HKDF binding **`ephemeral_pub ‖ recipient_pub`**
-  into the `info` (sealed-box best practice): it ties the key to that exact
-  ephemeral and recipient — tamper-evident, and collision-free across recipients.
+- **Encryption (#4).** The blob layout is `version ‖ codec ‖ nonce ‖ ciphertext`.
+  Blob version 1 selects ChaCha20-Poly1305 with a random, single-use content
+  key and a random 12-byte nonce. The associated data is
+  `content_id ‖ version ‖ codec`, where today's `content_id` is the whole-file
+  `chunk_id`. Binding these fields prevents a store from swapping a blob or
+  changing its codec undetected. AES-256-GCM would require a new blob version.
+- **Key wrapping.** Content keys and the naming key are wrapped to the backup's
+  X25519 public key. Version 2 derives the 32-byte key-encryption key with
+  HKDF-SHA256 using no salt, the X25519 shared secret as input key material,
+  and `b"backup wrap v2" ‖ ephemeral_pub ‖ recipient_pub` as info. Each public
+  key contributes its 32 raw bytes. Binding both keys ties the wrap to that exact
+  ephemeral key and recipient, preventing confusion across recipients when
+  multi-recipient support is added. The 61-byte wrap is
+  `0x02 ‖ nonce(12) ‖ ciphertext(48)`, including the ChaCha20-Poly1305 tag.
+  Readers recognize legacy wraps by their exact 60-byte length. These begin
+  with the nonce and use only `b"backup wrap"` as HKDF info. Wrapping and
+  unwrapping reject non-contributory X25519 shared secrets before deriving the KEK.
 - **Multiple recipients (planned):** the content key may be wrapped to **several**
   public keys, so a backup can be recovered by more than one keyholder (org
   escrow, a second admin). Cheap in the asymmetric model — one extra wrapped-key
