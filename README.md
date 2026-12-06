@@ -310,7 +310,22 @@ The project uses Rust 2024 and strict lint settings. Warnings, `unwrap()`,
 Diagnostic tracing is disabled by default. Use `RUST_LOG`, for example
 `RUST_LOG=backup=debug cargo run -- run mybackup`, when debugging internals.
 
-## Packaging
+`backup --version` prints the version with the commit it was built from, for
+example `backup 0.1.1 (8ba707eac 2026-11-28)`; `backup -V` prints the version
+alone.
 
-Release workflows build archive artifacts and Linux packages. Package metadata
-for `.deb` and `.rpm` output is defined in `Cargo.toml`.
+## Releasing
+
+A release publishes the exact commit that **Test & Build** passed on `develop`:
+
+```bash
+just bump        # on sandbox: test, bump the version, update Cargo.lock, test, signed commit
+just release     # after CI OK on develop: build, verify and publish, then fast-forward main
+```
+
+The Release workflow builds static Linux binaries (x86_64, aarch64), macOS
+binaries (x86_64, aarch64), `.deb` and `.rpm` packages and the crate, writes
+`SHA256SUMS`, attests the files, publishes the GitHub release and the crate on
+crates.io. Package metadata for `.deb` and `.rpm` output is defined in
+`Cargo.toml`. See [RELEASING.md](RELEASING.md) for the full procedure, recovery
+steps and the repository settings it needs.
