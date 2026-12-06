@@ -28,6 +28,8 @@ Implemented:
   (whole-file blobs)
 - verify stored blobs against the catalog and repair missing copies
   (copy from a healthy destination, or re-seal from the source file)
+- lock a backup while a command changes it (`run`, `verify --repair`, `edit`,
+  `new`), so overlapping runs cannot interleave
 
 Not implemented yet:
 
@@ -95,6 +97,33 @@ are harmless and will be reclaimed by a future `prune`.
 Routine runs read the local `<name>.wkey` cache and need no secret, so they work
 unattended (for example from `cron`). If that cache file is missing, `run`
 prompts for the recovery mnemonic to unlock the backup and rewrites the cache.
+
+**One command at a time.** Every command that changes a backup (`run`,
+`verify --repair`, an `edit` that adds or removes something, `new`) locks it
+while it works (an advisory lock on `~/.backup/<name>.lock`), so two of them can
+never write to the same catalog or mix their work. If you start one while another
+is still at work on the same backup, it changes nothing, asks for nothing, and
+exits at once with status **75**. `run` and `verify --repair` can wait for the
+other command instead:
+
+```bash
+backup run mybackup --wait
+```
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The command succeeded. |
+| `1` | The command failed. |
+| `2` | The command line was not understood. |
+| `75` | Another command is at work on this backup; nothing was changed. |
+
+75 is `EX_TEMPFAIL` ("try again later"), so a `cron` job can tell a run that
+overlapped the previous one from a run that failed. The lock is released when
+the process that holds it exits, however it ends, so a crashed or killed run
+never leaves a backup locked and there is nothing to clean up: leave the
+`.lock` file where it is. Different backups do not block each other, and
+commands that only read (`show`, `view`, `verify` without `--repair`, `edit`
+without changes) do not take the lock.
 
 Runs show scan progress by default, including active hashing workers and the
 SQLite metadata write phase. Use `-q` or `--quiet` to suppress progress and
@@ -196,6 +225,8 @@ fuzzy resolution — use the file ids for a shorter handle.
 Metadata is stored in SQLite under `~/.backup/<name>.db`, with the naming-key
 cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries
 are written to `~/.backup/<name>-skipped_files.log` when needed.
+`~/.backup/<name>.lock` is the file that commands lock while they change the
+backup.
 
 The catalog carries a format number. A catalog in another format is refused with
 a message and left untouched; that includes catalogs made by 0.1.x, which stored

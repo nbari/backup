@@ -1,0 +1,60 @@
+//! The process exit status for a command that failed.
+//!
+//! | Status | Meaning |
+//! |--------|---------|
+//! | 0 | The command succeeded. |
+//! | 1 | The command failed. |
+//! | 2 | The command line could not be parsed (reported by the argument parser). |
+//! | 75 | Another command is at work on the same backup; nothing was changed. |
+//!
+//! 75 is `EX_TEMPFAIL` of `sysexits.h`: a temporary failure, try again later. A
+//! scheduler can tell a run that overlapped the previous one from a run that failed.
+
+use crate::engine::lock::CatalogBusy;
+
+/// The command failed.
+pub const FAILURE: u8 = 1;
+
+/// Another command holds the backup's lock (`EX_TEMPFAIL`).
+pub const BUSY: u8 = 75;
+
+/// The exit status that reports `error`.
+#[must_use]
+pub fn status(error: &anyhow::Error) -> u8 {
+    // Looked for along the whole chain: context added on the way up must not
+    // turn "already running" into a plain failure.
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<CatalogBusy>().is_some())
+    {
+        BUSY
+    } else {
+        FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::lock::CatalogLock;
+    use anyhow::{Result, anyhow};
+
+    #[test]
+    fn a_held_lock_has_its_own_status() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _held = CatalogLock::try_acquire(dir.path(), "t")?;
+
+        let Err(busy) = CatalogLock::try_acquire(dir.path(), "t") else {
+            return Err(anyhow!("the lock was taken although it is held"));
+        };
+        assert_eq!(status(&busy), BUSY);
+        assert_eq!(status(&busy.context("while starting the run")), BUSY);
+
+        Ok(())
+    }
+
+    #[test]
+    fn any_other_error_is_a_failure() {
+        assert_eq!(status(&anyhow!("No backup named \"t\" found")), FAILURE);
+    }
+}

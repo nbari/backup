@@ -68,6 +68,7 @@ zeroize = "1"
 zstd = "0.14.5"
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3.27"
 
 [package.metadata.generate-rpm]

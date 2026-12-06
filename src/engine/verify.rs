@@ -9,18 +9,25 @@
 //!   destination, **re-seal** it from the source file (fresh key → overwrite all
 //!   destinations → update the catalog key). If no copy and no source, it's
 //!   reported as unrecoverable.
+//!
+//! A repair writes to the catalog and the destinations, so it works under the
+//! backup's lock like `run` does; a check alone only reads and needs no lock.
 
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::run::{NamingKey, is_plain_source_file, scan_worker_count},
+    engine::{
+        lock::CatalogLock,
+        run::{NamingKey, is_plain_source_file, scan_worker_count},
+    },
     storage::local::LocalStore,
     utils::{crypto::seal_content, hash::blake3_keyed_bytes},
 };
 use anyhow::{Result, anyhow};
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use x25519_dalek::PublicKey;
 
@@ -35,25 +42,40 @@ pub struct VerifyReport {
     pub unrecoverable: Vec<String>,
 }
 
-/// Verify a backup's destinations, optionally repairing missing blobs.
+/// Verify a backup's destinations, repairing missing blobs when `repair` brings
+/// the backup's lock.
 ///
 /// `naming_key` is required only to repair by re-sealing from source (it verifies
 /// the source still matches the content id); pass `None` for an existence-only check.
 ///
+/// A repair writes, so it is given the lock it works under. Each step that puts
+/// a blob in place holds a share of it until the blob is there, so the lock is
+/// not free while something of the repair still writes, also when the caller
+/// stops waiting for the report.
+///
 /// # Errors
-/// Returns an error if the backup is missing or a destination/catalog op fails.
+/// Returns an error if the backup is missing, the lock is not this backup's, or a
+/// destination/catalog op fails.
 pub async fn verify(
     config_dir: &Path,
     name: &str,
-    repair: bool,
+    repair: Option<CatalogLock>,
     naming_key: Option<NamingKey>,
 ) -> Result<VerifyReport> {
+    // Absolute, as the lock is: a repair works on the backup the lock was taken
+    // for, wherever the working directory goes meanwhile.
+    let config_dir = std::path::absolute(config_dir)?;
     let db_file = config_dir.join(format!("{name}.db"));
     if !db_file.exists() {
         return Err(anyhow!(
             "No backup named \"{name}\" found. Create a new backup first."
         ));
     }
+    if let Some(lock) = &repair {
+        lock.ensure_covers(&config_dir, name)?;
+    }
+    let lock = repair.map(Arc::new);
+    let repair = lock.is_some();
 
     let catalog = SqliteCatalog::open(&db_file)?;
 
@@ -62,7 +84,11 @@ pub async fn verify(
         if dest.starts_with("s3://") {
             tracing::warn!("S3 destination not yet supported, skipping: {dest}");
         } else {
-            stores.push(LocalStore::new(dest));
+            let store = LocalStore::new(dest);
+            stores.push(match &lock {
+                Some(lock) => store.holding(lock.clone()),
+                None => store,
+            });
         }
     }
     if stores.is_empty() {
@@ -88,22 +114,10 @@ pub async fn verify(
     // overlapping them is an order of magnitude faster than awaiting one at a time,
     // especially on networked destinations. Repairs touch only their own blob file
     // and catalog row, so distinct ids never race.
-    let outcomes: Vec<ContentOutcome> = stream::iter(content_ids.iter())
-        .map(|id| {
-            check_content(
-                id,
-                &stores,
-                repair,
-                &catalog,
-                public_key,
-                naming_key.as_ref(),
-                source_by_id.get(id).map_or(&[][..], Vec::as_slice),
-            )
-        })
-        .buffer_unordered(scan_worker_count())
-        .try_collect()
-        .await?;
-
+    //
+    // Every check that was started is waited for, also after one has failed: a
+    // check that is dropped half way leaves its last write to finish on its own,
+    // after the lock is gone. Once one has failed, no further check is started.
     let mut report = VerifyReport {
         destinations: stores.len(),
         content_ids: content_ids.len(),
@@ -112,15 +126,43 @@ pub async fn verify(
         repaired_by_reseal: 0,
         unrecoverable: Vec::new(),
     };
-    for outcome in outcomes {
-        report.missing += outcome.missing;
-        report.repaired_by_copy += outcome.repaired_by_copy;
-        report.repaired_by_reseal += outcome.repaired_by_reseal;
-        if let Some(id) = outcome.unrecoverable {
-            report.unrecoverable.push(id);
+    let mut failure = None;
+    let mut ids = content_ids.iter();
+    let mut checks = FuturesUnordered::new();
+    let worker_count = scan_worker_count();
+    loop {
+        while failure.is_none() && checks.len() < worker_count {
+            let Some(id) = ids.next() else { break };
+            checks.push(check_content(
+                id,
+                &stores,
+                repair,
+                &catalog,
+                public_key,
+                naming_key.as_ref(),
+                source_by_id.get(id).map_or(&[][..], Vec::as_slice),
+            ));
+        }
+        match checks.next().await {
+            Some(Ok(outcome)) => {
+                report.missing += outcome.missing;
+                report.repaired_by_copy += outcome.repaired_by_copy;
+                report.repaired_by_reseal += outcome.repaired_by_reseal;
+                if let Some(id) = outcome.unrecoverable {
+                    report.unrecoverable.push(id);
+                }
+            }
+            // The first failure is the one reported.
+            Some(Err(err)) => {
+                failure.get_or_insert(err);
+            }
+            None => break,
         }
     }
-    // buffer_unordered completes out of order; sort so the report is deterministic.
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    // The checks complete out of order; sort so the report is deterministic.
     report.unrecoverable.sort();
 
     Ok(report)
@@ -338,6 +380,7 @@ mod tests {
             dry_run: false,
             progress: None,
             naming_key: naming_key.clone(),
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
         })
         .await?;
 
@@ -358,6 +401,11 @@ mod tests {
     }
 
     impl Fixture {
+        /// The backup's lock, as a repair is given it.
+        fn lock(&self) -> Result<CatalogLock> {
+            CatalogLock::try_acquire(&self.cfg, "t")
+        }
+
         fn store(&self, i: usize) -> Result<LocalStore> {
             self.dests
                 .get(i)
@@ -393,7 +441,7 @@ mod tests {
         let store = fx.store(0)?;
         store.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", false, None).await?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
 
         assert_eq!(report.missing, 1);
         assert_eq!(report.repaired_by_copy, 0);
@@ -425,6 +473,7 @@ mod tests {
             dry_run: false,
             progress: None,
             naming_key: fx.naming_key.clone(),
+            lock: fx.lock()?,
         })
         .await?;
 
@@ -432,7 +481,7 @@ mod tests {
         let store = fx.store(0)?;
         store.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
 
         assert_eq!(report.missing, 1);
         assert_eq!(report.repaired_by_reseal, 1);
@@ -446,6 +495,122 @@ mod tests {
         Ok(())
     }
 
+    /// A check only reads: it goes through while another command holds the lock.
+    #[tokio::test]
+    async fn a_check_does_not_need_the_lock() -> Result<()> {
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        fx.store(0)?.remove(&id).await?;
+
+        let _held = fx.lock()?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
+        assert_eq!(report.missing, 1);
+        assert!(!fx.store(0)?.exists(&id).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repair_under_another_backups_lock_is_refused() -> Result<()> {
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        fx.store(0)?.remove(&id).await?;
+
+        let other = CatalogLock::try_acquire(&fx.cfg, "other")?;
+        let Err(err) = verify(&fx.cfg, "t", Some(other), Some(fx.naming_key.clone())).await else {
+            return Err(anyhow!("a repair ran under the lock of another backup"));
+        };
+        assert!(err.to_string().contains("not the lock of backup"), "{err}");
+        assert!(!fx.store(0)?.exists(&id).await?);
+
+        Ok(())
+    }
+
+    /// Removes the pipe when the test ends: a repair that gets to it only then
+    /// finds nothing to open, instead of waiting for a writer that never comes.
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    /// The lock stays held for as long as the repair works.
+    #[tokio::test]
+    async fn a_repair_keeps_the_lock_while_it_works() -> Result<()> {
+        use crate::engine::lock::CatalogBusy;
+        use std::{
+            io::Write,
+            os::unix::fs::OpenOptionsExt,
+            process::Command,
+            time::{Duration, Instant},
+        };
+
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let broken = fx.store(0)?;
+        let healthy = fx.store(1)?;
+        let blob = healthy.get(&id).await?;
+        broken.remove(&id).await?;
+
+        // The healthy copy becomes a pipe: the repair that opens it to read the
+        // copy waits there until somebody writes.
+        let shard_a = id.get(0..2).ok_or_else(|| anyhow!("short id"))?;
+        let shard_b = id.get(2..4).ok_or_else(|| anyhow!("short id"))?;
+        let pipe = fx
+            .dests
+            .get(1)
+            .ok_or_else(|| anyhow!("no destination 1"))?
+            .join(shard_a)
+            .join(shard_b)
+            .join(&id);
+        fs::remove_file(&pipe)?;
+        assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
+        let _remove = RemoveOnDrop(pipe.clone());
+
+        let (cfg, naming_key, lock) = (fx.cfg.clone(), fx.naming_key.clone(), fx.lock()?);
+        let repair =
+            tokio::spawn(async move { verify(&cfg, "t", Some(lock), Some(naming_key)).await });
+
+        // A writer that does not wait can open the pipe only once a reader has:
+        // when this succeeds, the repair is there, in the middle of its work.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut writer = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe)
+            {
+                Ok(writer) => break writer,
+                Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(err) => return Err(err.into()),
+            }
+            if Instant::now() > deadline {
+                return Err(anyhow!("the repair never read the healthy copy"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        // Nobody else gets the lock meanwhile, and nothing is repaired yet.
+        assert!(!repair.is_finished());
+        assert!(
+            fx.lock()
+                .is_err_and(|err| err.downcast_ref::<CatalogBusy>().is_some())
+        );
+        assert!(!broken.exists(&id).await?);
+
+        // Let the read finish: the repair writes the copy and lets go.
+        writer.write_all(&blob)?;
+        drop(writer);
+        let report = tokio::time::timeout(Duration::from_secs(30), repair).await???;
+        assert_eq!(report.repaired_by_copy, 1);
+        assert_eq!(broken.get(&id).await?, blob);
+        fx.lock()?;
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repair_copies_from_healthy_destination() -> Result<()> {
         let fx = setup(2).await?;
@@ -454,7 +619,7 @@ mod tests {
         let healthy = fx.store(1)?;
         broken.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
 
         assert_eq!(report.missing, 1);
         assert_eq!(report.repaired_by_copy, 1);
@@ -481,7 +646,7 @@ mod tests {
             LocalStore::new(dest).remove(&id).await?;
         }
 
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
 
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 1);
@@ -506,7 +671,7 @@ mod tests {
         fx.store(0)?.remove(&id).await?;
         fs::remove_file(fx.src.join("a.txt"))?;
 
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
 
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 0);
@@ -529,7 +694,7 @@ mod tests {
         fs::remove_file(fx.src.join("a.txt"))?;
         std::os::unix::fs::symlink(&outside, fx.src.join("a.txt"))?;
 
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
 
         assert_eq!(report.repaired_by_reseal, 0);
         assert_eq!(report.unrecoverable, vec![id]);
@@ -540,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn verify_passes_when_all_blobs_present() -> Result<()> {
         let fx = setup(2).await?;
-        let report = verify(&fx.cfg, "t", false, None).await?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!(report.missing, 0);
         assert_eq!(report.content_ids, 1);
         assert_eq!(report.destinations, 2);
@@ -561,7 +726,7 @@ mod tests {
             .ok_or_else(|| anyhow!("no key before"))?;
 
         fx.store(0)?.remove(&id).await?;
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
         assert_eq!(report.repaired_by_reseal, 1);
 
         let after = catalog
@@ -586,7 +751,7 @@ mod tests {
         fx.store(0)?.remove(&id).await?;
         fs::remove_file(fx.src.join("dup1.txt"))?;
 
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
         assert_eq!(report.content_ids, 1);
         assert_eq!(report.repaired_by_reseal, 1);
         assert_eq!(report.unrecoverable, Vec::<String>::new());
@@ -601,7 +766,7 @@ mod tests {
         let gone = blake3_keyed_bytes(b"alpha", &fx.naming_key);
         fx.store(0)?.remove(&gone).await?;
 
-        let report = verify(&fx.cfg, "t", false, None).await?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!(report.content_ids, 2);
         assert_eq!(report.missing, 1);
         Ok(())
@@ -612,7 +777,7 @@ mod tests {
     #[tokio::test]
     async fn s3_destinations_are_skipped() -> Result<()> {
         let fx = build(&[("a.txt", b"hello world")], 1, true).await?;
-        let report = verify(&fx.cfg, "t", false, None).await?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!(
             report.destinations, 1,
             "only the filesystem dest is checked"
@@ -631,7 +796,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         fx.store(0)?.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", true, None).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), None).await?;
         assert_eq!(report.repaired_by_reseal, 0);
         assert_eq!(report.unrecoverable, vec![id]);
         Ok(())
@@ -669,7 +834,7 @@ mod tests {
             }
         }
 
-        let report = verify(&fx.cfg, "t", false, None).await?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!(report.content_ids, 12);
         assert_eq!(report.missing, removed);
         Ok(())
@@ -689,7 +854,7 @@ mod tests {
             fs::remove_file(entry?.path())?;
         }
 
-        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
         assert_eq!(report.repaired_by_reseal, 0);
 
         ids.sort();

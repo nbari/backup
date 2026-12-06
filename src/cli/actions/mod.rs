@@ -6,7 +6,40 @@ pub mod show;
 pub mod verify;
 pub mod view;
 
-use std::{ffi::OsString, path::PathBuf};
+use crate::{cli::globals::GlobalArgs, engine::lock::CatalogLock};
+use anyhow::Result;
+use std::{ffi::OsString, io::Write, path::PathBuf};
+
+/// Take the lock of backup `name` for a command that writes to it.
+///
+/// Called before the command does anything else, so one that finds another
+/// command at work on the backup fails without having asked for anything or
+/// changed anything. With `wait` it waits instead, and says so once on standard
+/// error (unless `-q`), where the line is seen whether or not output is a terminal.
+///
+/// # Errors
+/// Returns an error if the backup does not exist or the lock cannot be taken;
+/// [`CatalogBusy`](crate::engine::lock::CatalogBusy) if it is held and `wait` is
+/// not set.
+pub(crate) async fn lock_backup(
+    globals: &GlobalArgs,
+    name: &str,
+    wait: bool,
+) -> Result<CatalogLock> {
+    CatalogLock::acquire(&globals.home, name, wait, |busy| {
+        if !globals.quiet {
+            let holder = busy
+                .holder()
+                .map_or_else(String::new, |holder| format!(" (process {holder})"));
+            // A notice: the wait goes on whether or not it can be written.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Waiting for another backup command to finish with \"{name}\"{holder}..."
+            );
+        }
+    })
+    .await
+}
 
 #[derive(Debug)]
 pub enum Action {
@@ -23,6 +56,8 @@ pub enum Action {
         gitignore: bool,
         no_ignore: bool,
         dry_run: bool,
+        /// Wait for another command that is changing the backup instead of failing.
+        wait: bool,
     },
     View {
         name: String,
@@ -48,5 +83,7 @@ pub enum Action {
     Verify {
         name: String,
         repair: bool,
+        /// Wait for another command that is changing the backup instead of failing.
+        wait: bool,
     },
 }

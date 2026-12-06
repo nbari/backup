@@ -1,5 +1,6 @@
 use crate::{
     db::sqlite::{ScannedFile, SealedKeys, SqliteCatalog},
+    engine::lock::CatalogLock,
     storage::local::LocalStore,
     utils::{
         crypto::seal_content,
@@ -14,7 +15,10 @@ use std::{
     cmp,
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{
     fs::{OpenOptions, remove_file, write},
@@ -88,7 +92,16 @@ pub struct RunBackupRequest {
     pub dry_run: bool,
     pub progress: Option<ProgressCallback>,
     pub naming_key: NamingKey,
+    /// The backup's lock, taken by the caller before anything else is done for
+    /// the run (the command line takes it before it asks for the mnemonic). The
+    /// run keeps it until its last write is done.
+    pub lock: CatalogLock,
 }
+
+/// A share of the backup's lock. Whatever writes for a run owns one until it is
+/// done, so the lock outlives the run for exactly as long as something of it
+/// still writes.
+type LockShare = Arc<CatalogLock>;
 
 pub struct RunBackupResult {
     pub version: i64,
@@ -111,8 +124,35 @@ struct UploadOutcome {
 
 type ScanTask = tokio::task::JoinHandle<Result<Option<ScannedFile>>>;
 
+/// The tasks one phase of a run has started.
+type Tasks<T> = FuturesUnordered<tokio::task::JoinHandle<T>>;
+
+/// The hashing tasks of the scan: each returns the file it scanned, unless it
+/// was skipped.
+type ScanTasks = Tasks<Result<Option<ScannedFile>>>;
+
+/// The tasks of the upload phase: each returns its content id, and the wrapped
+/// key unless the content was skipped.
+type UploadTasks = Tasks<Result<(String, Option<WrappedKey>)>>;
+
+/// Set when a run is on its way out with an error: tasks that have not begun
+/// their work give it up.
+type Stop = Arc<AtomicBool>;
+
+/// A wrapped content key and the ephemeral public key it was wrapped with.
+type WrappedKey = (Vec<u8>, [u8; 32]);
+
+/// Wait for every task of a phase that failed, so none of them is still reading
+/// sources or writing to a destination or the skipped-files log once the run has
+/// returned. A task that is dropped instead keeps running, and keeps its share of
+/// the lock: the backup would stay locked for a while after the run had failed.
+/// Their results no longer matter: the run already has its error.
+async fn settle<T>(stop: &Stop, tasks: &mut Tasks<T>) {
+    stop.store(true, Ordering::Relaxed);
+    while tasks.next().await.is_some() {}
+}
+
 struct QueuedScan {
-    tasks: FuturesUnordered<ScanTask>,
     queued_files: usize,
     /// Entries that could not be read. Their state is unknown, so the run must
     /// not record anything as deleted.
@@ -130,11 +170,31 @@ struct ScanResults {
 
 /// Run a backup metadata scan.
 ///
+/// The run works under the backup's lock, which the request brings, a dry run
+/// included: it starts the skipped-files log anew like any other run. Everything
+/// that writes for the run holds a share of the lock until it is done: the tasks
+/// that hash and store, the thread that commits the metadata, and each step that
+/// puts a blob in place. The lock is therefore never free while something of this
+/// run still writes to the catalog or puts a blob in place, whatever becomes of
+/// the run itself: an error (the run also waits for its tasks before it returns
+/// one), a caller that stops waiting for the result, or a runtime that is shut
+/// down. The skipped-files log is a diagnostics file and is not part of this: a
+/// write to it that was already handed to a thread when the run was abandoned
+/// still goes through.
+///
 /// # Errors
-/// Returns an error if the configured backup cannot be scanned or the metadata database cannot be
-/// updated.
+/// Returns an error if the lock is not this backup's, if the configured backup
+/// cannot be scanned or the metadata database cannot be updated.
 #[instrument(skip(request))]
-pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
+pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
+    // Absolute from here on, as the lock is: the run works on the backup the lock
+    // was taken for, wherever the working directory goes meanwhile.
+    request.config_dir = std::path::absolute(&request.config_dir)?;
+    request
+        .lock
+        .ensure_covers(&request.config_dir, &request.name)?;
+    let lock: LockShare = Arc::new(request.lock);
+
     let skipped_files_log = request
         .config_dir
         .join(format!("{}-skipped_files.log", request.name));
@@ -164,28 +224,32 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
 
     debug!("Public Key: {:?}", hex::encode(public_key));
 
-    let queued_scan = queue_scan_tasks(
-        &catalog.configured_directories()?,
-        &catalog.configured_files()?,
-        request.ignore_rules,
-        request.progress.clone(),
-        &skipped_files_log,
-        &request.naming_key,
-    )
-    .await?;
+    let stop = Stop::default();
+    let directories = catalog.configured_directories()?;
+    let files = catalog.configured_files()?;
 
-    if let Some(progress) = &request.progress {
-        progress(RunProgress::FilesDiscovered(queued_scan.queued_files));
-    }
-    let reported_entries = queued_scan.reported_entries;
-
-    let scan_results = collect_scan_results(
-        queued_scan.tasks,
-        request.progress.as_ref(),
-        &skipped_files_log,
-        queued_scan.skipped_entries,
+    let mut scan_tasks = Tasks::new();
+    let scanned = scan_sources(
+        &mut scan_tasks,
+        ScanCtx {
+            directories: &directories,
+            files: &files,
+            ignore_rules: request.ignore_rules,
+            progress: request.progress.as_ref(),
+            skipped_files_log: &skipped_files_log,
+            naming_key: &request.naming_key,
+            stop: &stop,
+            lock: &lock,
+        },
     )
-    .await?;
+    .await;
+    let (scan_results, reported_entries) = match scanned {
+        Ok(scanned) => scanned,
+        Err(err) => {
+            settle(&stop, &mut scan_tasks).await;
+            return Err(err);
+        }
+    };
     let mut skipped_entries = scan_results.skipped_entries;
     let scanned_file_count = scan_results.files.len();
 
@@ -202,6 +266,8 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
             scan_skipped: skipped_entries,
             skipped_files_log: &skipped_files_log,
             progress: request.progress.as_ref(),
+            stop: &stop,
+            lock: &lock,
         })
         .await?;
         stored_blobs = sb;
@@ -227,6 +293,39 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
     })
 }
 
+/// Inputs to [`scan_sources`].
+struct ScanCtx<'a> {
+    directories: &'a [PathBuf],
+    files: &'a [PathBuf],
+    ignore_rules: IgnoreRules,
+    progress: Option<&'a ProgressCallback>,
+    skipped_files_log: &'a Path,
+    naming_key: &'a NamingKey,
+    stop: &'a Stop,
+    lock: &'a LockShare,
+}
+
+/// Hash every source file, with the tasks kept in `tasks`: when this fails, the
+/// caller waits for the ones still at work (see [`settle`]). Returns the scan
+/// results and the number of entries that are only reported.
+async fn scan_sources(tasks: &mut ScanTasks, ctx: ScanCtx<'_>) -> Result<(ScanResults, usize)> {
+    let queued_scan = queue_scan_tasks(tasks, &ctx).await?;
+
+    if let Some(progress) = ctx.progress {
+        progress(RunProgress::FilesDiscovered(queued_scan.queued_files));
+    }
+
+    let scan_results = collect_scan_results(
+        tasks,
+        ctx.progress,
+        ctx.skipped_files_log,
+        queued_scan.skipped_entries,
+    )
+    .await?;
+
+    Ok((scan_results, queued_scan.reported_entries))
+}
+
 /// Inputs to [`store_and_record`].
 struct UploadCtx<'a> {
     catalog: &'a SqliteCatalog,
@@ -237,6 +336,8 @@ struct UploadCtx<'a> {
     scan_skipped: usize,
     skipped_files_log: &'a Path,
     progress: Option<&'a ProgressCallback>,
+    stop: &'a Stop,
+    lock: &'a LockShare,
 }
 
 /// Seal + store new content to all destinations, then record the scan metadata.
@@ -245,12 +346,13 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<(usize, usize, usize)> {
     let UploadCtx {
         catalog,
         public_key,
-        naming_key,
         files,
         version,
         scan_skipped,
-        skipped_files_log,
         progress,
+        stop,
+        lock,
+        ..
     } = ctx;
 
     // Build a store per usable (filesystem) destination; S3 is not wired yet.
@@ -259,7 +361,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<(usize, usize, usize)> {
         if dest.starts_with("s3://") {
             warn!("S3 destination not yet supported, skipping: {dest}");
         } else {
-            stores.push(LocalStore::new(dest));
+            stores.push(LocalStore::new(dest).holding(lock.clone()));
         }
     }
     let destination_count = stores.len();
@@ -273,16 +375,15 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<(usize, usize, usize)> {
             skipped: 0,
         }
     } else {
-        upload_new_content(
-            catalog,
-            &stores,
-            public_key,
-            naming_key,
-            files,
-            skipped_files_log,
-            progress,
-        )
-        .await?
+        let mut upload_tasks = Tasks::new();
+        let uploaded = upload_new_content(&mut upload_tasks, &ctx, &stores).await;
+        match uploaded {
+            Ok(upload) => upload,
+            Err(err) => {
+                settle(stop, &mut upload_tasks).await;
+                return Err(err);
+            }
+        }
     };
     let stored_blobs = upload.stored_blobs;
     let upload_skipped = upload.skipped;
@@ -296,7 +397,11 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<(usize, usize, usize)> {
     let sealed = upload.sealed;
     let storable = upload.storable;
     let close_missing = scan_skipped == 0 && upload_skipped == 0;
+    let lock = lock.clone();
     tokio::task::spawn_blocking(move || {
+        // The transaction goes through on this thread even when the run is no
+        // longer there to wait for it.
+        let _lock = lock;
         let progress_callback = progress.as_ref().map(|progress| -> Box<dyn Fn(usize)> {
             let progress = progress.clone();
             Box::new(move |written| progress(RunProgress::MetadataFilesWritten(written)))
@@ -320,15 +425,26 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<(usize, usize, usize)> {
 /// destinations, in parallel with a bounded worker pool (same bound as scanning,
 /// so memory/CPU stay in check). Returns the wrapped keys to record and the files
 /// safe to record (those whose content didn't change since the scan).
+///
+/// The tasks are kept in `tasks`: when this fails, the caller waits for the ones
+/// still at work (see [`settle`]).
 async fn upload_new_content(
-    catalog: &SqliteCatalog,
+    tasks: &mut UploadTasks,
+    ctx: &UploadCtx<'_>,
     stores: &[LocalStore],
-    public_key: PublicKey,
-    naming_key: &NamingKey,
-    files: &[ScannedFile],
-    skipped_files_log: &Path,
-    progress: Option<&ProgressCallback>,
 ) -> Result<UploadOutcome> {
+    let UploadCtx {
+        catalog,
+        public_key,
+        naming_key,
+        files,
+        skipped_files_log,
+        progress,
+        stop,
+        lock,
+        ..
+    } = *ctx;
+
     // Distinct content ids not yet stored, with a source path to read. Load the
     // set of already-stored ids in one query rather than a blocking catalog hit
     // per scanned file (which would stall the async runtime on large backups).
@@ -350,7 +466,6 @@ async fn upload_new_content(
     let available_workers = new_worker_pool(worker_count);
     let stores = Arc::new(stores.to_vec());
 
-    let tasks = FuturesUnordered::new();
     for (hash, path) in new_content {
         let semaphore = semaphore.clone();
         let available_workers = available_workers.clone();
@@ -358,9 +473,15 @@ async fn upload_new_content(
         let naming_key = naming_key.clone();
         let log = skipped_files_log.to_path_buf();
         let progress = progress.cloned();
+        let stop = stop.clone();
+        let lock = lock.clone();
 
         tasks.push(tokio::spawn(async move {
+            let _lock = lock;
             let _permit = semaphore.acquire_owned().await?;
+            if stop.load(Ordering::Relaxed) {
+                return Err(anyhow!("The run stopped before this content was stored"));
+            }
             // `worker` releases its id to the pool on drop (incl. on panic/error).
             let worker = acquire_worker_id(&available_workers)?;
             if let Some(progress) = &progress {
@@ -382,7 +503,6 @@ async fn upload_new_content(
 
     let mut sealed = SealedKeys::new();
     let mut skipped_hashes = HashSet::new();
-    let mut tasks = tasks;
     while let Some(joined) = tasks.next().await {
         let (hash, wrapped) = joined??;
         match wrapped {
@@ -422,7 +542,7 @@ async fn seal_one(
     hash: &str,
     path: &Path,
     skipped_files_log: &Path,
-) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+) -> Result<Option<WrappedKey>> {
     // Same check as before hashing: never read through a path that has become a
     // symlink since the scan.
     if !is_regular_file(path).await {
@@ -478,6 +598,8 @@ struct ScanSpawner {
     skipped_files_log: PathBuf,
     progress: Option<ProgressCallback>,
     naming_key: NamingKey,
+    stop: Stop,
+    lock: LockShare,
 }
 
 impl ScanSpawner {
@@ -487,9 +609,16 @@ impl ScanSpawner {
         let progress = self.progress.clone();
         let available_workers = self.available_workers.clone();
         let naming_key = self.naming_key.clone();
+        let stop = self.stop.clone();
+        let lock = self.lock.clone();
 
         tokio::spawn(async move {
+            // It appends to the skipped-files log.
+            let _lock = lock;
             let _permit = semaphore.acquire_owned().await?;
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             // `worker` releases its id on drop (incl. on panic/error).
             let worker = acquire_worker_id(&available_workers)?;
             process_file(file_path, log_file, progress, worker.id(), &naming_key).await
@@ -502,24 +631,25 @@ impl ScanSpawner {
 ///
 /// Ignore rules apply to the directory walks only: a configured file is an
 /// explicit choice and is always scanned.
-async fn queue_scan_tasks(
-    directories: &[PathBuf],
-    files: &[PathBuf],
-    ignore_rules: IgnoreRules,
-    progress: Option<ProgressCallback>,
-    skipped_files_log: &Path,
-    naming_key: &NamingKey,
-) -> Result<QueuedScan> {
+async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<QueuedScan> {
+    let ScanCtx {
+        directories,
+        files,
+        ignore_rules,
+        skipped_files_log,
+        ..
+    } = *ctx;
     let worker_count = scan_worker_count();
     let spawner = ScanSpawner {
         semaphore: Arc::new(Semaphore::new(worker_count)),
         available_workers: new_worker_pool(worker_count),
         skipped_files_log: skipped_files_log.to_path_buf(),
-        progress,
-        naming_key: naming_key.clone(),
+        progress: ctx.progress.cloned(),
+        naming_key: ctx.naming_key.clone(),
+        stop: ctx.stop.clone(),
+        lock: ctx.lock.clone(),
     };
     let mut queued = QueuedScan {
-        tasks: FuturesUnordered::new(),
         queued_files: 0,
         skipped_entries: 0,
         reported_entries: 0,
@@ -548,7 +678,7 @@ async fn queue_scan_tasks(
                     pending_files.remove(file_path.as_path());
                     if file_path.exists() {
                         queued.queued_files += 1;
-                        queued.tasks.push(spawner.spawn(file_path));
+                        tasks.push(spawner.spawn(file_path));
                     } else {
                         log_skipped_entry(
                             skipped_files_log,
@@ -577,7 +707,7 @@ async fn queue_scan_tasks(
         match configured_file_state(file).await {
             ConfiguredFile::Regular => {
                 queued.queued_files += 1;
-                queued.tasks.push(spawner.spawn(file.clone()));
+                tasks.push(spawner.spawn(file.clone()));
             }
             ConfiguredFile::Deleted => {
                 let message = format!("Missing configured file: {}", escaped_path(file));
@@ -812,7 +942,7 @@ fn acquire_worker_id(pool: &WorkerPool) -> Result<WorkerId> {
 }
 
 async fn collect_scan_results(
-    mut tasks: FuturesUnordered<ScanTask>,
+    tasks: &mut ScanTasks,
     progress: Option<&ProgressCallback>,
     skipped_files_log: &Path,
     initial_skipped_entries: usize,
@@ -1035,6 +1165,31 @@ mod tests {
     use std::{collections::BTreeMap, fs};
     use x25519_dalek::{PublicKey, StaticSecret};
 
+    /// Queue the scan of `directories` and `files` the way a run does.
+    async fn queue(
+        tasks: &mut ScanTasks,
+        directories: &[PathBuf],
+        files: &[PathBuf],
+        ignore_rules: IgnoreRules,
+        log: &Path,
+        naming_key: &NamingKey,
+    ) -> Result<QueuedScan> {
+        let ctx = ScanCtx {
+            directories,
+            files,
+            ignore_rules,
+            progress: None,
+            skipped_files_log: log,
+            naming_key,
+            stop: &Stop::default(),
+            lock: &Arc::new(CatalogLock::try_acquire(
+                log.parent().context("no directory for the log")?,
+                "queue",
+            )?),
+        };
+        queue_scan_tasks(tasks, &ctx).await
+    }
+
     struct ExpectedVersion {
         version: i64,
         label: &'static str,
@@ -1164,6 +1319,7 @@ mod tests {
             config_dir: config_dir.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            lock: CatalogLock::try_acquire(config_dir, name)?,
             progress: None,
             naming_key: naming_key.clone(),
         })
@@ -1711,6 +1867,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key: naming_key.clone(),
         })
@@ -1745,6 +1902,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key,
         })
@@ -1795,6 +1953,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key,
         })
@@ -1827,6 +1986,7 @@ mod tests {
         configured_file: PathBuf,
         dest: PathBuf,
         naming_key: NamingKey,
+        mnemonic: Mnemonic,
     }
 
     impl FileBackup {
@@ -1848,13 +2008,15 @@ mod tests {
             fs::write(src.join("a.txt"), b"in the directory")?;
             fs::write(&configured_file, b"only by file")?;
 
-            create(CreateBackupRequest {
+            let created = create(CreateBackupRequest {
                 name: "t".to_string(),
                 config_dir: cfg.clone(),
                 directories: vec![src.clone()],
                 files: vec![configured_file.clone()],
                 destinations: vec![dest.to_string_lossy().into_owned()],
             })?;
+            let mnemonic =
+                Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
             let naming_key: NamingKey =
                 Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
 
@@ -1865,6 +2027,7 @@ mod tests {
                 configured_file,
                 dest,
                 naming_key,
+                mnemonic,
             })
         }
 
@@ -1874,6 +2037,7 @@ mod tests {
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
+                lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress: None,
                 naming_key: self.naming_key.clone(),
             })
@@ -1934,6 +2098,167 @@ mod tests {
             ]
         );
         assert!(LocalStore::new(&backup.dest).exists(&id).await?);
+
+        Ok(())
+    }
+
+    /// The lock stays held for as long as the run works, also when the caller has
+    /// stopped waiting for it: the run goes on to its end and only then lets go.
+    #[tokio::test]
+    async fn a_run_keeps_the_lock_until_its_last_write() -> Result<()> {
+        use crate::engine::lock::CatalogBusy;
+        use std::{sync::mpsc, time::Duration};
+
+        let backup = FileBackup::new()?;
+        let lock = || CatalogLock::try_acquire(&backup.cfg, "t");
+        let busy = |result: Result<CatalogLock>| {
+            result.is_err_and(|err| err.downcast_ref::<CatalogBusy>().is_some())
+        };
+
+        // The run stops inside its metadata transaction until it is let go on.
+        // That callback is made on a thread of its own, not on the runtime's.
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (go_on_tx, go_on_rx) = mpsc::channel::<()>();
+        let go_on_rx = Mutex::new(go_on_rx);
+        let progress: ProgressCallback = Arc::new(move |event| {
+            if matches!(event, RunProgress::MetadataFilesWritten(_)) {
+                let _ = reached_tx.send(());
+                let _ = go_on_rx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv();
+            }
+        });
+        let running = tokio::spawn(run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: backup.cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            progress: Some(progress),
+            naming_key: backup.naming_key.clone(),
+            lock: lock()?,
+        }));
+
+        tokio::time::timeout(Duration::from_secs(30), reached_rx.recv()).await?;
+        assert!(busy(lock()));
+
+        // Nobody waits for the result any more; the run still holds the lock and
+        // has not completed its version.
+        running.abort();
+        assert!(running.await.is_err_and(|err| err.is_cancelled()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(busy(lock()));
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        assert_eq!(catalog.latest_version()?, None);
+
+        // Let it finish: the version is completed, and then the lock is free.
+        go_on_tx.send(())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while busy(lock()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the lock is still held"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(catalog.latest_version()?, Some(1));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_under_another_backups_lock_is_refused() -> Result<()> {
+        let backup = FileBackup::new()?;
+
+        let refused = run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: backup.cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            progress: None,
+            naming_key: backup.naming_key.clone(),
+            lock: CatalogLock::try_acquire(&backup.cfg, "other")?,
+        })
+        .await;
+        let Err(err) = refused else {
+            return Err(anyhow!("a run went ahead under the lock of another backup"));
+        };
+        assert!(err.to_string().contains("not the lock of backup"), "{err}");
+        assert!(!backup.is_stored(b"in the directory").await?);
+
+        Ok(())
+    }
+
+    /// Every regular file below `dir`, with its length.
+    fn files_below(dir: &Path) -> Result<BTreeMap<PathBuf, u64>> {
+        let mut found = BTreeMap::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    pending.push(entry.path());
+                } else {
+                    found.insert(entry.path(), entry.metadata()?.len());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// A run that fails while it stores waits for the workers it started: once it
+    /// has returned, and its lock is free, nothing of it writes to the destination
+    /// any more, so it cannot overwrite what the next run stores.
+    #[tokio::test]
+    async fn a_failed_run_leaves_no_worker_behind() -> Result<()> {
+        use crate::utils::crypto::open_content;
+        use std::time::Duration;
+
+        let backup = FileBackup::new()?;
+        let mnemonic = backup.mnemonic.clone();
+        let mut contents = Vec::new();
+        for index in 0..200 {
+            let content = format!("content {index}").into_bytes();
+            fs::write(backup.src.join(format!("f{index}.txt")), &content)?;
+            contents.push(content);
+        }
+
+        // One content cannot be stored: a file is where its directory has to be.
+        let blocked = blake3_keyed_bytes(b"content 0", &backup.naming_key);
+        let shard = backup
+            .dest
+            .join(blocked.get(0..2).ok_or_else(|| anyhow!("short id"))?);
+        fs::create_dir_all(&backup.dest)?;
+        fs::write(&shard, "in the way")?;
+
+        assert!(backup.run().await.is_err());
+        // The lock is free, and nothing is still being written.
+        let lock = CatalogLock::try_acquire(&backup.cfg, "t")?;
+        let stored = files_below(&backup.dest)?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(files_below(&backup.dest)?, stored);
+        drop(lock);
+
+        // With the obstacle gone the next run stores everything, and every blob
+        // opens with the key the catalog holds for it.
+        fs::remove_file(&shard)?;
+        let result = backup.run().await?;
+        assert_eq!(result.skipped_entries, 0);
+
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        let store = LocalStore::new(&backup.dest);
+        for content in &contents {
+            let id = blake3_keyed_bytes(content, &backup.naming_key);
+            let (wrapped, eph) = catalog
+                .wrapped_content_key(&id)?
+                .ok_or_else(|| anyhow!("no wrapped key for content"))?;
+            let key: [u8; 32] = decrypt(&wrapped, &eph, &mnemonic, &content_key_aad(&id))?
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("bad key length"))?;
+            let blob = store.get(&id).await?;
+            assert_eq!(open_content(&blob, &id, &key)?.as_slice(), content);
+        }
 
         Ok(())
     }
@@ -2247,12 +2572,13 @@ mod tests {
             // Relative: whatever it names depends on the working directory.
             (PathBuf::from("."), "now resolves to"),
         ];
+        let mut tasks = ScanTasks::new();
         for (directory, expected) in rejected {
-            let error = queue_scan_tasks(
+            let error = queue(
+                &mut tasks,
                 std::slice::from_ref(&directory),
                 &[],
                 IgnoreRules::none(),
-                None,
                 &log,
                 &naming_key,
             )
@@ -2268,17 +2594,17 @@ mod tests {
         // Nothing was scanned or reported for any of them.
         assert!(!log.exists());
 
-        let queued = queue_scan_tasks(
+        let queued = queue(
+            &mut tasks,
             std::slice::from_ref(&real),
             &[],
             IgnoreRules::none(),
-            None,
             &log,
             &naming_key,
         )
         .await?;
         assert_eq!(queued.queued_files, 1);
-        collect_scan_results(queued.tasks, None, &log, 0).await?;
+        collect_scan_results(&mut tasks, None, &log, 0).await?;
 
         Ok(())
     }
@@ -2587,11 +2913,12 @@ mod tests {
             below_a_file.clone(),
             relative.clone(),
         ];
-        let queued = queue_scan_tasks(
+        let mut tasks = ScanTasks::new();
+        let queued = queue(
+            &mut tasks,
             std::slice::from_ref(&src),
             &files,
             IgnoreRules::backupignore_only(),
-            None,
             &log,
             &naming_key,
         )
@@ -2601,7 +2928,7 @@ mod tests {
         assert_eq!(queued.skipped_entries, 3);
         assert_eq!(queued.reported_entries, 1);
 
-        let scanned = collect_scan_results(queued.tasks, None, &log, 0).await?;
+        let scanned = collect_scan_results(&mut tasks, None, &log, 0).await?;
         let mut paths: Vec<PathBuf> = scanned.files.into_iter().map(|file| file.path).collect();
         paths.sort();
         assert_eq!(

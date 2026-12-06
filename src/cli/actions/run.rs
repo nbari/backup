@@ -1,5 +1,8 @@
 use crate::{
-    cli::{actions::Action, globals::GlobalArgs},
+    cli::{
+        actions::{Action, lock_backup},
+        globals::GlobalArgs,
+    },
     db::sqlite::SqliteCatalog,
     engine::{
         run::{
@@ -209,6 +212,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         gitignore,
         no_ignore,
         dry_run,
+        wait,
     } = action
     {
         let ignore_rules = if no_ignore {
@@ -219,6 +223,10 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                 gitignore,
             }
         };
+
+        // Before anything else, the mnemonic prompt included: a run that finds
+        // another one at work says so and changes nothing.
+        let lock = lock_backup(&globals, &name, wait).await?;
 
         // Resolve the naming key before rendering progress, since unlocking may
         // prompt for the mnemonic interactively.
@@ -235,6 +243,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             dry_run,
             progress: progress_callback,
             naming_key,
+            lock,
         })
         .await?;
 
@@ -281,4 +290,105 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cli::exit,
+        engine::{
+            create::{CreateBackupRequest, create},
+            lock::CatalogLock,
+            testing::TempRoot,
+        },
+    };
+    use std::fs;
+
+    fn run_action(wait: bool) -> Action {
+        Action::Run {
+            name: "t".to_string(),
+            gitignore: false,
+            no_ignore: false,
+            dry_run: false,
+            wait,
+        }
+    }
+
+    /// A second `run` fails while another command holds the lock: with the status
+    /// for "already running", before the mnemonic is asked for, and without
+    /// changing anything.
+    #[tokio::test]
+    async fn a_second_run_fails_while_the_first_holds_the_lock() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("a.txt"), b"hello")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![dest.to_string_lossy().into_owned()],
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+
+        // Without the key cache a run has to ask for the mnemonic, which fails
+        // here: the test has no terminal. A run that is refused never gets there.
+        let cache = wkey::wkey_path(&cfg, "t");
+        let cached_key = fs::read(&cache)?;
+        fs::remove_file(&cache)?;
+
+        let held = CatalogLock::try_acquire(&cfg, "t")?;
+        let Err(err) = handle(run_action(false), globals.clone()).await else {
+            return Err(anyhow!("a run started although the backup is locked"));
+        };
+        assert_eq!(exit::status(&err), exit::BUSY, "{err:#}");
+        assert!(!cache.exists());
+        assert!(!dest.exists());
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        assert_eq!(catalog.latest_version()?, None);
+
+        // Once the lock is free the run goes through, as version 1: the refused
+        // run did not start a version.
+        drop(held);
+        fs::write(&cache, cached_key)?;
+        handle(run_action(false), globals).await?;
+        assert_eq!(catalog.latest_version()?, Some(1));
+        assert!(dest.exists());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_told_to_wait_starts_when_the_lock_is_free() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+
+        let held = CatalogLock::try_acquire(&cfg, "t")?;
+        let waiting = tokio::spawn(handle(run_action(true), GlobalArgs::new(&cfg, true)));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!waiting.is_finished());
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        assert_eq!(catalog.latest_version()?, None);
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(30), waiting).await???;
+        assert_eq!(catalog.latest_version()?, Some(1));
+
+        Ok(())
+    }
 }

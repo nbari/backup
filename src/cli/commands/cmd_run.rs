@@ -3,6 +3,13 @@ use clap::{Arg, ArgAction, Command, builder::NonEmptyStringValueParser};
 pub fn command() -> Command {
     Command::new("run")
         .about("Run backup")
+        .long_about(
+            "Run backup\n\n\
+             Only one command changes a backup at a time. If another run, repair or \
+             edit is still at work, this run changes nothing and exits with status \
+             75, so a scheduled run that overlaps the previous one can be told from \
+             a failed run (status 1). Use --wait to wait for the other one instead.",
+        )
         .arg(
             Arg::new("name")
                 .help("Name of the backup. Use \"show\" to see current configurations")
@@ -29,6 +36,12 @@ pub fn command() -> Command {
                 .help("Do not create the backup, only show what would be done")
                 .action(ArgAction::SetTrue),
         )
+        .arg(
+            Arg::new("wait")
+                .long("wait")
+                .help("Wait for another command that is changing this backup, instead of failing")
+                .action(ArgAction::SetTrue),
+        )
 }
 
 #[cfg(test)]
@@ -50,6 +63,14 @@ mod tests {
         assert_eq!(matches.get_one::<bool>("gitignore").copied(), Some(false));
         assert_eq!(matches.get_one::<bool>("no-ignore").copied(), Some(false));
         assert_eq!(matches.get_one::<bool>("dry-run").copied(), Some(false));
+        assert!(!matches.get_flag("wait"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_arguments_wait() -> Result<()> {
+        let matches = matches_for(&["run", "test", "--wait"])?;
+        assert!(matches.get_flag("wait"));
         Ok(())
     }
 

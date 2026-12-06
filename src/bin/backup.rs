@@ -1,9 +1,21 @@
 use anyhow::Result;
-use backup::cli::{actions, actions::Action, start};
+use backup::cli::{actions, actions::Action, exit, start};
+use std::{io::Write, process::ExitCode};
 
-// Main function
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // The status is what a scheduler acts on: it stands even when the
+            // message cannot be written.
+            let _ = writeln!(std::io::stderr(), "Error: {err:?}");
+            ExitCode::from(exit::status(&err))
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     // Start the program
     let (action, globals) = start()?;
 

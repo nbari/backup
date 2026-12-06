@@ -378,7 +378,20 @@ A faithful restore needs more than bytes:
   admin context, *not* the append-only backup credential (§7) — or rely on Object
   Lock retention expiry. The routine, always-exposed backup runner never deletes.
 - **Locking (B):** a catalog lock prevents concurrent `run`/`prune` on the same
-  backup from corrupting state.
+  backup from corrupting state. *Implemented:* every command that writes to a
+  backup (`run`, `verify --repair`, an `edit` that changes something, `new`)
+  holds an exclusive `flock` on `<name>.lock` in the config directory; `prune`
+  will take the same lock. A second process fails at once with exit status 75
+  (`EX_TEMPFAIL`), before it asks for the mnemonic; `run` and `verify --repair`
+  can wait with `--wait`. The kernel drops the lock when the holder exits, so
+  there is no stale lock to break. Everything that writes for a `run` or a
+  repair holds a share of the lock until it is done (the worker tasks, the
+  thread that commits the metadata, each step that moves a blob into place),
+  and a run that fails waits for its workers before it returns, so the lock is
+  not free while something of a failed or abandoned run still writes to the
+  catalog or puts a blob in place (the skipped-files log, a diagnostics file,
+  is outside this guarantee). Read-only commands (`show`, `view`, a `verify`
+  without `--repair`) take no lock.
 
 ## 9. Future / deferred
 
@@ -432,7 +445,8 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [x] Local `Storage` backend (sharded blobs, temp+rename) (§6.5)
 - [ ] `restore` (real): manifest → fetch → decrypt → decompress → verify →
       write + re-apply attributes (§8)
-- [ ] Catalog lock against concurrent `run`/`prune` (§8)
+- [x] Catalog lock against concurrent `run`/`verify --repair`/`edit`/`new` (§8);
+      `prune` takes it when it exists
 
 ### Phase 2 — chunking & packs
 - [ ] FastCDC chunking + file manifests (`FileChunks`) (§6.1, §6.4)

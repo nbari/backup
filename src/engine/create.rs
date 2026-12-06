@@ -1,6 +1,6 @@
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::wkey,
+    engine::{lock::CatalogLock, wkey},
     utils::{
         crypto::{content_keypair, generate_naming_key, seal_naming_key},
         format::escaped_path,
@@ -46,10 +46,19 @@ pub(crate) fn ensure_absolute_sources<'a>(
 /// Create a backup definition and initialize its metadata catalog.
 ///
 /// # Errors
-/// Returns an error if a source path is relative, or if the backup database cannot
-/// be created or initialized.
-pub fn create(request: CreateBackupRequest) -> Result<CreateBackupResult> {
+/// Returns an error if a source path is relative, if another command is at work
+/// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
+/// or if the backup database cannot be created or initialized.
+pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
+    // Resolved once: the lock, the catalog and the key cache are in one directory,
+    // wherever the working directory goes meanwhile.
+    request.config_dir = std::path::absolute(&request.config_dir)?;
+
+    // Held from before the name is looked up until the definition is complete, so
+    // a `run` cannot find a catalog that has no sources or destinations yet, and
+    // two `new` of the same name cannot both go ahead.
+    let _lock = CatalogLock::try_acquire(&request.config_dir, &request.name)?;
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
@@ -137,6 +146,35 @@ mod tests {
         // matches the one derived from the recovery mnemonic.
         let (_, expected_public) = content_keypair(&mnemonic)?;
         assert_eq!(catalog.public_key()?.to_bytes(), expected_public.to_bytes());
+
+        Ok(())
+    }
+
+    /// While another command holds the name's lock, `new` creates nothing.
+    #[test]
+    fn create_is_refused_while_the_name_is_locked() -> Result<()> {
+        use crate::engine::lock::CatalogBusy;
+
+        let temp_dir = tempfile::tempdir()?;
+        let request = || CreateBackupRequest {
+            name: "demo".to_string(),
+            config_dir: temp_dir.path().to_path_buf(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            destinations: Vec::new(),
+        };
+
+        let lock = CatalogLock::try_acquire(temp_dir.path(), "demo")?;
+        let Err(err) = create(request()) else {
+            return Err(anyhow!("created a backup whose name is locked"));
+        };
+        assert!(err.downcast_ref::<CatalogBusy>().is_some(), "{err:#}");
+        assert!(!temp_dir.path().join("demo.db").exists());
+        assert!(wkey::load_naming_key(temp_dir.path(), "demo")?.is_none());
+
+        drop(lock);
+        create(request())?;
+        assert!(temp_dir.path().join("demo.db").exists());
 
         Ok(())
     }

@@ -1,0 +1,541 @@
+//! The lock that keeps two writers off one backup.
+//!
+//! Every command that writes to a backup's catalog or destinations (`run`,
+//! `verify --repair`, `edit`, `new`) holds an exclusive advisory lock (`flock`)
+//! on `<name>.lock` in the config directory for as long as it works. Two runs at
+//! once would each create a version and interleave their updates to the file
+//! history, so both versions could end up wrong; an `edit` in the middle of a run
+//! would have it scan the old sources and store them in the new destinations.
+//!
+//! The lock belongs to the open file, not to its name: the kernel releases it
+//! when the holder exits, however it dies, so a crashed run never leaves a
+//! backup locked. (The descriptor is close-on-exec. A process that forks without
+//! running another program keeps a copy of it, and the lock of a holder that was
+//! killed is then held until that copy is closed too; `backup` starts no such
+//! process.) The file itself stays in place and is never deleted; removing
+//! it while a run holds it would let a second run lock a new file of the same
+//! name. It holds the process id of the last holder, which is only used to name
+//! the holder in the message a second process gets.
+//!
+//! Commands that only read the catalog (`show`, `view`, `verify` without
+//! `--repair`, an `edit` that changes nothing) do not take the lock.
+
+use crate::utils::format::escaped_path;
+use anyhow::{Context, Result, anyhow};
+use std::{
+    fmt,
+    fs::{File, OpenOptions, TryLockError},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// How often a process that waits for the lock looks again.
+const WAIT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The path of a backup's lock file.
+#[must_use]
+pub fn lock_path(config_dir: &Path, name: &str) -> PathBuf {
+    config_dir.join(format!("{name}.lock"))
+}
+
+/// Another process holds the backup's lock.
+///
+/// A distinct type so the command line can tell "already running" from a failure
+/// and exit with its own status (see `cli::exit`).
+#[derive(Debug)]
+pub struct CatalogBusy {
+    name: String,
+    /// The process that holds the lock, when the lock file names one.
+    holder: Option<u32>,
+}
+
+impl CatalogBusy {
+    /// The process id the lock file names as the holder, if any.
+    #[must_use]
+    pub const fn holder(&self) -> Option<u32> {
+        self.holder
+    }
+}
+
+impl fmt::Display for CatalogBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Backup \"{}\" is in use by another backup command",
+            self.name
+        )?;
+        if let Some(holder) = self.holder {
+            write!(f, " (process {holder})")?;
+        }
+        write!(
+            f,
+            "; nothing was changed. Try again when it has finished (`run` and \
+             `verify --repair` wait for it with --wait)."
+        )
+    }
+}
+
+impl std::error::Error for CatalogBusy {}
+
+/// An exclusive lock on one backup, held until it is dropped.
+#[derive(Debug)]
+pub struct CatalogLock {
+    path: PathBuf,
+    file: File,
+    /// The process that took the lock.
+    owner: u32,
+}
+
+impl Drop for CatalogLock {
+    fn drop(&mut self) {
+        // Closing the file would release the lock as well, but only once every
+        // descriptor of it is closed, and a child process that is being started
+        // at this moment holds a copy until it runs its program. Unlocking does
+        // not depend on that: the lock is free when this returns.
+        //
+        // Only the process that took the lock gives it up. In a forked copy of
+        // that process this value is a copy too, and dropping it there must not
+        // unlock what the parent still holds.
+        if std::process::id() == self.owner {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+impl CatalogLock {
+    /// Take the lock of the existing backup `name`.
+    ///
+    /// When another process holds it, the call fails at once with [`CatalogBusy`],
+    /// or, with `wait`, calls `on_wait` once and then looks again four times a
+    /// second until the lock is free. Dropping the future stops the wait.
+    ///
+    /// A name that is neither a backup nor locked is refused without making a
+    /// lock file for it. One that `new` is creating right now is locked, and is
+    /// busy like any other; whether it has become a backup is decided once the
+    /// lock is held.
+    ///
+    /// # Errors
+    /// Returns an error if there is no backup of that name, [`CatalogBusy`] if the
+    /// lock is held and `wait` is not set, or an error if the lock file cannot be
+    /// opened, locked or written.
+    pub async fn acquire(
+        config_dir: &Path,
+        name: &str,
+        wait: bool,
+        on_wait: impl FnOnce(&CatalogBusy),
+    ) -> Result<Self> {
+        // Resolved once: every attempt is for the same backup, wherever the
+        // working directory goes while this waits.
+        let config_dir = &std::path::absolute(config_dir)?;
+        let mut on_wait = Some(on_wait);
+
+        loop {
+            match Self::try_acquire_existing(config_dir, name) {
+                Err(err) if wait && err.is::<CatalogBusy>() => {
+                    if let Some(on_wait) = on_wait.take() {
+                        on_wait(&err.downcast::<CatalogBusy>()?);
+                    }
+                    tokio::time::sleep(WAIT_INTERVAL).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Take the lock of the existing backup `name` if it is free, without
+    /// waiting. See [`CatalogLock::acquire`] for what counts as existing.
+    ///
+    /// # Errors
+    /// Returns an error if there is no backup of that name, [`CatalogBusy`] if the
+    /// lock is held, or an error if the lock file cannot be opened, locked or
+    /// written.
+    pub fn try_acquire_existing(config_dir: &Path, name: &str) -> Result<Self> {
+        let config_dir = &std::path::absolute(config_dir)?;
+        let catalog = config_dir.join(format!("{name}.db"));
+        let missing = || anyhow!("No backup named \"{name}\" found. Create a new backup first.");
+
+        if !catalog.exists() && !lock_path(config_dir, name).exists() {
+            return Err(missing());
+        }
+
+        let lock = Self::try_acquire(config_dir, name)?;
+        // Nobody else is at work on the name now: it is a backup or it is not.
+        if catalog.exists() {
+            Ok(lock)
+        } else {
+            Err(missing())
+        }
+    }
+
+    /// Take the lock of backup `name` if it is free, without waiting. The backup
+    /// does not have to exist yet: `new` locks the name before it creates it.
+    ///
+    /// # Errors
+    /// Returns [`CatalogBusy`] if the lock is held, or an error if the lock file
+    /// cannot be opened, locked or written.
+    pub fn try_acquire(config_dir: &Path, name: &str) -> Result<Self> {
+        // Absolute from here on: the lock stands for this file wherever the
+        // process's working directory goes later.
+        let path = std::path::absolute(lock_path(config_dir, name))?;
+        let cannot_lock = || format!("Cannot lock {}", escaped_path(&path));
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .with_context(cannot_lock)?;
+
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(CatalogBusy {
+                    name: name.to_string(),
+                    holder: recorded_holder(&mut file),
+                }
+                .into());
+            }
+            Err(TryLockError::Error(err)) => return Err(err).with_context(cannot_lock),
+        }
+
+        record_holder(&mut file).with_context(cannot_lock)?;
+
+        Ok(Self {
+            path,
+            file,
+            owner: std::process::id(),
+        })
+    }
+
+    /// Check that this is the lock of backup `name` in `config_dir`, as that
+    /// directory resolves now: work on one backup must not go ahead under the lock
+    /// of another, which a relative directory would allow once the working
+    /// directory has changed.
+    ///
+    /// # Errors
+    /// Returns an error if the lock was taken for another backup.
+    pub fn ensure_covers(&self, config_dir: &Path, name: &str) -> Result<()> {
+        if self.path == std::path::absolute(lock_path(config_dir, name))? {
+            return Ok(());
+        }
+
+        Err(anyhow!(
+            "The lock held is {}, not the lock of backup \"{name}\"",
+            escaped_path(&self.path)
+        ))
+    }
+}
+
+/// The process id written in the lock file, if it holds one.
+fn recorded_holder(file: &mut File) -> Option<u32> {
+    let mut contents = String::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    // A process id is a few digits; never read more than that from a file that
+    // could hold anything.
+    file.take(32).read_to_string(&mut contents).ok()?;
+    contents.trim().parse().ok()
+}
+
+/// Replace the lock file's contents with this process's id.
+fn record_holder(file: &mut File) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    writeln!(file, "{}", std::process::id())?;
+    file.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        process::{Child, Command, Stdio},
+        time::Instant,
+    };
+
+    /// Set for the child process that [`holder_process`] turns into a lock holder.
+    const HOLDER_ENV: &str = "BACKUP_TEST_LOCK_DIR";
+
+    /// The file the holder process creates once it holds the lock.
+    const HOLDER_READY: &str = "holder-ready";
+
+    fn busy(result: Result<CatalogLock>) -> Result<CatalogBusy> {
+        match result {
+            Ok(_) => Err(anyhow!("the lock was taken although it is held")),
+            Err(err) => err.downcast::<CatalogBusy>(),
+        }
+    }
+
+    /// A config directory with something at `t.db`, so "t" counts as a backup.
+    fn config_dir() -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("t.db"), "")?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_second_holder_is_refused_until_the_first_lets_go() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let first = CatalogLock::try_acquire(dir.path(), "t")?;
+        let refused = busy(CatalogLock::try_acquire(dir.path(), "t"))?;
+        assert_eq!(refused.holder(), Some(std::process::id()));
+        assert!(
+            refused
+                .to_string()
+                .contains("in use by another backup command"),
+            "{refused}"
+        );
+
+        drop(first);
+        CatalogLock::try_acquire(dir.path(), "t")?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn backups_are_locked_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let one = CatalogLock::try_acquire(dir.path(), "one")?;
+        let two = CatalogLock::try_acquire(dir.path(), "two")?;
+
+        one.ensure_covers(dir.path(), "one")?;
+        assert!(one.ensure_covers(dir.path(), "two").is_err());
+        assert!(two.ensure_covers(Path::new("/elsewhere"), "two").is_err());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_backup_that_does_not_exist_is_not_locked() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let Err(err) = CatalogLock::acquire(dir.path(), "t", true, |_| {}).await else {
+            return Err(anyhow!("locked a backup that does not exist"));
+        };
+        assert!(err.to_string().contains("No backup named"), "{err}");
+        assert!(!lock_path(dir.path(), "t").exists());
+
+        Ok(())
+    }
+
+    /// A name that `new` is still creating is busy, not missing; if it never
+    /// becomes a backup, it is missing once the lock is free.
+    #[tokio::test]
+    async fn a_backup_that_is_being_created_is_busy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let creator = CatalogLock::try_acquire(dir.path(), "t")?;
+
+        busy(CatalogLock::acquire(dir.path(), "t", false, |_| {}).await)?;
+
+        let path = dir.path().to_path_buf();
+        let waiter =
+            tokio::spawn(async move { CatalogLock::acquire(&path, "t", true, |_| {}).await });
+        tokio::time::sleep(WAIT_INTERVAL * 2).await;
+        assert!(!waiter.is_finished());
+
+        // The creator finishes: the waiter gets the lock of the new backup.
+        std::fs::write(dir.path().join("t.db"), "")?;
+        drop(creator);
+        let lock = tokio::time::timeout(Duration::from_secs(30), waiter).await???;
+
+        // A creator that gave up leaves a lock file and no backup.
+        drop(lock);
+        std::fs::remove_file(dir.path().join("t.db"))?;
+        let Err(err) = CatalogLock::acquire(dir.path(), "t", true, |_| {}).await else {
+            return Err(anyhow!("locked a backup that does not exist"));
+        };
+        assert!(err.to_string().contains("No backup named"), "{err}");
+
+        Ok(())
+    }
+
+    /// The lock is the lock of one file: a relative config directory names
+    /// another one after the working directory has changed.
+    #[test]
+    fn a_lock_covers_the_directory_it_was_taken_in() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let absolute = std::path::absolute(dir.path())?;
+
+        let lock = CatalogLock::try_acquire(&absolute, "t")?;
+        lock.ensure_covers(&absolute, "t")?;
+        // Relative to the working directory of the tests, which is not `dir`.
+        assert!(lock.ensure_covers(Path::new("."), "t").is_err());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acquire_fails_at_once_unless_told_to_wait() -> Result<()> {
+        let dir = config_dir()?;
+        let _first = CatalogLock::try_acquire(dir.path(), "t")?;
+
+        let mut waited = false;
+        let refused = busy(CatalogLock::acquire(dir.path(), "t", false, |_| waited = true).await)?;
+        assert_eq!(refused.holder(), Some(std::process::id()));
+        assert!(!waited);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_blocks_until_the_lock_is_free() -> Result<()> {
+        let dir = config_dir()?;
+        let first = CatalogLock::try_acquire(dir.path(), "t")?;
+
+        let (waiting_tx, mut waiting_rx) = tokio::sync::mpsc::unbounded_channel();
+        let path = dir.path().to_path_buf();
+        let waiter = tokio::spawn(async move {
+            CatalogLock::acquire(&path, "t", true, |busy| {
+                let _ = waiting_tx.send(busy.holder());
+            })
+            .await
+        });
+
+        // It reports that it waits, and for whom, once, and does not get the lock.
+        let holder = tokio::time::timeout(Duration::from_secs(30), waiting_rx.recv()).await?;
+        assert_eq!(holder, Some(Some(std::process::id())));
+        tokio::time::sleep(WAIT_INTERVAL * 3).await;
+        assert!(!waiter.is_finished());
+
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(30), waiter).await???;
+        assert_eq!(waiting_rx.recv().await, None);
+
+        // The waiter holds it now.
+        busy(CatalogLock::try_acquire(dir.path(), "t"))?;
+        drop(second);
+
+        Ok(())
+    }
+
+    /// A waiter that is given up on leaves nothing behind: no thread that still
+    /// waits for the lock, which would keep a small thread pool busy and take the
+    /// lock later. With one blocking thread in the whole runtime, other blocking
+    /// work still gets done after the wait was cancelled, while the lock is held.
+    #[test]
+    fn a_cancelled_wait_leaves_nothing_waiting() -> Result<()> {
+        let dir = config_dir()?;
+        let first = CatalogLock::try_acquire(dir.path(), "t")?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()?;
+        let path = dir.path().to_path_buf();
+        let outcome = runtime.block_on(async {
+            let (waiting_tx, mut waiting_rx) = tokio::sync::mpsc::unbounded_channel();
+            let waiter = tokio::spawn(async move {
+                CatalogLock::acquire(&path, "t", true, |_| {
+                    let _ = waiting_tx.send(());
+                })
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(30), waiting_rx.recv()).await?;
+
+            waiter.abort();
+            assert!(waiter.await.is_err_and(|err| err.is_cancelled()));
+
+            let other_work = tokio::task::spawn_blocking(|| ());
+            tokio::time::timeout(Duration::from_secs(5), other_work).await??;
+            anyhow::Ok(())
+        });
+
+        // Before the runtime goes: it waits for its blocking threads.
+        drop(first);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        outcome?;
+        CatalogLock::try_acquire(dir.path(), "t")?;
+
+        Ok(())
+    }
+
+    /// Not a test of its own: [`the_lock_is_released_when_the_holder_dies`] runs
+    /// this test binary again with [`HOLDER_ENV`] set, and that process takes the
+    /// lock here, says so, and keeps it until it is killed.
+    #[test]
+    fn holder_process() -> Result<()> {
+        let Some(dir) = std::env::var_os(HOLDER_ENV) else {
+            return Ok(());
+        };
+        let dir = Path::new(&dir);
+
+        let _lock = CatalogLock::try_acquire(dir, "t")?;
+        std::fs::write(dir.join(HOLDER_READY), "")?;
+        // Long enough to be killed; not forever, should the parent die first.
+        std::thread::sleep(Duration::from_secs(120));
+
+        Ok(())
+    }
+
+    /// Kills the child when the test ends early.
+    struct KillOnDrop(Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn the_lock_is_released_when_the_holder_dies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let mut child = KillOnDrop(
+            Command::new(std::env::current_exe()?)
+                .args(["--exact", "engine::lock::tests::holder_process"])
+                .env(HOLDER_ENV, dir.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+
+        // Wait until the child says it holds the lock, without touching the lock:
+        // an attempt of ours could get in the way of the child's.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !dir.path().join(HOLDER_READY).exists() {
+            if let Some(status) = child.0.try_wait()? {
+                return Err(anyhow!("the holder exited early: {status}"));
+            }
+            if Instant::now() > deadline {
+                return Err(anyhow!("the holder never took the lock"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let refused = busy(CatalogLock::try_acquire(dir.path(), "t"))?;
+        assert_eq!(refused.holder(), Some(child.0.id()));
+
+        // Killed, not asked to stop: nothing in the holder gets to clean up.
+        child.0.kill()?;
+        child.0.wait()?;
+
+        CatalogLock::try_acquire(dir.path(), "t")?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn the_holder_is_left_out_when_the_lock_file_does_not_name_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = lock_path(dir.path(), "t");
+        std::fs::write(&path, "not a process id")?;
+
+        let mut file = File::open(&path)?;
+        assert_eq!(recorded_holder(&mut file), None);
+
+        let message = CatalogBusy {
+            name: "t".to_string(),
+            holder: None,
+        }
+        .to_string();
+        assert!(!message.contains("process"), "{message}");
+
+        Ok(())
+    }
+}

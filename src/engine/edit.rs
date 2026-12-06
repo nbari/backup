@@ -3,10 +3,18 @@
 //! Applies additions and removals, then re-establishes the same invariant
 //! `create` does: directories are collapsed to non-overlapping parents, and any
 //! configured file that falls under a configured directory is dropped.
+//!
+//! An edit that changes something works under the backup's lock: a run at work
+//! reads the sources when it starts and the destinations when it stores, and an
+//! edit in between would have it store the old sources in the new destinations.
+//! An edit with nothing to add or remove only reads, and takes no lock.
 
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::create::{ensure_absolute_sources, get_unique_dir_parents},
+    engine::{
+        create::{ensure_absolute_sources, get_unique_dir_parents},
+        lock::CatalogLock,
+    },
     utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
@@ -36,19 +44,38 @@ pub struct EditBackupResult {
 /// Apply edits to a backup's configuration and return the resulting sets.
 ///
 /// # Errors
-/// Returns an error if an added source path is relative, or if the backup database
-/// is missing or cannot be updated.
-pub fn edit(request: EditBackupRequest) -> Result<EditBackupResult> {
+/// Returns an error if an added source path is relative, if the backup database
+/// is missing or cannot be updated, or
+/// [`CatalogBusy`](crate::engine::lock::CatalogBusy) if the request changes
+/// something while another command is at work on the backup.
+pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     ensure_absolute_sources(request.add_directories.iter().chain(&request.add_files))?;
+    // Resolved once: the lock and the catalog are in one directory, wherever the
+    // working directory goes meanwhile.
+    request.config_dir = std::path::absolute(&request.config_dir)?;
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
-    if !db_path.exists() {
+    let changes = !(request.add_directories.is_empty()
+        && request.add_files.is_empty()
+        && request.add_destinations.is_empty()
+        && request.remove_directories.is_empty()
+        && request.remove_files.is_empty()
+        && request.remove_destinations.is_empty());
+    // Held from before the configuration is read until the new one is written.
+    let _lock = if changes {
+        Some(CatalogLock::try_acquire_existing(
+            &request.config_dir,
+            &request.name,
+        )?)
+    } else if db_path.exists() {
+        None
+    } else {
         return Err(anyhow!(
             "No backup named \"{}\" found. Create a new backup first.",
             request.name
         ));
-    }
+    };
 
     let catalog = SqliteCatalog::open(&db_path)?;
 
@@ -94,9 +121,11 @@ pub fn edit(request: EditBackupRequest) -> Result<EditBackupResult> {
         &request.remove_destinations,
     );
 
-    catalog.set_directories(&directories)?;
-    catalog.set_files(&files)?;
-    catalog.set_destinations(&destinations)?;
+    if changes {
+        catalog.set_directories(&directories)?;
+        catalog.set_files(&files)?;
+        catalog.set_destinations(&destinations)?;
+    }
 
     Ok(EditBackupResult {
         directories,
@@ -221,6 +250,40 @@ mod tests {
         req.remove_destinations = vec!["/mnt/a".to_string()];
         let result = edit(req)?;
         assert_eq!(result.destinations, vec!["s3://bucket/x".to_string()]);
+
+        Ok(())
+    }
+
+    /// While a run or a repair holds the lock, an edit changes nothing; looking at
+    /// the configuration still works.
+    #[test]
+    fn edit_is_refused_while_the_backup_is_locked() -> Result<()> {
+        use crate::engine::lock::CatalogBusy;
+
+        let (temp_dir, name) = setup(&["/a/b"], &[])?;
+        let lock = CatalogLock::try_acquire(temp_dir.path(), &name)?;
+
+        let mut req = request(temp_dir.path(), &name, &["/c"], &[], &["/a/b"], &[]);
+        req.add_destinations = vec!["/mnt/a".to_string()];
+        let Err(err) = edit(req) else {
+            return Err(anyhow!("edited a backup that is locked"));
+        };
+        assert!(err.downcast_ref::<CatalogBusy>().is_some(), "{err:#}");
+
+        let shown = edit(request(temp_dir.path(), &name, &[], &[], &[], &[]))?;
+        assert_eq!(shown.directories, vec![PathBuf::from("/a/b")]);
+        assert_eq!(shown.destinations, Vec::<String>::new());
+
+        drop(lock);
+        let result = edit(request(
+            temp_dir.path(),
+            &name,
+            &["/c"],
+            &[],
+            &["/a/b"],
+            &[],
+        ))?;
+        assert_eq!(result.directories, vec![PathBuf::from("/c")]);
 
         Ok(())
     }

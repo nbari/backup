@@ -12,8 +12,12 @@
 
 use anyhow::{Result, anyhow};
 use std::{
+    any::Any,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::{fs, io::AsyncWriteExt};
 
@@ -24,12 +28,30 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct LocalStore {
     root: PathBuf,
+    /// Kept alive until every object this store has begun to publish is in place
+    /// (see [`LocalStore::holding`]).
+    hold: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl LocalStore {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            hold: None,
+        }
+    }
+
+    /// Tie `guard` to this store's writes: a share of it lives until each object
+    /// that `put` has begun to move into place is there.
+    ///
+    /// The engine passes the backup's lock. The step that publishes an object is
+    /// handed to a thread, and it goes through even when the task that asked for
+    /// it is dropped meanwhile; the share keeps the lock held until it has.
+    #[must_use]
+    pub fn holding(mut self, guard: Arc<dyn Any + Send + Sync>) -> Self {
+        self.hold = Some(guard);
+        self
     }
 
     /// Sharded path for an object id: `<root>/<id[0..2]>/<id[2..4]>/<id>`.
@@ -71,7 +93,7 @@ impl LocalStore {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
 
-        if let Err(err) = write_then_rename(&tmp, &path, bytes).await {
+        if let Err(err) = write_then_rename(&tmp, &path, bytes, self.hold.clone()).await {
             // Best-effort cleanup so a failed write doesn't leave a temp behind.
             let _ = fs::remove_file(&tmp).await;
             return Err(err);
@@ -113,17 +135,27 @@ impl LocalStore {
 
 /// Write `bytes` to `tmp`, fsync, then rename onto `path`. Split out so `put` can
 /// clean up `tmp` if any step fails.
+///
+/// The rename is what publishes the object. It runs on a thread that owns `hold`
+/// for as long as it takes, so whatever `hold` guards stays held until the object
+/// is in place, also when this future is dropped after the rename was handed over.
 async fn write_then_rename(
     tmp: &std::path::Path,
     path: &std::path::Path,
     bytes: &[u8],
+    hold: Option<Arc<dyn Any + Send + Sync>>,
 ) -> Result<()> {
     let mut file = fs::File::create(tmp).await?;
     file.write_all(bytes).await?;
     file.sync_all().await?;
     drop(file);
 
-    fs::rename(tmp, path).await?;
+    let (from, to) = (tmp.to_path_buf(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let _hold = hold;
+        std::fs::rename(from, to)
+    })
+    .await??;
     Ok(())
 }
 
@@ -160,6 +192,23 @@ mod tests {
         store.put(key, b"old orphan bytes").await?;
         store.put(key, b"new authoritative bytes").await?;
         assert_eq!(store.get(key).await?, b"new authoritative bytes");
+
+        Ok(())
+    }
+
+    /// A guard tied to the store is shared with each write for as long as the
+    /// write takes, and given back when the object is in place.
+    #[tokio::test]
+    async fn a_held_guard_is_given_back_after_each_put() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let guard: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let store = LocalStore::new(dir.path()).holding(guard.clone());
+        let key = "abcd1234deadbeef";
+
+        store.put(key, b"hello world").await?;
+        assert_eq!(store.get(key).await?, b"hello world");
+        // The store's share and this one.
+        assert_eq!(Arc::strong_count(&guard), 2);
 
         Ok(())
     }

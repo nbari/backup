@@ -11,7 +11,11 @@ pub fn command() -> Command {
              With --repair, missing blobs are restored: copied from a healthy \
              destination when one still has the blob, or re-sealed from the source \
              file when it is gone everywhere. Re-sealing reads the original files and \
-             may prompt for the recovery mnemonic.",
+             may prompt for the recovery mnemonic.\n\n\
+             Only one command changes a backup at a time. If another run, repair or \
+             edit is still at work, --repair changes nothing and exits with status \
+             75; use --wait to wait for the other one instead. A check without \
+             --repair only reads and can run at any time.",
         )
         .arg(
             Arg::new("name")
@@ -23,6 +27,13 @@ pub fn command() -> Command {
             Arg::new("repair")
                 .long("repair")
                 .help("Restore missing blobs (copy from a healthy destination, else re-seal from source)")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("wait")
+                .long("wait")
+                .help("With --repair: wait for another command that is changing this backup, instead of failing")
+                .requires("repair")
                 .action(ArgAction::SetTrue),
         )
 }
@@ -40,6 +51,20 @@ mod tests {
     fn repair_defaults_to_false() -> anyhow::Result<()> {
         let matches = command().try_get_matches_from(vec!["verify", "demo"])?;
         assert!(!matches.get_flag("repair"));
+        Ok(())
+    }
+
+    #[test]
+    fn wait_needs_repair() -> anyhow::Result<()> {
+        assert!(
+            command()
+                .try_get_matches_from(vec!["verify", "demo", "--wait"])
+                .is_err()
+        );
+
+        let matches =
+            command().try_get_matches_from(vec!["verify", "demo", "--repair", "--wait"])?;
+        assert!(matches.get_flag("wait"));
         Ok(())
     }
 
