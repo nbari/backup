@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(report.missing, 1);
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 0);
-        assert!(report.unrecoverable.is_empty());
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
         // No repair requested -> still missing.
         assert!(!store.exists(&id).await?);
 
@@ -414,7 +414,7 @@ mod tests {
         assert_eq!(report.missing, 1);
         assert_eq!(report.repaired_by_copy, 1);
         assert_eq!(report.repaired_by_reseal, 0);
-        assert!(report.unrecoverable.is_empty());
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
 
         // Copied back, and both copies are byte-identical (same key preserved).
         assert!(broken.exists(&id).await?);
@@ -440,7 +440,7 @@ mod tests {
 
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 1);
-        assert!(report.unrecoverable.is_empty());
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
 
         // Re-sealed into every destination; the new (updated) key decrypts it.
         let catalog = SqliteCatalog::open(&fx.cfg.join("t.db"))?;
@@ -522,7 +522,7 @@ mod tests {
         let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
         assert_eq!(report.content_ids, 1);
         assert_eq!(report.repaired_by_reseal, 1);
-        assert!(report.unrecoverable.is_empty());
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
         assert!(fx.store(0)?.exists(&id).await?);
         Ok(())
     }

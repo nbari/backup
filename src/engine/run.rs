@@ -1323,7 +1323,7 @@ mod tests {
         scan_files(&catalog, 2, &[])?;
 
         assert_eq!(restore_hashes(&catalog, 1)?, vec!["hash-a".to_string()]);
-        assert!(restore_hashes(&catalog, 2)?.is_empty());
+        assert_eq!(restore_hashes(&catalog, 2)?, Vec::<String>::new());
 
         Ok(())
     }

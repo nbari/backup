@@ -75,7 +75,6 @@ mod tests {
         File::create(&file)?;
 
         let r = get_db_files(dir.path())?;
-        assert!(!r.is_empty());
         assert_eq!(r.len(), 1);
         Ok(())
     }

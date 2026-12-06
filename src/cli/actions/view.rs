@@ -99,6 +99,5 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
 fn format_timestamp(timestamp: Option<i64>) -> String {
     timestamp
         .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-        .map(|dt| format!(" ({})", dt.format("%Y-%m-%d %H:%M:%S UTC")))
-        .unwrap_or_default()
+        .map_or_default(|dt| format!(" ({})", dt.format("%Y-%m-%d %H:%M:%S UTC")))
 }
