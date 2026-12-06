@@ -3,6 +3,7 @@ use crate::{
     storage::local::LocalStore,
     utils::{
         crypto::seal_content,
+        format::escaped_path,
         hash::{blake3_keyed, blake3_keyed_bytes},
     },
 };
@@ -140,8 +141,6 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
 
     debug!("Skipped files log: {}", skipped_files_log.display());
 
-    write(&skipped_files_log, "").await?;
-
     let db_file = request.config_dir.join(format!("{}.db", request.name));
 
     if !db_file.exists() {
@@ -152,6 +151,10 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
     }
 
     let catalog = SqliteCatalog::open(&db_file)?;
+
+    // Start a new log only once there is a backup to run: a run that is refused
+    // keeps the log of the last one.
+    write(&skipped_files_log, "").await?;
     let backup_version = if request.dry_run {
         0
     } else {
@@ -425,7 +428,7 @@ async fn seal_one(
     if !is_regular_file(path).await {
         log_skipped_entry(
             skipped_files_log,
-            &format!("Changed during backup, skipped: {}", path.display()),
+            &format!("Changed during backup, skipped: {}", escaped_path(path)),
         )
         .await?;
         return Ok(None);
@@ -436,7 +439,7 @@ async fn seal_one(
         Err(err) => {
             log_skipped_entry(
                 skipped_files_log,
-                &format!("Read error for {}: {err}", path.display()),
+                &format!("Read error for {}: {err}", escaped_path(path)),
             )
             .await?;
             return Ok(None);
@@ -447,7 +450,7 @@ async fn seal_one(
     if blake3_keyed_bytes(&bytes, naming_key) != hash {
         log_skipped_entry(
             skipped_files_log,
-            &format!("Changed during backup, skipped: {}", path.display()),
+            &format!("Changed during backup, skipped: {}", escaped_path(path)),
         )
         .await?;
         return Ok(None);
@@ -536,7 +539,7 @@ async fn queue_scan_tasks(
             match file_result {
                 Ok(Walked::Symlink(link)) => {
                     pending_files.remove(link.as_path());
-                    let message = format!("Symlink not followed: {}", link.display());
+                    let message = format!("Symlink not followed: {}", escaped_path(&link));
                     log_skipped_entry(skipped_files_log, &message).await?;
                     queued.reported_entries += 1;
                 }
@@ -549,14 +552,15 @@ async fn queue_scan_tasks(
                     } else {
                         log_skipped_entry(
                             skipped_files_log,
-                            &format!("Missing file: {}", file_path.display()),
+                            &format!("Missing file: {}", escaped_path(&file_path)),
                         )
                         .await?;
                         queued.skipped_entries += 1;
                     }
                 }
                 Err(err) => {
-                    log_skipped_entry(skipped_files_log, &format!("Walk error: {err}")).await?;
+                    let message = format!("Walk error: {}", walk_error_message(&err));
+                    log_skipped_entry(skipped_files_log, &message).await?;
                     queued.skipped_entries += 1;
                 }
             }
@@ -576,12 +580,12 @@ async fn queue_scan_tasks(
                 queued.tasks.push(spawner.spawn(file.clone()));
             }
             ConfiguredFile::Deleted => {
-                let message = format!("Missing configured file: {}", file.display());
+                let message = format!("Missing configured file: {}", escaped_path(file));
                 log_skipped_entry(skipped_files_log, &message).await?;
                 queued.reported_entries += 1;
             }
             ConfiguredFile::Symlink => {
-                let message = format!("Symlink not followed: {}", file.display());
+                let message = format!("Symlink not followed: {}", escaped_path(file));
                 log_skipped_entry(skipped_files_log, &message).await?;
                 queued.reported_entries += 1;
             }
@@ -606,12 +610,15 @@ async fn check_source_directory(directory: &Path) -> Result<()> {
     let canonical = match tokio::fs::canonicalize(directory).await {
         Ok(canonical) => canonical,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(anyhow!("Directory does not exist: {}", directory.display()));
+            return Err(anyhow!(
+                "Directory does not exist: {}",
+                escaped_path(directory)
+            ));
         }
         Err(err) => {
             return Err(anyhow!(
                 "Cannot read directory {}: {err}",
-                directory.display()
+                escaped_path(directory)
             ));
         }
     };
@@ -620,15 +627,15 @@ async fn check_source_directory(directory: &Path) -> Result<()> {
         return Err(anyhow!(
             "Source directory {} now resolves to {}. Add that path with `edit -d` \
              and remove the old entry with `edit --rm-dir`.",
-            directory.display(),
-            canonical.display()
+            escaped_path(directory),
+            escaped_path(&canonical)
         ));
     }
 
     if !tokio::fs::metadata(directory).await?.is_dir() {
         return Err(anyhow!(
             "Source is not a directory: {}",
-            directory.display()
+            escaped_path(directory)
         ));
     }
 
@@ -677,12 +684,16 @@ async fn configured_file_state(file: &Path) -> ConfiguredFile {
     if !file.is_absolute() {
         return ConfiguredFile::Unknown(format!(
             "Relative configured file skipped, add it again with `edit -f`: {}",
-            file.display()
+            escaped_path(file)
         ));
     }
 
-    let unreachable =
-        || ConfiguredFile::Unknown(format!("Configured file not reachable: {}", file.display()));
+    let unreachable = || {
+        ConfiguredFile::Unknown(format!(
+            "Configured file not reachable: {}",
+            escaped_path(file)
+        ))
+    };
 
     // Nothing is concluded about the file, least of all that it was deleted,
     // unless its directory is there and is still its own canonical path.
@@ -694,7 +705,7 @@ async fn configured_file_state(file: &Path) -> ConfiguredFile {
         Ok(_) => {
             return ConfiguredFile::Unknown(format!(
                 "Configured file is reached through a symlink, add it again with `edit -f`: {}",
-                file.display()
+                escaped_path(file)
             ));
         }
         Err(_) => return unreachable(),
@@ -743,12 +754,12 @@ async fn found_configured_file(file: &Path) -> Option<ConfiguredFile> {
         Ok(metadata) if metadata.is_symlink() => Some(ConfiguredFile::Symlink),
         Ok(_) => Some(ConfiguredFile::Unknown(format!(
             "Not a regular file: {}",
-            file.display()
+            escaped_path(file)
         ))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => Some(ConfiguredFile::Unknown(format!(
             "Cannot read configured file {}: {err}",
-            file.display()
+            escaped_path(file)
         ))),
     }
 }
@@ -842,6 +853,33 @@ async fn collect_scan_results(
     })
 }
 
+/// A walk error as text. The walker formats the path it failed on lossily, more
+/// than once, so the path is taken out and spelled like every other one (see
+/// [`escaped_path`]) and only the cause is kept of the rest.
+fn walk_error_message(error: &ignore::Error) -> String {
+    match error {
+        ignore::Error::WithPath { path, err } => {
+            format!("{}: {}", escaped_path(path), walk_error_message(err))
+        }
+        ignore::Error::WithDepth { err, .. } => walk_error_message(err),
+        ignore::Error::Io(err) => {
+            // The walker wraps the operating system's error in one of its own
+            // that names the path again: go down to what actually failed.
+            let mut cause: &dyn std::error::Error = err;
+            while let Some(source) = cause.source() {
+                cause = source;
+            }
+            cause.to_string()
+        }
+        ignore::Error::Loop { ancestor, child } => format!(
+            "File system loop found: {} points to an ancestor {}",
+            escaped_path(child),
+            escaped_path(ancestor)
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// An entry the directory walk reports.
 enum Walked {
     /// A regular file to scan.
@@ -912,11 +950,11 @@ async fn process_file(
     let hashed = if is_regular_file(&file_path).await {
         calculate_hash(file_path.clone(), naming_key)
             .await
-            .map_err(|err| format!("Hash error for {}: {err}", file_path.display()))
+            .map_err(|err| format!("Hash error for {}: {err}", escaped_path(&file_path)))
     } else {
         Err(format!(
             "Changed during backup, skipped: {}",
-            file_path.display()
+            escaped_path(&file_path)
         ))
     };
     let hash = match hashed {
@@ -946,7 +984,7 @@ async fn calculate_hash(file_path: PathBuf, naming_key: &NamingKey) -> Result<St
     tokio::task::spawn_blocking(move || blake3_keyed(&file_path, &naming_key))
         .await?
         .map_err(|err| {
-            let path = file_path_clone.display();
+            let path = escaped_path(&file_path_clone);
             anyhow!("Hash computation for: {path} failed: {err}")
         })
 }
@@ -2284,6 +2322,192 @@ mod tests {
             backup.restored_paths(first.version)?
         );
         assert!(!backup.is_stored(b"outside the backup").await?);
+
+        Ok(())
+    }
+
+    /// A name of raw bytes. Only Linux file systems take one that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    fn raw_name(bytes: &[u8]) -> &std::ffi::OsStr {
+        use std::os::unix::ffi::OsStrExt;
+
+        std::ffi::OsStr::from_bytes(bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn names_that_are_not_utf8_are_backed_up_under_their_own_bytes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let backup = FileBackup::new()?;
+        // Two names that differ only in an invalid byte, the valid name that a
+        // lossy conversion would have given both, and a directory.
+        let first = backup.src.join(raw_name(b"a\xFE"));
+        let second = backup.src.join(raw_name(b"a\xFF"));
+        let literal = backup.src.join("a\u{FFFD}");
+        let directory = backup.src.join(raw_name(b"d\xFF"));
+        let inner = directory.join("sub").join("inner.txt");
+        fs::write(&first, b"first invalid name")?;
+        fs::write(&second, b"second invalid name")?;
+        fs::write(&literal, b"a real replacement character")?;
+        fs::create_dir_all(directory.join("sub"))?;
+        fs::write(&inner, b"below an invalid name")?;
+        let link = backup.src.join(raw_name(b"l\xFF"));
+        symlink(&first, &link)?;
+
+        let result = backup.run().await?;
+
+        assert_eq!(result.scanned_files, 6);
+        assert_eq!(result.stored_blobs, 6);
+        // Only the symlink is reported, with its bytes spelled out.
+        assert_eq!(result.skipped_entries, 1);
+        assert_eq!(
+            fs::read_to_string(&result.skipped_files_log)?,
+            format!("Symlink not followed: {}/l\\xFF\n", backup.src.display())
+        );
+        let mut expected = vec![
+            backup.configured_file.clone(),
+            backup.src.join("a.txt"),
+            first.clone(),
+            second.clone(),
+            literal.clone(),
+            inner.clone(),
+        ];
+        expected.sort();
+        assert_eq!(backup.restored_paths(result.version)?, expected);
+        for contents in [
+            b"first invalid name".as_slice(),
+            b"second invalid name",
+            b"a real replacement character",
+            b"below an invalid name",
+        ] {
+            assert!(backup.is_stored(contents).await?);
+        }
+
+        // One is modified, one deleted, and the directory is renamed.
+        fs::write(&first, b"first invalid name, changed")?;
+        fs::remove_file(&second)?;
+        fs::remove_file(&link)?;
+        let renamed = backup.src.join(raw_name(b"d\xFE"));
+        fs::rename(&directory, &renamed)?;
+        let next = backup.run().await?;
+
+        assert_eq!(next.skipped_entries, 0);
+        let mut expected_next = vec![
+            backup.configured_file.clone(),
+            backup.src.join("a.txt"),
+            first,
+            literal,
+            renamed.join("sub").join("inner.txt"),
+        ];
+        expected_next.sort();
+        assert_eq!(backup.restored_paths(next.version)?, expected_next);
+        assert_eq!(backup.restored_paths(result.version)?, expected);
+        assert!(backup.is_stored(b"first invalid name, changed").await?);
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_error_spells_out_the_path_it_is_about() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let denied = |bytes: &[u8]| ignore::Error::WithDepth {
+            depth: 1,
+            err: Box::new(ignore::Error::WithPath {
+                path: PathBuf::from(OsStr::from_bytes(bytes)),
+                err: Box::new(ignore::Error::Io(io::Error::other("denied"))),
+            }),
+        };
+
+        assert_eq!(
+            walk_error_message(&denied(b"/src/bad\xFE")),
+            "/src/bad\\xFE: denied"
+        );
+        assert_eq!(
+            walk_error_message(&denied(b"/src/bad\xFF")),
+            "/src/bad\\xFF: denied"
+        );
+        assert_eq!(
+            walk_error_message(&ignore::Error::Loop {
+                ancestor: PathBuf::from("/src"),
+                child: PathBuf::from(OsStr::from_bytes(b"/src/l\xFF")),
+            }),
+            "File system loop found: /src/l\\xFF points to an ancestor /src"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unreadable_directories_are_logged_with_their_own_bytes() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let backup = FileBackup::new()?;
+        let names: [&[u8]; 2] = [b"bad\t\xFE", b"bad\t\xFF"];
+        for name in names {
+            let directory = backup.src.join(raw_name(name));
+            fs::create_dir(&directory)?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o000))?;
+        }
+        // Permissions do not stop a privileged user: nothing to test then.
+        let readable = fs::read_dir(backup.src.join(raw_name(b"bad\t\xFE"))).is_ok();
+
+        let result = backup.run().await;
+
+        for name in names {
+            let directory = backup.src.join(raw_name(name));
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        }
+        let result = result?;
+        if readable {
+            return Ok(());
+        }
+
+        assert_eq!(result.skipped_entries, 2);
+        let logged = fs::read_to_string(&result.skipped_files_log)?;
+        let mut lines: Vec<&str> = logged.lines().collect();
+        lines.sort_unstable();
+        let src = backup.src.display();
+        assert_eq!(
+            lines,
+            vec![
+                format!("Walk error: {src}/bad\\x09\\xFE: Permission denied (os error 13)"),
+                format!("Walk error: {src}/bad\\x09\\xFF: Permission denied (os error 13)"),
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_catalog_keeps_the_previous_skipped_log() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let log = backup.cfg.join("t-skipped_files.log");
+        fs::write(&log, "from the last run\n")?;
+        // The catalog is replaced by a database that is not one.
+        let db_file = backup.cfg.join("t.db");
+        fs::remove_file(&db_file)?;
+        for suffix in ["-wal", "-shm"] {
+            let side_file = backup.cfg.join(format!("t.db{suffix}"));
+            if side_file.exists() {
+                fs::remove_file(side_file)?;
+            }
+        }
+        fs::write(&db_file, b"")?;
+
+        let error = backup
+            .run()
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("ran on a database that is not a catalog"))?;
+
+        assert!(
+            error.to_string().contains("Not a backup catalog"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&log)?, "from the last run\n");
+        assert_eq!(fs::read(&db_file)?, b"");
 
         Ok(())
     }

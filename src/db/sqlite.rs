@@ -3,14 +3,34 @@ use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     cmp,
     collections::HashMap,
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
 use x25519_dalek::PublicKey;
+
+/// The catalog format this version reads and writes, kept in `PRAGMA
+/// user_version`. A catalog with any other number is refused: there are no
+/// migrations yet, and a format this binary does not know must not be written to.
+const CATALOG_FORMAT: i64 = 1;
+
+/// What marks a database as a backup catalog, kept in `PRAGMA application_id`
+/// ("bckp"). The format number alone says nothing about whose database it is.
+const APPLICATION_ID: i64 = 0x6263_6B70;
+
+/// How a database is opened to look at it without changing it.
+const READ_ONLY: OpenFlags =
+    OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+
+/// The table 0.1.x recorded versions in. It knew neither mark; its catalogs are
+/// recognised by this table, and because the table is called `Versions` now, a
+/// 0.1.x binary fails when it opens a current catalog instead of writing to it.
+const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 
 /// Wrapped content keys for newly-stored content, keyed by content id (hash):
 /// `hash -> (wrapped_key, ephemeral_public_key)`. Produced by the engine when it
@@ -55,15 +75,19 @@ impl SqliteCatalog {
     /// Open an existing metadata catalog database.
     ///
     /// # Errors
-    /// Returns an error if the connection pool cannot be created.
+    /// Returns an error if the connection pool cannot be created, or if the
+    /// catalog is not in the format this version supports.
     pub fn open(db_path: &Path) -> Result<Self> {
-        let pool = create_connection_pool(db_path)?;
+        let db_path = &catalog_file(db_path)?;
+        // Look before touching anything: the pool switches the database to WAL,
+        // and a database that is not a catalog in this format stays as it is.
         {
-            let conn = pool.get()?;
-            migrate(&conn)?;
+            let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+            check_catalog_format(&conn)?;
         }
+        let pool = create_connection_pool(db_path)?;
         Ok(Self {
-            db_path: db_path.to_path_buf(),
+            db_path: db_path.clone(),
             pool,
         })
     }
@@ -175,7 +199,7 @@ impl SqliteCatalog {
         let mut stmt = tx.prepare("INSERT OR IGNORE INTO config_directories (path) VALUES (?1)")?;
 
         for dir in dirs {
-            stmt.execute(params![dir.to_string_lossy().to_string()])?;
+            stmt.execute(params![path_bytes(dir)])?;
         }
 
         drop(stmt);
@@ -199,7 +223,7 @@ impl SqliteCatalog {
             let is_child = directories.iter().any(|dir| file.starts_with(dir));
 
             if !is_child {
-                stmt.execute(params![file.to_string_lossy().to_string()])?;
+                stmt.execute(params![path_bytes(file)])?;
             }
         }
 
@@ -221,7 +245,7 @@ impl SqliteCatalog {
 
         let mut stmt = tx.prepare("INSERT OR IGNORE INTO config_directories (path) VALUES (?1)")?;
         for dir in dirs {
-            stmt.execute(params![dir.to_string_lossy().to_string()])?;
+            stmt.execute(params![path_bytes(dir)])?;
         }
 
         drop(stmt);
@@ -242,7 +266,7 @@ impl SqliteCatalog {
 
         let mut stmt = tx.prepare("INSERT OR IGNORE INTO config_files (path) VALUES (?1)")?;
         for file in files {
-            stmt.execute(params![file.to_string_lossy().to_string()])?;
+            stmt.execute(params![path_bytes(file)])?;
         }
 
         drop(stmt);
@@ -404,7 +428,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
 
         conn.execute(
-            "INSERT INTO BackupVersions (timestamp) VALUES (strftime('%s', 'now'))",
+            "INSERT INTO Versions (timestamp) VALUES (strftime('%s', 'now'))",
             [],
         )?;
 
@@ -430,7 +454,7 @@ impl SqliteCatalog {
         tx.execute(
             "CREATE TEMP TABLE IF NOT EXISTS seen_files (
                 path_id INTEGER NOT NULL,
-                name TEXT NOT NULL,
+                name BLOB NOT NULL,
                 PRIMARY KEY (path_id, name)
             )",
             [],
@@ -457,7 +481,7 @@ impl SqliteCatalog {
         // "complete" means the metadata is committed (and, since uploads run
         // first, all its blobs are stored). Interrupted runs never reach here.
         tx.execute(
-            "UPDATE BackupVersions SET completed_at = strftime('%s', 'now') WHERE version_id = ?1",
+            "UPDATE Versions SET completed_at = strftime('%s', 'now') WHERE version_id = ?1",
             params![version],
         )?;
 
@@ -502,11 +526,7 @@ impl SqliteCatalog {
                    AND FileNames.first_version <= ?2
                    AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?2)",
                 params![name_id, version],
-                |row| {
-                    let parent: String = row.get(0)?;
-                    let name: String = row.get(1)?;
-                    Ok(PathBuf::from(parent).join(name))
-                },
+                |row| Ok(joined_path(row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
@@ -521,7 +541,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
 
         Ok(conn.query_row(
-            "SELECT MAX(version_id) FROM BackupVersions WHERE completed_at IS NOT NULL",
+            "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL",
             [],
             |row| row.get::<_, Option<i64>>(0),
         )?)
@@ -536,7 +556,7 @@ impl SqliteCatalog {
 
         let timestamp = conn
             .query_row(
-                "SELECT timestamp FROM BackupVersions WHERE version_id = ?1",
+                "SELECT timestamp FROM Versions WHERE version_id = ?1",
                 params![version],
                 |row| row.get::<_, Option<i64>>(0),
             )
@@ -633,33 +653,56 @@ impl SqliteCatalog {
 
 /// Create the metadata schema used by backup databases.
 ///
+/// Every file system path and name is stored as a BLOB holding its bytes exactly
+/// as the file system gave them, and the `CHECK`s keep any other type out: a name
+/// is never decoded, so one that is not valid UTF-8 is stored and restored as it
+/// is, and two different names can never become the same row. Text is produced
+/// only for display.
+///
 /// # Errors
-/// Returns an error if the database cannot be opened or any schema statement fails.
+/// Returns an error if the database cannot be opened, already holds something
+/// else than a catalog in the current format, or a schema statement fails.
 pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
-    let conn = Connection::open(db_path)?;
+    let db_path = &catalog_file(db_path)?;
+    // A file with something in it is only looked at: it must already be a
+    // catalog in this format, and a writable connection would change it (it
+    // checkpoints a write-ahead log, for one).
+    if std::fs::metadata(db_path).is_ok_and(|metadata| metadata.len() > 0) {
+        let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+        return check_catalog_format(&conn);
+    }
 
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS Config (
+    let mut conn = Connection::open(db_path)?;
+    // Decide and create under one write lock: only a database with nothing in it
+    // and no mark of its own is initialized.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let objects: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))?;
+    if objects != 0 || format_number(&tx)? != 0 || application_id(&tx)? != 0 {
+        return check_catalog_format(&tx);
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE Config (
             name TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS Files (
+        CREATE TABLE Files (
             file_id INTEGER PRIMARY KEY,
             hash TEXT NOT NULL UNIQUE,
             encrypted_key BLOB NOT NULL,
             ephemeral_public_key BLOB NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS Paths (
+        CREATE TABLE Paths (
             path_id INTEGER PRIMARY KEY,
-            path TEXT NOT NULL UNIQUE
+            path BLOB NOT NULL UNIQUE CHECK(typeof(path) = 'blob')
         );
 
-        CREATE TABLE IF NOT EXISTS FileNames (
+        CREATE TABLE FileNames (
             name_id INTEGER PRIMARY KEY,
             path_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
+            name BLOB NOT NULL CHECK(typeof(name) = 'blob'),
             file_id INTEGER NOT NULL,
             first_version INTEGER NOT NULL,
             last_version INTEGER,
@@ -673,81 +716,101 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
 
         -- timestamp and completed_at are Unix seconds (INTEGER), matching how
         -- create_version writes them via strftime('%s','now').
-        CREATE TABLE IF NOT EXISTS BackupVersions (
+        CREATE TABLE Versions (
             version_id INTEGER PRIMARY KEY,
             timestamp INTEGER NOT NULL DEFAULT (strftime('%s','now')),
             completed_at INTEGER
         );
 
-        CREATE TABLE IF NOT EXISTS config_directories (
+        CREATE TABLE config_directories (
             id INTEGER PRIMARY KEY,
-            path TEXT NOT NULL UNIQUE
+            path BLOB NOT NULL UNIQUE CHECK(typeof(path) = 'blob')
         );
 
-        CREATE TABLE IF NOT EXISTS config_files (
+        CREATE TABLE config_files (
             id INTEGER PRIMARY KEY,
-            path TEXT NOT NULL UNIQUE
+            path BLOB NOT NULL UNIQUE CHECK(typeof(path) = 'blob')
         );
 
-        CREATE TABLE IF NOT EXISTS config_destinations (
+        CREATE TABLE config_destinations (
             id INTEGER PRIMARY KEY,
             target TEXT NOT NULL UNIQUE
         );
 
-        CREATE INDEX IF NOT EXISTS idx_files_version
+        CREATE INDEX idx_files_version
             ON FileNames(first_version, last_version);
 
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_filenames_one_active
+        CREATE UNIQUE INDEX idx_filenames_one_active
             ON FileNames(path_id, name)
             WHERE last_version IS NULL;
 
-        CREATE INDEX IF NOT EXISTS idx_filenames_path_history
+        CREATE INDEX idx_filenames_path_history
             ON FileNames(path_id, name, first_version, last_version);",
     )?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
+    tx.commit()?;
 
     Ok(())
 }
 
-/// Apply lightweight, idempotent migrations to an existing catalog.
+/// The path a catalog is opened by: the absolute form of the one given.
+///
+/// `SQLite` reads a name that starts with `file:` as a URI, and a relative path
+/// can start that way; it would then open another file than the one the file
+/// system is asked about. An absolute path is never read as a URI.
+fn catalog_file(db_path: &Path) -> Result<PathBuf> {
+    Ok(std::path::absolute(db_path)?)
+}
+
+fn format_number(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+fn application_id(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA application_id", [], |row| row.get(0))?)
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get(0),
+    )?)
+}
+
+/// Refuse a database that is not a catalog in the format this version supports:
+/// it must carry the catalog mark and this format number.
 ///
 /// # Errors
-/// Returns an error if a migration statement fails.
-fn migrate(conn: &Connection) -> Result<()> {
-    // Add `BackupVersions.completed_at` to older catalogs that lack it, and
-    // backfill existing non-empty versions as complete (they predate the flag).
-    let has_completed = conn
-        .prepare("PRAGMA table_info(BackupVersions)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<String>>>()?
-        .iter()
-        .any(|name| name == "completed_at");
+/// Returns an error that says what the database is instead; it is not modified.
+fn check_catalog_format(conn: &Connection) -> Result<()> {
+    let format = format_number(conn)?;
 
-    if !has_completed {
-        conn.execute(
-            "ALTER TABLE BackupVersions ADD COLUMN completed_at INTEGER",
-            [],
-        )?;
-        conn.execute(
-            "UPDATE BackupVersions SET completed_at = timestamp
-             WHERE completed_at IS NULL
-               AND EXISTS (
-                   SELECT 1 FROM FileNames
-                   WHERE FileNames.first_version <= BackupVersions.version_id
-                     AND (FileNames.last_version IS NULL
-                          OR FileNames.last_version >= BackupVersions.version_id)
-               )",
-            [],
-        )?;
+    if application_id(conn)? == APPLICATION_ID {
+        if format == CATALOG_FORMAT {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "Catalog format {format} is not supported by this version of backup, which \
+             uses format {CATALOG_FORMAT}"
+        ));
     }
-
-    Ok(())
+    if has_table(conn, EARLIER_VERSIONS_TABLE)? {
+        return Err(anyhow!(
+            "This backup was created by an earlier version of backup, whose catalog \
+             format is no longer supported. Create the backup again."
+        ));
+    }
+    Err(anyhow!("Not a backup catalog"))
 }
 
 /// Read the backup public key from a `SQLite` database.
 /// # Errors
 /// Returns an error if the database cannot be read or the stored key is invalid.
 pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
-    let conn = Connection::open(db_path)?;
+    let db_path = &catalog_file(db_path)?;
+    let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
 
     let mut stmt = conn.prepare("SELECT value FROM Config WHERE name='public_key'")?;
 
@@ -786,22 +849,38 @@ fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionMan
     ))
 }
 
+/// A path as the catalog stores it: its bytes, exactly as the file system gave
+/// them.
+fn path_bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_bytes()
+}
+
+/// The path that stored bytes stand for.
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+/// The full path of a file from its stored directory and name.
+fn joined_path(directory: Vec<u8>, name: Vec<u8>) -> PathBuf {
+    path_from_bytes(directory).join(OsString::from_vec(name))
+}
+
 fn configured_directories(conn: &Connection) -> Result<Vec<PathBuf>> {
-    let directories: Vec<String> = conn
+    let directories: Vec<Vec<u8>> = conn
         .prepare("SELECT path FROM config_directories")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
 
-    Ok(directories.iter().map(PathBuf::from).collect())
+    Ok(directories.into_iter().map(path_from_bytes).collect())
 }
 
 fn configured_files(conn: &Connection) -> Result<Vec<PathBuf>> {
-    let files: Vec<String> = conn
+    let files: Vec<Vec<u8>> = conn
         .prepare("SELECT path FROM config_files")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
 
-    Ok(files.iter().map(PathBuf::from).collect())
+    Ok(files.into_iter().map(path_from_bytes).collect())
 }
 
 fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>> {
@@ -820,13 +899,9 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
 
     let mut entries = stmt
         .query_map(params![version], |row| {
-            let parent: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let hash: String = row.get(2)?;
-
             Ok(RestoreEntry {
-                path: PathBuf::from(parent).join(name),
-                hash,
+                path: joined_path(row.get(0)?, row.get(1)?),
+                hash: row.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -837,18 +912,12 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
 }
 
 fn view_entries(conn: &Connection, version: i64, root: Option<&Path>) -> Result<Vec<ViewEntry>> {
-    // Optional subtree scope: an index-friendly range over Paths.path that
-    // matches the directory itself and everything under "<root>/...".
-    // '/' (0x2F) < '0' (0x30), so [root || '/', root || '0') captures children.
-    let (scope_sql, scope_params): (&str, Vec<String>) = match root {
-        Some(root) => {
-            let root = root.to_string_lossy().to_string();
-            (
-                "AND (Paths.path = ?2 OR (Paths.path >= ?2 || '/' AND Paths.path < ?2 || '0'))",
-                vec![root],
-            )
-        }
-        None => ("", Vec::new()),
+    // Optional subtree scope: the directory itself, and a range over Paths.path
+    // (served by its unique index) for everything below it.
+    let scope_sql = if root.is_some() {
+        "AND (Paths.path = ?2 OR (Paths.path >= ?3 AND Paths.path < ?4))"
+    } else {
+        ""
     };
 
     let sql = format!(
@@ -864,19 +933,18 @@ fn view_entries(conn: &Connection, version: i64, root: Option<&Path>) -> Result<
     let mut stmt = conn.prepare(&sql)?;
 
     let map_row = |row: &rusqlite::Row| {
-        let id: i64 = row.get(0)?;
-        let parent: String = row.get(1)?;
-        let name: String = row.get(2)?;
         Ok(ViewEntry {
-            id,
-            path: PathBuf::from(parent).join(name),
+            id: row.get(0)?,
+            path: joined_path(row.get(1)?, row.get(2)?),
         })
     };
 
-    let mut entries = match scope_params.first() {
-        Some(root) => stmt
-            .query_map(params![version, root], map_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
+    let mut entries = match root {
+        Some(root) => {
+            let (directory, first, end) = subtree_bounds(root);
+            stmt.query_map(params![version, directory, first, end], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
         None => stmt
             .query_map(params![version], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -887,6 +955,27 @@ fn view_entries(conn: &Connection, version: i64, root: Option<&Path>) -> Result<
     Ok(entries)
 }
 
+/// The stored form of a directory, and the half-open range of stored paths that
+/// lie below it: `[root/, root0)`, because `0` is the byte after `/`. Trailing
+/// slashes are dropped first, and the file system root covers every absolute path.
+fn subtree_bounds(root: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut directory = path_bytes(root).to_vec();
+    while directory.last() == Some(&b'/') {
+        directory.pop();
+    }
+
+    let mut first = directory.clone();
+    first.push(b'/');
+    let mut end = directory.clone();
+    end.push(b'0');
+
+    if directory.is_empty() {
+        directory.push(b'/');
+    }
+
+    (directory, first, end)
+}
+
 fn upsert_scanned_file(
     conn: &Connection,
     public_key: PublicKey,
@@ -894,21 +983,20 @@ fn upsert_scanned_file(
     version: i64,
     scanned_file: &ScannedFile,
 ) -> Result<()> {
-    let path = scanned_file
-        .path
-        .parent()
-        .ok_or_else(|| anyhow!("Invalid file path"))?
-        .to_string_lossy()
-        .to_string();
+    let path = path_bytes(
+        scanned_file
+            .path
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid file path"))?,
+    );
 
     let file_name = scanned_file
         .path
         .file_name()
         .ok_or_else(|| anyhow!("Invalid file name"))?
-        .to_string_lossy()
-        .to_string();
+        .as_bytes();
 
-    let path_id = get_or_insert_path(conn, &path)?;
+    let path_id = get_or_insert_path(conn, path)?;
     let file_id = get_or_insert_file(conn, &scanned_file.hash, public_key, sealed_keys)?;
 
     conn.execute(
@@ -917,7 +1005,7 @@ fn upsert_scanned_file(
         params![path_id, file_name],
     )?;
 
-    let active_file_id = get_active_file_id(conn, path_id, &file_name)?;
+    let active_file_id = get_active_file_id(conn, path_id, file_name)?;
 
     match active_file_id {
         Some(active_file_id) if active_file_id == file_id => {}
@@ -931,15 +1019,15 @@ fn upsert_scanned_file(
                 params![version, path_id, file_name],
             )?;
 
-            insert_file_name(conn, path_id, &file_name, file_id, version)?;
+            insert_file_name(conn, path_id, file_name, file_id, version)?;
         }
-        None => insert_file_name(conn, path_id, &file_name, file_id, version)?,
+        None => insert_file_name(conn, path_id, file_name, file_id, version)?,
     }
 
     Ok(())
 }
 
-fn get_or_insert_path(conn: &Connection, path: &str) -> Result<i64> {
+fn get_or_insert_path(conn: &Connection, path: &[u8]) -> Result<i64> {
     conn.execute(
         "INSERT OR IGNORE INTO Paths (path) VALUES (?1)",
         params![path],
@@ -988,7 +1076,7 @@ fn encrypted_file_key(public_key: PublicKey, hash: &str) -> Result<(Vec<u8>, [u8
     encrypt(&file_key, &public_key, &content_key_aad(hash))
 }
 
-fn get_active_file_id(conn: &Connection, path_id: i64, file_name: &str) -> Result<Option<i64>> {
+fn get_active_file_id(conn: &Connection, path_id: i64, file_name: &[u8]) -> Result<Option<i64>> {
     let mut stmt = conn.prepare(
         "SELECT file_id
          FROM FileNames
@@ -1005,7 +1093,7 @@ fn get_active_file_id(conn: &Connection, path_id: i64, file_name: &str) -> Resul
 fn insert_file_name(
     conn: &Connection,
     path_id: i64,
-    file_name: &str,
+    file_name: &[u8],
     file_id: i64,
     version: i64,
 ) -> Result<()> {
@@ -1034,4 +1122,421 @@ fn close_deleted_files(conn: &Connection, version: i64) -> Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use x25519_dalek::StaticSecret;
+
+    type Open = fn(&Path) -> Result<SqliteCatalog>;
+
+    fn public_key() -> PublicKey {
+        PublicKey::from(&StaticSecret::from([7u8; 32]))
+    }
+
+    fn catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
+        Ok((dir, catalog))
+    }
+
+    fn raw(bytes: &[u8]) -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+
+    /// Record a full scan of `files` (path bytes and content id) as a new version.
+    fn scan(catalog: &SqliteCatalog, files: &[(&[u8], &str)]) -> Result<i64> {
+        let version = catalog.create_version()?;
+        let scanned: Vec<ScannedFile> = files
+            .iter()
+            .map(|(path, hash)| ScannedFile {
+                path: raw(path),
+                hash: (*hash).to_string(),
+            })
+            .collect();
+        catalog.record_scan(
+            public_key(),
+            &SealedKeys::new(),
+            version,
+            &scanned,
+            true,
+            None,
+        )?;
+        Ok(version)
+    }
+
+    /// What a version restores, as path bytes and content id, sorted.
+    fn restored(catalog: &SqliteCatalog, version: i64) -> Result<Vec<(Vec<u8>, String)>> {
+        let mut entries: Vec<(Vec<u8>, String)> = catalog
+            .restore_entries(version)?
+            .into_iter()
+            .map(|entry| (path_bytes(&entry.path).to_vec(), entry.hash))
+            .collect();
+        entries.sort();
+        Ok(entries)
+    }
+
+    fn expected(files: &[(&[u8], &str)]) -> Vec<(Vec<u8>, String)> {
+        let mut entries: Vec<(Vec<u8>, String)> = files
+            .iter()
+            .map(|(path, hash)| (path.to_vec(), (*hash).to_string()))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    fn user_version(db_path: &Path) -> Result<i64> {
+        let conn = Connection::open(db_path)?;
+        Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// Names that a lossy conversion would merge: two that differ only in an
+    /// invalid byte, the text both would have become, the text their display
+    /// looks like, and a file below a directory with an invalid name.
+    const LOOKALIKES: [(&[u8], &str); 6] = [
+        (b"/b/a\xFE", "h-fe"),
+        (b"/b/a\xFF", "h-ff"),
+        (b"/b/a\xEF\xBF\xBD", "h-replacement-character"),
+        (b"/b/a\\xFF", "h-literal-backslash"),
+        (b"/b/d\xFF/in.txt", "h-in-invalid-directory"),
+        (b"/b/caf\xC3\xA9.txt", "h-valid-utf8"),
+    ];
+
+    #[test]
+    fn names_round_trip_byte_for_byte_and_do_not_collide() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+
+        let version = scan(&catalog, &LOOKALIKES)?;
+
+        assert_eq!(restored(&catalog, version)?, expected(&LOOKALIKES));
+        assert_eq!(catalog.count_active_file_names()?, 6);
+        // The same holds when they all have the same content.
+        let same: Vec<(&[u8], &str)> = LOOKALIKES.iter().map(|(path, _)| (*path, "h")).collect();
+        let version = scan(&catalog, &same)?;
+        assert_eq!(restored(&catalog, version)?, expected(&same));
+        assert_eq!(catalog.count_active_file_names()?, 6);
+
+        // Each id resolves to its own name, and the listing has them all.
+        let listed = catalog.view_entries(version, None)?;
+        assert_eq!(listed.len(), 6);
+        for entry in &listed {
+            assert_eq!(
+                catalog.file_path_at_version(entry.id, version)?.as_ref(),
+                Some(&entry.path)
+            );
+        }
+
+        // Everything is stored as bytes, valid UTF-8 or not.
+        let conn = Connection::open(catalog.db_path())?;
+        let not_blobs: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM Paths WHERE typeof(path) <> 'blob')
+                  + (SELECT COUNT(*) FROM FileNames WHERE typeof(name) <> 'blob')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(not_blobs, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn names_that_differ_only_in_invalid_bytes_have_separate_histories() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let (fe, ff, kept): (&[u8], &[u8], &[u8]) = (b"/b/a\xFE", b"/b/a\xFF", b"/b/kept");
+
+        let first = scan(&catalog, &[(fe, "h1"), (ff, "h2"), (kept, "h3")])?;
+        let unchanged = scan(&catalog, &[(fe, "h1"), (ff, "h2"), (kept, "h3")])?;
+        // One is modified and the other deleted, then the first goes back.
+        let changed = scan(&catalog, &[(fe, "h4"), (kept, "h3")])?;
+        let reverted = scan(&catalog, &[(fe, "h1"), (kept, "h3")])?;
+
+        let both = expected(&[(fe, "h1"), (ff, "h2"), (kept, "h3")]);
+        assert_eq!(restored(&catalog, first)?, both);
+        assert_eq!(restored(&catalog, unchanged)?, both);
+        assert_eq!(
+            restored(&catalog, changed)?,
+            expected(&[(fe, "h4"), (kept, "h3")])
+        );
+        assert_eq!(
+            restored(&catalog, reverted)?,
+            expected(&[(fe, "h1"), (kept, "h3")])
+        );
+        // fe: h1, h4, h1 again; ff: one closed interval; kept: one open interval.
+        assert_eq!(catalog.count_rows("FileNames")?, 5);
+        assert_eq!(catalog.count_active_file_names()?, 2);
+        assert_eq!(catalog.count_unique_hashes()?, 4);
+
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_is_selected_by_bytes() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let files: [(&[u8], &str); 7] = [
+            (b"/r/f", "h1"),
+            (b"/r/sub/g", "h2"),
+            (b"/r/d\xFF/in", "h3"),
+            (b"/r/d\xFF/deep/er", "h4"),
+            // Siblings whose names start like the directory's.
+            (b"/rx/f", "h5"),
+            (b"/r0/f", "h6"),
+            (b"/r\xFF/f", "h7"),
+        ];
+        let version = scan(&catalog, &files)?;
+
+        let under = |root: &[u8]| -> Result<Vec<Vec<u8>>> {
+            let mut paths: Vec<Vec<u8>> = catalog
+                .view_entries(version, Some(&raw(root)))?
+                .into_iter()
+                .map(|entry| path_bytes(&entry.path).to_vec())
+                .collect();
+            paths.sort();
+            Ok(paths)
+        };
+        let paths = |items: &[&[u8]]| -> Vec<Vec<u8>> {
+            let mut paths: Vec<Vec<u8>> = items.iter().map(|path| path.to_vec()).collect();
+            paths.sort();
+            paths
+        };
+
+        let in_r = paths(&[b"/r/f", b"/r/sub/g", b"/r/d\xFF/in", b"/r/d\xFF/deep/er"]);
+        assert_eq!(under(b"/r")?, in_r);
+        assert_eq!(under(b"/r/")?, in_r);
+        assert_eq!(
+            under(b"/r/d\xFF")?,
+            paths(&[b"/r/d\xFF/in", b"/r/d\xFF/deep/er"])
+        );
+        assert_eq!(under(b"/r\xFF")?, paths(&[b"/r\xFF/f"]));
+        assert_eq!(under(b"/r/sub")?, paths(&[b"/r/sub/g"]));
+        assert_eq!(under(b"/r/su")?, Vec::<Vec<u8>>::new());
+        assert_eq!(under(b"/")?.len(), 7);
+
+        Ok(())
+    }
+
+    #[test]
+    fn configured_sources_are_kept_byte_for_byte() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let directories = [raw(b"/data/d\xFF"), raw(b"/data/plain")];
+        let files = [
+            raw(b"/etc/caf\xE9.conf"),
+            // Below a configured directory: covered by it, not stored.
+            raw(b"/data/d\xFF/inside"),
+        ];
+
+        catalog.save_directories(&directories)?;
+        catalog.save_files(&files)?;
+        assert_eq!(catalog.configured_directories()?, directories);
+        assert_eq!(catalog.configured_files()?, [raw(b"/etc/caf\xE9.conf")]);
+
+        catalog.set_directories(&[raw(b"/other\xFE")])?;
+        catalog.set_files(&[raw(b"/f\xFE"), raw(b"/f\xFF")])?;
+        assert_eq!(catalog.configured_directories()?, [raw(b"/other\xFE")]);
+        assert_eq!(
+            catalog.configured_files()?,
+            [raw(b"/f\xFE"), raw(b"/f\xFF")]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn text_is_refused_where_a_path_or_name_belongs() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        scan(&catalog, &[(b"/b/a", "h")])?;
+        let conn = Connection::open(catalog.db_path())?;
+
+        for statement in [
+            "INSERT INTO Paths (path) VALUES ('/text')",
+            "UPDATE Paths SET path = '/text'",
+            "INSERT INTO FileNames (path_id, name, file_id, first_version)
+             VALUES (1, 'text', 1, 9)",
+            "UPDATE FileNames SET name = 'text'",
+            "INSERT INTO config_directories (path) VALUES ('/text')",
+            "INSERT INTO config_files (path) VALUES ('/text')",
+        ] {
+            let error = conn
+                .execute(statement, [])
+                .err()
+                .ok_or_else(|| anyhow!("accepted: {statement}"))?;
+            assert!(
+                error.to_string().contains("CHECK constraint failed"),
+                "{statement}: {error}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn new_catalog_is_stamped_and_reopens() -> Result<()> {
+        let (dir, catalog) = catalog()?;
+        let db_path = dir.path().join("t.db");
+        let version = scan(&catalog, &[(b"/b/a", "h")])?;
+        drop(catalog);
+
+        assert_eq!(user_version(&db_path)?, CATALOG_FORMAT);
+        assert_eq!(
+            application_id(&Connection::open(&db_path)?)?,
+            APPLICATION_ID
+        );
+        // Initializing again leaves an existing catalog as it is.
+        let reopened = SqliteCatalog::initialize(&db_path)?;
+        assert_eq!(restored(&reopened, version)?, expected(&[(b"/b/a", "h")]));
+        assert_eq!(
+            restored(&SqliteCatalog::open(&db_path)?, version)?,
+            expected(&[(b"/b/a", "h")])
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn database_that_is_not_a_current_catalog_is_refused_and_left_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let make = |name: &str, sql: &str| -> Result<PathBuf> {
+            let db_path = dir.path().join(name);
+            Connection::open(&db_path)?.execute_batch(sql)?;
+            Ok(db_path)
+        };
+
+        // What 0.1.x wrote: text columns, its own table name, no format number.
+        let earlier = make(
+            "earlier.db",
+            "CREATE TABLE Paths (path_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+             CREATE TABLE BackupVersions (version_id INTEGER PRIMARY KEY);
+             INSERT INTO Paths (path) VALUES ('/b');",
+        )?;
+        // A catalog in a later format.
+        let later = dir.path().join("later.db");
+        create_metadata_schema(&later)?;
+        Connection::open(&later)?.pragma_update(None, "user_version", CATALOG_FORMAT + 1)?;
+        // Databases that are not catalogs, whatever they carry: nothing, a format
+        // number, the catalog mark alone, or a table with a familiar name.
+        let empty = make("empty.db", "")?;
+        let stamped = make("stamped.db", "PRAGMA user_version = 1;")?;
+        let later_stamp = make("later-stamp.db", "PRAGMA user_version = 2;")?;
+        let other = make("other.db", "CREATE VIEW v AS SELECT 1;")?;
+        let same_table = make(
+            "same-table.db",
+            "CREATE TABLE Versions (release TEXT, timestamp INTEGER);
+             PRAGMA user_version = 1;",
+        )?;
+        let marked = make(
+            "marked.db",
+            &format!("PRAGMA application_id = {APPLICATION_ID};"),
+        )?;
+
+        let (open, initialize): (Open, Open) = (SqliteCatalog::open, SqliteCatalog::initialize);
+        for (db_path, message, attempts) in [
+            (
+                &earlier,
+                "created by an earlier version",
+                vec![open, initialize],
+            ),
+            (
+                &later,
+                "Catalog format 2 is not supported",
+                vec![open, initialize],
+            ),
+            (
+                &marked,
+                "Catalog format 0 is not supported",
+                vec![open, initialize],
+            ),
+            (&later_stamp, "Not a backup catalog", vec![open, initialize]),
+            (&stamped, "Not a backup catalog", vec![open, initialize]),
+            (&other, "Not a backup catalog", vec![open, initialize]),
+            (&same_table, "Not a backup catalog", vec![open, initialize]),
+            (&empty, "Not a backup catalog", vec![open]),
+        ] {
+            let before = std::fs::read(db_path)?;
+            for attempt in attempts {
+                let error = attempt(db_path)
+                    .err()
+                    .ok_or_else(|| anyhow!("{} was opened", db_path.display()))?;
+                assert!(error.to_string().contains(message), "{error}");
+                // Not a byte changed: no format number, no schema, no journal mode.
+                assert_eq!(std::fs::read(db_path)?, before, "{}", db_path.display());
+            }
+        }
+
+        // An empty database is what `initialize` starts from.
+        SqliteCatalog::initialize(&empty)?;
+        assert_eq!(user_version(&empty)?, CATALOG_FORMAT);
+
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_path_is_a_file_name_not_a_uri() -> Result<()> {
+        let (dir, catalog) = catalog()?;
+        let db_path = dir.path().join("t.db");
+        scan(&catalog, &[(b"/b/a", "h")])?;
+        drop(catalog);
+        let before = std::fs::read(&db_path)?;
+
+        // As a URI this would be the catalog above; as the relative file name it
+        // is, it lies below a directory called `file:` that does not exist.
+        let spelled_as_uri = PathBuf::from(format!("file:{}", db_path.display()));
+        assert!(!spelled_as_uri.exists());
+
+        assert!(SqliteCatalog::open(&spelled_as_uri).is_err());
+        assert!(SqliteCatalog::initialize(&spelled_as_uri).is_err());
+        assert!(get_public_key(&spelled_as_uri).is_err());
+        assert_eq!(std::fs::read(&db_path)?, before);
+
+        Ok(())
+    }
+
+    #[test]
+    fn refused_database_keeps_its_write_ahead_log() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("earlier.db");
+        let wal_path = dir.path().join("earlier.db-wal");
+
+        // A 0.1.x catalog with a committed row that is still only in its log.
+        let writer = Connection::open(&db_path)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE BackupVersions (version_id INTEGER PRIMARY KEY);
+             INSERT INTO BackupVersions DEFAULT VALUES;",
+        )?;
+        let (database, log) = (std::fs::read(&db_path)?, std::fs::read(&wal_path)?);
+        assert_ne!(log, Vec::<u8>::new());
+
+        for attempt in [SqliteCatalog::open as Open, SqliteCatalog::initialize] {
+            let error = attempt(&db_path)
+                .err()
+                .ok_or_else(|| anyhow!("an earlier catalog was opened"))?;
+            assert!(error.to_string().contains("created by an earlier version"));
+            assert_eq!(std::fs::read(&db_path)?, database);
+            assert_eq!(std::fs::read(&wal_path)?, log);
+        }
+        drop(writer);
+
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_binaries_fail_when_they_open_the_catalog() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let conn = Connection::open(catalog.db_path())?;
+
+        // 0.1.x starts by looking at `BackupVersions` and adding a column to it.
+        assert!(!has_table(&conn, EARLIER_VERSIONS_TABLE)?);
+        let error = conn
+            .execute(
+                "ALTER TABLE BackupVersions ADD COLUMN completed_at INTEGER",
+                [],
+            )
+            .err()
+            .ok_or_else(|| anyhow!("the earlier version's first statement succeeded"))?;
+        assert!(error.to_string().contains("no such table"), "{error}");
+
+        Ok(())
+    }
 }

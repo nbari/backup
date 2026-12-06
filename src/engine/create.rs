@@ -1,7 +1,10 @@
 use crate::{
     db::sqlite::SqliteCatalog,
     engine::wkey,
-    utils::crypto::{content_keypair, generate_naming_key, seal_naming_key},
+    utils::{
+        crypto::{content_keypair, generate_naming_key, seal_naming_key},
+        format::escaped_path,
+    },
 };
 use anyhow::{Result, anyhow};
 use bip39::{Language, Mnemonic};
@@ -32,7 +35,10 @@ pub(crate) fn ensure_absolute_sources<'a>(
     sources: impl IntoIterator<Item = &'a PathBuf>,
 ) -> Result<()> {
     match sources.into_iter().find(|path| !path.is_absolute()) {
-        Some(path) => Err(anyhow!("Source path must be absolute: {}", path.display())),
+        Some(path) => Err(anyhow!(
+            "Source path must be absolute: {}",
+            escaped_path(path)
+        )),
         None => Ok(()),
     }
 }

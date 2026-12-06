@@ -63,12 +63,28 @@ Three choices define it:
 - Authoritative metadata is a local SQLite catalog (`~/.backup/<name>.db`).
 - `Files(hash UNIQUE, encrypted_key, ephemeral_public_key)` — `hash` is the
   **keyed-BLAKE3 content id**; one row per unique content. `Paths` + `FileNames`
-  track version intervals (`first_version`, `last_version`); `BackupVersions`
+  track version intervals (`first_version`, `last_version`); `Versions`
   records runs.
 - Files carry a durable id (`FileNames.name_id`) used by `view <name> <id>` and
   the future `restore`.
 - Paths/names are plaintext **by design** (browsable map); content ids are keyed
   so a leaked catalog can't confirm known files or correlate content.
+- Every source path and every name found under it (`Paths.path`,
+  `FileNames.name`, the configured sources) is a **BLOB of the bytes the file
+  system gave**, and a `CHECK` refuses any other type. A name is never decoded:
+  one that is not valid UTF-8 is recorded as it is, and two different names
+  cannot become one row. Subtree queries are byte ranges on `Paths.path`. Text
+  is made only for display, by one function: invalid bytes and control
+  characters as `\xNN`, a literal backslash doubled, so the spelling is unique
+  and takes one line. Destinations are text (a local path or an S3 target).
+- A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
+  is a number in `PRAGMA user_version` (currently 1). A database is opened only
+  if it carries both, and it is looked at through a read-only connection before
+  anything is written, so a refused database is left exactly as it was. There
+  are no migrations while no real backups exist; the ordered migration list
+  starts from this number when the format next changes. 0.1.x knew neither mark
+  and called the versions table `BackupVersions`, so it fails when it opens a
+  current catalog instead of writing to it.
 
 ## 5. Design properties & tradeoffs
 
@@ -219,7 +235,7 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   change detection (§6.7), plus a `changed-during-backup` flag.
 - Per-`(chunk/pack, destination)` **upload status** (pending/uploaded/verified)
   for the resumable, multi-destination upload state machine (§6.7).
-- `Paths` / `BackupVersions` otherwise unchanged.
+- `Paths` / `Versions` otherwise unchanged.
 
 ### 6.7 Snapshot / upload split (#19, #8)
 `run` is a **fast, metadata-only snapshot**: walk the tree, `stat` each file

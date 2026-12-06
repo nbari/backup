@@ -197,6 +197,12 @@ Metadata is stored in SQLite under `~/.backup/<name>.db`, with the naming-key
 cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries
 are written to `~/.backup/<name>-skipped_files.log` when needed.
 
+The catalog carries a format number. A catalog in another format is refused with
+a message and left untouched; that includes catalogs made by 0.1.x, which stored
+names as text. There are no migrations yet: remove `~/.backup/<name>.db` and
+`~/.backup/<name>.wkey` and create the backup again with `backup new`. A 0.1.x
+binary cannot open a catalog made by this version either.
+
 Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:
 
@@ -237,6 +243,19 @@ Each file is checked again just before it is read, so a path that turns into a
 symlink while the backup runs is skipped (`Changed during backup`). `backup` does
 not take a snapshot of the tree: on files that are being replaced during a run
 this check narrows the window, it does not close it.
+
+**File names are kept exactly as they are on disk.** The catalog records the
+path of every source and of every file found under it as raw bytes. A name that
+is not valid UTF-8 (one left in a legacy encoding such as Latin-1, Shift-JIS or
+GBK) is backed up under exactly those bytes, so a restore can recreate it, and
+two names that differ only in such bytes stay two files. Where a name is printed
+(`view`, `show`, `edit`, the skipped log, error messages), each byte that is not
+valid UTF-8 and each control character, such as a line break, is written as
+`\xNN`, and a literal backslash as `\\`: every name takes one line and no two
+names look the same. To give such a path to `view`, `-d`, `-f`, `--rm-dir` or
+`--rm-file`, type its raw bytes, for example `$'/data/caf\xe9'` in bash or zsh.
+Destinations (`-t`) are text: the path of a local destination has to be valid
+UTF-8.
 
 ## Ignore rules
 

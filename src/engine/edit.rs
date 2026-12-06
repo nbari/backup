@@ -7,6 +7,7 @@
 use crate::{
     db::sqlite::SqliteCatalog,
     engine::create::{ensure_absolute_sources, get_unique_dir_parents},
+    utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
 use std::{fs, path::PathBuf};
@@ -131,7 +132,7 @@ fn removal_targets(
             {
                 return Some(canonical);
             }
-            unmatched.push(path.display().to_string());
+            unmatched.push(escaped_path(&path));
             None
         })
         .collect()
@@ -369,6 +370,44 @@ mod tests {
         let result = edit(request(temp_dir.path(), &name, &[], &[], &[], &[]))?;
         assert_eq!(result.directories, vec![PathBuf::from("/data")]);
         assert_eq!(result.files, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sources_that_are_not_utf8_are_added_and_removed_by_their_bytes() -> Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let (temp_dir, name) = setup(&["/data"], &[])?;
+        let raw = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+
+        let mut add = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        add.add_directories = vec![raw(b"/srv/d\xFE"), raw(b"/srv/d\xFF")];
+        add.add_files = vec![raw(b"/etc/caf\xE9.conf")];
+        let added = edit(add)?;
+        assert_eq!(
+            added.directories,
+            vec![
+                PathBuf::from("/data"),
+                raw(b"/srv/d\xFE"),
+                raw(b"/srv/d\xFF")
+            ]
+        );
+        assert_eq!(added.files, vec![raw(b"/etc/caf\xE9.conf")]);
+
+        // Removing one leaves the name that differs in a single byte, and a
+        // removal that matches nothing is reported with its bytes spelled out.
+        let mut remove = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        remove.remove_directories = vec![raw(b"/srv/d\xFE"), raw(b"/srv/d\xFD")];
+        remove.remove_files = vec![raw(b"/etc/caf\xE9.conf")];
+        let removed = edit(remove)?;
+        assert_eq!(
+            removed.directories,
+            vec![PathBuf::from("/data"), raw(b"/srv/d\xFF")]
+        );
+        assert_eq!(removed.files, Vec::<PathBuf>::new());
+        assert_eq!(removed.unmatched_removals, vec!["/srv/d\\xFD".to_string()]);
 
         Ok(())
     }

@@ -1,6 +1,7 @@
 use crate::{
     cli::{actions::Action, globals::GlobalArgs},
     engine::edit::{EditBackupRequest, EditBackupResult, edit},
+    utils::format::escaped_path,
 };
 use anyhow::Result;
 
@@ -43,16 +44,8 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
 fn print_config(name: &str, result: &EditBackupResult) {
     println!("Backup: {name}");
-    let dirs: Vec<String> = result
-        .directories
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    let files: Vec<String> = result
-        .files
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
+    let dirs: Vec<String> = result.directories.iter().map(|p| escaped_path(p)).collect();
+    let files: Vec<String> = result.files.iter().map(|p| escaped_path(p)).collect();
     print_section("Directories", &dirs);
     print_section("Files", &files);
     print_section("Destinations", &result.destinations);

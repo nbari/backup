@@ -29,15 +29,15 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .collect(),
 
         remove_directories: matches
-            .get_many::<String>("rm-dir")
+            .get_many::<PathBuf>("rm-dir")
             .unwrap_or_default()
-            .map(PathBuf::from)
+            .cloned()
             .collect(),
 
         remove_files: matches
-            .get_many::<String>("rm-file")
+            .get_many::<PathBuf>("rm-file")
             .unwrap_or_default()
-            .map(PathBuf::from)
+            .cloned()
             .collect(),
 
         remove_destinations: matches

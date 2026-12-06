@@ -6,7 +6,7 @@ pub mod show;
 pub mod verify;
 pub mod view;
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 #[derive(Debug)]
 pub enum Action {
@@ -28,7 +28,7 @@ pub enum Action {
         name: String,
         depth: usize,
         version: Option<i64>,
-        target: Option<String>,
+        target: Option<OsString>,
     },
     Edit {
         name: String,

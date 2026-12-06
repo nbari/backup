@@ -405,6 +405,47 @@ mod tests {
         Ok(())
     }
 
+    // Other platforms' file systems refuse such a name.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn repair_reseals_from_a_source_whose_name_is_not_utf8() -> Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let fx = setup(1).await?;
+        let source = fx
+            .src
+            .join(OsStr::from_bytes(b"d\xFF"))
+            .join(OsStr::from_bytes(b"caf\xE9.txt"));
+        fs::create_dir_all(source.parent().ok_or_else(|| anyhow!("no parent"))?)?;
+        fs::write(&source, b"only under an invalid name")?;
+        run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: fx.cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            progress: None,
+            naming_key: fx.naming_key.clone(),
+        })
+        .await?;
+
+        let id = blake3_keyed_bytes(b"only under an invalid name", &fx.naming_key);
+        let store = fx.store(0)?;
+        store.remove(&id).await?;
+
+        let report = verify(&fx.cfg, "t", true, Some(fx.naming_key.clone())).await?;
+
+        assert_eq!(report.missing, 1);
+        assert_eq!(report.repaired_by_reseal, 1);
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
+        let catalog = SqliteCatalog::open(&fx.cfg.join("t.db"))?;
+        assert_eq!(
+            decrypt_blob(&catalog, &store, &fx.mnemonic, &id).await?,
+            b"only under an invalid name"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repair_copies_from_healthy_destination() -> Result<()> {
         let fx = setup(2).await?;

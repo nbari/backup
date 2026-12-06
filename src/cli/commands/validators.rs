@@ -1,7 +1,16 @@
 //! Shared clap value parsers for backup command arguments.
 
-use clap::builder::ValueParser;
-use std::{fs, path::PathBuf};
+use crate::utils::format::escaped_path;
+use clap::{
+    Arg, Command,
+    builder::{TypedValueParser, ValueParser},
+    error::ErrorKind,
+};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Accept a backup name of ASCII alphanumerics and underscores (but not a lone underscore).
 #[must_use]
@@ -19,47 +28,63 @@ pub fn is_alphanumeric() -> ValueParser {
     })
 }
 
-/// The canonical form of a source path: absolute, with symlinks, `.` and `..`
-/// resolved, so it names the same file however it was typed and wherever `run` is
-/// started from. `None` if the path does not exist.
+/// Parses a source path into its canonical form: absolute, with symlinks, `.` and
+/// `..` resolved, so it names the same file however it was typed and wherever
+/// `run` is started from.
 ///
-/// A canonical path that is not valid UTF-8 is refused: the catalog stores paths
-/// as text, so it would be recorded under a different name.
-fn canonical_source(s: &str) -> std::result::Result<Option<PathBuf>, String> {
-    let Ok(path) = fs::canonicalize(s) else {
-        return Ok(None);
-    };
-    if path.to_str().is_none() {
-        return Err(format!(
-            "Path resolves to a name that is not valid UTF-8: '{s}'"
-        ));
+/// The path is taken and kept as bytes: neither what was typed nor what it
+/// resolves to has to be valid UTF-8. A path that does not exist, or is not of
+/// the expected kind, is refused with a message that spells it out on one line
+/// (see [`escaped_path`]) instead of echoing it as typed.
+#[derive(Clone)]
+struct Source {
+    kind: &'static str,
+    is_kind: fn(&Path) -> bool,
+}
+
+impl TypedValueParser for Source {
+    type Value = PathBuf;
+
+    fn parse_ref(
+        &self,
+        cmd: &Command,
+        _arg: Option<&Arg>,
+        value: &OsStr,
+    ) -> std::result::Result<PathBuf, clap::Error> {
+        fs::canonicalize(value)
+            .ok()
+            .filter(|path| (self.is_kind)(path))
+            .ok_or_else(|| {
+                let kind = self.kind;
+                clap::Error::raw(
+                    ErrorKind::ValueValidation,
+                    format!(
+                        "Invalid {kind} path or {kind} does not exist: '{}'\n",
+                        escaped_path(Path::new(value))
+                    ),
+                )
+                .with_cmd(cmd)
+            })
     }
-    Ok(Some(path))
 }
 
 /// Accept a path that exists and is a file, and return its canonical form (see
-/// [`canonical_source`]).
+/// [`Source`]).
 #[must_use]
 pub fn is_file() -> ValueParser {
-    ValueParser::from(move |s: &str| -> std::result::Result<PathBuf, String> {
-        match canonical_source(s)? {
-            Some(path) if path.is_file() => Ok(path),
-            _ => Err(format!("Invalid file path or file does not exist: '{s}'")),
-        }
+    ValueParser::new(Source {
+        kind: "file",
+        is_kind: Path::is_file,
     })
 }
 
 /// Accept a path that exists and is a directory, and return its canonical form
-/// (see [`canonical_source`]).
+/// (see [`Source`]).
 #[must_use]
 pub fn is_dir() -> ValueParser {
-    ValueParser::from(move |s: &str| -> std::result::Result<PathBuf, String> {
-        match canonical_source(s)? {
-            Some(path) if path.is_dir() => Ok(path),
-            _ => Err(format!(
-                "Invalid directory path or directory does not exist: '{s}'"
-            )),
-        }
+    ValueParser::new(Source {
+        kind: "directory",
+        is_kind: Path::is_dir,
     })
 }
 
@@ -67,16 +92,11 @@ pub fn is_dir() -> ValueParser {
 mod tests {
     use super::*;
     use anyhow::{Result, anyhow};
-    use clap::{Arg, Command};
-    use std::path::Path;
 
     fn parse(parser: ValueParser, value: &Path) -> Result<PathBuf> {
-        let value = value
-            .to_str()
-            .ok_or_else(|| anyhow!("test path is not UTF-8"))?;
         let matches = Command::new("t")
             .arg(Arg::new("path").value_parser(parser))
-            .try_get_matches_from(["t", value])?;
+            .try_get_matches_from([OsStr::new("t"), value.as_os_str()])?;
         matches
             .get_one::<PathBuf>("path")
             .cloned()
@@ -140,20 +160,32 @@ mod tests {
     // Other platforms' filesystems refuse to create such a name.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_target_that_is_not_utf8_is_rejected() -> Result<()> {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    fn a_source_that_is_not_utf8_is_kept_byte_for_byte() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
 
         let tmp = tempfile::tempdir()?;
-        let target = tmp.path().join(OsStr::from_bytes(b"caf\xe9.txt"));
-        fs::write(&target, b"x")?;
-        let link = tmp.path().join("link.txt");
-        std::os::unix::fs::symlink(&target, &link)?;
+        let root = fs::canonicalize(tmp.path())?;
+        let dir = root.join(OsStr::from_bytes(b"d\xff"));
+        let file = dir.join(OsStr::from_bytes(b"caf\xe9.txt"));
+        fs::create_dir(&dir)?;
+        fs::write(&file, b"x")?;
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&file, &link)?;
 
-        // The link's own name is valid UTF-8; what it resolves to is not.
-        let error = parse(is_file(), &link)
+        // Typed with its raw bytes, or reached through a link with a valid name.
+        assert_eq!(parse(is_dir(), &dir)?, dir);
+        assert_eq!(parse(is_file(), &file)?, file);
+        assert_eq!(parse(is_file(), &link)?, file);
+
+        // An error spells the path out, on one line, and nothing else of it.
+        let missing = root.join(OsStr::from_bytes(b"two\nlines\xff"));
+        let error = parse(is_file(), &missing)
             .err()
-            .ok_or_else(|| anyhow!("a non-UTF-8 target was accepted"))?;
-        assert!(error.to_string().contains("not valid UTF-8"));
+            .ok_or_else(|| anyhow!("a missing file was accepted"))?
+            .to_string();
+        assert!(error.contains("two\\x0Alines\\xFF'"), "{error}");
+        assert!(!error.contains("two\n"), "{error}");
+        assert!(!error.contains('\u{FFFD}'), "{error}");
         Ok(())
     }
 }

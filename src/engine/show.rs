@@ -1,5 +1,5 @@
-use crate::db::sqlite::SqliteCatalog;
-use anyhow::{Result, anyhow};
+use crate::{db::sqlite::SqliteCatalog, utils::format::escaped_path};
+use anyhow::{Context, Result, anyhow};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -21,7 +21,9 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
     let mut backups = Vec::new();
 
     for db_file in db_files {
-        let catalog = SqliteCatalog::open(&db_file)?;
+        // One catalog that cannot be opened must say which one it is.
+        let catalog = SqliteCatalog::open(&db_file)
+            .with_context(|| format!("Cannot open {}", escaped_path(&db_file)))?;
         let name = db_file
             .file_stem()
             .ok_or_else(|| anyhow!("Invalid backup database file name"))?

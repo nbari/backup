@@ -1,4 +1,4 @@
-use crate::{cli::globals::GlobalArgs, engine::show::list};
+use crate::{cli::globals::GlobalArgs, engine::show::list, utils::format::escaped_path};
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -54,7 +54,7 @@ fn print_tree(label: &str, entries: &[PathBuf], indent: usize) {
             "{:indent$}{} {}",
             "",
             prefix,
-            entry.display(),
+            escaped_path(entry),
             indent = indent
         );
     }

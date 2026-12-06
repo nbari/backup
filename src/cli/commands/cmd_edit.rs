@@ -1,5 +1,6 @@
 use crate::cli::commands::validators;
-use clap::{Arg, ArgAction, Command, builder::NonEmptyStringValueParser};
+use clap::{Arg, ArgAction, Command, builder::NonEmptyStringValueParser, value_parser};
+use std::path::PathBuf;
 
 pub fn command() -> Command {
     Command::new("edit")
@@ -39,14 +40,14 @@ pub fn command() -> Command {
                 .action(ArgAction::Append)
                 .long("rm-dir")
                 .help("Remove a configured directory (path need not exist)")
-                .value_parser(NonEmptyStringValueParser::new()),
+                .value_parser(value_parser!(PathBuf)),
         )
         .arg(
             Arg::new("rm-file")
                 .action(ArgAction::Append)
                 .long("rm-file")
                 .help("Remove a configured file (path need not exist)")
-                .value_parser(NonEmptyStringValueParser::new()),
+                .value_parser(value_parser!(PathBuf)),
         )
         .arg(
             Arg::new("rm-to")
@@ -83,17 +84,17 @@ mod tests {
             "/gone/file.txt",
         ])?;
 
-        let rm_dirs: Vec<&String> = matches
-            .get_many::<String>("rm-dir")
+        let rm_dirs: Vec<&PathBuf> = matches
+            .get_many::<PathBuf>("rm-dir")
             .unwrap_or_default()
             .collect();
-        let rm_files: Vec<&String> = matches
-            .get_many::<String>("rm-file")
+        let rm_files: Vec<&PathBuf> = matches
+            .get_many::<PathBuf>("rm-file")
             .unwrap_or_default()
             .collect();
 
-        assert_eq!(rm_dirs, vec!["/gone/dir"]);
-        assert_eq!(rm_files, vec!["/gone/file.txt"]);
+        assert_eq!(rm_dirs, vec![&PathBuf::from("/gone/dir")]);
+        assert_eq!(rm_files, vec![&PathBuf::from("/gone/file.txt")]);
         Ok(())
     }
 

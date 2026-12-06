@@ -1,4 +1,5 @@
 use clap::{Arg, Command, builder::NonEmptyStringValueParser, value_parser};
+use std::ffi::OsString;
 
 pub fn command() -> Command {
     Command::new("view")
@@ -13,7 +14,8 @@ pub fn command() -> Command {
         .arg(
             Arg::new("target")
                 .help("A file id (e.g. 7 or #7) to resolve, or an absolute path to drill into")
-                .value_parser(NonEmptyStringValueParser::new()),
+                // A path is taken as typed: a name need not be valid UTF-8.
+                .value_parser(value_parser!(OsString)),
         )
         .arg(
             Arg::new("depth")
@@ -49,6 +51,23 @@ mod tests {
         );
         assert_eq!(matches.get_one::<usize>("depth").copied(), Some(2));
         assert_eq!(matches.get_one::<i64>("version").copied(), None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_is_taken_as_typed() -> Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let target = OsStr::from_bytes(b"/data/caf\xE9");
+        let matches =
+            command().try_get_matches_from([OsStr::new("view"), OsStr::new("test"), target])?;
+        assert_eq!(
+            matches
+                .get_one::<OsString>("target")
+                .map(OsString::as_os_str),
+            Some(target)
+        );
         Ok(())
     }
 

@@ -41,6 +41,16 @@ Strict lints are configured in `Cargo.toml`, including `clippy::pedantic`,
 `large_stack_arrays`. Prefer explicit error propagation with `anyhow::Result`
 and `?`.
 
+Source paths and the names found under them are bytes, not text. Keep them as
+`Path`/`PathBuf` end to end; the catalog stores them as BLOBs (`path_bytes` in
+`src/db/sqlite.rs`). Never convert one with `to_string_lossy()` or `display()`,
+neither on its way to the catalog or a lookup nor to print it: every message,
+listing and log line uses `utils::format::escaped_path`. Destinations are text
+(a local path or an S3 target).
+
+A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`. There are
+no migrations yet; add them there once real backups have to be kept.
+
 ## Testing Guidelines
 
 Add focused tests near changed code. Database tests should assert version and

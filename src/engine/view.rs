@@ -6,10 +6,15 @@
 //! are navigated by path. Tree construction is pure and unit-tested here; the
 //! CLI action only prints.
 
-use crate::db::sqlite::{SqliteCatalog, ViewEntry};
+use crate::{
+    db::sqlite::{SqliteCatalog, ViewEntry},
+    utils::format::escaped_path,
+};
 use anyhow::{Result, anyhow};
 use std::{
     collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -30,9 +35,12 @@ pub enum ViewTarget {
 }
 
 /// A node in the backed-up file tree.
+///
+/// Children are keyed by their exact name, so names that would look alike once
+/// decoded stay separate entries; text is made only when a line is rendered.
 #[derive(Debug, Default)]
 pub struct TreeNode {
-    children: BTreeMap<String, TreeNode>,
+    children: BTreeMap<OsString, TreeNode>,
     is_file: bool,
     /// File id (`name_id`) for leaf files; `None` for directories.
     id: Option<i64>,
@@ -43,21 +51,25 @@ pub struct TreeNode {
 /// Classify a `view` target argument as a file id or a directory path.
 ///
 /// Accepts `7` or `#7` for ids and an absolute path (`/home/user`) for drill-down.
+/// A path is taken as the bytes it was typed with, valid UTF-8 or not.
 ///
 /// # Errors
 /// Returns an error if the argument is neither a numeric id nor an absolute path.
-pub fn parse_target(raw: &str) -> Result<ViewTarget> {
-    if raw.starts_with('/') {
+pub fn parse_target(raw: &OsStr) -> Result<ViewTarget> {
+    if raw.as_bytes().starts_with(b"/") {
         return Ok(ViewTarget::Path(PathBuf::from(raw)));
     }
 
-    let digits = raw.strip_prefix('#').unwrap_or(raw);
-    if let Ok(id) = digits.parse::<i64>() {
-        return Ok(ViewTarget::Id(id));
+    if let Some(text) = raw.to_str() {
+        let digits = text.strip_prefix('#').unwrap_or(text);
+        if let Ok(id) = digits.parse::<i64>() {
+            return Ok(ViewTarget::Id(id));
+        }
     }
 
     Err(anyhow!(
-        "expected a numeric id (e.g. 7 or #7) or an absolute path (e.g. /home/user); got \"{raw}\""
+        "expected a numeric id (e.g. 7 or #7) or an absolute path (e.g. /home/user); got \"{}\"",
+        escaped_path(Path::new(raw))
     ))
 }
 
@@ -134,7 +146,7 @@ pub fn build_tree(entries: &[ViewEntry]) -> TreeNode {
 #[must_use]
 pub fn render_lines(root: &TreeNode, depth: usize) -> Vec<String> {
     let mut rows: Vec<(Option<i64>, String)> = Vec::new();
-    let entries: Vec<(&String, &TreeNode)> = root.children.iter().collect();
+    let entries: Vec<(&OsString, &TreeNode)> = root.children.iter().collect();
     let total = entries.len();
 
     for (index, (name, node)) in entries.into_iter().enumerate() {
@@ -201,14 +213,14 @@ impl TreeNode {
     }
 }
 
-fn path_segments(path: &Path) -> Vec<String> {
+fn path_segments(path: &Path) -> Vec<OsString> {
     path.components()
         .map(|component| match component {
-            Component::RootDir => "/".to_string(),
-            Component::Prefix(prefix) => prefix.as_os_str().to_string_lossy().into_owned(),
-            Component::Normal(segment) => segment.to_string_lossy().into_owned(),
-            Component::CurDir => ".".to_string(),
-            Component::ParentDir => "..".to_string(),
+            Component::RootDir => OsString::from("/"),
+            Component::Prefix(prefix) => prefix.as_os_str().to_os_string(),
+            Component::Normal(segment) => segment.to_os_string(),
+            Component::CurDir => OsString::from("."),
+            Component::ParentDir => OsString::from(".."),
         })
         .collect()
 }
@@ -216,8 +228,11 @@ fn path_segments(path: &Path) -> Vec<String> {
 /// Collapse a chain of single-child directories into one display segment, e.g.
 /// `/` → `home` → `user1` becomes `/home/user1`. Stops at a branch or a file so
 /// the contents stay listable.
-fn collapse<'a>(name: &str, node: &'a TreeNode) -> (String, &'a TreeNode) {
-    let mut display = name.to_string();
+///
+/// The display segment is text, spelled by [`escaped_path`]: one line per entry,
+/// and never the same text for two different names.
+fn collapse<'a>(name: &OsStr, node: &'a TreeNode) -> (String, &'a TreeNode) {
+    let mut display = escaped_path(Path::new(name));
     let mut current = node;
 
     while !current.is_file && current.children.len() == 1 {
@@ -229,12 +244,10 @@ fn collapse<'a>(name: &str, node: &'a TreeNode) -> (String, &'a TreeNode) {
         }
 
         // Avoid a leading "//" when collapsing the filesystem root.
-        if display == "/" {
-            display.push_str(child_name);
-        } else {
+        if display != "/" {
             display.push('/');
-            display.push_str(child_name);
         }
+        display.push_str(&escaped_path(Path::new(child_name)));
         current = child;
     }
 
@@ -242,7 +255,7 @@ fn collapse<'a>(name: &str, node: &'a TreeNode) -> (String, &'a TreeNode) {
 }
 
 fn render_node(
-    name: &str,
+    name: &OsStr,
     node: &TreeNode,
     depth: usize,
     level: usize,
@@ -271,7 +284,7 @@ fn render_node(
     rows.push((None, format!("{prefix}{connector}{display}/")));
 
     let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
-    let entries: Vec<(&String, &TreeNode)> = target.children.iter().collect();
+    let entries: Vec<(&OsString, &TreeNode)> = target.children.iter().collect();
     let total = entries.len();
 
     for (index, (child_name, child)) in entries.into_iter().enumerate() {
@@ -307,20 +320,78 @@ mod tests {
 
     fn child<'a>(node: &'a TreeNode, key: &str) -> Result<&'a TreeNode> {
         node.children
-            .get(key)
+            .get(OsStr::new(key))
             .ok_or_else(|| anyhow!("missing child {key}"))
     }
 
     #[test]
     fn parse_target_classifies_ids_and_paths() -> Result<()> {
-        assert_eq!(parse_target("7")?, ViewTarget::Id(7));
-        assert_eq!(parse_target("#7")?, ViewTarget::Id(7));
+        assert_eq!(parse_target(OsStr::new("7"))?, ViewTarget::Id(7));
+        assert_eq!(parse_target(OsStr::new("#7"))?, ViewTarget::Id(7));
         assert_eq!(
-            parse_target("/a/b")?,
+            parse_target(OsStr::new("/a/b"))?,
             ViewTarget::Path(PathBuf::from("/a/b"))
         );
-        assert!(parse_target("nope").is_err());
+        assert!(parse_target(OsStr::new("nope")).is_err());
+
+        // A path is taken byte for byte; anything else must be a number.
+        let raw = OsStr::from_bytes(b"/a/caf\xE9");
+        assert_eq!(parse_target(raw)?, ViewTarget::Path(PathBuf::from(raw)));
+        let error = parse_target(OsStr::from_bytes(b"7\xFF"))
+            .err()
+            .ok_or_else(|| anyhow!("an id with an invalid byte was accepted"))?;
+        assert!(error.to_string().ends_with("got \"7\\xFF\""));
         Ok(())
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_stay_separate_and_are_spelled_out() {
+        let raw = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+        let entries = [
+            ViewEntry {
+                id: 1,
+                path: raw(b"/r/a\xFE"),
+            },
+            ViewEntry {
+                id: 2,
+                path: raw(b"/r/a\xFF"),
+            },
+            // What both would have been stored as by a lossy conversion.
+            ViewEntry {
+                id: 3,
+                path: PathBuf::from("/r/a\u{FFFD}"),
+            },
+            ViewEntry {
+                id: 4,
+                path: raw(b"/r/d\xFF/sub/in.txt"),
+            },
+            // Text that looks like the spelling of id 2, and a name with a line
+            // break in it.
+            ViewEntry {
+                id: 5,
+                path: PathBuf::from("/r/a\\xFF"),
+            },
+            ViewEntry {
+                id: 6,
+                path: PathBuf::from("/r/two\nlines"),
+            },
+        ];
+
+        let lines = render_lines(&build_tree(&entries), 0);
+
+        assert_eq!(
+            lines,
+            vec![
+                "    └── /r/",
+                "[5]     ├── a\\\\xFF",
+                "[3]     ├── a\u{FFFD}",
+                "[1]     ├── a\\xFE",
+                "[2]     ├── a\\xFF",
+                "        ├── d\\xFF/sub/",
+                "[4]     │   └── in.txt",
+                "[6]     └── two\\x0Alines",
+            ]
+        );
     }
 
     #[test]

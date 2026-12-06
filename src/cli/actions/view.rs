@@ -3,6 +3,7 @@ use crate::{
     engine::view::{
         ViewTarget, build_tree, load_snapshot, parse_target, render_lines, resolve_file,
     },
+    utils::format::escaped_path,
 };
 use anyhow::Result;
 use std::path::Path;
@@ -53,7 +54,7 @@ fn list_tree(
             format_timestamp(snapshot.timestamp)
         );
         if let Some(root) = root {
-            println!("Path: {}", root.display());
+            println!("Path: {}", escaped_path(root));
         }
         println!();
     }
@@ -62,7 +63,7 @@ fn list_tree(
         match root {
             Some(root) => println!(
                 "(no files under {} in version {})",
-                root.display(),
+                escaped_path(root),
                 snapshot.version
             ),
             None => println!("(no files in version {})", snapshot.version),
@@ -87,8 +88,8 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
     match path {
         Some(path) => {
             println!("File #{id} (version {resolved_version}):");
-            println!("  {}", path.display());
-            println!("Would restore to: {}", path.display());
+            println!("  {}", escaped_path(&path));
+            println!("Would restore to: {}", escaped_path(&path));
         }
         None => println!("No file with id {id} in version {resolved_version}."),
     }

@@ -8,7 +8,10 @@ use crate::{
         },
         wkey,
     },
-    utils::{crypto::unseal_naming_key, format::format_duration},
+    utils::{
+        crypto::unseal_naming_key,
+        format::{escaped_path, format_duration},
+    },
 };
 use anyhow::{Result, anyhow};
 use bip39::{Language, Mnemonic};
@@ -116,7 +119,7 @@ impl RunProgressRenderer {
                 if let Some(index) = worker_id.checked_sub(1)
                     && let Some(worker) = workers.get(index)
                 {
-                    worker.set_message(path.display().to_string());
+                    worker.set_message(escaped_path(&path));
                 }
             }
             RunProgress::WorkerFinished(worker_id) => {
