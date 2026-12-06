@@ -201,7 +201,7 @@ mod tests {
         // Adding /data should subsume the standalone file.
         let result = edit(request(temp_dir.path(), &name, &["/data"], &[], &[], &[]))?;
         assert_eq!(result.directories, vec![PathBuf::from("/data")]);
-        assert!(result.files.is_empty());
+        assert_eq!(result.files, Vec::<PathBuf>::new());
 
         Ok(())
     }
