@@ -25,6 +25,7 @@ pub fn new(config_path: PathBuf) -> Command {
         .after_help("Note: To exclude specific files or directories from backups, create a `.backupignore` file in the backup directory and list the patterns to exclude.")
         .arg_required_else_help(true)
         .version(env!("CARGO_PKG_VERSION"))
+        .long_version(env!("BACKUP_LONG_VERSION"))
         .color(ColorChoice::Auto)
         .styles(styles)
         .arg(
@@ -75,6 +76,22 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_version_flags() -> Result<()> {
+        for (flag, expected) in [
+            ("-V", env!("CARGO_PKG_VERSION")),
+            ("--version", env!("BACKUP_LONG_VERSION")),
+        ] {
+            let output = new(PathBuf::from("."))
+                .try_get_matches_from(["backup", flag])
+                .err()
+                .context("version flag should exit after printing")?;
+            assert_eq!(output.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(output.to_string(), format!("backup {expected}\n"));
+        }
         Ok(())
     }
 
