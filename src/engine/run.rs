@@ -108,10 +108,18 @@ struct UploadOutcome {
     skipped: usize,
 }
 
+type ScanTask = tokio::task::JoinHandle<Result<Option<ScannedFile>>>;
+
 struct QueuedScan {
-    tasks: FuturesUnordered<tokio::task::JoinHandle<Result<Option<ScannedFile>>>>,
+    tasks: FuturesUnordered<ScanTask>,
     queued_files: usize,
+    /// Entries that could not be read. Their state is unknown, so the run must
+    /// not record anything as deleted.
     skipped_entries: usize,
+    /// Configured files (`-f/--file`) that are gone while the directory that held
+    /// them is still there. They are reported in the skipped log, but they are
+    /// known to be deleted, so they do not stop the run from closing deleted files.
+    missing_files: usize,
 }
 
 struct ScanResults {
@@ -155,6 +163,7 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
 
     let queued_scan = queue_scan_tasks(
         &catalog.configured_directories()?,
+        &catalog.configured_files()?,
         request.ignore_rules,
         request.progress.clone(),
         &skipped_files_log,
@@ -165,6 +174,7 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
     if let Some(progress) = &request.progress {
         progress(RunProgress::FilesDiscovered(queued_scan.queued_files));
     }
+    let missing_files = queued_scan.missing_files;
 
     let scan_results = collect_scan_results(
         queued_scan.tasks,
@@ -195,6 +205,10 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
         destination_count = dc;
         skipped_entries += upload_skipped;
     }
+
+    // Reported with the other skipped entries, after the decision to close
+    // deleted files, which they must not block.
+    skipped_entries += missing_files;
 
     if skipped_entries == 0 {
         cleanup_skipped_log(&skipped_files_log).await?;
@@ -443,67 +457,208 @@ async fn seal_one(
     Ok(Some((sealed.wrapped_key, sealed.ephemeral_public_key)))
 }
 
+/// Spawns one hashing task per file, bounded by the scan worker count.
+struct ScanSpawner {
+    semaphore: Arc<Semaphore>,
+    available_workers: WorkerPool,
+    skipped_files_log: PathBuf,
+    progress: Option<ProgressCallback>,
+    naming_key: NamingKey,
+}
+
+impl ScanSpawner {
+    fn spawn(&self, file_path: PathBuf) -> ScanTask {
+        let semaphore = self.semaphore.clone();
+        let log_file = self.skipped_files_log.clone();
+        let progress = self.progress.clone();
+        let available_workers = self.available_workers.clone();
+        let naming_key = self.naming_key.clone();
+
+        tokio::spawn(async move {
+            let _permit = semaphore.acquire_owned().await?;
+            // `worker` releases its id on drop (incl. on panic/error).
+            let worker = acquire_worker_id(&available_workers)?;
+            process_file(file_path, log_file, progress, worker.id(), &naming_key).await
+        })
+    }
+}
+
+/// Queue a hashing task for every file under the configured directories and for
+/// every configured file (`-f/--file`) that the directory walks did not reach.
+///
+/// Ignore rules apply to the directory walks only: a configured file is an
+/// explicit choice and is always scanned.
 async fn queue_scan_tasks(
     directories: &[PathBuf],
+    files: &[PathBuf],
     ignore_rules: IgnoreRules,
     progress: Option<ProgressCallback>,
     skipped_files_log: &Path,
     naming_key: &NamingKey,
 ) -> Result<QueuedScan> {
-    let tasks = FuturesUnordered::new();
     let worker_count = scan_worker_count();
-    let semaphore = Arc::new(Semaphore::new(worker_count));
-    let available_workers = new_worker_pool(worker_count);
-    let mut queued_files = 0_usize;
-    let mut skipped_entries = 0_usize;
+    let spawner = ScanSpawner {
+        semaphore: Arc::new(Semaphore::new(worker_count)),
+        available_workers: new_worker_pool(worker_count),
+        skipped_files_log: skipped_files_log.to_path_buf(),
+        progress,
+        naming_key: naming_key.clone(),
+    };
+    let mut queued = QueuedScan {
+        tasks: FuturesUnordered::new(),
+        queued_files: 0,
+        skipped_entries: 0,
+        missing_files: 0,
+    };
+    // Configured files not queued yet; a directory walk that reaches one takes it
+    // out, so no file is scanned twice.
+    let mut pending_files: HashSet<&Path> = files
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|file| file.is_absolute())
+        .collect();
 
     for directory in directories {
         if !directory.exists() {
             return Err(anyhow!("Directory does not exist: {}", directory.display()));
         }
 
-        let iterator = walk_directory(directory, ignore_rules);
-
-        for file_result in iterator {
+        for file_result in walk_directory(directory, ignore_rules) {
             match file_result {
                 Ok(file_path) => {
+                    // Reached by the walk: whatever happens to it is reported here.
+                    pending_files.remove(file_path.as_path());
                     if file_path.exists() {
-                        queued_files += 1;
-                        let semaphore = semaphore.clone();
-                        let log_file = skipped_files_log.to_path_buf();
-                        let progress = progress.clone();
-                        let available_workers = available_workers.clone();
-                        let naming_key = naming_key.clone();
-
-                        tasks.push(tokio::spawn(async move {
-                            let _permit = semaphore.acquire_owned().await?;
-                            // `worker` releases its id on drop (incl. on panic/error).
-                            let worker = acquire_worker_id(&available_workers)?;
-                            process_file(file_path, log_file, progress, worker.id(), &naming_key)
-                                .await
-                        }));
+                        queued.queued_files += 1;
+                        queued.tasks.push(spawner.spawn(file_path));
                     } else {
                         log_skipped_entry(
                             skipped_files_log,
                             &format!("Missing file: {}", file_path.display()),
                         )
                         .await?;
-                        skipped_entries += 1;
+                        queued.skipped_entries += 1;
                     }
                 }
                 Err(err) => {
                     log_skipped_entry(skipped_files_log, &format!("Walk error: {err}")).await?;
-                    skipped_entries += 1;
+                    queued.skipped_entries += 1;
                 }
             }
         }
     }
 
-    Ok(QueuedScan {
-        tasks,
-        queued_files,
-        skipped_entries,
-    })
+    for file in files {
+        // Already queued by a directory walk, or listed twice. A relative path is
+        // never matched against the walk, so it is always reported.
+        if file.is_absolute() && !pending_files.remove(file.as_path()) {
+            continue;
+        }
+
+        match configured_file_state(file).await {
+            ConfiguredFile::Regular => {
+                queued.queued_files += 1;
+                queued.tasks.push(spawner.spawn(file.clone()));
+            }
+            ConfiguredFile::Deleted => {
+                let message = format!("Missing configured file: {}", file.display());
+                log_skipped_entry(skipped_files_log, &message).await?;
+                queued.missing_files += 1;
+            }
+            ConfiguredFile::Unknown(message) => {
+                log_skipped_entry(skipped_files_log, &message).await?;
+                queued.skipped_entries += 1;
+            }
+        }
+    }
+
+    Ok(queued)
+}
+
+/// What the scan found at a configured file's path.
+enum ConfiguredFile {
+    /// A regular file: scan it.
+    Regular,
+    /// Gone, while the directory that held it is still there.
+    Deleted,
+    /// It cannot be scanned and cannot be told to be deleted either; the message
+    /// goes to the skipped log.
+    Unknown(String),
+}
+
+/// Look at a configured file. Like the directory walk, this follows symlinks.
+///
+/// A file that is not found counts as deleted only when the directory that held it
+/// can be opened and does not list it. If that directory is gone as well (a volume
+/// that is not mounted, a renamed parent) the file may still exist, so its state
+/// is unknown, like any other entry that could not be read. A relative path, which
+/// only a catalog made by an earlier version can hold, names a different file in
+/// every working directory and is never looked up.
+async fn configured_file_state(file: &Path) -> ConfiguredFile {
+    if !file.is_absolute() {
+        return ConfiguredFile::Unknown(format!(
+            "Relative configured file skipped, add it again with `edit -f`: {}",
+            file.display()
+        ));
+    }
+
+    if let Some(state) = found_configured_file(file).await {
+        return state;
+    }
+
+    // Not found by its path. That alone does not tell a deleted file from a
+    // directory that was away for a moment, so ask the directory itself.
+    let unreachable =
+        || ConfiguredFile::Unknown(format!("Configured file not reachable: {}", file.display()));
+    let Some(listed) = directory_lists(file).await else {
+        return unreachable();
+    };
+
+    // The directory is there. Look the path up once more: the filesystem, not the
+    // byte comparison of the listing, decides which names are the same (on a
+    // case-insensitive one the entry may be spelled differently).
+    match found_configured_file(file).await {
+        Some(state) => state,
+        // Listed, yet not readable: a dangling symlink, or the directory left again.
+        None if listed => unreachable(),
+        // Not listed under this spelling. Only an entry that is absent without
+        // following a link is deleted; a symlink whose target is away is not.
+        None => match tokio::fs::symlink_metadata(file).await {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => ConfiguredFile::Deleted,
+            _ => unreachable(),
+        },
+    }
+}
+
+/// Whether the directory that holds `file` lists an entry with its name, read
+/// from one open handle on that directory. `None` if the directory cannot be read.
+async fn directory_lists(file: &Path) -> Option<bool> {
+    let name = file.file_name()?;
+    let mut entries = tokio::fs::read_dir(file.parent()?).await.ok()?;
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) if entry.file_name() == name => return Some(true),
+            Ok(Some(_)) => {}
+            Ok(None) => return Some(false),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// What is at `file`, or `None` when nothing is.
+async fn found_configured_file(file: &Path) -> Option<ConfiguredFile> {
+    match tokio::fs::metadata(file).await {
+        Ok(metadata) if metadata.is_file() => Some(ConfiguredFile::Regular),
+        Ok(_) => Some(ConfiguredFile::Unknown(format!(
+            "Not a regular file: {}",
+            file.display()
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => Some(ConfiguredFile::Unknown(format!(
+            "Cannot read configured file {}: {err}",
+            file.display()
+        ))),
+    }
 }
 
 /// Pool of free worker ids (used only for labelling progress rows). A plain
@@ -554,7 +709,7 @@ fn acquire_worker_id(pool: &WorkerPool) -> Result<WorkerId> {
 }
 
 async fn collect_scan_results(
-    mut tasks: FuturesUnordered<tokio::task::JoinHandle<Result<Option<ScannedFile>>>>,
+    mut tasks: FuturesUnordered<ScanTask>,
     progress: Option<&ProgressCallback>,
     skipped_files_log: &Path,
     initial_skipped_entries: usize,
@@ -694,6 +849,9 @@ async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
         .await?;
 
     file.write_all(format!("{message}\n").as_bytes()).await?;
+    // tokio hands the write to a blocking thread: without the flush the entry may
+    // land after this returns, and after a later entry.
+    file.flush().await?;
 
     Ok(())
 }
@@ -1487,6 +1645,403 @@ mod tests {
         let blob = store.get(&id).await?;
         let plaintext = open_content(&blob, &id, &key)?;
         assert_eq!(plaintext.as_slice(), b"hello world");
+
+        Ok(())
+    }
+
+    /// A backup named "t" with one source directory holding `a.txt`, one configured
+    /// file outside every directory, and one filesystem destination.
+    struct FileBackup {
+        _tmp: tempfile::TempDir,
+        cfg: PathBuf,
+        src: PathBuf,
+        configured_file: PathBuf,
+        dest: PathBuf,
+        naming_key: NamingKey,
+    }
+
+    impl FileBackup {
+        fn new() -> Result<Self> {
+            use crate::engine::{
+                create::{CreateBackupRequest, create},
+                wkey,
+            };
+
+            let tmp = tempfile::tempdir()?;
+            let cfg = tmp.path().join("cfg");
+            let src = tmp.path().join("src");
+            let extra = tmp.path().join("extra");
+            let configured_file = extra.join("only.txt");
+            let dest = tmp.path().join("dest");
+            fs::create_dir_all(&cfg)?;
+            fs::create_dir_all(&src)?;
+            fs::create_dir_all(&extra)?;
+            fs::write(src.join("a.txt"), b"in the directory")?;
+            fs::write(&configured_file, b"only by file")?;
+
+            create(CreateBackupRequest {
+                name: "t".to_string(),
+                config_dir: cfg.clone(),
+                directories: vec![src.clone()],
+                files: vec![configured_file.clone()],
+                destinations: vec![dest.to_string_lossy().into_owned()],
+            })?;
+            let naming_key: NamingKey =
+                Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+
+            Ok(Self {
+                _tmp: tmp,
+                cfg,
+                src,
+                configured_file,
+                dest,
+                naming_key,
+            })
+        }
+
+        async fn run(&self) -> Result<RunBackupResult> {
+            run(RunBackupRequest {
+                name: "t".to_string(),
+                config_dir: self.cfg.clone(),
+                ignore_rules: IgnoreRules::backupignore_only(),
+                dry_run: false,
+                progress: None,
+                naming_key: self.naming_key.clone(),
+            })
+            .await
+        }
+
+        fn restored_paths(&self, version: i64) -> Result<Vec<PathBuf>> {
+            let catalog = SqliteCatalog::open(&self.cfg.join("t.db"))?;
+            Ok(catalog
+                .restore_entries(version)?
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_file_outside_directories_is_backed_up() -> Result<()> {
+        let backup = FileBackup::new()?;
+
+        let result = backup.run().await?;
+
+        assert_eq!(result.scanned_files, 2);
+        assert_eq!(result.stored_blobs, 2);
+        assert_eq!(result.skipped_entries, 0);
+        assert!(!result.skipped_files_log.exists());
+
+        let id = blake3_keyed_bytes(b"only by file", &backup.naming_key);
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        assert_eq!(
+            catalog.restore_entries(result.version)?,
+            vec![
+                RestoreEntry {
+                    path: backup.configured_file.clone(),
+                    hash: id.clone(),
+                },
+                RestoreEntry {
+                    path: backup.src.join("a.txt"),
+                    hash: blake3_keyed_bytes(b"in the directory", &backup.naming_key),
+                },
+            ]
+        );
+        assert!(LocalStore::new(&backup.dest).exists(&id).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleted_configured_file_is_closed_and_reported() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+
+        // The configured file and a directory file are deleted before the same run:
+        // the missing configured file must not stop either from being closed.
+        fs::remove_file(&backup.configured_file)?;
+        fs::remove_file(backup.src.join("a.txt"))?;
+        fs::write(backup.src.join("b.txt"), b"new")?;
+        let second = backup.run().await?;
+
+        assert_eq!(second.scanned_files, 1);
+        assert_eq!(second.skipped_entries, 1);
+        assert_eq!(
+            fs::read_to_string(&second.skipped_files_log)?,
+            format!(
+                "Missing configured file: {}\n",
+                backup.configured_file.display()
+            )
+        );
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            vec![backup.src.join("b.txt")]
+        );
+        assert_eq!(
+            backup.restored_paths(first.version)?,
+            vec![backup.configured_file.clone(), backup.src.join("a.txt")]
+        );
+
+        // The file comes back with the same content: a new interval, no new blob.
+        fs::write(&backup.configured_file, b"only by file")?;
+        let third = backup.run().await?;
+
+        assert_eq!(third.skipped_entries, 0);
+        assert_eq!(third.stored_blobs, 0);
+        assert!(!third.skipped_files_log.exists());
+        assert_eq!(
+            backup.restored_paths(third.version)?,
+            vec![backup.configured_file.clone(), backup.src.join("b.txt")]
+        );
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            vec![backup.src.join("b.txt")]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unreadable_configured_file_keeps_deleted_files_open() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+
+        // The configured path is now a directory: it exists but cannot be backed up
+        // as a file, so its state is unknown and nothing may be recorded as deleted.
+        fs::remove_file(&backup.configured_file)?;
+        fs::create_dir(&backup.configured_file)?;
+        fs::remove_file(backup.src.join("a.txt"))?;
+        let second = backup.run().await?;
+
+        assert_eq!(second.scanned_files, 0);
+        assert_eq!(second.skipped_entries, 1);
+        assert_eq!(
+            fs::read_to_string(&second.skipped_files_log)?,
+            format!("Not a regular file: {}\n", backup.configured_file.display())
+        );
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            backup.restored_paths(first.version)?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unreachable_configured_file_keeps_deleted_files_open() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+
+        // The directory that held the configured file is gone as well (as with a
+        // volume that is not mounted): the file may still exist, so nothing may be
+        // recorded as deleted.
+        let parent = backup
+            .configured_file
+            .parent()
+            .ok_or_else(|| anyhow!("configured file has no parent"))?;
+        fs::remove_dir_all(parent)?;
+        fs::remove_file(backup.src.join("a.txt"))?;
+        let second = backup.run().await?;
+
+        assert_eq!(second.scanned_files, 0);
+        assert_eq!(second.skipped_entries, 1);
+        assert_eq!(
+            fs::read_to_string(&second.skipped_files_log)?,
+            format!(
+                "Configured file not reachable: {}\n",
+                backup.configured_file.display()
+            )
+        );
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            backup.restored_paths(first.version)?
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_file_still_listed_in_its_directory_is_not_deleted() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+
+        // The path cannot be read (a dangling symlink), but its directory still
+        // lists the name: that is not a deletion.
+        fs::remove_file(&backup.configured_file)?;
+        std::os::unix::fs::symlink(backup.cfg.join("no-such-target"), &backup.configured_file)?;
+        fs::remove_file(backup.src.join("a.txt"))?;
+        let second = backup.run().await?;
+
+        assert_eq!(second.scanned_files, 0);
+        assert_eq!(second.skipped_entries, 1);
+        assert_eq!(
+            fs::read_to_string(&second.skipped_files_log)?,
+            format!(
+                "Configured file not reachable: {}\n",
+                backup.configured_file.display()
+            )
+        );
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            backup.restored_paths(first.version)?
+        );
+
+        Ok(())
+    }
+
+    /// `path` spelled relative to the current directory, wherever that is.
+    fn relative_to_current_dir(path: &Path) -> Result<PathBuf> {
+        let current = fs::canonicalize(std::env::current_dir()?)?;
+        let mut relative: PathBuf = current.ancestors().skip(1).map(|_| "..").collect();
+        relative.extend(fs::canonicalize(path)?.components().skip(1));
+        Ok(relative)
+    }
+
+    #[tokio::test]
+    async fn relative_configured_file_is_reported_even_under_a_walked_directory() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("f.txt"), b"x")?;
+        let log = tmp.path().join("skipped.log");
+        let naming_key: NamingKey = Arc::new(generate_naming_key());
+
+        // A catalog made by an earlier version can hold a relative directory and a
+        // relative file below it. The walk reaches the file; the row is still
+        // reported, so the run records nothing as deleted.
+        let directory = relative_to_current_dir(tmp.path())?;
+        let file = directory.join("f.txt");
+        let queued = queue_scan_tasks(
+            std::slice::from_ref(&directory),
+            std::slice::from_ref(&file),
+            IgnoreRules::none(),
+            None,
+            &log,
+            &naming_key,
+        )
+        .await?;
+
+        assert_eq!(queued.queued_files, 1);
+        assert_eq!(queued.skipped_entries, 1);
+        assert_eq!(queued.missing_files, 0);
+        assert_eq!(
+            fs::read_to_string(&log)?,
+            format!(
+                "Relative configured file skipped, add it again with `edit -f`: {}\n",
+                file.display()
+            )
+        );
+        collect_scan_results(queued.tasks, None, &log, 0).await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_configured_file_stays_open_when_another_entry_is_skipped() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+
+        // A second configured path that cannot be backed up (a directory) is an
+        // unknown: with it in the same run, even a deleted file stays open.
+        SqliteCatalog::open(&backup.cfg.join("t.db"))?
+            .set_files(&[backup.configured_file.clone(), backup.dest.clone()])?;
+        fs::remove_file(&backup.configured_file)?;
+        let second = backup.run().await?;
+
+        assert_eq!(second.scanned_files, 1);
+        assert_eq!(second.skipped_entries, 2);
+        assert_eq!(
+            fs::read_to_string(&second.skipped_files_log)?,
+            format!(
+                "Missing configured file: {}\nNot a regular file: {}\n",
+                backup.configured_file.display(),
+                backup.dest.display()
+            )
+        );
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            backup.restored_paths(first.version)?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn configured_files_are_queued_once_and_bypass_ignore_rules() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src)?;
+        fs::write(src.join(".backupignore"), "ignored*.txt\n")?;
+        fs::write(src.join("kept.txt"), b"kept")?;
+        fs::write(src.join("ignored.txt"), b"ignored")?;
+        // Ignored and not configured: must stay out.
+        fs::write(src.join("ignored-too.txt"), b"ignored")?;
+        let log = tmp.path().join("skipped.log");
+        let absent = tmp.path().join("absent.txt");
+        let below_a_file = src.join("kept.txt").join("child");
+        // Never looked up, so it does not matter what the working directory holds.
+        let relative = PathBuf::from("relative.txt");
+        let naming_key: NamingKey = Arc::new(generate_naming_key());
+
+        // kept.txt is reached by the walk as well, ignored.txt is listed twice, src
+        // is a directory, absent.txt was deleted from a directory that still exists,
+        // and the last two cannot be scanned or told to be deleted.
+        let files = [
+            src.join("kept.txt"),
+            src.join("ignored.txt"),
+            src.join("ignored.txt"),
+            src.clone(),
+            absent.clone(),
+            below_a_file.clone(),
+            relative.clone(),
+        ];
+        let queued = queue_scan_tasks(
+            std::slice::from_ref(&src),
+            &files,
+            IgnoreRules::backupignore_only(),
+            None,
+            &log,
+            &naming_key,
+        )
+        .await?;
+
+        assert_eq!(queued.queued_files, 3);
+        assert_eq!(queued.skipped_entries, 3);
+        assert_eq!(queued.missing_files, 1);
+
+        let scanned = collect_scan_results(queued.tasks, None, &log, 0).await?;
+        let mut paths: Vec<PathBuf> = scanned.files.into_iter().map(|file| file.path).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                src.join(".backupignore"),
+                src.join("ignored.txt"),
+                src.join("kept.txt"),
+            ]
+        );
+
+        let logged = fs::read_to_string(&log)?;
+        let mut lines = logged.lines();
+        assert_eq!(
+            lines.next(),
+            Some(format!("Not a regular file: {}", src.display()).as_str())
+        );
+        assert_eq!(
+            lines.next(),
+            Some(format!("Missing configured file: {}", absent.display()).as_str())
+        );
+        // The operating system's wording follows the path.
+        let unreadable = format!("Cannot read configured file {}: ", below_a_file.display());
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with(&unreadable))
+        );
+        assert_eq!(
+            lines.next(),
+            Some("Relative configured file skipped, add it again with `edit -f`: relative.txt")
+        );
+        assert_eq!(lines.next(), None);
 
         Ok(())
     }

@@ -197,12 +197,33 @@ Metadata is stored in SQLite under `~/.backup/<name>.db`, with the naming-key
 cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries
 are written to `~/.backup/<name>-skipped_files.log` when needed.
 
+Files added with `-f/--file` are scanned together with the directories. If one
+no longer exists, the run still completes and lists it in the skipped log:
+
+- `Missing configured file`: the file is gone and its directory is still there.
+  It is recorded as deleted in the new version, unless another entry in that run
+  was left in an unknown state (unreadable, changed during the backup, or one of
+  the two cases below).
+- `Configured file not reachable`: its directory is gone too (for example a
+  volume that is not mounted). The file may still exist, so, as with any entry
+  that could not be read, the run records nothing as deleted.
+- `Relative configured file skipped`: a relative path stored by an earlier
+  version, which would name a different file in every working directory. It is
+  not scanned and the run records nothing as deleted; add the file again with
+  `edit -f` and remove the relative entry with `edit --rm-file`.
+
+Remove the file from the backup with `edit --rm-file` to stop the report.
+
 ## Ignore rules
 
 By default, `backup run` reads `.backupignore` files using **gitignore-style
 patterns** to exclude paths from the scan. Put a `.backupignore` in a backed-up
 directory; like `.gitignore`, it applies to that directory and everything below
-it (nested `.backupignore` files in subdirectories also apply).
+it (nested `.backupignore` files in subdirectories also apply). Ignore rules
+apply to directory scans only: a file added with `-f/--file` that lies outside
+every configured directory is always backed up. A file inside a configured
+directory is not kept as a separate entry (see `edit` above), so that
+directory's ignore rules decide.
 
 Syntax (same as `.gitignore`):
 
