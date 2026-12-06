@@ -4,7 +4,6 @@ version = "0.1.0"
 authors = ["Nicolas Embriz <nbari@tequila.io>"]
 description = "create encrypted backups"
 documentation = "https://github.com/nbari/backup"
-homepage = "https://github.com/nbari/backup"
 repository = "https://github.com/nbari/backup"
 readme = "README.md"
 keywords = ["backup", "cli", "restore"]
@@ -49,26 +48,27 @@ blake3 = "1.8"
 chacha20poly1305 = "0.10.1"
 chrono = "0.4"
 clap = { version = "4", features = ["string", "env"] }
-config = { version = "0.15", default-features = false, features = ["yaml"] }
 dirs = "6"
 futures = "0.3"
 hex = "0.4.3"
 hkdf = "0.12.4"
-ignore = "0.4.26"
-indicatif = "0.18.4"
+ignore = "0.4.35"
+indicatif = "0.18.6"
 r2d2 = "0.8.10"
 r2d2_sqlite = "0.31.0"
-rand = "0.9.4"
+rand = "0.9.5"
 rpassword = "7"
 rusqlite = { version = "0.37", features = ["bundled", "unlock_notify"] }
 sha2 = "0.10.9"
-tempfile = "3.27"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 x25519-dalek = { version = "2.0.1", features = ["getrandom", "static_secrets"] }
 zeroize = "1"
-zstd = "0.13.3"
+zstd = "0.13.6"
+
+[dev-dependencies]
+tempfile = "3.27"
 
 [package.metadata.generate-rpm]
 assets = [
