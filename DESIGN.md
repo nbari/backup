@@ -71,14 +71,14 @@ Three choices define it:
   so a leaked catalog can't confirm known files or correlate content.
 - Every source path and every name found under it (`Paths.path`,
   `FileNames.name`, the configured sources) is a **BLOB of the bytes the file
-  system gave**, and a `CHECK` refuses any other type. A name is never decoded:
-  one that is not valid UTF-8 is recorded as it is, and two different names
-  cannot become one row. Subtree queries are byte ranges on `Paths.path`. Text
+  system gave**, and the tables are `STRICT`, so nothing else can be stored
+  there. A name is never decoded: one that is not valid UTF-8 is recorded as it
+  is, and two different names cannot become one row. Subtree queries are byte ranges on `Paths.path`. Text
   is made only for display, by one function: invalid bytes and control
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (currently 1). A database is opened only
+  is a number in `PRAGMA user_version` (currently 2). A database is opened only
   if it carries both, and it is looked at through a read-only connection before
   anything is written, so a refused database is left exactly as it was. There
   are no migrations while no real backups exist; the ordered migration list
@@ -230,7 +230,9 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   Hardlinks recorded by (device, inode) so they re-link instead of duplicating.
   (Generalizes today's `FileNames → file_id`, which assumed every entry had content.)
 - `Packs(pack_id, object_key, size, …)`.
-- Per-version chunk reference counts for prune (§8); a `Config` format-version marker.
+- Per-version chunk reference counts for prune (§8). The schema version is
+  `PRAGMA user_version` (§4); the catalog copy uploaded to a destination carries
+  its own envelope version, readable before decryption.
 - A per-file **stat signature** (size, mtime, inode/ctime) for fast stat-based
   change detection (§6.7), plus a `changed-during-backup` flag.
 - Per-`(chunk/pack, destination)` **upload status** (pending/uploaded/verified)
@@ -292,8 +294,8 @@ A faithful restore needs more than bytes:
   the target — captured at snapshot, re-applied after writing content on restore.
 - **Directories**, including **empty** ones, are recorded with their mode/owner,
   so the tree is reproduced exactly (the model is no longer file-only).
-- **Symlinks** are stored as the link itself (target string); the scan does
-  **not** follow them — avoiding duplicated data and loops. Not following is
+- **Symlinks** are stored as the link itself (the target as bytes, like any
+  path); the scan does **not** follow them — avoiding duplicated data and loops. Not following is
   implemented; storing the link is not yet, so a symlink is only reported in the
   skipped log. A source directory or file is resolved to its canonical path once,
   when it is configured.
@@ -390,7 +392,7 @@ A faithful restore needs more than bytes:
   without granting content access (content stays mnemonic-only) — and for an
   opt-in plaintext catalog where a remote browse UI is wanted.
   **Forward-compatibility (avoid a breaking change):** keep the uploaded catalog
-  in a **versioned, tagged envelope** (the `Config` format marker, §6.6), and
+  in a **versioned, tagged envelope** (its own envelope version, §6.6), and
   make any view key a new **HKDF-labeled** subkey of the mnemonic seed (like the
   naming key). Then encrypted / view-key / plaintext modes are interchangeable
   later with no on-disk or wire-format break.

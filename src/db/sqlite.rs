@@ -17,7 +17,10 @@ use x25519_dalek::PublicKey;
 /// The catalog format this version reads and writes, kept in `PRAGMA
 /// user_version`. A catalog with any other number is refused: there are no
 /// migrations yet, and a format this binary does not know must not be written to.
-const CATALOG_FORMAT: i64 = 1;
+///
+/// Every change to the schema gets a new number, however small: format 1 had the
+/// same columns in tables that were not `STRICT`.
+const CATALOG_FORMAT: i64 = 2;
 
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.
@@ -427,10 +430,7 @@ impl SqliteCatalog {
     pub fn create_version(&self) -> Result<i64> {
         let conn = self.pool.get()?;
 
-        conn.execute(
-            "INSERT INTO Versions (timestamp) VALUES (strftime('%s', 'now'))",
-            [],
-        )?;
+        conn.execute("INSERT INTO Versions (timestamp) VALUES (unixepoch())", [])?;
 
         Ok(conn.last_insert_rowid())
     }
@@ -456,7 +456,7 @@ impl SqliteCatalog {
                 path_id INTEGER NOT NULL,
                 name BLOB NOT NULL,
                 PRIMARY KEY (path_id, name)
-            )",
+            ) STRICT",
             [],
         )?;
         tx.execute("DELETE FROM seen_files", [])?;
@@ -481,7 +481,7 @@ impl SqliteCatalog {
         // "complete" means the metadata is committed (and, since uploads run
         // first, all its blobs are stored). Interrupted runs never reach here.
         tx.execute(
-            "UPDATE Versions SET completed_at = strftime('%s', 'now') WHERE version_id = ?1",
+            "UPDATE Versions SET completed_at = unixepoch() WHERE version_id = ?1",
             params![version],
         )?;
 
@@ -653,11 +653,12 @@ impl SqliteCatalog {
 
 /// Create the metadata schema used by backup databases.
 ///
-/// Every file system path and name is stored as a BLOB holding its bytes exactly
-/// as the file system gave them, and the `CHECK`s keep any other type out: a name
-/// is never decoded, so one that is not valid UTF-8 is stored and restored as it
-/// is, and two different names can never become the same row. Text is produced
-/// only for display.
+/// Every table is `STRICT`: a column holds the type it declares and nothing else.
+/// Every file system path and name is a BLOB holding its bytes exactly as the
+/// file system gave them, so text cannot be stored in its place: a name is never
+/// decoded, one that is not valid UTF-8 is stored and restored as it is, and two
+/// different names can never become the same row. Text is produced only for
+/// display.
 ///
 /// # Errors
 /// Returns an error if the database cannot be opened, already holds something
@@ -685,24 +686,24 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         "CREATE TABLE Config (
             name TEXT PRIMARY KEY,
             value TEXT NOT NULL
-        );
+        ) STRICT;
 
         CREATE TABLE Files (
             file_id INTEGER PRIMARY KEY,
             hash TEXT NOT NULL UNIQUE,
             encrypted_key BLOB NOT NULL,
             ephemeral_public_key BLOB NOT NULL
-        );
+        ) STRICT;
 
         CREATE TABLE Paths (
             path_id INTEGER PRIMARY KEY,
-            path BLOB NOT NULL UNIQUE CHECK(typeof(path) = 'blob')
-        );
+            path BLOB NOT NULL UNIQUE
+        ) STRICT;
 
         CREATE TABLE FileNames (
             name_id INTEGER PRIMARY KEY,
             path_id INTEGER NOT NULL,
-            name BLOB NOT NULL CHECK(typeof(name) = 'blob'),
+            name BLOB NOT NULL,
             file_id INTEGER NOT NULL,
             first_version INTEGER NOT NULL,
             last_version INTEGER,
@@ -712,30 +713,29 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             CHECK(last_version IS NULL OR last_version >= first_version),
 
             UNIQUE(path_id, name, first_version)
-        );
+        ) STRICT;
 
-        -- timestamp and completed_at are Unix seconds (INTEGER), matching how
-        -- create_version writes them via strftime('%s','now').
+        -- timestamp and completed_at are Unix seconds.
         CREATE TABLE Versions (
             version_id INTEGER PRIMARY KEY,
-            timestamp INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+            timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
             completed_at INTEGER
-        );
+        ) STRICT;
 
         CREATE TABLE config_directories (
             id INTEGER PRIMARY KEY,
-            path BLOB NOT NULL UNIQUE CHECK(typeof(path) = 'blob')
-        );
+            path BLOB NOT NULL UNIQUE
+        ) STRICT;
 
         CREATE TABLE config_files (
             id INTEGER PRIMARY KEY,
-            path BLOB NOT NULL UNIQUE CHECK(typeof(path) = 'blob')
-        );
+            path BLOB NOT NULL UNIQUE
+        ) STRICT;
 
         CREATE TABLE config_destinations (
             id INTEGER PRIMARY KEY,
             target TEXT NOT NULL UNIQUE
-        );
+        ) STRICT;
 
         CREATE INDEX idx_files_version
             ON FileNames(first_version, last_version);
@@ -811,6 +811,7 @@ fn check_catalog_format(conn: &Connection) -> Result<()> {
 pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
     let db_path = &catalog_file(db_path)?;
     let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+    check_catalog_format(&conn)?;
 
     let mut stmt = conn.prepare("SELECT value FROM Config WHERE name='public_key'")?;
 
@@ -1356,13 +1357,17 @@ mod tests {
             "UPDATE FileNames SET name = 'text'",
             "INSERT INTO config_directories (path) VALUES ('/text')",
             "INSERT INTO config_files (path) VALUES ('/text')",
+            "CREATE TEMP TABLE seen_files (path_id INTEGER NOT NULL, name BLOB NOT NULL) STRICT;
+             INSERT INTO seen_files (path_id, name) VALUES (1, 'text')",
         ] {
             let error = conn
-                .execute(statement, [])
+                .execute_batch(statement)
                 .err()
                 .ok_or_else(|| anyhow!("accepted: {statement}"))?;
             assert!(
-                error.to_string().contains("CHECK constraint failed"),
+                error
+                    .to_string()
+                    .contains("cannot store TEXT value in BLOB column"),
                 "{statement}: {error}"
             );
         }
@@ -1382,6 +1387,14 @@ mod tests {
             application_id(&Connection::open(&db_path)?)?,
             APPLICATION_ID
         );
+        // Every table enforces its column types.
+        let not_strict: i64 = Connection::open(&db_path)?.query_row(
+            "SELECT COUNT(*) FROM pragma_table_list
+             WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%' AND strict = 0",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(not_strict, 0);
         // Initializing again leaves an existing catalog as it is.
         let reopened = SqliteCatalog::initialize(&db_path)?;
         assert_eq!(restored(&reopened, version)?, expected(&[(b"/b/a", "h")]));
@@ -1409,20 +1422,30 @@ mod tests {
              CREATE TABLE BackupVersions (version_id INTEGER PRIMARY KEY);
              INSERT INTO Paths (path) VALUES ('/b');",
         )?;
-        // A catalog in a later format.
+        // A catalog in a later format, and one in the format before this one,
+        // whose tables were not STRICT.
         let later = dir.path().join("later.db");
         create_metadata_schema(&later)?;
         Connection::open(&later)?.pragma_update(None, "user_version", CATALOG_FORMAT + 1)?;
+        let previous = make(
+            "previous.db",
+            &format!(
+                "CREATE TABLE Paths (path_id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE);
+                 CREATE TABLE Versions (version_id INTEGER PRIMARY KEY, timestamp INTEGER);
+                 PRAGMA application_id = {APPLICATION_ID};
+                 PRAGMA user_version = 1;"
+            ),
+        )?;
         // Databases that are not catalogs, whatever they carry: nothing, a format
         // number, the catalog mark alone, or a table with a familiar name.
         let empty = make("empty.db", "")?;
-        let stamped = make("stamped.db", "PRAGMA user_version = 1;")?;
-        let later_stamp = make("later-stamp.db", "PRAGMA user_version = 2;")?;
+        let stamped = make("stamped.db", "PRAGMA user_version = 2;")?;
+        let later_stamp = make("later-stamp.db", "PRAGMA user_version = 3;")?;
         let other = make("other.db", "CREATE VIEW v AS SELECT 1;")?;
         let same_table = make(
             "same-table.db",
             "CREATE TABLE Versions (release TEXT, timestamp INTEGER);
-             PRAGMA user_version = 1;",
+             PRAGMA user_version = 2;",
         )?;
         let marked = make(
             "marked.db",
@@ -1438,7 +1461,12 @@ mod tests {
             ),
             (
                 &later,
-                "Catalog format 2 is not supported",
+                "Catalog format 3 is not supported",
+                vec![open, initialize],
+            ),
+            (
+                &previous,
+                "Catalog format 1 is not supported",
                 vec![open, initialize],
             ),
             (
@@ -1487,6 +1515,30 @@ mod tests {
         assert!(SqliteCatalog::initialize(&spelled_as_uri).is_err());
         assert!(get_public_key(&spelled_as_uri).is_err());
         assert_eq!(std::fs::read(&db_path)?, before);
+
+        Ok(())
+    }
+
+    #[test]
+    fn public_key_is_read_from_a_catalog_only() -> Result<()> {
+        let (dir, catalog) = catalog()?;
+        catalog.save_public_key(&public_key())?;
+        assert_eq!(get_public_key(catalog.db_path())?, public_key());
+
+        // A database that only looks like one where the key is.
+        let foreign = dir.path().join("foreign.db");
+        Connection::open(&foreign)?.execute_batch(
+            "CREATE TABLE Config (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO Config VALUES
+                 ('public_key', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=');",
+        )?;
+        let error = get_public_key(&foreign)
+            .err()
+            .ok_or_else(|| anyhow!("a key was read from a database that is not a catalog"))?;
+        assert!(
+            error.to_string().contains("Not a backup catalog"),
+            "{error}"
+        );
 
         Ok(())
     }
