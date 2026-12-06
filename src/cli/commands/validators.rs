@@ -139,8 +139,12 @@ mod tests {
         assert!(parse(is_dir(), &file).is_err());
         assert!(parse(is_file(), tmp.path()).is_err());
         assert!(parse(is_file(), &tmp.path().join("absent")).is_err());
-        // A regular file is never reachable through a trailing slash.
-        assert!(parse(is_file(), &tmp.path().join("file.txt/")).is_err());
+        // Whether a regular file can be named with a trailing slash depends on
+        // the platform (Linux refuses it, macOS resolves it). Either way nothing
+        // but the file's canonical path is ever accepted.
+        if let Ok(parsed) = parse(is_file(), &tmp.path().join("file.txt/")) {
+            assert_eq!(parsed, fs::canonicalize(&file)?);
+        }
         Ok(())
     }
 
