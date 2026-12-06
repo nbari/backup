@@ -1,10 +1,10 @@
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{
-    ChaCha20Poly1305, Key, Nonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
+    ChaCha20Poly1305, Nonce,
+    aead::{Aead, Generate, KeyInit, Payload},
 };
 use hkdf::Hkdf;
-use rand::RngCore;
+use rand::Rng;
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -40,6 +40,20 @@ const ZSTD_LEVEL: i32 = 3;
 const NONCE_LEN: usize = 12;
 /// Blob header length: `version || codec`.
 const BLOB_HEADER_LEN: usize = 2;
+
+/// ChaCha20-Poly1305 keyed with a 32-byte key.
+fn cipher_for(key: &[u8]) -> Result<ChaCha20Poly1305> {
+    ChaCha20Poly1305::new_from_slice(key).map_err(|_| anyhow!("Invalid encryption key length"))
+}
+
+/// A fresh random nonce from the operating system's CSPRNG.
+fn random_nonce() -> Result<Nonce> {
+    Nonce::try_generate().map_err(|err| anyhow!("Failed to generate a nonce: {err}"))
+}
+
+fn nonce_from(bytes: &[u8]) -> Result<Nonce> {
+    Nonce::try_from(bytes).map_err(|_| anyhow!("Invalid nonce length"))
+}
 
 #[must_use]
 pub fn generate_file_key() -> Zeroizing<[u8; 32]> {
@@ -103,10 +117,10 @@ pub fn encrypt(key: &[u8; 32], public_key: &PublicKey, aad: &[u8]) -> Result<(Ve
         .map_err(|err| anyhow!("Error during KEK HKDF expansion: {err}"))?;
 
     // Encrypt the key using ChaCha20Poly1305
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(kek.as_ref()));
+    let cipher = cipher_for(kek.as_ref())?;
 
     // Generate a random nonce and use it as part of the ciphertext (prefix)
-    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let nonce = random_nonce()?;
 
     cipher
         .encrypt(
@@ -157,13 +171,13 @@ pub fn decrypt(
         .expand(WRAP_KEK_INFO, kek.as_mut())
         .map_err(|err| anyhow!("Error during KEK HKDF expansion: {err}"))?;
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(kek.as_ref()));
+    let cipher = cipher_for(kek.as_ref())?;
     let (nonce_bytes, ciphertext) = encrypted_data.split_at(12);
-    let nonce = chacha20poly1305::Nonce::from_slice(nonce_bytes);
+    let nonce = nonce_from(nonce_bytes)?;
 
     let plaintext = cipher
         .decrypt(
-            nonce,
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad,
@@ -258,8 +272,8 @@ pub fn seal_content(
         (CODEC_RAW, plaintext)
     };
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(content_key.as_ref()));
-    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let cipher = cipher_for(content_key.as_ref())?;
+    let nonce = random_nonce()?;
     let aad = content_aad(content_id, codec);
     let ciphertext = cipher
         .encrypt(
@@ -310,12 +324,12 @@ pub fn open_content(
         .get(BLOB_HEADER_LEN + NONCE_LEN..)
         .ok_or_else(|| anyhow!("blob missing ciphertext"))?;
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(content_key));
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let cipher = cipher_for(content_key)?;
+    let nonce = nonce_from(nonce_bytes)?;
     let aad = content_aad(content_id, codec);
     let payload = cipher
         .decrypt(
-            nonce,
+            &nonce,
             Payload {
                 msg: ciphertext,
                 aad: &aad,
@@ -337,11 +351,11 @@ pub fn open_content(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bip39::{Language, Mnemonic};
+    use bip39::{Language, Mnemonic, WordCount};
 
     #[test]
     fn test_encrypt_decrypt() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 24)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words24)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let message = generate_file_key();
@@ -361,7 +375,7 @@ mod tests {
 
     #[test]
     fn test_decrypt_with_wrong_aad_fails() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 24)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words24)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let message = generate_file_key();
@@ -377,7 +391,7 @@ mod tests {
 
     #[test]
     fn test_seal_unseal_naming_key() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let naming_key = generate_naming_key();
@@ -392,13 +406,13 @@ mod tests {
 
     #[test]
     fn test_unseal_with_wrong_mnemonic_fails() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let naming_key = generate_naming_key();
         let sealed = seal_naming_key(&naming_key, &public_key)?;
 
-        let wrong = Mnemonic::generate_in(Language::English, 12)?;
+        let wrong = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
         assert!(unseal_naming_key(&sealed, &wrong).is_err());
 
         Ok(())
@@ -406,7 +420,7 @@ mod tests {
 
     #[test]
     fn test_content_keypair_is_deterministic() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
 
         let (_, pub_a) = content_keypair(&mnemonic)?;
         let (_, pub_b) = content_keypair(&mnemonic)?;
@@ -437,9 +451,90 @@ mod tests {
         open_content(&sealed.blob, content_id, &key)
     }
 
+    /// Values produced by the 0.1.0 dependency set (chacha20poly1305 0.10, hkdf 0.12,
+    /// sha2 0.10, x25519-dalek 2, bip39 2, zstd 0.13) for the standard all-"abandon"
+    /// test mnemonic. A dependency upgrade must keep deriving the same keypair and
+    /// keep opening these, or existing backups become unreadable.
+    mod known_answers {
+        pub const PHRASE: &str = "abandon abandon abandon abandon abandon abandon \
+                                  abandon abandon abandon abandon abandon about";
+        pub const PUBLIC_KEY: &str =
+            "f8a59c8106fa4f592661c3ba48f77ccc2956dae5a87e559202fa9fbd76905852";
+        /// Naming key `[7; 32]` sealed with `seal_naming_key`.
+        pub const SEALED_NAMING_KEY: &str = concat!(
+            "8617986f7cdbe8c3ed7171722167b6ddd26ead60360324624a934de0e1fefc09",
+            "0901eaec7845d461683d411d060150d81a607aefe943cd569e8e5d4ea4c21fe4",
+            "f71d24d3e7b8d6693692d1955babe58d1c166c07b5f35728d3eb3fbc",
+        );
+        /// `b"hello world ".repeat(20)` sealed with `seal_content` (zstd codec).
+        pub const ZSTD_BLOB: &str = concat!(
+            "0101b90bd76dbb3d263f9b3ed7437065e268c1dfd0ed408d100db7c1e8c37378",
+            "81b17433c0d7b96c9749d49fec68f1f62badce3d8a0cac54226c",
+        );
+        pub const ZSTD_WRAPPED_KEY: &str = concat!(
+            "6209696b34599235a4ac3f19be1a6849dee711a51e096a1b595e5cef86a5d9c1",
+            "d0e361e021957022e989d8fe52b12bc3c37bbaf11b9a74d66d16e488",
+        );
+        pub const ZSTD_EPHEMERAL: &str =
+            "9762941bbac31cd64f736633e20aad384a3199633e62f08b262f2c2107163b7a";
+        /// `b"payload"` sealed with `seal_content` (raw codec).
+        pub const RAW_BLOB: &str = concat!(
+            "01008e3b3c997853a0e8193c0d68c1b547ab8bcfe52dcc1668ae01652e1ea658",
+            "cb08176b9b",
+        );
+        pub const RAW_WRAPPED_KEY: &str = concat!(
+            "238b861118e24a31c22f071691d7d7bf5c7f4dd3fc5dad6a9d55bcc544a5ca78",
+            "11b43b8feb6503066fbfab617bbc55f168eacca1cb6ea71eb03b8564",
+        );
+        pub const RAW_EPHEMERAL: &str =
+            "a86427695fc942b75dd6986a90439bb79e9787e8a4078c274ca006c0c261f978";
+    }
+
+    #[test]
+    fn test_opens_data_sealed_by_earlier_dependencies() -> Result<()> {
+        use known_answers as ka;
+
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, ka::PHRASE)?;
+        let (_, public_key) = content_keypair(&mnemonic)?;
+        assert_eq!(hex::encode(public_key.to_bytes()), ka::PUBLIC_KEY);
+
+        let naming_key = unseal_naming_key(&hex::decode(ka::SEALED_NAMING_KEY)?, &mnemonic)?;
+        assert_eq!(*naming_key, [7u8; 32]);
+
+        for (blob, wrapped_key, ephemeral, codec, plaintext) in [
+            (
+                ka::ZSTD_BLOB,
+                ka::ZSTD_WRAPPED_KEY,
+                ka::ZSTD_EPHEMERAL,
+                CODEC_ZSTD,
+                b"hello world ".repeat(20),
+            ),
+            (
+                ka::RAW_BLOB,
+                ka::RAW_WRAPPED_KEY,
+                ka::RAW_EPHEMERAL,
+                CODEC_RAW,
+                b"payload".to_vec(),
+            ),
+        ] {
+            let sealed = SealedContent {
+                blob: hex::decode(blob)?,
+                wrapped_key: hex::decode(wrapped_key)?,
+                ephemeral_public_key: hex::decode(ephemeral)?
+                    .try_into()
+                    .map_err(|_| anyhow!("bad ephemeral key length"))?,
+            };
+            assert_eq!(sealed.blob.get(1).copied(), Some(codec));
+            let opened = open_sealed(&sealed, TEST_ID, &mnemonic)?;
+            assert_eq!(opened.as_slice(), plaintext.as_slice());
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn test_seal_open_roundtrip_compressible() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let plaintext = b"hello world ".repeat(1000); // very compressible
@@ -454,7 +549,7 @@ mod tests {
 
     #[test]
     fn test_seal_open_roundtrip_incompressible() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let mut plaintext = vec![0u8; 4096];
@@ -470,7 +565,7 @@ mod tests {
 
     #[test]
     fn test_open_with_wrong_content_id_fails() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let sealed = seal_content(b"payload", &public_key, TEST_ID)?;
@@ -482,7 +577,7 @@ mod tests {
 
     #[test]
     fn test_open_with_wrong_key_fails() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         let sealed = seal_content(b"payload", &public_key, TEST_ID)?;

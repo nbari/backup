@@ -783,7 +783,7 @@ mod tests {
     }
 
     fn recovery_keypair() -> Result<(Mnemonic, PublicKey)> {
-        let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+        let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
         let (_, public_key) = content_keypair(&mnemonic)?;
 
         Ok((mnemonic, public_key))

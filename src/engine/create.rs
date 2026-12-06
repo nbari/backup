@@ -37,7 +37,7 @@ pub fn create(request: CreateBackupRequest) -> Result<CreateBackupResult> {
 
     let catalog = SqliteCatalog::initialize(&db_path)?;
 
-    let mnemonic = Mnemonic::generate_in(Language::English, 12)?;
+    let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
     let (_, public_key) = content_keypair(&mnemonic)?;
 
     debug!("Public Key: {:?}", hex::encode(public_key.as_bytes()));
