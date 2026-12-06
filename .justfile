@@ -1,4 +1,5 @@
-default:
+# Check formatting, lint and test, then list the recipes
+default: test
   @just --list
 
 import '.justfiles/release.just'
