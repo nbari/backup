@@ -183,7 +183,7 @@ pub(crate) fn resolve_naming_key(config_dir: &Path, name: &str) -> Result<Naming
         ));
     }
 
-    let sealed = SqliteCatalog::open(&db_file)?.sealed_naming_key()?;
+    let sealed = SqliteCatalog::open_to_read(&db_file)?.sealed_naming_key()?;
 
     let phrase = Zeroizing::new(rpassword::prompt_password(format!(
         "Enter the recovery mnemonic for \"{name}\" to unlock: "

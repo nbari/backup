@@ -417,10 +417,15 @@ Current limits of `restore`:
   can write there can move a directory or swap a file under the restore; it does
   not follow links and reports a file that is not the one it wrote, but it
   cannot hold the tree still.
-- The catalog has to be where it can be written (SQLite keeps its write-ahead
-  files next to it), also for a restore, which changes no record in it. To
-  restore from a read-only copy of `~/.backup`, copy it somewhere writable
-  first.
+- A restore opens the catalog read-only, and so do `view`, `show`, `verify`
+  without `--repair` and an `edit` that changes nothing: nothing in the catalog
+  changes. (Where its directory can be written, SQLite may make its two helper
+  files next to it, `-shm` and an empty `-wal`; they hold nothing of the
+  backup.) The catalog can be on a volume that cannot be written. There it is
+  read as the file it is, on the understanding that no other command writes to
+  it meanwhile, and it is refused if a change is still waiting in the
+  write-ahead log or the rollback journal next to it (a copy taken while a run
+  was at work): take the copy when no command runs.
 - Each file is held in memory while it is restored (whole-file blobs).
 - Filesystem destinations only.
 

@@ -111,7 +111,9 @@ overwrites a blob only after the loss of its copy is committed.
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`
-take it themselves. Commands that only read take no lock. Work that can go on
+take it themselves. Commands that only read take no lock and open the catalog with
+`SqliteCatalog::open_to_read` (read-only, no change of journal mode); a `verify`
+that finds a copy missing fails, like a repair that cannot recover a content. Work that can go on
 without its caller (a spawned task, a `spawn_blocking` closure) owns a share of
 the lock for as long as it writes, and a run that fails waits for its tasks
 (`settle` in `src/engine/run.rs`). "Already running" is the typed error

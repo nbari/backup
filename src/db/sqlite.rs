@@ -1,6 +1,9 @@
 use crate::{
     storage::DestinationKind,
-    utils::crypto::{content_key_aad, encrypt, generate_file_key},
+    utils::{
+        crypto::{content_key_aad, encrypt, generate_file_key},
+        format::escaped_path,
+    },
 };
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
@@ -139,6 +142,38 @@ impl SqliteCatalog {
         })
     }
 
+    /// Open an existing catalog to read it, for a command that changes nothing.
+    ///
+    /// The database is opened read-only and left in the journal mode it has, so
+    /// a catalog that cannot be written (its file, or the volume it is on) can
+    /// be read. What another command commits meanwhile is seen. A method that
+    /// writes fails on a catalog opened this way.
+    ///
+    /// Nothing in the catalog changes. Beside it, where the directory can be
+    /// written, `SQLite` makes the two files through which readers and writers
+    /// of a write-ahead log share a database (`-shm`, and an empty `-wal`), if
+    /// they are not there: that is what keeps a reader right while a run
+    /// writes.
+    ///
+    /// A catalog in a directory that cannot be written is read as the file it
+    /// is, on the understanding that nobody writes to it meanwhile: `SQLite`
+    /// cannot share it with a writer there. It is refused when changes are
+    /// waiting in its write-ahead log, which a reader of the file alone would
+    /// not see, or when its rollback journal has a change to take back.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read, or if it is not in the
+    /// format this version supports.
+    pub fn open_to_read(db_path: &Path) -> Result<Self> {
+        let db_path = &catalog_file(db_path)?;
+        let reading = how_to_read(db_path)?;
+        let pool = create_reading_pool(db_path, reading)?;
+        Ok(Self {
+            db_path: db_path.clone(),
+            pool,
+        })
+    }
+
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db_path
@@ -149,7 +184,7 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the public key cannot be read or decoded.
     pub fn public_key(&self) -> Result<PublicKey> {
-        get_public_key(&self.db_path)
+        public_key_in(&*self.pool.get()?)
     }
 
     /// Save the backup public key.
@@ -1082,6 +1117,11 @@ pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
     let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
     check_catalog_format(&conn)?;
 
+    public_key_in(&conn)
+}
+
+/// The public key that a catalog holds.
+fn public_key_in(conn: &Connection) -> Result<PublicKey> {
     let mut stmt = conn.prepare("SELECT value FROM Config WHERE name='public_key'")?;
 
     let key: String = stmt.query_row([], |row| row.get(0))?;
@@ -1117,6 +1157,15 @@ fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionMan
         )
     });
 
+    pool_of(manager, Arc::new(pool_threads()))
+}
+
+/// A pool of connections that `manager` opens, kept supplied by `threads`,
+/// which the pool keeps for as long as it lives and no longer.
+fn pool_of(
+    manager: SqliteConnectionManager,
+    threads: Arc<ScheduledThreadPool>,
+) -> Result<Arc<Pool<SqliteConnectionManager>>> {
     // One connection per logical CPU (falling back to 1), capped at 32. SQLite
     // serializes writers under WAL, so a larger pool mainly helps concurrent reads.
     let logical = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
@@ -1125,9 +1174,152 @@ fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionMan
     Ok(Arc::new(
         Pool::builder()
             .max_size(pool_size)
-            .thread_pool(Arc::new(pool_threads()))
+            .thread_pool(threads)
             .build(manager)?,
     ))
+}
+
+/// How a catalog that is only read is opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reading {
+    /// Along with whoever writes to it: what is committed meanwhile is seen.
+    Shared,
+    /// As a file that nobody changes, without the files `SQLite` keeps beside a
+    /// database to share it. This is the only way to read a catalog in a
+    /// directory that cannot be written.
+    Unchanging,
+}
+
+/// What `SQLite` keeps beside a database that is part of what the database
+/// holds: the file with this after the database's name, and what is in it.
+const BESIDE_A_DATABASE: [(&str, &str); 2] = [
+    (
+        "-wal",
+        "changes waiting in its write-ahead log, which cannot be read where the catalog's \
+         directory cannot be written",
+    ),
+    (
+        "-journal",
+        "a change to take back in its rollback journal, which a command that only reads \
+         cannot do",
+    ),
+];
+
+/// Decide how the catalog at `db_path` can be read, and check on the way that
+/// it is a catalog in the format this version supports.
+fn how_to_read(db_path: &Path) -> Result<Reading> {
+    let refused = {
+        let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+        match check_catalog_format(&conn) {
+            Ok(()) => return Ok(Reading::Shared),
+            Err(err) if wants_to_write(&err) => err,
+            Err(err) => return Err(err),
+        }
+    };
+
+    // The database can only be shared with a writer through files beside it,
+    // and they can neither be made nor written here. Without changes waiting
+    // in one of them, the file is the whole catalog. They are beside the file
+    // itself, wherever a link has led to it.
+    let file = std::fs::canonicalize(db_path)?;
+    for (suffix, waiting) in BESIDE_A_DATABASE {
+        let mut beside = file.clone().into_os_string();
+        beside.push(suffix);
+        let pending = match std::fs::metadata(&beside) {
+            Ok(metadata) => metadata.len() > 0,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(refused.context(format!(
+                    "Cannot tell whether the catalog {} has {waiting}: {err}",
+                    escaped_path(db_path)
+                )));
+            }
+        };
+        if pending {
+            return Err(refused.context(format!(
+                "The catalog {} has {waiting}",
+                escaped_path(db_path)
+            )));
+        }
+    }
+
+    // Whatever else it would take to bring the database up to date: a file
+    // that is read as it is has to be up to date as it is.
+    if wants_to_recover(&refused) {
+        return Err(refused.context(format!(
+            "The catalog {} has to be recovered first, which cannot be done where it cannot \
+             be written",
+            escaped_path(db_path)
+        )));
+    }
+
+    let conn = Connection::open_with_flags(unchanging(db_path), READ_UNCHANGING)?;
+    check_catalog_format(&conn)?;
+    Ok(Reading::Unchanging)
+}
+
+/// Whether `err` is `SQLite` saying that it has to write, or to make a file,
+/// to read the database.
+fn wants_to_write(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(failure, _))
+            if matches!(
+                failure.code,
+                rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+            )
+    )
+}
+
+/// Whether `err` is `SQLite` saying that the database is not up to date as it
+/// is: a change has to be taken back, or a log has to be read in.
+fn wants_to_recover(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(failure, _))
+            if matches!(
+                failure.extended_code,
+                rusqlite::ffi::SQLITE_READONLY_ROLLBACK | rusqlite::ffi::SQLITE_READONLY_RECOVERY
+            )
+    )
+}
+
+/// How a database is opened as a file that nobody changes.
+const READ_UNCHANGING: OpenFlags = READ_ONLY.union(OpenFlags::SQLITE_OPEN_URI);
+
+/// The name under which `SQLite` opens the database at `db_path`, which is
+/// absolute, as a file that nobody changes: a URI of the path, byte for byte.
+/// It names no host, so that a path that begins with two slashes is not read
+/// as one.
+fn unchanging(db_path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for byte in path_bytes(db_path) {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(*byte));
+        } else {
+            uri.push('%');
+            for digit in [byte >> 4, byte & 0x0F] {
+                uri.extend(char::from_digit(u32::from(digit), 16).map(|c| c.to_ascii_uppercase()));
+            }
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
+/// The connections of a catalog that is only read: read-only, and the database
+/// keeps the journal mode it has.
+fn create_reading_pool(
+    db_file: &Path,
+    reading: Reading,
+) -> Result<Arc<Pool<SqliteConnectionManager>>> {
+    let manager = match reading {
+        Reading::Shared => SqliteConnectionManager::file(db_file).with_flags(READ_ONLY),
+        Reading::Unchanging => {
+            SqliteConnectionManager::file(unchanging(db_file)).with_flags(READ_UNCHANGING)
+        }
+    };
+    pool_of(manager, Arc::new(pool_threads()))
 }
 
 /// How many threads keep a connection pool supplied, as the pool has by
@@ -2626,6 +2818,210 @@ mod tests {
         assert_eq!(
             ended.recv_timeout(Duration::from_secs(30)),
             Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    /// A pool keeps the threads it was given for as long as it lives, and no
+    /// longer: they are the ones that end with it.
+    #[test]
+    fn a_pool_keeps_its_threads_until_it_is_dropped() -> Result<()> {
+        let (dir, catalog) = catalog()?;
+        drop(catalog);
+
+        let threads = Arc::new(pool_threads());
+        let held = Arc::downgrade(&threads);
+        let pool = pool_of(
+            SqliteConnectionManager::file(dir.path().join("t.db")),
+            threads,
+        )?;
+        assert!(held.upgrade().is_some());
+
+        drop(pool);
+        assert!(soon(|| held.upgrade().is_none()));
+        Ok(())
+    }
+
+    /// Whether `done` comes true within a while: what a dropped pool still
+    /// does on its threads (it closes its connections) takes a moment.
+    fn soon(done: impl Fn() -> bool) -> bool {
+        use std::time::{Duration, Instant};
+
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    fn journal_mode(db: &Path) -> Result<String> {
+        let conn = Connection::open_with_flags(db, READ_ONLY)?;
+        Ok(conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?)
+    }
+
+    /// Give `path` the permission bits `mode`.
+    fn set_mode(path: &Path, mode: u32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        Ok(std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(mode),
+        )?)
+    }
+
+    /// A catalog that is closed, with its keys in it, in a directory of its own
+    /// whose name has what a URI gives a meaning to.
+    fn closed_catalog() -> Result<(tempfile::TempDir, PathBuf)> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("a home?with=1#and%41 more");
+        std::fs::create_dir(&home)?;
+        let db = home.join("t.db");
+        let catalog = SqliteCatalog::initialize(&db)?;
+        catalog.save_public_key(&public_key())?;
+        drop(catalog);
+        // The last connection folds the log into the database and removes it.
+        let log = home.join("t.db-wal");
+        assert!(soon(|| !log.exists()));
+        Ok((dir, db))
+    }
+
+    /// Reading a catalog leaves it in the journal mode it has; opening it to
+    /// write is what changes that.
+    #[test]
+    fn a_catalog_opened_to_read_keeps_its_journal_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("t.db");
+        create_metadata_schema(&db)?;
+        assert_eq!(journal_mode(&db)?, "delete");
+
+        let catalog = SqliteCatalog::open_to_read(&db)?;
+        assert_eq!(catalog.configured_directories()?, Vec::<PathBuf>::new());
+        drop(catalog);
+        assert_eq!(journal_mode(&db)?, "delete");
+
+        drop(SqliteCatalog::open(&db)?);
+        assert_eq!(journal_mode(&db)?, "wal");
+        Ok(())
+    }
+
+    #[test]
+    fn a_catalog_opened_to_read_is_not_written() -> Result<()> {
+        let (_dir, db) = closed_catalog()?;
+
+        let catalog = SqliteCatalog::open_to_read(&db)?;
+        assert_eq!(catalog.public_key()?, public_key());
+        assert!(catalog.save_sealed_naming_key(b"sealed").is_err());
+        assert!(catalog.create_version().is_err());
+        Ok(())
+    }
+
+    /// A reader sees what a writer commits while both have the catalog open.
+    #[test]
+    fn a_reader_sees_what_is_committed_meanwhile() -> Result<()> {
+        let (_dir, writer) = catalog()?;
+        let reader = SqliteCatalog::open_to_read(writer.db_path())?;
+        assert!(reader.public_key().is_err());
+
+        writer.save_public_key(&public_key())?;
+        assert_eq!(reader.public_key()?, public_key());
+        Ok(())
+    }
+
+    /// A catalog whose file and directory cannot be written (a read-only
+    /// volume) is read all the same.
+    #[test]
+    fn a_catalog_that_cannot_be_written_is_read() -> Result<()> {
+        let (_dir, db) = closed_catalog()?;
+        let home = db.parent().ok_or_else(|| anyhow!("no parent"))?;
+        set_mode(&db, 0o444)?;
+        set_mode(home, 0o555)?;
+
+        // Also under a path that begins with two slashes, which is the same
+        // place and no host.
+        let mut doubled = OsString::from("/");
+        doubled.push(&db);
+        let read = [db.clone(), PathBuf::from(doubled)].map(|path| {
+            SqliteCatalog::open_to_read(&path).and_then(|catalog| catalog.public_key())
+        });
+        // Nothing was made beside it.
+        let beside = std::fs::read_dir(home)?.count();
+        set_mode(home, 0o755)?;
+
+        for read in read {
+            assert_eq!(read?, public_key());
+        }
+        assert_eq!(beside, 1);
+        Ok(())
+    }
+
+    /// Changes that wait in the write-ahead log are part of the catalog: where
+    /// they cannot be read, the catalog is refused, not read without them, also
+    /// when it is reached through a link (the log is beside the file itself).
+    #[test]
+    fn changes_waiting_in_the_log_are_not_passed_over() -> Result<()> {
+        let (dir, writer) = catalog()?;
+        writer.save_public_key(&public_key())?;
+        // The database and its log as they are while the writer is at work,
+        // without the file that readers and writers share.
+        let home = dir.path().join("copy");
+        std::fs::create_dir(&home)?;
+        let db = home.join("t.db");
+        std::fs::copy(writer.db_path(), &db)?;
+        let log = dir.path().join("t.db-wal");
+        assert!(std::fs::metadata(&log)?.len() > 0);
+        std::fs::copy(&log, home.join("t.db-wal"))?;
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&db, &link)?;
+        set_mode(home.as_path(), 0o555)?;
+
+        let read = [&db, &link].map(|path| SqliteCatalog::open_to_read(path));
+        set_mode(home.as_path(), 0o755)?;
+
+        for read in read {
+            let Err(err) = read else {
+                return Err(anyhow!("a catalog was read without its log"));
+            };
+            assert!(format!("{err:#}").contains("write-ahead log"), "{err:#}");
+        }
+        Ok(())
+    }
+
+    /// A change that was not completed is taken back from the rollback journal
+    /// before the database is read: where that cannot be done, the catalog is
+    /// refused, not read with half a change in it.
+    #[test]
+    fn a_change_to_take_back_is_not_passed_over() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home)?;
+        let db = home.join("t.db");
+        create_metadata_schema(&db)?;
+        std::fs::write(home.join("t.db-journal"), b"what was there before")?;
+        set_mode(home.as_path(), 0o555)?;
+
+        let read = SqliteCatalog::open_to_read(&db);
+        set_mode(home.as_path(), 0o755)?;
+
+        let Err(err) = read else {
+            return Err(anyhow!("a catalog was read with a change to take back"));
+        };
+        assert!(format!("{err:#}").contains("rollback journal"), "{err:#}");
+        Ok(())
+    }
+
+    /// The name of a database that nobody changes is its path byte for byte:
+    /// nothing in the path is taken for a part of a URI.
+    #[test]
+    fn a_path_is_spelled_out_in_the_name_of_an_unchanging_database() {
+        assert_eq!(
+            unchanging(&raw(b"/a b/c?d=1#e%41/\xe9.db")),
+            "file:///a%20b/c%3Fd%3D1%23e%2541/%E9.db?immutable=1"
+        );
+        assert_eq!(
+            unchanging(Path::new("//a/b.db")),
+            "file:////a/b.db?immutable=1"
         );
     }
 

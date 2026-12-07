@@ -78,7 +78,12 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         ));
     };
 
-    let catalog = SqliteCatalog::open(&db_path)?;
+    // Without a change the configuration is only read.
+    let catalog = if changes {
+        SqliteCatalog::open(&db_path)?
+    } else {
+        SqliteCatalog::open_to_read(&db_path)?
+    };
 
     let mut unmatched_removals = Vec::new();
 

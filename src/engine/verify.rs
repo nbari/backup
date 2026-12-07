@@ -122,7 +122,12 @@ pub async fn verify(
     let lock = repair.map(Arc::new);
     let repair = lock.is_some();
 
-    let catalog = SqliteCatalog::open(&db_file)?;
+    // A check only reads, also a catalog that cannot be written.
+    let catalog = if repair {
+        SqliteCatalog::open(&db_file)?
+    } else {
+        SqliteCatalog::open_to_read(&db_file)?
+    };
 
     let stores = usable_stores(&catalog, lock.as_ref())?;
 
@@ -804,6 +809,22 @@ mod tests {
 
     fn state(state: &str, uploaded: bool, verified: bool) -> (String, bool, bool) {
         (state.to_string(), uploaded, verified)
+    }
+
+    /// A check writes nothing to the catalog, so it works on one that cannot
+    /// be written; a repair does not.
+    #[tokio::test]
+    async fn a_check_reads_a_catalog_that_cannot_be_written() -> Result<()> {
+        let fx = build(&[("a.txt", b"hello")], 1, false).await?;
+        let unwritable = crate::engine::testing::Unwritable::new(&fx.cfg)?;
+
+        let report = verify(&fx.cfg, "t", None, None).await?;
+        assert_eq!((report.content_ids, report.missing), (1, 0));
+
+        // The same check is all a repair does here, and it has to write.
+        assert!(verify(&fx.cfg, "t", Some(fx.lock()?), None).await.is_err());
+        drop(unwritable);
+        Ok(())
     }
 
     /// A repair records what it found and what it did; a check records nothing.

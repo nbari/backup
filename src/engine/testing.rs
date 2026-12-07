@@ -25,6 +25,55 @@ impl TempRoot {
     }
 }
 
+/// A directory in which nothing can be made or removed, for as long as this
+/// lives: what a read-only volume is to a command that only reads.
+pub(crate) struct Unwritable(PathBuf);
+
+impl Unwritable {
+    /// Take the write permission off `directory`, once the catalogs in it are
+    /// closed: the last connection to one folds its write-ahead log into the
+    /// database and removes it, which can take a moment after the catalog was
+    /// dropped.
+    pub(crate) fn new(directory: &Path) -> Result<Self> {
+        use std::time::{Duration, Instant};
+
+        let until = Instant::now() + Duration::from_secs(20);
+        while has_a_write_ahead_log(directory)? {
+            if Instant::now() > until {
+                return Err(anyhow::anyhow!("a catalog is still open"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        set_mode(directory, 0o555)?;
+        Ok(Self(directory.to_path_buf()))
+    }
+}
+
+impl Drop for Unwritable {
+    fn drop(&mut self) {
+        // So that the test's directory can be removed.
+        let _ = set_mode(&self.0, 0o755);
+    }
+}
+
+fn has_a_write_ahead_log(directory: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        if entry?.file_name().to_string_lossy().ends_with("-wal") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    Ok(std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(mode),
+    )?)
+}
+
 /// The blobs of a destination directory, by the content id the catalog has for
 /// each: what a test puts there, takes away, and looks for.
 pub(crate) struct Blobs(LocalStore);

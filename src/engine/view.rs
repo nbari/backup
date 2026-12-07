@@ -217,7 +217,8 @@ pub(crate) fn open_at_version(
         ));
     }
 
-    let catalog = SqliteCatalog::open(&db_file)?;
+    // Looking at a version changes nothing.
+    let catalog = SqliteCatalog::open_to_read(&db_file)?;
 
     let version = match version {
         // A version that a run started and did not complete has no files of its
@@ -544,6 +545,34 @@ mod tests {
         assert_eq!(scoped.len(), 2);
         assert!(scoped.iter().all(|entry| entry.path.starts_with("/srv/a")));
 
+        Ok(())
+    }
+
+    /// Looking at a version writes nothing, so it works where nothing can be
+    /// written (this is how `view` and `restore` get to a version).
+    #[test]
+    fn a_version_is_looked_at_where_nothing_can_be_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
+        catalog.save_public_key(&public_key())?;
+        let version = catalog.create_version()?;
+        catalog.record_scan(
+            &ScanRecord {
+                public_key: public_key(),
+                version,
+                scanned_files: &[scanned("/srv/a/x.txt", "h1")],
+                close_missing_files: true,
+            },
+            None,
+        )?;
+        drop(catalog);
+        let _unwritable = crate::engine::testing::Unwritable::new(dir.path())?;
+
+        let Some((catalog, at)) = open_at_version(dir.path(), "t", None)? else {
+            return Err(anyhow!("no version"));
+        };
+        assert_eq!(at, version);
+        assert_eq!(catalog.view_entries(version, None)?.len(), 1);
         Ok(())
     }
 

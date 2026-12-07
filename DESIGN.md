@@ -471,8 +471,12 @@ A faithful restore needs more than bytes:
     The keypair is derived from the mnemonic once and compared with the public
     key of the catalog before a blob is fetched or anything is created in the
     output; the naming key is unsealed with the same keypair. The `.wkey` cache
-    is not used. (The catalog is opened like every reader does today, which
-    needs it to be writable; a read-only opener is a follow-up.)
+    is not used. The catalog is opened read-only, as every command that only
+    reads opens it (`SqliteCatalog::open_to_read`): its journal mode is left as
+    it is, and a catalog in a directory that cannot be written is read as an
+    unchanging file, unless a change waits in its write-ahead log or its
+    rollback journal. (In a directory that can be written, a read-only
+    connection still makes the `-shm` and `-wal` files if they are not there.)
   - A restore takes no lock and records nothing, in the catalog or at a
     destination.
   - Each distinct content is fetched once: from the destinations recorded to

@@ -22,7 +22,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
 
     for db_file in db_files {
         // One catalog that cannot be opened must say which one it is.
-        let catalog = SqliteCatalog::open(&db_file)
+        let catalog = SqliteCatalog::open_to_read(&db_file)
             .with_context(|| format!("Cannot open {}", escaped_path(&db_file)))?;
         let name = db_file
             .file_stem()
@@ -69,6 +69,24 @@ mod tests {
     use anyhow::Result;
     use std::fs::File;
     use tempfile::tempdir;
+
+    /// Listing the backups writes nothing to their catalogs.
+    #[test]
+    fn backups_are_listed_where_nothing_can_be_written() -> Result<()> {
+        let dir = tempdir()?;
+        crate::engine::create::create(crate::engine::create::CreateBackupRequest {
+            name: "demo".to_string(),
+            config_dir: dir.path().to_path_buf(),
+            directories: vec![PathBuf::from("/srv/data")],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+        let _unwritable = crate::engine::testing::Unwritable::new(dir.path())?;
+
+        let backups = list(dir.path())?;
+        assert_eq!(backups.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn test_get_db_files() -> Result<()> {
