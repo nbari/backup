@@ -1,4 +1,5 @@
-use clap::{Arg, ArgAction, Command, builder::NonEmptyStringValueParser};
+use super::validators;
+use clap::{Arg, ArgAction, Command};
 
 pub fn command() -> Command {
     Command::new("run")
@@ -13,7 +14,7 @@ pub fn command() -> Command {
         .arg(
             Arg::new("name")
                 .help("Name of the backup. Use \"show\" to see current configurations")
-                .value_parser(NonEmptyStringValueParser::new())
+                .value_parser(validators::is_alphanumeric())
                 .required(true),
         )
         .arg(
@@ -129,7 +130,12 @@ mod tests {
 
     #[test]
     fn test_arguments_invalid_name() {
-        assert!(command().try_get_matches_from(vec!["run", ""]).is_err());
+        for name in ["", "./t", "../t", "t/u", ".t", "_"] {
+            assert!(
+                command().try_get_matches_from(vec!["run", name]).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

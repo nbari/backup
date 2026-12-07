@@ -5,6 +5,7 @@ use crate::{
     engine::{
         lock::CatalogLock,
         seal::{Sealed, Sealing, Source},
+        wkey,
     },
     storage::{
         BlobCopy, BlobId, Store, read_blob,
@@ -13,7 +14,7 @@ use crate::{
     },
     utils::{
         format::escaped_path,
-        hash::{BlobDigest, blake3_keyed},
+        hash::{BlobDigest, blake3_keyed, open_plain},
     },
 };
 use anyhow::{Result, anyhow};
@@ -350,6 +351,9 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     } else {
         Scratch::ready(std::path::absolute(temp_dir)?)?
     };
+    // The key caches are left out of the sources. One that cannot be looked
+    // at is told before anything is changed too.
+    let key_caches = KeyCaches::of(&request.config_dir).await?;
 
     // Start a new log only once there is a backup to run: a run that is refused
     // keeps the log of the last one.
@@ -376,6 +380,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
             ignore_rules: request.ignore_rules,
             progress: request.progress.as_ref(),
             skipped_files_log: &skipped_files_log,
+            key_caches: &key_caches,
             naming_key: &request.naming_key,
             stop: &stop,
             lock: &lock,
@@ -443,6 +448,8 @@ struct ScanCtx<'a> {
     ignore_rules: IgnoreRules,
     progress: Option<&'a ProgressCallback>,
     skipped_files_log: &'a Path,
+    /// The key caches, which are never scanned.
+    key_caches: &'a KeyCaches,
     naming_key: &'a NamingKey,
     stop: &'a Stop,
     lock: &'a LockShare,
@@ -1224,6 +1231,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         files,
         ignore_rules,
         skipped_files_log,
+        key_caches,
         ..
     } = *ctx;
     let worker_count = scan_worker_count();
@@ -1263,7 +1271,11 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                 Ok(Walked::File(file_path)) => {
                     // Reached by the walk: whatever happens to it is reported here.
                     pending_files.remove(file_path.as_path());
-                    if file_path.exists() {
+                    let metadata = std::fs::metadata(&file_path);
+                    if key_caches.holds(&file_path, &metadata) {
+                        log_key_cache(skipped_files_log, &file_path).await?;
+                        queued.reported_entries += 1;
+                    } else if metadata.is_ok() {
                         queued.queued_files += 1;
                         tasks.push(spawner.spawn(file_path));
                     } else {
@@ -1290,11 +1302,14 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         if file.is_absolute() && !pending_files.remove(file.as_path()) {
             continue;
         }
-
         match configured_file_state(file).await {
+            // Known to be a regular file now: whether it is a key cache is
+            // told from what is there now too.
             ConfiguredFile::Regular => {
-                queued.queued_files += 1;
-                tasks.push(spawner.spawn(file.clone()));
+                if !leave_out_configured(key_caches, file, skipped_files_log, &mut queued).await? {
+                    queued.queued_files += 1;
+                    tasks.push(spawner.spawn(file.clone()));
+                }
             }
             ConfiguredFile::Deleted => {
                 let message = format!("Missing configured file: {}", escaped_path(file));
@@ -1314,6 +1329,143 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     }
 
     Ok(queued)
+}
+
+/// The key caches of the configuration directory ([`wkey`]), which a run
+/// never stores, not even sealed: they hold the keys a run needs.
+struct KeyCaches {
+    /// The canonical configuration directory. The scan reaches a source by its
+    /// canonical path, so a file in it is a key cache by its name
+    /// ([`wkey::is_key_cache_name`]).
+    directory: PathBuf,
+    /// The device and file number of each key cache in it when the run
+    /// started, to know one by another name: a hard link, or the directory
+    /// reached another way (a bind mount). A cache made during the run is
+    /// known by its own name only.
+    files: HashSet<(u64, u64)>,
+    /// Those caches, held open while the run lasts: a file that is open keeps
+    /// its number even when its name is removed, so no other file takes it,
+    /// and a hard link to a cache that was replaced meanwhile is still known.
+    _held: Vec<std::fs::File>,
+}
+
+impl KeyCaches {
+    async fn of(config_dir: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tokio::fs::canonicalize(config_dir).await?;
+        let mut files = HashSet::new();
+        let mut held = Vec::new();
+        let mut entries = tokio::fs::read_dir(&directory).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if wkey::is_key_cache_name(&entry.file_name()) {
+                // A cache that another backup renames into place meanwhile
+                // is found under its own name.
+                let path = entry.path();
+                let cannot = |err: &io::Error| {
+                    anyhow!(
+                        "Cannot look at the key cache {}, to leave it out of the sources: {err}",
+                        escaped_path(&entry.path())
+                    )
+                };
+                let opened = tokio::task::spawn_blocking(move || open_plain(&path)).await?;
+                match opened {
+                    Ok(Some(file)) => {
+                        let metadata = file.metadata().map_err(|err| cannot(&err))?;
+                        files.insert((metadata.dev(), metadata.ino()));
+                        held.push(file);
+                    }
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                        return Err(cannot(&err));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self {
+            directory,
+            files,
+            _held: held,
+        })
+    }
+
+    /// Whether the file the walk reached at `path`, whose `metadata` the run
+    /// has just read, is a key cache.
+    fn holds(&self, path: &Path, metadata: &std::io::Result<std::fs::Metadata>) -> bool {
+        (path.parent() == Some(self.directory.as_path())
+            && path.file_name().is_some_and(wkey::is_key_cache_name))
+            || self.is_one(metadata.as_ref().ok())
+    }
+
+    /// Whether a configured file, which was just found to be a regular file,
+    /// is a key cache, whichever way it is named. What cannot be told (its
+    /// directory or the file cannot be looked at, or the file is not there any
+    /// more) is not scanned: the message says why.
+    async fn holds_configured(&self, file: &Path) -> Result<bool, String> {
+        let cannot =
+            |err: &io::Error| format!("Cannot read configured file {}: {err}", escaped_path(file));
+        let (Some(directory), Some(name)) = (file.parent(), file.file_name()) else {
+            return Ok(false);
+        };
+        if wkey::is_key_cache_name(name)
+            && tokio::fs::canonicalize(directory)
+                .await
+                .map_err(|err| cannot(&err))?
+                == self.directory
+        {
+            return Ok(true);
+        }
+        let metadata = tokio::fs::symlink_metadata(file)
+            .await
+            .map_err(|err| cannot(&err))?;
+        Ok(self.is_one(Some(&metadata)))
+    }
+
+    fn is_one(&self, metadata: Option<&std::fs::Metadata>) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        metadata.is_some_and(|metadata| {
+            metadata.is_file() && self.files.contains(&(metadata.dev(), metadata.ino()))
+        })
+    }
+
+    /// Nothing is a key cache.
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            directory: PathBuf::from("/no/configuration/directory"),
+            files: HashSet::new(),
+            _held: Vec::new(),
+        }
+    }
+}
+
+/// Leave a configured file out if it is a key cache, or if that cannot be
+/// told, and log it; whether it was left out.
+async fn leave_out_configured(
+    key_caches: &KeyCaches,
+    file: &Path,
+    skipped_files_log: &Path,
+    queued: &mut QueuedScan,
+) -> Result<bool> {
+    match key_caches.holds_configured(file).await {
+        Ok(false) => Ok(false),
+        Ok(true) => {
+            log_key_cache(skipped_files_log, file).await?;
+            queued.reported_entries += 1;
+            Ok(true)
+        }
+        Err(message) => {
+            log_skipped_entry(skipped_files_log, &message).await?;
+            queued.skipped_entries += 1;
+            Ok(true)
+        }
+    }
+}
+
+async fn log_key_cache(skipped_files_log: &Path, path: &Path) -> Result<()> {
+    let message = format!("Key cache left out: {}", escaped_path(path));
+    log_skipped_entry(skipped_files_log, &message).await
 }
 
 /// A source directory is scanned only while it is a directory that is still its
@@ -1744,9 +1896,7 @@ mod tests {
         db::sqlite::{RestoreEntry, SqliteCatalog},
         engine::testing::{Blobs, TempRoot},
         utils::{
-            crypto::{
-                content_key_aad, content_keypair, decrypt, generate_naming_key, seal_naming_key,
-            },
+            crypto::{backup_keys, content_key_aad, content_keypair, decrypt, generate_file_key},
             hash::blake3_keyed_bytes,
         },
     };
@@ -1770,6 +1920,7 @@ mod tests {
             ignore_rules,
             progress: None,
             skipped_files_log: log,
+            key_caches: &KeyCaches::none(),
             naming_key,
             stop: &Stop::default(),
             lock: &Arc::new(CatalogLock::try_acquire(
@@ -2174,12 +2325,11 @@ mod tests {
         let catalog = SqliteCatalog::initialize(&temp_dir.path().join(format!("{name}.db")))?;
         let paths = TestPaths::new(temp_dir.path());
         let (mnemonic, public_key) = recovery_keypair()?;
-        let naming_key: NamingKey = Arc::new(generate_naming_key());
+        let naming_key: NamingKey = Arc::new(backup_keys(&mnemonic)?.naming_key);
         let mut expected = BTreeMap::new();
         let mut expected_versions = Vec::new();
 
         catalog.save_public_key(&public_key)?;
-        catalog.save_sealed_naming_key(&seal_naming_key(&naming_key, &public_key)?)?;
         catalog.save_directories(&paths.sources())?;
 
         record_initial_versions(
@@ -2451,7 +2601,7 @@ mod tests {
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
 
         let naming_key: NamingKey =
-            Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
 
         let result = run(RunBackupRequest {
             name: "t".to_string(),
@@ -2532,7 +2682,7 @@ mod tests {
         })?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let naming_key: NamingKey =
-            Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
 
         // Simulate an interrupted run: an orphan blob exists at the content id
         // (bytes from a lost key), but there is no Files row for it.
@@ -2610,8 +2760,9 @@ mod tests {
             })?;
             let mnemonic =
                 Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-            let naming_key: NamingKey =
-                Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+            let naming_key: NamingKey = Arc::new(
+                wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?,
+            );
 
             Ok(Self {
                 tmp,
@@ -3115,6 +3266,167 @@ mod tests {
         // The process did run the backup.
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 
+        Ok(())
+    }
+
+    /// A configuration directory below a source: its key caches are not
+    /// stored, whether a directory walk reaches them or they are configured
+    /// files, or a hard link to one under another name, and the log says so.
+    /// What else is there is backed up as usual.
+    #[tokio::test]
+    async fn the_key_caches_are_left_out_of_the_sources() -> Result<()> {
+        use crate::engine::create::{CreateBackupRequest, create};
+
+        let tmp = TempRoot::new()?;
+        let src = std::fs::canonicalize(tmp.path())?.join("src");
+        let cfg = src.join(".backup");
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&cfg)?;
+        fs::write(src.join("a.txt"), b"a")?;
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&cfg, &linked)?;
+        create(CreateBackupRequest {
+            name: "other".to_string(),
+            config_dir: cfg.clone(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: vec![cfg.join("t.wkey"), linked.join("other.wkey")],
+            destinations: vec![dest.to_string_lossy().into_owned()],
+        })?;
+        // A file of that name elsewhere is an ordinary file; a hard link to a
+        // cache, whatever its name, is the cache.
+        fs::write(src.join("elsewhere.wkey"), b"not a cache")?;
+        fs::create_dir(src.join("sub"))?;
+        fs::hard_link(cfg.join("t.wkey"), src.join("sub").join("keys"))?;
+
+        let naming_key: NamingKey =
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let result = run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            temp_dir: None,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+            progress: None,
+            naming_key,
+        })
+        .await?;
+
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let stored: Vec<PathBuf> = catalog
+            .restore_entries(result.version)?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert!(stored.contains(&src.join("a.txt")), "{stored:?}");
+        assert!(stored.contains(&src.join("elsewhere.wkey")), "{stored:?}");
+        assert!(stored.contains(&cfg.join("t.db")), "{stored:?}");
+        for cache in ["t.wkey", "other.wkey"] {
+            assert!(!stored.contains(&cfg.join(cache)), "{stored:?}");
+            assert!(!stored.contains(&linked.join(cache)), "{stored:?}");
+        }
+        assert!(
+            !stored.contains(&src.join("sub").join("keys")),
+            "{stored:?}"
+        );
+        let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
+        for cache in [
+            cfg.join("t.wkey"),
+            cfg.join("other.wkey"),
+            src.join("sub").join("keys"),
+        ] {
+            assert!(
+                log.contains(&format!("Key cache left out: {}", cache.display())),
+                "{log}"
+            );
+        }
+        // A configured file whose directory leads through a link is not the
+        // configured file, whatever it is, and is not scanned.
+        assert!(
+            log.contains(&linked.join("other.wkey").display().to_string()),
+            "{log}"
+        );
+        Ok(())
+    }
+
+    /// A hard link to a cache is a cache, also when the cache is removed or
+    /// replaced during the run (as another backup's write of its cache does):
+    /// the caches are held open, so no other file takes their number.
+    #[tokio::test]
+    async fn a_cache_is_known_by_its_identity_for_the_whole_run() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        fs::create_dir(&cfg)?;
+        fs::write(cfg.join("t.wkey"), b"keys")?;
+        let alias = tmp.path().join("alias");
+        fs::hard_link(cfg.join("t.wkey"), &alias)?;
+        let ordinary = tmp.path().join("ordinary");
+        fs::write(&ordinary, b"data")?;
+
+        let caches = KeyCaches::of(&cfg).await?;
+        let metadata = |path: &Path| fs::metadata(path);
+        assert!(caches.holds(&alias, &metadata(&alias)));
+        assert!(!caches.holds(&ordinary, &metadata(&ordinary)));
+
+        // The cache is replaced, as a write of it does.
+        fs::write(cfg.join(".t.tmp.wkey"), b"keys")?;
+        fs::rename(cfg.join(".t.tmp.wkey"), cfg.join("t.wkey"))?;
+        assert!(caches.holds(&alias, &metadata(&alias)));
+        assert_eq!(caches.holds_configured(&alias).await, Ok(true));
+        assert_eq!(caches.holds_configured(&ordinary).await, Ok(false));
+        // What cannot be looked at, or is not there any more, is not taken
+        // for an ordinary file.
+        for gone in [ordinary.join("below"), tmp.path().join("missing")] {
+            assert!(caches.holds_configured(&gone).await.is_err(), "{gone:?}");
+        }
+        assert!(
+            caches
+                .holds_configured(&tmp.path().join("missing").join("t.wkey"))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// A key cache that cannot be looked at fails the run before it changes
+    /// anything: the last log is kept and no version is started.
+    #[tokio::test]
+    async fn a_cache_that_cannot_be_looked_at_stops_the_run_first() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let backup = FileBackup::new()?;
+        let skipped = backup.cfg.join("t-skipped_files.log");
+        fs::write(&skipped, b"skipped by the last run\n")?;
+        let other = backup.cfg.join("other.wkey");
+        fs::write(&other, b"keys")?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o000))?;
+        if fs::File::open(&other).is_ok() {
+            // Run as root: nothing to see.
+            return Ok(());
+        }
+
+        let refused = backup.run().await;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600))?;
+        let Err(err) = refused else {
+            return Err(anyhow!("ran without looking at every key cache"));
+        };
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Cannot look at the key cache"),
+            "{message}"
+        );
+        assert!(message.contains("other.wkey"), "{message}");
+        assert_eq!(fs::read(&skipped)?, b"skipped by the last run\n");
+        // No version was started, finished or not: the next run is version 1.
+        backup.run().await?;
+        assert_eq!(backup.catalog()?.latest_version()?, Some(1));
         Ok(())
     }
 
@@ -4101,7 +4413,7 @@ mod tests {
         let link_to_file = tmp.path().join("link-to-file");
         symlink(real.join("f.txt"), &link_to_file)?;
         let log = tmp.path().join("skipped.log");
-        let naming_key: NamingKey = Arc::new(generate_naming_key());
+        let naming_key: NamingKey = Arc::new(generate_file_key());
 
         let rejected = [
             (link, "now resolves to"),
@@ -4438,7 +4750,7 @@ mod tests {
         let below_a_file = src.join("kept.txt").join("child");
         // Never looked up, so it does not matter what the working directory holds.
         let relative = PathBuf::from("relative.txt");
-        let naming_key: NamingKey = Arc::new(generate_naming_key());
+        let naming_key: NamingKey = Arc::new(generate_file_key());
 
         // kept.txt is reached by the walk as well, ignored.txt is listed twice, src
         // is a directory, absent.txt was deleted from a directory that still exists,

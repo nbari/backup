@@ -13,8 +13,8 @@ with shared modules exported from `src/lib.rs`.
 - `src/storage`: the storage backend trait, typed object keys, the spool
   that keeps a sealed blob while it is on its way, and the filesystem backend
   (S3 is not wired yet).
-- `src/utils`: crypto, the blob format (`sealing`), hashing, formatting, and
-  small helpers.
+- `src/utils`: crypto, the blob format (`sealing`), catalog tags (`tag`),
+  hashing, formatting, and small helpers.
 
 Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
@@ -143,6 +143,17 @@ temporary file that is not published is removed), which works relative to the op
 directory of the backup or replaces a link that leads to one (known by device
 and file number), and never replaces what exists unless `--overwrite` is given
 (then a file or a link, nothing else).
+
+The three keys of a backup (content keypair, naming key, catalog key) are
+derived from its mnemonic (`utils::crypto::backup_keys`: HKDF-SHA256 over the
+BIP-39 seed, one label per key; a label never changes); content keys are random
+and wrapped to the public key. The
+catalog holds only the public key. `{name}.wkey` (`src/engine/wkey.rs`) caches
+the naming key and the catalog key, bound to the public key, written to a new
+file and renamed under the lock; only a missing cache is a miss, and a run never
+scans a `.wkey` of the configuration directory. Catalog tags (`utils::tag`) are
+keyed BLAKE3 over length-prefixed fields and are compared only through their
+own `verify`.
 
 Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): a repair
 overwrites a blob only after the loss of its copy is committed.

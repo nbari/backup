@@ -1043,7 +1043,7 @@ mod tests {
         })?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let naming_key: NamingKey =
-            Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
 
         run(RunBackupRequest {
             name: "t".to_string(),

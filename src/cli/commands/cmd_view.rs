@@ -1,4 +1,5 @@
-use clap::{Arg, Command, builder::NonEmptyStringValueParser, value_parser};
+use super::validators;
+use clap::{Arg, Command, value_parser};
 use std::ffi::OsString;
 
 pub fn command() -> Command {
@@ -8,7 +9,7 @@ pub fn command() -> Command {
         .arg(
             Arg::new("name")
                 .help("Name of the backup. Use \"show\" to see current configurations")
-                .value_parser(NonEmptyStringValueParser::new())
+                .value_parser(validators::is_alphanumeric())
                 .required(true),
         )
         .arg(

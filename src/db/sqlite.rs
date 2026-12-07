@@ -28,10 +28,12 @@ use x25519_dalek::PublicKey;
 ///
 /// Every change to the schema gets a new number, however small: format 1 had the
 /// same columns in tables that were not `STRICT`, format 2 knew which content
-/// a backup holds but not which destination stores it, and format 4 (the same
-/// schema as this one) could record blobs of version 1, which are no longer
-/// read: they can only be opened whole in memory.
-const CATALOG_FORMAT: i64 = 5;
+/// a backup holds but not which destination stores it, format 4 could record
+/// blobs of version 1, which are no longer read (they can only be opened whole
+/// in memory), and format 5 (the same tables as this one) kept a random naming
+/// key, sealed to the public key, where it is now derived from the recovery
+/// phrase: the content ids of such a catalog are not those of its phrase.
+const CATALOG_FORMAT: i64 = 6;
 
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.
@@ -217,73 +219,6 @@ impl SqliteCatalog {
         )?;
 
         Ok(())
-    }
-
-    /// Save the naming key sealed to the backup public key.
-    ///
-    /// The blob is ciphertext (`ephemeral_public_key || wrapped_key`) and can
-    /// only be opened with the recovery mnemonic, so storing it in the catalog
-    /// leaks nothing at rest.
-    ///
-    /// # Errors
-    /// Returns an error if the sealed key cannot be stored.
-    pub fn save_sealed_naming_key(&self, sealed: &[u8]) -> Result<()> {
-        let conn = self.pool.get()?;
-
-        let sealed_b64 = general_purpose::STANDARD.encode(sealed);
-        conn.execute(
-            "INSERT INTO Config (name, value) VALUES ('sealed_naming_key', ?1)",
-            params![sealed_b64],
-        )?;
-
-        Ok(())
-    }
-
-    /// Save the public key and the sealed naming key together in one transaction.
-    ///
-    /// Both are written at backup-creation time; doing it atomically avoids a
-    /// half-initialized catalog (public key present but naming key missing, or
-    /// vice versa) if the process dies mid-write. `INSERT OR REPLACE` keeps it
-    /// idempotent if creation is retried.
-    ///
-    /// # Errors
-    /// Returns an error if either key cannot be stored.
-    pub fn save_keys(&self, public_key: &PublicKey, sealed_naming_key: &[u8]) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
-
-        let public_key_b64 = general_purpose::STANDARD.encode(public_key.as_bytes());
-        let sealed_b64 = general_purpose::STANDARD.encode(sealed_naming_key);
-        tx.execute(
-            "INSERT OR REPLACE INTO Config (name, value) VALUES ('public_key', ?1)",
-            params![public_key_b64],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO Config (name, value) VALUES ('sealed_naming_key', ?1)",
-            params![sealed_b64],
-        )?;
-
-        tx.commit()?;
-
-        Ok(())
-    }
-
-    /// Read the sealed naming key.
-    ///
-    /// # Errors
-    /// Returns an error if the sealed key is missing or cannot be decoded.
-    pub fn sealed_naming_key(&self) -> Result<Vec<u8>> {
-        let conn = self.pool.get()?;
-
-        let sealed_b64: String = conn
-            .query_row(
-                "SELECT value FROM Config WHERE name='sealed_naming_key'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|err| anyhow!("Sealed naming key not found: {err}"))?;
-
-        Ok(general_purpose::STANDARD.decode(sealed_b64)?)
     }
 
     /// Save configured backup directories.
@@ -939,7 +874,8 @@ impl SqliteCatalog {
         Ok(conn.query_row(
             "SELECT COUNT(*)
              FROM Config
-             WHERE name IN ('mnemonic', 'password', 'private_key')",
+             WHERE name IN ('mnemonic', 'password', 'private_key', 'naming_key',
+                            'sealed_naming_key', 'catalog_key')",
             [],
             |row| row.get(0),
         )?)
@@ -1194,7 +1130,7 @@ fn public_key_in(conn: &Connection) -> Result<PublicKey> {
     let key = general_purpose::STANDARD.decode(key)?;
 
     if key.len() != 32 {
-        return Err(anyhow!("Invalid private key length"));
+        return Err(anyhow!("Invalid public key length"));
     }
 
     // Convert Vec<u8> to [u8; 32]
@@ -3099,7 +3035,7 @@ mod tests {
 
         let catalog = SqliteCatalog::open_to_read(&db)?;
         assert_eq!(catalog.public_key()?, public_key());
-        assert!(catalog.save_sealed_naming_key(b"sealed").is_err());
+        assert!(catalog.save_public_key(&public_key()).is_err());
         assert!(catalog.create_version().is_err());
         Ok(())
     }

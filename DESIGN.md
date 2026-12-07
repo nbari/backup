@@ -18,10 +18,12 @@ an **untrusted store / shared VM**, built for a specific workflow:
 
 Three choices define it:
 
-1. **Asymmetric (public-key) encryption.** The backup host holds only the X25519
-   **public key**, so a compromised cron host or a stolen machine **cannot
-   decrypt** existing backups — it can capture and upload, not read. Decryption
-   requires the BIP-39 mnemonic.
+1. **Asymmetric (public-key) encryption.** The backup host holds the X25519
+   **public key**, never the private key, so a compromised cron host or a
+   stolen machine **cannot decrypt** existing backups — it can capture and
+   upload, not read. Decryption requires the BIP-39 mnemonic. (The host also
+   caches two symmetric keys, the naming key and the catalog key, §3; neither
+   decrypts anything.)
 2. **Fast snapshot, deferred multi-destination upload.** Capturing state and
    moving bytes are decoupled (§6.7); uploads can fan out for redundancy.
 3. **Browsable catalog.** Paths/names are plaintext **locally** so the catalog is
@@ -40,17 +42,34 @@ Three choices define it:
   but cannot read or destroy history (§7).
 - **Out of scope:** an attacker with code execution on the trusted machine while
   a backup runs (can read the live naming key / mnemonic input). See the
-  `.wkey` note in §4.
+  `.wkey` note in §3.
 
 ## 3. Cryptography (implemented)
 
 - Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3, BIP-39.
-- A 12-word mnemonic derives, via HKDF over the full seed, the **X25519 content
-  keypair**; only the public key is stored.
-- A random **naming key** keys the BLAKE3 content identifiers; it is sealed to
-  the public key inside the catalog and cached (owner-only) in `{name}.wkey` so
-  routine/cron runs need no secret. A missing `.wkey` prompts for the mnemonic
-  (also a recovery self-test).
+- A 12-word mnemonic is the only secret, and it is never stored. Its full
+  64-byte BIP-39 seed (empty passphrase) is extracted once with HKDF-SHA256,
+  and three independent 32-byte keys are expanded from it, each under a label
+  of its own (`utils::crypto::backup_keys`):
+  - the **X25519 content keypair** (`backup x25519 content v1`); only the
+    public key is stored, in the catalog;
+  - the **naming key** (`backup naming key v1`), which keys the BLAKE3 content
+    identifiers;
+  - the **catalog key** (`backup catalog key v1`), which tags the catalogs of
+    the backup (§7).
+  A new kind of key gets a new label; an existing label never changes, or the
+  keys of existing backups would.
+- The naming key and the catalog key are cached (owner-only) in `{name}.wkey`,
+  so routine/cron runs need no secret; the catalog holds neither. The cache is
+  the base64 of `2 ‖ naming key ‖ catalog key ‖ check`, the check being BLAKE3
+  (key derivation) over the backup's public key and both keys, so the cache of
+  another backup, or a damaged one, is refused, not used; it is written to a
+  new file and renamed into place under the backup's lock. A missing `.wkey`
+  prompts for the mnemonic, which is taken only if the public key it gives is
+  the catalog's (also a recovery self-test). The cache is never uploaded, and a
+  run leaves the `.wkey` files of the configuration directory out of its
+  sources. `restore` derives what it needs from the mnemonic and does not use
+  the cache.
 - Per-unique-file: a random **content key** is generated and **wrapped** to the
   public key (`encrypted_key` + `ephemeral_public_key` in `Files`). This already
   exists; the data plane will use it to encrypt the file's bytes.
@@ -85,7 +104,7 @@ Three choices define it:
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (currently 2). A database is opened only
+  is a number in `PRAGMA user_version` (currently 6). A database is opened only
   if it carries both, and it is looked at through a read-only connection before
   anything is written, so a refused database is left exactly as it was. There
   are no migrations while no real backups exist; the ordered migration list
@@ -100,8 +119,9 @@ problems well. This is simply what *this* tool deliberately provides, and the
 tradeoffs it accepts.
 
 Provides:
-- **Write-only backup host** — host holds only the public key; it can capture and
-  upload but not decrypt history (§1, §3).
+- **Write-only backup host** — the host holds the public key, and the naming
+  and catalog keys, never the private key; it can capture, upload and tag
+  catalogs but not decrypt history (§1, §3).
 - **Fast snapshot, deferred multi-destination upload** — point-in-time state in
   minutes; bytes moved later, resumably, to one or more targets (§6.7).
 - **Browsable local catalog** with restore selection by id / path / version (§4).
@@ -114,8 +134,8 @@ Accepts (tradeoffs to keep in view):
   correlation, but no global dedup across separate backups.
 - **Local catalog holds plaintext paths/names** — a stolen catalog reveals the
   file *tree* (names, structure, sizes, version timeline) but **never file
-  contents or keys**: the content keys and naming key are sealed to the mnemonic,
-  so a DB leak cannot decrypt anything. Low-severity on the host (a local
+  contents or keys**: the content keys are sealed to the public key and the
+  naming key is not in it, so a DB leak cannot decrypt anything. Low-severity on the host (a local
   attacker can usually enumerate the live filesystem anyway), and the catalog is
   shipped **encrypted** off-host (§7) so the tree is never exposed to the store.
   The residual is that filenames themselves can be sensitive.
@@ -188,10 +208,9 @@ catalog + naming key); no round-trip to the store.
     the whole compressed content with a random 12-byte nonce) is not read:
     it can only be opened with all of it in memory. A blob whose header says
     version 1 is refused at its header. The catalogs that could record such
-    blobs (format 4 and earlier) are not opened either: the release that
-    writes version 2 reads and writes catalog format 5 only, so a catalog it
-    opens has no blob it cannot read.
-- **Key wrapping.** Content keys and the naming key are wrapped to the backup's
+    blobs (format 4 and earlier) are not opened either, so a catalog that is
+    opened has no blob that cannot be read.
+- **Key wrapping.** Content keys are wrapped to the backup's
   X25519 public key. Version 2 derives the 32-byte key-encryption key with
   HKDF-SHA256 using no salt, the X25519 shared secret as input key material,
   and `b"backup wrap v2" ‖ ephemeral_pub ‖ recipient_pub` as info. Each public
@@ -475,18 +494,19 @@ A faithful restore needs more than bytes:
 ## 7. Zero-knowledge store & integrity
 
 - The store holds **only**: opaque pack/large-file objects, an **encrypted
-  catalog** (sealed to the public key) for disaster recovery, and a signed
-  manifest. It never sees plaintext paths/names.
+  catalog** (sealed to the public key and tagged with the catalog key) for
+  disaster recovery, and a tagged head that names the latest one. It never sees
+  plaintext paths/names.
 - The local plaintext catalog is the browsable map; the encrypted copy on the
   store is what a fresh machine restores from (mnemonic + store → rebuild).
-- **Catalog upload is automatic and keyless.** The catalog is a *critical
+- **Catalog upload is automatic and needs no prompt.** The catalog is a *critical
   dependency* — blobs are unrecoverable without it — so at the end of every
   successful run/upload the `<name>.db` is **sealed to the public key and pushed
   automatically to every configured destination** (no separate command, no
   operator action to forget) — so the catalog inherits the multi-destination
-  redundancy of #19 for free. Sealing needs no secret, so a cron/write-only host
-  can do it; only **pulling it back** for DR needs the mnemonic. The local
-  `.wkey` is **never** uploaded. **At scale, don't re-upload the whole `.db`
+  redundancy of #19 for free. Sealing needs only the public key, and the tag the
+  catalog key cached in `.wkey`, so a cron host can do both; only **pulling it
+  back** for DR needs the mnemonic. The local `.wkey` is **never** uploaded. **At scale, don't re-upload the whole `.db`
   every run** (it holds every chunk id and can grow large): ship the delta
   (changed SQLite pages / WAL), or split a small **per-run manifest** (pushed
   every run) from the large **chunk index** (synced incrementally).
@@ -496,17 +516,31 @@ A faithful restore needs more than bytes:
 - Because the uploaded `<name>.db` is **sealed to the public key**, it can live on
   any untrusted third party (not just the blob store) without exposing data —
   useful for off-site/redundant copies, with no change to the trust model.
-- **Manifest authenticity & rollback (corrected):** each run writes a manifest
-  (Merkle root over chunk ids + file-manifest ids + a monotonic version). The
-  host holds only the public key, so it **cannot sign or compute a
-  mnemonic-derived MAC**; instead the manifest is MAC'd with a **naming-key-derived
-  key** — the host has the naming key (via `.wkey`), a mnemonic-holder can unseal
-  it to verify, and the untrusted store cannot forge it. That MAC gives
-  **authenticity**; **rollback/truncation** detection comes from **locally
-  remembered trusted state** (the client keeps the latest monotonic version/root
-  and refuses an older one), since a MAC alone can't stop replay of an old
-  genuine manifest. A fresh DR client has no local state, so it authenticates via
-  the MAC and trusts the store's latest on first use.
+- **Catalog authenticity (#32) & rollback (#41):** the catalog is sealed to
+  the public key, which is not a secret, so anyone can seal one, and a catalog
+  cannot vouch for itself with a key it carries. What tells a genuine catalog
+  apart is a tag made with the **catalog key**, an HKDF-labelled subkey of the
+  mnemonic seed (§3), cached in `.wkey` on the host that runs backups and never
+  uploaded. The host can therefore tag every catalog it uploads without a
+  prompt; the store, or anyone who holds only the public key, cannot. A fresh
+  machine derives the key again from the mnemonic and checks, in this order,
+  before it trusts anything in what it fetched: the head's tag (the number of
+  the catalog it names and the plain BLAKE3 of that sealed catalog, its tag
+  included), the digest of the fetched object, the catalog's own tag, then it
+  unseals those same bytes and checks the catalog's format, that its latest
+  version is the one the head names, and that its public key is, byte for
+  byte, the one the mnemonic gives, before it installs the catalog or a key
+  cache. Tags are keyed BLAKE3 over a transcript in which every
+  field is preceded by its length (8 bytes, big-endian) and the first field
+  names the kind (`backup head v1`, `backup catalog v1`); a sealed catalog is
+  tagged as a stream, its length first (`utils::tag`). The tags come with the
+  catalog upload and recovery of #35. A tag gives **authenticity** only: an
+  older genuine catalog still verifies, so **rollback/truncation** detection
+  comes from **locally remembered trusted state** (the client keeps the latest
+  version it saw and refuses an older one, #41); a fresh client has none, and
+  trusts the latest genuine catalog it is given on first use. Whoever holds the
+  `.wkey` of a backup can tag catalogs for it (it can already add anything a run
+  adds), but cannot decrypt any content.
 - **Append-only / immutability (ransomware defense).** The data model is
   append-only *by intent* (content-addressed blobs are added; today a retry
   or a repair can still write a blob again over one that is not on record or is
@@ -538,7 +572,7 @@ A faithful restore needs more than bytes:
   - The version and the files are resolved before the mnemonic is asked for.
     The keypair is derived from the mnemonic once and compared with the public
     key of the catalog before a blob is fetched or anything is created in the
-    output; the naming key is unsealed with the same keypair. The `.wkey` cache
+    output; the naming key is derived from the mnemonic too. The `.wkey` cache
     is not used. The catalog is opened read-only, as every command that only
     reads opens it (`SqliteCatalog::open_to_read`): its journal mode is left as
     it is, and a catalog in a directory that cannot be written is read as an
@@ -641,7 +675,7 @@ A faithful restore needs more than bytes:
   "more than one keyholder" need without rotation.
 - **Non-goal — cross-backup / cross-tenant global dedup:** rejected for privacy;
   dedup is per-backup, keyed by the naming key.
-- **Non-goal — OS-keyring / TPM-backed naming-key storage** (would harden against
+- **Non-goal — OS-keyring / TPM-backed key-cache storage** (would harden against
   an active local-root adversary).
 - **Non-goal — encrypting path/name columns** (kept plaintext locally for the map).
 
@@ -653,7 +687,8 @@ the least risk; nothing in a later phase blocks an earlier one.
 ### Done
 - [x] Metadata engine: scan, version intervals, restore-metadata queries
 - [x] Keyed-BLAKE3 content identifiers
-- [x] Key management: mnemonic → X25519, sealed naming key, `.wkey` cache
+- [x] Key management: mnemonic → X25519 keypair, naming key and catalog key
+      (HKDF labels), `.wkey` cache bound to the public key (#32)
 - [x] Per-file content key generated + wrapped to the public key
 - [x] Commands: `new`, `edit`, `run` (metadata scan), `show`, `view`/`browse` (+ file ids)
 - [x] `restore` command wired as a placeholder (replaced by the real one below)
@@ -693,7 +728,9 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [ ] Automatic sealed-catalog upload (incremental, not whole-`.db`) + store layout / DR pull (§7)
 
 ### Phase 4 — integrity & lifecycle
-- [ ] Manifest MAC (naming-key) + local rollback state (§7)
+- [x] Catalog and head tags with the mnemonic-derived catalog key (§7, #32)
+- [ ] Tag the uploaded catalogs and check them at recovery (#35); local rollback
+      state (#41) (§7)
 - [x] `verify`/`check` `--repair` — existence and size check + repair (copy from a
       healthy destination after comparing it with the recorded digest, else work
       from an unrecorded copy that matches, else re-seal from source); `--deep` reads

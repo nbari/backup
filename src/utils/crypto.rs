@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::sealing::{Opener, Sealer};
+use super::tag::CatalogKey;
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
@@ -15,12 +16,13 @@ use zeroize::Zeroizing;
 
 /// HKDF label for the X25519 content keypair derived from the mnemonic seed.
 const CONTENT_KEY_INFO: &[u8] = b"backup x25519 content v1";
-/// AAD bound when wrapping the naming key (domain-separated from content keys).
-const NAMING_KEY_AAD: &[u8] = b"backup:naming-key:v1";
+/// HKDF label for the naming key, which keys the content ids.
+const NAMING_KEY_INFO: &[u8] = b"backup naming key v1";
+/// HKDF label for the key that authenticates the catalogs of a backup.
+const CATALOG_KEY_INFO: &[u8] = b"backup catalog key v1";
 
 /// Associated data binding a wrapped content/file key to its content id, so a
 /// wrapped-key row in the catalog can't be reused under a different content id.
-/// Domain-separated from [`NAMING_KEY_AAD`] by the label prefix.
 #[must_use]
 pub fn content_key_aad(content_id: &str) -> Vec<u8> {
     let label = b"backup:content-key:v1:";
@@ -65,32 +67,57 @@ pub fn generate_file_key() -> Zeroizing<[u8; 32]> {
     key
 }
 
-/// Generate a random 32-byte naming key used to key content identifiers.
-#[must_use]
-pub fn generate_naming_key() -> Zeroizing<[u8; 32]> {
-    generate_file_key()
+/// The keys of a backup, every one derived from its recovery phrase.
+pub struct BackupKeys {
+    /// The X25519 private key that unwraps the content keys. Never stored.
+    pub private_key: StaticSecret,
+    /// Its public key, which the catalog keeps: content keys are wrapped to it.
+    pub public_key: PublicKey,
+    /// Keys the BLAKE3 content ids. Cached in `{name}.wkey`, never uploaded.
+    pub naming_key: Zeroizing<[u8; 32]>,
+    /// Authenticates the catalogs of the backup. Cached in `{name}.wkey`,
+    /// never uploaded.
+    pub catalog_key: CatalogKey,
 }
 
-/// Derive the X25519 content keypair from a BIP-39 mnemonic.
+/// Derive the keys of a backup from its BIP-39 mnemonic.
 ///
-/// The full 64-byte seed is run through HKDF-SHA256 with a domain-separation
-/// label, so the entire seed entropy is used (rather than truncating it) and
-/// other subkeys can be derived from the same seed without collision.
+/// The full 64-byte seed (with an empty passphrase) is extracted once with
+/// HKDF-SHA256, and each key is expanded from it under a label of its own, so
+/// the entire seed entropy is used and the keys are independent of each other:
+/// one of them tells nothing about another.
+///
+/// # Errors
+/// Returns an error if key derivation fails.
+pub fn backup_keys(mnemonic: &bip39::Mnemonic) -> Result<BackupKeys> {
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
+    let hkdf = Hkdf::<Sha256>::new(None, seed.as_slice());
+    let expand = |info: &[u8]| -> Result<Zeroizing<[u8; 32]>> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(info, key.as_mut())
+            .map_err(|err| anyhow!("Error during key HKDF expansion: {err}"))?;
+        Ok(key)
+    };
+
+    let private_key = StaticSecret::from(*expand(CONTENT_KEY_INFO)?);
+    let public_key = PublicKey::from(&private_key);
+
+    Ok(BackupKeys {
+        private_key,
+        public_key,
+        naming_key: expand(NAMING_KEY_INFO)?,
+        catalog_key: CatalogKey::from(expand(CATALOG_KEY_INFO)?),
+    })
+}
+
+/// Derive the X25519 content keypair from a BIP-39 mnemonic (see
+/// [`backup_keys`]).
 ///
 /// # Errors
 /// Returns an error if key derivation fails.
 pub fn content_keypair(mnemonic: &bip39::Mnemonic) -> Result<(StaticSecret, PublicKey)> {
-    let seed = Zeroizing::new(mnemonic.to_seed(""));
-
-    let mut sk_bytes = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, seed.as_slice())
-        .expand(CONTENT_KEY_INFO, sk_bytes.as_mut())
-        .map_err(|err| anyhow!("Error during content key HKDF expansion: {err}"))?;
-
-    let secret = StaticSecret::from(*sk_bytes);
-    let public = PublicKey::from(&secret);
-
-    Ok((secret, public))
+    let keys = backup_keys(mnemonic)?;
+    Ok((keys.private_key, keys.public_key))
 }
 
 /// V1 is the untagged 0.1.x format. V2 starts with a `0x02` version byte.
@@ -225,61 +252,6 @@ pub fn unwrap_key(
     Ok(Zeroizing::new(plaintext))
 }
 
-/// Seal a naming key to the backup public key.
-///
-/// The 93-byte catalog value is `ephemeral_public_key(32) || wrapped_key(61)`,
-/// where [`encrypt`] supplies the version 2 wrapped key.
-///
-/// # Errors
-/// Returns an error if sealing fails.
-pub fn seal_naming_key(naming_key: &[u8; 32], public_key: &PublicKey) -> Result<Vec<u8>> {
-    let (wrapped, eph_pub) = encrypt(naming_key, public_key, NAMING_KEY_AAD)?;
-
-    let mut sealed = Vec::with_capacity(eph_pub.len() + wrapped.len());
-    sealed.extend_from_slice(&eph_pub);
-    sealed.extend_from_slice(&wrapped);
-
-    Ok(sealed)
-}
-
-/// Recover a naming key sealed with [`seal_naming_key`] using the recovery mnemonic.
-///
-/// # Errors
-/// Returns an error if the sealed blob is malformed or unsealing fails.
-pub fn unseal_naming_key(sealed: &[u8], mnemonic: &bip39::Mnemonic) -> Result<Zeroizing<[u8; 32]>> {
-    let (private_key, _) = content_keypair(mnemonic)?;
-    unseal_naming_key_with(sealed, &private_key)
-}
-
-/// Recover a naming key sealed with [`seal_naming_key`] with the private key
-/// that [`content_keypair`] derives from the mnemonic (see [`unwrap_key`]).
-///
-/// # Errors
-/// Returns an error if the sealed blob is malformed or unsealing fails.
-pub fn unseal_naming_key_with(
-    sealed: &[u8],
-    private_key: &StaticSecret,
-) -> Result<Zeroizing<[u8; 32]>> {
-    let eph_pub: [u8; 32] = sealed
-        .get(..32)
-        .ok_or_else(|| anyhow!("Sealed naming key too short"))?
-        .try_into()
-        .map_err(|_| anyhow!("Invalid ephemeral public key length"))?;
-
-    let wrapped = sealed
-        .get(32..)
-        .ok_or_else(|| anyhow!("Sealed naming key missing payload"))?;
-
-    let plaintext = unwrap_key(wrapped, &eph_pub, private_key, NAMING_KEY_AAD)?;
-
-    let key: [u8; 32] = plaintext
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("Unsealed naming key has unexpected length"))?;
-
-    Ok(Zeroizing::new(key))
-}
-
 /// A compressed + encrypted content blob plus the wrapped key to record.
 #[cfg(test)]
 pub struct SealedContent {
@@ -386,34 +358,66 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_seal_unseal_naming_key() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-        let (_, public_key) = content_keypair(&mnemonic)?;
-
-        let naming_key = generate_naming_key();
-        let sealed = seal_naming_key(&naming_key, &public_key)?;
-        assert_eq!(sealed.len(), 93);
-        assert_eq!(sealed.get(32), Some(&0x02));
-
-        let recovered = unseal_naming_key(&sealed, &mnemonic)?;
-
-        assert_eq!(*naming_key, *recovered);
-
-        Ok(())
+    /// A naming key sealed to the public key, as catalogs before format 6
+    /// kept it: the known answers below still open.
+    fn unseal_naming_key(sealed: &[u8], mnemonic: &Mnemonic) -> Result<Zeroizing<Vec<u8>>> {
+        let (ephemeral, wrapped) = sealed
+            .split_first_chunk::<32>()
+            .ok_or_else(|| anyhow!("sealed naming key too short"))?;
+        decrypt(wrapped, ephemeral, mnemonic, b"backup:naming-key:v1")
     }
 
     #[test]
-    fn test_unseal_with_wrong_mnemonic_fails() -> Result<()> {
+    fn the_keys_of_a_backup_are_its_phrases_and_independent() -> Result<()> {
         let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-        let (_, public_key) = content_keypair(&mnemonic)?;
+        let (one, again) = (backup_keys(&mnemonic)?, backup_keys(&mnemonic)?);
+        assert_eq!(one.public_key, again.public_key);
+        assert_eq!(*one.naming_key, *again.naming_key);
+        assert_eq!(one.catalog_key.as_bytes(), again.catalog_key.as_bytes());
 
-        let naming_key = generate_naming_key();
-        let sealed = seal_naming_key(&naming_key, &public_key)?;
+        let private = one.private_key.to_bytes();
+        let three = [&private, &*one.naming_key, one.catalog_key.as_bytes()];
+        for (at, key) in three.iter().enumerate() {
+            for other in three.iter().skip(at + 1) {
+                assert_ne!(key, other);
+            }
+        }
 
-        let wrong = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-        assert!(unseal_naming_key(&sealed, &wrong).is_err());
+        let other = backup_keys(&Mnemonic::generate_in(
+            Language::English,
+            WordCount::Words12,
+        )?)?;
+        assert_ne!(one.public_key, other.public_key);
+        assert_ne!(*one.naming_key, *other.naming_key);
+        assert_ne!(one.catalog_key.as_bytes(), other.catalog_key.as_bytes());
+        Ok(())
+    }
 
+    /// The keys of the all-"abandon" phrase, computed apart from this crate
+    /// (Python's `hashlib.pbkdf2_hmac` for the BIP-39 seed, then HKDF-SHA256
+    /// with `hmac`: extract with 32 zero bytes, expand one block per label).
+    #[test]
+    fn the_keys_are_the_known_answers() -> Result<()> {
+        let keys = backup_keys(&Mnemonic::parse_in_normalized(
+            Language::English,
+            known_answers::PHRASE,
+        )?)?;
+        assert_eq!(
+            hex::encode(keys.private_key.to_bytes()),
+            "c482071cba4e454033f1e1916d2ce6dacadac52c13a6f98eeffe54f11acbe5e2"
+        );
+        assert_eq!(
+            hex::encode(keys.public_key.as_bytes()),
+            known_answers::PUBLIC_KEY
+        );
+        assert_eq!(
+            hex::encode(keys.naming_key.as_slice()),
+            "98f649d1c40079bbba81acdddcb47707430c218bbb2669bd23c8d06ed7882183"
+        );
+        assert_eq!(
+            hex::encode(keys.catalog_key.as_bytes()),
+            "8bf2d3ff83bf14103e8c8b2b8b11e5d606d8582386482bf3e5f3b12c5a8c2753"
+        );
         Ok(())
     }
 
@@ -460,7 +464,8 @@ mod tests {
                                   abandon abandon abandon abandon abandon about";
         pub const PUBLIC_KEY: &str =
             "f8a59c8106fa4f592661c3ba48f77ccc2956dae5a87e559202fa9fbd76905852";
-        /// Naming key `[7; 32]` sealed with `seal_naming_key`.
+        /// Naming key `[7; 32]` sealed to the public key, as catalogs before
+        /// format 6 kept it.
         pub const SEALED_NAMING_KEY: &str = concat!(
             "8617986f7cdbe8c3ed7171722167b6ddd26ead60360324624a934de0e1fefc09",
             "0901eaec7845d461683d411d060150d81a607aefe943cd569e8e5d4ea4c21fe4",
@@ -499,7 +504,7 @@ mod tests {
         assert_eq!(hex::encode(public_key.to_bytes()), ka::PUBLIC_KEY);
 
         let naming_key = unseal_naming_key(&hex::decode(ka::SEALED_NAMING_KEY)?, &mnemonic)?;
-        assert_eq!(*naming_key, [7u8; 32]);
+        assert_eq!(naming_key.as_slice(), [7u8; 32]);
 
         for (blob, wrapped_key, ephemeral, codec) in [
             (
@@ -547,7 +552,7 @@ mod tests {
         use hex::FromHex;
 
         // Generated once with the issue #31 implementation for known_answers::PHRASE:
-        // seal_naming_key(&[7; 32], ...) and seal_content(b"payload", ..., TEST_ID).
+        // The naming key [7; 32] sealed to the public key, and seal_content(b"payload", ..., TEST_ID).
         const SEALED_NAMING_KEY: &str = concat!(
             "902c4ae1502852b98a6802babd590f56a42426cc499d314a3a9d7a23127fa85d",
             "023648994588cf9091bd8095d14008973c3e5bfa7ee6e56d99afeac1eb5247a9bb",
@@ -573,8 +578,8 @@ mod tests {
         #[test]
         fn opens_v2_known_answers() -> Result<()> {
             let mnemonic = mnemonic()?;
-            let naming = unseal_naming_key(&hex::decode(SEALED_NAMING_KEY)?, &mnemonic)?;
-            assert_eq!(*naming, [7; 32]);
+            let naming = super::unseal_naming_key(&hex::decode(SEALED_NAMING_KEY)?, &mnemonic)?;
+            assert_eq!(naming.as_slice(), [7; 32]);
 
             let content = decrypt(
                 &hex::decode(WRAPPED_KEY)?,

@@ -2,10 +2,7 @@ use crate::{
     db::sqlite::SqliteCatalog,
     engine::{lock::CatalogLock, wkey},
     storage::DestinationKind,
-    utils::{
-        crypto::{content_keypair, generate_naming_key, seal_naming_key},
-        format::escaped_path,
-    },
+    utils::{crypto::backup_keys, format::escaped_path},
 };
 use anyhow::{Result, anyhow};
 use bip39::{Language, Mnemonic};
@@ -84,38 +81,112 @@ pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
     let _lock = CatalogLock::try_acquire(&request.config_dir, &request.name)?;
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
+    let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
 
-    if db_path.exists() {
+    // Whatever is there under a name this backup would use (a link to a
+    // catalog included) is not this `new`'s: it is not taken over, and so a
+    // `new` that fails removes only what it made.
+    if !is_absent(&db_path)? {
         return Err(anyhow!(
             "A backup with the name '{}' already exists",
             request.name
         ));
     }
+    let made = made_paths(&db_path, &wkey_path);
+    for left in &made {
+        if !is_absent(left)? {
+            return Err(anyhow!(
+                "{} is left from a backup named '{}' that is not there any more: remove \
+                 it to create the backup again",
+                escaped_path(left),
+                request.name
+            ));
+        }
+    }
 
-    let catalog = SqliteCatalog::initialize(&db_path)?;
+    // A backup that could not be made whole is not left half made: a `new`
+    // of the same name can be tried again.
+    match initialize(&db_path, request) {
+        Ok(recovery_phrase) => Ok(CreateBackupResult {
+            recovery_phrase,
+            db_path,
+        }),
+        Err(err) => match discard(&made) {
+            Ok(()) => Err(err),
+            Err(left) => Err(err.context(format!("and it was not removed: {left}"))),
+        },
+    }
+}
+
+/// Make the catalog and the key cache of a new backup; the recovery phrase.
+fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
+    let catalog = SqliteCatalog::initialize(db_path)?;
 
     let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
-    let (_, public_key) = content_keypair(&mnemonic)?;
+    let keys = backup_keys(&mnemonic)?;
 
-    debug!("Public Key: {:?}", hex::encode(public_key.as_bytes()));
+    debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
 
-    // Generate the naming key, seal it to the public key for at-rest recovery,
-    // and cache the plaintext in {name}.wkey so cron runs stay unattended. The
-    // public key and the sealed naming key are written atomically.
-    let naming_key = generate_naming_key();
-    let sealed = seal_naming_key(&naming_key, &public_key)?;
-    catalog.save_keys(&public_key, &sealed)?;
-    wkey::write_naming_key(&request.config_dir, &request.name, &naming_key)?;
+    // The catalog keeps the public key only. The naming key and the catalog
+    // key are cached in {name}.wkey so cron runs stay unattended; the phrase
+    // gives them again.
+    catalog.save_public_key(&keys.public_key)?;
+    wkey::write_keys(
+        &request.config_dir,
+        &request.name,
+        &keys.public_key,
+        &keys.naming_key,
+        &keys.catalog_key,
+    )?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);
     catalog.save_directories(&backup_dirs)?;
     catalog.save_files(&request.files)?;
     catalog.save_destinations(&request.destinations)?;
 
-    Ok(CreateBackupResult {
-        recovery_phrase: mnemonic.to_string(),
-        db_path,
-    })
+    Ok(mnemonic.to_string())
+}
+
+/// Whether nothing at all is at `path`, not even a link.
+///
+/// # Errors
+/// Returns an error if that cannot be told.
+fn is_absent(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(anyhow!("Cannot look at {}: {err}", escaped_path(path))),
+    }
+}
+
+/// What a `new` makes: the catalog, its journal files and the key cache.
+/// None of them is there when it starts.
+fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
+    let journal = |suffix: &str| {
+        let mut path = db_path.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    [
+        db_path.to_path_buf(),
+        journal("-journal"),
+        journal("-wal"),
+        journal("-shm"),
+        wkey_path.to_path_buf(),
+    ]
+}
+
+/// Remove what a `new` that failed made (see [`made_paths`]).
+fn discard(made: &[PathBuf]) -> Result<()> {
+    for path in made {
+        match std::fs::remove_file(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(anyhow!("{}: {err}", escaped_path(path)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Collapse a set of directories to non-overlapping parents (drops any directory
@@ -136,7 +207,6 @@ pub(crate) fn get_unique_dir_parents(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::crypto::unseal_naming_key;
 
     #[test]
     fn create_writes_wkey_and_naming_key_recovers_from_mnemonic() -> Result<()> {
@@ -151,25 +221,89 @@ mod tests {
             destinations: Vec::new(),
         })?;
 
-        // The cache exists after create and holds a 32-byte naming key.
-        let cached = wkey::load_naming_key(temp_dir.path(), name)?
-            .ok_or_else(|| anyhow!("wkey cache should exist after create"))?;
-
-        // Simulate a fresh machine: drop the cache and recover from .db + mnemonic.
-        std::fs::remove_file(wkey::wkey_path(temp_dir.path(), name))?;
-        assert!(wkey::load_naming_key(temp_dir.path(), name)?.is_none());
-
+        // The catalog keeps the public key of the phrase, and the cache the
+        // keys the phrase gives: a fresh machine gets them again from it.
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &result.recovery_phrase)?;
+        let keys = backup_keys(&mnemonic)?;
         let catalog = SqliteCatalog::open(&result.db_path)?;
-        let recovered = unseal_naming_key(&catalog.sealed_naming_key()?, &mnemonic)?;
+        assert_eq!(catalog.public_key()?, keys.public_key);
+        let cached = wkey::load_keys(temp_dir.path(), name, &keys.public_key)?
+            .ok_or_else(|| anyhow!("wkey cache should exist after create"))?;
+        assert_eq!(*cached.naming_key, *keys.naming_key);
+        assert_eq!(cached.catalog_key.as_bytes(), keys.catalog_key.as_bytes());
+        // Nothing secret is in the catalog.
+        assert_eq!(catalog.recovery_secret_count()?, 0);
 
-        assert_eq!(*cached, *recovered);
+        Ok(())
+    }
 
-        // save_keys wrote both halves atomically: the public key reads back and
-        // matches the one derived from the recovery mnemonic.
-        let (_, expected_public) = content_keypair(&mnemonic)?;
-        assert_eq!(catalog.public_key()?.to_bytes(), expected_public.to_bytes());
+    /// A `new` that fails after it made the catalog removes it, so it can be
+    /// tried again.
+    #[test]
+    fn a_new_that_fails_can_be_tried_again() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let request = || CreateBackupRequest {
+            name: "demo".to_string(),
+            config_dir: temp_dir.path().to_path_buf(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            destinations: Vec::new(),
+        };
+        // The cache cannot be written while a directory is where its new file
+        // goes.
+        let blocking = temp_dir.path().join(".demo.tmp.wkey");
+        std::fs::create_dir(&blocking)?;
+        assert!(create(request()).is_err());
+        std::fs::remove_dir(&blocking)?;
+        let names = || -> Result<Vec<std::ffi::OsString>> {
+            let mut names = std::fs::read_dir(temp_dir.path())?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<Result<Vec<_>, _>>()?;
+            names.sort();
+            Ok(names)
+        };
+        assert_eq!(names()?, ["demo.lock"].map(std::ffi::OsString::from));
 
+        // What is left of a backup of that name, a link to a catalog that is
+        // not there included, is not taken over, and is left as it was.
+        for left in [
+            "demo.db",
+            "demo.db-journal",
+            "demo.db-wal",
+            "demo.db-shm",
+            "demo.wkey",
+        ] {
+            let path = temp_dir.path().join(left);
+            if left == "demo.db" {
+                std::os::unix::fs::symlink(temp_dir.path().join("elsewhere"), &path)?;
+            } else {
+                std::fs::write(&path, b"not this new's")?;
+            }
+            assert!(create(request()).is_err(), "{left}");
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "{left}");
+            assert_eq!(names()?.len(), 2, "{left}");
+            std::fs::remove_file(&path)?;
+        }
+
+        create(request())?;
+        assert!(temp_dir.path().join("demo.db").exists());
+        Ok(())
+    }
+
+    /// Only what is not there at all is absent: a link to nothing is there,
+    /// and a path that cannot be looked at is an error, not absent.
+    #[test]
+    fn only_what_is_not_there_is_absent() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let file = temp_dir.path().join("file");
+        std::fs::write(&file, b"")?;
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(temp_dir.path().join("nothing"), &link)?;
+
+        assert!(is_absent(&temp_dir.path().join("missing"))?);
+        assert!(!is_absent(&file)?);
+        assert!(!is_absent(&link)?);
+        assert!(is_absent(&file.join("below")).is_err());
         Ok(())
     }
 
@@ -193,7 +327,7 @@ mod tests {
         };
         assert!(err.downcast_ref::<CatalogBusy>().is_some(), "{err:#}");
         assert!(!temp_dir.path().join("demo.db").exists());
-        assert!(wkey::load_naming_key(temp_dir.path(), "demo")?.is_none());
+        assert!(!wkey::wkey_path(temp_dir.path(), "demo").exists());
 
         drop(lock);
         create(request())?;

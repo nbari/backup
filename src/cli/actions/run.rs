@@ -12,7 +12,7 @@ use crate::{
         wkey,
     },
     utils::{
-        crypto::unseal_naming_key,
+        crypto::backup_keys,
         format::{escaped_path, format_duration},
     },
 };
@@ -166,37 +166,71 @@ fn progress_renderer(quiet: bool) -> Result<Option<RunProgressRenderer>> {
 /// Resolve the per-backup naming key, prompting for the mnemonic if the cache is
 /// absent.
 ///
-/// On the fast path the `{name}.wkey` cache is read directly, so `cron` runs
-/// never prompt. If the cache is missing, the user is asked for the recovery
-/// mnemonic, the naming key is unsealed from the catalog, and the cache is
-/// rewritten. Deleting `{name}.wkey` therefore both forces this prompt and acts
-/// as a self-test that the mnemonic can unlock the backup.
+/// On the fast path the `{name}.wkey` cache is read, and checked against the
+/// catalog's public key, so `cron` runs never prompt. If the cache is missing,
+/// the user is asked for the recovery mnemonic; it is taken only if the public
+/// key it gives is the catalog's, and then the keys it gives are cached.
+/// Deleting `{name}.wkey` therefore both forces this prompt and acts as a
+/// self-test that the mnemonic is the one of the backup. Called under the
+/// backup's lock.
 pub(crate) fn resolve_naming_key(config_dir: &Path, name: &str) -> Result<NamingKey> {
-    if let Some(naming_key) = wkey::load_naming_key(config_dir, name)? {
-        return Ok(Arc::new(naming_key));
-    }
+    resolve_naming_key_with(config_dir, name, || {
+        rpassword::prompt_password(format!(
+            "Enter the recovery mnemonic for \"{name}\" to unlock: "
+        ))
+        .map(Zeroizing::new)
+        .map_err(|err| {
+            anyhow!(
+                "The key cache {} is missing and the recovery mnemonic could not be asked \
+                 for ({err}): run the command once from a terminal to write the cache again.",
+                escaped_path(&wkey::wkey_path(config_dir, name))
+            )
+        })
+    })
+}
 
+/// [`resolve_naming_key`], with the mnemonic asked of `ask`.
+fn resolve_naming_key_with(
+    config_dir: &Path,
+    name: &str,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<NamingKey> {
     let db_file = config_dir.join(format!("{name}.db"));
     if !db_file.exists() {
         return Err(anyhow!(
             "No backup named \"{name}\" found. Create a new backup first."
         ));
     }
+    // The catalog is opened first: one of another format is told as such,
+    // whatever the cache holds.
+    let public_key = SqliteCatalog::open_to_read(&db_file)?.public_key()?;
 
-    let sealed = SqliteCatalog::open_to_read(&db_file)?.sealed_naming_key()?;
+    wkey::remove_leftover(config_dir, name)?;
+    if let Some(keys) = wkey::load_keys(config_dir, name, &public_key)? {
+        return Ok(Arc::new(keys.naming_key));
+    }
 
-    let phrase = Zeroizing::new(rpassword::prompt_password(format!(
-        "Enter the recovery mnemonic for \"{name}\" to unlock: "
-    ))?);
+    let phrase = ask()?;
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
         .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+    let keys = backup_keys(&mnemonic)?;
+    // The bytes are compared: two encodings of one point compare equal as
+    // keys, and a key is wrapped to the bytes on record.
+    if keys.public_key.as_bytes() != public_key.as_bytes() {
+        return Err(anyhow!(
+            "Incorrect mnemonic: could not unlock backup \"{name}\""
+        ));
+    }
 
-    let naming_key = unseal_naming_key(&sealed, &mnemonic)
-        .map_err(|_| anyhow!("Incorrect mnemonic: could not unlock backup \"{name}\""))?;
+    wkey::write_keys(
+        config_dir,
+        name,
+        &public_key,
+        &keys.naming_key,
+        &keys.catalog_key,
+    )?;
 
-    wkey::write_naming_key(config_dir, name, &naming_key)?;
-
-    Ok(Arc::new(naming_key))
+    Ok(Arc::new(keys.naming_key))
 }
 
 /// One line per configured destination: what the run stored there, and whether
@@ -370,6 +404,88 @@ mod tests {
     };
     use std::fs;
 
+    /// The cache is used when it is the backup's; without it the phrase is
+    /// asked for, taken only if it is the backup's, and the cache written
+    /// again; a cache of another backup is refused, not replaced.
+    #[test]
+    fn the_naming_key_comes_from_the_cache_or_the_backups_own_phrase() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg)?;
+        let new = |name: &str| {
+            create(CreateBackupRequest {
+                name: name.to_string(),
+                config_dir: cfg.clone(),
+                directories: Vec::new(),
+                files: Vec::new(),
+                destinations: Vec::new(),
+            })
+        };
+        let ours = new("t")?.recovery_phrase;
+        let theirs = new("other")?.recovery_phrase;
+        let given = |phrase: &str| {
+            let phrase = phrase.to_string();
+            move || Ok(Zeroizing::new(phrase))
+        };
+        let not_asked = || Err(anyhow!("asked for the phrase"));
+
+        // What a write of the cache that was stopped left is removed.
+        let leftover = cfg.join(".t.tmp.wkey");
+        fs::write(&leftover, b"keys")?;
+        let cached = resolve_naming_key_with(&cfg, "t", not_asked)?;
+        assert!(!leftover.exists());
+        let cache = wkey::wkey_path(&cfg, "t");
+        let cached_bytes = fs::read(&cache)?;
+
+        fs::remove_file(&cache)?;
+        for (phrase, refusal) in [
+            (theirs.as_str(), "Incorrect mnemonic"),
+            ("not a phrase", "Invalid recovery mnemonic"),
+        ] {
+            let Err(err) = resolve_naming_key_with(&cfg, "t", given(phrase)) else {
+                return Err(anyhow!("took {phrase}"));
+            };
+            assert!(err.to_string().contains(refusal), "{err:#}");
+            assert!(!cache.exists());
+        }
+        let unlocked = resolve_naming_key_with(&cfg, "t", given(&ours))?;
+        assert_eq!(**unlocked, **cached);
+        // Written again with the same keys, and used from then on.
+        assert_eq!(fs::read(&cache)?, cached_bytes);
+        assert_eq!(**resolve_naming_key_with(&cfg, "t", not_asked)?, **cached);
+
+        // The cache of another backup in its place is refused, and left there.
+        fs::copy(wkey::wkey_path(&cfg, "other"), &cache)?;
+        let Err(err) = resolve_naming_key_with(&cfg, "t", given(&ours)) else {
+            return Err(anyhow!("took the cache of another backup"));
+        };
+        assert!(err.to_string().contains("Remove it"), "{err:#}");
+        assert_eq!(fs::read(&cache)?, fs::read(wkey::wkey_path(&cfg, "other"))?);
+
+        // A catalog whose public key is another encoding of the phrase's (the
+        // top bit set, which the point ignores) is not the phrase's: a key
+        // wrapped to it would not unwrap.
+        fs::remove_file(&cache)?;
+        let db = cfg.join("t.db");
+        let mut other_encoding = *SqliteCatalog::open_to_read(&db)?.public_key()?.as_bytes();
+        if let Some(top) = other_encoding.last_mut() {
+            *top ^= 0x80;
+        }
+        rusqlite::Connection::open(&db)?.execute(
+            "UPDATE Config SET value = ?1 WHERE name = 'public_key'",
+            [base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                other_encoding,
+            )],
+        )?;
+        let Err(err) = resolve_naming_key_with(&cfg, "t", given(&ours)) else {
+            return Err(anyhow!("took a public key of other bytes"));
+        };
+        assert!(err.to_string().contains("Incorrect mnemonic"), "{err:#}");
+        assert!(!cache.exists());
+        Ok(())
+    }
+
     fn run_action(wait: bool) -> Action {
         Action::Run {
             name: "t".to_string(),
@@ -422,6 +538,7 @@ mod tests {
         // run did not start a version.
         drop(held);
         fs::write(&cache, cached_key)?;
+        fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         handle(run_action(false), globals).await?;
         assert_eq!(catalog.latest_version()?, Some(1));
         assert!(dest.exists());

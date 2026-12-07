@@ -14,8 +14,8 @@ the files of a version from them. Remote (S3) backends are not implemented yet.
 Implemented:
 
 - create named backup definitions
-- generate a BIP-39 recovery mnemonic and derive an X25519 key from it
-  (only the public key is stored; the mnemonic recovers everything)
+- generate a BIP-39 recovery mnemonic and derive the backup's keys from it
+  (the catalog stores only the public key; the mnemonic recovers everything)
 - track configured files and directories
 - scan the filesystem
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
@@ -56,7 +56,8 @@ backup new mybackup -d /home/user1 -d /home/user2
 
 Creating a backup prints a **12-word recovery mnemonic once**. Write it down and
 store it offline: it is the only secret that can recover the backup, and it is
-never written to disk. Creation also writes a `<name>.wkey` cache (see
+never written to disk: the keys of the backup are derived from it. Creation
+also writes a `<name>.wkey` cache of the two keys that routine runs need (see
 [Security model](#security-model)).
 
 Change what a backup covers later with `edit` — add or remove directories and
@@ -177,8 +178,13 @@ stored for a file that is gone by the next run stays recorded and unused; a
 future `prune` will reclaim it.
 
 Routine runs read the local `<name>.wkey` cache and need no secret, so they work
-unattended (for example from `cron`). If that cache file is missing, `run`
-prompts for the recovery mnemonic to unlock the backup and rewrites the cache.
+unattended (for example from `cron`). If that cache file is missing, `run` (and
+`verify --repair`) asks for the recovery mnemonic, takes it only if it is the
+backup's, and writes the cache again. A cache that is damaged or belongs to
+another backup, or one that others can read, is refused with a message that
+says to remove it (the phrase gives it again). A run
+never stores a `.wkey` file of the configuration directory, even when that
+directory is below a source: the skipped-files log says "Key cache left out".
 
 **One command at a time.** Every command that changes a backup (`run`,
 `verify --repair`, an `edit` that adds or removes something, `new`) locks it
@@ -304,8 +310,8 @@ For each blob that a destination lacks, repair restores it the cheapest safe way
   sealed again while it may be that copy. Otherwise
 - **re-seal from the source file** when the blob is gone from *every* destination:
   the original file is re-read, checked against its content id, re-encrypted with a
-  fresh key and written to the destinations; a repair replaces the catalog key
-  once the first of them has the new blob, together with the record of that
+  fresh content key and written to the destinations; a repair replaces the
+  content key on record once the first of them has the new blob, together with the record of that
   copy. Re-sealing reads the source files and may prompt for the recovery
   mnemonic.
 
@@ -496,7 +502,9 @@ The catalog carries a format number. A catalog in another format is refused with
 a message and left untouched; that includes catalogs made by earlier versions
 (0.1.x stored names as text, 0.2.0 did not record what each destination holds).
 There are no migrations yet: remove `~/.backup/<name>.db` and
-`~/.backup/<name>.wkey` and create the backup again with `backup new`. A 0.1.x
+`~/.backup/<name>.wkey` and create the backup again with `backup new` (format 6
+derives the naming key from the recovery mnemonic, where earlier formats kept a
+random one). A 0.1.x
 binary cannot open a catalog made by this version either.
 
 Files added with `-f/--file` are scanned together with the directories. If one
@@ -621,22 +629,31 @@ backup run mybackup --no-ignore
 ## Security model
 
 Backups are designed around an untrusted remote store: the backup host holds
-only public/write material, never the content-decryption key.
+the public key and the cached naming and catalog keys, never the
+content-decryption (private) key.
 
-- **Recovery root:** a 12-word BIP-39 mnemonic. An X25519 content keypair is
-  derived from it with HKDF-SHA256. Only the public key is stored; the private
-  key is derived transiently from the mnemonic and never persisted.
-- **Naming key:** a random key that keys the BLAKE3 content identifiers, so the
-  ids stored in the catalog are opaque to anyone without it (no known-file
-  confirmation, no cross-backup correlation). The naming key is **sealed to the
-  public key** inside the `.db`, and cached in `<name>.wkey` (owner-only) so
-  routine runs stay unattended. Deleting `<name>.wkey` forces a one-time
-  mnemonic prompt, which doubles as a recovery-phrase self-test.
+- **Recovery root:** a 12-word BIP-39 mnemonic. Three independent keys are
+  derived from it with HKDF-SHA256, each under a label of its own: the X25519
+  content keypair, the naming key and the catalog key. Only the public key is
+  stored in the catalog; the private key is derived transiently from the
+  mnemonic and never persisted.
+- **Naming key:** keys the BLAKE3 content identifiers, so the ids stored in the
+  catalog are opaque to anyone without it (no known-file confirmation, no
+  cross-backup correlation).
+- **Catalog key:** tags the catalogs of the backup, so that a new machine with
+  only the mnemonic can tell a genuine catalog from one made by the store or by
+  anyone who holds the public key (the upload of the catalog comes later).
+- **Key cache:** the naming key and the catalog key are cached in
+  `<name>.wkey` (owner-only, never uploaded) so routine runs stay unattended.
+  It is bound to the backup's public key, so the cache of another backup is
+  refused. Deleting `<name>.wkey` forces a one-time mnemonic prompt, which
+  doubles as a recovery-phrase self-test.
 - **What stays plaintext (by design):** file paths and names in the catalog, to
   keep the metadata browsable as a map. Content download/decrypt is gated behind
   the mnemonic.
 - **Limitation:** because `<name>.wkey` is a persistent plaintext cache, a local
-  root user can read the naming key and de-anonymize the identifiers. Content is
+  root user can read the naming key and de-anonymize the identifiers, and could
+  tag a catalog for the backup. Content is
   still never decryptable without the mnemonic. Keyring/TPM-backed key storage
   is future work.
 

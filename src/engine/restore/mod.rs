@@ -37,7 +37,7 @@ use crate::{
     },
     storage::{BlobId, BlobStore, DestinationKind, ObjectKey, SinkFailed, Store},
     utils::{
-        crypto::{content_key_aad, content_keypair, unseal_naming_key_with, unwrap_key},
+        crypto::{backup_keys, content_key_aad, unwrap_key},
         format::escaped_path,
         sealing::Opener,
     },
@@ -238,17 +238,19 @@ pub async fn restore(
         files,
     } = selection;
 
-    // Derived once: every key of the backup is unwrapped with it.
-    let (private_key, public_key) = content_keypair(mnemonic)?;
-    if public_key != catalog.public_key()? {
+    // Derived once: every key of the backup is unwrapped with the private
+    // key, and what is restored is checked with the naming key. Restore needs
+    // no key cache.
+    let keys = backup_keys(mnemonic)?;
+    // The bytes are compared: two encodings of one point compare equal as
+    // keys, and a key is wrapped to the bytes on record.
+    if keys.public_key.as_bytes() != catalog.public_key()?.as_bytes() {
         return Err(anyhow!(
             "Incorrect mnemonic: it is not the one of backup \"{name}\"."
         ));
     }
-    let naming_key = Arc::new(unseal_naming_key_with(
-        &catalog.sealed_naming_key()?,
-        &private_key,
-    )?);
+    let private_key = keys.private_key;
+    let naming_key = Arc::new(keys.naming_key);
 
     let mut report = RestoreReport {
         version,
@@ -895,7 +897,7 @@ mod tests {
         })?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let naming_key: NamingKey =
-            Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
 
         Ok(Fixture {
             tmp,
