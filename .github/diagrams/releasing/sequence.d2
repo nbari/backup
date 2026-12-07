@@ -12,7 +12,7 @@ recipe -> ci: Require CI OK for that SHA
 ci -> recipe: CI OK passed {
   style.stroke-dash: 5
 }
-recipe -> workflow: Dispatch with expected SHA
+recipe -> workflow: Dispatch with expected SHA, or find its run
 workflow -> recipe: Return run ID {
   style.stroke-dash: 5
 }

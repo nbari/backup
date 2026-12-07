@@ -43,8 +43,10 @@ GitHub.com repository.
 
 3. Wait for **CI OK** on the `develop` push. When you are ready to publish, run
    `just release`. It captures the remote `develop` SHA, checks the gate, and
-   follows the workflow run returned by GitHub. Optional coverage can finish
-   independently. After the Release run succeeds, the recipe checks the gate
+   follows the workflow run returned by GitHub until that run reports its
+   result. If GitHub already lists a Release run for that SHA that succeeded
+   or is under way, it uses that one instead of dispatching another. Optional
+   coverage can finish independently. After the Release run succeeds, the recipe checks the gate
    again and fast-forwards `main` to the released SHA.
 
 ![Release overview from a signed sandbox candidate to the tested SHA on main](.github/diagrams/releasing/overview.svg)
@@ -96,7 +98,7 @@ sequenceDiagram
     R->>R: Capture remote develop SHA
     R->>C: Require CI OK for that SHA
     C-->>R: CI OK passed
-    R->>W: Dispatch with expected SHA
+    R->>W: Dispatch with expected SHA, or find its run
     W-->>R: Return run ID
     R->>W: Follow the returned run ID
     W->>W: Guard, build, and verify draft
@@ -130,7 +132,7 @@ flowchart TD
     F{"Where did it stop?"}
     F -->|CI or guard| C["Inspect CI or the guard<br/>for the candidate SHA"]
     F -->|Release job| N{"Need a new commit?"}
-    F -->|Release succeeded| V["Verify Release success,<br/>tag SHA, and develop CI"]
+    F -->|Release succeeded| V["Run just release again<br/>It checks the Release run and develop CI"]
     N -->|No| R["Fix the cause and rerun<br/>failed jobs on the original run"]
     N -->|Yes| T{"Version tagged?"}
     T -->|Untagged| K["Fix on sandbox<br/>Keep the version if still eligible"]
@@ -149,10 +151,18 @@ flowchart TD
   a publishing settings fix, choose **Re-run failed jobs** on the original
   Release run. The retry uses the same SHA. It can replace its own incomplete
   draft before tagging or finish verifying and publishing after tagging.
-- **The CLI exited or the push to `main` failed.** Check Actions for the
-  original run before dispatching again. If the run succeeded, including after
-  a retry, verify that its SHA matches the published tag and that `develop`'s
-  **CI OK** passed for that SHA. Then run
+- **The CLI exited or the push to `main` failed.** Run `just release` again.
+  It works on the current remote `develop`. When a Release run for that commit
+  already succeeded, it only checks `develop`'s **CI OK** and fast-forwards
+  `main`. When one is under way, it follows it. It dispatches only when GitHub
+  lists neither. A run dispatched seconds earlier may not be listed yet: a
+  second run is then dispatched, the workflow lets one run at a time, and the
+  guard of a later one refuses the version an earlier one tagged, so at most
+  one publishes; running `just release` once more finishes. When the release was
+  published but its run failed afterwards, the command dispatches nothing and
+  points to the run whose failed jobs to rerun. To finish by hand instead, verify that the
+  run succeeded, including after a retry, that its SHA matches the published
+  tag and that `develop`'s **CI OK** passed for that SHA. Then run
   `git push origin <released-sha>:refs/heads/main`.
 - **CI fails after `main` advances.** The GitHub release and crates.io package
   remain available at the released version. Rerun failed jobs for a transient
@@ -198,8 +208,12 @@ helpers under [`.github/scripts`](.github/scripts), the
 [cron-when](https://github.com/nbari/cron-when/blob/main/RELEASING.md#adopting-this-flow-in-another-project).
 Take fixes from there.
 
-[`scripts/test-release-bump.sh`](scripts/test-release-bump.sh), which `just
-test` runs, checks that a bump that fails leaves the checkout as it was.
+`just test` runs the tests of this flow:
+[`scripts/test-release-bump.sh`](scripts/test-release-bump.sh) checks that a
+bump that fails leaves the checkout as it was, and
+[`scripts/test-release-develop.sh`](scripts/test-release-develop.sh) runs
+`just release` against a stand-in for GitHub (a run that cannot be read yet,
+one that is under way or over, one that fails).
 
 There is no `CHANGELOG.md` yet: while the project is a prototype, the release
 notes are the commit subjects. Both the bump and the Release workflow look for

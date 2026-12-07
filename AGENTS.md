@@ -25,7 +25,7 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo clippy --all-targets --all-features`: run required lint checks.
 - `cargo fmt --all -- --check`: verify formatting.
 - `just test`: check formatting, run clippy, the tests with `--nocapture`, then
-  the release script tests (`scripts/test-release-bump.sh`).
+  the release script tests (`scripts/test-release-*.sh`).
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
   The release notes are the commit subjects since the previous version, so a
   subject has to say what changed for someone who uses the tool. There is no

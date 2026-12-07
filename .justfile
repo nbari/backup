@@ -19,6 +19,7 @@ _release-bump-metadata version:
 test: fmt clippy
   cargo test --locked -- --nocapture
   bash scripts/test-release-bump.sh
+  bash scripts/test-release-develop.sh
 
 # Lint with the project's strict clippy settings
 clippy:
