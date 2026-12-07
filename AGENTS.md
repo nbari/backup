@@ -27,8 +27,9 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `just test`: check formatting, run clippy, the tests with `--nocapture`, then
   the release script tests (`scripts/test-release-bump.sh`).
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
-  A change that users will notice gets a line under `## Unreleased` in
-  `CHANGELOG.md`; the bump dates that section and the release uses it as notes.
+  The release notes are the commit subjects since the previous version, so a
+  subject has to say what changed for someone who uses the tool. There is no
+  `CHANGELOG.md` yet; the bump and the release use one when it exists.
 - `just coverage`: generate HTML coverage under `target/coverage/html`.
 
 Tracing is off by default. Use `RUST_LOG=backup=debug cargo run -- run

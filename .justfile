@@ -4,15 +4,18 @@ default: test
 
 import '.justfiles/release.just'
 
-# The files a version bump changes besides the manifest and the lockfile
-export RELEASE_BUMP_FILES := "CHANGELOG.md"
+# A version bump dates CHANGELOG.md when the project keeps one (the file is in
+# the commit being bumped); without it the bump changes the manifest and the
+# lockfile alone.
+export RELEASE_BUMP_FILES := `git ls-tree --name-only HEAD -- CHANGELOG.md 2>/dev/null || true`
 
 _release-bump-metadata version:
     @bash .github/scripts/changelog.sh release {{quote(version)}}
 
-# Check-only local suite: formatting, clippy, the tests and the release scripts (also run by
-# `just bump`). `--locked` keeps it check-only: a lockfile that is out of date fails, it is not
-# rewritten.
+# `--locked` keeps the suite check-only: a lockfile that is out of date fails, it
+# is not rewritten. `just bump` runs it too.
+#
+# Check-only local suite: formatting, clippy, the tests and the release scripts
 test: fmt clippy
   cargo test --locked -- --nocapture
   bash scripts/test-release-bump.sh

@@ -256,12 +256,22 @@ jobs:
         with:
           subject-path: dist/*
 
+      # The release notes are the version's entry in CHANGELOG.md when the
+      # project keeps one (a missing entry stops the release), and otherwise
+      # the commit subjects, excluding version bump commits.
       - name: Write the release notes
         shell: bash
         run: |
           set -euo pipefail
           previous="$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' --exclude "$VERSION" "$GITHUB_SHA" 2>/dev/null || true)"
-          changes="$(bash .github/scripts/changelog.sh notes "$VERSION")"
+          if [[ -f CHANGELOG.md ]]; then
+            changes="$(bash .github/scripts/changelog.sh notes "$VERSION")"
+          else
+            range="$GITHUB_SHA"
+            [[ -z "${previous}" ]] || range="${previous}..${GITHUB_SHA}"
+            changes="$(git log --no-merges --format='- %s (%h)' "${range}" | grep -viE '^- bump version to [0-9]+\.[0-9]+\.[0-9]+ ' || true)"
+            changes="$(printf '## Changes\n\n%s' "${changes:-- Only the version bump.}")"
+          fi
           {
             printf '%s\n' "$changes"
             if [[ -n "${previous}" ]]; then
