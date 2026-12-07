@@ -54,7 +54,10 @@ Three choices define it:
 - Per-unique-file: a random **content key** is generated and **wrapped** to the
   public key (`encrypted_key` + `ephemeral_public_key` in `Files`). This already
   exists; the data plane will use it to encrypt the file's bytes.
-- Secrets are held in `Zeroizing`. No convergent encryption (so no
+- Keys, and the program's own buffers that plaintext passes through while it
+  is sealed, opened, hashed or copied, are wiped when they are dropped
+  (`Zeroizing`, and the cipher's own `zeroize`); the buffers inside zstd, the
+  state of the keyed hash, and what the operating system caches are not. No convergent encryption (so no
   confirmation-of-file / learn-remaining-info attacks); dedup comes from the
   keyed id, not from deriving keys from content.
 
@@ -148,12 +151,46 @@ catalog + naming key); no round-trip to the store.
 - **Compression (#5):** zstd ~3 by default, recorded with a **1-byte codec tag**
   so codecs are pluggable (e.g. xz/lzma as a higher-ratio option) and
   incompressible chunks can be stored raw.
-- **Encryption (#4).** The blob layout is `version ‖ codec ‖ nonce ‖ ciphertext`.
-  Blob version 1 selects ChaCha20-Poly1305 with a random, single-use content
-  key and a random 12-byte nonce. The associated data is
-  `content_id ‖ version ‖ codec`, where today's `content_id` is the whole-file
-  `chunk_id`. Binding these fields prevents a store from swapping a blob or
-  changing its codec undetected. AES-256-GCM would require a new blob version.
+- **Encryption (#4).** A blob is sealed with ChaCha20-Poly1305 under a random
+  content key that seals this one blob and nothing else (a re-seal of the same
+  content draws a new key). The associated data is `content_id ‖ version ‖
+  codec`: the content id as its 64 lowercase hex characters, then the two
+  header bytes. Today's `content_id` is the whole-file `chunk_id`. Binding
+  these fields prevents a store from swapping a blob or changing its codec
+  undetected. AES-256-GCM would require a new blob version.
+  - **Blob version 2** (what is written) is `version ‖ codec ‖ frame ‖ … ‖
+    last frame`, sealed and opened as a stream. The compressed content is cut
+    into frames of 65,536 bytes; each is sealed on its own (ciphertext, then
+    the 16-byte tag) with the nonce `counter ‖ flag`: the number of the frame
+    from zero as 11 bytes big-endian, and one byte that is 1 for the last
+    frame and 0 otherwise. Every frame carries the same associated data. This
+    is the STREAM construction as `age` uses it; no nonce is stored, because
+    the key is single-use. Only the last frame may be shorter than the others,
+    and it is empty only when there is nothing else, so a content has one
+    encoding under a key: frames that are left out, repeated or reordered do
+    not open, and neither does a blob cut at a frame (the frame that ends it
+    was not sealed as the last) or one with anything after its last frame.
+    The codec is zstd (tag 1): one complete frame, without a dictionary, with
+    a window of at most 8 MiB (the writer uses 2 MiB), and nothing after it.
+    The reader takes the frame header apart itself and checks the window it
+    declares before the decoder sees the frame (the decoder does not check it
+    on every path).
+    Content that does not compress is kept by zstd nearly as it is; the raw
+    codec (tag 0) is still read. ChaCha20-Poly1305 does not commit to its
+    key; that is not relied on: the key of a blob comes from the catalog, and
+    what a blob opens to is compared with the keyed content id.
+  - What a frame gives is released when that frame is authentic, before the
+    last frame is seen. Whoever opens a blob keeps the output apart until the
+    blob has ended as it was sealed (a restore writes to a temporary file and
+    publishes it after that, and after the keyed digest of the output is the
+    content id).
+  - **Blob version 1** (`version ‖ codec ‖ nonce ‖ ciphertext`, one seal over
+    the whole compressed content with a random 12-byte nonce) is not read:
+    it can only be opened with all of it in memory. A blob whose header says
+    version 1 is refused at its header. The catalogs that could record such
+    blobs (format 4 and earlier) are not opened either: the release that
+    writes version 2 reads and writes catalog format 5 only, so a catalog it
+    opens has no blob it cannot read.
 - **Key wrapping.** Content keys and the naming key are wrapped to the backup's
   X25519 public key. Version 2 derives the 32-byte key-encryption key with
   HKDF-SHA256 using no salt, the X25519 shared secret as input key material,
@@ -241,9 +278,21 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   recorded in the catalog; `get(key, range)` fetches one chunk from a pack.
 - **Streaming & buffer dir (#8):** chunking → compression → encryption →
   pack-build are **streamed**, never materializing a whole compressed+encrypted
-  file. A configurable **scratch/buffer directory** (default a temp dir) holds
+  file. A configurable **scratch/buffer directory** holds
   in-flight packs so a nearly-full source disk doesn't block backups; the
   FastCDC max-chunk bound (§6.1) is the "max split size".
+  *Today:* a file is sealed as it is read (§6.3, blob version 2) into a spool:
+  memory up to 4 MiB, then a file without a name in the temporary directory
+  (`--temp-dir` of `run` and `verify --repair`; by default the configuration
+  directory, not the system's temporary directory, which is often memory),
+  with the digest of the blob taken while it is written. The directory is
+  tried before any work: a file without a name is made there and dropped. A destination is
+  written from the spool (`put_spooled`), a copy is read into one or into a
+  digest (`get_whole_into`), and a restore opens a blob straight into the
+  temporary file of its file. So the memory of `run`, `verify`, a repair and
+  `restore` is bounded by the number of workers, not by the files. The spool
+  holds ciphertext only. Writing the blob of a single filesystem destination
+  without a spool is still to come.
 
 ### 6.6 Schema deltas
 - `Chunks(chunk_id PK, size, pack_id, offset, length)` — content-addressed
@@ -635,7 +684,9 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [ ] S3 backend via `s3m` (vendor-agnostic, resumable multipart) (§6.5)
 - [x] Multi-destination upload (filesystem, parallel), per-destination upload
       state + sealing, and resuming an interrupted run (§6.7, #19)
-- [ ] Streaming + scratch/buffer dir (§6.5, #8)
+- [~] Streaming + scratch/buffer dir (§6.5, #8): files are sealed, checked,
+      copied and restored as streams (blob version 2), with a spool in the
+      temporary directory (`--temp-dir`); packs later
 - [~] Destinations config via `-t/--to` done; S3 credential sourcing later (§6.7)
 - [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7)
 - [ ] `status` command (§8)

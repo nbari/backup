@@ -16,6 +16,16 @@
 //! other destination, where one that opens and has the right digest is the
 //! content all the same. A content that no destination gives fails the files
 //! that have it, and the restore goes on with the others.
+//!
+//! A blob is opened as it is read, a part at a time, into the temporary file
+//! of the first file that has its content, so a content of any length takes
+//! the same memory. What is in that file is not the content until the blob has
+//! ended as it was sealed and the digest of what came out is the id: only then
+//! is the file put in place, and a temporary file that got something else is
+//! emptied for the next destination, or removed. The other files with that
+//! content are copies of the one that was written, compared with the id again
+//! before they are put in place. Nothing of a content is kept anywhere but
+//! under the directory that is restored into.
 
 mod output;
 
@@ -25,25 +35,25 @@ use crate::{
         run::scan_worker_count,
         view::{ViewTarget, open_at_version, parse_target},
     },
-    storage::{BlobId, BlobStore, DestinationKind, ObjectKey, Store},
+    storage::{BlobId, BlobStore, DestinationKind, ObjectKey, SinkFailed, Store},
     utils::{
-        crypto::{
-            content_key_aad, content_keypair, open_content, unseal_naming_key_with, unwrap_key,
-        },
+        crypto::{content_key_aad, content_keypair, unseal_naming_key_with, unwrap_key},
         format::escaped_path,
-        hash::blake3_keyed_bytes,
+        sealing::Opener,
     },
 };
 use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
-use output::{Output, OutputOptions, Written, names_of};
+use output::{Output, OutputOptions, Stage, Staged, Written, names_of};
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
-    io::ErrorKind,
+    fs::File,
+    io::{self, ErrorKind, Write},
+    os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroizing;
@@ -415,7 +425,7 @@ fn open_output(
     )?;
 
     Ok(Place {
-        output: Arc::new(output),
+        output,
         root,
         kept_out,
     })
@@ -495,49 +505,196 @@ fn follow(path: &Path) -> Result<Way> {
     Ok(way)
 }
 
+/// How much of a restored file is read at a time to copy it.
+const COPY_LEN: usize = 64 * 1024;
+
+/// A content that is at hand: the file it was written to, which is in place
+/// or was removed, and how long it is.
+struct Kept {
+    file: Arc<File>,
+    len: u64,
+}
+
+/// Why a file did not get its content.
+enum NotFilled {
+    /// No destination gave the content: so it is for every file that has it.
+    NotHad(String),
+    /// The content could not be written to this file.
+    NotWritten(String),
+}
+
 /// Restore the content `id` to every one of `paths`.
+///
+/// The content is fetched once, into the first of the files that can take it,
+/// and the others are copies of that one. A file whose place cannot be used,
+/// or that exists, does not keep the others from getting the content.
 async fn restore_content(context: &Context<'_>, id: &str, paths: &[PathBuf]) -> ContentOutcome {
     let mut outcome = ContentOutcome::default();
-    let bytes = match fetch(context, id).await {
-        Ok((bytes, unrecorded)) => {
-            outcome.unrecorded = unrecorded;
-            Arc::new(bytes)
-        }
-        Err(reason) => {
-            outcome.failed = paths
-                .iter()
-                .map(|path| (path.clone(), reason.clone()))
-                .collect();
-            return outcome;
-        }
-    };
+    let mut kept: Option<Kept> = None;
+    // Why no destination gave the content, once that is known.
+    let mut not_had: Option<String> = None;
 
     for path in paths {
-        match write(context, path, bytes.clone()).await {
-            Ok(Written::Restored(bytes)) => {
+        if let Some(reason) = &not_had {
+            // Nothing is made for a file whose content no destination gave:
+            // its place is only looked at, to tell one that exists.
+            match taken(context, path).await {
+                Ok(true) => outcome.existing.push(path.clone()),
+                Ok(false) => outcome.failed.push((path.clone(), reason.clone())),
+                Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
+            }
+            continue;
+        }
+        let staged = match stage(context, path).await {
+            Ok(Stage::At(staged)) => staged,
+            Ok(Stage::Exists) => {
+                outcome.existing.push(path.clone());
+                continue;
+            }
+            Err(err) => {
+                outcome.failed.push((path.clone(), format!("{err:#}")));
+                continue;
+            }
+        };
+
+        let filled = match &kept {
+            Some(kept) => copy(context, id, kept, &staged).await.map(|()| kept.len),
+            None => fetch(context, id, &staged).await.map(|(len, unrecorded)| {
+                outcome.unrecorded = unrecorded;
+                len
+            }),
+        };
+        let len = match filled {
+            Ok(len) => len,
+            Err(NotFilled::NotHad(reason)) => {
+                not_had = Some(reason.clone());
+                let reason = discarded(staged, reason).await;
+                outcome.failed.push((path.clone(), reason));
+                continue;
+            }
+            Err(NotFilled::NotWritten(reason)) => {
+                let reason = discarded(staged, reason).await;
+                outcome.failed.push((path.clone(), reason));
+                continue;
+            }
+        };
+
+        // What was written stays at hand in this file, in place or not.
+        let file = staged.file();
+        match tokio::task::spawn_blocking(move || staged.publish(len)).await {
+            Ok(Ok(Written::Restored(bytes))) => {
                 outcome.restored += 1;
                 outcome.bytes += bytes;
             }
-            Ok(Written::Exists) => outcome.existing.push(path.clone()),
+            Ok(Ok(Written::Exists)) => outcome.existing.push(path.clone()),
+            Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
             Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         }
+        kept.get_or_insert(Kept { file, len });
     }
 
     outcome
 }
 
-/// The content `id`, from the first destination that gives a blob which the
-/// key on record opens and whose content is `id`: the ones recorded to hold
-/// it first, then the others. With it, whether it came from one of the others.
+/// Why a file was not restored, `reason`, once its temporary file is removed:
+/// with where that file is, when it could not be.
+async fn discarded(staged: Staged, reason: String) -> String {
+    match tokio::task::spawn_blocking(move || staged.discard()).await {
+        Ok(Ok(())) => reason,
+        Ok(Err(err)) => format!("{reason} (and {err:#})"),
+        Err(err) => format!("{reason} (and its temporary file was not removed: {err})"),
+    }
+}
+
+/// The names that lead to the file that was at `path` from the directory
+/// that is restored into, when its place is not one of the backup's.
+fn place_of(context: &Context<'_>, path: &Path) -> Result<Vec<OsString>> {
+    let names = names_of(path)?;
+    let place = names
+        .iter()
+        .fold(context.root.to_path_buf(), |place, name| place.join(name));
+    if let Some(inside) = context.kept_out.iter().find(|kept| place.starts_with(kept)) {
+        return Err(anyhow!(
+            "its place is {}, or inside it, which belongs to the backup",
+            escaped_path(inside)
+        ));
+    }
+
+    Ok(names)
+}
+
+/// Make the temporary file of the file that was at `path`, below the
+/// directory that is restored into.
+async fn stage(context: &Context<'_>, path: &Path) -> Result<Stage> {
+    let names = place_of(context, path)?;
+    let output = context.output.clone();
+    tokio::task::spawn_blocking(move || output.stage(&names)).await?
+}
+
+/// Whether the file that was at `path` has a place that is left alone,
+/// found without making anything (see [`Output::is_taken`]).
+async fn taken(context: &Context<'_>, path: &Path) -> Result<bool> {
+    let names = place_of(context, path)?;
+    let output = context.output.clone();
+    tokio::task::spawn_blocking(move || output.is_taken(&names)).await?
+}
+
+/// Where the content of a blob goes as the blob is opened: to the file, and
+/// to the digest that says whether it is the content.
+struct Content {
+    file: Arc<File>,
+    hasher: blake3::Hasher,
+    len: u64,
+    /// Why the file did not take what was written, when it did not: that is
+    /// about the file, not about the blob.
+    unwritten: Arc<Mutex<Option<String>>>,
+}
+
+impl Write for Content {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Err(err) = (&*self.file).write_all(bytes) {
+            let mut unwritten = self
+                .unwritten
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            unwritten.get_or_insert(err.to_string());
+            return Err(err);
+        }
+        self.hasher.update(bytes);
+        self.len = self
+            .len
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Fill `staged` with the content `id`, from the first destination that gives
+/// a blob which the key on record opens and whose content is `id`: the ones
+/// recorded to hold it first, then the others. Gives the length of the
+/// content, and whether it came from one of the others.
 ///
-/// The error says why the content was not had, in words for the report.
+/// The blob is read as long as it is on record, and opened as it comes. What
+/// a destination gave of something that is not the content is taken out of
+/// the file again before the next one is asked.
 async fn fetch(
     context: &Context<'_>,
     id: &str,
-) -> std::result::Result<(Zeroizing<Vec<u8>>, bool), String> {
-    let key = content_key(context, id).map_err(|err| format!("{err:#}"))?;
-    let blob_id = BlobId::new(id).map_err(|err| format!("{err:#}"))?;
-    let object = ObjectKey::Blob(blob_id);
+    staged: &Staged,
+) -> std::result::Result<(u64, bool), NotFilled> {
+    let not_had = |err: anyhow::Error| NotFilled::NotHad(format!("{err:#}"));
+    let key = content_key(context, id).map_err(not_had)?;
+    let blob_len = context
+        .catalog
+        .blob_digest(id)
+        .map_err(not_had)?
+        .ok_or_else(|| NotFilled::NotHad("its content has no blob on record".to_string()))?
+        .len;
+    let object = ObjectKey::Blob(BlobId::new(id).map_err(not_had)?);
 
     let recorded = context.holders.get(id).map_or(&[][..], Vec::as_slice);
     let (held, others): (Vec<&Source>, Vec<&Source>) = context
@@ -551,23 +708,114 @@ async fn fetch(
         .map(|source| (source, false))
         .chain(others.into_iter().map(|source| (source, true)));
     for (source, unrecorded) in in_order {
-        let blob = match source.store.get(&object, None).await {
-            Ok(blob) => blob,
-            Err(err) => {
-                reasons.push(format!("{}: {err:#}", source.name));
-                continue;
-            }
+        let unwritten = Arc::new(Mutex::new(None));
+        let sink = Content {
+            file: staged.file(),
+            hasher: blake3::Hasher::new_keyed(&context.naming_key),
+            len: 0,
+            unwritten: unwritten.clone(),
         };
-        match open_blob(blob, id, &key, &context.naming_key).await {
-            Ok(bytes) => return Ok((bytes, unrecorded)),
-            Err(err) => reasons.push(format!("{}: {err:#}", source.name)),
+        let blob = Opener::new(sink, id, &key);
+        let length = match source.store.get_whole_into(&object, blob_len, blob).await {
+            Ok(blob) => finish(blob, id).await,
+            Err(err) => Err(err),
+        };
+        let reason = match length {
+            Ok(len) => return Ok((len, unrecorded)),
+            // What the blob is not is said without the words of the read.
+            Err(err) => match err.downcast_ref::<SinkFailed>() {
+                Some(SinkFailed(cause)) => cause.to_string(),
+                None => format!("{err:#}"),
+            },
+        };
+        if let Some(cause) = unwritten
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Err(NotFilled::NotWritten(format!("cannot write it: {cause}")));
         }
+        reasons.push(format!("{}: {reason}", source.name));
+        staged
+            .reset()
+            .map_err(|err| NotFilled::NotWritten(format!("cannot write it: {err}")))?;
     }
 
-    Err(format!(
+    Err(NotFilled::NotHad(format!(
         "no destination gave its content ({})",
         reasons.join("; ")
-    ))
+    )))
+}
+
+/// The end of a blob that was read whole: it has to end as it was sealed, and
+/// what came out of it has to be the content `id`: its digest, keyed as the
+/// backup's content ids are. Gives the length of the content.
+async fn finish(opener: Opener<Content>, id: &str) -> Result<u64> {
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let content = opener.finish()?;
+        if content.hasher.finalize().to_hex().as_str() != id {
+            return Err(anyhow!("what is in the blob is not the content on record"));
+        }
+        Ok(content.len)
+    })
+    .await?
+}
+
+/// Fill `staged` with the content `id` from a file of this restore that has
+/// it. What is read is compared with the id again: the file was in the
+/// directory that is restored into since it was written.
+async fn copy(
+    context: &Context<'_>,
+    id: &str,
+    kept: &Kept,
+    staged: &Staged,
+) -> std::result::Result<(), NotFilled> {
+    let (from, to, len) = (kept.file.clone(), staged.file(), kept.len);
+    let (id, naming_key) = (id.to_string(), context.naming_key.clone());
+    let copied =
+        tokio::task::spawn_blocking(move || copy_content(&from, &to, len, &id, &naming_key)).await;
+
+    match copied {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(NotFilled::NotWritten(format!("{err:#}"))),
+        Err(err) => Err(NotFilled::NotWritten(format!("{err:#}"))),
+    }
+}
+
+/// Writes to `to` what `from` holds, and fails unless that is `len` bytes
+/// with the content id `id`: a file that was put in place can be changed by
+/// whoever can write there, and what it holds by then is not from the backup.
+fn copy_content(
+    from: &File,
+    mut to: &File,
+    len: u64,
+    id: &str,
+    naming_key: &[u8; 32],
+) -> Result<()> {
+    let mut hasher = blake3::Hasher::new_keyed(naming_key);
+    let mut buffer = Zeroizing::new(vec![0_u8; COPY_LEN]);
+    let mut offset = 0_u64;
+    loop {
+        let size = match from.read_at(&mut buffer, offset) {
+            Ok(0) => break,
+            Ok(size) => size,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(anyhow!("cannot read the file it is a copy of: {err}")),
+        };
+        let part = buffer.get(..size).unwrap_or_default();
+        hasher.update(part);
+        to.write_all(part)
+            .map_err(|err| anyhow!("cannot write it: {err}"))?;
+        offset = offset.saturating_add(u64::try_from(size)?);
+    }
+    if offset != len || hasher.finalize().to_hex().as_str() != id {
+        return Err(anyhow!(
+            "the file it is a copy of was changed during the restore"
+        ));
+    }
+
+    Ok(())
 }
 
 /// The key of the content `id`, unwrapped.
@@ -591,47 +839,6 @@ fn content_key(context: &Context<'_>, id: &str) -> Result<Zeroizing<[u8; 32]>> {
     Ok(Zeroizing::new(key))
 }
 
-/// Open `blob` and check that what is in it is the content `id`: its digest,
-/// keyed as the backup's content ids are, has to be `id`.
-async fn open_blob(
-    blob: Vec<u8>,
-    id: &str,
-    key: &Zeroizing<[u8; 32]>,
-    naming_key: &Arc<Zeroizing<[u8; 32]>>,
-) -> Result<Zeroizing<Vec<u8>>> {
-    let (id, key, naming_key) = (id.to_string(), key.clone(), naming_key.clone());
-    tokio::task::spawn_blocking(move || {
-        let content = open_content(&blob, &id, &key)?;
-        if blake3_keyed_bytes(&content, &naming_key) != id {
-            return Err(anyhow!("what is in the blob is not the content on record"));
-        }
-        Ok(content)
-    })
-    .await?
-}
-
-/// Write `bytes` to the file that was at `path`, below the directory that is
-/// restored into.
-async fn write(
-    context: &Context<'_>,
-    path: &Path,
-    bytes: Arc<Zeroizing<Vec<u8>>>,
-) -> Result<Written> {
-    let names = names_of(path)?;
-    let place = names
-        .iter()
-        .fold(context.root.to_path_buf(), |place, name| place.join(name));
-    if let Some(inside) = context.kept_out.iter().find(|kept| place.starts_with(kept)) {
-        return Err(anyhow!(
-            "its place is {}, or inside it, which belongs to the backup",
-            escaped_path(inside)
-        ));
-    }
-
-    let output = context.output.clone();
-    tokio::task::spawn_blocking(move || output.write(&names, &bytes)).await?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,7 +851,10 @@ mod tests {
             testing::{Blobs, TempRoot},
             wkey,
         },
-        utils::crypto::seal_content,
+        utils::{
+            crypto::seal_content,
+            hash::{BlobDigest, blake3_keyed_bytes},
+        },
     };
     use bip39::Language;
     use std::{
@@ -725,6 +935,7 @@ mod tests {
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
+                temp_dir: None,
                 progress: None,
                 naming_key: self.naming_key.clone(),
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
@@ -1343,9 +1554,17 @@ mod tests {
         let forged = seal_content(b"something else", &fx.catalog()?.public_key()?, &id)?;
         fx.blobs(0)?.put(&id, &forged.blob).await?;
         let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        let digest = BlobDigest::of(&forged.blob);
         let changed = conn.execute(
-            "UPDATE Files SET encrypted_key = ?1, ephemeral_public_key = ?2 WHERE hash = ?3",
-            rusqlite::params![forged.wrapped_key, forged.ephemeral_public_key.to_vec(), id],
+            "UPDATE Files SET encrypted_key = ?1, ephemeral_public_key = ?2, blob_len = ?3, \
+             blob_hash = ?4 WHERE hash = ?5",
+            rusqlite::params![
+                forged.wrapped_key,
+                forged.ephemeral_public_key.to_vec(),
+                i64::try_from(digest.len)?,
+                digest.hash.to_vec(),
+                id
+            ],
         )?;
         assert_eq!(changed, 1);
         drop(conn);
@@ -1360,6 +1579,202 @@ mod tests {
             "{reason:?}"
         );
         assert!(!fx.restored(&out, "a.txt").exists());
+
+        Ok(())
+    }
+
+    /// A file that is many frames long comes back as it was, to each of the
+    /// places that have its content. A blob that is damaged far into it gives
+    /// way to the next destination, and when no destination gives the
+    /// content, nothing is left of what the damaged blobs gave before they
+    /// failed: no file, whole or in part, and no temporary one.
+    #[tokio::test]
+    async fn a_long_file_is_restored_whole_or_not_at_all() -> Result<()> {
+        use crate::storage::spool::SPOOL_MEMORY;
+        use rand::Rng;
+
+        let mut long = vec![0_u8; SPOOL_MEMORY + 300_000];
+        rand::rng().fill_bytes(&mut long);
+        let files: [(&str, &[u8]); 3] = [
+            ("long.bin", &long),
+            ("twin/of/long.bin", &long),
+            ("short", b"hello world"),
+        ];
+        let fx = backed_up(&files, 2).await?;
+        let id = fx.id(&long);
+        let expected = |names: &[&str]| -> BTreeMap<PathBuf, Vec<u8>> {
+            files
+                .iter()
+                .filter(|(name, _)| names.contains(name))
+                .map(|(name, content)| {
+                    let source = fx.src.join(name);
+                    let below = source.strip_prefix("/").unwrap_or(&source).to_path_buf();
+                    (below, content.to_vec())
+                })
+                .collect()
+        };
+        let all = ["long.bin", "twin/of/long.bin", "short"];
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.bytes, u64::try_from(2 * long.len() + 11)?);
+        assert_eq!(tree(&out)?, expected(&all));
+
+        // Damaged in its middle at the first destination: the second gives it.
+        tamper(&fx.blobs(0)?, &id).await?;
+        let out = fx.out("from-the-second");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.unrecorded, 0);
+        assert_eq!(tree(&out)?, expected(&all));
+
+        // Damaged at both: the files that have the content fail, and the
+        // beginning that opened before the damage is nowhere.
+        tamper(&fx.blobs(1)?, &id).await?;
+        let out = fx.out("from-neither");
+        let report = fx.restore_all(&out).await?;
+        assert_eq!((report.selected, report.restored), (3, 1));
+        assert_eq!(report.failed.len(), 2);
+        for (_, reason) in &report.failed {
+            assert!(reason.contains("content decryption failed"), "{reason}");
+        }
+        assert_eq!(tree(&out)?, expected(&["short"]));
+
+        Ok(())
+    }
+
+    /// A blob that ends at one of its frames, with a record that was made to
+    /// agree with it, is as long as the store says and every frame of it is
+    /// authentic. It is not the blob: its end was not sealed as the end.
+    #[tokio::test]
+    async fn a_blob_that_stops_at_a_frame_is_not_restored() -> Result<()> {
+        use crate::utils::sealing::FRAME_LEN;
+        use rand::Rng;
+
+        // The two bytes a blob begins with, and a frame with its tag.
+        let (header, frame) = (2, FRAME_LEN + 16);
+
+        let mut long = vec![0_u8; 3 * FRAME_LEN];
+        rand::rng().fill_bytes(&mut long);
+        let fx = backed_up(&[("long.bin", &long), ("short", b"hello world")], 1).await?;
+        let id = fx.id(&long);
+        let mut blob = fx.blobs(0)?.get(&id).await?;
+        assert!(blob.len() > header + 3 * frame);
+        blob.truncate(header + 2 * frame);
+        fx.blobs(0)?.put(&id, &blob).await?;
+        let digest = BlobDigest::of(&blob);
+        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        let changed = conn.execute(
+            "UPDATE Files SET blob_len = ?1, blob_hash = ?2 WHERE hash = ?3",
+            rusqlite::params![i64::try_from(digest.len)?, digest.hash.to_vec(), id],
+        )?;
+        assert_eq!(changed, 1);
+        drop(conn);
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert_eq!((report.selected, report.restored), (2, 1));
+        let reason = report.failed.first().map(|(_, reason)| reason.as_str());
+        assert!(
+            reason.is_some_and(|reason| reason.contains("content decryption failed")),
+            "{reason:?}"
+        );
+        assert!(!fx.restored(&out, "long.bin").exists());
+        assert_eq!(tree(&out)?.len(), 1);
+
+        Ok(())
+    }
+
+    /// A copy is made of what the first file holds when it is copied, and
+    /// counts only when that is still the content.
+    #[test]
+    fn a_copy_of_a_file_that_was_changed_is_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = [3_u8; 32];
+        let content = vec![5_u8; 3 * COPY_LEN + 17];
+        let id = blake3_keyed_bytes(&content, &key);
+        let len = u64::try_from(content.len())?;
+        let from = dir.path().join("from");
+        let copy = |held: &[u8]| -> Result<Result<Vec<u8>>> {
+            fs::write(&from, held)?;
+            let to = dir.path().join("to");
+            let target = File::create(&to)?;
+            let copied = copy_content(&File::open(&from)?, &target, len, &id, &key);
+            Ok(copied.and_then(|()| Ok(fs::read(&to)?)))
+        };
+
+        assert_eq!(copy(&content)??, content);
+
+        let mut other = content.clone();
+        if let Some(byte) = other.last_mut() {
+            *byte ^= 1;
+        }
+        let (shorter, _) = content.split_at(content.len() - 1);
+        let longer = [content.as_slice(), b"!"].concat();
+        for changed in [other.as_slice(), shorter, longer.as_slice(), b""] {
+            let Err(err) = copy(changed)? else {
+                return Err(anyhow!("{} other bytes were taken", changed.len()));
+            };
+            assert!(format!("{err:#}").contains("was changed"), "{err:#}");
+        }
+
+        Ok(())
+    }
+
+    /// When no destination has a content, a later file with it that exists
+    /// is told as existing, not as failed.
+    #[tokio::test]
+    async fn a_twin_that_exists_is_told_when_the_content_is_missing() -> Result<()> {
+        let fx = backed_up(
+            &[
+                ("a.txt", b"twins"),
+                ("b.txt", b"twins"),
+                ("c/d/e.txt", b"twins"),
+            ],
+            1,
+        )
+        .await?;
+        let out = fx.out("out");
+        let existing = fx.restored(&out, "b.txt");
+        fs::create_dir_all(existing.parent().ok_or_else(|| anyhow!("no parent"))?)?;
+        fs::write(&existing, b"already here")?;
+        fx.blobs(0)?.remove(&fx.id(b"twins")).await?;
+
+        let report = fx.restore_all(&out).await?;
+
+        assert_eq!(report.existing, vec![fx.src.join("b.txt")]);
+        let failed: Vec<&PathBuf> = report.failed.iter().map(|(path, _)| path).collect();
+        assert_eq!(
+            failed,
+            vec![&fx.src.join("a.txt"), &fx.src.join("c/d/e.txt")]
+        );
+        assert_eq!(fs::read(&existing)?, b"already here");
+        assert!(!fx.restored(&out, "a.txt").exists());
+        // Nothing was made for a file that could not be restored.
+        assert!(!fx.restored(&out, "c").exists());
+
+        Ok(())
+    }
+
+    /// A file that exists is left alone before its content is fetched: it is
+    /// reported as existing also when no destination has the content any more.
+    #[tokio::test]
+    async fn a_file_that_exists_needs_no_content() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"from the backup"), ("b.txt", b"second")], 1).await?;
+        let out = fx.out("out");
+        let existing = fx.restored(&out, "a.txt");
+        fs::create_dir_all(existing.parent().ok_or_else(|| anyhow!("no parent"))?)?;
+        fs::write(&existing, b"already here")?;
+        fx.blobs(0)?.remove(&fx.id(b"from the backup")).await?;
+
+        let report = fx.restore_all(&out).await?;
+
+        assert_eq!(report.existing, vec![fx.src.join("a.txt")]);
+        assert_eq!(report.failed, Vec::new());
+        assert_eq!(report.restored, 1);
+        assert_eq!(fs::read(&existing)?, b"already here");
 
         Ok(())
     }

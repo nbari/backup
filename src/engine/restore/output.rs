@@ -6,12 +6,15 @@
 //! for one, is refused, not followed. The root itself may be a link; it names
 //! what it leads to.
 //!
-//! A file's content goes to a temporary file in the directory of the file, is
-//! synced, and is put in place in one step that either leaves nothing or the
-//! whole file. Without `overwrite` that step is a hard link, which fails when
-//! the name is taken, so nothing that exists is replaced, also not something
-//! that appeared a moment ago. With it, the step is a rename, which replaces a
-//! file or a link, and nothing else.
+//! A file's content goes to a temporary file in the directory of the file
+//! ([`Output::stage`]), a part at a time, and the file is put in place only
+//! when whoever filled it says that it is the content ([`Staged::publish`]):
+//! it is synced, and put in place in one step that either leaves nothing or
+//! the whole file. Without `overwrite` that step is a hard link, which fails
+//! when the name is taken, so nothing that exists is replaced, also not
+//! something that appeared a moment ago. With it, the step is a rename, which
+//! replaces a file or a link, and nothing else. A temporary file that is not
+//! published is removed.
 //!
 //! A temporary file has a name with 128 random bits in it, made up after the
 //! files to restore are known, so that none of them has it, however the
@@ -47,11 +50,12 @@ use rustix::{
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    io::Write,
+    fs::File,
+    io::{self, Seek, SeekFrom},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -137,7 +141,7 @@ impl Output {
     /// Returns an error if the directory is one of those to keep out of or is
     /// inside one, if it cannot be made or opened, or if it cannot be told
     /// what one of those to keep out of is.
-    pub(super) fn open(root: &Path, options: OutputOptions) -> Result<Self> {
+    pub(super) fn open(root: &Path, options: OutputOptions) -> Result<Arc<Self>> {
         let OutputOptions {
             overwrite,
             kept_out,
@@ -167,14 +171,14 @@ impl Output {
         let mut nonce = [0; 16];
         rand::rng().fill_bytes(&mut nonce);
 
-        Ok(Self {
+        Ok(Arc::new(Self {
             root,
             overwrite,
             kept_out: identities,
             nonce: u128::from_le_bytes(nonce),
             sequence: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
-        })
+        }))
     }
 
     fn files(&self) -> std::sync::MutexGuard<'_, Files> {
@@ -189,16 +193,16 @@ impl Output {
         ))
     }
 
-    /// Write `bytes` to the file that `names` leads to from the root: the
-    /// directories on the way, which are made where they are missing, and the
-    /// name of the file last.
+    /// Make the temporary file for the file that `names` leads to from the
+    /// root: the directories on the way, which are made where they are
+    /// missing, and the name of the file last. Without `overwrite`, a name
+    /// that is taken is left alone, and nothing is made for it.
     ///
     /// # Errors
     /// Returns an error if a name on the way is something else than a
-    /// directory or is a directory of the backup, if the file cannot be
-    /// written or put in place, or if something that is not replaced has its
-    /// name.
-    pub(super) fn write(&self, names: &[OsString], bytes: &[u8]) -> Result<Written> {
+    /// directory or is a directory of the backup, if the temporary file cannot
+    /// be made, or if something that is never replaced has the name.
+    pub(super) fn stage(self: &Arc<Self>, names: &[OsString]) -> Result<Stage> {
         let Some((name, parents)) = names.split_last() else {
             return Err(anyhow!("there is no file name"));
         };
@@ -217,51 +221,119 @@ impl Output {
             }
         }
 
+        // What has the name now is what would be found when the file is put
+        // in place: told before its content is fetched for nothing. (The step
+        // that puts the file in place looks again.)
+        if !self.overwrite && self.in_place(&directory, name, &self.files())?.is_some() {
+            return Ok(Stage::Exists);
+        }
+
         let (temporary, file) = self
             .create_temporary(&directory)
             .map_err(|err| anyhow!("cannot create a file in its directory: {err}"))?;
-        // Whether the temporary name is the file's no more: it was moved.
-        let mut moved = false;
-        let written = self.write_in(&directory, file, &temporary, name, bytes, &mut moved);
-        // Removed and forgotten in one step: until then, no other temporary
-        // file can be made, and so none that would be the same file number.
-        let mut files = self.files();
-        let removed = if moved {
-            Ok(())
-        } else {
-            // Still there: the link left it, or a step before the move failed.
-            match unlinkat(&directory, &temporary.name, AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => Ok(()),
-                Err(err) => Err(err),
-            }
+
+        Ok(Stage::At(Staged {
+            output: self.clone(),
+            directory,
+            so_far,
+            name: name.clone(),
+            temporary,
+            file: Arc::new(File::from(file)),
+            settled: false,
+        }))
+    }
+
+    /// Whether what has the place that `names` leads to from the root is
+    /// left alone: what [`Output::stage`] tells as `Stage::Exists`, found
+    /// without making anything. Nothing is in a directory that is not there.
+    ///
+    /// # Errors
+    /// Returns an error if a directory on the way cannot be opened, or if what
+    /// has the place is not to be taken (see [`Output::stage`]).
+    pub(super) fn is_taken(&self, names: &[OsString]) -> Result<bool> {
+        let Some((name, parents)) = names.split_last() else {
+            return Err(anyhow!("there is no file name"));
         };
-        // One that could not be removed is still a temporary file.
-        if removed.is_ok() {
-            files.staged.remove(&temporary.inode);
-        }
-        drop(files);
-        if let Err(err) = removed {
-            let left = escaped_path(&so_far.join(&temporary.name));
-            return Err(match written {
-                Ok(_) => anyhow!("its temporary file {left} was not removed: {err}"),
-                Err(cause) => anyhow!("{cause} (and {left} was not removed: {err})"),
-            });
+
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut directory = self.root.try_clone()?;
+        let mut so_far = PathBuf::new();
+        for parent in parents {
+            so_far.push(parent);
+            directory = match openat(&directory, parent.as_os_str(), flags, Mode::empty()) {
+                Ok(next) => next,
+                Err(Errno::NOENT) => return Ok(false),
+                Err(Errno::LOOP | Errno::NOTDIR | Errno::MLINK) => {
+                    return Err(anyhow!(
+                        "{}: is not a directory (a link is not followed)",
+                        escaped_path(&so_far)
+                    ));
+                }
+                Err(err) => {
+                    return Err(anyhow!(
+                        "{}: cannot open the directory: {err}",
+                        escaped_path(&so_far)
+                    ));
+                }
+            };
+            if !self.kept_out.is_empty() && self.kept_out.contains(&inode_of(&fstat(&directory)?)) {
+                return Err(anyhow!(
+                    "{}: {BELONGS_TO_THE_BACKUP}",
+                    escaped_path(&so_far)
+                ));
+            }
         }
 
-        match written? {
-            Published::Linked | Published::Renamed => {
-                Ok(Written::Restored(u64::try_from(bytes.len())?))
-            }
-            Published::Taken => Ok(Written::Exists),
+        // Nothing is left alone where everything may be replaced.
+        if self.overwrite {
+            return Ok(false);
         }
+        Ok(self.in_place(&directory, name, &self.files())?.is_some())
+    }
+
+    /// Write `bytes` to the file that `names` leads to from the root.
+    #[cfg(test)]
+    fn write(self: &Arc<Self>, names: &[OsString], bytes: &[u8]) -> Result<Written> {
+        use std::io::Write;
+
+        match self.stage(names)? {
+            Stage::Exists => Ok(Written::Exists),
+            Stage::At(staged) => {
+                (&*staged.file()).write_all(bytes)?;
+                staged.publish(u64::try_from(bytes.len())?)
+            }
+        }
+    }
+
+    /// What has the name `name` in `directory`, if anything has: something
+    /// that a file of the restore may be put in the place of, or left alone
+    /// for.
+    fn in_place(
+        &self,
+        directory: &OwnedFd,
+        name: &OsStr,
+        files: &Files,
+    ) -> Result<Option<rustix::fs::Stat>> {
+        let in_place = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Some(stat),
+            Err(Errno::NOENT) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(stat) = &in_place {
+            self.may_take_the_place_of(stat, files)?;
+        }
+
+        Ok(in_place)
     }
 
     /// Make a file in `directory` under a name that nothing has, to write what
     /// will be put in place under the name of a restored file. With the file,
     /// its name and what it is, which is known as a temporary file from now.
     fn create_temporary(&self, directory: &OwnedFd) -> Result<(Temporary, OwnedFd)> {
+        // Read as well: the content of a file that is in place is the one to
+        // copy to the other files that have it.
         let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         // Made and made known in one step: a name that leads to it is never
         // looked at in between.
         let mut files = self.files();
@@ -295,31 +367,20 @@ impl Output {
         Err(Errno::EXIST.into())
     }
 
-    /// Write `bytes` to `file`, which is `temporary` in `directory`, and put it
-    /// in place as `name`. `moved` is set once the temporary name is gone.
-    fn write_in(
+    /// Sync `file`, which is `temporary` in `directory`, and put it in place
+    /// as `name`. `moved` is set once the temporary name is gone.
+    fn put_in_place(
         &self,
         directory: &OwnedFd,
-        file: OwnedFd,
+        file: &File,
         temporary: &Temporary,
         name: &OsStr,
-        bytes: &[u8],
         moved: &mut bool,
     ) -> Result<Published> {
-        let mut file = std::fs::File::from(file);
-        file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
 
         let mut files = self.files();
-        let in_place = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => Some(stat),
-            Err(Errno::NOENT) => None,
-            Err(err) => return Err(err.into()),
-        };
-        if let Some(stat) = &in_place {
-            self.may_take_the_place_of(stat, &files)?;
-        }
+        self.in_place(directory, name, &files)?;
 
         let outcome = if self.overwrite {
             renameat(directory, &temporary.name, directory, name)?;
@@ -403,6 +464,127 @@ const BELONGS_TO_THE_BACKUP: &str =
 struct Temporary {
     name: OsString,
     inode: Inode,
+}
+
+/// What became of the place of a file that was to be staged.
+pub(super) enum Stage {
+    /// Its temporary file, to fill.
+    At(Staged),
+    /// Something has the name of the file, and is left alone.
+    Exists,
+}
+
+/// The temporary file of a file that is being restored: empty when it is
+/// made, filled by whoever has it, and put in place by [`Staged::publish`].
+/// One that is let go without that is removed.
+pub(super) struct Staged {
+    output: Arc<Output>,
+    /// The directory of the file.
+    directory: OwnedFd,
+    /// The path of that directory below the root, for what is said of it.
+    so_far: PathBuf,
+    /// The name of the file.
+    name: OsString,
+    temporary: Temporary,
+    file: Arc<File>,
+    /// The temporary name is dealt with: gone, or told that it is not.
+    settled: bool,
+}
+
+impl Staged {
+    /// The temporary file, to write the content to and to read it again. It
+    /// stays what was written also after the file is in place or removed.
+    pub(super) fn file(&self) -> Arc<File> {
+        self.file.clone()
+    }
+
+    /// Empty the temporary file again: what was written to it was not the
+    /// content.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be emptied.
+    pub(super) fn reset(&self) -> io::Result<()> {
+        self.file.set_len(0)?;
+        (&*self.file).seek(SeekFrom::Start(0))?;
+        Ok(())
+    }
+
+    /// Put the file in place: it has its content, `len` bytes of it.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be synced or put in place, if
+    /// something that is not replaced has its name, or if its temporary file
+    /// could not be removed.
+    pub(super) fn publish(mut self, len: u64) -> Result<Written> {
+        let output = self.output.clone();
+        // Whether the temporary name is the file's no more: it was moved.
+        let mut moved = false;
+        let placed = output.put_in_place(
+            &self.directory,
+            &self.file,
+            &self.temporary,
+            &self.name,
+            &mut moved,
+        );
+        if let Err(err) = self.remove_temporary(moved) {
+            let left = escaped_path(&self.so_far.join(&self.temporary.name));
+            return Err(match placed {
+                Ok(_) => anyhow!("its temporary file {left} was not removed: {err}"),
+                Err(cause) => anyhow!("{cause} (and {left} was not removed: {err})"),
+            });
+        }
+
+        match placed? {
+            Published::Linked | Published::Renamed => Ok(Written::Restored(len)),
+            Published::Taken => Ok(Written::Exists),
+        }
+    }
+
+    /// Remove the temporary file: what was written to it is not restored.
+    ///
+    /// # Errors
+    /// Returns an error, which says where the file is, if it could not be
+    /// removed.
+    pub(super) fn discard(mut self) -> Result<()> {
+        self.remove_temporary(false).map_err(|err| {
+            let left = escaped_path(&self.so_far.join(&self.temporary.name));
+            anyhow!("its temporary file {left} was not removed: {err}")
+        })
+    }
+
+    /// Take the temporary name away, unless it was `moved` to be the name of
+    /// the file. Removed and forgotten in one step: until then, no other
+    /// temporary file can be made, and so none that would be the same file
+    /// number.
+    fn remove_temporary(&mut self, moved: bool) -> std::result::Result<(), Errno> {
+        self.settled = true;
+        let mut files = self.output.files();
+        let removed = if moved {
+            Ok(())
+        } else {
+            // Still there: the link left it, or a step before the move failed.
+            match unlinkat(&self.directory, &self.temporary.name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(err),
+            }
+        };
+        // One that could not be removed is still a temporary file.
+        if removed.is_ok() {
+            files.staged.remove(&self.temporary.inode);
+        }
+
+        removed
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.settled {
+            // Nothing is left to tell: what could not be removed stays known
+            // as a temporary file.
+            let _ = self.remove_temporary(false);
+        }
+    }
 }
 
 /// How a file got its name, or did not.
@@ -548,7 +730,7 @@ mod tests {
     use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
 
     /// A directory to restore into, with nothing to keep out of.
-    fn open(root: &Path, overwrite: bool) -> Result<Output> {
+    fn open(root: &Path, overwrite: bool) -> Result<Arc<Output>> {
         Output::open(
             root,
             OutputOptions {
@@ -871,10 +1053,11 @@ mod tests {
             let contents: Vec<Vec<u8>> = (0..16_u8).map(|writer| vec![writer; 4096]).collect();
 
             let written: Vec<Result<Written>> = std::thread::scope(|scope| {
-                let writers: Vec<_> = contents
-                    .iter()
-                    .map(|content| scope.spawn(|| output.write(&names(&["d", "file"]), content)))
-                    .collect();
+                // All of them at work before the first is waited for.
+                let mut writers = Vec::new();
+                for content in &contents {
+                    writers.push(scope.spawn(|| output.write(&names(&["d", "file"]), content)));
+                }
                 writers
                     .into_iter()
                     .map(|writer| writer.join().unwrap_or_else(|_| Err(anyhow!("panicked"))))
@@ -1047,6 +1230,41 @@ mod tests {
     /// A link that is kept out of is not replaced: it is how the backup gets
     /// to one of its directories. Neither is it followed.
     #[test]
+    fn a_place_is_looked_up_as_it_is_staged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(root.join("dir"))?;
+        std::fs::create_dir(&elsewhere)?;
+        std::fs::write(root.join("dir").join("file"), b"here")?;
+        std::os::unix::fs::symlink(&elsewhere, root.join("link"))?;
+
+        for overwrite in [false, true] {
+            let output = Output::open(
+                &root,
+                OutputOptions {
+                    overwrite,
+                    kept_out: Vec::new(),
+                },
+            )?;
+            // What exists is left alone only without --overwrite; what is
+            // not there, below a directory that is not there either, is free
+            // and nothing is made for it.
+            assert_eq!(output.is_taken(&names(&["dir", "file"]))?, !overwrite);
+            assert!(!output.is_taken(&names(&["new", "deeper", "file"]))?);
+            assert!(!root.join("new").exists());
+            // A link on the way is refused, as it is when the file is staged.
+            for way in [names(&["link", "file"]), names(&["dir", "file", "x"])] {
+                assert!(output.is_taken(&way).is_err(), "{way:?} {overwrite}");
+                assert!(output.stage(&way).is_err(), "{way:?} {overwrite}");
+            }
+        }
+        assert_eq!(std::fs::read_dir(&elsewhere)?.count(), 0);
+
+        Ok(())
+    }
+
+    #[test]
     fn a_link_that_is_kept_out_of_is_not_replaced() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("root");
@@ -1120,7 +1338,7 @@ mod tests {
         let levels = 1500;
         for top in [&kept, &beside] {
             std::fs::create_dir(top)?;
-            let mut directory = open(top, false)?.root;
+            let mut directory = open(top, false)?.root.try_clone()?;
             for _ in 0..levels {
                 directory = open_directory(&directory, OsStr::new("d"))?;
             }

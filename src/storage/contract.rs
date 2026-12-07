@@ -1,9 +1,15 @@
 //! What every backend has to do, as a test that each backend runs on a store of
 //! its own that holds nothing yet.
 
-use super::{BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength};
+use super::{
+    BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength, SinkFailed,
+    spool::{Scratch, Spooled},
+};
 use anyhow::Result;
-use std::ops::Range;
+use std::{
+    io::{self, Write},
+    ops::Range,
+};
 
 /// Check `store`, which holds nothing, against what [`BlobStore`] promises.
 pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
@@ -12,6 +18,8 @@ pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
     put_replaces(store).await?;
     ranges_are_read_exactly(store).await?;
     a_whole_object_is_read_by_its_length(store).await?;
+    a_whole_object_goes_to_a_sink(store).await?;
+    a_spooled_blob_is_stored_as_its_bytes(store).await?;
     only_blobs_are_listed(store).await?;
     delete_removes_once(store).await
 }
@@ -210,6 +218,109 @@ async fn a_whole_object_is_read_by_its_length<S: BlobStore>(store: &S) -> Result
     }
 
     Ok(())
+}
+
+/// Takes up to `room` bytes, and fails when more come.
+struct Bounded {
+    taken: Vec<u8>,
+    room: usize,
+}
+
+impl Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.taken.len() + bytes.len() > self.room {
+            return Err(io::Error::other("the sink is full"));
+        }
+        self.taken.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A whole object is handed to a sink in its order and given back with it.
+/// A sink that does not take it fails the read with an error that says so,
+/// and not that the object is another one; an object of another length
+/// leaves nothing to count on in the sink.
+async fn a_whole_object_goes_to_a_sink<S: BlobStore>(store: &S) -> Result<()> {
+    // Longer than a backend reads at a time.
+    let bytes: Vec<u8> = (0..=250_u8).cycle().take(300_000).collect();
+    let size = u64::try_from(bytes.len())?;
+    let key = blob("4567abcd")?;
+    let sink = |room: usize| Bounded {
+        taken: Vec::new(),
+        room,
+    };
+    store.put(&key, &bytes).await?;
+
+    let filled = store.get_whole_into(&key, size, sink(bytes.len())).await?;
+    assert_eq!(filled.taken, bytes);
+
+    for room in [0, 1, bytes.len() - 1] {
+        let error = store.get_whole_into(&key, size, sink(room)).await.err();
+        assert!(
+            error.as_ref().is_some_and(|error| {
+                error.downcast_ref::<SinkFailed>().is_some()
+                    && error.downcast_ref::<OtherLength>().is_none()
+            }),
+            "{room}: {error:?}"
+        );
+    }
+    // Of another length: said so, and no more is handed over than the
+    // length that was asked for, however long the object is.
+    for other in [1, size - 1, size + 1] {
+        let room = usize::try_from(other)?;
+        let error = store.get_whole_into(&key, other, sink(room)).await.err();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| error.downcast_ref::<OtherLength>().is_some()),
+            "{other}: {error:?}"
+        );
+    }
+
+    store.delete(&key).await
+}
+
+/// A blob that was spooled is stored as the bytes that were written to the
+/// spool, whether it is in memory or in a file, in the place of what is
+/// there; and the same blob can be stored under more than one key.
+async fn a_spooled_blob_is_stored_as_its_bytes<S: BlobStore>(store: &S) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path()).keeping_in_memory(1000);
+    let (first, second) = (blob("89abcdef")?, blob("89abcd00")?);
+
+    for len in [0, 1000, 1001, 300_000] {
+        let bytes: Vec<u8> = (0..=250_u8).cycle().take(len).collect();
+        let mut spool = scratch.spool();
+        for part in bytes.chunks(4096) {
+            spool.write_all(part)?;
+        }
+        let spooled = spool.finish();
+        assert_eq!(spooled.in_memory().is_some(), len <= 1000, "{len}");
+
+        store.put(&first, b"what was there before").await?;
+        for key in [&first, &second] {
+            store.put_spooled(key, &spooled).await?;
+            assert_eq!(
+                store.head(key).await?,
+                Some(ObjectMeta {
+                    size: u64::try_from(len)?
+                }),
+                "{len}"
+            );
+            assert_eq!(store.get(key, None).await?, bytes, "{len}");
+        }
+    }
+    store
+        .put_spooled(&first, &Spooled::of(b"at hand".to_vec()))
+        .await?;
+    assert_eq!(store.get(&first, None).await?, b"at hand");
+
+    store.delete(&first).await?;
+    store.delete(&second).await
 }
 
 /// A range from `start` back to `end`.

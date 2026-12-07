@@ -21,6 +21,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     if let Action::Verify {
         name,
         repair,
+        temp_dir,
         deep,
         wait,
     } = action
@@ -46,7 +47,15 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // Comparing the bytes of a copy with the catalog needs no secret either:
         // the hash on record is that of the sealed blob.
         let depth = if deep { Depth::Bytes } else { Depth::Size };
-        let report = verify_to(&globals.home, &name, lock, naming_key, depth).await?;
+        let report = verify_to(
+            &globals.home,
+            &name,
+            lock,
+            naming_key,
+            depth,
+            temp_dir.as_deref(),
+        )
+        .await?;
 
         if !globals.quiet {
             print_report(&name, repair, deep, &report);
@@ -423,6 +432,7 @@ mod tests {
             gitignore: false,
             no_ignore: false,
             dry_run: false,
+            temp_dir: None,
             wait: false,
         };
         run::handle(run, globals.clone()).await?;
@@ -447,6 +457,7 @@ mod tests {
         Action::Verify {
             name: "t".to_string(),
             repair,
+            temp_dir: None,
             deep: false,
             wait: false,
         }

@@ -41,6 +41,14 @@ pub fn command() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("temp-dir")
+                .long("temp-dir")
+                .value_name("DIR")
+                .help("With --repair: where a blob that is too long for memory (over 4 MiB) is kept while it is stored [default: the configuration directory]")
+                .requires("repair")
+                .value_parser(clap::value_parser!(std::path::PathBuf)),
+        )
+        .arg(
             Arg::new("wait")
                 .long("wait")
                 .help("With --repair: wait for another command that is changing this backup, instead of failing")
@@ -52,6 +60,28 @@ pub fn command() -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The temporary directory is for a repair: a check keeps no blob.
+    #[test]
+    fn temp_dir_goes_with_repair() -> anyhow::Result<()> {
+        assert!(
+            command()
+                .try_get_matches_from(vec!["verify", "t", "--temp-dir", "/mnt/nfs/tmp"])
+                .is_err()
+        );
+        let matches = command().try_get_matches_from(vec![
+            "verify",
+            "t",
+            "--repair",
+            "--temp-dir",
+            "/mnt/nfs/tmp",
+        ])?;
+        assert_eq!(
+            matches.get_one::<std::path::PathBuf>("temp-dir"),
+            Some(&std::path::PathBuf::from("/mnt/nfs/tmp"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn name_is_required() {

@@ -10,9 +10,11 @@ with shared modules exported from `src/lib.rs`.
 - `src/cli/actions`: thin CLI adapters and terminal output.
 - `src/engine`: backup workflows such as create, run, verify, restore, and show.
 - `src/db`: SQLite metadata catalog and schema logic.
-- `src/storage`: the storage backend trait, typed object keys, and the
-  filesystem backend (S3 is not wired yet).
-- `src/utils`: crypto, hashing, formatting, and small helpers.
+- `src/storage`: the storage backend trait, typed object keys, the spool
+  that keeps a sealed blob while it is on its way, and the filesystem backend
+  (S3 is not wired yet).
+- `src/utils`: crypto, the blob format (`sealing`), hashing, formatting, and
+  small helpers.
 
 Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
@@ -97,22 +99,46 @@ The engine reaches a destination only through the `BlobStore` trait and typed
 and a destination string is classified in one place
 (`DestinationKind::of_target`). A blob is written only through `store_blob`,
 and a copy is read to be passed on or counted as the blob only through
-`read_blob`, which gives it when the whole object has the digest on record
-(`BlobStore::get_whole` refuses an object of another length with `OtherLength`,
-which is damage, not a read error). A `put` returns when the
+`read_blob` (the blob, spooled) and `check_blob` (the answer alone), which
+count it when the whole object has the digest on record
+(`BlobStore::get_whole_into` refuses an object of another length with
+`OtherLength`, which is damage, not a read error; a sink that does not take
+what is read is `SinkFailed`, which says nothing about the copy). A `put` returns when the
 object is on disk with its name (the filesystem backend syncs the file, its
 directory and the directories that lead to it). A
 backend passes the contract tests in `src/storage/contract.rs`; `head` and
 `list_blobs` fail when they cannot tell, they never answer "absent" or give a
 part.
 
+No workflow holds a file or a blob whole: memory does not grow with the size
+of a file. A blob is sealed and opened as a stream (`utils::sealing`: blob
+version 2 is one zstd frame cut into 64 KiB frames, each sealed with
+ChaCha20-Poly1305 under the single-use content key, its number and whether it
+is the last one in the nonce; the header of the zstd frame is checked before
+the decoder sees it; version 1, which can only be opened whole, is refused,
+like the catalogs that could record it).
+A change of that layout is a new blob version, and the known blobs in the
+tests of `sealing` keep opening. A source file is sealed as it is read
+(`engine::seal`, which `run` and a repair share) and is dropped at its end if
+it is not the content that was scanned. A sealed blob on its way is in a
+spool (`storage::spool`): in memory up to 4 MiB, then in a file without a name
+in the temporary directory (`--temp-dir` of `run` and `verify --repair`, the
+configuration directory by default; `Scratch::ready` tries it before any
+work), with its digest taken as it is written. What
+an `Opener` has written is the content only once `finish` has returned:
+whoever opens a blob keeps the output apart until then.
+
 `restore` (`src/engine/restore`) reads: it takes no lock and records nothing. It
 resolves the version and the files before the mnemonic is asked for, and checks
 the mnemonic against the catalog's public key before it fetches a blob or
-creates anything in the output. Content is written only when the blob opens
-under the key on record and its keyed digest is the content id; recorded copies
-are tried first, then any destination, without touching the records. Files are
-written only through `restore::output`, which works relative to the opened
+creates anything in the output. A blob is opened as it is read (as long as it
+is on record) into the temporary file of the first file that has its content,
+and that file is put in place only when the blob ended as it was sealed and
+the keyed digest of what came out is the content id; the other files with the
+content are copies of it, compared with the id again. Recorded copies are
+tried first, then any destination, without touching the records. Files are
+written only through `restore::output` (`Output::stage`, `Staged::publish`; a
+temporary file that is not published is removed), which works relative to the opened
 `--into` directory, never follows a link below it, never writes into a
 directory of the backup or replaces a link that leads to one (known by device
 and file number), and never replaces what exists unless `--overwrite` is given

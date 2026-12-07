@@ -21,12 +21,12 @@
 //! what a link leads to is part of the store; where names are found in any
 //! case, an object is found under a name spelled otherwise.
 
-use super::{BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength};
+use super::{BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength, SinkFailed, spool::Spooled};
 use anyhow::{Result, anyhow};
 use std::{
     any::Any,
     collections::{BTreeSet, HashSet},
-    io::{self, ErrorKind, Read, Seek, SeekFrom},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -34,10 +34,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{
-    fs,
-    io::{AsyncReadExt, AsyncWriteExt},
-};
+use tokio::{fs, io::AsyncReadExt};
 
 /// Per-process counter making temp filenames unique, so two writers targeting the
 /// same object key never share a temp path (which would defeat the atomic rename).
@@ -117,26 +114,27 @@ impl LocalStore {
 
 impl BlobStore for LocalStore {
     async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
+        self.put_spooled(key, &Spooled::of(bytes.to_vec())).await
+    }
+
+    /// Written to a temporary file of its own in the object's directory,
+    /// synced, and renamed into place (replacing any object that is there), so
+    /// a reader never sees a part of an object. All of it is done on one
+    /// thread, which has the store's share of the guard from the first
+    /// directory it makes to the removal of a temporary file that was not put
+    /// in place: a put whose caller is dropped meanwhile still goes through or
+    /// leaves nothing, while the guard is held.
+    async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         let (directory, name) = self.place(key);
-        let path = directory.join(&name);
-        let (root, made, names) = (self.root.clone(), directory.clone(), self.names.clone());
-        tokio::task::spawn_blocking(move || make_directories(&root, &made, &names)).await??;
+        let (root, names, hold) = (self.root.clone(), self.names.clone(), self.hold.clone());
+        let blob = blob.clone();
 
-        // Write to a unique temp file in the same directory, fsync, then atomically
-        // rename into place (replacing any existing object) so a reader never sees
-        // a partial object. The temp name carries the pid + a per-process counter
-        // so concurrent writers (or a second process) targeting the same key don't
-        // clobber each other's temp file mid-write.
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = directory.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-
-        if let Err(err) = write_then_rename(&tmp, &path, bytes, self.hold.clone()).await {
-            // Best-effort cleanup so a failed write doesn't leave a temp behind.
-            let _ = fs::remove_file(&tmp).await;
-            return Err(err);
-        }
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            make_directories(&root, &directory, &names)?;
+            write_then_rename(&directory, &name, &blob)
+        })
+        .await?
     }
 
     /// Only a regular file is an object: a directory, a pipe or a device that is
@@ -181,10 +179,15 @@ impl BlobStore for LocalStore {
         Ok(bytes)
     }
 
-    /// The length is asked of the file that was opened, and one byte more than
-    /// it is asked for: a file that grew by the time it is read gives that
-    /// byte, and is not the object that was asked for.
-    async fn get_whole(&self, key: &ObjectKey, len: u64) -> Result<Vec<u8>> {
+    /// The length is asked of the file that was opened, and the file is read
+    /// until it ends or goes past that length: a file that grew by the time
+    /// it is read is not the object that was asked for.
+    async fn get_whole_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> Result<W> {
         let path = self.object_path(key);
         let file = open_without_waiting(&path).await?;
         let metadata = file.metadata().await?;
@@ -202,10 +205,15 @@ impl BlobStore for LocalStore {
         }
 
         let file = file.into_std().await;
-        let read = move || read_whole(file, len);
-        tokio::task::spawn_blocking(read)
-            .await?
-            .map_err(|err| err.context(format!("cannot read {}", path.display())))
+        let read = move || read_whole(file, len, sink);
+        tokio::task::spawn_blocking(read).await?.map_err(|err| {
+            // What the sink did not take is not about this file.
+            if err.is::<SinkFailed>() {
+                err
+            } else {
+                err.context(format!("cannot read {}", path.display()))
+            }
+        })
     }
 
     /// Only a regular file is an object, and there is none below something that
@@ -264,18 +272,37 @@ fn read_exactly(mut file: std::fs::File, start: u64, length: u64) -> Result<Vec<
     Ok(bytes)
 }
 
+/// How much of an object is read at a time.
+const READ_LEN: usize = 64 * 1024;
+
 /// Read `file`, which is to be `len` bytes long, from its first byte to its
-/// end. One byte more than that is asked for: a file that goes on gives it,
-/// and is not the object that was asked for ([`OtherLength`]), like one that
-/// ends before. So neither the beginning of a longer file nor a part of a
-/// shorter one is returned.
-fn read_whole(file: std::fs::File, len: u64) -> Result<Vec<u8>> {
-    let bytes = read_exactly(file, 0, len.saturating_add(1))?;
-    if u64::try_from(bytes.len())? != len {
+/// end into `sink`. It is read until it ends: a file that goes on past `len`
+/// is not the object that was asked for ([`OtherLength`]), like one that ends
+/// before. So the sink is given back with the whole object in it or not at
+/// all, and no more than a part past `len` is ever read. Nothing of the bytes
+/// past `len` reaches the sink.
+fn read_whole<W: Write>(mut file: std::fs::File, len: u64, mut sink: W) -> Result<W> {
+    let mut buffer = vec![0_u8; READ_LEN];
+    let mut read = 0_u64;
+    loop {
+        let size = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(size) => size,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        read = read.saturating_add(u64::try_from(size)?);
+        if read > len {
+            return Err(OtherLength { wanted: len }.into());
+        }
+        let part = buffer.get(..size).unwrap_or_default();
+        sink.write_all(part).map_err(SinkFailed)?;
+    }
+    if read != len {
         return Err(OtherLength { wanted: len }.into());
     }
 
-    Ok(bytes)
+    Ok(sink)
 }
 
 /// The directory of the blob `id` under `root`.
@@ -380,34 +407,57 @@ async fn open_without_waiting(path: &Path) -> std::io::Result<fs::File> {
     options.open(path).await
 }
 
-/// Write `bytes` to `tmp`, fsync, then rename onto `path`. Split out so `put` can
-/// clean up `tmp` if any step fails.
+/// How many names a temporary file is tried under before giving up.
+const TMP_TRIES: u32 = 64;
+
+/// Make a temporary file for the object `name` in `directory`, under a name
+/// that nothing had: one that is taken belongs to someone else (another
+/// writer, or one that was stopped), and is neither written to nor removed.
+fn temporary_file(directory: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
+    for _ in 0..TMP_TRIES {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = directory.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Err(anyhow!(
+        "no name for a temporary file is free in {}",
+        directory.display()
+    ))
+}
+
+/// Write `blob` to a temporary file in `directory`, sync it, then rename it
+/// onto `name` and sync the directory. The temporary file is removed when a
+/// step before the rename fails.
 ///
 /// The rename is what publishes the object, and the sync of its directory is
 /// what keeps it published through a power failure: a caller records the object
 /// in a catalog whose commits are synced, and a record must not outlast what it
-/// is a record of. Both run on a thread that owns `hold` for as long as they
-/// take, so whatever `hold` guards stays held until the object is in place, also
-/// when this future is dropped after the rename was handed over.
-async fn write_then_rename(
-    tmp: &Path,
-    path: &Path,
-    bytes: &[u8],
-    hold: Option<Arc<dyn Any + Send + Sync>>,
-) -> Result<()> {
-    let mut file = fs::File::create(tmp).await?;
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
-    drop(file);
+/// is a record of.
+fn write_then_rename(directory: &Path, name: &str, blob: &Spooled) -> Result<()> {
+    let (tmp, mut file) = temporary_file(directory, name)?;
+    let written = blob
+        .write_to(&mut file)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&tmp, directory.join(name))
+        });
+    if let Err(err) = written {
+        // Its own: made by this put, under a name nothing else had.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
 
-    let (from, to) = (tmp.to_path_buf(), path.to_path_buf());
-    tokio::task::spawn_blocking(move || {
-        let _hold = hold;
-        std::fs::rename(from, &to)?;
-        sync_directory(parent_of(&to))
-    })
-    .await??;
-    Ok(())
+    sync_directory(directory)
 }
 
 /// Make `directory`, which is `root` or below it, and put on disk the names
@@ -619,6 +669,74 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(std::fs::read(shard.join("abcd0001"))?, b"one");
+        Ok(())
+    }
+
+    /// A blob that comes from a file is stored like one that is in memory: in
+    /// a directory whose names are put on disk, not when its own name cannot
+    /// be, and with no temporary file left where it cannot be written.
+    #[tokio::test]
+    async fn a_blob_from_a_file_is_stored_like_any_object() -> Result<()> {
+        use crate::storage::spool::Scratch;
+
+        let dir = tempfile::tempdir()?;
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch)?;
+        let bytes: Vec<u8> = (0..=250_u8).cycle().take(200_000).collect();
+        let mut spool = Scratch::new(&scratch).keeping_in_memory(0).spool();
+        spool.write_all(&bytes)?;
+        let spooled = spool.finish();
+        assert!(spooled.in_memory().is_none());
+
+        let root = dir.path().join("new").join("store");
+        let store = LocalStore::new(&root);
+        let shard = root.join("ab").join("cd");
+        store.put_spooled(&blob("abcd0001")?, &spooled).await?;
+        assert_eq!(std::fs::read(shard.join("abcd0001"))?, bytes);
+        assert_eq!(
+            named(&store),
+            (vec![root.clone(), root.join("ab"), shard.clone()], 0)
+        );
+
+        // Entries can be made in it, and it cannot be opened to sync it.
+        set_mode(&shard, 0o300)?;
+        let stored = store.put_spooled(&blob("abcd0002")?, &spooled).await;
+        set_mode(&shard, 0o700)?;
+        let Err(err) = stored else {
+            return Err(anyhow!("stored without its name on disk"));
+        };
+        assert!(
+            format!("{err:#}").contains("cannot sync the directory"),
+            "{err:#}"
+        );
+
+        // What cannot be put in place leaves no temporary file.
+        std::fs::create_dir_all(shard.join("abcd0004").join("taken"))?;
+        assert!(
+            store
+                .put_spooled(&blob("abcd0004")?, &spooled)
+                .await
+                .is_err()
+        );
+        let mut left: Vec<_> = std::fs::read_dir(&shard)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["abcd0001", "abcd0002", "abcd0004"]);
+        std::fs::remove_dir_all(shard.join("abcd0004"))?;
+
+        // Nothing can be made in it (unless everything can, by this user).
+        set_mode(&shard, 0o500)?;
+        let stored = store.put_spooled(&blob("abcd0003")?, &spooled).await;
+        set_mode(&shard, 0o700)?;
+        if stored.is_err() {
+            let mut left: Vec<_> = std::fs::read_dir(&shard)?
+                .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                .collect();
+            left.sort();
+            assert_eq!(left, ["abcd0001", "abcd0002"]);
+        }
+
         Ok(())
     }
 
@@ -944,31 +1062,86 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("object");
         let other_length = |len: u64| {
-            read_whole(std::fs::File::open(&path)?, len)
+            read_whole(std::fs::File::open(&path)?, len, Vec::new())
                 .err()
                 .and_then(|error| error.downcast_ref::<OtherLength>().copied())
                 .ok_or_else(|| anyhow!("{len} bytes were read as the object"))
         };
 
         std::fs::write(&path, [7; 4096])?;
-        assert_eq!(read_whole(std::fs::File::open(&path)?, 4096)?, [7; 4096]);
+        assert_eq!(
+            read_whole(std::fs::File::open(&path)?, 4096, Vec::new())?,
+            [7; 4096]
+        );
 
         // One byte more, and many; and what begins like the object.
         for longer in [4097, 9000] {
             std::fs::write(&path, vec![7; longer])?;
             assert_eq!(other_length(4096)?, OtherLength { wanted: 4096 });
         }
+        // Much more: what is past the length is not handed over on the way to
+        // saying so.
+        std::fs::write(&path, vec![7; 5 * READ_LEN])?;
+        let wanted = u64::try_from(2 * READ_LEN)?;
+        let error = read_whole(std::fs::File::open(&path)?, wanted, UpTo(wanted)).err();
+        assert_eq!(
+            error.and_then(|error| error.downcast_ref::<OtherLength>().copied()),
+            Some(OtherLength { wanted })
+        );
         // Shorter, and empty.
         for shorter in [4095, 0] {
             std::fs::write(&path, vec![7; shorter])?;
             assert_eq!(other_length(4096)?, OtherLength { wanted: 4096 });
         }
         assert_eq!(
-            read_whole(std::fs::File::open(&path)?, 0)?,
+            read_whole(std::fs::File::open(&path)?, 0, Vec::new())?,
             Vec::<u8>::new()
         );
 
         Ok(())
+    }
+
+    /// A temporary name that something has is passed over: what has it is
+    /// neither written to nor removed.
+    #[tokio::test]
+    async fn a_temporary_name_that_is_taken_is_left_alone() -> Result<()> {
+        let (dir, store) = store()?;
+        let directory = dir.path().join("ab").join("cd");
+        std::fs::create_dir_all(&directory)?;
+        let next = TMP_SEQ.load(Ordering::Relaxed);
+        let taken: Vec<PathBuf> = (next..next + 8)
+            .map(|seq| directory.join(format!(".abcd0001.{}.{seq}.tmp", std::process::id())))
+            .collect();
+        for path in &taken {
+            std::fs::write(path, b"someone else's")?;
+        }
+
+        store.put(&blob("abcd0001")?, b"the object").await?;
+
+        assert_eq!(std::fs::read(directory.join("abcd0001"))?, b"the object");
+        for path in &taken {
+            assert_eq!(std::fs::read(path)?, b"someone else's");
+        }
+
+        Ok(())
+    }
+
+    /// Counts down the bytes it has room for, and fails when more come.
+    struct UpTo(u64);
+
+    impl Write for UpTo {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let len = u64::try_from(bytes.len()).map_err(std::io::Error::other)?;
+            self.0 = self
+                .0
+                .checked_sub(len)
+                .ok_or_else(|| std::io::Error::other("more than was asked for"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// An object that gets longer or shorter while it is read whole gives an

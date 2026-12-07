@@ -9,6 +9,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Name required"))?,
         repair: matches.get_flag("repair"),
+        temp_dir: matches.get_one("temp-dir").cloned(),
         deep: matches.get_flag("deep"),
         wait: matches.get_flag("wait"),
     })

@@ -25,7 +25,8 @@ Implemented:
 - keep enough metadata to query historical snapshots
 - compress (zstd) + encrypt (ChaCha20-Poly1305) each new file's content and write
   the blob to every configured filesystem destination, deduplicated by content id
-  (whole-file blobs)
+  (one blob per file content, sealed as the file is read: a file of any size
+  takes the same memory)
 - record which destination holds which blob: a destination that is added later,
   or that failed during a run, is brought up to date by the next run, and each
   version says which destinations it can be restored from
@@ -42,7 +43,8 @@ Not implemented yet:
   files are neither recorded nor restored (a restore gives the content)
 - S3 or other remote storage backends (filesystem destinations work; S3 via `s3m`
   is planned)
-- chunking / pack files / streaming (content is currently sealed as whole-file blobs)
+- chunking / pack files (a file's content is one blob: a large file that
+  changes is stored again in full)
 
 ## Usage
 
@@ -90,8 +92,31 @@ backup run mybackup
 `run` scans the configured paths and, for each new file content, **compresses
 (zstd), encrypts (ChaCha20-Poly1305), and writes a blob** to every configured
 destination, keyed by its content id (so identical content is stored once). With
-no destination set it records metadata only. Current limits: whole-file
-blobs, filesystem destinations only (S3 via `s3m` is planned).
+no destination set it records metadata only. Current limits: one blob per
+file content, filesystem destinations only (S3 via `s3m` is planned).
+
+A file is sealed as it is read, 64 KiB at a time, so the memory a run takes
+does not grow with the size of the files. The sealed blob of a file is kept
+until every destination has it: in memory up to 4 MiB, and past that in a
+file of the temporary directory that has no name, so nothing is left of it
+when a run ends or is killed. (Where a filesystem cannot make a file without a
+name, it is made with a name that is removed before anything is written to it:
+a process killed in that instant leaves an empty `.backup-spool.*` file. Some
+NFS clients keep an open file that was removed under a `.nfs*` name until it
+is closed.) It holds sealed bytes only. The temporary
+directory is the configuration directory (`~/.backup`, or where `--config`
+says) unless `--temp-dir` names another one, for `run` and for
+`verify --repair`:
+
+```bash
+backup run mybackup --temp-dir /mnt/nfs/backup-tmp
+```
+
+Its filesystem needs room for the blobs that are on their way: at most one per
+worker, each no longer than its file (plus a little when the file does not
+compress). A run or a repair that cannot make a file there fails before it
+records or stores anything; one that fills the directory up later fails like
+on any other write error.
 
 **Each destination is kept up to date on its own.** The catalog records which
 destination holds which blob, and every run stores, at each destination, the
@@ -451,7 +476,14 @@ Current limits of `restore`:
   it meanwhile, and it is refused if a change is still waiting in the
   write-ahead log or the rollback journal next to it (a copy taken while a run
   was at work): take the copy when no command runs.
-- Each file is held in memory while it is restored (whole-file blobs).
+- A file is opened as its blob is read and written straight to its temporary
+  file, so a restore takes the same memory for a file of any size. What a
+  blob gives is not trusted until all of it was read: the file is put in place
+  only when the blob ended as it was sealed and its content is the one on
+  record, and its temporary file is removed otherwise.
+- A file that exists is left alone (without `--overwrite`) before its content
+  is fetched, so a restore that is run again into the same directory reads
+  only what is still missing.
 - Filesystem destinations only.
 
 Metadata is stored in SQLite under `~/.backup/<name>.db`, with the naming-key
@@ -609,7 +641,9 @@ only public/write material, never the content-decryption key.
   is future work.
 
 Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3 (keyed), and
-BIP-39. Secret material is wrapped in `Zeroizing` so it is cleared from memory.
+BIP-39. Keys, and the program's own buffers that plaintext passes through, are
+wiped from memory when they are dropped (`Zeroizing`); the buffers inside zstd
+and the state of the keyed hash are not.
 
 ## Design direction
 

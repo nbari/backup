@@ -1,5 +1,11 @@
-use anyhow::Result;
-use std::{io::Read, path::Path};
+use anyhow::{Result, anyhow};
+use std::{
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
+use zeroize::Zeroizing;
 
 /// Get the plain BLAKE3 hash of a file.
 ///
@@ -64,14 +70,48 @@ impl BlobDigest {
     }
 }
 
+/// Takes the digest of a blob that is written to it a part at a time.
+#[derive(Default)]
+pub struct BlobDigester {
+    hasher: blake3::Hasher,
+    len: u64,
+}
+
+impl BlobDigester {
+    /// The digest of what was written so far.
+    #[must_use]
+    pub fn digest(&self) -> BlobDigest {
+        BlobDigest {
+            len: self.len,
+            hash: *self.hasher.finalize().as_bytes(),
+        }
+    }
+}
+
+impl std::io::Write for BlobDigester {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(bytes);
+        self.len = self.len.saturating_add(length(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The length of a buffer as a store gives the size of an object.
 fn length(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 
+/// What is not a regular file when it is opened (a link put in its place, a
+/// pipe) is not read: it is an error.
 fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<String> {
-    let mut file = std::fs::File::open(file_path)?;
-    let mut buf = vec![0_u8; 65_536].into_boxed_slice();
+    let Some(mut file) = open_plain(file_path)? else {
+        return Err(anyhow!("not a regular file any more"));
+    };
+    let mut buf = Zeroizing::new(vec![0_u8; 65_536]);
     loop {
         let size = file.read(&mut buf)?;
         if size == 0 {
@@ -85,9 +125,66 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Open the regular file at `path` to read it: `None` when what is there is
+/// something else (a link, a directory, a pipe).
+pub(crate) fn open_plain(path: &Path) -> io::Result<Option<File>> {
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        // How a link is refused differs from one system to the next: what is
+        // there says whether that was it.
+        Err(err) => {
+            return match std::fs::symlink_metadata(path) {
+                Ok(metadata) if !metadata.is_file() => Ok(None),
+                _ => Err(err),
+            };
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+
+    Ok(Some(file))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the scan finds in the place of a file it listed (a link, a pipe
+    /// that nobody writes to) is not read, and is an error at once.
+    #[test]
+    fn only_a_regular_file_is_hashed() -> Result<()> {
+        use std::{process::Command, sync::mpsc, time::Duration};
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"content")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+        let pipe = dir.path().join("pipe");
+        assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
+        let key = [1_u8; 32];
+        assert_eq!(
+            blake3_keyed(&file, &key)?,
+            blake3_keyed_bytes(b"content", &key)
+        );
+
+        for path in [link, pipe, dir.path().to_path_buf()] {
+            let (sender, receiver) = mpsc::channel();
+            let hashing = path.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(blake3_keyed(&hashing, &key).is_err());
+            });
+            let refused = receiver.recv_timeout(Duration::from_secs(10)).ok();
+            assert_eq!(refused, Some(true), "{}", path.display());
+        }
+
+        Ok(())
+    }
 
     #[test]
     fn a_digest_tells_a_blob_from_what_is_not_it() {
@@ -101,6 +198,14 @@ mod tests {
         assert!(!digest.is_of(b"sealed bytes."));
         assert!(!digest.is_of(b"sealed bytet"));
         assert!(!BlobDigest::of(b"").is_of(blob));
+
+        // In parts, it is the digest of the whole.
+        let mut digester = BlobDigester::default();
+        assert_eq!(digester.digest(), BlobDigest::of(b""));
+        for part in blob.chunks(5) {
+            std::io::Write::write_all(&mut digester, part).unwrap_or_default();
+        }
+        assert_eq!(digester.digest(), digest);
     }
 
     fn write_temp(content: &[u8]) -> Result<(tempfile::TempDir, std::path::PathBuf)> {

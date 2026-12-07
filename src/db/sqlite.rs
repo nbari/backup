@@ -27,9 +27,11 @@ use x25519_dalek::PublicKey;
 /// migrations yet, and a format this binary does not know must not be written to.
 ///
 /// Every change to the schema gets a new number, however small: format 1 had the
-/// same columns in tables that were not `STRICT`, and format 2 knew which content
-/// a backup holds but not which destination stores it.
-const CATALOG_FORMAT: i64 = 4;
+/// same columns in tables that were not `STRICT`, format 2 knew which content
+/// a backup holds but not which destination stores it, and format 4 (the same
+/// schema as this one) could record blobs of version 1, which are no longer
+/// read: they can only be opened whole in memory.
+const CATALOG_FORMAT: i64 = 5;
 
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.

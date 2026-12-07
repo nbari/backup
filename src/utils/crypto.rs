@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::sealing::{Opener, Sealer};
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
@@ -6,6 +8,8 @@ use chacha20poly1305::{
 use hkdf::Hkdf;
 use rand::Rng;
 use sha2::Sha256;
+#[cfg(test)]
+use std::io::Write;
 use x25519_dalek::{EphemeralSecret, PublicKey, SharedSecret, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -26,23 +30,19 @@ pub fn content_key_aad(content_id: &str) -> Vec<u8> {
     aad
 }
 
-/// Content blob format version (header byte 0).
-const BLOB_VERSION: u8 = 1;
 /// Codec tag (header byte 1): stored uncompressed.
-const CODEC_RAW: u8 = 0;
+pub(super) const CODEC_RAW: u8 = 0;
 /// Codec tag (header byte 1): zstd-compressed.
-const CODEC_ZSTD: u8 = 1;
+pub(super) const CODEC_ZSTD: u8 = 1;
 /// zstd compression level.
-const ZSTD_LEVEL: i32 = 3;
+pub(super) const ZSTD_LEVEL: i32 = 3;
 /// ChaCha20-Poly1305 nonce length.
 const NONCE_LEN: usize = 12;
 /// Both wrap bodies contain a nonce, an encrypted 32-byte key, and a 16-byte tag.
 const WRAP_BODY_LEN: usize = NONCE_LEN + 32 + 16;
-/// Blob header length: `version || codec`.
-const BLOB_HEADER_LEN: usize = 2;
 
 /// ChaCha20-Poly1305 keyed with a 32-byte key.
-fn cipher_for(key: &[u8]) -> Result<ChaCha20Poly1305> {
+pub(super) fn cipher_for(key: &[u8]) -> Result<ChaCha20Poly1305> {
     ChaCha20Poly1305::new_from_slice(key).map_err(|_| anyhow!("Invalid encryption key length"))
 }
 
@@ -51,7 +51,7 @@ fn random_nonce() -> Result<Nonce> {
     Nonce::try_generate().map_err(|err| anyhow!("Failed to generate a nonce: {err}"))
 }
 
-fn nonce_from(bytes: &[u8]) -> Result<Nonce> {
+pub(super) fn nonce_from(bytes: &[u8]) -> Result<Nonce> {
     Nonce::try_from(bytes).map_err(|_| anyhow!("Invalid nonce length"))
 }
 
@@ -281,8 +281,10 @@ pub fn unseal_naming_key_with(
 }
 
 /// A compressed + encrypted content blob plus the wrapped key to record.
+#[cfg(test)]
 pub struct SealedContent {
-    /// `version || codec || nonce || ciphertext` — stored opaque in the blob store.
+    /// The blob, stored opaque in the blob store: `version || codec` and the
+    /// sealed frames (see [`super::sealing`]).
     pub blob: Vec<u8>,
     /// The content key wrapped to the backup public key (`0x02 || nonce(12) || ciphertext(48)`).
     pub wrapped_key: Vec<u8>,
@@ -292,110 +294,53 @@ pub struct SealedContent {
 
 /// Associated data binding the blob to its content id, format version and codec
 /// (prevents a tampering store from swapping a blob or forcing a codec downgrade).
-fn content_aad(content_id: &str, codec: u8) -> Vec<u8> {
+pub(super) fn content_aad(content_id: &str, version: u8, codec: u8) -> Vec<u8> {
     let mut aad = Vec::with_capacity(content_id.len() + 2);
     aad.extend_from_slice(content_id.as_bytes());
-    aad.push(BLOB_VERSION);
+    aad.push(version);
     aad.push(codec);
     aad
 }
 
-/// Compress then encrypt `plaintext` into a storable blob, and wrap a fresh
-/// per-content key to `public_key`. The content key is single-use, so a random
-/// nonce stored in the blob is safe; `content_id` is bound as associated data.
+/// Compress then encrypt `plaintext` into a storable blob held in memory, and
+/// wrap a fresh per-content key to `public_key`: what a
+/// [`Sealer`](crate::utils::sealing::Sealer) does for
+/// content that comes as a stream, for content that is at hand.
 ///
 /// # Errors
 /// Returns an error if compression, encryption, or key wrapping fails.
+#[cfg(test)]
 pub fn seal_content(
     plaintext: &[u8],
     public_key: &PublicKey,
     content_id: &str,
 ) -> Result<SealedContent> {
-    let content_key = generate_file_key();
-
-    // Compress; keep the raw bytes if zstd doesn't actually shrink them.
-    let compressed = zstd::encode_all(plaintext, ZSTD_LEVEL)
-        .map_err(|err| anyhow!("compression failed: {err}"))?;
-    let (codec, payload): (u8, &[u8]) = if compressed.len() < plaintext.len() {
-        (CODEC_ZSTD, &compressed)
-    } else {
-        (CODEC_RAW, plaintext)
-    };
-
-    let cipher = cipher_for(content_key.as_ref())?;
-    let nonce = random_nonce()?;
-    let aad = content_aad(content_id, codec);
-    let ciphertext = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: payload,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| anyhow!("content encryption failed"))?;
-
-    let mut blob = Vec::with_capacity(BLOB_HEADER_LEN + NONCE_LEN + ciphertext.len());
-    blob.push(BLOB_VERSION);
-    blob.push(codec);
-    blob.extend_from_slice(nonce.as_slice());
-    blob.extend_from_slice(&ciphertext);
-
-    let (wrapped_key, ephemeral_public_key) =
-        encrypt(&content_key, public_key, &content_key_aad(content_id))?;
+    let mut sealer = Sealer::new(Vec::new(), public_key, content_id)?;
+    sealer.write_all(plaintext)?;
+    let (blob, key) = sealer.finish()?;
 
     Ok(SealedContent {
         blob,
-        wrapped_key,
-        ephemeral_public_key,
+        wrapped_key: key.wrapped,
+        ephemeral_public_key: key.ephemeral_public_key,
     })
 }
 
-/// Decrypt and decompress a blob produced by [`seal_content`], given the
-/// already-unwrapped content key (see [`decrypt`]) and the blob's `content_id`.
+/// Decrypt and decompress a blob that is at hand, given the already-unwrapped
+/// content key (see [`decrypt`]) and the blob's `content_id`: what an
+/// [`Opener`](crate::utils::sealing::Opener) does for a blob that comes as a stream.
 ///
 /// # Errors
 /// Returns an error if the blob is malformed or authentication/decompression fails.
+#[cfg(test)]
 pub fn open_content(
     blob: &[u8],
     content_id: &str,
     content_key: &[u8; 32],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let version = *blob.first().ok_or_else(|| anyhow!("blob too short"))?;
-    if version != BLOB_VERSION {
-        return Err(anyhow!("unsupported blob version {version}"));
-    }
-    let codec = *blob.get(1).ok_or_else(|| anyhow!("blob too short"))?;
-
-    let nonce_bytes = blob
-        .get(BLOB_HEADER_LEN..BLOB_HEADER_LEN + NONCE_LEN)
-        .ok_or_else(|| anyhow!("blob missing nonce"))?;
-    let ciphertext = blob
-        .get(BLOB_HEADER_LEN + NONCE_LEN..)
-        .ok_or_else(|| anyhow!("blob missing ciphertext"))?;
-
-    let cipher = cipher_for(content_key)?;
-    let nonce = nonce_from(nonce_bytes)?;
-    let aad = content_aad(content_id, codec);
-    let payload = cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| anyhow!("content decryption failed"))?;
-
-    let plaintext = match codec {
-        CODEC_RAW => payload,
-        CODEC_ZSTD => {
-            zstd::decode_all(&payload[..]).map_err(|err| anyhow!("decompression failed: {err}"))?
-        }
-        other => return Err(anyhow!("unknown codec tag {other}")),
-    };
-
-    Ok(Zeroizing::new(plaintext))
+    let mut opener = Opener::new(Vec::new(), content_id, content_key);
+    opener.write_all(blob)?;
+    opener.finish().map(Zeroizing::new)
 }
 
 #[cfg(test)]
@@ -508,7 +453,8 @@ mod tests {
     /// Values produced by the 0.1.0 dependency set (chacha20poly1305 0.10, hkdf 0.12,
     /// sha2 0.10, x25519-dalek 2, bip39 2, zstd 0.13) for the standard all-"abandon"
     /// test mnemonic. A dependency upgrade must keep deriving the same keypair and
-    /// keep opening these, or existing backups become unreadable.
+    /// keep unwrapping these keys. The blobs are of version 1, which is not read
+    /// any more (catalog format 5).
     mod known_answers {
         pub const PHRASE: &str = "abandon abandon abandon abandon abandon abandon \
                                   abandon abandon abandon abandon abandon about";
@@ -555,20 +501,18 @@ mod tests {
         let naming_key = unseal_naming_key(&hex::decode(ka::SEALED_NAMING_KEY)?, &mnemonic)?;
         assert_eq!(*naming_key, [7u8; 32]);
 
-        for (blob, wrapped_key, ephemeral, codec, plaintext) in [
+        for (blob, wrapped_key, ephemeral, codec) in [
             (
                 ka::ZSTD_BLOB,
                 ka::ZSTD_WRAPPED_KEY,
                 ka::ZSTD_EPHEMERAL,
                 CODEC_ZSTD,
-                b"hello world ".repeat(20),
             ),
             (
                 ka::RAW_BLOB,
                 ka::RAW_WRAPPED_KEY,
                 ka::RAW_EPHEMERAL,
                 CODEC_RAW,
-                b"payload".to_vec(),
             ),
         ] {
             let sealed = SealedContent {
@@ -578,9 +522,21 @@ mod tests {
                     .try_into()
                     .map_err(|_| anyhow!("bad ephemeral key length"))?,
             };
-            assert_eq!(sealed.blob.get(1).copied(), Some(codec));
-            let opened = open_sealed(&sealed, TEST_ID, &mnemonic)?;
-            assert_eq!(opened.as_slice(), plaintext.as_slice());
+            assert_eq!(sealed.blob.get(..2), Some([1, codec].as_slice()));
+            // The key still unwraps. The blob is of version 1, which is not
+            // read any more.
+            let key = decrypt(
+                &sealed.wrapped_key,
+                &sealed.ephemeral_public_key,
+                &mnemonic,
+                &content_key_aad(TEST_ID),
+            )?;
+            assert_eq!(key.len(), 32);
+            let refused = open_sealed(&sealed, TEST_ID, &mnemonic).err();
+            assert!(
+                refused.is_some_and(|err| format!("{err:#}").contains("unsupported blob version")),
+                "{blob}"
+            );
         }
 
         Ok(())
@@ -627,8 +583,12 @@ mod tests {
                 &content_key_aad(TEST_ID),
             )?;
             assert_eq!(hex::encode(content.as_slice()), CONTENT_KEY);
-            let blob = open_content(&hex::decode(BLOB)?, TEST_ID, content.as_slice().try_into()?)?;
-            assert_eq!(blob.as_slice(), b"payload");
+            // The blob is of version 1, which is not read any more.
+            let refused =
+                open_content(&hex::decode(BLOB)?, TEST_ID, content.as_slice().try_into()?).err();
+            assert!(
+                refused.is_some_and(|err| err.to_string().contains("unsupported blob version"))
+            );
             Ok(())
         }
 
@@ -782,7 +742,10 @@ mod tests {
         let mut plaintext = vec![0u8; 4096];
         rand::rng().fill_bytes(&mut plaintext); // random -> won't compress
         let sealed = seal_content(&plaintext, &public_key, TEST_ID)?;
-        assert_eq!(sealed.blob.get(1).copied(), Some(CODEC_RAW));
+        // Compressed all the same: what does not shrink is kept nearly as it
+        // is, with a few bytes around it.
+        assert_eq!(sealed.blob.get(1).copied(), Some(CODEC_ZSTD));
+        assert!(sealed.blob.len() < plaintext.len() + 64);
 
         let opened = open_sealed(&sealed, TEST_ID, &mnemonic)?;
         assert_eq!(opened.as_slice(), plaintext.as_slice());

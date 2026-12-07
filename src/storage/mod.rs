@@ -14,14 +14,23 @@
 
 pub mod local;
 pub mod s3;
+pub mod spool;
 
 #[cfg(test)]
 pub(crate) mod contract;
 
-use crate::utils::hash::BlobDigest;
+use crate::utils::hash::{BlobDigest, BlobDigester};
 use anyhow::{Result, anyhow};
 use local::LocalStore;
-use std::{any::Any, fmt, future::Future, ops::Range, sync::Arc};
+use spool::{Scratch, Spooled};
+use std::{
+    any::Any,
+    fmt,
+    future::Future,
+    io::{self, Write},
+    ops::Range,
+    sync::Arc,
+};
 
 /// The id of a blob: the keyed content id of what is sealed in it, in lowercase
 /// hex.
@@ -114,16 +123,49 @@ pub trait BlobStore: Send + Sync {
         range: Option<Range<u64>>,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
-    /// Read the whole object under `key`, which is `len` bytes long. This is
-    /// how an object is read to compare it with what is known of it: one of
-    /// another length is not read into memory to find out that it is not it,
-    /// and what is read is the object from its first byte to its end.
+    /// Store the blob `blob` under `key`, as [`BlobStore::put`] stores bytes:
+    /// a blob that is in a file is read from there a part at a time, so it
+    /// takes no more memory than a part of it.
+    ///
+    /// # Errors
+    /// Returns an error if the object cannot be stored.
+    fn put_spooled(
+        &self,
+        key: &ObjectKey,
+        blob: &Spooled,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Read the whole object under `key`, which is `len` bytes long, into
+    /// `sink`: its bytes in their order, a part at a time, and nothing after
+    /// them. This is how an object is read to compare it with what is known
+    /// of it, or to open it: one of another length is not read to find out
+    /// that it is not it, and what is read is the object from its first byte
+    /// to its end. Gives the sink back when all of the object is in it.
+    ///
+    /// The sink may have taken the beginning of the object when this fails:
+    /// what is in it counts only when this succeeds.
     ///
     /// # Errors
     /// Returns an error if there is no object under `key` or if it cannot all
-    /// be read, and [`OtherLength`] if the object is not `len` bytes long (when
-    /// it is opened, or by the time it was read).
-    fn get_whole(&self, key: &ObjectKey, len: u64) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// be read, [`OtherLength`] if the object is not `len` bytes long (when
+    /// it is opened, or by the time it was read), and [`SinkFailed`] if the
+    /// sink did not take what was read: that says nothing about the object.
+    fn get_whole_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> impl Future<Output = Result<W>> + Send;
+
+    /// [`BlobStore::get_whole_into`] for an object that is short enough to be
+    /// held: its bytes. Not having the room for them is a [`SinkFailed`].
+    ///
+    /// # Errors
+    /// Returns the errors of [`BlobStore::get_whole_into`].
+    fn get_whole(&self, key: &ObjectKey, len: u64) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        let read = self.get_whole_into(key, len, Gathered::default());
+        async move { Ok(read.await?.0) }
+    }
 
     /// What is known of the object under `key` without reading it, or `None`
     /// when there is none.
@@ -150,6 +192,25 @@ pub trait BlobStore: Send + Sync {
     fn delete(&self, key: &ObjectKey) -> impl Future<Output = Result<()>> + Send;
 }
 
+/// Takes what is written, asking for the room for it first: no room is an
+/// error of the write, not the end of the process.
+#[derive(Default)]
+struct Gathered(Vec<u8>);
+
+impl Write for Gathered {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .try_reserve(bytes.len())
+            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Put the blob of `id` in place at `store`. When this succeeds, `sealed` is
 /// what the store holds under the id: it is the one way a run and a repair
 /// write a blob, and what they record a copy on.
@@ -161,11 +222,30 @@ pub trait BlobStore: Send + Sync {
 ///
 /// # Errors
 /// Returns an error if the blob cannot be stored.
-pub async fn store_blob<S: BlobStore>(store: &S, id: &BlobId, sealed: &[u8]) -> Result<()> {
-    store.put(&ObjectKey::Blob(id.clone()), sealed).await
+pub async fn store_blob<S: BlobStore>(store: &S, id: &BlobId, sealed: &Spooled) -> Result<()> {
+    store
+        .put_spooled(&ObjectKey::Blob(id.clone()), sealed)
+        .await
 }
 
-/// The error of [`BlobStore::get_whole`] for an object that is there and is
+/// The error of [`BlobStore::get_whole_into`] when the sink did not take what
+/// was read: the object was not the trouble.
+#[derive(Debug)]
+pub struct SinkFailed(pub io::Error);
+
+impl fmt::Display for SinkFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "what was read could not be taken: {}", self.0)
+    }
+}
+
+impl std::error::Error for SinkFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// The error of [`BlobStore::get_whole_into`] for an object that is there and is
 /// not as long as was asked: it was read, or looked at, and is not the object
 /// that was asked for. Any other error says that the object could not be read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,9 +263,9 @@ impl fmt::Display for OtherLength {
 impl std::error::Error for OtherLength {}
 
 /// What reading the copy of a blob at a destination gave.
-pub enum BlobCopy {
+pub enum BlobCopy<B> {
     /// The blob with the digest on record.
-    Blob(Vec<u8>),
+    Blob(B),
     /// Something that is not that blob: another length, or other bytes.
     Damaged,
     /// No copy: there is no object where it would be.
@@ -197,47 +277,87 @@ pub enum BlobCopy {
 
 /// Read the copy of the blob of `id` at `store` and compare it with `digest`,
 /// the digest on record of the blob. It is the one way a run and a repair
-/// read a blob that they pass on or count as the blob: nothing but the whole
-/// object with those bytes is one.
+/// read a blob that they pass on: nothing but the whole object with those
+/// bytes is one. The blob is spooled in `scratch` while it is read, so it
+/// takes no more memory than a short one, and it is handed out only when all
+/// of it was compared.
 ///
 /// What is read is bounded by the length of the blob (a backend may ask for
 /// a byte past it, to see that the object ends there), and the bytes are
 /// hashed off the threads that wait for I/O.
 ///
 /// # Errors
-/// Returns an error if the comparison could not be run. That the copy cannot
-/// be read is an answer ([`BlobCopy::Unread`]), not an error.
+/// Returns an error if the comparison could not be run, or if the blob could
+/// not be spooled. That the copy cannot be read is an answer
+/// ([`BlobCopy::Unread`]), not an error.
 pub async fn read_blob<S: BlobStore>(
     store: &S,
     id: &BlobId,
     digest: BlobDigest,
-) -> Result<BlobCopy> {
-    let key = ObjectKey::Blob(id.clone());
-    let bytes = match store.get_whole(&key, digest.len).await {
-        Ok(bytes) => bytes,
-        Err(err) if err.downcast_ref::<OtherLength>().is_some() => return Ok(BlobCopy::Damaged),
-        Err(err) => {
-            // The error of a read does not tell an object that is not there
-            // from one that cannot be reached; a look at it does. A copy that
-            // went away since it was last looked at is gone, and one that is
-            // there with another length is not the blob, read or not. Only
-            // what may still be the blob is unread.
-            return Ok(match store.head(&key).await {
-                Ok(None) => BlobCopy::Gone,
-                Ok(Some(meta)) if meta.size != digest.len => BlobCopy::Damaged,
-                Ok(Some(_)) | Err(_) => BlobCopy::Unread(err),
-            });
+    scratch: &Scratch,
+) -> Result<BlobCopy<Spooled>> {
+    Ok(match fetch(store, id, digest.len, scratch.spool()).await? {
+        BlobCopy::Blob(spool) => {
+            let blob = spool.finish();
+            if blob.digest() == digest {
+                BlobCopy::Blob(blob)
+            } else {
+                BlobCopy::Damaged
+            }
         }
+        BlobCopy::Damaged => BlobCopy::Damaged,
+        BlobCopy::Gone => BlobCopy::Gone,
+        BlobCopy::Unread(err) => BlobCopy::Unread(err),
+    })
+}
+
+/// [`read_blob`] without the blob: whether the copy at `store` is the blob
+/// with the digest on record. Nothing is kept of what is read.
+///
+/// # Errors
+/// Returns an error if the comparison could not be run.
+pub async fn check_blob<S: BlobStore>(
+    store: &S,
+    id: &BlobId,
+    digest: BlobDigest,
+) -> Result<BlobCopy<()>> {
+    Ok(
+        match fetch(store, id, digest.len, BlobDigester::default()).await? {
+            BlobCopy::Blob(digester) if digester.digest() == digest => BlobCopy::Blob(()),
+            BlobCopy::Blob(_) | BlobCopy::Damaged => BlobCopy::Damaged,
+            BlobCopy::Gone => BlobCopy::Gone,
+            BlobCopy::Unread(err) => BlobCopy::Unread(err),
+        },
+    )
+}
+
+/// Read the copy of the blob of `id` at `store`, which is `len` bytes long,
+/// into `sink`: what it is when it cannot be read, and the sink when it was.
+async fn fetch<S: BlobStore, W: Write + Send + 'static>(
+    store: &S,
+    id: &BlobId,
+    len: u64,
+    sink: W,
+) -> Result<BlobCopy<W>> {
+    let key = ObjectKey::Blob(id.clone());
+    let err = match store.get_whole_into(&key, len, sink).await {
+        Ok(sink) => return Ok(BlobCopy::Blob(sink)),
+        Err(err) if err.downcast_ref::<OtherLength>().is_some() => return Ok(BlobCopy::Damaged),
+        // Not about the copy: it was not compared.
+        Err(err) if err.downcast_ref::<SinkFailed>().is_some() => return Err(err),
+        Err(err) => err,
     };
 
-    Ok(tokio::task::spawn_blocking(move || {
-        if digest.is_of(&bytes) {
-            BlobCopy::Blob(bytes)
-        } else {
-            BlobCopy::Damaged
-        }
+    // The error of a read does not tell an object that is not there from one
+    // that cannot be reached; a look at it does. A copy that went away since
+    // it was last looked at is gone, and one that is there with another
+    // length is not the blob, read or not. Only what may still be the blob is
+    // unread.
+    Ok(match store.head(&key).await {
+        Ok(None) => BlobCopy::Gone,
+        Ok(Some(meta)) if meta.size != len => BlobCopy::Damaged,
+        Ok(Some(_)) | Err(_) => BlobCopy::Unread(err),
     })
-    .await?)
 }
 
 /// What kind of place a destination is.
@@ -322,9 +442,20 @@ impl BlobStore for Store {
         }
     }
 
-    async fn get_whole(&self, key: &ObjectKey, len: u64) -> Result<Vec<u8>> {
+    async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         match self {
-            Self::Local(store) => store.get_whole(key, len).await,
+            Self::Local(store) => store.put_spooled(key, blob).await,
+        }
+    }
+
+    async fn get_whole_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> Result<W> {
+        match self {
+            Self::Local(store) => store.get_whole_into(key, len, sink).await,
         }
     }
 
@@ -368,12 +499,25 @@ mod tests {
         let path = dir.path().join("ab").join("cd").join("abcd0001");
         let blob = b"the sealed blob".to_vec();
         let digest = BlobDigest::of(&blob);
-        let read = || read_blob(&store, &id, digest);
+        let scratch = Scratch::new(dir.path().join("scratch"));
+        let read = || read_blob(&store, &id, digest, &scratch);
 
         assert!(matches!(read().await?, BlobCopy::Gone));
+        assert!(matches!(
+            check_blob(&store, &id, digest).await?,
+            BlobCopy::Gone
+        ));
 
         store.put(&key, &blob).await?;
-        assert!(matches!(read().await?, BlobCopy::Blob(bytes) if bytes == blob));
+        let BlobCopy::Blob(read_back) = read().await? else {
+            return Err(anyhow!("the blob was not read as the blob"));
+        };
+        assert_eq!(read_back.digest(), digest);
+        assert_eq!(read_back.in_memory(), Some(blob.as_slice()));
+        assert!(matches!(
+            check_blob(&store, &id, digest).await?,
+            BlobCopy::Blob(())
+        ));
 
         let mut other = blob.clone();
         if let Some(last) = other.last_mut() {
@@ -385,6 +529,10 @@ mod tests {
         for damaged in [other.as_slice(), longer.as_slice(), beginning, b""] {
             store.put(&key, damaged).await?;
             assert!(matches!(read().await?, BlobCopy::Damaged), "{damaged:?}");
+            assert!(
+                matches!(check_blob(&store, &id, digest).await?, BlobCopy::Damaged),
+                "{damaged:?}"
+            );
         }
 
         // What is not a regular file is no object: there is none.
@@ -409,6 +557,38 @@ mod tests {
                 );
             }
         }
+
+        Ok(())
+    }
+
+    /// A copy that could not be kept while it was read was not compared: that
+    /// is an error of the comparison, and says nothing about the copy.
+    #[tokio::test]
+    async fn a_copy_that_cannot_be_kept_is_not_judged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = LocalStore::new(dir.path().join("store"));
+        let id = BlobId::new("abcd0001")?;
+        let blob = vec![7; 10_000];
+        let digest = BlobDigest::of(&blob);
+        store.put(&ObjectKey::Blob(id.clone()), &blob).await?;
+
+        // No file can be made here, and the blob is too long for memory.
+        let nowhere = Scratch::new(dir.path().join("missing")).keeping_in_memory(100);
+        let Err(err) = read_blob(&store, &id, digest, &nowhere).await else {
+            return Err(anyhow!("a blob that was not kept was judged"));
+        };
+        assert!(
+            format!("{err:#}").contains("temporary directory"),
+            "{err:#}"
+        );
+        assert!(!format!("{err:#}").contains("cannot read"), "{err:#}");
+
+        // The copy is what it was: with room to keep it, it is the blob.
+        let scratch = Scratch::new(dir.path()).keeping_in_memory(100);
+        assert!(matches!(
+            read_blob(&store, &id, digest, &scratch).await?,
+            BlobCopy::Blob(read) if read.digest() == digest && read.in_memory().is_none()
+        ));
 
         Ok(())
     }
@@ -599,6 +779,44 @@ mod tests {
         assert!(published_alone > 0);
 
         Ok(())
+    }
+
+    /// A blob that is copied from a file gets into place under the guard as
+    /// well: the copy and the step that publishes it have a share of their
+    /// own, also when nobody waits for them any more.
+    #[test]
+    fn a_blob_from_a_file_is_published_under_the_guard() -> Result<()> {
+        stepping_runtime()?.block_on(async {
+            let (dir, store, guard, seen) = watched_store()?;
+            let key = ObjectKey::Blob(BlobId::new("abcd0001")?);
+            let path = dir.path().join("ab").join("cd").join("abcd0001");
+            let scratch = dir.path().join("scratch");
+            std::fs::create_dir(&scratch)?;
+            let mut spool = Scratch::new(&scratch).keeping_in_memory(0).spool();
+            spool.write_all(&vec![7; 100_000])?;
+            let blob = spool.finish();
+
+            let mut stepper = Stepper::hold().await?;
+            let write = tokio::spawn({
+                let (store, key) = (store.clone(), key.clone());
+                async move { store.put_spooled(&key, &blob).await }
+            });
+            stepper.let_tasks_run().await;
+            // Whoever asked for it goes away, and so does every other share.
+            write.abort();
+            let _ = write.await;
+            drop(store);
+            drop(guard);
+            assert!(!path.exists());
+            assert_eq!(what_it_saw(&seen)?, None);
+
+            // What was begun goes through, and the guard goes when it is done.
+            stepper.step().await?;
+            assert_eq!(std::fs::read(&path)?, vec![7; 100_000]);
+            assert_eq!(what_it_saw(&seen)?, Some(true));
+
+            Ok(())
+        })
     }
 
     /// A directory has a store, and what has no backend yet has none.

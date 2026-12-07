@@ -2,12 +2,18 @@ use crate::{
     db::sqlite::{
         CopyState, Destination, DestinationSeal, ScanRecord, ScannedFile, SealedKey, SqliteCatalog,
     },
-    engine::lock::CatalogLock,
-    storage::{BlobCopy, BlobId, Store, read_blob, store_blob},
+    engine::{
+        lock::CatalogLock,
+        seal::{Sealed, Sealing, Source},
+    },
+    storage::{
+        BlobCopy, BlobId, Store, read_blob,
+        spool::{Scratch, Spooled},
+        store_blob,
+    },
     utils::{
-        crypto::{SealedContent, seal_content},
         format::escaped_path,
-        hash::{BlobDigest, blake3_keyed, blake3_keyed_bytes},
+        hash::{BlobDigest, blake3_keyed},
     },
 };
 use anyhow::{Result, anyhow};
@@ -92,6 +98,9 @@ pub struct RunBackupRequest {
     pub config_dir: PathBuf,
     pub ignore_rules: IgnoreRules,
     pub dry_run: bool,
+    /// Where a blob that is too long for memory is kept while it is stored:
+    /// the configuration directory when there is none.
+    pub temp_dir: Option<PathBuf>,
     pub progress: Option<ProgressCallback>,
     pub naming_key: NamingKey,
     /// The backup's lock, taken by the caller before anything else is done for
@@ -332,6 +341,16 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
 
     let catalog = SqliteCatalog::open(&db_file)?;
 
+    // Blobs that are too long for memory are kept in the temporary directory
+    // while they are on their way. One that cannot be used is told before
+    // anything is changed.
+    let temp_dir = request.temp_dir.as_ref().unwrap_or(&request.config_dir);
+    let scratch = if request.dry_run {
+        Scratch::new(temp_dir)
+    } else {
+        Scratch::ready(std::path::absolute(temp_dir)?)?
+    };
+
     // Start a new log only once there is a backup to run: a run that is refused
     // keeps the log of the last one.
     write(&skipped_files_log, "").await?;
@@ -385,6 +404,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
             catalog: &catalog,
             public_key,
             naming_key: &request.naming_key,
+            scratch: &scratch,
             files: &scan_results.files,
             version: backup_version,
             scan_skipped: skipped_entries,
@@ -454,6 +474,7 @@ struct UploadCtx<'a> {
     catalog: &'a SqliteCatalog,
     public_key: PublicKey,
     naming_key: &'a NamingKey,
+    scratch: &'a Scratch,
     files: &'a [ScannedFile],
     version: i64,
     scan_skipped: usize,
@@ -872,6 +893,7 @@ async fn run_uploads(
         catalog,
         public_key,
         naming_key,
+        scratch,
         skipped_files_log,
         stop,
         lock,
@@ -894,8 +916,11 @@ async fn run_uploads(
             lock: lock.clone(),
             recording: recording.clone(),
             targets: targets.clone(),
-            public_key,
-            naming_key: naming_key.clone(),
+            sealing: Sealing {
+                public_key,
+                naming_key: naming_key.clone(),
+                scratch: scratch.clone(),
+            },
             skipped_files_log: skipped_files_log.to_path_buf(),
             failures: failures.clone(),
         };
@@ -949,8 +974,7 @@ struct Supplier {
     lock: LockShare,
     recording: Recording,
     targets: Arc<Vec<Target>>,
-    public_key: PublicKey,
-    naming_key: NamingKey,
+    sealing: Sealing,
     skipped_files_log: PathBuf,
     failures: Failures,
 }
@@ -1003,13 +1027,13 @@ impl Supplier {
             Supply::Seal | Supply::Reseal => {
                 let (sealed, skipped) = self.seal_source(hash, &paths).await?;
                 supplied.skipped = skipped;
-                let Some((sealed, digest)) = sealed else {
+                let Some(sealed) = sealed else {
                     return Ok(supplied);
                 };
                 let key = FreshKey {
-                    wrapped: sealed.wrapped_key,
-                    eph: sealed.ephemeral_public_key,
-                    digest,
+                    wrapped: sealed.key.wrapped,
+                    eph: sealed.key.ephemeral_public_key,
+                    digest: sealed.blob.digest(),
                 };
                 (sealed.blob, Some(key))
             }
@@ -1081,7 +1105,7 @@ impl Supplier {
         &self,
         id: &BlobId,
         holders: &[usize],
-    ) -> Result<std::result::Result<Vec<u8>, String>> {
+    ) -> Result<std::result::Result<Spooled, String>> {
         let Some(digest) = self.digest_of(id).await? else {
             return Ok(Err(format!(
                 "cannot copy {id}: the catalog has no digest to check a copy of it against"
@@ -1090,7 +1114,8 @@ impl Supplier {
         let mut reason = format!("no destination holds {id}");
         for holder in holders {
             let holder = target_at(&self.targets, *holder)?;
-            reason = match read_blob(&holder.store, id, digest).await? {
+            let scratch = &self.sealing.scratch;
+            reason = match read_blob(&holder.store, id, digest, scratch).await? {
                 BlobCopy::Blob(blob) => return Ok(Ok(blob)),
                 BlobCopy::Damaged => format!(
                     "the copy of {id} at {} is damaged and was not copied. Run `verify \
@@ -1122,75 +1147,34 @@ impl Supplier {
     }
 
     /// Seal the content from the first of its source files that still has it:
-    /// compressed and encrypted under a fresh key. Also returns the files that
-    /// were tried and no longer have it (unreadable, or changed since the scan);
-    /// the skipped-files log says why for each. No blob means that none has it.
+    /// compressed and encrypted under a fresh key, as the file is read. Also
+    /// returns the files that were tried and no longer have it (unreadable, or
+    /// changed since the scan); the skipped-files log says why for each. No
+    /// blob means that none has it.
     async fn seal_source(
         &self,
         hash: &str,
         paths: &[PathBuf],
-    ) -> Result<(Option<(SealedContent, BlobDigest)>, Vec<PathBuf>)> {
+    ) -> Result<(Option<Sealed>, Vec<PathBuf>)> {
         let mut skipped = Vec::new();
         for path in paths {
-            let Some(bytes) = self.read_as_scanned(hash, path).await? else {
-                skipped.push(path.clone());
-                continue;
+            let (sealing, source, id) = (self.sealing.clone(), path.clone(), hash.to_string());
+            let seal = move || sealing.seal_file(&source, &id);
+            // A path that has become a symlink since the scan is not read
+            // through, and what the file has now is compared with the scanned
+            // id while it is sealed (changed-during-backup).
+            let why = match tokio::task::spawn_blocking(seal).await?? {
+                Source::Sealed(sealed) => return Ok((Some(sealed), skipped)),
+                Source::Changed => {
+                    format!("Changed during backup, skipped: {}", escaped_path(path))
+                }
+                Source::Unread(err) => format!("Read error for {}: {err}", escaped_path(path)),
             };
-
-            let public_key = self.public_key;
-            let seal_id = hash.to_string();
-            let sealed = tokio::task::spawn_blocking(move || {
-                let sealed = seal_content(&bytes, &public_key, &seal_id)?;
-                let digest = BlobDigest::of(&sealed.blob);
-                anyhow::Ok((sealed, digest))
-            })
-            .await??;
-            return Ok((Some(sealed), skipped));
+            log_skipped_entry(&self.skipped_files_log, &why).await?;
+            skipped.push(path.clone());
         }
 
         Ok((None, skipped))
-    }
-
-    /// Read a source file and check that it still has the content that was
-    /// scanned. `Ok(None)` means the file is skipped (unreadable, or changed
-    /// since the scan); the skipped-files log says why.
-    async fn read_as_scanned(&self, hash: &str, path: &Path) -> Result<Option<Vec<u8>>> {
-        let skipped_files_log = &self.skipped_files_log;
-
-        // Same check as before hashing: never read through a path that has become
-        // a symlink since the scan.
-        if !is_regular_file(path).await {
-            log_skipped_entry(
-                skipped_files_log,
-                &format!("Changed during backup, skipped: {}", escaped_path(path)),
-            )
-            .await?;
-            return Ok(None);
-        }
-
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                log_skipped_entry(
-                    skipped_files_log,
-                    &format!("Read error for {}: {err}", escaped_path(path)),
-                )
-                .await?;
-                return Ok(None);
-            }
-        };
-
-        // Verify the bytes still match the scanned id (changed-during-backup).
-        if blake3_keyed_bytes(&bytes, &self.naming_key) != hash {
-            log_skipped_entry(
-                skipped_files_log,
-                &format!("Changed during backup, skipped: {}", escaped_path(path)),
-            )
-            .await?;
-            return Ok(None);
-        }
-
-        Ok(Some(bytes))
     }
 }
 
@@ -1759,8 +1743,11 @@ mod tests {
     use crate::{
         db::sqlite::{RestoreEntry, SqliteCatalog},
         engine::testing::{Blobs, TempRoot},
-        utils::crypto::{
-            content_key_aad, content_keypair, decrypt, generate_naming_key, seal_naming_key,
+        utils::{
+            crypto::{
+                content_key_aad, content_keypair, decrypt, generate_naming_key, seal_naming_key,
+            },
+            hash::blake3_keyed_bytes,
         },
     };
     use anyhow::Context;
@@ -1922,6 +1909,7 @@ mod tests {
             config_dir: config_dir.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            temp_dir: None,
             lock: CatalogLock::try_acquire(config_dir, name)?,
             progress: None,
             naming_key: naming_key.clone(),
@@ -2470,6 +2458,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key: naming_key.clone(),
@@ -2505,6 +2494,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key,
@@ -2555,6 +2545,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key,
@@ -2648,6 +2639,7 @@ mod tests {
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
+                temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress,
                 naming_key: self.naming_key.clone(),
@@ -2845,6 +2837,7 @@ mod tests {
             config_dir: backup.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            temp_dir: None,
             progress: Some(progress),
             naming_key: backup.naming_key.clone(),
             lock: lock()?,
@@ -2886,6 +2879,7 @@ mod tests {
             config_dir: backup.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            temp_dir: None,
             progress: None,
             naming_key: backup.naming_key.clone(),
             lock: CatalogLock::try_acquire(&backup.cfg, "other")?,
@@ -3064,6 +3058,106 @@ mod tests {
                 .restores_from(&second_dest, b"only in version 1")
                 .await?
         );
+
+        Ok(())
+    }
+
+    /// A file that memory has no room for is backed up all the same: it is
+    /// sealed as it is read. Checked in a process of its own that may not
+    /// have as much memory as the file is long. (The test runs itself there,
+    /// and is that process when it is told so.)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_that_memory_has_no_room_for_is_backed_up() -> Result<()> {
+        const LIMITED: &str = "BACKUP_TEST_LIMITED_MEMORY";
+        const GIB: u64 = 1 << 30;
+
+        if std::env::var_os(LIMITED).is_some() {
+            let backup = FileBackup::new()?;
+            // Two GiB that take no room on the disk.
+            let large = backup.src.join("large");
+            fs::File::create(&large)?.set_len(2 * GIB)?;
+
+            let result = backup.run().await?;
+            assert_eq!(result.skipped_entries, 0);
+            assert_eq!(result.stored_blobs, 3);
+            assert_eq!(backup.sealed(result.version)?, vec![true]);
+            let id = backup
+                .catalog()?
+                .restore_entries(result.version)?
+                .into_iter()
+                .find(|entry| entry.path == large)
+                .map(|entry| entry.hash)
+                .ok_or_else(|| anyhow!("the large file is not in the version"))?;
+            assert!(Blobs::new(&backup.dest).exists(&id).await?);
+            return Ok(());
+        }
+
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            // One GiB of address space, in KiB.
+            .arg(r#"ulimit -v 1048576 && exec "$0" "$@""#)
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "engine::run::tests::a_file_that_memory_has_no_room_for_is_backed_up",
+                "--nocapture",
+            ])
+            .env(LIMITED, "1")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The process did run the backup.
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+
+        Ok(())
+    }
+
+    /// A run keeps the blobs that are too long for memory in the temporary
+    /// directory it is given. One that cannot be used fails the run before a
+    /// version is made, whether or not a blob would have gone there.
+    #[tokio::test]
+    async fn a_run_keeps_long_blobs_in_its_temporary_directory() -> Result<()> {
+        use crate::storage::spool::SPOOL_MEMORY;
+        use rand::Rng;
+
+        let backup = FileBackup::new()?;
+        let mut long = vec![0_u8; SPOOL_MEMORY + 1000];
+        rand::rng().fill_bytes(&mut long);
+        fs::write(backup.src.join("long"), &long)?;
+
+        // What the last run skipped is kept by a run that is refused.
+        let skipped = backup.cfg.join("t-skipped_files.log");
+        fs::write(&skipped, b"skipped by the last run\n")?;
+        let missing = backup.tmp.path().join("missing");
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(missing.clone());
+        let Err(err) = run(request).await else {
+            return Err(anyhow!("a run went on without its temporary directory"));
+        };
+        let message = format!("{err:#}");
+        assert!(message.contains("temporary directory"), "{message}");
+        assert!(
+            message.contains(&missing.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(backup.catalog()?.latest_version()?, None);
+        assert_eq!(fs::read(&skipped)?, b"skipped by the last run\n");
+
+        let temp = backup.tmp.path().join("temp");
+        fs::create_dir(&temp)?;
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(temp.clone());
+        let result = run(request).await?;
+        assert_eq!(result.stored_blobs, 3);
+        assert_eq!(backup.sealed(result.version)?, vec![true]);
+        // Nothing is left of what was kept there.
+        assert_eq!(fs::read_dir(&temp)?.count(), 0);
 
         Ok(())
     }

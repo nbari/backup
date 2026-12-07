@@ -3,6 +3,7 @@ pub mod edit;
 pub mod lock;
 pub mod restore;
 pub mod run;
+pub(crate) mod seal;
 pub mod show;
 #[cfg(test)]
 pub(crate) mod testing;

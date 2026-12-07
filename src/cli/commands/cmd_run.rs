@@ -37,6 +37,13 @@ pub fn command() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("temp-dir")
+                .long("temp-dir")
+                .value_name("DIR")
+                .help("Where a blob that is too long for memory (over 4 MiB) is kept while it is stored [default: the configuration directory]")
+                .value_parser(clap::value_parser!(std::path::PathBuf)),
+        )
+        .arg(
             Arg::new("wait")
                 .long("wait")
                 .help("Wait for another command that is changing this backup, instead of failing")
@@ -64,6 +71,17 @@ mod tests {
         assert_eq!(matches.get_one::<bool>("no-ignore").copied(), Some(false));
         assert_eq!(matches.get_one::<bool>("dry-run").copied(), Some(false));
         assert!(!matches.get_flag("wait"));
+        assert_eq!(matches.get_one::<std::path::PathBuf>("temp-dir"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_arguments_temp_dir() -> Result<()> {
+        let matches = matches_for(&["run", "test", "--temp-dir", "/mnt/nfs/tmp"])?;
+        assert_eq!(
+            matches.get_one::<std::path::PathBuf>("temp-dir"),
+            Some(&std::path::PathBuf::from("/mnt/nfs/tmp"))
+        );
         Ok(())
     }
 

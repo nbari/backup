@@ -267,6 +267,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         gitignore,
         no_ignore,
         dry_run,
+        temp_dir,
         wait,
     } = action
     {
@@ -296,6 +297,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             config_dir: globals.home,
             ignore_rules,
             dry_run,
+            temp_dir,
             progress: progress_callback,
             naming_key,
             lock,
@@ -374,6 +376,7 @@ mod tests {
             gitignore: false,
             no_ignore: false,
             dry_run: false,
+            temp_dir: None,
             wait,
         }
     }
