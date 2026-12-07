@@ -380,7 +380,11 @@ commit is synced to disk before it returns (`synchronous = FULL`, with
 `fullfsync` for macOS): a blob is
 overwritten only after the loss of its copy is committed, and counts only by
 the commit that records it. The store syncs a blob's file before the rename
-that puts it in place, but not yet the directory entry (#48). `verified` means found in place; checking the bytes needs a recorded
+that puts it in place, and then the directory it is in, and once the name of
+each directory that leads to it from the root (and of what had to be made above
+the root): a copy is recorded only after `put` returns, so a record does not
+outlast its blob in a power failure. A filesystem that has no sync for a
+directory is taken at its word. `verified` means found in place; checking the bytes needs a recorded
 ciphertext hash (#38). A filesystem destination is its absolute path; nothing
 ties the record to the disk mounted there (a store identifier would). `run` backfills the current snapshot only; a file that only
 earlier versions have is not copied to a destination added later.

@@ -86,7 +86,9 @@ record, because the next run goes by them.
 The engine reaches a destination only through the `BlobStore` trait and typed
 `ObjectKey`s (`src/storage/mod.rs`); it never builds a path or an object name,
 and a destination string is classified in one place
-(`DestinationKind::of_target`). A blob is written only through `store_blob`. A
+(`DestinationKind::of_target`). A blob is written only through `store_blob`, and a `put` returns when the
+object is on disk with its name (the filesystem backend syncs the file, its
+directory and the directories that lead to it). A
 backend passes the contract tests in `src/storage/contract.rs`; `head` and
 `list_blobs` fail when they cannot tell, they never answer "absent" or give a
 part.

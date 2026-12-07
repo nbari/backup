@@ -4,7 +4,9 @@
 //! (keyed) content id and laid out in a sharded tree (`ab/cd/<id>`) to keep
 //! directories small; the sealed catalog of a version is `catalog/<version>`
 //! and the pointer to the newest one is `head`. Writes are atomic (temp file +
-//! rename) and **replace** an object that is there: the caller (the engine)
+//! rename), on disk when `put` returns (the file, its name and the directories
+//! that lead to it from the root are synced) and **replace** an object that is
+//! there: the caller (the engine)
 //! holds the bytes that match the key it is recording, so an earlier orphan blob
 //! (e.g. from an interrupted run) must be replaced, not kept. Dedup happens a
 //! layer up (the engine skips content already recorded in the catalog), so `put`
@@ -23,12 +25,12 @@ use super::{BlobId, BlobStore, ObjectKey, ObjectMeta};
 use anyhow::{Result, anyhow};
 use std::{
     any::Any,
-    collections::BTreeSet,
-    io::{ErrorKind, Read, Seek, SeekFrom},
+    collections::{BTreeSet, HashSet},
+    io::{self, ErrorKind, Read, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -53,6 +55,22 @@ pub struct LocalStore {
     /// Kept alive until every object this store has begun to publish or to
     /// remove is dealt with (see [`LocalStore::holding`]).
     hold: Option<Arc<dyn Any + Send + Sync>>,
+    /// The directories whose names this store has synced to disk, so that it
+    /// is done once for each and not for every object.
+    names: Arc<Names>,
+}
+
+/// What a store knows of the names of its directories.
+#[derive(Default)]
+struct Names {
+    /// The directories, the root and below, whose names are on disk.
+    synced: Mutex<HashSet<PathBuf>>,
+    /// The directories above the root that this store made, or found missing
+    /// and was about to make, and whose names are not on disk yet. One stays
+    /// here until it is: it exists once it was made, and nothing else says
+    /// then that its name still has to be synced. Held for as long as the way
+    /// to the root is made, which one writer does at a time.
+    made: Mutex<HashSet<PathBuf>>,
 }
 
 impl LocalStore {
@@ -61,6 +79,7 @@ impl LocalStore {
         Self {
             root: root.into(),
             hold: None,
+            names: Arc::default(),
         }
     }
 
@@ -100,7 +119,8 @@ impl BlobStore for LocalStore {
     async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
         let (directory, name) = self.place(key);
         let path = directory.join(&name);
-        fs::create_dir_all(&directory).await?;
+        let (root, made, names) = (self.root.clone(), directory.clone(), self.names.clone());
+        tokio::task::spawn_blocking(move || make_directories(&root, &made, &names)).await??;
 
         // Write to a unique temp file in the same directory, fsync, then atomically
         // rename into place (replacing any existing object) so a reader never sees
@@ -322,9 +342,12 @@ async fn open_without_waiting(path: &Path) -> std::io::Result<fs::File> {
 /// Write `bytes` to `tmp`, fsync, then rename onto `path`. Split out so `put` can
 /// clean up `tmp` if any step fails.
 ///
-/// The rename is what publishes the object. It runs on a thread that owns `hold`
-/// for as long as it takes, so whatever `hold` guards stays held until the object
-/// is in place, also when this future is dropped after the rename was handed over.
+/// The rename is what publishes the object, and the sync of its directory is
+/// what keeps it published through a power failure: a caller records the object
+/// in a catalog whose commits are synced, and a record must not outlast what it
+/// is a record of. Both run on a thread that owns `hold` for as long as they
+/// take, so whatever `hold` guards stays held until the object is in place, also
+/// when this future is dropped after the rename was handed over.
 async fn write_then_rename(
     tmp: &Path,
     path: &Path,
@@ -339,10 +362,125 @@ async fn write_then_rename(
     let (from, to) = (tmp.to_path_buf(), path.to_path_buf());
     tokio::task::spawn_blocking(move || {
         let _hold = hold;
-        std::fs::rename(from, to)
+        std::fs::rename(from, &to)?;
+        sync_directory(parent_of(&to))
     })
     .await??;
     Ok(())
+}
+
+/// Make `directory`, which is `root` or below it, and put on disk the names
+/// that lead to it: of each directory from `root` down, and of whatever had to
+/// be made to get to `root`. A name that `names` has as synced is on disk
+/// already, and a directory that is known costs a look.
+///
+/// A directory that was just made is in its parent only once the parent is
+/// synced; the objects in it would go with it otherwise.
+fn make_directories(root: &Path, directory: &Path, names: &Names) -> Result<()> {
+    let synced = |path: &Path| locked(&names.synced).contains(path);
+
+    // From the directory up to the root. Where one is synced, so is everything
+    // above it.
+    let unnamed: Vec<PathBuf> = directory
+        .ancestors()
+        .take_while(|path| path.starts_with(root) && !synced(path))
+        .map(Path::to_path_buf)
+        .collect();
+    if unnamed.last().is_some_and(|top| top == root) {
+        make_root(root, names)?;
+    }
+
+    // Each writer syncs what it found unnamed itself, before it goes on: two
+    // that make the same directory at once both do.
+    if !unnamed.is_empty() {
+        std::fs::create_dir_all(directory)?;
+    }
+    for path in unnamed.into_iter().rev().filter(|path| path != root) {
+        sync_directory(parent_of(&path))?;
+        locked(&names.synced).insert(path);
+    }
+    Ok(())
+}
+
+/// Make `root` and put its name on disk, with the names of whatever had to be
+/// made to get to it.
+///
+/// One writer at a time: above the root, a directory that is there tells
+/// nothing about its name, so what is found missing, made and synced is one
+/// step, and a writer that finds a directory another one has just made does
+/// not take its name for one that is on disk.
+fn make_root(root: &Path, names: &Names) -> Result<()> {
+    let mut made = locked(&names.made);
+    if locked(&names.synced).contains(root) {
+        return Ok(());
+    }
+
+    let above = made_above(root, &mut made)?;
+    std::fs::create_dir_all(root)?;
+    // From the top down, so that a name is taken off only when those above it
+    // are.
+    for path in above.into_iter().rev() {
+        sync_directory(parent_of(&path))?;
+        made.remove(&path);
+    }
+    sync_directory(parent_of(root))?;
+    locked(&names.synced).insert(root.to_path_buf());
+    Ok(())
+}
+
+/// The directories above `root` whose names are still to be put on disk: those
+/// that are not there yet, and those that were made and not synced since. They
+/// are noted in `made`.
+fn made_above(root: &Path, made: &mut HashSet<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut above = Vec::new();
+    for path in root.ancestors().skip(1) {
+        // The end of a relative path is where it starts from, which is there.
+        let there = path.as_os_str().is_empty() || path.try_exists()?;
+        if there && !made.contains(path) {
+            break;
+        }
+        made.insert(path.to_path_buf());
+        above.push(path.to_path_buf());
+    }
+    Ok(above)
+}
+
+/// What `mutex` guards, also after a thread that held it panicked: a set of
+/// names is as good as it was.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The directory that `path` is an entry of.
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        // The top has no name to sync other than in itself.
+        None => path,
+    }
+}
+
+/// Put the entries of `directory` on disk.
+///
+/// A filesystem that has no such thing for a directory (some network and FUSE
+/// mounts) says so, and that is not a failure of the store: what it keeps of a
+/// name is then its own business.
+fn sync_directory(directory: &Path) -> Result<()> {
+    match std::fs::File::open(directory).and_then(|handle| handle.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(err) if cannot_be_asked_of_a_directory(&err) => Ok(()),
+        Err(err) => Err(anyhow!(
+            "cannot sync the directory {}: {err}",
+            directory.display()
+        )),
+    }
+}
+
+/// Whether `err` is a filesystem saying that a directory cannot be synced, as
+/// opposed to a sync that failed.
+fn cannot_be_asked_of_a_directory(err: &io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
 }
 
 #[cfg(test)]
@@ -373,6 +511,173 @@ mod tests {
             .collect();
         blobs.sort();
         Ok(blobs)
+    }
+
+    /// The directories whose names this store has put on disk, in order, and
+    /// how many it made above its root that still wait for that.
+    fn named(store: &LocalStore) -> (Vec<PathBuf>, usize) {
+        let mut synced: Vec<PathBuf> = locked(&store.names.synced).iter().cloned().collect();
+        synced.sort();
+        (synced, locked(&store.names.made).len())
+    }
+
+    fn set_mode(path: &Path, mode: u32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        Ok(std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(mode),
+        )?)
+    }
+
+    /// Each directory on the way to an object has its name synced: from the
+    /// root down, and what had to be made to get to the root. It is done once
+    /// for a directory, not for every object in it.
+    #[tokio::test]
+    async fn the_names_that_lead_to_an_object_are_put_on_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("new").join("store");
+        let store = LocalStore::new(&root);
+
+        store.put(&blob("abcd0001")?, b"one").await?;
+        let first = vec![root.clone(), root.join("ab"), root.join("ab").join("cd")];
+        assert_eq!(named(&store), (first.clone(), 0));
+
+        // Another object in the same place, one at the root, and one written
+        // through a copy of the store: nothing new to name.
+        store.put(&blob("abcd0002")?, b"two").await?;
+        store.put(&ObjectKey::Head, b"head").await?;
+        store.clone().put(&blob("abcd0003")?, b"three").await?;
+        assert_eq!(named(&store), (first.clone(), 0));
+
+        store.put(&ObjectKey::Catalog(1), b"catalog").await?;
+        let mut second = first;
+        second.push(root.join("catalog"));
+        assert_eq!(named(&store), (second, 0));
+        Ok(())
+    }
+
+    /// An object is stored when its name is on disk: where the directory it is
+    /// in cannot be synced, `put` fails, though the object is in place.
+    #[tokio::test]
+    async fn an_object_whose_name_cannot_be_synced_is_not_stored() -> Result<()> {
+        let (dir, store) = store()?;
+        let shard = dir.path().join("ab").join("cd");
+        std::fs::create_dir_all(&shard)?;
+        // Entries can be made in it, and it cannot be opened.
+        set_mode(&shard, 0o300)?;
+
+        let stored = store.put(&blob("abcd0001")?, b"one").await;
+        set_mode(&shard, 0o700)?;
+
+        let Err(err) = stored else {
+            return Err(anyhow!("stored without its name on disk"));
+        };
+        assert!(
+            format!("{err:#}").contains("cannot sync the directory"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(shard.join("abcd0001"))?, b"one");
+        Ok(())
+    }
+
+    /// A directory that had to be made is synced into the one it is in, also
+    /// above the root: a store whose root was not there is on disk with what
+    /// leads to it. A name that could not be synced is still to be synced the
+    /// next time, when the directory is there and nothing else says so.
+    #[tokio::test]
+    async fn a_directory_that_was_made_is_put_on_disk_too() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let above = dir.path().join("above");
+        std::fs::create_dir(&above)?;
+        // Entries can be made in it, and it cannot be opened.
+        set_mode(&above, 0o300)?;
+        let root = above.join("new").join("store");
+        let store = LocalStore::new(&root);
+
+        let mut stored = Vec::new();
+        for _ in 0..2 {
+            stored.push(store.put(&blob("abcd0001")?, b"one").await);
+            stored.push(store.clone().put(&ObjectKey::Head, b"head").await);
+        }
+        let waiting = named(&store);
+        set_mode(&above, 0o700)?;
+
+        for stored in stored {
+            let Err(err) = stored else {
+                return Err(anyhow!("stored below a name that is not on disk"));
+            };
+            assert!(
+                format!("{err:#}").contains("cannot sync the directory"),
+                "{err:#}"
+            );
+        }
+        assert!(root.is_dir());
+        assert_eq!(waiting, (Vec::new(), 1));
+
+        // What is above the root and was there is not this store's to name.
+        set_mode(dir.path(), 0o300)?;
+        let again = store.put(&blob("abcd0001")?, b"one").await;
+        set_mode(dir.path(), 0o700)?;
+        again?;
+        let synced = vec![root.clone(), root.join("ab"), root.join("ab").join("cd")];
+        assert_eq!(named(&store), (synced, 0));
+        Ok(())
+    }
+
+    /// The root and each directory below it are synced into the one they are
+    /// in: where that one cannot be opened, nothing is stored.
+    #[tokio::test]
+    async fn each_directory_on_the_way_is_synced_into_the_one_above() -> Result<()> {
+        // The root, which is not there, into the directory it is made in.
+        let dir = tempfile::tempdir()?;
+        let above = dir.path().join("above");
+        std::fs::create_dir(&above)?;
+        set_mode(&above, 0o300)?;
+        let new = LocalStore::new(above.join("store"));
+        let stored = new.put(&blob("abcd0001")?, b"one").await;
+        set_mode(&above, 0o700)?;
+        assert!(stored.is_err());
+        assert_eq!(named(&new), (Vec::new(), 0));
+
+        // A shard directory into the root.
+        let (dir, store) = store()?;
+        set_mode(dir.path(), 0o300)?;
+        let stored = store.put(&blob("abcd0001")?, b"one").await;
+        set_mode(dir.path(), 0o700)?;
+        assert!(stored.is_err());
+        assert_eq!(named(&store), (vec![dir.path().to_path_buf()], 0));
+        Ok(())
+    }
+
+    /// A root that is given from where the process is leads up to there and no
+    /// further.
+    #[test]
+    fn a_relative_root_ends_where_it_starts_from() -> Result<()> {
+        let root = Path::new("no-such-directory-of-a-test").join("store");
+        let mut made = HashSet::new();
+
+        let above = made_above(&root, &mut made)?;
+
+        assert_eq!(above, [PathBuf::from("no-such-directory-of-a-test")]);
+        assert_eq!(made.len(), 1);
+        Ok(())
+    }
+
+    /// A filesystem that has no sync for a directory is not a store that fails.
+    #[test]
+    fn a_directory_that_cannot_be_synced_is_told_from_a_sync_that_failed() {
+        for kind in [ErrorKind::InvalidInput, ErrorKind::Unsupported] {
+            assert!(cannot_be_asked_of_a_directory(&io::Error::from(kind)));
+        }
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            assert!(!cannot_be_asked_of_a_directory(&io::Error::from(kind)));
+        }
+        assert!(sync_directory(Path::new("/nowhere/at/all")).is_err());
     }
 
     #[tokio::test]
