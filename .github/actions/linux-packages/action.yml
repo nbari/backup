@@ -74,7 +74,11 @@ runs:
           echo "::error::The .deb has version ${deb_version}, expected ${VERSION}."
           exit 1
         fi
-        dpkg-deb --contents "${debs[0]}" | grep -q '/usr/bin/' || { echo "::error::The .deb installs no binary."; exit 1; }
+        # The listing is taken in full before it is searched: a search that stops at
+        # its first match closes the pipe, and with pipefail the write error of the
+        # listing then fails the check.
+        deb_contents="$(dpkg-deb --contents "${debs[0]}")"
+        grep -q '/usr/bin/' <<<"${deb_contents}" || { echo "::error::The .deb installs no binary."; exit 1; }
         [[ "${rpms[0]}" == *"${VERSION}"* ]] || { echo "::error::The .rpm name lacks version ${VERSION}."; exit 1; }
         # The runner is native for the target, so the packages must carry its architecture.
         deb_arch="$(dpkg-deb --field "${debs[0]}" Architecture)"
