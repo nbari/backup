@@ -3,15 +3,20 @@ use clap::{Arg, ArgAction, Command};
 
 pub fn command() -> Command {
     Command::new("verify")
-        .about("Check that every stored blob still exists in each destination")
+        .about("Check that every stored blob is still in each destination")
         .long_about(
             "Re-check each destination against the catalog: are all content blobs \
-             still present? `run` trusts the catalog when deciding what to upload, so \
-             blobs deleted directly from a destination would otherwise go unnoticed.\n\n\
-             With --repair, missing blobs are restored: copied from a healthy \
-             destination when one still has the blob, or re-sealed from the source \
-             file when it is gone everywhere. Re-sealing reads the original files and \
-             may prompt for the recovery mnemonic.\n\n\
+             still there, with the size they were stored with? `run` trusts the \
+             catalog when deciding what to upload, so blobs deleted or cut short at \
+             a destination would otherwise go unnoticed.\n\n\
+             With --deep, every copy is read and compared with the hash of the \
+             stored blob that the catalog keeps, which also finds a copy whose bytes \
+             changed. The hash is of encrypted data: no mnemonic is needed.\n\n\
+             With --repair, missing and damaged copies are restored: copied from a \
+             destination that still has the blob (the copy is read and compared \
+             first, so a damaged one is never passed on), or re-sealed from the \
+             source file when no good copy is left. Re-sealing reads the original \
+             files and may prompt for the recovery mnemonic.\n\n\
              Only one command changes a backup at a time. If another run, repair or \
              edit is still at work, --repair changes nothing and exits with status \
              75; use --wait to wait for the other one instead. A check without \
@@ -26,7 +31,13 @@ pub fn command() -> Command {
         .arg(
             Arg::new("repair")
                 .long("repair")
-                .help("Restore missing blobs (copy from a healthy destination, else re-seal from source)")
+                .help("Restore missing and damaged blobs (copy from a healthy destination, else re-seal from source)")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("deep")
+                .long("deep")
+                .help("Read every copy and compare its bytes with the catalog, not only its size")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -65,6 +76,20 @@ mod tests {
         let matches =
             command().try_get_matches_from(vec!["verify", "demo", "--repair", "--wait"])?;
         assert!(matches.get_flag("wait"));
+        Ok(())
+    }
+
+    #[test]
+    fn deep_goes_with_a_check_and_with_a_repair() -> anyhow::Result<()> {
+        let matches = command().try_get_matches_from(vec!["verify", "demo"])?;
+        assert!(!matches.get_flag("deep"));
+
+        let matches = command().try_get_matches_from(vec!["verify", "demo", "--deep"])?;
+        assert!(matches.get_flag("deep") && !matches.get_flag("repair"));
+
+        let matches =
+            command().try_get_matches_from(vec!["verify", "demo", "--repair", "--deep"])?;
+        assert!(matches.get_flag("deep") && matches.get_flag("repair"));
         Ok(())
     }
 

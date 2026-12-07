@@ -21,7 +21,7 @@
 //! what a link leads to is part of the store; where names are found in any
 //! case, an object is found under a name spelled otherwise.
 
-use super::{BlobId, BlobStore, ObjectKey, ObjectMeta};
+use super::{BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength};
 use anyhow::{Result, anyhow};
 use std::{
     any::Any,
@@ -181,6 +181,33 @@ impl BlobStore for LocalStore {
         Ok(bytes)
     }
 
+    /// The length is asked of the file that was opened, and one byte more than
+    /// it is asked for: a file that grew by the time it is read gives that
+    /// byte, and is not the object that was asked for.
+    async fn get_whole(&self, key: &ObjectKey, len: u64) -> Result<Vec<u8>> {
+        let path = self.object_path(key);
+        let file = open_without_waiting(&path).await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(anyhow!("not a regular file: {}", path.display()));
+        }
+        if metadata.len() != len {
+            return Err(
+                anyhow::Error::new(OtherLength { wanted: len }).context(format!(
+                    "{} is {} bytes long",
+                    path.display(),
+                    metadata.len()
+                )),
+            );
+        }
+
+        let file = file.into_std().await;
+        let read = move || read_whole(file, len);
+        tokio::task::spawn_blocking(read)
+            .await?
+            .map_err(|err| err.context(format!("cannot read {}", path.display())))
+    }
+
     /// Only a regular file is an object, and there is none below something that
     /// is not a directory.
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
@@ -233,6 +260,20 @@ fn read_exactly(mut file: std::fs::File, start: u64, length: u64) -> Result<Vec<
         .map_err(|err| anyhow!("no room to read {length} bytes: {err}"))?;
     file.seek(SeekFrom::Start(start))?;
     file.take(length).read_to_end(&mut bytes)?;
+
+    Ok(bytes)
+}
+
+/// Read `file`, which is to be `len` bytes long, from its first byte to its
+/// end. One byte more than that is asked for: a file that goes on gives it,
+/// and is not the object that was asked for ([`OtherLength`]), like one that
+/// ends before. So neither the beginning of a longer file nor a part of a
+/// shorter one is returned.
+fn read_whole(file: std::fs::File, len: u64) -> Result<Vec<u8>> {
+    let bytes = read_exactly(file, 0, len.saturating_add(1))?;
+    if u64::try_from(bytes.len())? != len {
+        return Err(OtherLength { wanted: len }.into());
+    }
 
     Ok(bytes)
 }
@@ -891,6 +932,85 @@ mod tests {
             })?;
         }
         assert!(failed > 0);
+
+        Ok(())
+    }
+
+    /// A file that is not as long as the object when it is read is not the
+    /// object, whatever its length was when it was opened: one that goes on
+    /// does not give its beginning, and one that ends before gives no part.
+    #[test]
+    fn a_file_of_another_length_is_not_read_as_the_object() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("object");
+        let other_length = |len: u64| {
+            read_whole(std::fs::File::open(&path)?, len)
+                .err()
+                .and_then(|error| error.downcast_ref::<OtherLength>().copied())
+                .ok_or_else(|| anyhow!("{len} bytes were read as the object"))
+        };
+
+        std::fs::write(&path, [7; 4096])?;
+        assert_eq!(read_whole(std::fs::File::open(&path)?, 4096)?, [7; 4096]);
+
+        // One byte more, and many; and what begins like the object.
+        for longer in [4097, 9000] {
+            std::fs::write(&path, vec![7; longer])?;
+            assert_eq!(other_length(4096)?, OtherLength { wanted: 4096 });
+        }
+        // Shorter, and empty.
+        for shorter in [4095, 0] {
+            std::fs::write(&path, vec![7; shorter])?;
+            assert_eq!(other_length(4096)?, OtherLength { wanted: 4096 });
+        }
+        assert_eq!(
+            read_whole(std::fs::File::open(&path)?, 0)?,
+            Vec::<u8>::new()
+        );
+
+        Ok(())
+    }
+
+    /// An object that gets longer or shorter while it is read whole gives an
+    /// error or the object as it was, never its beginning and never more.
+    #[test]
+    fn a_whole_object_that_changes_length_is_an_error() -> Result<()> {
+        for new_len in [8192, 1500] {
+            let mut failed = 0;
+            // The length changes after each of the steps the read is made of.
+            for steps in 0..8 {
+                stepping_runtime()?.block_on(async {
+                    let (dir, store) = store()?;
+                    let key = blob("abcd0001")?;
+                    store.put(&key, &[7; 4096]).await?;
+                    let path = dir.path().join("ab").join("cd").join("abcd0001");
+
+                    let mut stepper = Stepper::hold().await?;
+                    let read = tokio::spawn({
+                        let (store, key) = (store.clone(), key.clone());
+                        async move { store.get_whole(&key, 4096).await }
+                    });
+                    stepper.let_tasks_run().await;
+                    for _ in 0..steps {
+                        stepper.step().await?;
+                    }
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)?
+                        .set_len(new_len)?;
+                    drop(stepper);
+
+                    match read.await? {
+                        // The read was over before the length changed.
+                        Ok(bytes) => assert_eq!(bytes, [7; 4096], "after {steps} steps"),
+                        Err(_) => failed += 1,
+                    }
+
+                    anyhow::Ok(())
+                })?;
+            }
+            assert!(failed > 0, "to {new_len}");
+        }
 
         Ok(())
     }

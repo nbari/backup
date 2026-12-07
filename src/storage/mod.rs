@@ -18,6 +18,7 @@ pub mod s3;
 #[cfg(test)]
 pub(crate) mod contract;
 
+use crate::utils::hash::BlobDigest;
 use anyhow::{Result, anyhow};
 use local::LocalStore;
 use std::{any::Any, fmt, future::Future, ops::Range, sync::Arc};
@@ -113,6 +114,17 @@ pub trait BlobStore: Send + Sync {
         range: Option<Range<u64>>,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
+    /// Read the whole object under `key`, which is `len` bytes long. This is
+    /// how an object is read to compare it with what is known of it: one of
+    /// another length is not read into memory to find out that it is not it,
+    /// and what is read is the object from its first byte to its end.
+    ///
+    /// # Errors
+    /// Returns an error if there is no object under `key` or if it cannot all
+    /// be read, and [`OtherLength`] if the object is not `len` bytes long (when
+    /// it is opened, or by the time it was read).
+    fn get_whole(&self, key: &ObjectKey, len: u64) -> impl Future<Output = Result<Vec<u8>>> + Send;
+
     /// What is known of the object under `key` without reading it, or `None`
     /// when there is none.
     ///
@@ -151,6 +163,81 @@ pub trait BlobStore: Send + Sync {
 /// Returns an error if the blob cannot be stored.
 pub async fn store_blob<S: BlobStore>(store: &S, id: &BlobId, sealed: &[u8]) -> Result<()> {
     store.put(&ObjectKey::Blob(id.clone()), sealed).await
+}
+
+/// The error of [`BlobStore::get_whole`] for an object that is there and is
+/// not as long as was asked: it was read, or looked at, and is not the object
+/// that was asked for. Any other error says that the object could not be read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OtherLength {
+    /// The length that was asked for.
+    pub wanted: u64,
+}
+
+impl fmt::Display for OtherLength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the object is not {} bytes long", self.wanted)
+    }
+}
+
+impl std::error::Error for OtherLength {}
+
+/// What reading the copy of a blob at a destination gave.
+pub enum BlobCopy {
+    /// The blob with the digest on record.
+    Blob(Vec<u8>),
+    /// Something that is not that blob: another length, or other bytes.
+    Damaged,
+    /// No copy: there is no object where it would be.
+    Gone,
+    /// Nothing that says any of these: the copy could not be read, and it is
+    /// there, or the store cannot tell whether it is.
+    Unread(anyhow::Error),
+}
+
+/// Read the copy of the blob of `id` at `store` and compare it with `digest`,
+/// the digest on record of the blob. It is the one way a run and a repair
+/// read a blob that they pass on or count as the blob: nothing but the whole
+/// object with those bytes is one.
+///
+/// What is read is bounded by the length of the blob (a backend may ask for
+/// a byte past it, to see that the object ends there), and the bytes are
+/// hashed off the threads that wait for I/O.
+///
+/// # Errors
+/// Returns an error if the comparison could not be run. That the copy cannot
+/// be read is an answer ([`BlobCopy::Unread`]), not an error.
+pub async fn read_blob<S: BlobStore>(
+    store: &S,
+    id: &BlobId,
+    digest: BlobDigest,
+) -> Result<BlobCopy> {
+    let key = ObjectKey::Blob(id.clone());
+    let bytes = match store.get_whole(&key, digest.len).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.downcast_ref::<OtherLength>().is_some() => return Ok(BlobCopy::Damaged),
+        Err(err) => {
+            // The error of a read does not tell an object that is not there
+            // from one that cannot be reached; a look at it does. A copy that
+            // went away since it was last looked at is gone, and one that is
+            // there with another length is not the blob, read or not. Only
+            // what may still be the blob is unread.
+            return Ok(match store.head(&key).await {
+                Ok(None) => BlobCopy::Gone,
+                Ok(Some(meta)) if meta.size != digest.len => BlobCopy::Damaged,
+                Ok(Some(_)) | Err(_) => BlobCopy::Unread(err),
+            });
+        }
+    };
+
+    Ok(tokio::task::spawn_blocking(move || {
+        if digest.is_of(&bytes) {
+            BlobCopy::Blob(bytes)
+        } else {
+            BlobCopy::Damaged
+        }
+    })
+    .await?)
 }
 
 /// What kind of place a destination is.
@@ -235,6 +322,12 @@ impl BlobStore for Store {
         }
     }
 
+    async fn get_whole(&self, key: &ObjectKey, len: u64) -> Result<Vec<u8>> {
+        match self {
+            Self::Local(store) => store.get_whole(key, len).await,
+        }
+    }
+
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
         match self {
             Self::Local(store) => store.head(key).await,
@@ -259,6 +352,66 @@ mod tests {
     use super::*;
     use crate::engine::testing::{Stepper, stepping_runtime};
     use std::{path::PathBuf, sync::Mutex};
+
+    /// A copy is the blob only when the whole object has the digest on
+    /// record. What has another length or other bytes is damaged, what is not
+    /// there is gone, and what cannot be read is neither when it is as long
+    /// as the blob (one of another length is damaged, read or not).
+    #[tokio::test]
+    async fn a_copy_is_read_as_what_it_is() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let store = LocalStore::new(dir.path());
+        let id = BlobId::new("abcd0001")?;
+        let key = ObjectKey::Blob(id.clone());
+        let path = dir.path().join("ab").join("cd").join("abcd0001");
+        let blob = b"the sealed blob".to_vec();
+        let digest = BlobDigest::of(&blob);
+        let read = || read_blob(&store, &id, digest);
+
+        assert!(matches!(read().await?, BlobCopy::Gone));
+
+        store.put(&key, &blob).await?;
+        assert!(matches!(read().await?, BlobCopy::Blob(bytes) if bytes == blob));
+
+        let mut other = blob.clone();
+        if let Some(last) = other.last_mut() {
+            *last ^= 1;
+        }
+        let mut longer = blob.clone();
+        longer.push(0);
+        let beginning = blob.get(..3).unwrap_or_default();
+        for damaged in [other.as_slice(), longer.as_slice(), beginning, b""] {
+            store.put(&key, damaged).await?;
+            assert!(matches!(read().await?, BlobCopy::Damaged), "{damaged:?}");
+        }
+
+        // What is not a regular file is no object: there is none.
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        assert!(matches!(read().await?, BlobCopy::Gone));
+        std::fs::remove_dir(&path)?;
+
+        // There, and not readable (unless everything is, to this user): it
+        // may be the blob when it is as long, and is not when it is not.
+        for (bytes, may_be_the_blob) in [(blob.as_slice(), true), (beginning, false)] {
+            store.put(&key, bytes).await?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
+            if std::fs::read(&path).is_err() {
+                let copy = read().await?;
+                assert_eq!(
+                    (
+                        matches!(copy, BlobCopy::Unread(_)),
+                        matches!(copy, BlobCopy::Damaged)
+                    ),
+                    (may_be_the_blob, !may_be_the_blob)
+                );
+            }
+        }
+
+        Ok(())
+    }
 
     #[test]
     fn a_blob_id_is_lowercase_hex() -> Result<()> {

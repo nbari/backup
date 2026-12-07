@@ -220,40 +220,63 @@ backup verify mybackup
 `run` trusts the catalog when deciding what to upload, so a blob deleted directly
 from a destination (e.g. a botched sync, bit-rot cleanup, or an accidental `rm`)
 would otherwise go unnoticed. `verify` re-checks every destination against the
-catalog and reports any missing blob copies. It reads no secrets and does not
-update backup records or blobs.
+catalog and reports any blob copy that is missing or that does not have the
+size it was stored with. It reads no secrets and does not update backup records
+or blobs.
 
-`verify` **exits with status 1 when a copy is missing**, also with `-q`, so a
-scheduled check can be relied on to say so. `verify --repair` exits with status
+The catalog keeps, with the key of each blob, the length and the BLAKE3 hash of
+the blob as it was stored. That is a hash of encrypted data: it says nothing
+about your files, and comparing a copy with it needs no mnemonic. To read every
+copy and compare its bytes, which also finds a copy that changed without
+changing size (bit rot), add `--deep`:
+
+```bash
+backup verify mybackup --deep
+```
+
+`verify` **exits with status 1 when a copy is missing or damaged**, also with
+`-q`, so a scheduled check can be relied on to say so. `verify --repair` exits with status
 1 only for what it could not put right: content that is gone from every
 destination and from the source, or a destination that could not be read or
 written.
 
 A destination holds a blob when the catalog records the copy **and** the file is
-in place as a regular file (a directory, a pipe or a device at its path is not
-one, and is not read). A file that is there without a record (left by a run that
-was stopped between writing it and recording it, or by a destination that was
-removed and added again) does not count: nothing says that the key in the
-catalog opens it.
+in place as a regular file of the recorded size (a directory, a pipe or a
+device at its path is not one, and is not read). A file that is there without a
+record (left by a run that was stopped between writing it and recording it, or
+by a destination that was removed and added again) does not count for a check
+or a run. A repair looks at it when it has no recorded copy to work from: if
+its bytes are those of the blob on record, it is the copy the repair works from.
+It is written again where it is, like every copy, and counts from then on (a
+file that was only found is not known to be safely on disk).
 
 Every destination is expected to hold the blobs of the versions, old ones
 included. A blob that an interrupted run stored for a file that no version has
 is expected nowhere: it is not reported as missing where a destination lacks
 it, and `--repair` does not copy it there. Its recorded copy is checked all the
 same, because the next run that finds the file goes by that record: if the copy
-is gone, `verify` says so and `--repair` drops the record, so that run stores
-the content again.
+is gone or damaged, `verify` says so and `--repair` drops the record, so that
+run stores the content again.
 
-Repair missing blobs with `--repair`:
+Repair missing and damaged blobs with `--repair` (with `--deep` to find the
+damaged ones by their bytes first):
 
 ```bash
 backup verify mybackup --repair
 ```
 
-For each missing blob, repair restores it the cheapest safe way:
+For each blob that a destination lacks, repair restores it the cheapest safe way:
 
 - **copy from a healthy destination** when another destination still has the blob
-  (the content key is unchanged, so all copies stay byte-identical), otherwise
+  (the content key is unchanged, so all copies stay byte-identical). The copy
+  is read and compared with the catalog before it is written anywhere, with or
+  without `--deep`: a damaged copy is never passed on. It stops counting and
+  is written again like one that is gone. `run` checks a copy the same way
+  before it brings it to a destination that was added.
+- **work from a copy that has no record** when no recorded copy is good and a
+  destination has the blob all the same, with the bytes on record. Something of
+  the blob's size there that cannot be read is reported, and the blob is not
+  sealed again while it may be that copy. Otherwise
 - **re-seal from the source file** when the blob is gone from *every* destination:
   the original file is re-read, checked against its content id, re-encrypted with a
   fresh key and written to the destinations; a repair replaces the catalog key
@@ -286,8 +309,11 @@ does not take a blob, hold back nothing else: every other blob is checked and
 repaired, and the command then lists what it could not check or repair and
 exits with status 1. Run it again once the destination can be read and written.
 
-"In place" means that the blob is there, not that its bytes are intact: `verify`
-does not read the blobs yet.
+"In place" means that the blob is there with the size it was stored with, not
+that its bytes are intact: only `verify --deep` reads every blob. A repair
+without `--deep` reads only the copies it tries to work from, so it never
+passes a damaged copy on, but a copy with other bytes of the same size goes
+unnoticed where the repair never reads it. After `verify --deep` found damage, repair with `--repair --deep`.
 
 Show configured backups:
 
@@ -360,10 +386,9 @@ What a restore writes is what was backed up, and it checks that:
   no single destination holds in full is restored as long as each of its blobs
   is somewhere. When a blob had to come from a destination that is not recorded
   to hold it, the summary says so. It means that no recorded copy of it could be
-  used, so that copy may be the only good one: **keep it as it is, and restore
-  what you need before you run `verify --repair`**. A repair goes by the records
-  and does not check the bytes of a copy yet, so it can copy a recorded copy
-  that is damaged over the good one.
+  used, so that copy may be the only good one. `verify --repair --deep` is the
+  way to put that right: it compares a copy with the catalog before it uses it,
+  works from the good one, and writes the others again from it.
 - A file whose content no destination gives, or that cannot be written, is
   reported on stderr with the reason (also with `-q`), and the other files are
   restored. The first 50 files that were not restored are listed, the ones that

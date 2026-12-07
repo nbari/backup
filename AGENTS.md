@@ -77,7 +77,12 @@ destination the blobs of the current snapshot that have no recorded copy there
 them), and a destination that fails does not stop the others. A version is
 restorable from a destination once it is sealed there (`VersionSeals`): every
 blob of the version has a recorded copy. Only `verify --repair` reconciles the
-records with the destinations. A copy is recorded as soon as its blob is in
+records with the destinations. The catalog records, with the key of a blob, the
+digest of the sealed blob (`BlobDigest`: length and plain BLAKE3, `blob_len` and
+`blob_hash` in `Files`). A copy is passed on (`run` backfill, repair) only after
+its bytes are compared with that digest; `verify` compares the size, `verify
+--deep` the bytes; a repair without a recorded copy to work from works from an
+unrecorded one that matches, and writes it again where it is before it counts. A copy is recorded as soon as its blob is in
 place and before the next copy of that blob is written, together with the key
 of a blob that was sealed now (`record_sealed_copy`), so a run that is stopped
 keeps what it stored; the version's file set is recorded at the end
@@ -90,7 +95,11 @@ record, because the next run goes by them.
 The engine reaches a destination only through the `BlobStore` trait and typed
 `ObjectKey`s (`src/storage/mod.rs`); it never builds a path or an object name,
 and a destination string is classified in one place
-(`DestinationKind::of_target`). A blob is written only through `store_blob`, and a `put` returns when the
+(`DestinationKind::of_target`). A blob is written only through `store_blob`,
+and a copy is read to be passed on or counted as the blob only through
+`read_blob`, which gives it when the whole object has the digest on record
+(`BlobStore::get_whole` refuses an object of another length with `OtherLength`,
+which is damage, not a read error). A `put` returns when the
 object is on disk with its name (the filesystem backend syncs the file, its
 directory and the directories that lead to it). A
 backend passes the contract tests in `src/storage/contract.rs`; `head` and

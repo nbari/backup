@@ -35,6 +35,40 @@ pub fn blake3_keyed_bytes(bytes: &[u8], key: &[u8; 32]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+/// What tells the copies of a sealed blob from anything else: the length of the
+/// blob and the plain BLAKE3 of its bytes. The catalog records it with the key
+/// the blob was sealed under. It is a hash of ciphertext, so it says nothing
+/// about the content, and checking a copy against it needs no secret.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlobDigest {
+    /// The length of the blob, in bytes.
+    pub len: u64,
+    /// The plain BLAKE3 of the blob.
+    pub hash: [u8; 32],
+}
+
+impl BlobDigest {
+    /// The digest of a sealed blob.
+    #[must_use]
+    pub fn of(blob: &[u8]) -> Self {
+        Self {
+            len: length(blob),
+            hash: *blake3::hash(blob).as_bytes(),
+        }
+    }
+
+    /// Whether `bytes` are the blob this is the digest of.
+    #[must_use]
+    pub fn is_of(&self, bytes: &[u8]) -> bool {
+        self.len == length(bytes) && self.hash == *blake3::hash(bytes).as_bytes()
+    }
+}
+
+/// The length of a buffer as a store gives the size of an object.
+fn length(bytes: &[u8]) -> u64 {
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
 fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<String> {
     let mut file = std::fs::File::open(file_path)?;
     let mut buf = vec![0_u8; 65_536].into_boxed_slice();
@@ -54,6 +88,20 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_digest_tells_a_blob_from_what_is_not_it() {
+        let blob = b"sealed bytes";
+        let digest = BlobDigest::of(blob);
+
+        assert_eq!(digest.len, 12);
+        assert!(digest.is_of(blob));
+        // Shorter, longer, and the same length with one bit changed.
+        assert!(!digest.is_of(b"sealed byte"));
+        assert!(!digest.is_of(b"sealed bytes."));
+        assert!(!digest.is_of(b"sealed bytet"));
+        assert!(!BlobDigest::of(b"").is_of(blob));
+    }
 
     fn write_temp(content: &[u8]) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
         let dir = tempfile::tempdir()?;

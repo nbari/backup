@@ -138,11 +138,12 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
         ));
     }
     if report.unrecorded > 0 {
-        // Not a hint to repair: a repair goes by the records, and would copy
-        // what is recorded over the copies that were good here.
+        // A repair compares a copy with the catalog before it uses it: it works
+        // from the copies that were good here when no recorded one is.
         lines.push(format!(
             "{} content object(s) came from a destination that is not recorded to hold them, \
-             because no recorded copy could be used. Keep those copies as they are.",
+             because no recorded copy could be used. `backup verify --repair --deep` on this \
+             backup checks the recorded copies and tries to restore them from those.",
             report.unrecorded
         ));
     }
@@ -272,7 +273,8 @@ mod tests {
                 "1 file(s) exist and were left alone. Use --overwrite to replace them.",
                 "2 file(s) could not be restored.",
                 "1 content object(s) came from a destination that is not recorded to hold them, \
-                 because no recorded copy could be used. Keep those copies as they are.",
+                 because no recorded copy could be used. `backup verify --repair --deep` on this \
+                 backup checks the recorded copies and tries to restore them from those.",
             ]
         );
         let complete = RestoreReport {

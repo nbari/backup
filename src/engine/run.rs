@@ -1,11 +1,13 @@
 use crate::{
-    db::sqlite::{CopyState, Destination, DestinationSeal, ScanRecord, ScannedFile, SqliteCatalog},
+    db::sqlite::{
+        CopyState, Destination, DestinationSeal, ScanRecord, ScannedFile, SealedKey, SqliteCatalog,
+    },
     engine::lock::CatalogLock,
-    storage::{BlobId, BlobStore, ObjectKey, Store, store_blob},
+    storage::{BlobCopy, BlobId, Store, read_blob, store_blob},
     utils::{
         crypto::{SealedContent, seal_content},
         format::escaped_path,
-        hash::{blake3_keyed, blake3_keyed_bytes},
+        hash::{BlobDigest, blake3_keyed, blake3_keyed_bytes},
     },
 };
 use anyhow::{Result, anyhow};
@@ -250,8 +252,15 @@ type UploadTasks = Tasks<Result<Supplied>>;
 /// their work give it up.
 type Stop = Arc<AtomicBool>;
 
-/// A wrapped content key and the ephemeral public key it was wrapped with.
-type WrappedKey = (Vec<u8>, [u8; 32]);
+/// What is recorded with the first copy of a blob that was sealed now: the
+/// wrapped content key, the ephemeral public key it was wrapped with, and the
+/// digest of the blob.
+#[derive(Clone)]
+struct FreshKey {
+    wrapped: Vec<u8>,
+    eph: [u8; 32],
+    digest: BlobDigest,
+}
 
 /// Wait for every task of a phase that failed, so none of them is still reading
 /// sources or writing to a destination or the skipped-files log once the run has
@@ -994,10 +1003,14 @@ impl Supplier {
             Supply::Seal | Supply::Reseal => {
                 let (sealed, skipped) = self.seal_source(hash, &paths).await?;
                 supplied.skipped = skipped;
-                let Some(sealed) = sealed else {
+                let Some((sealed, digest)) = sealed else {
                     return Ok(supplied);
                 };
-                let key = (sealed.wrapped_key, sealed.ephemeral_public_key);
+                let key = FreshKey {
+                    wrapped: sealed.wrapped_key,
+                    eph: sealed.ephemeral_public_key,
+                    digest,
+                };
                 (sealed.blob, Some(key))
             }
         };
@@ -1029,7 +1042,7 @@ impl Supplier {
     /// Record that a destination has the blob now: with the key the blob was
     /// sealed under if it was sealed in this run, which makes the key the one
     /// on record for the content, and otherwise under the key on record.
-    async fn record_copy(&self, hash: &str, key: Option<WrappedKey>, dest_id: i64) -> Result<()> {
+    async fn record_copy(&self, hash: &str, key: Option<FreshKey>, dest_id: i64) -> Result<()> {
         let catalog = self.catalog.clone();
         let lock = self.lock.clone();
         let recording = self.recording.clone();
@@ -1041,7 +1054,15 @@ impl Supplier {
             let _lock = lock;
             let _turn = recording.lock().unwrap_or_else(PoisonError::into_inner);
             match key {
-                Some((wrapped, eph)) => catalog.record_sealed_copy(&hash, &wrapped, &eph, dest_id),
+                Some(key) => catalog.record_sealed_copy(
+                    &hash,
+                    &SealedKey {
+                        wrapped: &key.wrapped,
+                        eph: &key.eph,
+                        digest: key.digest,
+                    },
+                    dest_id,
+                ),
                 None => catalog.record_copy_states(&[(hash, dest_id, CopyState::Uploaded)]),
             }
         })
@@ -1049,29 +1070,55 @@ impl Supplier {
     }
 
     /// Read the blob from the first of the destinations holding it that still
-    /// gives it. The inner error says why none did.
+    /// gives it as it is on record: a copy is passed on only when its bytes
+    /// are those of the blob that was sealed, so a copy that was damaged where
+    /// it lies does not take the place of the good ones. The inner error says
+    /// why none gave it.
+    ///
+    /// A copy that is damaged keeps its record here: only `verify --repair`
+    /// reconciles the records with the destinations.
     async fn read_copy(
         &self,
         id: &BlobId,
         holders: &[usize],
     ) -> Result<std::result::Result<Vec<u8>, String>> {
-        let key = ObjectKey::Blob(id.clone());
+        let Some(digest) = self.digest_of(id).await? else {
+            return Ok(Err(format!(
+                "cannot copy {id}: the catalog has no digest to check a copy of it against"
+            )));
+        };
         let mut reason = format!("no destination holds {id}");
         for holder in holders {
             let holder = target_at(&self.targets, *holder)?;
-            match holder.store.get(&key, None).await {
-                Ok(blob) => return Ok(Ok(blob)),
-                Err(err) => {
-                    reason = format!(
-                        "cannot copy {id} from {}: {err}. Run `verify --repair` to restore \
-                         it there.",
-                        holder.name
-                    );
-                }
-            }
+            reason = match read_blob(&holder.store, id, digest).await? {
+                BlobCopy::Blob(blob) => return Ok(Ok(blob)),
+                BlobCopy::Damaged => format!(
+                    "the copy of {id} at {} is damaged and was not copied. Run `verify \
+                     --repair --deep` to restore it there.",
+                    holder.name
+                ),
+                BlobCopy::Gone => format!(
+                    "the copy of {id} at {} is gone. Run `verify --repair` to restore it \
+                     there.",
+                    holder.name
+                ),
+                BlobCopy::Unread(err) => format!(
+                    "cannot copy {id} from {}: {err:#}. Run `verify --repair` to restore it \
+                     there.",
+                    holder.name
+                ),
+            };
         }
 
         Ok(Err(reason))
+    }
+
+    /// The digest on record for the blob of a content id.
+    async fn digest_of(&self, id: &BlobId) -> Result<Option<BlobDigest>> {
+        let catalog = self.catalog.clone();
+        let hash = id.as_str().to_string();
+
+        tokio::task::spawn_blocking(move || catalog.blob_digest(&hash)).await?
     }
 
     /// Seal the content from the first of its source files that still has it:
@@ -1082,7 +1129,7 @@ impl Supplier {
         &self,
         hash: &str,
         paths: &[PathBuf],
-    ) -> Result<(Option<SealedContent>, Vec<PathBuf>)> {
+    ) -> Result<(Option<(SealedContent, BlobDigest)>, Vec<PathBuf>)> {
         let mut skipped = Vec::new();
         for path in paths {
             let Some(bytes) = self.read_as_scanned(hash, path).await? else {
@@ -1092,9 +1139,12 @@ impl Supplier {
 
             let public_key = self.public_key;
             let seal_id = hash.to_string();
-            let sealed =
-                tokio::task::spawn_blocking(move || seal_content(&bytes, &public_key, &seal_id))
-                    .await??;
+            let sealed = tokio::task::spawn_blocking(move || {
+                let sealed = seal_content(&bytes, &public_key, &seal_id)?;
+                let digest = BlobDigest::of(&sealed.blob);
+                anyhow::Ok((sealed, digest))
+            })
+            .await??;
             return Ok((Some(sealed), skipped));
         }
 
@@ -3018,6 +3068,104 @@ mod tests {
         Ok(())
     }
 
+    /// A copy is passed on to a destination that lacks the blob only when its
+    /// bytes are those of the blob that was sealed. A copy that was damaged
+    /// where it lies is not copied: the destination stays incomplete, and what
+    /// it has without a record (here a good copy, left by a run that was
+    /// stopped) is not written over with the damaged bytes.
+    #[tokio::test]
+    async fn a_damaged_copy_is_not_backfilled() -> Result<()> {
+        // Damaged by a bit that changed, or by what was added after the blob:
+        // the beginning of such a copy is the blob, and is not taken for it.
+        for grown in [false, true] {
+            let backup = FileBackup::new()?;
+            let second_dest = backup.tmp.path().join("dest2");
+            let v1 = backup.run().await?;
+            assert_eq!(v1.stored_blobs, 2);
+            let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
+            let other = blake3_keyed_bytes(b"only by file", &backup.naming_key);
+            let (first, second) = (Blobs::new(&backup.dest), Blobs::new(&second_dest));
+
+            // A good copy is at the new destination, which has no record of it.
+            let good = first.get(&id).await?;
+            let mut damaged = good.clone();
+            if grown {
+                damaged.extend_from_slice(b"more");
+            } else if let Some(last) = damaged.last_mut() {
+                *last ^= 1;
+            }
+            first.put(&id, &damaged).await?;
+            second.put(&id, &good).await?;
+            backup.set_destinations(&[&backup.dest, &second_dest])?;
+
+            let v2 = backup.run().await?;
+
+            // The blob that is whole was copied; the damaged one went nowhere.
+            assert_eq!(second.get(&other).await?, first.get(&other).await?);
+            assert_eq!(second.get(&id).await?, good);
+            assert_eq!(first.get(&id).await?, damaged);
+            let report = v2
+                .destinations
+                .get(1)
+                .ok_or_else(|| anyhow!("no second destination"))?;
+            assert_eq!((report.stored, report.sealed), (1, false));
+            let DestinationOutcome::Failed(reason) = &report.outcome else {
+                return Err(anyhow!("the destination is said to be complete"));
+            };
+            assert!(reason.contains("is damaged and was not copied"), "{reason}");
+            assert_eq!(backup.sealed(v2.version)?, vec![true, false]);
+        }
+
+        Ok(())
+    }
+
+    /// A destination that lacks a blob gets it from the first destination
+    /// whose copy is the blob on record: one that grew, or that is not there
+    /// any more, is passed over, and keeps its record (a run does not
+    /// reconcile the records with the destinations).
+    #[tokio::test]
+    async fn a_good_copy_is_found_behind_the_ones_that_are_not() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let second_dest = backup.tmp.path().join("dest2");
+        let third_dest = backup.tmp.path().join("dest3");
+        backup.set_destinations(&[&backup.dest, &second_dest, &third_dest])?;
+        let v1 = backup.run().await?;
+        assert_eq!(backup.sealed(v1.version)?, vec![true, true, true]);
+        let grown = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
+        let gone = blake3_keyed_bytes(b"only by file", &backup.naming_key);
+        let (first, second, third) = (
+            Blobs::new(&backup.dest),
+            Blobs::new(&second_dest),
+            Blobs::new(&third_dest),
+        );
+        let good = [third.get(&grown).await?, third.get(&gone).await?];
+
+        // At the first destination one copy got longer and the other is gone;
+        // at the second it is the other way round.
+        let mut longer = good.first().cloned().unwrap_or_default();
+        longer.extend_from_slice(b"more");
+        first.put(&grown, &longer).await?;
+        let grown_len = longer.len();
+        first.remove(&gone).await?;
+        second.remove(&grown).await?;
+        let mut longer = good.get(1).cloned().unwrap_or_default();
+        longer.extend_from_slice(b"more");
+        second.put(&gone, &longer).await?;
+
+        let fourth_dest = backup.tmp.path().join("dest4");
+        backup.set_destinations(&[&backup.dest, &second_dest, &third_dest, &fourth_dest])?;
+        let v2 = backup.run().await?;
+
+        let fourth = Blobs::new(&fourth_dest);
+        assert_eq!([fourth.get(&grown).await?, fourth.get(&gone).await?], good);
+        assert_eq!(backup.sealed(v2.version)?, vec![true, true, true, true]);
+        // What is not the blob stays as it was found.
+        assert_eq!(first.get(&grown).await?.len(), grown_len);
+        assert!(!first.exists(&gone).await?);
+
+        Ok(())
+    }
+
     /// The file of a blob at a filesystem destination.
     fn blob_file(destination: &Path, id: &str) -> Result<PathBuf> {
         let shard = |range| id.get(range).ok_or_else(|| anyhow!("short id"));
@@ -3481,9 +3629,9 @@ mod tests {
         Ok(())
     }
 
-    /// A copy that cannot be read holds back its own blob only: the destination
-    /// that was to get it still gets every other blob, and is reported as not
-    /// complete.
+    /// A copy that is not there to be read holds back its own blob only: the
+    /// destination that was to get it still gets every other blob, and is
+    /// reported as not complete.
     #[tokio::test]
     async fn a_copy_that_cannot_be_read_holds_back_only_its_blob() -> Result<()> {
         let backup = FileBackup::new()?;
@@ -3496,7 +3644,7 @@ mod tests {
         }
         backup.run().await?;
 
-        // Where one blob was there is a directory now: it cannot be read.
+        // Where one blob was there is a directory now: no copy is there.
         let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
         let blob = backup
             .dest
@@ -3518,7 +3666,7 @@ mod tests {
                 "the destination that lacks a blob was not reported"
             ));
         };
-        assert!(reason.contains("cannot copy"), "{reason}");
+        assert!(reason.contains("is gone"), "{reason}");
         assert!(reason.contains(&id), "{reason}");
         assert!(backup.restores_from(&second_dest, b"only by file").await?);
         assert!(backup.restores_from(&second_dest, b"content 7").await?);

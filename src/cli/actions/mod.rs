@@ -84,6 +84,8 @@ pub enum Action {
     Verify {
         name: String,
         repair: bool,
+        /// Read every recorded copy and compare its bytes with the catalog.
+        deep: bool,
         /// Wait for another command that is changing the backup instead of failing.
         wait: bool,
     },

@@ -3,7 +3,7 @@ use crate::{
         actions::{Action, lock_backup, run::resolve_naming_key},
         globals::GlobalArgs,
     },
-    engine::verify::{VerifyReport, verify},
+    engine::verify::{Depth, VerifyReport, verify_to},
 };
 use anyhow::{Result, anyhow};
 
@@ -16,9 +16,15 @@ const TROUBLES_SHOWN: usize = 20;
 /// Returns an error if the backup is missing, if the catalog cannot be read or
 /// written, if a blob copy could not be looked at, read or written, and if the
 /// backup is not whole when the command is done: a check that found a copy
-/// missing, a repair that could not recover a content.
+/// missing or damaged, a repair that could not recover a content.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
-    if let Action::Verify { name, repair, wait } = action {
+    if let Action::Verify {
+        name,
+        repair,
+        deep,
+        wait,
+    } = action
+    {
         // A repair writes, so it takes the backup's lock, before anything else: one
         // that finds another command at work says so and changes nothing. A check
         // only reads and needs no lock.
@@ -37,15 +43,18 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             None
         };
 
-        let report = verify(&globals.home, &name, lock, naming_key).await?;
+        // Comparing the bytes of a copy with the catalog needs no secret either:
+        // the hash on record is that of the sealed blob.
+        let depth = if deep { Depth::Bytes } else { Depth::Size };
+        let report = verify_to(&globals.home, &name, lock, naming_key, depth).await?;
 
         if !globals.quiet {
-            print_report(&name, repair, &report);
+            print_report(&name, repair, deep, &report);
         }
         // What could not be checked or repaired makes the command fail, after
         // the report of what was; and so does a backup that is not whole, which
         // is what a check is run to find out, also when nothing is printed.
-        if let Some(failure) = failure(&name, repair, &report) {
+        if let Some(failure) = failure(&name, repair, deep, &report) {
             return Err(anyhow!(failure));
         }
     }
@@ -55,10 +64,10 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
 /// Why the command has failed, if it has: what could not be checked or
 /// repaired, and what the backup lacks now that the command is done.
-fn failure(name: &str, repair: bool, report: &VerifyReport) -> Option<String> {
+fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Option<String> {
     let parts: Vec<String> = [
         trouble_summary(&report.troubles, repair),
-        lack_summary(name, repair, report),
+        lack_summary(name, repair, deep, report),
     ]
     .into_iter()
     .flatten()
@@ -76,7 +85,7 @@ fn failure(name: &str, repair: bool, report: &VerifyReport) -> Option<String> {
 /// A check changes nothing, so every copy it found missing still is, and a
 /// record of a copy that is gone still stands (the next run would go by it). A
 /// repair has dealt with both, except for the content it could not recover.
-fn lack_summary(name: &str, repair: bool, report: &VerifyReport) -> Option<String> {
+fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Option<String> {
     if repair {
         if report.unrecoverable.is_empty() {
             return None;
@@ -102,9 +111,34 @@ fn lack_summary(name: &str, repair: bool, report: &VerifyReport) -> Option<Strin
         return None;
     }
     Some(format!(
-        "{}. Run `backup verify {name} --repair`.",
-        lacks.join(", and ")
+        "{}.{} Run `{}`.",
+        lacks.join(", and "),
+        damaged_note(report),
+        repair_command(name, deep)
     ))
+}
+
+/// The repair that puts right what a check found. What a deep check found is
+/// found again only by a repair that reads the copies too: one that goes by
+/// their size would take a copy with other bytes for the blob.
+fn repair_command(name: &str, deep: bool) -> String {
+    format!(
+        "backup verify {name} --repair{}",
+        if deep { " --deep" } else { "" }
+    )
+}
+
+/// How many of the copies that are not held are in place and are not the blob
+/// on record, as a sentence; nothing when none is.
+fn damaged_note(report: &VerifyReport) -> String {
+    if report.damaged == 0 {
+        return String::new();
+    }
+
+    format!(
+        " {} of them are in place and damaged (not the bytes that were stored).",
+        report.damaged
+    )
 }
 
 /// The troubles of a check or a repair as one message, if there are any.
@@ -133,8 +167,8 @@ fn trouble_summary(troubles: &[String], repair: bool) -> Option<String> {
     }
     // A check only reads; a repair has recorded what it found gone.
     summary.push_str(if repair {
-        "\nA copy that was found gone is recorded as such; the copies that could not be looked \
-         at or read are on record as they were. Run the command again once the destinations \
+        "\nA copy that was found gone or damaged is recorded as such; the copies that could not \
+         be looked at or read are on record as they were. Run the command again once the destinations \
          can be read and written."
     } else {
         "\nNothing was recorded: a check only reads. Run it again once the destinations can be \
@@ -144,7 +178,7 @@ fn trouble_summary(troubles: &[String], repair: bool) -> Option<String> {
     Some(summary)
 }
 
-fn print_report(name: &str, repair: bool, report: &VerifyReport) {
+fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
     println!(
         "Verified {} content object(s) across {} destination(s) for \"{name}\".",
         report.content_ids, report.destinations
@@ -159,15 +193,27 @@ fn print_report(name: &str, repair: bool, report: &VerifyReport) {
             );
         } else {
             println!(
-                "Missing copies of content that no version uses: {}. Run `backup verify {name} \
-                 --repair` to drop their records.",
-                report.unused_missing
+                "Missing copies of content that no version uses: {}. Run `{}` to drop their \
+                 records.",
+                report.unused_missing,
+                repair_command(name, deep)
             );
         }
     }
+    if report.damaged > 0 {
+        println!(
+            "Damaged copies (in place, and not the bytes that were stored): {}. They count as \
+             missing.",
+            report.damaged
+        );
+    }
     if report.missing == 0 {
         if report.troubles.is_empty() && report.unused_missing == 0 {
-            println!("All blobs present. Nothing to repair.");
+            if deep {
+                println!("All blobs present, with the bytes that were stored. Nothing to repair.");
+            } else {
+                println!("All blobs present. Nothing to repair.");
+            }
         }
         return;
     }
@@ -175,10 +221,17 @@ fn print_report(name: &str, repair: bool, report: &VerifyReport) {
     println!("Missing blob copies: {}.", report.missing);
 
     if !repair {
-        println!("Run `backup verify {name} --repair` to restore them.");
+        println!("Run `{}` to restore them.", repair_command(name, deep));
         return;
     }
 
+    if report.from_unrecorded > 0 {
+        println!(
+            "Found {} object(s) in a copy that was in place without a record (no recorded copy \
+             could be used).",
+            report.from_unrecorded
+        );
+    }
     if report.repaired_by_copy > 0 {
         println!(
             "Repaired {} copy(ies) from a healthy destination.",
@@ -234,7 +287,7 @@ mod tests {
         let summary = trouble_summary(&two, true).ok_or_else(|| anyhow!("no summary"))?;
         assert!(summary.starts_with("2 blob copy(ies) could not be checked or repaired:"));
         assert!(summary.contains("\n  cannot read a at /x\n  cannot store b at /y\n"));
-        assert!(summary.contains("found gone is recorded"));
+        assert!(summary.contains("found gone or damaged is recorded"));
         assert!(!summary.contains("more)"));
 
         // A check changes nothing, and does not say that it did.
@@ -259,6 +312,8 @@ mod tests {
             content_ids: 5,
             missing: 0,
             unused_missing: 0,
+            damaged: 0,
+            from_unrecorded: 0,
             repaired_by_copy: 0,
             repaired_by_reseal: 0,
             unrecoverable: Vec::new(),
@@ -271,14 +326,14 @@ mod tests {
     #[test]
     fn a_backup_that_is_not_whole_makes_the_command_fail() -> Result<()> {
         for repair in [false, true] {
-            assert_eq!(failure("t", repair, &report()), None);
+            assert_eq!(failure("t", repair, false, &report()), None);
         }
 
         let lacking = VerifyReport {
             missing: 3,
             ..report()
         };
-        let said = failure("t", false, &lacking).ok_or_else(|| anyhow!("a check passed"))?;
+        let said = failure("t", false, false, &lacking).ok_or_else(|| anyhow!("a check passed"))?;
         assert_eq!(
             said,
             "3 blob copy(ies) are missing. Run `backup verify t --repair`."
@@ -289,23 +344,44 @@ mod tests {
             repaired_by_reseal: 1,
             ..lacking
         };
-        assert_eq!(failure("t", true, &repaired), None);
+        assert_eq!(failure("t", true, false, &repaired), None);
 
         let stale = VerifyReport {
             unused_missing: 1,
             ..report()
         };
-        let said = failure("t", false, &stale).ok_or_else(|| anyhow!("a check passed"))?;
+        let said = failure("t", false, false, &stale).ok_or_else(|| anyhow!("a check passed"))?;
         assert!(said.starts_with("1 copy(ies) on record of content that no version uses"));
         // A repair has dropped the record.
-        assert_eq!(failure("t", true, &stale), None);
+        assert_eq!(failure("t", true, false, &stale), None);
+
+        // A copy that is in place and is not the blob is missing, and said to
+        // be there.
+        let damaged = VerifyReport {
+            missing: 2,
+            damaged: 1,
+            ..report()
+        };
+        let said = failure("t", false, false, &damaged).ok_or_else(|| anyhow!("a check passed"))?;
+        assert_eq!(
+            said,
+            "2 blob copy(ies) are missing. 1 of them are in place and damaged (not the bytes \
+             that were stored). Run `backup verify t --repair`."
+        );
+        assert_eq!(failure("t", true, false, &damaged), None);
+        // What was found by reading the copies is repaired by reading them.
+        let said = failure("t", false, true, &damaged).ok_or_else(|| anyhow!("a check passed"))?;
+        assert!(
+            said.ends_with("Run `backup verify t --repair --deep`."),
+            "{said}"
+        );
 
         let lost = VerifyReport {
             missing: 2,
             unrecoverable: vec!["aa".to_string(), "bb".to_string()],
             ..report()
         };
-        let said = failure("t", true, &lost).ok_or_else(|| anyhow!("a repair passed"))?;
+        let said = failure("t", true, false, &lost).ok_or_else(|| anyhow!("a repair passed"))?;
         assert!(said.starts_with("2 content object(s) could not be recovered"));
 
         // What could not be checked comes first, and what is missing is still said.
@@ -314,7 +390,7 @@ mod tests {
             troubles: vec!["cannot read a at /x".to_string()],
             ..report()
         };
-        let said = failure("t", false, &both).ok_or_else(|| anyhow!("a check passed"))?;
+        let said = failure("t", false, false, &both).ok_or_else(|| anyhow!("a check passed"))?;
         assert!(said.starts_with("1 blob copy(ies) could not be checked:"));
         assert!(said.ends_with("\n1 blob copy(ies) are missing. Run `backup verify t --repair`."));
         Ok(())
@@ -371,6 +447,7 @@ mod tests {
         Action::Verify {
             name: "t".to_string(),
             repair,
+            deep: false,
             wait: false,
         }
     }

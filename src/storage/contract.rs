@@ -1,7 +1,7 @@
 //! What every backend has to do, as a test that each backend runs on a store of
 //! its own that holds nothing yet.
 
-use super::{BlobId, BlobStore, ObjectKey, ObjectMeta};
+use super::{BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength};
 use anyhow::Result;
 use std::ops::Range;
 
@@ -11,6 +11,7 @@ pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
     each_kind_of_object_round_trips(store).await?;
     put_replaces(store).await?;
     ranges_are_read_exactly(store).await?;
+    a_whole_object_is_read_by_its_length(store).await?;
     only_blobs_are_listed(store).await?;
     delete_removes_once(store).await
 }
@@ -162,6 +163,48 @@ async fn ranges_are_read_exactly<S: BlobStore>(store: &S) -> Result<()> {
         store.put(&key, b"").await?;
         assert!(store.get(&key, Some(0..0)).await?.is_empty(), "{key:?}");
         assert!(store.get(&key, Some(0..1)).await.is_err(), "{key:?}");
+
+        store.delete(&key).await?;
+    }
+
+    Ok(())
+}
+
+/// An object is read whole when it has the length that is given, and not at
+/// all when it has another: neither its beginning nor more than was asked for.
+async fn a_whole_object_is_read_by_its_length<S: BlobStore>(store: &S) -> Result<()> {
+    let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(1000).collect();
+    let size = u64::try_from(bytes.len())?;
+
+    for key in [blob("0123abcd")?, ObjectKey::Catalog(2), ObjectKey::Head] {
+        // Nothing is there yet: an error, and not one that says that an
+        // object of another length is.
+        for len in [0, size] {
+            let error = store.get_whole(&key, len).await.err();
+            assert!(
+                error.is_some_and(|error| error.downcast_ref::<OtherLength>().is_none()),
+                "{key:?} {len}"
+            );
+        }
+
+        store.put(&key, &bytes).await?;
+        assert_eq!(store.get_whole(&key, size).await?, bytes, "{key:?}");
+        for other in [0, 1, size - 1, size + 1, u64::MAX] {
+            let error = store.get_whole(&key, other).await.err();
+            assert_eq!(
+                error.and_then(|error| error.downcast_ref::<OtherLength>().copied()),
+                Some(OtherLength { wanted: other }),
+                "{key:?} {other}"
+            );
+        }
+
+        store.put(&key, b"").await?;
+        assert!(store.get_whole(&key, 0).await?.is_empty(), "{key:?}");
+        let error = store.get_whole(&key, 1).await.err();
+        assert!(
+            error.is_some_and(|error| error.downcast_ref::<OtherLength>().is_some()),
+            "{key:?}"
+        );
 
         store.delete(&key).await?;
     }

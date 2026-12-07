@@ -61,8 +61,12 @@ Three choices define it:
 ## 4. Catalog & identity (implemented)
 
 - Authoritative metadata is a local SQLite catalog (`~/.backup/<name>.db`).
-- `Files(hash UNIQUE, encrypted_key, ephemeral_public_key)` — `hash` is the
-  **keyed-BLAKE3 content id**; one row per unique content. `Paths` + `FileNames`
+- `Files(hash UNIQUE, encrypted_key, ephemeral_public_key, blob_len, blob_hash)`
+  — `hash` is the **keyed-BLAKE3 content id**; one row per unique content.
+  `blob_len` and `blob_hash` are the length and the plain BLAKE3 of the sealed
+  blob (catalog format 4): what a copy is checked against, without a secret.
+  They are recorded and replaced together with the key, and are NULL while no
+  blob was stored under it. `Paths` + `FileNames`
   track version intervals (`first_version`, `last_version`); `Versions`
   records runs.
 - Files carry a durable id (`FileNames.name_id`) used by `view <name> <id>` and
@@ -197,9 +201,9 @@ place that tells an `s3://` target from a path. Every backend passes the same
 contract tests (`storage::contract`).
 
 - `put` replaces an object that is there (§6.7 says why a blob found in place
-  is not kept yet). `run` and `verify --repair` write a blob only through
-  `store_blob`, which is where a blob will be created only if absent once the
-  catalog records what the sealed bytes are.
+  is written again). `run` and `verify --repair` write a blob only through
+  `store_blob`, which is where a blob can be created only if absent (#39) now
+  that the catalog records what the sealed bytes are (`blob_len`, `blob_hash`).
 - `get` with a range gives exactly those bytes or fails; `head` tells "absent"
   from "could not tell", which is an error.
 - `list_blobs` gives every blob or fails. `verify` does not use it: it asks
@@ -266,7 +270,7 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   change detection (§6.7), plus a `changed-during-backup` flag.
 - Per-`(chunk/pack, destination)` **upload status** (pending/uploaded/verified)
   for the resumable, multi-destination upload state machine (§6.7).
-  **Implemented for whole-file blobs** (catalog format 3):
+  **Implemented for whole-file blobs** (since catalog format 3):
   `Destinations(dest_id, kind, target, endpoint, region, credential_ref,
   created_at)`, `BlobCopies(file_id, dest_id, state, uploaded_at, verified_at)`
   and `VersionSeals(version_id, dest_id, sealed_at)`. A blob is at a destination
@@ -346,16 +350,30 @@ way): it is not trusted, and the next run writes over it, with a copy of the
 blob from a destination that has it on record, or, when none has, with the
 content sealed again. So a blob can still be overwritten on a retry; never one
 that is on record. Putting a blob only where none is (write-once destinations, #39) needs
-a way to tell that a blob found in place is the one the catalog's key opens,
-which is what a recorded ciphertext hash is for (#38). A stopped run also
+a way to tell that a blob found in place is the one the catalog's key opens:
+the digest recorded with the key (`blob_len`, `blob_hash`) is that way. A stopped run also
 leaves the content it stored on record without a version that has it; if the
 file is gone by the next run, that content stays, unused, until `prune` (#44).
 `verify` owes it to no destination (it is neither missing where it is lacking
 nor copied there), but looks at its recorded copies, because the run that finds
-the content again goes by them: `--repair` records one that is gone as lost.
+the content again goes by them: `--repair` records one that is gone or damaged
+as lost.
 
-A blob found at a destination without a record is never trusted: it may be
-sealed under a key the catalog never got. A destination that fails is left out
+A copy is passed on only when its bytes are those on record: `run` (backfill)
+and `verify --repair` read the copy they work from and compare it with the
+digest before they write it anywhere. One that differs is damaged: `run` leaves
+it and its record alone and the destination incomplete; a repair records it as
+lost and writes it again. A blob found at a destination without a record is
+not trusted by a check or a run: it may be sealed under a key the catalog never
+got. A repair that has no recorded copy to work from compares it with the
+digest: when it is the blob on record, the recorded key opens it, and it is the
+copy to work from instead of being written over by a re-seal. Its destination
+gets the blob like the others: written again from those bytes (`put`), and then
+recorded, because only a `put` that returned says that the file and its name
+are on disk. Something of the recorded size there that cannot be read may be
+that copy: it is a trouble, and the content is not sealed again while it is
+there. A destination that cannot be looked at says nothing either way and does
+not hold a re-seal back. A destination that fails is left out
 for the rest of the run and does not stop it; the version is recorded, sealed
 where it is complete, and the command exits non-zero. The transaction that
 records a version seals it at every destination that holds all of its blobs,
@@ -384,8 +402,8 @@ that puts it in place, and then the directory it is in, and once the name of
 each directory that leads to it from the root (and of what had to be made above
 the root): a copy is recorded only after `put` returns, so a record does not
 outlast its blob in a power failure. A filesystem that has no sync for a
-directory is taken at its word. `verified` means found in place; checking the bytes needs a recorded
-ciphertext hash (#38). A filesystem destination is its absolute path; nothing
+directory is taken at its word. `verified` means found in place with the recorded size; `verify --deep`
+reads every recorded copy and compares its bytes with the digest. A filesystem destination is its absolute path; nothing
 ties the record to the disk mounted there (a store identifier would). `run` backfills the current snapshot only; a file that only
 earlier versions have is not copied to a destination added later.
 
@@ -441,8 +459,9 @@ A faithful restore needs more than bytes:
   genuine manifest. A fresh DR client has no local state, so it authenticates via
   the MAC and trusts the store's latest on first use.
 - **Append-only / immutability (ransomware defense).** The data model is
-  already append-only *by construction* (content-addressed blobs are only ever
-  added, never overwritten). Enforce it at the storage layer so a *compromised*
+  append-only *by intent* (content-addressed blobs are added; today a retry
+  or a repair can still write a blob again over one that is not on record or is
+  damaged, §6.7, until destinations are write-once, #39). Enforce it at the storage layer so a *compromised*
   client can't erase history, not just a well-behaved one: the routine backup
   credential is **write-but-not-delete** (e.g. S3 `PutObject` allowed,
   `DeleteObject` denied), ideally with **Object Lock (WORM) + versioning** so
@@ -483,10 +502,9 @@ A faithful restore needs more than bytes:
     hold it, in configured order, then from the others as a read-only fallback
     (a copy without a record is the content if the key on record opens it and
     its keyed digest is the content id). Content is written only after that
-    digest matches. A restore that needed such a copy says so and does not point
-    to `verify --repair`: until copies are checked by their ciphertext (#38), a
-    repair copies from a recorded holder without looking at its bytes, and
-    would put a damaged recorded copy over the good one.
+    digest matches. A restore that needed such a copy says so and points to
+    `verify --repair --deep`, which compares every copy with the recorded
+    digest: it works from the good copy and writes the others again.
   - `--into` is required. A file goes to `DIR/<its whole original path>`. The
     writer opens `DIR` once and works relative to open directories from there,
     never following a link below `DIR`; a path on record with a `.` or `..`
@@ -625,8 +643,10 @@ the least risk; nothing in a later phase blocks an earlier one.
 
 ### Phase 4 — integrity & lifecycle
 - [ ] Manifest MAC (naming-key) + local rollback state (§7)
-- [x] `verify`/`check` `--repair` — existence check + repair (copy from a healthy
-      destination, else re-seal from source); `--deep` (re-hash blobs) later (§8)
+- [x] `verify`/`check` `--repair` — existence and size check + repair (copy from a
+      healthy destination after comparing it with the recorded digest, else work
+      from an unrecorded copy that matches, else re-seal from source); `--deep` reads
+      and re-hashes every recorded copy (§8)
 - [ ] `prune` + GFS retention policy, on a separate delete-capable credential (§8)
 
 ### Phase 5 — nice-to-have / later

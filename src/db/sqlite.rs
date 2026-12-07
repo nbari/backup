@@ -3,6 +3,7 @@ use crate::{
     utils::{
         crypto::{content_key_aad, encrypt, generate_file_key},
         format::escaped_path,
+        hash::BlobDigest,
     },
 };
 use anyhow::{Result, anyhow};
@@ -28,7 +29,7 @@ use x25519_dalek::PublicKey;
 /// Every change to the schema gets a new number, however small: format 1 had the
 /// same columns in tables that were not `STRICT`, and format 2 knew which content
 /// a backup holds but not which destination stores it.
-const CATALOG_FORMAT: i64 = 3;
+const CATALOG_FORMAT: i64 = 4;
 
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.
@@ -79,6 +80,19 @@ pub enum CopyState {
     Verified,
     /// Not at the destination, and not restored there.
     Lost,
+}
+
+/// What is recorded of a blob that was sealed now (see
+/// [`SqliteCatalog::record_sealed_copy`]): the key it was sealed under, wrapped,
+/// and the digest that tells its copies from anything else.
+#[derive(Clone, Copy, Debug)]
+pub struct SealedKey<'a> {
+    /// The content key, wrapped to the backup's public key.
+    pub wrapped: &'a [u8],
+    /// The ephemeral public key the content key was wrapped with.
+    pub eph: &'a [u8; 32],
+    /// The digest of the sealed blob.
+    pub digest: BlobDigest,
 }
 
 /// One scan to record as a version (see [`SqliteCatalog::record_scan`]).
@@ -411,6 +425,48 @@ impl SqliteCatalog {
         }
     }
 
+    /// The digest of the blob on record for each content id that has one: what
+    /// a copy of the blob is checked against. Content whose key was never used
+    /// (it was stored nowhere) has none.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be queried or a digest is malformed.
+    pub fn blob_digests(&self) -> Result<HashMap<String, BlobDigest>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn
+            .prepare("SELECT hash, blob_len, blob_hash FROM Files WHERE blob_hash IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+
+        let mut digests = HashMap::new();
+        while let Some(row) = rows.next()? {
+            if let Some(digest) = blob_digest_of(row.get(1)?, row.get(2)?)? {
+                digests.insert(row.get(0)?, digest);
+            }
+        }
+
+        Ok(digests)
+    }
+
+    /// The digest of the blob on record for one content id, if it has one.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be queried or the digest is malformed.
+    pub fn blob_digest(&self, hash: &str) -> Result<Option<BlobDigest>> {
+        let conn = self.pool.get()?;
+        let row: Option<(Option<i64>, Option<Vec<u8>>)> = conn
+            .query_row(
+                "SELECT blob_len, blob_hash FROM Files WHERE hash = ?1",
+                params![hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        match row {
+            Some((len, hash)) => blob_digest_of(len, hash),
+            None => Ok(None),
+        }
+    }
+
     /// For every content id the catalog knows, the destinations that are
     /// recorded as holding its blob. Content that was never stored anywhere is
     /// listed with no destination: its key is recorded, a blob under it is not.
@@ -461,7 +517,7 @@ impl SqliteCatalog {
             let file_id = get_file_id(&tx, hash)?
                 .ok_or_else(|| anyhow!("No content {hash} in the catalog"))?;
             match state {
-                CopyState::Uploaded => record_uploaded_copy(&tx, file_id, *dest_id)?,
+                CopyState::Uploaded => record_uploaded_copy(&tx, file_id, hash, *dest_id)?,
                 // Only a copy that counts is confirmed: one that is not on
                 // record (any more) becomes a copy by being written.
                 CopyState::Verified => {
@@ -528,12 +584,12 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if a copy made under another key is on record for the
-    /// content, or if the update fails.
+    /// content, if another blob is on record under this key, or if the update
+    /// fails.
     pub fn record_sealed_copy(
         &self,
         hash: &str,
-        wrapped: &[u8],
-        eph: &[u8; 32],
+        sealed: &SealedKey<'_>,
         stored_at: i64,
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
@@ -541,14 +597,14 @@ impl SqliteCatalog {
 
         let file_id = match get_file_id(&tx, hash)? {
             Some(file_id) => {
-                if !has_key(&tx, file_id, wrapped, eph)? {
-                    replace_key(&tx, file_id, hash, wrapped, eph)?;
+                if !has_key(&tx, file_id, sealed)? {
+                    replace_key(&tx, file_id, hash, sealed)?;
                 }
                 file_id
             }
-            None => insert_file(&tx, hash, wrapped, eph)?,
+            None => insert_file(&tx, hash, sealed.wrapped, sealed.eph, Some(&sealed.digest))?,
         };
-        record_uploaded_copy(&tx, file_id, stored_at)?;
+        record_uploaded_copy(&tx, file_id, hash, stored_at)?;
 
         tx.commit()?;
 
@@ -996,11 +1052,18 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             value TEXT NOT NULL
         ) STRICT;
 
+        -- blob_len and blob_hash are the length and the plain BLAKE3 of the
+        -- blob that was sealed under the key: what a copy is checked against.
+        -- Both are NULL while no blob was stored under the key.
         CREATE TABLE Files (
             file_id INTEGER PRIMARY KEY,
             hash TEXT NOT NULL UNIQUE,
             encrypted_key BLOB NOT NULL,
-            ephemeral_public_key BLOB NOT NULL
+            ephemeral_public_key BLOB NOT NULL,
+            blob_len INTEGER CHECK (blob_len >= 0),
+            blob_hash BLOB CHECK (length(blob_hash) = 32),
+
+            CHECK ((blob_len IS NULL) = (blob_hash IS NULL))
         ) STRICT;
 
         CREATE TABLE Paths (
@@ -1438,28 +1501,53 @@ fn recorded_copies(conn: &Connection, in_versions: bool) -> Result<HashMap<Strin
     Ok(copies)
 }
 
-/// Whether this is the key on record for a content.
-fn has_key(conn: &Connection, file_id: i64, wrapped: &[u8], eph: &[u8; 32]) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (
-             SELECT 1
+/// Whether this is the key on record for a content, with the blob that was
+/// sealed under it. One key seals one blob: the same key with another blob is
+/// an error.
+fn has_key(conn: &Connection, file_id: i64, sealed: &SealedKey<'_>) -> Result<bool> {
+    let recorded: Option<(Option<i64>, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT blob_len, blob_hash
              FROM Files
-             WHERE file_id = ?1 AND encrypted_key = ?2 AND ephemeral_public_key = ?3
-         )",
-        params![file_id, wrapped, eph.as_slice()],
-        |row| row.get(0),
-    )?)
+             WHERE file_id = ?1 AND encrypted_key = ?2 AND ephemeral_public_key = ?3",
+            params![file_id, sealed.wrapped, sealed.eph.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some(recorded) = recorded else {
+        return Ok(false);
+    };
+    if blob_digest_of(recorded.0, recorded.1)? != Some(sealed.digest) {
+        return Err(anyhow!(
+            "Another blob is on record under the key that this one was sealed under"
+        ));
+    }
+
+    Ok(true)
+}
+
+/// The digest in a `Files` row, if a blob was stored under the row's key.
+fn blob_digest_of(len: Option<i64>, hash: Option<Vec<u8>>) -> Result<Option<BlobDigest>> {
+    let (Some(len), Some(hash)) = (len, hash) else {
+        return Ok(None);
+    };
+
+    Ok(Some(BlobDigest {
+        len: u64::try_from(len).map_err(|_| anyhow!("stored blob length is negative"))?,
+        hash: hash
+            .try_into()
+            .map_err(|_| anyhow!("stored blob hash has wrong length"))?,
+    }))
+}
+
+/// A blob length as the catalog stores it.
+fn stored_len(digest: &BlobDigest) -> Result<i64> {
+    i64::try_from(digest.len).map_err(|_| anyhow!("blob length {} is out of range", digest.len))
 }
 
 /// Give a content a new key. No copy made under the recorded key is opened by
 /// the new one, so a key that a recorded copy still needs is not replaced.
-fn replace_key(
-    conn: &Connection,
-    file_id: i64,
-    hash: &str,
-    wrapped: &[u8],
-    eph: &[u8; 32],
-) -> Result<()> {
+fn replace_key(conn: &Connection, file_id: i64, hash: &str, sealed: &SealedKey<'_>) -> Result<()> {
     let held: bool = conn.query_row(
         "SELECT EXISTS (
              SELECT 1
@@ -1475,15 +1563,35 @@ fn replace_key(
         ));
     }
     conn.execute(
-        "UPDATE Files SET encrypted_key = ?2, ephemeral_public_key = ?3 WHERE file_id = ?1",
-        params![file_id, wrapped, eph.as_slice()],
+        "UPDATE Files
+         SET encrypted_key = ?2, ephemeral_public_key = ?3, blob_len = ?4, blob_hash = ?5
+         WHERE file_id = ?1",
+        params![
+            file_id,
+            sealed.wrapped,
+            sealed.eph.as_slice(),
+            stored_len(&sealed.digest)?,
+            sealed.digest.hash.as_slice()
+        ],
     )?;
 
     Ok(())
 }
 
-/// Record that a blob was written to a destination now.
-fn record_uploaded_copy(conn: &Connection, file_id: i64, dest_id: i64) -> Result<()> {
+/// Record that a blob was written to a destination now. A copy is a copy of
+/// the blob on record: content that has none (its key was never used) cannot
+/// have one.
+fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i64) -> Result<()> {
+    let sealed: bool = conn.query_row(
+        "SELECT blob_hash IS NOT NULL FROM Files WHERE file_id = ?1",
+        params![file_id],
+        |row| row.get(0),
+    )?;
+    if !sealed {
+        return Err(anyhow!(
+            "Cannot record a copy of {hash}: no blob is on record for it"
+        ));
+    }
     conn.execute(
         "INSERT INTO BlobCopies (file_id, dest_id, state, uploaded_at)
          VALUES (?1, ?2, 'uploaded', unixepoch())
@@ -1776,15 +1884,28 @@ fn get_or_insert_file(conn: &Connection, hash: &str, public_key: PublicKey) -> R
     // its own, which the run that stores the content replaces.
     let (wrapped, e_public) = encrypted_file_key(public_key, hash)?;
 
-    insert_file(conn, hash, &wrapped, &e_public)
+    insert_file(conn, hash, &wrapped, &e_public, None)
 }
 
 /// Insert the `Files` row of a content id that is new, and return its id.
-fn insert_file(conn: &Connection, hash: &str, wrapped: &[u8], eph: &[u8; 32]) -> Result<i64> {
+/// `digest` is that of the blob sealed under the key, when one was stored.
+fn insert_file(
+    conn: &Connection,
+    hash: &str,
+    wrapped: &[u8],
+    eph: &[u8; 32],
+    digest: Option<&BlobDigest>,
+) -> Result<i64> {
     conn.execute(
-        "INSERT INTO Files (hash, encrypted_key, ephemeral_public_key)
-         VALUES (?1, ?2, ?3)",
-        params![hash, wrapped, eph.as_slice()],
+        "INSERT INTO Files (hash, encrypted_key, ephemeral_public_key, blob_len, blob_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            hash,
+            wrapped,
+            eph.as_slice(),
+            digest.map(stored_len).transpose()?,
+            digest.map(|digest| digest.hash.as_slice())
+        ],
     )?;
 
     get_file_id(conn, hash)?.ok_or_else(|| anyhow!("Failed to get inserted file id"))
@@ -1872,6 +1993,16 @@ mod tests {
         PathBuf::from(OsStr::from_bytes(bytes))
     }
 
+    /// A key as it is recorded with the blob sealed under it. The digest goes
+    /// with the key: one key seals one blob.
+    fn sealed_key<'a>(wrapped: &'a [u8], eph: &'a [u8; 32]) -> SealedKey<'a> {
+        SealedKey {
+            wrapped,
+            eph,
+            digest: BlobDigest::of(wrapped),
+        }
+    }
+
     /// Record a full scan of `files` (path bytes and content id) as a new version.
     fn scan(catalog: &SqliteCatalog, files: &[(&[u8], &str)]) -> Result<i64> {
         scan_storing(catalog, files, &[])
@@ -1885,14 +2016,14 @@ mod tests {
         copies: &[(&str, i64)],
     ) -> Result<i64> {
         let version = catalog.create_version()?;
-        // The blob of content that is new comes with the key it was sealed under.
-        let known = catalog.recorded_copies()?;
+        // The blob of content that had none comes with the key it was sealed
+        // under; a further copy of a blob is one under the key on record.
         for (hash, dest_id) in copies {
-            if known.contains_key(*hash) {
+            if catalog.blob_digest(hash)?.is_some() {
                 let uploaded = ((*hash).to_string(), *dest_id, CopyState::Uploaded);
                 catalog.record_copy_states(&[uploaded])?;
             } else {
-                catalog.record_sealed_copy(hash, &[1], &[2; 32], *dest_id)?;
+                catalog.record_sealed_copy(hash, &sealed_key(&[1], &[2; 32]), *dest_id)?;
             }
         }
         let scanned: Vec<ScannedFile> = files
@@ -1946,6 +2077,63 @@ mod tests {
             .ok_or_else(|| anyhow!("no content {hash}"))?;
         holders.sort_unstable();
         Ok(holders)
+    }
+
+    /// The digest of a blob is recorded with the key the blob was sealed
+    /// under, and replaced with it. Content whose key was never used has no
+    /// blob, so no copy of one can be put on record for it.
+    #[test]
+    fn the_digest_of_a_blob_is_recorded_with_its_key() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with_destinations()?;
+        let uploaded = |dest_id| ("h1".to_string(), dest_id, CopyState::Uploaded);
+        let lost = |dest_id| ("h1".to_string(), dest_id, CopyState::Lost);
+
+        // Recorded without a blob anywhere: a key, and nothing sealed under it.
+        scan(&catalog, &[(b"/b/x", "h1")])?;
+        assert_eq!(catalog.blob_digest("h1")?, None);
+        assert!(catalog.blob_digests()?.is_empty());
+        let error = catalog
+            .record_copy_states(&[uploaded(a)])
+            .err()
+            .ok_or_else(|| anyhow!("a copy of no blob was recorded"))?;
+        assert!(
+            error.to_string().contains("no blob is on record"),
+            "{error}"
+        );
+        assert_eq!(holders(&catalog, "h1")?, Vec::<i64>::new());
+
+        // The first copy brings the key and the digest; a further copy of the
+        // same blob is one under them.
+        let first = sealed_key(&[5; 61], &[4; 32]);
+        catalog.record_sealed_copy("h1", &first, a)?;
+        assert_eq!(catalog.blob_digest("h1")?, Some(first.digest));
+        catalog.record_sealed_copy("h1", &first, b)?;
+        assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
+
+        // One key seals one blob.
+        let other_blob = SealedKey {
+            digest: BlobDigest::of(b"another blob"),
+            ..first
+        };
+        let error = catalog
+            .record_sealed_copy("h1", &other_blob, b)
+            .err()
+            .ok_or_else(|| anyhow!("another blob was recorded under the key"))?;
+        assert!(error.to_string().contains("Another blob"), "{error}");
+        assert_eq!(catalog.blob_digest("h1")?, Some(first.digest));
+
+        // Sealed again once no copy is on record: the digest goes with the key.
+        catalog.record_copy_states(&[lost(a), lost(b)])?;
+        let second = sealed_key(&[6; 61], &[4; 32]);
+        catalog.record_sealed_copy("h1", &second, b)?;
+        assert_ne!(first.digest, second.digest);
+        assert_eq!(
+            catalog.blob_digests()?,
+            HashMap::from([("h1".to_string(), second.digest)])
+        );
+        assert_eq!(catalog.blob_digest("unknown")?, None);
+
+        Ok(())
     }
 
     #[test]
@@ -2021,8 +2209,8 @@ mod tests {
 
         // What a run leaves when it is stopped after two blobs.
         catalog.create_version()?;
-        catalog.record_sealed_copy("h1", &[5; 61], &[4; 32], a)?;
-        catalog.record_sealed_copy("gone", &[3; 61], &[2; 32], a)?;
+        catalog.record_sealed_copy("h1", &sealed_key(&[5; 61], &[4; 32]), a)?;
+        catalog.record_sealed_copy("gone", &sealed_key(&[3; 61], &[2; 32]), a)?;
         assert_eq!(catalog.latest_version()?, None);
         assert_eq!(catalog.wrapped_content_key("h1")?, key);
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
@@ -2050,7 +2238,7 @@ mod tests {
         assert_eq!(owed.len(), 2);
 
         // A further copy of the same blob comes with the same key.
-        catalog.record_sealed_copy("h1", &[5; 61], &[4; 32], b)?;
+        catalog.record_sealed_copy("h1", &sealed_key(&[5; 61], &[4; 32]), b)?;
         assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
         assert_eq!(catalog.wrapped_content_key("h1")?, key);
 
@@ -2188,13 +2376,13 @@ mod tests {
         // A recorded copy needs the key.
         assert!(
             catalog
-                .record_sealed_copy("h1", &[9; 61], &[8; 32], a)
+                .record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), a)
                 .is_err()
         );
         catalog.record_copy_states(&[lost(a)])?;
         assert!(
             catalog
-                .record_sealed_copy("h1", &[9; 61], &[8; 32], a)
+                .record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), a)
                 .is_err()
         );
         assert_eq!(catalog.wrapped_content_key("h1")?, old_key);
@@ -2202,7 +2390,7 @@ mod tests {
 
         // Lost everywhere, sealed again and stored at one destination.
         catalog.record_copy_states(&[lost(b)])?;
-        catalog.record_sealed_copy("h1", &[9; 61], &[8; 32], a)?;
+        catalog.record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), a)?;
         let new_key = Some((vec![9; 61], [8; 32]));
         assert_eq!(catalog.wrapped_content_key("h1")?, new_key);
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
@@ -2213,16 +2401,16 @@ mod tests {
         // that differs in either part is another blob.
         assert!(
             catalog
-                .record_sealed_copy("h1", &[9; 61], &[7; 32], b)
+                .record_sealed_copy("h1", &sealed_key(&[9; 61], &[7; 32]), b)
                 .is_err()
         );
         assert!(
             catalog
-                .record_sealed_copy("h1", &[1; 61], &[8; 32], b)
+                .record_sealed_copy("h1", &sealed_key(&[1; 61], &[8; 32]), b)
                 .is_err()
         );
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
-        catalog.record_sealed_copy("h1", &[9; 61], &[8; 32], b)?;
+        catalog.record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), b)?;
         assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
         assert_eq!(catalog.wrapped_content_key("h1")?, new_key);
 
@@ -2737,22 +2925,19 @@ mod tests {
         )?;
 
         let (open, initialize): (Open, Open) = (SqliteCatalog::open, SqliteCatalog::initialize);
+        let unsupported = |format: i64| format!("Catalog format {format} is not supported");
+        let (too_new, too_old) = (
+            unsupported(CATALOG_FORMAT + 1),
+            unsupported(CATALOG_FORMAT - 1),
+        );
         for (db_path, message, attempts) in [
             (
                 &earlier,
                 "created by an earlier version",
                 vec![open, initialize],
             ),
-            (
-                &later,
-                "Catalog format 4 is not supported",
-                vec![open, initialize],
-            ),
-            (
-                &previous,
-                "Catalog format 2 is not supported",
-                vec![open, initialize],
-            ),
+            (&later, too_new.as_str(), vec![open, initialize]),
+            (&previous, too_old.as_str(), vec![open, initialize]),
             (
                 &marked,
                 "Catalog format 0 is not supported",
