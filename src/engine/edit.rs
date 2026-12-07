@@ -12,7 +12,7 @@
 use crate::{
     db::sqlite::SqliteCatalog,
     engine::{
-        create::{ensure_absolute_sources, get_unique_dir_parents},
+        create::{ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents},
         lock::CatalogLock,
     },
     utils::format::escaped_path,
@@ -50,6 +50,7 @@ pub struct EditBackupResult {
 /// something while another command is at work on the backup.
 pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     ensure_absolute_sources(request.add_directories.iter().chain(&request.add_files))?;
+    ensure_absolute_destinations(&request.add_destinations)?;
     // Resolved once: the lock and the catalog are in one directory, wherever the
     // working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
@@ -408,6 +409,28 @@ mod tests {
         assert_eq!(result.directories, Vec::<PathBuf>::new());
         assert_eq!(result.files, Vec::<PathBuf>::new());
         assert_eq!(result.unmatched_removals, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_relative_destination_is_refused() -> Result<()> {
+        let (temp_dir, name) = setup(&["/data/a"], &[])?;
+
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec!["store".to_string()];
+        let error = edit(req)
+            .err()
+            .ok_or_else(|| anyhow!("a relative destination was accepted"))?;
+        assert!(error.to_string().contains("must be absolute"), "{error}");
+
+        // A bucket is not a path.
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec!["s3://bucket/prefix".to_string()];
+        assert_eq!(
+            edit(req)?.destinations,
+            vec!["s3://bucket/prefix".to_string()]
+        );
 
         Ok(())
     }

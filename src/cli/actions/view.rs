@@ -1,7 +1,9 @@
 use crate::{
     cli::{actions::Action, globals::GlobalArgs},
+    db::sqlite::DestinationSeal,
     engine::view::{
         ViewTarget, build_tree, load_snapshot, parse_target, render_lines, resolve_file,
+        version_seals,
     },
     utils::format::escaped_path,
 };
@@ -56,6 +58,9 @@ fn list_tree(
         if let Some(root) = root {
             println!("Path: {}", escaped_path(root));
         }
+        for line in seal_lines(&snapshot.seals) {
+            println!("{line}");
+        }
         println!();
     }
 
@@ -90,11 +95,38 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
             println!("File #{id} (version {resolved_version}):");
             println!("  {}", escaped_path(&path));
             println!("Would restore to: {}", escaped_path(&path));
+            // A file is restored with its version: from a destination that holds
+            // the version in full.
+            if let Some((_, seals)) = version_seals(&globals.home, name, Some(resolved_version))? {
+                for line in seal_lines(&seals) {
+                    println!("{line}");
+                }
+            }
         }
         None => println!("No file with id {id} in version {resolved_version}."),
     }
 
     Ok(())
+}
+
+/// Where a version can be restored from: one line per configured destination,
+/// below a heading. A destination holds a version once every blob of it is
+/// stored there.
+pub(crate) fn seal_lines(seals: &[DestinationSeal]) -> Vec<String> {
+    if seals.is_empty() {
+        return vec!["Restorable from: nowhere (no destination configured)".to_string()];
+    }
+
+    let mut lines = vec!["Restorable from:".to_string()];
+    for seal in seals {
+        let state = match seal.sealed_at {
+            Some(sealed_at) => format!("yes{}", format_timestamp(Some(sealed_at))),
+            None => "no (not every blob of this version is stored there)".to_string(),
+        };
+        lines.push(format!("  {}: {state}", seal.target));
+    }
+
+    lines
 }
 
 fn format_timestamp(timestamp: Option<i64>) -> String {
@@ -105,7 +137,29 @@ fn format_timestamp(timestamp: Option<i64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_timestamp;
+    use super::{format_timestamp, seal_lines};
+    use crate::db::sqlite::DestinationSeal;
+
+    #[test]
+    fn each_destination_says_whether_the_version_is_restorable_from_it() {
+        let seal = |target: &str, sealed_at| DestinationSeal {
+            target: target.to_string(),
+            sealed_at,
+        };
+
+        assert_eq!(
+            seal_lines(&[seal("/mnt/a", Some(0)), seal("s3://bucket/b", None)]),
+            vec![
+                "Restorable from:",
+                "  /mnt/a: yes (1970-01-01 00:00:00 UTC)",
+                "  s3://bucket/b: no (not every blob of this version is stored there)",
+            ]
+        );
+        assert_eq!(
+            seal_lines(&[]),
+            vec!["Restorable from: nowhere (no destination configured)"]
+        );
+    }
 
     #[test]
     fn formats_timestamp_in_utc() {

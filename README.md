@@ -26,6 +26,9 @@ Implemented:
 - compress (zstd) + encrypt (ChaCha20-Poly1305) each new file's content and write
   the blob to every configured filesystem destination, deduplicated by content id
   (whole-file blobs)
+- record which destination holds which blob: a destination that is added later,
+  or that failed during a run, is brought up to date by the next run, and each
+  version says which destinations it can be restored from
 - verify stored blobs against the catalog and repair missing copies
   (copy from a healthy destination, or re-seal from the source file)
 - lock a backup while a command changes it (`run`, `verify --repair`, `edit`,
@@ -88,11 +91,55 @@ no destination set it records metadata only. Restore is not wired yet (the store
 blobs are already decryptable — proven by tests). Current limits: whole-file
 blobs, filesystem destinations only (S3 via `s3m` is planned).
 
-A version is marked **complete** only when its metadata is committed (after all
-its blobs are stored), so an **interrupted run is safe**: it leaves an unfinished
-version that `view` ignores (showing the last completed snapshot), and a re-run
-re-stores any affected content correctly. Orphaned blobs from an interrupted run
-are harmless and will be reclaimed by a future `prune`.
+**Each destination is kept up to date on its own.** The catalog records which
+destination holds which blob, and every run stores, at each destination, the
+blobs of the current files that it does not hold yet:
+
+- A destination added with `backup edit mybackup -t <path>` is filled by the next
+  run with everything that is backed up now, copied from a destination that
+  already holds it (the same bytes, so one key opens every copy).
+- Content that was recorded while the backup had no destination is stored once
+  it has one.
+- A destination that cannot be written to (a disk that is full, a mount that is
+  gone) does not stop the run. The other destinations are supplied, the version
+  is recorded, and the run then **exits with status 1** and names the destination
+  that failed. The next run stores there what is missing. The same goes for a
+  destination that did not get a blob because no copy of it could be read.
+- A file that could not be read stays in the version as it was backed up last,
+  and its blob is copied to a destination that lacks it like any other. If no
+  destination holds that blob (it was recorded while the backup had none), there
+  is nothing to store it from: the destination is reported as not supplied and
+  the run exits with status 1, until the file can be read again.
+
+A version can be restored from a destination once that destination holds every
+blob of it. `run` prints this for each destination, and `view` and `restore`
+show it for the version they are asked about:
+
+```text
+Stored 2 object(s).
+  /mnt/disk-a: 2 stored, holds version 3 in full
+  /mnt/disk-b: 0 stored, holds version 3 in full
+```
+
+A run fills a destination with what is backed up *now*. Files that only earlier
+versions have are not copied to a destination that was added later, so those
+versions stay restorable only from the destinations that had them.
+
+Removing a destination (`backup edit mybackup --rm-to <path>`) forgets what it holds.
+Added again, it counts as empty and the next run fills it again; the files
+already there are overwritten, not trusted.
+
+A destination path is stored as an absolute path (`-t store` means `store` below
+the directory you are in when you add it), so it is the same place wherever
+`run` is started from. The record of what a destination holds is about that
+path: `backup` does not notice when another disk, or none, is mounted there.
+Run `backup verify` after a destination was away.
+
+A version is marked **complete** only when its metadata is committed (after the
+run has stored what it could), so an **interrupted run is safe**: it leaves an
+unfinished version that `view` ignores (showing the last completed snapshot), and
+a re-run re-stores any affected content correctly. Orphaned blobs from an
+interrupted run are harmless and will be reclaimed by a future `prune`.
 
 Routine runs read the local `<name>.wkey` cache and need no secret, so they work
 unattended (for example from `cron`). If that cache file is missing, `run`
@@ -154,7 +201,7 @@ filesystem/LVM/ZFS snapshot is taken). What this means in practice:
   time, just not necessarily the instant `run` started. The next run picks up
   any later changes.
 
-Verify that stored data is still intact:
+Check that every stored blob is still in place:
 
 ```bash
 backup verify mybackup
@@ -163,7 +210,14 @@ backup verify mybackup
 `run` trusts the catalog when deciding what to upload, so a blob deleted directly
 from a destination (e.g. a botched sync, bit-rot cleanup, or an accidental `rm`)
 would otherwise go unnoticed. `verify` re-checks every destination against the
-catalog and reports any missing blob copies. It reads no secrets.
+catalog and reports any missing blob copies. It reads no secrets and does not
+update backup records or blobs.
+
+A destination holds a blob when the catalog records the copy **and** the file is
+in place as a regular file (a directory, a pipe or a device at its path is not
+one, and is not read). A file that is there without a record (left by a run that
+was interrupted, or by a destination that was removed and added again) does not
+count: nothing says that the key in the catalog opens it.
 
 Repair missing blobs with `--repair`:
 
@@ -177,11 +231,38 @@ For each missing blob, repair restores it the cheapest safe way:
   (the content key is unchanged, so all copies stay byte-identical), otherwise
 - **re-seal from the source file** when the blob is gone from *every* destination:
   the original file is re-read, checked against its content id, re-encrypted with a
-  fresh key, written to all destinations, and the catalog key is updated. Re-sealing
-  reads the source files and may prompt for the recovery mnemonic.
+  fresh key and written to the destinations; a repair replaces the catalog key
+  once the first of them has the new blob, together with the record of that
+  copy. Re-sealing reads the source files and may prompt for the recovery
+  mnemonic.
 
 A blob that is gone from every destination **and** whose source file is missing or
 has changed cannot be recovered; `verify --repair` lists those content ids.
+
+A repair also brings the catalog in line with what it found: a copy that is in
+place is marked verified, one that it wrote is marked uploaded, and one that is
+lost for good no longer counts as stored. The versions that need a lost blob are
+then no longer shown as restorable from that destination, and a version that a
+destination now holds in full is.
+
+A repair records each copy that is gone as it finds it and each copy as it
+writes it, so one that fails or is stopped half way (a destination that cannot
+be written to) has on record what it found and wrote up to then. Which versions
+a destination now holds in full is worked out at the end of a repair, and only
+for a destination where that repair got an answer for every blob: after one
+that was stopped, or that could not look at, read or write something there, a
+version may be shown as not restorable from a destination that holds all of it,
+until the next `verify --repair` that gets through.
+
+A recorded copy that cannot be looked at or read right now (a permission, an
+I/O error) is not treated as lost: its record stays and the blob is not sealed
+again while that copy may still be good. Such a copy, and a destination that
+does not take a blob, hold back nothing else: every other blob is checked and
+repaired, and the command then lists what it could not check or repair and
+exits with status 1. Run it again once the destination can be read and written.
+
+"In place" means that the blob is there, not that its bytes are intact: `verify`
+does not read the blobs yet.
 
 Show configured backups:
 
@@ -195,7 +276,8 @@ Browse the backed-up file tree of a snapshot (alias: `browse`):
 backup view mybackup
 ```
 
-`view` reads the versioned metadata and prints the actual captured file tree.
+`view` reads the versioned metadata and prints the actual captured file tree,
+below a header that says which destinations the version can be restored from.
 By default it shows the latest snapshot to a depth of 2, annotating deeper
 directories with their file count. Each file is shown with a stable id (`[N]`)
 in the left gutter. Use `-d`/`--depth N` (`0` for the full tree) and
@@ -229,8 +311,9 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 backup.
 
 The catalog carries a format number. A catalog in another format is refused with
-a message and left untouched; that includes catalogs made by 0.1.x, which stored
-names as text. There are no migrations yet: remove `~/.backup/<name>.db` and
+a message and left untouched; that includes catalogs made by earlier versions
+(0.1.x stored names as text, 0.2.0 did not record what each destination holds).
+There are no migrations yet: remove `~/.backup/<name>.db` and
 `~/.backup/<name>.wkey` and create the backup again with `backup new`. A 0.1.x
 binary cannot open a catalog made by this version either.
 

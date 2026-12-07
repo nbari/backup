@@ -7,7 +7,7 @@
 //! CLI action only prints.
 
 use crate::{
-    db::sqlite::{SqliteCatalog, ViewEntry},
+    db::sqlite::{DestinationSeal, SqliteCatalog, ViewEntry},
     utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
@@ -23,6 +23,8 @@ pub struct Snapshot {
     pub version: i64,
     pub timestamp: Option<i64>,
     pub entries: Vec<ViewEntry>,
+    /// For each configured destination, whether it holds this version in full.
+    pub seals: Vec<DestinationSeal>,
 }
 
 /// How a `view` target addresses the snapshot.
@@ -91,12 +93,39 @@ pub fn load_snapshot(
 
     let entries = catalog.view_entries(version, root)?;
     let timestamp = catalog.version_timestamp(version)?;
+    let seals = catalog.version_seals(version)?;
 
     Ok(Some(Snapshot {
         version,
         timestamp,
         entries,
+        seals,
     }))
+}
+
+/// For each configured destination, whether a version can be restored from it:
+/// whether the destination holds every blob of the version. `version` defaults
+/// to the latest completed one.
+///
+/// Returns `Ok(None)` when the backup has no completed version yet, otherwise
+/// the resolved version with the state of each destination.
+///
+/// # Errors
+/// Returns an error if the backup database is missing or cannot be read, or if
+/// `version` is not a completed version of the backup.
+pub fn version_seals(
+    config_dir: &Path,
+    name: &str,
+    version: Option<i64>,
+) -> Result<Option<(i64, Vec<DestinationSeal>)>> {
+    let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
+        return Ok(None);
+    };
+    if !catalog.is_completed_version(version)? {
+        return Err(anyhow!("Backup \"{name}\" has no version {version}."));
+    }
+
+    Ok(Some((version, catalog.version_seals(version)?)))
 }
 
 /// Resolve a file id to its full path at a version.
@@ -463,7 +492,7 @@ mod tests {
 
     // --- DB-backed integration tests ---
 
-    use crate::db::sqlite::ScannedFile;
+    use crate::db::sqlite::{ScanRecord, ScannedFile, SealedKeys};
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn public_key() -> PublicKey {
@@ -485,15 +514,18 @@ mod tests {
 
         let version = catalog.create_version()?;
         catalog.record_scan(
-            public_key(),
-            &crate::db::sqlite::SealedKeys::new(),
-            version,
-            &[
-                scanned("/srv/a/x.txt", "h1"),
-                scanned("/srv/a/y.txt", "h2"),
-                scanned("/srv/b/z.txt", "h3"),
-            ],
-            true,
+            &ScanRecord {
+                public_key: public_key(),
+                sealed_keys: &SealedKeys::new(),
+                version,
+                scanned_files: &[
+                    scanned("/srv/a/x.txt", "h1"),
+                    scanned("/srv/a/y.txt", "h2"),
+                    scanned("/srv/b/z.txt", "h3"),
+                ],
+                close_missing_files: true,
+                copies: &[],
+            },
             None,
         )?;
 
@@ -517,11 +549,14 @@ mod tests {
         // v1: the file exists.
         let v1 = catalog.create_version()?;
         catalog.record_scan(
-            public_key(),
-            &crate::db::sqlite::SealedKeys::new(),
-            v1,
-            &[scanned("/srv/a/x.txt", "h1")],
-            true,
+            &ScanRecord {
+                public_key: public_key(),
+                sealed_keys: &SealedKeys::new(),
+                version: v1,
+                scanned_files: &[scanned("/srv/a/x.txt", "h1")],
+                close_missing_files: true,
+                copies: &[],
+            },
             None,
         )?;
 
@@ -534,11 +569,14 @@ mod tests {
         // v2: the file is gone, so it is closed at v1.
         let v2 = catalog.create_version()?;
         catalog.record_scan(
-            public_key(),
-            &crate::db::sqlite::SealedKeys::new(),
-            v2,
-            &[],
-            true,
+            &ScanRecord {
+                public_key: public_key(),
+                sealed_keys: &SealedKeys::new(),
+                version: v2,
+                scanned_files: &[],
+                close_missing_files: true,
+                copies: &[],
+            },
             None,
         )?;
 

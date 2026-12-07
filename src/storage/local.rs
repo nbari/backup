@@ -7,19 +7,24 @@
 //! is recording, so an earlier orphan blob (e.g. from an interrupted run) must be
 //! replaced, not kept. Dedup happens a layer up (the engine skips content already
 //! recorded in the catalog), so `put` is only called for content that must be
-//! (re)written. This is the §6.5 filesystem backend (packs come later); because it
-//! only needs a path, it also covers NFS, external drives, and FUSE mounts.
+//! (re)written. An object is a regular file: whatever else is at an object's path
+//! is neither counted nor read. This is the §6.5 filesystem backend (packs come
+//! later); because it only needs a path, it also covers NFS, external drives, and
+//! FUSE mounts.
 
 use anyhow::{Result, anyhow};
 use std::{
     any::Any,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncWriteExt},
+};
 
 /// Per-process counter making temp filenames unique, so two writers targeting the
 /// same object key never share a temp path (which would defeat the atomic rename).
@@ -102,21 +107,41 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Read the object stored under `key`.
+    /// Read the object stored under `key`. Only a regular file is an object: a
+    /// directory, a pipe or a device that is where one should be is refused, not
+    /// read.
     ///
     /// # Errors
-    /// Returns an error if the object is missing or cannot be read.
+    /// Returns an error if the object is missing, is not a regular file, or
+    /// cannot be read.
     pub async fn get(&self, key: &str) -> Result<Vec<u8>> {
         let path = self.object_path(key)?;
-        Ok(fs::read(&path).await?)
+        let mut file = open_without_waiting(&path).await?;
+        // Asked of the file that was opened, so that it is the one that is read.
+        if !file.metadata().await?.is_file() {
+            return Err(anyhow!("not a regular file: {}", path.display()));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await?;
+
+        Ok(bytes)
     }
 
-    /// Whether an object exists under `key`.
+    /// Whether an object exists under `key`. Only a regular file is an object,
+    /// and there is none below something that is not a directory.
     ///
     /// # Errors
     /// Returns an error if existence cannot be determined.
     pub async fn exists(&self, key: &str) -> Result<bool> {
-        Ok(fs::try_exists(self.object_path(key)?).await?)
+        use std::io::ErrorKind;
+
+        match fs::metadata(self.object_path(key)?).await {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(false)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Remove the object stored under `key`, if present. Missing objects are not
@@ -133,6 +158,16 @@ impl LocalStore {
     }
 }
 
+/// Open a file to read it, without waiting for it: a pipe is opened at once (for
+/// the caller to refuse) instead of holding the caller until somebody writes.
+async fn open_without_waiting(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    options.open(path).await
+}
+
 /// Write `bytes` to `tmp`, fsync, then rename onto `path`. Split out so `put` can
 /// clean up `tmp` if any step fails.
 ///
@@ -140,8 +175,8 @@ impl LocalStore {
 /// for as long as it takes, so whatever `hold` guards stays held until the object
 /// is in place, also when this future is dropped after the rename was handed over.
 async fn write_then_rename(
-    tmp: &std::path::Path,
-    path: &std::path::Path,
+    tmp: &Path,
+    path: &Path,
     bytes: &[u8],
     hold: Option<Arc<dyn Any + Send + Sync>>,
 ) -> Result<()> {
@@ -246,6 +281,59 @@ mod tests {
             assert!(store.get(key).await.is_err(), "should reject {key:?}");
             assert!(store.exists(key).await.is_err(), "should reject {key:?}");
         }
+        Ok(())
+    }
+
+    /// What is not a regular file is not an object, and is not read: a pipe
+    /// would hold the reader, and a device gives bytes that were never stored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_regular_file_is_an_object() -> Result<()> {
+        use std::{os::unix::fs::OpenOptionsExt, process::Command, time::Duration};
+
+        let (dir, store) = store()?;
+        let shard = dir.path().join("ab").join("cd");
+        std::fs::create_dir_all(&shard)?;
+
+        let directory = "abcd0001";
+        std::fs::create_dir(shard.join(directory))?;
+        let pipe = "abcd0002";
+        assert!(
+            Command::new("mkfifo")
+                .arg(shard.join(pipe))
+                .status()?
+                .success()
+        );
+        let device = "abcd0003";
+        std::os::unix::fs::symlink("/dev/null", shard.join(device))?;
+        let linked = "abcd0004";
+        std::fs::write(dir.path().join("elsewhere"), b"payload")?;
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join(linked))?;
+
+        for key in [directory, pipe, device] {
+            assert!(!store.exists(key).await?, "{key}");
+            // Refused at once: nobody ever writes to the pipe.
+            let read = tokio::time::timeout(Duration::from_secs(10), store.get(key)).await;
+            if read.is_err() {
+                // A reader that waits on the pipe is let go, for the test to end.
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(shard.join(key));
+            }
+            assert!(read?.is_err(), "{key}");
+        }
+        // A link to a regular file is one (a store may be laid out with links).
+        assert!(store.exists(linked).await?);
+        assert_eq!(store.get(linked).await?, b"payload");
+
+        // Where a file is in the place of a shard directory, there is no object
+        // (and none can be put there).
+        std::fs::write(dir.path().join("ef"), b"not a directory")?;
+        assert!(!store.exists("efcd0005").await?);
+        assert!(store.get("efcd0005").await.is_err());
+        assert!(store.put("efcd0005", b"x").await.is_err());
+
         Ok(())
     }
 

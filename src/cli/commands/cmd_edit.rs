@@ -1,5 +1,5 @@
 use crate::cli::commands::validators;
-use clap::{Arg, ArgAction, Command, builder::NonEmptyStringValueParser, value_parser};
+use clap::{Arg, ArgAction, Command, value_parser};
 use std::path::PathBuf;
 
 pub fn command() -> Command {
@@ -33,7 +33,7 @@ pub fn command() -> Command {
                 .short('t')
                 .long("to")
                 .help("Add a destination (path or S3 target) (repeatable)")
-                .value_parser(NonEmptyStringValueParser::new()),
+                .value_parser(validators::destination()),
         )
         .arg(
             Arg::new("rm-dir")
@@ -53,8 +53,8 @@ pub fn command() -> Command {
             Arg::new("rm-to")
                 .action(ArgAction::Append)
                 .long("rm-to")
-                .help("Remove a configured destination")
-                .value_parser(NonEmptyStringValueParser::new()),
+                .help("Remove a configured destination (the record of what it holds goes with it)")
+                .value_parser(validators::destination()),
         )
 }
 

@@ -5,12 +5,16 @@ use crate::{
     },
     engine::verify::{VerifyReport, verify},
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+
+/// How many troubles are spelled out; the rest is counted.
+const TROUBLES_SHOWN: usize = 20;
 
 /// Handle the verify action.
 ///
 /// # Errors
-/// Returns an error if the backup is missing or a destination/catalog op fails.
+/// Returns an error if the backup is missing, if the catalog cannot be read or
+/// written, or if a blob copy could not be looked at, read or written.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     if let Action::Verify { name, repair, wait } = action {
         // A repair writes, so it takes the backup's lock, before anything else: one
@@ -36,9 +40,51 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         if !globals.quiet {
             print_report(&name, repair, &report);
         }
+        // What could not be checked or repaired makes the command fail, after
+        // the report of what was.
+        if let Some(troubles) = trouble_summary(&report.troubles, repair) {
+            return Err(anyhow!(troubles));
+        }
     }
 
     Ok(())
+}
+
+/// The troubles of a check or a repair as one message, if there are any.
+fn trouble_summary(troubles: &[String], repair: bool) -> Option<String> {
+    if troubles.is_empty() {
+        return None;
+    }
+    let mut summary = format!(
+        "{} blob copy(ies) could not be {}:",
+        troubles.len(),
+        if repair {
+            "checked or repaired"
+        } else {
+            "checked"
+        }
+    );
+    for trouble in troubles.iter().take(TROUBLES_SHOWN) {
+        summary.push_str("\n  ");
+        summary.push_str(trouble);
+    }
+    let more = troubles.len().saturating_sub(TROUBLES_SHOWN);
+    if more > 0 {
+        summary.push_str("\n  (and ");
+        summary.push_str(&more.to_string());
+        summary.push_str(" more)");
+    }
+    // A check only reads; a repair has recorded what it found gone.
+    summary.push_str(if repair {
+        "\nA copy that was found gone is recorded as such; the copies that could not be looked \
+         at or read are on record as they were. Run the command again once the destinations \
+         can be read and written."
+    } else {
+        "\nNothing was recorded: a check only reads. Run it again once the destinations can be \
+         read."
+    });
+
+    Some(summary)
 }
 
 fn print_report(name: &str, repair: bool, report: &VerifyReport) {
@@ -48,7 +94,9 @@ fn print_report(name: &str, repair: bool, report: &VerifyReport) {
     );
 
     if report.missing == 0 {
-        println!("All blobs present. Nothing to repair.");
+        if report.troubles.is_empty() {
+            println!("All blobs present. Nothing to repair.");
+        }
         return;
     }
 
@@ -72,7 +120,9 @@ fn print_report(name: &str, repair: bool, report: &VerifyReport) {
         );
     }
     if report.unrecoverable.is_empty() {
-        println!("All missing blobs repaired.");
+        if report.troubles.is_empty() {
+            println!("All missing blobs repaired.");
+        }
     } else {
         println!(
             "{} object(s) could NOT be recovered (gone from every destination and the \
@@ -98,6 +148,37 @@ mod tests {
     };
     use anyhow::anyhow;
     use std::fs;
+
+    /// Troubles are listed, up to a point, and make the command fail.
+    #[test]
+    fn troubles_are_listed_and_counted() -> Result<()> {
+        assert_eq!(trouble_summary(&[], true), None);
+
+        let two = [
+            "cannot read a at /x".to_string(),
+            "cannot store b at /y".to_string(),
+        ];
+        let summary = trouble_summary(&two, true).ok_or_else(|| anyhow!("no summary"))?;
+        assert!(summary.starts_with("2 blob copy(ies) could not be checked or repaired:"));
+        assert!(summary.contains("\n  cannot read a at /x\n  cannot store b at /y\n"));
+        assert!(summary.contains("found gone is recorded"));
+        assert!(!summary.contains("more)"));
+
+        // A check changes nothing, and does not say that it did.
+        let summary = trouble_summary(&two, false).ok_or_else(|| anyhow!("no summary"))?;
+        assert!(summary.starts_with("2 blob copy(ies) could not be checked:"));
+        assert!(summary.contains("Nothing was recorded"));
+        assert!(!summary.contains("is recorded as such"));
+
+        let many: Vec<String> = (0..TROUBLES_SHOWN + 3)
+            .map(|n| format!("trouble {n}"))
+            .collect();
+        let summary = trouble_summary(&many, true).ok_or_else(|| anyhow!("no summary"))?;
+        assert!(summary.contains("trouble 19\n  (and 3 more)"));
+        assert!(!summary.contains("trouble 20"));
+
+        Ok(())
+    }
 
     fn verify_action(repair: bool) -> Action {
         Action::Verify {

@@ -64,6 +64,21 @@ hashes content, tracks versions, and records restore metadata. Blob storage,
 encrypted content persistence, upload queues, and restore commands are not
 complete yet.
 
+What a destination holds is what the catalog records (`BlobCopies` in
+`src/db/sqlite.rs`), never what happens to be found there: a blob without a
+record may be sealed under a key the catalog never got. `run` stores at each
+destination the blobs of the current snapshot that have no recorded copy there
+(sealed from source, or copied byte for byte from a destination that holds
+them), and a destination that fails does not stop the others. A version is
+restorable from a destination once it is sealed there (`VersionSeals`): every
+blob of the version has a recorded copy. Only `verify --repair` reconciles the
+records with the destinations. A copy is recorded only once its blob is
+in place, and a content key is replaced only when no copy is on record under it,
+in the transaction that records a copy made under the new one
+(`replace_content_key`, or `record_scan` for the content a run sealed again).
+Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): a repair
+overwrites a blob only after the loss of its copy is committed.
+
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`

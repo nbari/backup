@@ -1,5 +1,5 @@
 use crate::{
-    db::sqlite::SqliteCatalog,
+    db::sqlite::{DestinationKind, SqliteCatalog},
     engine::{lock::CatalogLock, wkey},
     utils::{
         crypto::{content_keypair, generate_naming_key, seal_naming_key},
@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use bip39::{Language, Mnemonic};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::debug;
 
 pub struct CreateBackupRequest {
@@ -18,6 +18,7 @@ pub struct CreateBackupRequest {
     pub directories: Vec<PathBuf>,
     /// Source files, as absolute paths. The CLI passes them in canonical form.
     pub files: Vec<PathBuf>,
+    /// Where the blobs go: absolute directory paths and `s3://` targets.
     pub destinations: Vec<String>,
 }
 
@@ -43,14 +44,35 @@ pub(crate) fn ensure_absolute_sources<'a>(
     }
 }
 
+/// Refuse a relative destination path: it would name a different directory in
+/// every working directory `run` is started from, and the catalog's record of
+/// what the destination holds would be about none of them. An `s3://` target is
+/// not a path.
+///
+/// # Errors
+/// Returns an error naming the first relative path.
+pub(crate) fn ensure_absolute_destinations<'a>(
+    destinations: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    let relative = destinations.into_iter().find(|target| {
+        DestinationKind::of_target(target) == DestinationKind::Filesystem
+            && !Path::new(target).is_absolute()
+    });
+    match relative {
+        Some(target) => Err(anyhow!("Destination path must be absolute: {target}")),
+        None => Ok(()),
+    }
+}
+
 /// Create a backup definition and initialize its metadata catalog.
 ///
 /// # Errors
-/// Returns an error if a source path is relative, if another command is at work
+/// Returns an error if a source or destination path is relative, if another command is at work
 /// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
 /// or if the backup database cannot be created or initialized.
 pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
+    ensure_absolute_destinations(&request.destinations)?;
     // Resolved once: the lock, the catalog and the key cache are in one directory,
     // wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;

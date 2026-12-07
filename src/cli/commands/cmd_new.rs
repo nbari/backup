@@ -1,5 +1,5 @@
 use crate::cli::commands::validators;
-use clap::{Arg, ArgAction, Command, builder::NonEmptyStringValueParser};
+use clap::{Arg, ArgAction, Command};
 
 pub fn command() -> Command {
     Command::new("new")
@@ -32,7 +32,7 @@ pub fn command() -> Command {
                 .short('t')
                 .long("to")
                 .help("Add a destination to store the backup (path or S3 target); repeatable")
-                .value_parser(NonEmptyStringValueParser::new()),
+                .value_parser(validators::destination()),
         )
 }
 

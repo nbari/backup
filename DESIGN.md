@@ -237,6 +237,12 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   change detection (§6.7), plus a `changed-during-backup` flag.
 - Per-`(chunk/pack, destination)` **upload status** (pending/uploaded/verified)
   for the resumable, multi-destination upload state machine (§6.7).
+  **Implemented for whole-file blobs** (catalog format 3):
+  `Destinations(dest_id, kind, target, endpoint, region, credential_ref,
+  created_at)`, `BlobCopies(file_id, dest_id, state, uploaded_at, verified_at)`
+  and `VersionSeals(version_id, dest_id, sealed_at)`. A blob is at a destination
+  when its `BlobCopies` row says `uploaded` or `verified`; no row, or `pending`,
+  means it is not. Removing a destination removes its rows.
 - `Paths` / `Versions` otherwise unchanged.
 
 ### 6.7 Snapshot / upload split (#19, #8)
@@ -287,6 +293,49 @@ happen here, **not** at `run`.
   once **all its chunks have landed there**. With several destinations, S3 may be
   sealed while a mount still lags; "can I restore v7 from X?" is answered
   per-destination, so seal state is tracked per `(version, destination)`.
+
+**Implemented (whole-file blobs, inside `run`):** the catalog, not the
+destination, says what a destination holds. `run` stores, at each destination,
+every blob of the current snapshot that has no recorded copy there:
+
+- content the catalog has no key for is sealed from its source file;
+- content that another destination holds is copied from there byte for byte, so
+  the one recorded key opens every copy (the run host cannot unwrap a recorded
+  key, so it can never seal a second, different copy under it);
+- content that is recorded but held nowhere (recorded while the backup had no
+  destination, or lost everywhere) is sealed again under a fresh key, which
+  replaces the recorded one in the transaction that records the version and the
+  copies made under it. If no destination took the new blob, the recorded key
+  stays.
+
+A blob found at a destination without a record is never trusted: it may be
+sealed under a key the catalog never got. A destination that fails is left out
+for the rest of the run and does not stop it; the version is recorded, sealed
+where it is complete, and the command exits non-zero. A version is sealed at a
+destination in the transaction that records the last blob it needed there, so a
+run that fills a destination also seals the earlier versions it completes.
+`verify --repair` records what is lost (`pending`, which removes the seals that
+depended on it) as it finds it and each copy it writes (`uploaded`) before it
+writes the next, so a repair that stops half way leaves the catalog right about
+what it got to. At its end it marks what it found in place (`verified`) and
+seals the versions each destination now holds in full, except at a destination
+where it could not look at, read or write a copy (no new seal from records it
+did not confirm); after a repair that was stopped or had such trouble the seals
+may lag behind the copies until the next one, never the other way round. A recorded copy that cannot be read or looked at now, or that is at
+a destination without a backend, keeps its record, and the content is not
+sealed again while such a copy may still be good. A content key is replaced (a
+re-seal) only when no copy is on record under it, after the new blob is stored,
+in the transaction that records the first copy made under the new key: no copy
+made under the old key is opened by the new one. An object is a regular file:
+a directory, pipe or device at its path is neither counted nor read. A catalog
+commit is synced to disk before it returns (`synchronous = FULL`, with
+`fullfsync` for macOS): a blob is
+overwritten only after the loss of its copy is committed, and counts only by
+the commit that records it. The store syncs a blob's file before the rename
+that puts it in place, but not yet the directory entry (#48). `verified` means found in place; checking the bytes needs a recorded
+ciphertext hash (#38). A filesystem destination is its absolute path; nothing
+ties the record to the disk mounted there (a store identifier would). `run` backfills the current snapshot only; a file that only
+earlier versions have is not copied to a destination added later.
 
 ### 6.8 File metadata, directories & special types (A)
 A faithful restore needs more than bytes:
@@ -456,8 +505,8 @@ the least risk; nothing in a later phase blocks an earlier one.
 ### Phase 3 — remote & redundancy
 - [x] Filesystem backend (any path/mount/FUSE: NFS, drives, s3fs, Cryptomator) (§6.5)
 - [ ] S3 backend via `s3m` (vendor-agnostic, resumable multipart) (§6.5)
-- [~] Multi-destination upload (filesystem, parallel) done; resumable state machine
-      + per-destination sealing still to do (§6.7, #19)
+- [~] Multi-destination upload (filesystem, parallel) and per-destination upload
+      state + sealing done; resuming an interrupted run still to do (§6.7, #19)
 - [ ] Streaming + scratch/buffer dir (§6.5, #8)
 - [~] Destinations config via `-t/--to` done; S3 credential sourcing later (§6.7)
 - [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7)

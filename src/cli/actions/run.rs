@@ -6,8 +6,8 @@ use crate::{
     db::sqlite::SqliteCatalog,
     engine::{
         run::{
-            IgnoreRules, NamingKey, ProgressCallback, RunBackupRequest, RunProgress, run,
-            scan_worker_count,
+            DestinationOutcome, DestinationReport, IgnoreRules, NamingKey, ProgressCallback,
+            RunBackupRequest, RunProgress, run, scan_worker_count,
         },
         wkey,
     },
@@ -199,10 +199,65 @@ pub(crate) fn resolve_naming_key(config_dir: &Path, name: &str) -> Result<Naming
     Ok(Arc::new(naming_key))
 }
 
+/// One line per configured destination: what the run stored there, and whether
+/// the version can be restored from it.
+fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<String> {
+    destinations
+        .iter()
+        .map(|destination| {
+            let DestinationReport {
+                target,
+                stored,
+                sealed,
+                outcome,
+            } = destination;
+            let state = match outcome {
+                DestinationOutcome::Supplied if *sealed => {
+                    format!("{stored} stored, holds version {version} in full")
+                }
+                DestinationOutcome::Supplied => {
+                    format!("{stored} stored, version {version} is not complete here")
+                }
+                DestinationOutcome::Unsupported => "not supported yet, nothing stored".to_string(),
+                DestinationOutcome::Failed(_) => {
+                    format!("FAILED after {stored} stored, version {version} is not complete here")
+                }
+            };
+            format!("  {target}: {state}")
+        })
+        .collect()
+}
+
+/// The error of a run that recorded its version but could not store it in full
+/// at every destination it can write to; `None` when no destination failed.
+fn destination_failures(version: i64, destinations: &[DestinationReport]) -> Option<String> {
+    let failed: Vec<String> = destinations
+        .iter()
+        .filter_map(|destination| match &destination.outcome {
+            DestinationOutcome::Failed(reason) => {
+                Some(format!("  {}: {reason}", destination.target))
+            }
+            DestinationOutcome::Supplied | DestinationOutcome::Unsupported => None,
+        })
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+
+    Some(format!(
+        "Version {version} was recorded, but {} destination(s) could not be supplied:\n{}\n\
+         The next run stores there what is missing.",
+        failed.len(),
+        failed.join("\n")
+    ))
+}
+
 /// Handle the run action.
 ///
 /// # Errors
-/// Returns an error if the configured backup cannot be scanned or metadata cannot be updated.
+/// Returns an error if the configured backup cannot be scanned or metadata cannot
+/// be updated, or if a destination could not be supplied: the version is recorded
+/// then, and is complete at the destinations that did not fail.
 #[instrument(skip(action, globals))]
 pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
     let timer = globals.timer.start();
@@ -261,17 +316,19 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             );
         }
 
+        let failures = destination_failures(result.version, &result.destinations);
+
         if !globals.quiet {
             if !dry_run {
-                if result.destination_count == 0 {
+                if result.destinations.is_empty() {
                     println!(
                         "No destinations configured — recorded metadata only (no data stored). Add one with `backup edit {backup_name} --to <path>`."
                     );
                 } else {
-                    println!(
-                        "Stored {} new object(s) to {} destination(s).",
-                        result.stored_blobs, result.destination_count
-                    );
+                    println!("Stored {} object(s).", result.stored_blobs);
+                    for line in destination_lines(result.version, &result.destinations) {
+                        println!("{line}");
+                    }
                 }
             }
 
@@ -281,11 +338,17 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                 result.version
             );
 
-            println!(
-                "Backup{} completed successfully in: {}.",
-                if dry_run { " (dry-run)" } else { "" },
-                format_duration(timer.elapsed())
-            );
+            if failures.is_none() {
+                println!(
+                    "Backup{} completed successfully in: {}.",
+                    if dry_run { " (dry-run)" } else { "" },
+                    format_duration(timer.elapsed())
+                );
+            }
+        }
+
+        if let Some(failures) = failures {
+            return Err(anyhow!(failures));
         }
     }
 
@@ -361,6 +424,103 @@ mod tests {
         assert!(dest.exists());
 
         Ok(())
+    }
+
+    /// A run that could not supply a destination fails, with the ordinary failure
+    /// status and the destination's error, after it recorded the version; the
+    /// next run completes it there and succeeds.
+    #[tokio::test]
+    async fn a_run_fails_when_a_destination_could_not_be_supplied() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        let broken = tmp.path().join("broken");
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("a.txt"), b"hello")?;
+        fs::write(&broken, "in the way")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![
+                dest.to_string_lossy().into_owned(),
+                broken.to_string_lossy().into_owned(),
+            ],
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+
+        let Err(err) = handle(run_action(false), globals.clone()).await else {
+            return Err(anyhow!(
+                "the run succeeded with a destination it cannot write to"
+            ));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        let message = err.to_string();
+        assert!(message.contains("Version 1 was recorded"), "{message}");
+        assert!(message.contains(&*broken.to_string_lossy()), "{message}");
+        assert!(!message.contains(&*dest.to_string_lossy()), "{message}");
+
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let sealed = |version| -> Result<Vec<bool>> {
+            Ok(catalog
+                .version_seals(version)?
+                .into_iter()
+                .map(|seal| seal.sealed_at.is_some())
+                .collect())
+        };
+        assert_eq!(catalog.latest_version()?, Some(1));
+        assert_eq!(sealed(1)?, vec![true, false]);
+
+        fs::remove_file(&broken)?;
+        handle(run_action(false), globals).await?;
+        assert_eq!(sealed(1)?, vec![true, true]);
+        assert_eq!(sealed(2)?, vec![true, true]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn each_destination_gets_a_line() {
+        let report = |target: &str, stored, sealed, outcome| DestinationReport {
+            target: target.to_string(),
+            stored,
+            sealed,
+            outcome,
+        };
+        let destinations = [
+            report("/mnt/a", 2, true, DestinationOutcome::Supplied),
+            report(
+                "/mnt/b",
+                1,
+                false,
+                DestinationOutcome::Failed("cannot store abc: disk full".to_string()),
+            ),
+            report("s3://bucket/c", 0, false, DestinationOutcome::Unsupported),
+            report("/mnt/d", 0, false, DestinationOutcome::Supplied),
+        ];
+
+        assert_eq!(
+            destination_lines(7, &destinations),
+            vec![
+                "  /mnt/a: 2 stored, holds version 7 in full",
+                "  /mnt/b: FAILED after 1 stored, version 7 is not complete here",
+                "  s3://bucket/c: not supported yet, nothing stored",
+                "  /mnt/d: 0 stored, version 7 is not complete here",
+            ]
+        );
+        assert_eq!(
+            destination_failures(7, &destinations).as_deref(),
+            Some(
+                "Version 7 was recorded, but 1 destination(s) could not be supplied:\n  \
+                 /mnt/b: cannot store abc: disk full\n\
+                 The next run stores there what is missing."
+            )
+        );
+        assert_eq!(destination_failures(7, &destinations[..1]), None);
+        assert_eq!(destination_failures(7, &destinations[2..]), None);
     }
 
     #[tokio::test]

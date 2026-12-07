@@ -68,6 +68,32 @@ impl TypedValueParser for Source {
     }
 }
 
+/// Accept a destination: an `s3://` target as it is, or a directory path, which
+/// is made absolute so it names the same place wherever `run` is started from.
+/// The directory need not exist yet. A destination is text, so a path that is
+/// not valid UTF-8 once it is absolute is refused.
+#[must_use]
+pub fn destination() -> ValueParser {
+    ValueParser::from(move |target: &str| -> std::result::Result<String, String> {
+        if target.is_empty() {
+            return Err("A destination cannot be empty".to_string());
+        }
+        if target.starts_with("s3://") {
+            return Ok(target.to_string());
+        }
+
+        // Through its components, so one directory has one spelling: no trailing
+        // or doubled separators.
+        std::path::absolute(target)
+            .map_err(|err| format!("Invalid destination path: {err}"))?
+            .components()
+            .collect::<PathBuf>()
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "The destination path is not valid UTF-8".to_string())
+    })
+}
+
 /// Accept a path that exists and is a file, and return its canonical form (see
 /// [`Source`]).
 #[must_use]
@@ -92,6 +118,30 @@ pub fn is_dir() -> ValueParser {
 mod tests {
     use super::*;
     use anyhow::{Result, anyhow};
+
+    #[test]
+    fn a_destination_path_becomes_absolute_and_a_bucket_stays_as_it_is() -> Result<()> {
+        let parse = |value: &str| -> Result<String> {
+            let matches = Command::new("t")
+                .arg(Arg::new("to").value_parser(destination()))
+                .try_get_matches_from(["t", value])?;
+            matches
+                .get_one::<String>("to")
+                .cloned()
+                .ok_or_else(|| anyhow!("no value"))
+        };
+
+        let here = std::env::current_dir()?;
+        assert_eq!(
+            parse("store/a")?,
+            here.join("store/a").to_string_lossy().into_owned()
+        );
+        assert_eq!(parse("/mnt//a/")?, "/mnt/a");
+        assert_eq!(parse("s3://bucket/prefix")?, "s3://bucket/prefix");
+        assert!(parse("").is_err());
+
+        Ok(())
+    }
 
     fn parse(parser: ValueParser, value: &Path) -> Result<PathBuf> {
         let matches = Command::new("t")
