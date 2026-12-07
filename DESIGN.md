@@ -304,16 +304,35 @@ every blob of the current snapshot that has no recorded copy there:
   key, so it can never seal a second, different copy under it);
 - content that is recorded but held nowhere (recorded while the backup had no
   destination, or lost everywhere) is sealed again under a fresh key, which
-  replaces the recorded one in the transaction that records the version and the
-  copies made under it. If no destination took the new blob, the recorded key
-  stays.
+  replaces the recorded one in the transaction that records the first copy made
+  under it. If no destination took the new blob, the recorded key stays.
+
+Each copy is recorded as soon as its blob is in place, with the key the blob was
+sealed under, before the next copy of that blob is begun; the version's file set
+is recorded at the end, in one transaction. A run that is stopped therefore
+keeps what it stored: the next run finds those copies on record, stores what is
+lacking and records the version. What a stopped run can leave behind is a blob
+that was put in place and not yet recorded (at most one for each upload under
+way): it is not trusted, and the next run writes over it, with a copy of the
+blob from a destination that has it on record, or, when none has, with the
+content sealed again. So a blob can still be overwritten on a retry; never one
+that is on record. Putting a blob only where none is (write-once destinations, #39) needs
+a way to tell that a blob found in place is the one the catalog's key opens,
+which is what a recorded ciphertext hash is for (#38). A stopped run also
+leaves the content it stored on record without a version that has it; if the
+file is gone by the next run, that content stays, unused, until `prune` (#44).
+`verify` owes it to no destination (it is neither missing where it is lacking
+nor copied there), but looks at its recorded copies, because the run that finds
+the content again goes by them: `--repair` records one that is gone as lost.
 
 A blob found at a destination without a record is never trusted: it may be
 sealed under a key the catalog never got. A destination that fails is left out
 for the rest of the run and does not stop it; the version is recorded, sealed
-where it is complete, and the command exits non-zero. A version is sealed at a
-destination in the transaction that records the last blob it needed there, so a
-run that fills a destination also seals the earlier versions it completes.
+where it is complete, and the command exits non-zero. The transaction that
+records a version seals it at every destination that holds all of its blobs,
+and with it every earlier version that a destination holds in full by now and
+that is not sealed there yet, whichever run wrote the copies: a run that was
+stopped after its last copy left those seals to the next one.
 `verify --repair` records what is lost (`pending`, which removes the seals that
 depended on it) as it finds it and each copy it writes (`uploaded`) before it
 writes the next, so a repair that stops half way leaves the catalog right about
@@ -505,8 +524,8 @@ the least risk; nothing in a later phase blocks an earlier one.
 ### Phase 3 — remote & redundancy
 - [x] Filesystem backend (any path/mount/FUSE: NFS, drives, s3fs, Cryptomator) (§6.5)
 - [ ] S3 backend via `s3m` (vendor-agnostic, resumable multipart) (§6.5)
-- [~] Multi-destination upload (filesystem, parallel) and per-destination upload
-      state + sealing done; resuming an interrupted run still to do (§6.7, #19)
+- [x] Multi-destination upload (filesystem, parallel), per-destination upload
+      state + sealing, and resuming an interrupted run (§6.7, #19)
 - [ ] Streaming + scratch/buffer dir (§6.5, #8)
 - [~] Destinations config via `-t/--to` done; S3 credential sourcing later (§6.7)
 - [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7)

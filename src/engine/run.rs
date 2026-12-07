@@ -1,6 +1,6 @@
 use crate::{
     db::sqlite::{
-        Destination, DestinationKind, DestinationSeal, ScanRecord, ScannedFile, SealedKeys,
+        CopyState, Destination, DestinationKind, DestinationSeal, ScanRecord, ScannedFile,
         SqliteCatalog,
     },
     engine::lock::CatalogLock,
@@ -160,8 +160,8 @@ enum Supply {
     /// A key is recorded, but no destination holds a blob under it (the content
     /// was recorded while the backup had no destination, or every copy was
     /// lost). Seal it again: the run cannot open the recorded key to seal under
-    /// it. The new key takes its place when the version is recorded, in the
-    /// transaction that records the copies made under it.
+    /// it. The new key takes its place in the transaction that records the
+    /// first copy made under it, and not at all if no copy is made.
     Reseal,
     /// Copy the blob from one of the targets (by index) that hold it. The
     /// copies are the same bytes, so the one recorded key opens all of them.
@@ -182,10 +182,8 @@ struct Upload {
 /// What became of one [`Upload`].
 struct Supplied {
     hash: String,
-    /// The wrapped key the blob was sealed under, when it was sealed in this
-    /// run. It is recorded with the version, together with the copies.
-    new_key: Option<WrappedKey>,
-    /// The destinations (by id) the blob was written to.
+    /// The destinations (by id) the blob was written to. Each of these copies
+    /// is on record, with the key of the blob, since it was written.
     copies: Vec<i64>,
     /// The source files that could not be read as they were scanned: they are
     /// left out of the version.
@@ -218,9 +216,8 @@ type Failures = Arc<Mutex<Trouble>>;
 
 /// Result of the upload phase.
 struct UploadOutcome {
-    /// Keys of the content sealed in this run.
-    sealed: SealedKeys,
-    /// The blob copies written: content id and destination id.
+    /// The blob copies written, and recorded as they were: content id and
+    /// destination id.
     copies: Vec<(String, i64)>,
     /// The scanned files that can be recorded: all but those whose content
     /// could not be read as scanned.
@@ -291,7 +288,7 @@ struct ScanResults {
 /// included: it starts the skipped-files log anew like any other run. Everything
 /// that writes for the run holds a share of the lock until it is done: the tasks
 /// that hash and store, the thread that commits the metadata, and each step that
-/// puts a blob in place. The lock is therefore never free while something of this
+/// puts a blob in place or records its copy. The lock is therefore never free while something of this
 /// run still writes to the catalog or puts a blob in place, whatever becomes of
 /// the run itself: an error (the run also waits for its tasks before it returns
 /// one), a caller that stops waiting for the result, or a runtime that is shut
@@ -461,7 +458,11 @@ struct UploadCtx<'a> {
 }
 
 /// Bring every destination up to date with the scan, then record the scan as a
-/// version, with the blob copies that were written.
+/// version.
+///
+/// Each blob is on record, with its key, as soon as it is at a destination, so
+/// a run that is stopped keeps what it stored: the next one stores the rest and
+/// records the version.
 ///
 /// A destination that fails does not stop the run: the others are still
 /// supplied, the version is recorded, and it is sealed where it is complete.
@@ -485,7 +486,6 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     // Upload phase; metadata-only if no destination can be written to.
     let upload = if targets.is_empty() {
         UploadOutcome {
-            sealed: SealedKeys::new(),
             copies: Vec::new(),
             storable: files.to_vec(),
             stored_blobs: 0,
@@ -511,12 +511,10 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     }
 
     let close_missing = scan_skipped == 0 && upload_skipped == 0;
-    let copies = Arc::new(upload.copies);
+    let copies = upload.copies;
     {
         let catalog = catalog.clone();
         let lock = lock.clone();
-        let copies = copies.clone();
-        let sealed = upload.sealed;
         let storable = upload.storable;
         tokio::task::spawn_blocking(move || {
             // The transaction goes through on this thread even when the run is no
@@ -530,11 +528,9 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
             catalog.record_scan(
                 &ScanRecord {
                     public_key,
-                    sealed_keys: &sealed,
                     version,
                     scanned_files: &storable,
                     close_missing_files: close_missing,
-                    copies: &copies,
                 },
                 progress_callback.as_deref(),
             )
@@ -632,7 +628,8 @@ fn lacking_and_holding(targets: &[Target], holders: &[i64]) -> (Vec<usize>, Vec<
 ///
 /// What a destination holds is what the catalog records, not what happens to
 /// be found there: a blob that is at a destination without a record (left by a
-/// run that did not finish) may be sealed under a key the catalog never got.
+/// run that was stopped between writing it and recording it) may be sealed
+/// under a key the catalog never got.
 fn plan_uploads(
     files: &[ScannedFile],
     recorded: &HashMap<String, Vec<i64>>,
@@ -787,9 +784,9 @@ fn target_at(targets: &[Target], index: usize) -> Result<&Target> {
         .ok_or_else(|| anyhow!("destination index {index} out of range"))
 }
 
-/// Bring every blob of the version to every destination that lacks it. Returns
-/// the keys and blob copies to record, and the files safe to record (those whose
-/// content didn't change since the scan).
+/// Bring every blob of the version to every destination that lacks it, and
+/// record each copy as it is made. Returns the blob copies that were written and
+/// the files safe to record (those whose content didn't change since the scan).
 ///
 /// The tasks are kept in `tasks`: when this fails, the caller waits for the ones
 /// still at work (see [`settle`]). A destination that cannot be written to is
@@ -835,7 +832,6 @@ async fn supply_destinations(
         supplied.extend(run_uploads(tasks, ctx, targets, failures, kept, None).await?);
     }
 
-    let mut sealed = SealedKeys::new();
     let mut copies = Vec::new();
     let mut stored_blobs = 0;
     for supplied in supplied {
@@ -845,13 +841,9 @@ async fn supply_destinations(
         for dest_id in supplied.copies {
             copies.push((supplied.hash.clone(), dest_id));
         }
-        if let Some(key) = supplied.new_key {
-            sealed.insert(supplied.hash, key);
-        }
     }
 
     Ok(UploadOutcome {
-        sealed,
         copies,
         storable,
         stored_blobs,
@@ -870,6 +862,7 @@ async fn run_uploads(
     progress: Option<&ProgressCallback>,
 ) -> Result<Vec<Supplied>> {
     let UploadCtx {
+        catalog,
         public_key,
         naming_key,
         skipped_files_log,
@@ -881,6 +874,7 @@ async fn run_uploads(
     let worker_count = scan_worker_count();
     let semaphore = Arc::new(Semaphore::new(worker_count));
     let available_workers = new_worker_pool(worker_count);
+    let recording = Recording::default();
 
     for upload in uploads {
         let semaphore = semaphore.clone();
@@ -889,6 +883,9 @@ async fn run_uploads(
         let stop = stop.clone();
         let lock = lock.clone();
         let supplier = Supplier {
+            catalog: catalog.clone(),
+            lock: lock.clone(),
+            recording: recording.clone(),
             targets: targets.clone(),
             public_key,
             naming_key: naming_key.clone(),
@@ -932,8 +929,18 @@ async fn run_uploads(
     Ok(supplied)
 }
 
+/// The turn to write to the catalog, among the upload tasks of a run. The
+/// catalog has one writer at a time; the others would wait for it inside SQLite,
+/// where a wait that is too long is an error.
+type Recording = Arc<Mutex<()>>;
+
 /// What an upload task needs to bring one blob to its destinations.
 struct Supplier {
+    catalog: SqliteCatalog,
+    /// For the thread that records a copy: it writes also when the run is no
+    /// longer there to wait for it.
+    lock: LockShare,
+    recording: Recording,
     targets: Arc<Vec<Target>>,
     public_key: PublicKey,
     naming_key: NamingKey,
@@ -944,10 +951,12 @@ struct Supplier {
 impl Supplier {
     /// Get the blob of one content id (copy it from a destination that holds it,
     /// or seal it from a source file) and write it to every destination that
-    /// lacks it.
+    /// lacks it, one after the other: each copy is on record, with the key of
+    /// the blob, before the next one is begun.
     ///
     /// A destination that cannot be written to, or a copy that cannot be read,
-    /// is noted in the failures and is not an error of the run.
+    /// is noted in the failures and is not an error of the run. A copy that
+    /// cannot be recorded is one.
     async fn supply(&self, upload: Upload) -> Result<Supplied> {
         let Upload {
             hash,
@@ -957,7 +966,6 @@ impl Supplier {
         } = upload;
         let mut supplied = Supplied {
             hash,
-            new_key: None,
             copies: Vec::new(),
             skipped: Vec::new(),
         };
@@ -972,9 +980,11 @@ impl Supplier {
             return Ok(supplied);
         }
 
-        let blob = match supply {
+        // The key comes with a blob that is sealed now. A blob that is copied
+        // is opened by the key on record.
+        let (blob, key) = match supply {
             Supply::Copy(holders) => match self.read_copy(hash, &holders).await? {
-                Ok(blob) => blob,
+                Ok(blob) => (blob, None),
                 Err(reason) => {
                     for index in to {
                         note_incomplete(&self.failures, index, &reason);
@@ -982,18 +992,14 @@ impl Supplier {
                     return Ok(supplied);
                 }
             },
-            // The key is recorded with the version, in the transaction that
-            // records the copies: until then nothing says that a destination
-            // holds this blob, so a run that ends before that leaves nothing
-            // that would be trusted.
             Supply::Seal | Supply::Reseal => {
                 let (sealed, skipped) = self.seal_source(hash, &paths).await?;
                 supplied.skipped = skipped;
                 let Some(sealed) = sealed else {
                     return Ok(supplied);
                 };
-                supplied.new_key = Some((sealed.wrapped_key, sealed.ephemeral_public_key));
-                sealed.blob
+                let key = (sealed.wrapped_key, sealed.ephemeral_public_key);
+                (sealed.blob, Some(key))
             }
         };
 
@@ -1003,7 +1009,13 @@ impl Supplier {
             }
             let target = target_at(&self.targets, index)?;
             match target.store.put(hash, &blob).await {
-                Ok(()) => supplied.copies.push(target.id),
+                // Until the copy is on record nothing says that the destination
+                // holds this blob, so a run that ends in between leaves a blob
+                // that is not trusted: the next run writes it again.
+                Ok(()) => {
+                    self.record_copy(hash, key.clone(), target.id).await?;
+                    supplied.copies.push(target.id);
+                }
                 Err(err) => fail(
                     &self.failures,
                     index,
@@ -1013,6 +1025,28 @@ impl Supplier {
         }
 
         Ok(supplied)
+    }
+
+    /// Record that a destination has the blob now: with the key the blob was
+    /// sealed under if it was sealed in this run, which makes the key the one
+    /// on record for the content, and otherwise under the key on record.
+    async fn record_copy(&self, hash: &str, key: Option<WrappedKey>, dest_id: i64) -> Result<()> {
+        let catalog = self.catalog.clone();
+        let lock = self.lock.clone();
+        let recording = self.recording.clone();
+        let hash = hash.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            // The commit goes through on this thread even when the run is no
+            // longer there to wait for it.
+            let _lock = lock;
+            let _turn = recording.lock().unwrap_or_else(PoisonError::into_inner);
+            match key {
+                Some((wrapped, eph)) => catalog.record_sealed_copy(&hash, &wrapped, &eph, dest_id),
+                None => catalog.record_copy_states(&[(hash, dest_id, CopyState::Uploaded)]),
+            }
+        })
+        .await?
     }
 
     /// Read the blob from the first of the destinations holding it that still
@@ -2177,11 +2211,9 @@ mod tests {
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
-                sealed_keys: &SealedKeys::new(),
                 version,
                 scanned_files: &scanned_files,
                 close_missing_files: true,
-                copies: &[],
             },
             None,
         )
@@ -2558,7 +2590,12 @@ mod tests {
         }
 
         async fn run_with(&self, progress: Option<ProgressCallback>) -> Result<RunBackupResult> {
-            run(RunBackupRequest {
+            run(self.request(progress)?).await
+        }
+
+        /// A run of the backup, with the lock taken for it.
+        fn request(&self, progress: Option<ProgressCallback>) -> Result<RunBackupRequest> {
+            Ok(RunBackupRequest {
                 name: "t".to_string(),
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
@@ -2567,7 +2604,61 @@ mod tests {
                 progress,
                 naming_key: self.naming_key.clone(),
             })
-            .await
+        }
+
+        /// Wait until nothing of a run that was stopped holds the lock any more:
+        /// the writes it had handed to a thread are done by then.
+        fn wait_for_lock(&self) -> Result<()> {
+            use crate::engine::lock::CatalogBusy;
+
+            for _ in 0..3000 {
+                match CatalogLock::try_acquire(&self.cfg, "t") {
+                    Ok(_) => return Ok(()),
+                    Err(err) if err.downcast_ref::<CatalogBusy>().is_some() => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Err(anyhow!("the run that was stopped never let go of the lock"))
+        }
+
+        /// The blob copies on record: the content id, and the directory of the
+        /// destination that has the copy.
+        fn recorded_blobs(catalog: &SqliteCatalog) -> Result<Vec<(String, PathBuf)>> {
+            let destinations = catalog.destinations()?;
+            let mut blobs = Vec::new();
+            for (id, holders) in catalog.recorded_copies()? {
+                for holder in holders {
+                    let destination = destinations
+                        .iter()
+                        .find(|destination| destination.id == holder)
+                        .ok_or_else(|| anyhow!("a copy at a destination that is not configured"))?;
+                    blobs.push((id.clone(), PathBuf::from(&destination.target)));
+                }
+            }
+            blobs.sort();
+
+            Ok(blobs)
+        }
+
+        /// Whether the key the catalog has for the content `id` opens the blob
+        /// at `destination`, and the blob is that content.
+        async fn opens(&self, destination: &Path, id: &str) -> Result<bool> {
+            use crate::utils::crypto::open_content;
+
+            let Some((wrapped, eph)) = self.catalog()?.wrapped_content_key(id)? else {
+                return Ok(false);
+            };
+            let key: [u8; 32] = decrypt(&wrapped, &eph, &self.mnemonic, &content_key_aad(id))?
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("bad key length"))?;
+            let blob = LocalStore::new(destination).get(id).await?;
+
+            Ok(open_content(&blob, id, &key)
+                .is_ok_and(|plain| blake3_keyed_bytes(&plain, &self.naming_key) == id))
         }
 
         fn catalog(&self) -> Result<SqliteCatalog> {
@@ -2925,6 +3016,160 @@ mod tests {
                 .restores_from(&second_dest, b"only in version 1")
                 .await?
         );
+
+        Ok(())
+    }
+
+    /// The file of a blob at a filesystem destination.
+    fn blob_file(destination: &Path, id: &str) -> Result<PathBuf> {
+        let shard = |range| id.get(range).ok_or_else(|| anyhow!("short id"));
+
+        Ok(destination.join(shard(0..2)?).join(shard(2..4)?).join(id))
+    }
+
+    /// A run that is stopped while it stores keeps what it stored: each blob it
+    /// put on record is opened by the key in the catalog, and the next run
+    /// leaves those alone and writes only what is still lacking.
+    #[test]
+    fn a_run_that_is_stopped_keeps_what_it_stored() -> Result<()> {
+        use crate::engine::testing::{Stepper, stepping_runtime};
+        use std::os::unix::fs::MetadataExt;
+
+        let backup = FileBackup::new()?;
+        let second = backup.tmp.path().join("dest2");
+        backup.set_destinations(&[&backup.dest, &second])?;
+        let mut contents = vec![b"in the directory".to_vec(), b"only by file".to_vec()];
+        for number in 0..10 {
+            let content = format!("content {number}").into_bytes();
+            fs::write(backup.src.join(format!("{number}.txt")), &content)?;
+            contents.push(content);
+        }
+        // Each of the two destinations is to get every blob.
+        let total = 2 * contents.len();
+        let catalog = backup.catalog()?;
+
+        // The run is let go a little at a time until a few blobs are on record,
+        // and is stopped there.
+        let runtime = stepping_runtime()?;
+        let stepper = runtime.block_on(async {
+            let mut stepper = Stepper::hold().await?;
+            let run = tokio::spawn(run(backup.request(None)?));
+            while FileBackup::recorded_blobs(&catalog)?.len() < 3 {
+                stepper.step().await?;
+                if run.is_finished() {
+                    return Err(anyhow!("the run ended before it was stopped"));
+                }
+            }
+            Ok(stepper)
+        })?;
+        stepper.stop(runtime);
+        backup.wait_for_lock()?;
+
+        // No version is recorded, and some of the blobs are.
+        assert_eq!(catalog.latest_version()?, None);
+        let kept = FileBackup::recorded_blobs(&catalog)?;
+        assert!((3..total).contains(&kept.len()), "{} copies", kept.len());
+
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let mut files = Vec::new();
+            for (id, destination) in &kept {
+                assert!(backup.opens(destination, id).await?, "{id}");
+                files.push(fs::metadata(blob_file(destination, id)?)?.ino());
+            }
+
+            let next = backup.run().await?;
+            let written: usize = next.destinations.iter().map(|report| report.stored).sum();
+            assert_eq!(written, total - kept.len());
+            assert_eq!(backup.sealed(next.version)?, vec![true, true]);
+
+            // What was on record was not written again.
+            for ((id, destination), file) in kept.iter().zip(files) {
+                assert_eq!(fs::metadata(blob_file(destination, id)?)?.ino(), file);
+            }
+            for content in &contents {
+                assert!(backup.restores_from(&backup.dest, content).await?);
+                assert!(backup.restores_from(&second, content).await?);
+            }
+
+            Ok(())
+        })
+    }
+
+    /// A blob that goes to two destinations is on record at the first before it
+    /// is written to the second: a run that is stopped in between keeps that
+    /// copy.
+    #[test]
+    fn a_copy_is_on_record_before_the_next_one_is_written() -> Result<()> {
+        use crate::engine::testing::{Stepper, stepping_runtime};
+        use std::time::Duration;
+
+        let backup = FileBackup::new()?;
+        let second = backup.tmp.path().join("dest2");
+        backup.set_destinations(&[&backup.dest, &second])?;
+        let catalog = backup.catalog()?;
+        let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
+
+        stepping_runtime()?.block_on(async {
+            let mut stepper = Stepper::hold().await?;
+            let run = tokio::spawn(run(backup.request(None)?));
+
+            // The run is let go a little at a time, up to the first copy of the
+            // blob on record.
+            loop {
+                stepper.step().await?;
+                if run.is_finished() {
+                    return Err(anyhow!("the run ended before its first copy was on record"));
+                }
+                let recorded = catalog.recorded_copies()?;
+                if recorded.get(&id).is_some_and(|holders| holders.len() == 1) {
+                    break;
+                }
+            }
+            // The other destination is yet to get the blob.
+            assert!(blob_file(&backup.dest, &id)?.is_file());
+            assert!(!blob_file(&second, &id)?.exists());
+
+            drop(stepper);
+            let result = tokio::time::timeout(Duration::from_secs(30), run).await???;
+            assert_eq!(backup.sealed(result.version)?, vec![true, true]);
+            assert!(backup.opens(&second, &id).await?);
+
+            Ok(())
+        })
+    }
+
+    /// A run that was stopped after its last copy, before it recorded its
+    /// version, left a destination complete and not sealed. The next run has
+    /// nothing to store there and seals what the destination holds: its own
+    /// version and the earlier one.
+    #[tokio::test]
+    async fn a_run_with_nothing_to_store_seals_what_a_stopped_run_completed() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let second = backup.tmp.path().join("dest2");
+        let v1 = backup.run().await?;
+        backup.set_destinations(&[&backup.dest, &second])?;
+
+        // What the stopped run leaves: each blob at the new destination and on
+        // record, and a version that was begun.
+        let catalog = backup.catalog()?;
+        let added = catalog
+            .destinations()?
+            .last()
+            .map(|destination| destination.id)
+            .ok_or_else(|| anyhow!("no destination"))?;
+        catalog.create_version()?;
+        for contents in [&b"in the directory"[..], b"only by file"] {
+            let id = blake3_keyed_bytes(contents, &backup.naming_key);
+            let blob = LocalStore::new(&backup.dest).get(&id).await?;
+            LocalStore::new(&second).put(&id, &blob).await?;
+            catalog.record_copy_states(&[(id, added, CopyState::Uploaded)])?;
+        }
+        assert_eq!(backup.sealed(v1.version)?, vec![true, false]);
+
+        let next = backup.run().await?;
+        assert_eq!(next.stored_blobs, 0);
+        assert_eq!(backup.sealed(next.version)?, vec![true, true]);
+        assert_eq!(backup.sealed(v1.version)?, vec![true, true]);
 
         Ok(())
     }
@@ -4032,14 +4277,12 @@ mod tests {
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
-                sealed_keys: &SealedKeys::new(),
                 version,
                 scanned_files: &[ScannedFile {
                     path: PathBuf::from("/backup/a.txt"),
                     hash: "hash-a".to_string(),
                 }],
                 close_missing_files: true,
-                copies: &[],
             },
             None,
         )?;

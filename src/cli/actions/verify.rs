@@ -93,8 +93,23 @@ fn print_report(name: &str, repair: bool, report: &VerifyReport) {
         report.content_ids, report.destinations
     );
 
+    if report.unused_missing > 0 {
+        // Not missing from any version: only the record of it was wrong.
+        if repair {
+            println!(
+                "Dropped the record of {} missing copy(ies) of content that no version uses.",
+                report.unused_missing
+            );
+        } else {
+            println!(
+                "Missing copies of content that no version uses: {}. Run `backup verify {name} \
+                 --repair` to drop their records.",
+                report.unused_missing
+            );
+        }
+    }
     if report.missing == 0 {
-        if report.troubles.is_empty() {
+        if report.troubles.is_empty() && report.unused_missing == 0 {
             println!("All blobs present. Nothing to repair.");
         }
         return;

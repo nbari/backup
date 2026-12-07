@@ -72,10 +72,16 @@ destination the blobs of the current snapshot that have no recorded copy there
 them), and a destination that fails does not stop the others. A version is
 restorable from a destination once it is sealed there (`VersionSeals`): every
 blob of the version has a recorded copy. Only `verify --repair` reconciles the
-records with the destinations. A copy is recorded only once its blob is
-in place, and a content key is replaced only when no copy is on record under it,
-in the transaction that records a copy made under the new one
-(`replace_content_key`, or `record_scan` for the content a run sealed again).
+records with the destinations. A copy is recorded as soon as its blob is in
+place and before the next copy of that blob is written, together with the key
+of a blob that was sealed now (`record_sealed_copy`), so a run that is stopped
+keeps what it stored; the version's file set is recorded at the end
+(`record_scan`), which also seals every version a destination holds in full by
+then. A content key is replaced only when no copy is on record under it, in the
+transaction that records the first copy made under the new one. Content can be
+on record without a version that has it (a stopped run): `run` uses such
+copies; `verify` owes that content to no destination, but checks the copies on
+record, because the next run goes by them.
 Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): a repair
 overwrites a blob only after the loss of its copy is committed.
 

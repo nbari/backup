@@ -137,9 +137,17 @@ Run `backup verify` after a destination was away.
 
 A version is marked **complete** only when its metadata is committed (after the
 run has stored what it could), so an **interrupted run is safe**: it leaves an
-unfinished version that `view` ignores (showing the last completed snapshot), and
-a re-run re-stores any affected content correctly. Orphaned blobs from an
-interrupted run are harmless and will be reclaimed by a future `prune`.
+unfinished version that `view` ignores (showing the last completed snapshot; it
+cannot be asked for by number either).
+
+An interrupted run also **keeps what it stored**. Each copy of a blob is
+recorded in the catalog, together with the blob's key, as soon as it is at its
+destination, before the next copy of that blob is written. The next run stores only what is not recorded yet, records
+the version, and marks every version that a destination now holds in full. Only
+a blob that was written and not yet recorded when the run was stopped (at most
+one for each upload that was under way) is written again. Content that was
+stored for a file that is gone by the next run stays recorded and unused; a
+future `prune` will reclaim it.
 
 Routine runs read the local `<name>.wkey` cache and need no secret, so they work
 unattended (for example from `cron`). If that cache file is missing, `run`
@@ -216,8 +224,17 @@ update backup records or blobs.
 A destination holds a blob when the catalog records the copy **and** the file is
 in place as a regular file (a directory, a pipe or a device at its path is not
 one, and is not read). A file that is there without a record (left by a run that
-was interrupted, or by a destination that was removed and added again) does not
-count: nothing says that the key in the catalog opens it.
+was stopped between writing it and recording it, or by a destination that was
+removed and added again) does not count: nothing says that the key in the
+catalog opens it.
+
+Every destination is expected to hold the blobs of the versions, old ones
+included. A blob that an interrupted run stored for a file that no version has
+is expected nowhere: it is not reported as missing where a destination lacks
+it, and `--repair` does not copy it there. Its recorded copy is checked all the
+same, because the next run that finds the file goes by that record: if the copy
+is gone, `verify` says so and `--repair` drops the record, so that run stores
+the content again.
 
 Repair missing blobs with `--repair`:
 

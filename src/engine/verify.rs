@@ -5,9 +5,9 @@
 //! destination loses blobs neither notices. `verify` looks at the destinations:
 //! - **check** (default): does each destination hold each content id? It holds
 //!   one when the catalog records the copy and the blob is in place. A blob that
-//!   is there without a record (left by a run that did not finish, or by a
-//!   destination that was removed and added again) is not counted: nothing says
-//!   that the key in the catalog opens it.
+//!   is there without a record (left by a run that was stopped between writing
+//!   it and recording it, or by a destination that was removed and added
+//!   again) is not counted: nothing says that the key in the catalog opens it.
 //! - **`--repair`**: supply the copies that are not held. If another destination
 //!   holds the blob, **copy** it over (the recorded key opens it). If no
 //!   destination does, **re-seal** it from the source file (fresh key → write to
@@ -29,6 +29,15 @@
 //! again while such a copy may still be good, and the report names the trouble
 //! (`VerifyReport::troubles`), which makes the command fail. Neither that nor a
 //! destination that does not take a blob stops the check of the other blobs.
+//!
+//! The content that every destination is to hold is that of the versions, old
+//! ones included. Content that is on record and that no version has (a run
+//! stored it and was stopped before it recorded its version) is owed to no
+//! restore: nothing is missing where a destination lacks it, and it is neither
+//! copied nor sealed again. Its recorded copies are looked at all the same, for
+//! the run that finds the content again goes by them: one that is gone is
+//! reported (`VerifyReport::unused_missing`), and a repair records it as lost,
+//! so that run stores the content again.
 //!
 //! "In place" is a check that the blob is there, not of what is in it: checking
 //! the bytes needs a hash of the stored blob, which the catalog does not record
@@ -64,6 +73,10 @@ pub struct VerifyReport {
     /// (content, destination) pairs where the destination does not hold the
     /// blob: it is not there, or it is there without a record of it.
     pub missing: usize,
+    /// Recorded copies of content that no version has, which are gone. Nothing
+    /// is missing by that; but a run that finds the content again goes by the
+    /// record, so a repair drops it.
+    pub unused_missing: usize,
     pub repaired_by_copy: usize,
     pub repaired_by_reseal: usize,
     /// Content ids missing everywhere with no usable source to re-seal from.
@@ -114,9 +127,7 @@ pub async fn verify(
     let stores = usable_stores(&catalog, lock.as_ref())?;
 
     let public_key = catalog.public_key()?;
-    // One entry per distinct content blob, with the destinations recorded as
-    // holding it.
-    let recorded = catalog.recorded_copies()?;
+    let contents = contents_to_check(&catalog)?;
 
     // For re-seal repair we need a live source file to regenerate a lost blob.
     // Build the map only when repairing (it reads the catalog) — an existence-only
@@ -142,8 +153,9 @@ pub async fn verify(
     // after the lock is gone. Once one has failed, no further check is started.
     let mut report = VerifyReport {
         destinations: stores.len(),
-        content_ids: recorded.len(),
+        content_ids: contents.len(),
         missing: 0,
+        unused_missing: 0,
         repaired_by_copy: 0,
         repaired_by_reseal: 0,
         unrecoverable: Vec::new(),
@@ -152,18 +164,19 @@ pub async fn verify(
     let mut verified = Vec::new();
     let mut unresolved = HashSet::new();
     let mut failure = None;
-    let mut ids = recorded.iter();
+    let mut ids = contents.iter();
     let mut checks = FuturesUnordered::new();
     let worker_count = scan_worker_count();
     loop {
         while failure.is_none() && checks.len() < worker_count {
-            let Some((id, holders)) = ids.next() else {
+            let Some((id, holders, owed)) = ids.next() else {
                 break;
             };
             checks.push(check_content(
                 Content {
                     id,
                     holders,
+                    owed: *owed,
                     sources: source_by_id.get(id).map_or(&[][..], Vec::as_slice),
                 },
                 &stores,
@@ -178,6 +191,7 @@ pub async fn verify(
             break;
         };
         report.missing += outcome.missing;
+        report.unused_missing += outcome.unused_missing;
         report.repaired_by_copy += outcome.repaired_by_copy;
         report.repaired_by_reseal += outcome.repaired_by_reseal;
         if let Some(id) = outcome.unrecoverable {
@@ -227,6 +241,30 @@ pub async fn verify(
     Ok(report)
 }
 
+/// One entry per distinct content blob: its id, the destinations recorded as
+/// holding it, and whether a version has it.
+///
+/// The content of the versions is what every destination is to hold. Then
+/// there is the content that no version has (a run stored it and was stopped
+/// before it recorded its version). No restore needs it, so nothing is owed
+/// where it is lacking; but the run that finds the content again goes by the
+/// copies on record, so those are looked at.
+fn contents_to_check(catalog: &SqliteCatalog) -> Result<Vec<(String, Vec<i64>, bool)>> {
+    let owed = catalog.recorded_copies_of_versions()?;
+    let unused: Vec<(String, Vec<i64>, bool)> = catalog
+        .recorded_copies()?
+        .into_iter()
+        .filter(|(id, holders)| !holders.is_empty() && !owed.contains_key(id))
+        .map(|(id, holders)| (id, holders, false))
+        .collect();
+
+    Ok(owed
+        .into_iter()
+        .map(|(id, holders)| (id, holders, true))
+        .chain(unused)
+        .collect())
+}
+
 /// A store for each destination that has a backend (a path; S3 is not wired
 /// yet). With the lock of a repair, each write holds a share of it.
 fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Result<Vec<Dest>> {
@@ -269,6 +307,9 @@ struct Content<'a> {
     id: &'a str,
     /// The destinations (by id) recorded as holding its blob.
     holders: &'a [i64],
+    /// Whether a version has this content, so that every destination is to
+    /// hold its blob.
+    owed: bool,
     /// The source files that had this content in the latest version.
     sources: &'a [PathBuf],
 }
@@ -287,6 +328,7 @@ struct Repair<'a> {
 #[derive(Default)]
 struct ContentOutcome {
     missing: usize,
+    unused_missing: usize,
     repaired_by_copy: usize,
     repaired_by_reseal: usize,
     unrecoverable: Option<String>,
@@ -339,8 +381,12 @@ async fn check_into(
     let Content {
         id,
         holders,
+        owed,
         sources,
     } = content;
+    if !owed {
+        return check_unused(outcome, id, holders, stores, repair).await;
+    }
 
     // What each destination has of this blob: it holds it (recorded, and in
     // place), it lacks it (not recorded; or recorded and found gone), or the
@@ -432,6 +478,33 @@ async fn check_into(
     Ok(())
 }
 
+/// Look at the copies on record of content that no version has. Nothing is
+/// owed of it: a destination that lacks the blob does not miss it, and nothing
+/// is copied or sealed. But a run that finds the content again stores nothing
+/// where a copy is on record, so a copy that is gone has to stop counting: a
+/// repair records it as lost, like any other.
+async fn check_unused(
+    outcome: &mut ContentOutcome,
+    id: &str,
+    holders: &[i64],
+    stores: &[Dest],
+    repair: Option<Repair<'_>>,
+) -> Result<()> {
+    for dest in stores.iter().filter(|dest| holders.contains(&dest.id)) {
+        match look_for(repair, dest, id).await? {
+            Found::InPlace => {
+                outcome
+                    .verified
+                    .push((id.to_string(), dest.id, CopyState::Verified));
+            }
+            Found::Gone => outcome.unused_missing += 1,
+            Found::Unknown(trouble) => outcome.trouble(dest, trouble),
+        }
+    }
+
+    Ok(())
+}
+
 /// What a destination has of a blob that it is recorded to hold.
 enum Found {
     InPlace,
@@ -481,7 +554,7 @@ async fn store_copy(
         return Ok(false);
     }
     match fresh {
-        Some(sealed) => repair.catalog.replace_content_key(
+        Some(sealed) => repair.catalog.record_sealed_copy(
             id,
             &sealed.wrapped_key,
             &sealed.ephemeral_public_key,
@@ -571,7 +644,7 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, create},
             run::{IgnoreRules, RunBackupRequest, run},
-            testing::TempRoot,
+            testing::{Stepper, TempRoot, stepping_runtime},
             wkey,
         },
         utils::crypto::{content_key_aad, decrypt, open_content},
@@ -1055,6 +1128,7 @@ mod tests {
             Content {
                 id: &id,
                 holders: &holders,
+                owed: true,
                 sources: &[],
             },
             &stores,
@@ -1471,68 +1545,79 @@ mod tests {
         Ok(())
     }
 
-    /// A runtime with one thread for everything that blocks, reading and writing
-    /// a destination included, and the test on the thread of the runtime: what
-    /// another task does there can be held and let go one call at a time.
-    fn stepping_runtime() -> Result<tokio::runtime::Runtime> {
-        Ok(tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()?)
-    }
+    /// Content that is on record and that no version has (a run stored it and
+    /// was stopped before it recorded its version) is owed to no destination:
+    /// nothing is missing where one lacks it, and a repair neither copies it nor
+    /// calls it lost for good. Its recorded copy is looked at all the same: once
+    /// that is gone, a repair drops the record, and the run that finds the
+    /// content again stores it instead of going by a copy that is not there.
+    #[tokio::test]
+    async fn a_copy_of_content_that_no_version_has_is_checked_and_not_owed() -> Result<()> {
+        let fx = setup(2).await?;
+        let contents = b"stored by a run that was stopped";
+        let unused = blake3_keyed_bytes(contents, &fx.naming_key);
+        let catalog = fx.catalog()?;
+        let first = catalog
+            .destinations()?
+            .first()
+            .map(|destination| destination.id)
+            .ok_or_else(|| anyhow!("no destination"))?;
+        let sealed = seal_content(contents, &catalog.public_key()?, &unused)?;
+        fx.store(0)?.put(&unused, &sealed.blob).await?;
+        catalog.record_sealed_copy(
+            &unused,
+            &sealed.wrapped_key,
+            &sealed.ephemeral_public_key,
+            first,
+        )?;
+        let repair = || verify(&fx.cfg, "t", fx.lock().ok(), Some(fx.naming_key.clone()));
 
-    /// Holds the one blocking thread of a [`stepping_runtime`]. While it is
-    /// held, a task that needs the thread stands still where it asked for it.
-    struct Stepper {
-        /// Dropped to let go of the thread.
-        release: std::sync::mpsc::Sender<()>,
-    }
+        // In place: looked at, and wanted nowhere else.
+        let report = verify(&fx.cfg, "t", None, None).await?;
+        assert_eq!((report.content_ids, report.missing), (2, 0));
+        assert_eq!(report.unused_missing, 0);
+        let report = repair().await?;
+        assert_eq!((report.missing, report.unused_missing), (0, 0));
+        assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
+        assert!(!fx.store(1)?.exists(&unused).await?);
+        assert_eq!(fx.copies(&unused)?, vec![state("verified", true, true)]);
 
-    impl Stepper {
-        /// Ask for the thread, behind whatever waits for it already: what lets
-        /// go of it again, and what tells that it was taken.
-        fn queue() -> (
-            std::sync::mpsc::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        ) {
-            let (release, released) = std::sync::mpsc::channel::<()>();
-            let (taken, is_taken) = tokio::sync::oneshot::channel();
-            tokio::task::spawn_blocking(move || {
-                let _ = taken.send(());
-                // Until the sender is dropped.
-                let _ = released.recv();
-            });
+        // Gone: a check says so and leaves the record, a repair drops it.
+        fx.store(0)?.remove(&unused).await?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
+        assert_eq!((report.missing, report.unused_missing), (0, 1));
+        assert_eq!(fx.copies(&unused)?, vec![state("verified", true, true)]);
+        let report = repair().await?;
+        assert_eq!((report.missing, report.unused_missing), (0, 1));
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(fx.copies(&unused)?, vec![state("pending", false, false)]);
+        assert_eq!(fx.sealed()?, vec![true, true]);
+        // Nothing is left to look at.
+        let report = repair().await?;
+        assert_eq!((report.content_ids, report.unused_missing), (1, 0));
 
-            (release, is_taken)
+        // The next run finds a file with that content and stores it.
+        fs::write(fx.src.join("back.txt"), contents)?;
+        let result = run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: fx.cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            progress: None,
+            naming_key: fx.naming_key.clone(),
+            lock: fx.lock()?,
+        })
+        .await?;
+        assert_eq!(result.stored_blobs, 1);
+        assert_eq!(fx.sealed()?, vec![true, true]);
+        for dest in 0..2 {
+            let plain =
+                decrypt_blob(&fx.catalog()?, &fx.store(dest)?, &fx.mnemonic, &unused).await?;
+            assert_eq!(plain, contents);
         }
 
-        async fn hold() -> Result<Self> {
-            let (release, is_taken) = Self::queue();
-            is_taken.await?;
-
-            Ok(Self { release })
-        }
-
-        /// Let the one blocking call that waits for the thread go ahead, and the
-        /// task that made it run up to its next one.
-        async fn step(&mut self) -> Result<()> {
-            // The next hold queues behind the call that waits; letting go of
-            // this one runs that call, and then the thread is held again.
-            let (release, is_taken) = Self::queue();
-            self.release = release;
-            is_taken.await?;
-            self.let_tasks_run().await;
-
-            Ok(())
-        }
-
-        /// The other tasks run whenever this one steps aside, up to where they
-        /// need the thread that is held.
-        async fn let_tasks_run(&self) {
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
-        }
+        Ok(())
     }
 
     /// The lock stays held for as long as the repair works.

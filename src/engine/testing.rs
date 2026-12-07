@@ -23,3 +23,80 @@ impl TempRoot {
         &self.path
     }
 }
+
+/// A runtime with one thread for everything that blocks, reading and writing a
+/// destination or the catalog included, and the test on the thread of the
+/// runtime: what another task does there can be held and let go one call at a
+/// time.
+pub(crate) fn stepping_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?)
+}
+
+/// Holds the one blocking thread of a [`stepping_runtime`]. While it is held, a
+/// task that needs the thread stands still where it asked for it.
+pub(crate) struct Stepper {
+    /// Dropped to let go of the thread.
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl Stepper {
+    /// Ask for the thread, behind whatever waits for it already: what lets go
+    /// of it again, and what tells that it was taken.
+    fn queue() -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (taken, is_taken) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = taken.send(());
+            // Until the sender is dropped.
+            let _ = released.recv();
+        });
+
+        (release, is_taken)
+    }
+
+    pub(crate) async fn hold() -> Result<Self> {
+        let (release, is_taken) = Self::queue();
+        is_taken.await?;
+
+        Ok(Self { release })
+    }
+
+    /// Let the blocking calls that wait for the thread go ahead (one for each
+    /// task that waits), and the tasks that made them run up to their next
+    /// one.
+    pub(crate) async fn step(&mut self) -> Result<()> {
+        // The next hold queues behind the calls that wait; letting go of this
+        // one runs those calls, and then the thread is held again.
+        let (release, is_taken) = Self::queue();
+        self.release = release;
+        is_taken.await?;
+        self.let_tasks_run().await;
+
+        Ok(())
+    }
+
+    /// The other tasks run whenever this one steps aside, up to where they need
+    /// the thread that is held.
+    pub(crate) async fn let_tasks_run(&self) {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Stop the runtime with its tasks where they stand, as a process is
+    /// stopped in the middle of its work: no task goes on from where it is.
+    /// The blocking calls that the tasks were waiting for still go through, one
+    /// for each task at most, on a thread of their own.
+    pub(crate) fn stop(self, runtime: tokio::runtime::Runtime) {
+        // The tasks first: none of them is there to go on when the thread is
+        // let go.
+        runtime.shutdown_background();
+        drop(self);
+    }
+}

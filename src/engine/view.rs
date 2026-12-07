@@ -80,7 +80,8 @@ pub fn parse_target(raw: &OsStr) -> Result<ViewTarget> {
 /// Returns `Ok(None)` when the backup exists but has no recorded versions yet.
 ///
 /// # Errors
-/// Returns an error if the backup database is missing or cannot be read.
+/// Returns an error if the backup database is missing or cannot be read, or if
+/// `version` is not a completed version of the backup.
 pub fn load_snapshot(
     config_dir: &Path,
     name: &str,
@@ -121,9 +122,6 @@ pub fn version_seals(
     let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
         return Ok(None);
     };
-    if !catalog.is_completed_version(version)? {
-        return Err(anyhow!("Backup \"{name}\" has no version {version}."));
-    }
 
     Ok(Some((version, catalog.version_seals(version)?)))
 }
@@ -135,7 +133,8 @@ pub fn version_seals(
 /// no file with the id is active at that version.
 ///
 /// # Errors
-/// Returns an error if the backup database is missing or cannot be read.
+/// Returns an error if the backup database is missing or cannot be read, or if
+/// `version` is not a completed version of the backup.
 pub fn resolve_file(
     config_dir: &Path,
     name: &str,
@@ -218,7 +217,14 @@ fn open_at_version(
     let catalog = SqliteCatalog::open(&db_file)?;
 
     let version = match version {
-        Some(version) => version,
+        // A version that a run started and did not complete has no files of its
+        // own: what would show under its number is the version before it.
+        Some(version) => {
+            if !catalog.is_completed_version(version)? {
+                return Err(anyhow!("Backup \"{name}\" has no version {version}."));
+            }
+            version
+        }
         None => match catalog.latest_version()? {
             Some(version) => version,
             None => return Ok(None),
@@ -492,7 +498,7 @@ mod tests {
 
     // --- DB-backed integration tests ---
 
-    use crate::db::sqlite::{ScanRecord, ScannedFile, SealedKeys};
+    use crate::db::sqlite::{ScanRecord, ScannedFile};
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn public_key() -> PublicKey {
@@ -516,7 +522,6 @@ mod tests {
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
-                sealed_keys: &SealedKeys::new(),
                 version,
                 scanned_files: &[
                     scanned("/srv/a/x.txt", "h1"),
@@ -524,7 +529,6 @@ mod tests {
                     scanned("/srv/b/z.txt", "h3"),
                 ],
                 close_missing_files: true,
-                copies: &[],
             },
             None,
         )?;
@@ -551,11 +555,9 @@ mod tests {
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
-                sealed_keys: &SealedKeys::new(),
                 version: v1,
                 scanned_files: &[scanned("/srv/a/x.txt", "h1")],
                 close_missing_files: true,
-                copies: &[],
             },
             None,
         )?;
@@ -571,11 +573,9 @@ mod tests {
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
-                sealed_keys: &SealedKeys::new(),
                 version: v2,
                 scanned_files: &[],
                 close_missing_files: true,
-                copies: &[],
             },
             None,
         )?;
@@ -585,6 +585,63 @@ mod tests {
             Some(PathBuf::from("/srv/a/x.txt"))
         );
         assert_eq!(catalog.file_path_at_version(id, v2)?, None);
+
+        Ok(())
+    }
+
+    /// A version that a run began and did not complete has no files of its own:
+    /// asked for by number, it is no version, where the files of the version
+    /// before it would otherwise show under its number.
+    #[test]
+    fn a_version_that_was_not_completed_is_not_shown() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
+        catalog.save_public_key(&public_key())?;
+        let v1 = catalog.create_version()?;
+        catalog.record_scan(
+            &ScanRecord {
+                public_key: public_key(),
+                version: v1,
+                scanned_files: &[scanned("/srv/a/x.txt", "h1")],
+                close_missing_files: true,
+            },
+            None,
+        )?;
+        // A run that was stopped.
+        let begun = catalog.create_version()?;
+        let id = catalog
+            .view_entries(v1, None)?
+            .first()
+            .ok_or_else(|| anyhow!("expected one entry"))?
+            .id;
+
+        let refused = |result: Result<bool>| {
+            result.is_err_and(|err| err.to_string().contains("has no version"))
+        };
+        let (cfg, absent) = (dir.path(), begun + 1);
+        for version in [begun, absent] {
+            let version = Some(version);
+            assert!(refused(
+                load_snapshot(cfg, "t", version, None).map(|shown| shown.is_some())
+            ));
+            assert!(refused(
+                resolve_file(cfg, "t", version, id).map(|shown| shown.is_some())
+            ));
+            assert!(refused(
+                version_seals(cfg, "t", version).map(|shown| shown.is_some())
+            ));
+        }
+
+        // The completed one is shown, by number and as the latest.
+        for version in [Some(v1), None] {
+            let shown =
+                load_snapshot(cfg, "t", version, None)?.ok_or_else(|| anyhow!("no snapshot"))?;
+            assert_eq!((shown.version, shown.entries.len()), (v1, 1));
+            assert_eq!(
+                resolve_file(cfg, "t", version, id)?,
+                Some((v1, Some(PathBuf::from("/srv/a/x.txt"))))
+            );
+        }
 
         Ok(())
     }
