@@ -11,24 +11,23 @@ Authenticate `gh` for the release repository and configure a Git signing key
 that GitHub recognizes. The `origin` fetch and push URLs must identify that same
 GitHub.com repository.
 
-1. Make the bump the last commit on `sandbox` when preparing a new version.
+1. Commit your changes on `sandbox`, including release notes under
+   `## Unreleased` in `CHANGELOG.md`. From the clean branch, choose a bump
+   and push the signed candidate when it succeeds.
 
    ```sh
    git switch sandbox
-   just bump                 # patch
-   # just bump-minor         # minor
-   # just bump-major         # major
-   candidate=$(git rev-parse HEAD)
-   git push origin "$candidate:refs/heads/sandbox"
+   # Substitute bump-minor or bump-major for a minor or major release.
+   just bump && candidate=$(git rev-parse HEAD) && git push origin "$candidate:refs/heads/sandbox"
    ```
 
-   The bump first runs `just test` (Clippy, formatting checks, and unit tests)
-   to verify the starting checkout. `cargo set-version` advances the release
-   version, which the recipe checks against the existing tags. `cargo update`
-   then resolves dependencies within the manifest's constraints and refreshes
-   `Cargo.lock`. A second `just test` checks the updated candidate before the
-   recipe commits the version files in one signed local commit. CI tests that
-   same dependency snapshot.
+   The bump runs `just test`, then prepares the new version in a temporary
+   Git worktree. It checks the version against the latest stable tag, runs
+   `cargo update`, and changes `## Unreleased` to `## [X.Y.Z] - YYYY-MM-DD`
+   using the UTC date. When there are no pending notes, it adds a dependency
+   update entry. After a second `just test` passes, the recipe creates a signed
+   local commit containing `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` and
+   fast-forwards `sandbox` to it. A failed candidate leaves your checkout intact.
 
 2. Wait for Test & Build's **CI OK** on that `sandbox` SHA. Fast-forward
    `develop` to it.
@@ -56,7 +55,7 @@ GitHub.com repository.
 
 ```mermaid
 flowchart TD
-    S["Prepare the candidate on sandbox<br/>Check, bump, update dependencies, and check again<br/>Push the signed commit and wait for CI OK"]
+    S["Prepare the candidate on sandbox<br/>Test, bump, date the changelog, and test again<br/>Push the signed commit and wait for CI OK"]
     D["Qualify the same SHA on develop<br/>Fast-forward develop and wait for CI OK"]
     R["Publish with just release<br/>Build and verify the draft<br/>Publish the release, creating the tag at that SHA<br/>Publish or verify the crate"]
     M["Promote the released SHA to main<br/>Recheck develop CI and fast-forward main"]
@@ -69,7 +68,9 @@ flowchart TD
 
 The [Release workflow](.github/workflows/release.yml) builds the archives, Linux
 packages, and crate using one resolved Rust version. It checks the file set,
-writes `SHA256SUMS`, and attests the build. Before publishing the draft it
+writes `SHA256SUMS`, and attests the build. It takes the release notes from
+the matching version in `CHANGELOG.md` and stops if the notes are missing.
+Before publishing the draft it
 checks the uploaded asset digests, the latest stable tag, and the crates.io
 checksum if the version already exists there. It verifies the public tag and
 downloaded files, then publishes or verifies the crate on crates.io.
@@ -158,7 +159,9 @@ flowchart TD
 ### Fix the source and release again
 
 1. Switch to `sandbox`, make the fix, run `just test`, and make a signed commit.
-2. Keep the existing bump if that version is still untagged and eligible. If
+2. Keep the existing bump if that version is still untagged and eligible, and
+   put the note for the fix in that version's dated section of `CHANGELOG.md`
+   (a new `## Unreleased` section would be left out of its release notes). If
    the version has a release tag, make the next bump the last commit on
    `sandbox`. A newer tag or unresolved crates.io checksum conflict can also
    require a different allowed version. Keep published tags in place.
@@ -192,6 +195,17 @@ helpers under [`.github/scripts`](.github/scripts), the
 [Release workflow](.github/workflows/release.yml) follow the template in
 [cron-when](https://github.com/nbari/cron-when/blob/main/RELEASING.md#adopting-this-flow-in-another-project).
 Take fixes from there.
+
+The bump and the release workflow share
+[the changelog helper](.github/scripts/changelog.sh): `changelog.sh release
+X.Y.Z` dates the `## Unreleased` section of `CHANGELOG.md` (the bump calls it
+through `_release-bump-metadata` in [`.justfile`](.justfile), which lists the
+file in `RELEASE_BUMP_FILES`), and `changelog.sh notes X.Y.Z` prints that
+version's entry for the GitHub release. `## Unreleased` has to be the first
+section when there are pending changes.
+[`scripts/test-release-bump.sh`](scripts/test-release-bump.sh), which `just
+test` runs, exercises both and checks that a bump that fails leaves the
+checkout as it was.
 
 `backup` targets unix only, so the release builds Linux (x86_64 and aarch64,
 static musl) and macOS (x86_64 and aarch64) and has no Windows archive. No

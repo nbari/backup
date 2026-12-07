@@ -24,8 +24,11 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo test`: run unit and doc tests.
 - `cargo clippy --all-targets --all-features`: run required lint checks.
 - `cargo fmt --all -- --check`: verify formatting.
-- `just test`: check formatting, run clippy, then tests with `--nocapture`.
+- `just test`: check formatting, run clippy, the tests with `--nocapture`, then
+  the release script tests (`scripts/test-release-bump.sh`).
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
+  A change that users will notice gets a line under `## Unreleased` in
+  `CHANGELOG.md`; the bump dates that section and the release uses it as notes.
 - `just coverage`: generate HTML coverage under `target/coverage/html`.
 
 Tracing is off by default. Use `RUST_LOG=backup=debug cargo run -- run

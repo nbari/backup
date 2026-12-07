@@ -631,9 +631,13 @@ alone.
 A release publishes the exact commit that **Test & Build** passed on `develop`:
 
 ```bash
-just bump        # on sandbox: test, bump the version, update Cargo.lock, test, signed commit
+just bump        # on a clean sandbox: test, bump the version, update Cargo.lock, date the changelog, test, signed commit
 just release     # after CI OK on develop: build, verify and publish, then fast-forward main
 ```
+
+Record release notes under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md): the
+bump dates that section, and the GitHub release uses it for its notes. Use
+`just bump-minor` or `just bump-major` for a minor or major version.
 
 The Release workflow builds static Linux binaries (x86_64, aarch64), macOS
 binaries (x86_64, aarch64), `.deb` and `.rpm` packages and the crate, writes
