@@ -213,11 +213,12 @@ mod tests {
         let link = dir.join("link");
         std::os::unix::fs::symlink(&path, &link)?;
         let pipe = dir.join("pipe");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &pipe,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()?
+                .success()
+        );
         for other in [link.as_path(), dir, pipe.as_path()] {
             assert!(
                 matches!(fixture.sealing.seal_file(other, &id)?, Source::Changed),
