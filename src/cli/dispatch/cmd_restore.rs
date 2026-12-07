@@ -9,8 +9,12 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .get_one("name")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Name required"))?,
-        target: matches.get_one::<String>("target").cloned(),
+        target: matches.get_one("target").cloned(),
         version: matches.get_one("version").copied(),
-        into: matches.get_one::<String>("into").map(PathBuf::from),
+        into: matches
+            .get_one::<PathBuf>("into")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("A directory to restore into is required"))?,
+        overwrite: matches.get_flag("overwrite"),
     })
 }

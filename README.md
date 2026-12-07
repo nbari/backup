@@ -6,8 +6,8 @@ backup system.
 The implementation covers the metadata engine, key management, and the local
 write path: scanning files, computing keyed content identifiers, detecting
 changes, tracking versions, and **compressing, encrypting, and writing
-content-addressed blobs** to one or more filesystem destinations. Restore and
-remote (S3) backends are not implemented yet.
+content-addressed blobs** to one or more filesystem destinations, and restoring
+the files of a version from them. Remote (S3) backends are not implemented yet.
 
 ## Current status
 
@@ -33,10 +33,13 @@ Implemented:
   (copy from a healthy destination, or re-seal from the source file)
 - lock a backup while a command changes it (`run`, `verify --repair`, `edit`,
   `new`), so overlapping runs cannot interleave
+- restore the files of a version (all of them, a directory or one file) into a
+  directory, with their content checked against the catalog
 
 Not implemented yet:
 
-- `restore` (the command exists as a placeholder but does not restore anything yet)
+- file attributes: modes, owners, times, links, empty directories and special
+  files are neither recorded nor restored (a restore gives the content)
 - S3 or other remote storage backends (filesystem destinations work; S3 via `s3m`
   is planned)
 - chunking / pack files / streaming (content is currently sealed as whole-file blobs)
@@ -87,8 +90,7 @@ backup run mybackup
 `run` scans the configured paths and, for each new file content, **compresses
 (zstd), encrypts (ChaCha20-Poly1305), and writes a blob** to every configured
 destination, keyed by its content id (so identical content is stored once). With
-no destination set it records metadata only. Restore is not wired yet (the stored
-blobs are already decryptable — proven by tests). Current limits: whole-file
+no destination set it records metadata only. Current limits: whole-file
 blobs, filesystem destinations only (S3 via `s3m` is planned).
 
 **Each destination is kept up to date on its own.** The catalog records which
@@ -312,14 +314,109 @@ backup view mybackup 7                   # resolve file id 7 (also "#7")
 backup view mybackup /home/user/docs     # drill into a directory subtree
 ```
 
-A numeric target is a **file id** — `view` prints its full path (and, once
-restore lands, restores it). The id is the file's stable database key, so it
+A numeric target is a **file id** — `view` prints its full path, and `restore`
+takes the same id. The id is the file's stable database key, so it
 stays valid across listings and depths for that version. An absolute-path target
 lists that directory's subtree. (Directories are addressed by path, not id.)
 
 The path must be the **full absolute path** as stored (e.g.
 `/home/nbari/projects/rust`, not `/rust`); matching is exact, with no partial or
 fuzzy resolution — use the file ids for a shorter handle.
+
+Restore files into a directory:
+
+```bash
+backup restore mybackup --into /tmp/restored                  # everything, latest version
+backup restore mybackup --version 3 --into /tmp/restored      # an older snapshot
+backup restore mybackup 7 --into /tmp/restored                # one file, by id
+backup restore mybackup /home/user/docs --into /tmp/restored  # a directory, or a file, by path
+```
+
+`restore` asks for the recovery mnemonic, on the terminal. It needs nothing else
+that is secret: not the naming-key cache, and nothing that is not in the catalog
+and at the destinations. A mnemonic that is not the backup's is refused before
+a blob is read or anything is created in the directory restored into.
+
+Each file is written below the directory given with `--into` (`-C`) at its
+**whole original path**: `/home/user/docs/a.txt` becomes
+`/tmp/restored/home/user/docs/a.txt`. The directory is created if it is missing.
+A target selects by the same rules as `view`: a file id, or the full absolute
+path of a file or of a directory (every file below it). A file id is that file
+and no other.
+
+What a restore writes is what was backed up, and it checks that:
+
+- A blob is opened with the key the catalog has for it, and the content is
+  written only if its keyed digest is the content id on record. A blob that was
+  changed, or that holds something else, is never written out.
+- A blob is looked for first at the destinations that are recorded to hold it,
+  in the order they were configured, and then at the others. So a version that
+  no single destination holds in full is restored as long as each of its blobs
+  is somewhere. When a blob had to come from a destination that is not recorded
+  to hold it, the summary says so. It means that no recorded copy of it could be
+  used, so that copy may be the only good one: **keep it as it is, and restore
+  what you need before you run `verify --repair`**. A repair goes by the records
+  and does not check the bytes of a copy yet, so it can copy a recorded copy
+  that is damaged over the good one.
+- A file whose content no destination gives, or that cannot be written, is
+  reported on stderr with the reason (also with `-q`), and the other files are
+  restored. The first 50 files that were not restored are listed, the ones that
+  failed before the ones that exist, and the rest are counted. The command
+  **exits with status 0 only when every selected file is in place**, and with 1
+  otherwise.
+
+What is in the way stays, unless you say otherwise:
+
+- Whatever has the name of a restored file is left alone, the file is reported
+  as not restored, and the exit status is 1. With `--overwrite`, a file or a
+  link is replaced: by a new file, so the old one's mode, owner and links are
+  gone.
+- A directory that has the name of a restored file is never replaced, and
+  neither is a device, a pipe or a socket.
+- Below the directory given, a link is not followed: a file whose path would go
+  through one is not restored. (The directory given may itself be a link.)
+- Nothing is written into the backup's own directories, the configuration
+  directory and the destinations, or over the catalog where the configuration
+  has a link to it, and a link that leads to one of them is not replaced. They
+  are recognized by what they are, so also through a link or under another
+  spelling of their name; what is not there (a destination whose disk is not
+  mounted, a file that SQLite has not made next to the catalog yet) is known by
+  its path alone, as it is written. Two things are not recognized: a part of
+  such a directory that is mounted a second time somewhere else, and what a
+  link *inside* a destination leads to. Do not restore over those.
+- Two files whose names are the same to the filesystem restored into (`A` and
+  `a` on a volume that ignores case) are not written over each other: the
+  second is reported.
+
+Current limits of `restore`:
+
+- **Content only.** Modes, owners, times, links, empty directories and special
+  files are not recorded yet, so they are not restored. Restored files are
+  created for whoever restores them and nobody else (mode `0600`), and
+  directories that are created likewise (`0700`); a stricter umask, or a
+  filesystem without modes, decides the rest. A directory that exists on the
+  way to a file keeps its mode, and has to be readable by whoever restores.
+- There is no restore to the original paths by default: `--into` is required.
+  (`--into /` writes each file where it was, with the limits above.)
+- A file is written to a temporary name next to it
+  (`.backup-restore.<random>.<n>.tmp`) and then put in place, so under its own
+  name a file is whole or absent. A restore that is killed can leave such a
+  temporary file behind. One exception: a filesystem that gives every file a
+  second, short name, as FAT does. There a temporary file can be opened under
+  its short name while it is written, and a file of the backup that is named
+  like that short name is reported and not restored.
+  Without `--overwrite`, the filesystem restored into has to support hard links
+  (that is how a file is put in place without replacing anything).
+- Leave the directory restored into alone while a restore runs. Someone else who
+  can write there can move a directory or swap a file under the restore; it does
+  not follow links and reports a file that is not the one it wrote, but it
+  cannot hold the tree still.
+- The catalog has to be where it can be written (SQLite keeps its write-ahead
+  files next to it), also for a restore, which changes no record in it. To
+  restore from a read-only copy of `~/.backup`, copy it somewhere writable
+  first.
+- Each file is held in memory while it is restored (whole-file blobs).
+- Filesystem destinations only.
 
 Metadata is stored in SQLite under `~/.backup/<name>.db`, with the naming-key
 cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries

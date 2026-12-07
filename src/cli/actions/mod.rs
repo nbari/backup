@@ -76,9 +76,10 @@ pub enum Action {
     },
     Restore {
         name: String,
-        target: Option<String>,
+        target: Option<OsString>,
         version: Option<i64>,
-        into: Option<PathBuf>,
+        into: PathBuf,
+        overwrite: bool,
     },
     Verify {
         name: String,

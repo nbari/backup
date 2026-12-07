@@ -460,6 +460,57 @@ A faithful restore needs more than bytes:
   file contents (temp + rename) → create **symlinks** → link **hardlinks** to
   already-restored targets → apply **mode/owner** → set **mtime last** (writing
   resets it). Selection by id/path/version already exists in `view`.
+
+  **What is in place** (whole-file blobs, filesystem destinations): `restore
+  NAME [TARGET] --into DIR [--version N] [--overwrite]`.
+  - The version and the files are resolved before the mnemonic is asked for.
+    The keypair is derived from the mnemonic once and compared with the public
+    key of the catalog before a blob is fetched or anything is created in the
+    output; the naming key is unsealed with the same keypair. The `.wkey` cache
+    is not used. (The catalog is opened like every reader does today, which
+    needs it to be writable; a read-only opener is a follow-up.)
+  - A restore takes no lock and records nothing, in the catalog or at a
+    destination.
+  - Each distinct content is fetched once: from the destinations recorded to
+    hold it, in configured order, then from the others as a read-only fallback
+    (a copy without a record is the content if the key on record opens it and
+    its keyed digest is the content id). Content is written only after that
+    digest matches. A restore that needed such a copy says so and does not point
+    to `verify --repair`: until copies are checked by their ciphertext (#38), a
+    repair copies from a recorded holder without looking at its bytes, and
+    would put a damaged recorded copy over the good one.
+  - `--into` is required. A file goes to `DIR/<its whole original path>`. The
+    writer opens `DIR` once and works relative to open directories from there,
+    never following a link below `DIR`; a path on record with a `.` or `..`
+    name is refused. A file is written to a temporary file in its directory,
+    synced, and put in place by a hard link (which fails when the name is
+    taken, so nothing is replaced, also not what appeared a moment ago) or,
+    with `--overwrite`, by a rename (over a file or a link; never a directory
+    or a special file). The name of a temporary file carries 128 random bits
+    chosen after the selection is fixed, so no selected name is that name under
+    the naming rules of the volume (except the short names that FAT derives
+    from the start of a name, see below); and the temporary files that exist are
+    tracked by device and file number, so a name that did lead to one fails
+    instead of being taken for an existing file or replaced. Names that are one
+    file on the output volume are a conflict. Nothing is written into the
+    configuration directory or a filesystem destination, and no link on the way
+    to one is replaced: their paths are followed link by link (also through a
+    link whose target is missing), and what is found is recognized by device
+    and file number in every directory that is opened, above the root, and
+    under the name of a file; by path where it does not exist. The catalog
+    file, the other files of the configuration and SQLite's files next to the
+    catalog are kept in the same way, wherever links put them. A part of such a
+    directory mounted elsewhere is not recognized, and neither is what a link
+    inside a destination leads to; short names (FAT) of temporary files are
+    not random, so a selected file with such a name fails. The tree below `DIR` has to
+    be left alone meanwhile: a directory moved by someone else is not detected;
+    a temporary file swapped by someone else is reported, not undone.
+  - Attributes are not recorded yet: new files are created with mode `0600`
+    and new directories with `0700` (the umask and the filesystem decide the
+    rest). The restore order above applies once they are (§6.8).
+  - A file that is not restored (its content cannot be had, something has its
+    name, it cannot be written) is reported and the others go on; the command
+    exits 0 only when every selected file is in place.
 - **Verify / check (B):** `verify [--deep] [--repair]` — confirm referenced
   chunks/packs exist on each destination (cheap), optionally re-download and
   re-hash (deep), and reconcile catalog↔store drift (e.g. catalog says uploaded
@@ -530,7 +581,7 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [x] Key management: mnemonic → X25519, sealed naming key, `.wkey` cache
 - [x] Per-file content key generated + wrapped to the public key
 - [x] Commands: `new`, `edit`, `run` (metadata scan), `show`, `view`/`browse` (+ file ids)
-- [x] `restore` command wired as a placeholder
+- [x] `restore` command wired as a placeholder (replaced by the real one below)
 
 ### Phase 1 — local content round-trip
 - [ ] `run` refactor: metadata-only, stat-based change detection (§6.7)
@@ -542,8 +593,9 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [x] Local `Storage` backend (sharded blobs, temp+rename) (§6.5)
 - [x] Storage backend trait with typed object keys and a backend contract test
       suite; `run` and `verify` use only the trait (§6.5)
-- [ ] `restore` (real): manifest → fetch → decrypt → decompress → verify →
-      write + re-apply attributes (§8)
+- [x] `restore` from filesystem destinations: fetch → decrypt → decompress →
+      verify the keyed digest → write below `--into` (§8)
+- [ ] `restore`: re-apply attributes, links, empty directories (§6.8, §8)
 - [x] Catalog lock against concurrent `run`/`verify --repair`/`edit`/`new` (§8);
       `prune` takes it when it exists
 

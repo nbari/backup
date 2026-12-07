@@ -106,6 +106,7 @@ dependencies = [
  "rand 0.10.4",
  "rpassword",
  "rusqlite",
+ "rustix",
  "sha2",
  "tempfile",
  "tokio",

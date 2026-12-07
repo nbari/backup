@@ -1,0 +1,1880 @@
+//! Restore: write files of a version back from the destinations.
+//!
+//! A restore reads: it takes no lock and records nothing, in the catalog or at
+//! a destination. What it writes is under the directory it is given.
+//!
+//! The work is in two parts, so that nothing is asked of the user for a
+//! restore that cannot begin: [`select`] finds the version and the files, and
+//! [`restore`] takes the mnemonic and writes them. The mnemonic is checked
+//! against the public key of the catalog before a blob is fetched or anything
+//! is created.
+//!
+//! The content of a file is the blob of its content id, opened with the key
+//! on record for it, and it is written only when its keyed digest is that id:
+//! what a destination gives is taken for nothing until then. So a blob is
+//! looked for first where the catalog records a copy, and after that at every
+//! other destination, where one that opens and has the right digest is the
+//! content all the same. A content that no destination gives fails the files
+//! that have it, and the restore goes on with the others.
+
+mod output;
+
+use crate::{
+    db::sqlite::{Destination, DestinationSeal, RestoreEntry, SqliteCatalog},
+    engine::{
+        run::scan_worker_count,
+        view::{ViewTarget, open_at_version, parse_target},
+    },
+    storage::{BlobId, BlobStore, DestinationKind, ObjectKey, Store},
+    utils::{
+        crypto::{
+            content_key_aad, content_keypair, open_content, unseal_naming_key_with, unwrap_key,
+        },
+        format::escaped_path,
+        hash::blake3_keyed_bytes,
+    },
+};
+use anyhow::{Result, anyhow};
+use bip39::Mnemonic;
+use futures::stream::{FuturesUnordered, StreamExt};
+use output::{Output, OutputOptions, Written, names_of};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::{OsStr, OsString},
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+use x25519_dalek::StaticSecret;
+use zeroize::Zeroizing;
+
+/// The files of a version that a restore is to write: found before the
+/// mnemonic is asked for.
+pub struct Selection {
+    catalog: SqliteCatalog,
+    config_dir: PathBuf,
+    name: String,
+    version: i64,
+    files: Vec<RestoreEntry>,
+}
+
+impl Selection {
+    /// The version the files are taken from.
+    #[must_use]
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    /// How many files are selected.
+    #[must_use]
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// For each configured destination, whether it holds the version in full.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn seals(&self) -> Result<Vec<DestinationSeal>> {
+        self.catalog.version_seals(self.version)
+    }
+}
+
+/// Find what a restore of backup `name` is to write: the files of `version`
+/// (the latest completed one when `None`) that `target` names. A target is a
+/// file id (`7`, `#7`), or an absolute path: of a file, or of a directory, for
+/// every file below it. Without a target it is every file of the version.
+///
+/// Returns `Ok(None)` when the backup has no completed version yet.
+///
+/// # Errors
+/// Returns an error if the backup or the version does not exist, if the
+/// catalog cannot be read, or if the target names no file of the version.
+pub fn select(
+    config_dir: &Path,
+    name: &str,
+    target: Option<&OsStr>,
+    version: Option<i64>,
+) -> Result<Option<Selection>> {
+    let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
+        return Ok(None);
+    };
+
+    let mut files = catalog.restore_entries(version)?;
+    if let Some(target) = target {
+        let wanted = match parse_target(target)? {
+            ViewTarget::Id(id) => catalog.file_path_at_version(id, version)?.ok_or_else(|| {
+                anyhow!("Backup \"{name}\" has no file with id {id} in version {version}.")
+            })?,
+            ViewTarget::Path(path) => path,
+        };
+        if files.iter().any(|file| file.path == wanted) {
+            // The file that has the path, and it alone: a version can have a
+            // file and, below a directory of the same name, the files of a
+            // scan that could not tell that the file is gone.
+            files.retain(|file| file.path == wanted);
+        } else {
+            // By whole names: `/a` is not above `/ab`.
+            files.retain(|file| file.path.starts_with(&wanted));
+        }
+        if files.is_empty() {
+            return Err(anyhow!(
+                "Backup \"{name}\" has nothing at {} in version {version}.",
+                escaped_path(&wanted)
+            ));
+        }
+    }
+
+    Ok(Some(Selection {
+        catalog,
+        config_dir: config_dir.to_path_buf(),
+        name: name.to_string(),
+        version,
+        files,
+    }))
+}
+
+/// Where and how a restore writes.
+pub struct RestoreOptions {
+    /// The directory to restore into. A file is written below it at its whole
+    /// original path.
+    pub into: PathBuf,
+    /// Replace a file or a link that has the name of a restored file. Without
+    /// it, what exists is left alone, and the file is not restored.
+    pub overwrite: bool,
+}
+
+/// What a restore did.
+#[derive(Debug, Default)]
+pub struct RestoreReport {
+    pub version: i64,
+    /// The files that were to be restored.
+    pub selected: usize,
+    /// The files that are in place now.
+    pub restored: usize,
+    /// The bytes of those files.
+    pub bytes: u64,
+    /// The files that were not written because something has their name.
+    pub existing: Vec<PathBuf>,
+    /// The files that could not be restored, each with the reason.
+    pub failed: Vec<(PathBuf, String)>,
+    /// How many contents were taken from a destination that is not recorded
+    /// to hold them, because none that is gave them.
+    pub unrecorded: usize,
+}
+
+impl RestoreReport {
+    /// Whether every selected file is in place.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.existing.is_empty() && self.failed.is_empty()
+    }
+}
+
+/// A destination that blobs can be read from.
+struct Source {
+    id: i64,
+    name: String,
+    store: Store,
+}
+
+/// What restoring a content needs.
+struct Context<'a> {
+    catalog: &'a SqliteCatalog,
+    private_key: &'a StaticSecret,
+    naming_key: Arc<Zeroizing<[u8; 32]>>,
+    sources: &'a [Source],
+    /// The destinations (by id) recorded as holding each content.
+    holders: &'a HashMap<String, Vec<i64>>,
+    output: Arc<Output>,
+    /// The directory restored into, as the system resolves it.
+    root: &'a Path,
+    /// The directories of the backup itself, where no file is restored to.
+    kept_out: &'a [PathBuf],
+}
+
+/// What restoring one content did for the files that have it.
+#[derive(Default)]
+struct ContentOutcome {
+    restored: usize,
+    bytes: u64,
+    existing: Vec<PathBuf>,
+    failed: Vec<(PathBuf, String)>,
+    unrecorded: bool,
+}
+
+/// Write the files of `selection` below `options.into`.
+///
+/// A file that cannot be restored (no destination gives its content, the
+/// content does not open or is not what the catalog has, the file cannot be
+/// written) is in the report, and does not keep the others from being
+/// restored.
+///
+/// # Errors
+/// Returns an error, before anything is fetched or created, if the mnemonic
+/// is not the one of the backup; and if the catalog cannot be read, no
+/// destination can be read from, or the directory to restore into cannot be
+/// used.
+pub async fn restore(
+    selection: Selection,
+    mnemonic: &Mnemonic,
+    options: &RestoreOptions,
+) -> Result<RestoreReport> {
+    let Selection {
+        catalog,
+        config_dir,
+        name,
+        version,
+        files,
+    } = selection;
+
+    // Derived once: every key of the backup is unwrapped with it.
+    let (private_key, public_key) = content_keypair(mnemonic)?;
+    if public_key != catalog.public_key()? {
+        return Err(anyhow!(
+            "Incorrect mnemonic: it is not the one of backup \"{name}\"."
+        ));
+    }
+    let naming_key = Arc::new(unseal_naming_key_with(
+        &catalog.sealed_naming_key()?,
+        &private_key,
+    )?);
+
+    let mut report = RestoreReport {
+        version,
+        selected: files.len(),
+        ..RestoreReport::default()
+    };
+    if files.is_empty() {
+        return Ok(report);
+    }
+
+    let destinations = catalog.destinations()?;
+    let sources = sources(&destinations);
+    if sources.is_empty() {
+        // Each file is told, like one whose content no destination gives; and
+        // nothing is made for a restore that restores nothing.
+        report.failed = files
+            .into_iter()
+            .map(|file| (file.path, NO_DESTINATION.to_string()))
+            .collect();
+        report.failed.sort();
+        return Ok(report);
+    }
+    let holders = catalog.recorded_copies_of_versions()?;
+    let Place {
+        output,
+        root,
+        kept_out,
+    } = open_output(
+        &Backup {
+            config_dir: &config_dir,
+            name: &name,
+            catalog: catalog.db_path(),
+        },
+        &destinations,
+        options,
+    )?;
+
+    // Each content once, for all the files that have it.
+    let mut by_content: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for file in files {
+        by_content.entry(file.hash).or_default().push(file.path);
+    }
+    let context = Context {
+        catalog: &catalog,
+        private_key: &private_key,
+        naming_key,
+        sources: &sources,
+        holders: &holders,
+        output,
+        root: &root,
+        kept_out: &kept_out,
+    };
+
+    let mut contents = by_content.iter();
+    let mut restores = FuturesUnordered::new();
+    let worker_count = scan_worker_count();
+    loop {
+        while restores.len() < worker_count {
+            let Some((id, paths)) = contents.next() else {
+                break;
+            };
+            restores.push(restore_content(&context, id, paths));
+        }
+        let Some(outcome) = restores.next().await else {
+            break;
+        };
+        report.restored += outcome.restored;
+        report.bytes += outcome.bytes;
+        report.existing.extend(outcome.existing);
+        report.failed.extend(outcome.failed);
+        report.unrecorded += usize::from(outcome.unrecorded);
+    }
+    report.existing.sort();
+    report.failed.sort();
+
+    Ok(report)
+}
+
+/// A store for each destination that has a backend, in configured order.
+fn sources(destinations: &[Destination]) -> Vec<Source> {
+    destinations
+        .iter()
+        .filter_map(|destination| {
+            let store = Store::open(destination.kind, &destination.target)?;
+            Some(Source {
+                id: destination.id,
+                name: destination.target.clone(),
+                store,
+            })
+        })
+        .collect()
+}
+
+/// Why no file is restored from a backup that has nowhere to read from.
+const NO_DESTINATION: &str = "the backup has no destination that can be read from";
+
+/// Where a restore writes, and where it does not.
+struct Place {
+    output: Arc<Output>,
+    /// The directory restored into, as the system resolves it.
+    root: PathBuf,
+    /// The directories of the backup itself, by their resolved paths.
+    kept_out: Vec<PathBuf>,
+}
+
+/// The backup that is restored from, as far as it is on this machine.
+struct Backup<'a> {
+    config_dir: &'a Path,
+    name: &'a str,
+    /// The file of the catalog that is open.
+    catalog: &'a Path,
+}
+
+/// Open the directory to restore into.
+///
+/// What holds the backup itself is kept out of: its configuration directory,
+/// the catalog that this restore reads (which may be a link to somewhere
+/// else) with what SQLite keeps next to it, and its destinations that are
+/// directories. A file restored there could take the place of what the
+/// restore works from; and so could one that replaces a link on the way to
+/// one of them. They are told in two ways: by what they are
+/// (the writer compares every directory it opens, and whatever has the name of
+/// a file, with them), and by their paths, for what does not exist now and
+/// that a restored file would make: a destination whose disk is not mounted.
+fn open_output(
+    backup: &Backup<'_>,
+    destinations: &[Destination],
+    options: &RestoreOptions,
+) -> Result<Place> {
+    // The directories, and the files of the configuration one by one: each
+    // of them can be a link to somewhere else.
+    let directories = std::iter::once(backup.config_dir.to_path_buf()).chain(
+        destinations
+            .iter()
+            .filter(|destination| destination.kind == DestinationKind::Filesystem)
+            .map(|destination| PathBuf::from(&destination.target)),
+    );
+    let files = ["db", "wkey", "lock"]
+        .map(|kind| backup.config_dir.join(format!("{}.{kind}", backup.name)));
+    let mut kept_out = Vec::new();
+    for path in directories.chain(files) {
+        let way = follow(&path).map_err(|err| {
+            anyhow!(
+                "Cannot tell where {} is, which belongs to the backup: {err:#}",
+                escaped_path(&path)
+            )
+        })?;
+        kept_out.push(way.reached);
+        kept_out.extend(way.links);
+    }
+    // What SQLite keeps next to the catalog, where the catalog itself is.
+    let catalog = follow(backup.catalog)?.reached;
+    for sidecar in ["-wal", "-shm", "-journal"] {
+        let mut path = catalog.clone().into_os_string();
+        path.push(sidecar);
+        kept_out.push(PathBuf::from(path));
+    }
+
+    let root = follow(&options.into)?.reached;
+    if let Some(inside) = kept_out.iter().find(|kept| root.starts_with(kept)) {
+        return Err(anyhow!(
+            "Cannot restore into {}: {} belongs to the backup (its configuration or a \
+             destination).",
+            escaped_path(&options.into),
+            escaped_path(inside)
+        ));
+    }
+    let output = Output::open(
+        &options.into,
+        OutputOptions {
+            overwrite: options.overwrite,
+            kept_out: kept_out.clone(),
+        },
+    )?;
+
+    Ok(Place {
+        output: Arc::new(output),
+        root,
+        kept_out,
+    })
+}
+
+/// Where a path leads.
+#[derive(Debug, Eq, PartialEq)]
+struct Way {
+    /// The path without its links. What does not exist of it is as it is
+    /// written: the path of what would be made there.
+    reached: PathBuf,
+    /// Where each link is that the path goes through.
+    links: Vec<PathBuf>,
+}
+
+/// How many links a path may go through, as the systems have it.
+const LINKS_FOLLOWED: usize = 40;
+
+/// Follow `path` name by name, as the system would, and keep where its links
+/// are. The system's own answer would not do: it gives up on a link that leads
+/// to what does not exist, where this says what the link leads to.
+///
+/// # Errors
+/// Returns an error if a name of the path cannot be looked at, or if the path
+/// goes through too many links.
+fn follow(path: &Path) -> Result<Way> {
+    let path = std::path::absolute(path)?;
+    // The names still to go, the next one last.
+    let mut pending: Vec<OsString> = Vec::new();
+    let push = |pending: &mut Vec<OsString>, path: &Path| {
+        for component in path.components().rev() {
+            match component {
+                Component::Normal(name) => pending.push(name.to_os_string()),
+                Component::ParentDir => pending.push(OsString::from("..")),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+    push(&mut pending, &path);
+
+    let mut way = Way {
+        reached: PathBuf::from("/"),
+        links: Vec::new(),
+    };
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            way.reached.pop();
+            continue;
+        }
+        let next = way.reached.join(&name);
+        match std::fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if way.links.len() == LINKS_FOLLOWED {
+                    return Err(anyhow!(
+                        "{} goes through too many links",
+                        escaped_path(&path)
+                    ));
+                }
+                let target = std::fs::read_link(&next).map_err(|err| {
+                    anyhow!("cannot read the link {}: {err}", escaped_path(&next))
+                })?;
+                way.links.push(next);
+                if target.is_absolute() {
+                    way.reached = PathBuf::from("/");
+                }
+                push(&mut pending, &target);
+            }
+            Ok(_) => way.reached = next,
+            // What is not there is no link: the rest of the path is what it says.
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                way.reached = next;
+            }
+            Err(err) => return Err(anyhow!("cannot look at {}: {err}", escaped_path(&next))),
+        }
+    }
+
+    Ok(way)
+}
+
+/// Restore the content `id` to every one of `paths`.
+async fn restore_content(context: &Context<'_>, id: &str, paths: &[PathBuf]) -> ContentOutcome {
+    let mut outcome = ContentOutcome::default();
+    let bytes = match fetch(context, id).await {
+        Ok((bytes, unrecorded)) => {
+            outcome.unrecorded = unrecorded;
+            Arc::new(bytes)
+        }
+        Err(reason) => {
+            outcome.failed = paths
+                .iter()
+                .map(|path| (path.clone(), reason.clone()))
+                .collect();
+            return outcome;
+        }
+    };
+
+    for path in paths {
+        match write(context, path, bytes.clone()).await {
+            Ok(Written::Restored(bytes)) => {
+                outcome.restored += 1;
+                outcome.bytes += bytes;
+            }
+            Ok(Written::Exists) => outcome.existing.push(path.clone()),
+            Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
+        }
+    }
+
+    outcome
+}
+
+/// The content `id`, from the first destination that gives a blob which the
+/// key on record opens and whose content is `id`: the ones recorded to hold
+/// it first, then the others. With it, whether it came from one of the others.
+///
+/// The error says why the content was not had, in words for the report.
+async fn fetch(
+    context: &Context<'_>,
+    id: &str,
+) -> std::result::Result<(Zeroizing<Vec<u8>>, bool), String> {
+    let key = content_key(context, id).map_err(|err| format!("{err:#}"))?;
+    let blob_id = BlobId::new(id).map_err(|err| format!("{err:#}"))?;
+    let object = ObjectKey::Blob(blob_id);
+
+    let recorded = context.holders.get(id).map_or(&[][..], Vec::as_slice);
+    let (held, others): (Vec<&Source>, Vec<&Source>) = context
+        .sources
+        .iter()
+        .partition(|source| recorded.contains(&source.id));
+
+    let mut reasons = Vec::new();
+    let in_order = held
+        .into_iter()
+        .map(|source| (source, false))
+        .chain(others.into_iter().map(|source| (source, true)));
+    for (source, unrecorded) in in_order {
+        let blob = match source.store.get(&object, None).await {
+            Ok(blob) => blob,
+            Err(err) => {
+                reasons.push(format!("{}: {err:#}", source.name));
+                continue;
+            }
+        };
+        match open_blob(blob, id, &key, &context.naming_key).await {
+            Ok(bytes) => return Ok((bytes, unrecorded)),
+            Err(err) => reasons.push(format!("{}: {err:#}", source.name)),
+        }
+    }
+
+    Err(format!(
+        "no destination gave its content ({})",
+        reasons.join("; ")
+    ))
+}
+
+/// The key of the content `id`, unwrapped.
+fn content_key(context: &Context<'_>, id: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let (wrapped, ephemeral) = context
+        .catalog
+        .wrapped_content_key(id)?
+        .ok_or_else(|| anyhow!("its content has no key on record"))?;
+    let key = unwrap_key(
+        &wrapped,
+        &ephemeral,
+        context.private_key,
+        &content_key_aad(id),
+    )
+    .map_err(|err| anyhow!("the key of its content cannot be unwrapped: {err}"))?;
+    let key: [u8; 32] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("the key of its content has an unexpected length"))?;
+
+    Ok(Zeroizing::new(key))
+}
+
+/// Open `blob` and check that what is in it is the content `id`: its digest,
+/// keyed as the backup's content ids are, has to be `id`.
+async fn open_blob(
+    blob: Vec<u8>,
+    id: &str,
+    key: &Zeroizing<[u8; 32]>,
+    naming_key: &Arc<Zeroizing<[u8; 32]>>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let (id, key, naming_key) = (id.to_string(), key.clone(), naming_key.clone());
+    tokio::task::spawn_blocking(move || {
+        let content = open_content(&blob, &id, &key)?;
+        if blake3_keyed_bytes(&content, &naming_key) != id {
+            return Err(anyhow!("what is in the blob is not the content on record"));
+        }
+        Ok(content)
+    })
+    .await?
+}
+
+/// Write `bytes` to the file that was at `path`, below the directory that is
+/// restored into.
+async fn write(
+    context: &Context<'_>,
+    path: &Path,
+    bytes: Arc<Zeroizing<Vec<u8>>>,
+) -> Result<Written> {
+    let names = names_of(path)?;
+    let place = names
+        .iter()
+        .fold(context.root.to_path_buf(), |place, name| place.join(name));
+    if let Some(inside) = context.kept_out.iter().find(|kept| place.starts_with(kept)) {
+        return Err(anyhow!(
+            "its place is {}, or inside it, which belongs to the backup",
+            escaped_path(inside)
+        ));
+    }
+
+    let output = context.output.clone();
+    tokio::task::spawn_blocking(move || output.write(&names, &bytes)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        db::sqlite::CopyState,
+        engine::{
+            create::{CreateBackupRequest, create},
+            lock::CatalogLock,
+            run::{IgnoreRules, NamingKey, RunBackupRequest, run},
+            testing::{Blobs, TempRoot},
+            wkey,
+        },
+        utils::crypto::seal_content,
+    };
+    use bip39::Language;
+    use std::{
+        ffi::OsString,
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    struct Fixture {
+        tmp: TempRoot,
+        cfg: PathBuf,
+        src: PathBuf,
+        dests: Vec<PathBuf>,
+        mnemonic: Mnemonic,
+        naming_key: NamingKey,
+    }
+
+    /// A backup of the directory `src` with `dest_count` directories as
+    /// destinations. Nothing is in the source yet, and no run was made.
+    fn backup(dest_count: usize) -> Result<Fixture> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        let dests: Vec<PathBuf> = (0..dest_count)
+            .map(|index| tmp.path().join(format!("dest{index}")))
+            .collect();
+
+        let created = create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: dests
+                .iter()
+                .map(|dest| dest.to_string_lossy().into_owned())
+                .collect(),
+        })?;
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
+        let naming_key: NamingKey =
+            Arc::new(wkey::load_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+
+        Ok(Fixture {
+            tmp,
+            cfg,
+            src,
+            dests,
+            mnemonic,
+            naming_key,
+        })
+    }
+
+    /// A backup whose source has `files` (names below the source, with their
+    /// content), run once.
+    async fn backed_up(files: &[(&str, &[u8])], dest_count: usize) -> Result<Fixture> {
+        let fx = backup(dest_count)?;
+        for (name, content) in files {
+            fx.put(name, content)?;
+        }
+        fx.run().await?;
+        Ok(fx)
+    }
+
+    impl Fixture {
+        /// Write a file below the source.
+        fn put(&self, name: &str, content: &[u8]) -> Result<()> {
+            let path = self.src.join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, content)?;
+            Ok(())
+        }
+
+        async fn run(&self) -> Result<()> {
+            run(RunBackupRequest {
+                name: "t".to_string(),
+                config_dir: self.cfg.clone(),
+                ignore_rules: IgnoreRules::backupignore_only(),
+                dry_run: false,
+                progress: None,
+                naming_key: self.naming_key.clone(),
+                lock: CatalogLock::try_acquire(&self.cfg, "t")?,
+            })
+            .await?;
+            Ok(())
+        }
+
+        fn catalog(&self) -> Result<SqliteCatalog> {
+            SqliteCatalog::open(&self.cfg.join("t.db"))
+        }
+
+        /// A directory to restore into, which is not there yet.
+        fn out(&self, name: &str) -> PathBuf {
+            self.tmp.path().join(name)
+        }
+
+        /// Where a file of the source is below a directory restored into.
+        fn restored(&self, out: &Path, name: &str) -> PathBuf {
+            let source = self.src.join(name);
+            let below = source.strip_prefix("/").unwrap_or(&source);
+            out.join(below)
+        }
+
+        /// Restore `target` of `version` into `out`.
+        async fn restore(
+            &self,
+            out: &Path,
+            target: Option<&OsStr>,
+            version: Option<i64>,
+            overwrite: bool,
+        ) -> Result<RestoreReport> {
+            let selection = select(&self.cfg, "t", target, version)?
+                .ok_or_else(|| anyhow!("no completed version"))?;
+            let options = RestoreOptions {
+                into: out.to_path_buf(),
+                overwrite,
+            };
+            restore(selection, &self.mnemonic, &options).await
+        }
+
+        /// Restore everything of the latest version into `out`.
+        async fn restore_all(&self, out: &Path) -> Result<RestoreReport> {
+            self.restore(out, None, None, false).await
+        }
+
+        /// The content id of `content` in this backup.
+        fn id(&self, content: &[u8]) -> String {
+            blake3_keyed_bytes(content, &self.naming_key)
+        }
+
+        fn blobs(&self, index: usize) -> Result<Blobs> {
+            self.dests
+                .get(index)
+                .map(Blobs::new)
+                .ok_or_else(|| anyhow!("no destination {index}"))
+        }
+
+        /// The destination ids, in configured order.
+        fn destination_ids(&self) -> Result<Vec<i64>> {
+            Ok(self
+                .catalog()?
+                .destinations()?
+                .iter()
+                .map(|destination| destination.id)
+                .collect())
+        }
+
+        /// Every row of the copies on record, to tell that none changed.
+        fn copy_records(&self) -> Result<Vec<(i64, i64, String)>> {
+            let conn = rusqlite::Connection::open(self.cfg.join("t.db"))?;
+            let rows = conn
+                .prepare(
+                    "SELECT file_id, dest_id, state FROM BlobCopies ORDER BY file_id, dest_id",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
+    }
+
+    /// Every file below `root` with its content, by its path from `root`.
+    fn tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    directories.push(path);
+                } else {
+                    let below = path.strip_prefix(root)?.to_path_buf();
+                    files.insert(below, fs::read(&path)?);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// Flip a byte in the middle of the blob of `id` at a destination.
+    async fn tamper(blobs: &Blobs, id: &str) -> Result<()> {
+        let mut blob = blobs.get(id).await?;
+        let middle = blob.len() / 2;
+        let byte = blob
+            .get_mut(middle)
+            .ok_or_else(|| anyhow!("an empty blob"))?;
+        *byte ^= 0xff;
+        blobs.put(id, &blob).await
+    }
+
+    /// A run, then a restore into a directory that is not there yet, gives the
+    /// tree of the source byte for byte: nested directories, an empty file,
+    /// bytes that are no text, a name that is no text, files with one content.
+    #[tokio::test]
+    async fn a_restore_gives_the_tree_that_was_backed_up() -> Result<()> {
+        let binary: Vec<u8> = (0..=u8::MAX).cycle().take(100_000).collect();
+        let fx = backed_up(
+            &[
+                ("a.txt", b"hello world"),
+                ("empty", b""),
+                ("deep/er/and/deeper/file.bin", &binary),
+                ("deep/twin-of-a.txt", b"hello world"),
+                ("spaces and\ttabs", b"odd name"),
+            ],
+            1,
+        )
+        .await?;
+
+        let out = fx.out("not").join("there").join("yet");
+        let report = fx.restore_all(&out).await?;
+
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!((report.selected, report.restored), (5, 5));
+        assert_eq!(report.bytes, 11 + 100_000 + 11 + 8);
+        assert_eq!(report.unrecorded, 0);
+        let restored = fx.restored(&out, "");
+        assert_eq!(tree(&restored)?, tree(&fx.src)?);
+        // Nothing else is below the directory: no temporary file, no other tree.
+        assert_eq!(tree(&out)?.len(), 5);
+
+        // Each file is its owner's, and so is each directory that was made.
+        for (file, _) in tree(&restored)? {
+            let mode = fs::metadata(restored.join(&file))?.permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "{file:?}");
+        }
+        for directory in [
+            out.clone(),
+            restored.clone(),
+            restored.join("deep").join("er"),
+        ] {
+            let mode = fs::metadata(&directory)?.permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "{directory:?}");
+        }
+
+        Ok(())
+    }
+
+    /// A name that is no text is restored under its bytes, and selected by
+    /// them. (Only Linux filesystems take such a name.)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_name_that_is_not_text_is_restored_under_its_bytes() -> Result<()> {
+        use std::os::unix::ffi::OsStringExt;
+
+        let fx = backed_up(&[("a.txt", b"hello world")], 1).await?;
+        let odd = fx.src.join(OsString::from_vec(b"caf\xe9".to_vec()));
+        let below = fx.src.join(OsString::from_vec(b"d\xff".to_vec()));
+        fs::write(&odd, b"not text")?;
+        fs::create_dir(&below)?;
+        fs::write(below.join("inner"), b"below a name that is no text")?;
+        fx.run().await?;
+
+        let out = fx.out("all");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.restored, 3);
+        assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
+
+        // By the path of the file, and by the path of the directory.
+        for (out, target, content) in [
+            ("file", &odd, &b"not text"[..]),
+            ("directory", &below, &b"below a name that is no text"[..]),
+        ] {
+            let out = fx.out(out);
+            let report = fx
+                .restore(&out, Some(target.as_os_str()), None, false)
+                .await?;
+            assert_eq!((report.selected, report.restored), (1, 1));
+            let restored: Vec<Vec<u8>> = tree(&out)?.into_values().collect();
+            assert_eq!(restored, vec![content.to_vec()]);
+        }
+
+        Ok(())
+    }
+
+    /// A file id is the file it names and no other: also in a version that has
+    /// both a file and files below a directory of its name, which a scan that
+    /// could not read everything leaves when a file became a directory.
+    #[test]
+    fn a_file_id_selects_that_file_alone() -> Result<()> {
+        use crate::db::sqlite::{ScanRecord, ScannedFile};
+        use x25519_dalek::PublicKey;
+
+        let tmp = TempRoot::new()?;
+        let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
+        let public_key = PublicKey::from(&StaticSecret::from([7u8; 32]));
+        catalog.save_public_key(&public_key)?;
+        let scanned = |path: &str, hash: &str| ScannedFile {
+            path: PathBuf::from(path),
+            hash: hash.to_string(),
+        };
+        let first = catalog.create_version()?;
+        catalog.record_scan(
+            &ScanRecord {
+                public_key,
+                version: first,
+                scanned_files: &[scanned("/src/x", "h1"), scanned("/src/y", "h2")],
+                close_missing_files: true,
+            },
+            None,
+        )?;
+        // `x` is a directory now, and the scan could not read everything: the
+        // file stays in the version next to what is below the directory.
+        let second = catalog.create_version()?;
+        catalog.record_scan(
+            &ScanRecord {
+                public_key,
+                version: second,
+                scanned_files: &[scanned("/src/x/child", "h3")],
+                close_missing_files: false,
+            },
+            None,
+        )?;
+        let id = catalog
+            .view_entries(second, None)?
+            .into_iter()
+            .find(|entry| entry.path == Path::new("/src/x"))
+            .map(|entry| entry.id)
+            .ok_or_else(|| anyhow!("the file is not in the version"))?;
+        drop(catalog);
+
+        let paths = |target: &str| -> Result<Vec<PathBuf>> {
+            let selection = select(tmp.path(), "t", Some(OsStr::new(target)), None)?
+                .ok_or_else(|| anyhow!("no completed version"))?;
+            Ok(selection.files.into_iter().map(|file| file.path).collect())
+        };
+        assert_eq!(paths(&id.to_string())?, vec![PathBuf::from("/src/x")]);
+        // Its path is the file as well; the directory is reached by what is
+        // below it, and everything by what is above.
+        assert_eq!(paths("/src/x")?, vec![PathBuf::from("/src/x")]);
+        assert_eq!(paths("/src/x/child")?, vec![PathBuf::from("/src/x/child")]);
+        assert_eq!(paths("/src")?.len(), 3);
+
+        Ok(())
+    }
+
+    /// A backup without a destination to read from restores nothing: each
+    /// file is told, and nothing is made.
+    #[tokio::test]
+    async fn a_backup_without_a_destination_fails_each_file() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world"), ("sub/b.txt", b"second")], 0).await?;
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert!(!report.is_complete());
+        assert_eq!((report.selected, report.restored), (2, 0));
+        assert_eq!(
+            report.failed,
+            vec![
+                (fx.src.join("a.txt"), NO_DESTINATION.to_string()),
+                (fx.src.join("sub/b.txt"), NO_DESTINATION.to_string()),
+            ]
+        );
+        assert!(!out.exists());
+
+        Ok(())
+    }
+
+    /// A file with a name like that of a temporary file of a restore (one that
+    /// a restore which was killed left, and that was backed up since) is
+    /// restored like any other.
+    #[tokio::test]
+    async fn a_file_named_like_a_temporary_one_is_restored() -> Result<()> {
+        let first = format!(".backup-restore.{:032x}.0.tmp", 7);
+        let second = format!("sub/.backup-restore.{:032x}.1.tmp", u128::MAX);
+        let fx = backed_up(
+            &[
+                (first.as_str(), b"left behind"),
+                (second.as_str(), b"left behind as well"),
+                ("sub/plain", b"plain"),
+            ],
+            1,
+        )
+        .await?;
+
+        for (out, overwrite) in [("kept", false), ("replaced", true)] {
+            let out = fx.out(out);
+            let report = fx.restore(&out, None, None, overwrite).await?;
+            assert!(report.is_complete(), "{report:?}");
+            assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
+        }
+
+        Ok(())
+    }
+
+    /// An older version is restored as it was: a file with the content it had
+    /// then, a file that was deleted since, and not a file that came later.
+    #[tokio::test]
+    async fn an_older_version_is_restored_as_it_was() -> Result<()> {
+        let fx = backed_up(&[("changed", b"one"), ("deleted", b"gone later")], 1).await?;
+        let first = fx.catalog()?.latest_version()?;
+        fx.put("changed", b"two, and longer")?;
+        fx.put("added", b"new")?;
+        fs::remove_file(fx.src.join("deleted"))?;
+        fx.run().await?;
+        let second = fx.catalog()?.latest_version()?;
+        assert_ne!(first, second);
+
+        let old = fx.out("old");
+        let report = fx.restore(&old, None, first, false).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.version, first.unwrap_or_default());
+        assert_eq!(
+            tree(&fx.restored(&old, ""))?,
+            BTreeMap::from([
+                (PathBuf::from("changed"), b"one".to_vec()),
+                (PathBuf::from("deleted"), b"gone later".to_vec()),
+            ])
+        );
+
+        // The latest one, when no version is named.
+        let new = fx.out("new");
+        let report = fx.restore_all(&new).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.version, second.unwrap_or_default());
+        assert_eq!(tree(&fx.restored(&new, ""))?, tree(&fx.src)?);
+
+        Ok(())
+    }
+
+    /// Files with the same content are stored once and restored each.
+    #[tokio::test]
+    async fn files_with_the_same_content_are_each_restored() -> Result<()> {
+        let fx = backed_up(
+            &[
+                ("one", b"the same"),
+                ("two", b"the same"),
+                ("sub/three", b"the same"),
+                ("other", b"different"),
+            ],
+            1,
+        )
+        .await?;
+        // One blob for the three.
+        assert_eq!(fx.catalog()?.recorded_copies_of_versions()?.len(), 2);
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!((report.restored, report.bytes), (4, 3 * 8 + 9));
+        assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
+        // Files of their own, not links to one.
+        let inode = |name: &str| fs::metadata(fx.restored(&out, name)).map(|file| file.ino());
+        assert_ne!(inode("one")?, inode("two")?);
+
+        Ok(())
+    }
+
+    /// A mnemonic that is not the backup's is refused before a blob is read
+    /// and before anything is created.
+    #[tokio::test]
+    async fn a_wrong_mnemonic_fails_before_anything_is_read_or_written() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world")], 1).await?;
+        let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
+        // No blob can be read: an attempt would be another error.
+        for dest in &fx.dests {
+            fs::remove_dir_all(dest)?;
+        }
+
+        let out = fx.out("out");
+        let selection =
+            select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
+        let options = RestoreOptions {
+            into: out.clone(),
+            overwrite: true,
+        };
+        let Err(err) = restore(selection, &other, &options).await else {
+            return Err(anyhow!("restored with a mnemonic of another backup"));
+        };
+
+        assert!(err.to_string().contains("Incorrect mnemonic"), "{err:#}");
+        assert!(!out.exists());
+        assert!(!fx.tmp.path().join("dest0").exists());
+
+        Ok(())
+    }
+
+    /// A blob that was changed is refused and its file reported; the other
+    /// files are restored, and nothing is written for the one that failed.
+    #[tokio::test]
+    async fn a_tampered_blob_fails_its_file_and_no_other() -> Result<()> {
+        let fx = backed_up(
+            &[
+                ("good", b"intact"),
+                ("bad", b"tampered with"),
+                ("sub/good", b"also intact"),
+            ],
+            1,
+        )
+        .await?;
+        tamper(&fx.blobs(0)?, &fx.id(b"tampered with")).await?;
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert!(!report.is_complete());
+        assert_eq!((report.selected, report.restored), (3, 2));
+        let failed: Vec<&Path> = report
+            .failed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(failed, vec![fx.src.join("bad")]);
+        let reason = report.failed.first().map(|(_, reason)| reason.as_str());
+        assert!(
+            reason.is_some_and(|reason| reason.contains("dest0")),
+            "{reason:?}"
+        );
+        assert_eq!(
+            tree(&fx.restored(&out, ""))?,
+            BTreeMap::from([
+                (PathBuf::from("good"), b"intact".to_vec()),
+                (PathBuf::from("sub/good"), b"also intact".to_vec()),
+            ])
+        );
+
+        Ok(())
+    }
+
+    /// A file is chosen by its id or by its path, and a directory by its
+    /// path: every file below it, by whole names.
+    #[tokio::test]
+    async fn a_file_or_a_directory_is_chosen_by_id_or_by_path() -> Result<()> {
+        let fx = backed_up(
+            &[
+                ("a.txt", b"a"),
+                ("sub/b.txt", b"b"),
+                ("sub/deep/c.txt", b"c"),
+                ("subway/d.txt", b"d"),
+            ],
+            1,
+        )
+        .await?;
+        let version = fx.catalog()?.latest_version()?.unwrap_or_default();
+        let id_of = |name: &str| -> Result<i64> {
+            let path = fx.src.join(name);
+            fx.catalog()?
+                .view_entries(version, None)?
+                .into_iter()
+                .find(|entry| entry.path == path)
+                .map(|entry| entry.id)
+                .ok_or_else(|| anyhow!("no id for {name}"))
+        };
+        let names = |report: &RestoreReport, out: &Path| -> Result<Vec<PathBuf>> {
+            assert!(report.is_complete(), "{report:?}");
+            Ok(tree(&fx.restored(out, ""))?.into_keys().collect())
+        };
+
+        // By id, plain and with a `#`.
+        let id = id_of("sub/b.txt")?;
+        for (out, target) in [("id", id.to_string()), ("hash", format!("#{id}"))] {
+            let out = fx.out(out);
+            let report = fx
+                .restore(&out, Some(OsStr::new(&target)), None, false)
+                .await?;
+            assert_eq!(names(&report, &out)?, vec![PathBuf::from("sub/b.txt")]);
+        }
+
+        // By the path of a file.
+        let out = fx.out("file");
+        let target = fx.src.join("sub/deep/c.txt");
+        let report = fx
+            .restore(&out, Some(target.as_os_str()), None, false)
+            .await?;
+        assert_eq!(names(&report, &out)?, vec![PathBuf::from("sub/deep/c.txt")]);
+
+        // By the path of a directory: `sub`, and not `subway`.
+        let out = fx.out("directory");
+        let mut target = fx.src.join("sub").into_os_string();
+        let report = fx.restore(&out, Some(&target), None, false).await?;
+        assert_eq!(
+            names(&report, &out)?,
+            vec![PathBuf::from("sub/b.txt"), PathBuf::from("sub/deep/c.txt")]
+        );
+        // With a slash at its end as well.
+        target.push("/");
+        let out = fx.out("slash");
+        let report = fx.restore(&out, Some(&target), None, false).await?;
+        assert_eq!(report.restored, 2);
+
+        // What names nothing is an error, and nothing is asked or made for it.
+        let nothing = fx.src.join("su");
+        for target in [OsStr::new("999999"), nothing.as_os_str(), OsStr::new("/")] {
+            let selected = select(&fx.cfg, "t", Some(target), None);
+            if target == "/" {
+                // Everything is below the root.
+                assert_eq!(selected?.map(|selection| selection.file_count()), Some(4));
+            } else {
+                assert!(selected.is_err(), "{target:?}");
+            }
+        }
+        assert!(select(&fx.cfg, "t", Some(OsStr::new("relative/path")), None).is_err());
+
+        Ok(())
+    }
+
+    /// When the first destination has no blob, or one that was changed, the
+    /// content comes from the next one that is recorded to hold it.
+    #[tokio::test]
+    async fn the_next_destination_gives_what_the_first_does_not() -> Result<()> {
+        let fx = backed_up(
+            &[("lost", b"lost at the first"), ("bad", b"bad at the first")],
+            2,
+        )
+        .await?;
+        fx.blobs(0)?.remove(&fx.id(b"lost at the first")).await?;
+        tamper(&fx.blobs(0)?, &fx.id(b"bad at the first")).await?;
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.unrecorded, 0);
+        assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
+
+        Ok(())
+    }
+
+    /// A version that no destination holds in full is restored when each of
+    /// its blobs is somewhere: each content from a destination that has it.
+    #[tokio::test]
+    async fn a_version_is_restored_from_several_destinations() -> Result<()> {
+        let fx = backed_up(
+            &[
+                ("first", b"only at the first"),
+                ("second", b"only at the second"),
+            ],
+            2,
+        )
+        .await?;
+        let ids = fx.destination_ids()?;
+        let (Some(first), Some(second)) = (ids.first().copied(), ids.get(1).copied()) else {
+            return Err(anyhow!("expected two destinations"));
+        };
+        let (at_first, at_second) = (fx.id(b"only at the first"), fx.id(b"only at the second"));
+        fx.blobs(1)?.remove(&at_first).await?;
+        fx.blobs(0)?.remove(&at_second).await?;
+        fx.catalog()?.record_copy_states(&[
+            (at_first, second, CopyState::Lost),
+            (at_second, first, CopyState::Lost),
+        ])?;
+        let version = fx.catalog()?.latest_version()?.unwrap_or_default();
+        let sealed = fx.catalog()?.version_seals(version)?;
+        assert!(
+            sealed.iter().all(|seal| seal.sealed_at.is_none()),
+            "{sealed:?}"
+        );
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.unrecorded, 0);
+        assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
+
+        Ok(())
+    }
+
+    /// A blob at a destination that is not recorded to hold it is used when
+    /// no recorded copy gives the content, and is said to be: it is the content
+    /// all the same. The records stay as they were.
+    #[tokio::test]
+    async fn a_copy_that_is_not_on_record_is_used_last() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world"), ("b.txt", b"second")], 2).await?;
+        let id = fx.id(b"hello world");
+        let ids = fx.destination_ids()?;
+        let first = *ids.first().ok_or_else(|| anyhow!("no destination"))?;
+        // On record at the second destination only, where it is gone; the
+        // first still has the blob.
+        fx.catalog()?
+            .record_copy_states(&[(id.clone(), first, CopyState::Lost)])?;
+        fx.blobs(1)?.remove(&id).await?;
+        let records = fx.copy_records()?;
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.unrecorded, 1);
+        assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
+        assert_eq!(fx.copy_records()?, records);
+
+        Ok(())
+    }
+
+    /// A blob that the key on record opens and that holds something else than
+    /// the content of its id is refused: the digest of what is restored is the
+    /// content id.
+    #[tokio::test]
+    async fn a_blob_with_other_content_under_the_right_key_is_refused() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world"), ("b.txt", b"second")], 1).await?;
+        let id = fx.id(b"hello world");
+        // Sealed for this id, and so opened by its key, with other content.
+        let forged = seal_content(b"something else", &fx.catalog()?.public_key()?, &id)?;
+        fx.blobs(0)?.put(&id, &forged.blob).await?;
+        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        let changed = conn.execute(
+            "UPDATE Files SET encrypted_key = ?1, ephemeral_public_key = ?2 WHERE hash = ?3",
+            rusqlite::params![forged.wrapped_key, forged.ephemeral_public_key.to_vec(), id],
+        )?;
+        assert_eq!(changed, 1);
+        drop(conn);
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert_eq!((report.selected, report.restored), (2, 1));
+        let reason = report.failed.first().map(|(_, reason)| reason.as_str());
+        assert!(
+            reason.is_some_and(|reason| reason.contains("not the content on record")),
+            "{reason:?}"
+        );
+        assert!(!fx.restored(&out, "a.txt").exists());
+
+        Ok(())
+    }
+
+    /// What exists where a file is restored is left alone and the file is
+    /// reported, unless `overwrite` is given.
+    #[tokio::test]
+    async fn an_existing_file_is_replaced_only_when_asked() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"from the backup"), ("b.txt", b"second")], 1).await?;
+        let out = fx.out("out");
+        let existing = fx.restored(&out, "a.txt");
+        fs::create_dir_all(existing.parent().unwrap_or(&out))?;
+        fs::write(&existing, b"mine")?;
+
+        let report = fx.restore_all(&out).await?;
+        assert!(!report.is_complete());
+        assert_eq!((report.selected, report.restored), (2, 1));
+        assert_eq!(report.existing, vec![fx.src.join("a.txt")]);
+        assert_eq!(report.failed, Vec::new());
+        assert_eq!(fs::read(&existing)?, b"mine");
+
+        // Again: now both exist.
+        let report = fx.restore_all(&out).await?;
+        assert_eq!((report.restored, report.existing.len()), (0, 2));
+
+        let report = fx.restore(&out, None, None, true).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.restored, 2);
+        assert_eq!(fs::read(&existing)?, b"from the backup");
+
+        Ok(())
+    }
+
+    /// A link below the directory restored into is not followed: the files
+    /// that would go through it fail, and nothing is written where it leads.
+    #[tokio::test]
+    async fn nothing_is_written_through_a_link() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"a"), ("sub/b.txt", b"b")], 1).await?;
+        let out = fx.out("out");
+        let outside = fx.out("outside");
+        fs::create_dir_all(&outside)?;
+        // The first name of every restored path leads outside.
+        let first = fx
+            .src
+            .components()
+            .nth(1)
+            .ok_or_else(|| anyhow!("the source has no name"))?;
+        fs::create_dir_all(&out)?;
+        std::os::unix::fs::symlink(&outside, out.join(first))?;
+
+        for overwrite in [false, true] {
+            let report = fx.restore(&out, None, None, overwrite).await?;
+            assert_eq!((report.restored, report.failed.len()), (0, 2));
+            for (_, reason) in &report.failed {
+                assert!(reason.contains("a link is not followed"), "{reason}");
+            }
+            assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        }
+
+        Ok(())
+    }
+
+    /// A file that cannot be written does not keep a file with the same
+    /// content from being restored.
+    #[tokio::test]
+    async fn one_of_two_files_with_one_content_can_fail() -> Result<()> {
+        // The one that fails is between the two others.
+        let fx = backed_up(
+            &[
+                ("a.txt", b"the same"),
+                ("sub/b.txt", b"the same"),
+                ("z.txt", b"the same"),
+            ],
+            1,
+        )
+        .await?;
+        let out = fx.out("out");
+        // A file where the directory `sub` has to be.
+        let in_the_way = fx.restored(&out, "sub");
+        fs::create_dir_all(in_the_way.parent().unwrap_or(&out))?;
+        fs::write(&in_the_way, b"not a directory")?;
+
+        let report = fx.restore_all(&out).await?;
+
+        assert_eq!((report.selected, report.restored, report.bytes), (3, 2, 16));
+        let failed: Vec<&Path> = report
+            .failed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(failed, vec![fx.src.join("sub/b.txt")]);
+        assert_eq!(fs::read(fx.restored(&out, "a.txt"))?, b"the same");
+        assert_eq!(fs::read(fx.restored(&out, "z.txt"))?, b"the same");
+        assert_eq!(fs::read(&in_the_way)?, b"not a directory");
+
+        Ok(())
+    }
+
+    /// When no destination gives a content, every file that has it is
+    /// reported with what each destination answered, and the rest is restored.
+    #[tokio::test]
+    async fn a_content_that_no_destination_gives_fails_its_files() -> Result<()> {
+        let fx = backed_up(
+            &[("one", b"gone"), ("two", b"gone"), ("kept", b"still there")],
+            2,
+        )
+        .await?;
+        let id = fx.id(b"gone");
+        fx.blobs(0)?.remove(&id).await?;
+        fx.blobs(1)?.remove(&id).await?;
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert_eq!((report.selected, report.restored), (3, 1));
+        let failed: Vec<&Path> = report
+            .failed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(failed, vec![fx.src.join("one"), fx.src.join("two")]);
+        for (_, reason) in &report.failed {
+            assert!(
+                reason.contains("dest0") && reason.contains("dest1"),
+                "{reason}"
+            );
+        }
+        assert_eq!(fs::read(fx.restored(&out, "kept"))?, b"still there");
+
+        Ok(())
+    }
+
+    /// A content whose key cannot be unwrapped fails its files, and the others
+    /// are restored.
+    #[tokio::test]
+    async fn a_key_that_cannot_be_unwrapped_fails_its_files() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world"), ("b.txt", b"second")], 1).await?;
+        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        conn.execute(
+            "UPDATE Files SET ephemeral_public_key = ?1 WHERE hash = ?2",
+            rusqlite::params![vec![9_u8; 32], fx.id(b"hello world")],
+        )?;
+        drop(conn);
+
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+
+        assert_eq!((report.selected, report.restored), (2, 1));
+        let reason = report.failed.first().map(|(_, reason)| reason.as_str());
+        assert!(
+            reason.is_some_and(|reason| reason.contains("cannot be unwrapped")),
+            "{reason:?}"
+        );
+        assert_eq!(fs::read(fx.restored(&out, "b.txt"))?, b"second");
+
+        Ok(())
+    }
+
+    /// There is nothing to select before a run has completed; a version that
+    /// was not completed is refused; and a version without files is restored
+    /// by doing nothing.
+    #[tokio::test]
+    async fn only_a_completed_version_is_restored() -> Result<()> {
+        let fx = backup(1)?;
+        assert!(select(&fx.cfg, "t", None, None)?.is_none());
+        assert!(select(&fx.cfg, "missing", None, None).is_err());
+
+        // A version with no file in it.
+        fx.run().await?;
+        let version = fx.catalog()?.latest_version()?;
+        assert!(version.is_some());
+        assert!(select(&fx.cfg, "t", None, version.map(|version| version + 1)).is_err());
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete());
+        assert_eq!((report.selected, report.restored), (0, 0));
+        assert!(!out.exists());
+        // A target is not in it.
+        assert!(select(&fx.cfg, "t", Some(fx.src.as_os_str()), None).is_err());
+
+        // A version that a run began and did not complete is no version: the
+        // files under its number would be those of the one before it.
+        fx.put("a.txt", b"hello world")?;
+        fx.run().await?;
+        let completed = fx.catalog()?.latest_version()?;
+        let begun = fx.catalog()?.create_version()?;
+        let Err(err) = select(&fx.cfg, "t", None, Some(begun)).map(|_| ()) else {
+            return Err(anyhow!("selected a version that was not completed"));
+        };
+        assert!(err.to_string().contains("has no version"), "{err:#}");
+        let latest = select(&fx.cfg, "t", None, None)?.map(|selection| selection.version());
+        assert_eq!(latest, completed);
+
+        Ok(())
+    }
+
+    /// Nothing is restored into the directories of the backup itself: not
+    /// when the directory given is one of them or inside one, and not a file
+    /// whose path leads there from the directory given.
+    #[tokio::test]
+    async fn the_directories_of_the_backup_are_not_restored_into() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world")], 1).await?;
+        let dest = fx.tmp.path().join("dest0");
+
+        for into in [
+            fx.cfg.clone(),
+            fx.cfg.join("below"),
+            dest.clone(),
+            dest.join("ab").join("cd"),
+        ] {
+            let Err(err) = fx.restore_all(&into).await else {
+                return Err(anyhow!("restored into {into:?}"));
+            };
+            assert!(err.to_string().contains("belongs to the backup"), "{err:#}");
+        }
+        assert!(!fx.cfg.join("below").exists());
+
+        // Through a link to it as well.
+        let link = fx.out("link");
+        std::os::unix::fs::symlink(&fx.cfg, &link)?;
+        assert!(fx.restore_all(&link).await.is_err());
+
+        Ok(())
+    }
+
+    /// A file that would land inside a directory of the backup is refused,
+    /// whatever the directory given: here files that were backed up from where
+    /// destinations are now, restored to where they were. One of the two
+    /// destinations is there, and one is not (a disk that is not mounted): no
+    /// file is written into the first, and the second is not made.
+    #[tokio::test]
+    async fn a_file_is_not_restored_over_the_backup() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("there/note.txt", b"a note")?;
+        fx.put("gone/note.txt", b"another note")?;
+        fx.put("plain.txt", b"plain")?;
+        fx.run().await?;
+        // Two directories of the source become destinations after the run.
+        let (there, gone) = (fx.src.join("there"), fx.src.join("gone"));
+        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        for destination in [&there, &gone] {
+            conn.execute(
+                "INSERT INTO Destinations (kind, target) VALUES ('filesystem', ?1)",
+                [destination.to_string_lossy()],
+            )?;
+        }
+        drop(conn);
+        fs::remove_dir_all(&gone)?;
+        fs::write(there.join("note.txt"), b"changed since")?;
+        fs::remove_file(fx.src.join("plain.txt"))?;
+
+        // To the original paths.
+        let report = fx.restore(Path::new("/"), None, None, true).await?;
+
+        assert_eq!((report.selected, report.restored), (3, 1));
+        let failed: Vec<&Path> = report
+            .failed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(failed, vec![gone.join("note.txt"), there.join("note.txt")]);
+        for (_, reason) in &report.failed {
+            assert!(reason.contains("belongs to the backup"), "{reason}");
+        }
+        assert_eq!(fs::read(there.join("note.txt"))?, b"changed since");
+        assert!(!gone.exists());
+        assert_eq!(fs::read(fx.src.join("plain.txt"))?, b"plain");
+
+        Ok(())
+    }
+
+    /// The directories of the backup are kept out of also where they do not
+    /// exist: a file is not restored where a destination that is not there
+    /// would be, and neither is the directory given below one.
+    #[tokio::test]
+    async fn a_destination_that_is_not_there_is_not_restored_into() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world")], 1).await?;
+        let gone = fx.tmp.path().join("not-mounted");
+        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        conn.execute(
+            "INSERT INTO Destinations (kind, target) VALUES ('filesystem', ?1)",
+            [gone.to_string_lossy()],
+        )?;
+        drop(conn);
+
+        for into in [gone.clone(), gone.join("below").join("it")] {
+            let Err(err) = fx.restore_all(&into).await else {
+                return Err(anyhow!("restored into {into:?}"));
+            };
+            assert!(err.to_string().contains("belongs to the backup"), "{err:#}");
+        }
+        assert!(!gone.exists());
+
+        Ok(())
+    }
+
+    /// A destination that is reached through a link is kept out of at both
+    /// ends: the link is not replaced by a file that was once where it is, and
+    /// nothing is restored where it leads, also when that is not there.
+    #[tokio::test]
+    async fn a_destination_behind_a_link_is_kept_out_of() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("link-later", b"a file, once")?;
+        fx.put("unmounted/store/note.txt", b"a note")?;
+        fx.put("plain.txt", b"plain")?;
+        fx.run().await?;
+
+        // Where a file was, a link to a destination is now; and another
+        // destination is a link to a directory that is not there.
+        let store = fx.tmp.path().join("store");
+        fs::create_dir(&store)?;
+        let link = fx.src.join("link-later");
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(&store, &link)?;
+        let unmounted = fx.src.join("unmounted");
+        fs::remove_dir_all(&unmounted)?;
+        let dangling = fx.tmp.path().join("dangling");
+        std::os::unix::fs::symlink(unmounted.join("store"), &dangling)?;
+        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        for destination in [&link, &dangling] {
+            conn.execute(
+                "INSERT INTO Destinations (kind, target) VALUES ('filesystem', ?1)",
+                [destination.to_string_lossy()],
+            )?;
+        }
+        drop(conn);
+        fs::remove_file(fx.src.join("plain.txt"))?;
+
+        // To the original paths, replacing what is there.
+        let report = fx.restore(Path::new("/"), None, None, true).await?;
+
+        assert_eq!((report.selected, report.restored), (3, 1));
+        let failed: Vec<&Path> = report
+            .failed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(
+            failed,
+            vec![link.as_path(), unmounted.join("store/note.txt").as_path()]
+        );
+        for (_, reason) in &report.failed {
+            assert!(reason.contains("belongs to the backup"), "{reason}");
+        }
+        assert!(fs::symlink_metadata(&link)?.is_symlink());
+        assert_eq!(fs::read_dir(&store)?.count(), 0);
+        assert!(!unmounted.exists());
+        assert_eq!(fs::read(fx.src.join("plain.txt"))?, b"plain");
+
+        // And not as the directory given.
+        for into in [
+            link.clone(),
+            dangling.clone(),
+            unmounted.join("store").join("x"),
+        ] {
+            let Err(err) = fx.restore_all(&into).await else {
+                return Err(anyhow!("restored into {into:?}"));
+            };
+            assert!(err.to_string().contains("belongs to the backup"), "{err:#}");
+        }
+        assert!(!unmounted.exists());
+
+        Ok(())
+    }
+
+    /// A catalog that the configuration reaches through a link is kept as it
+    /// is, where it really is, with what SQLite keeps next to it: a file that
+    /// was once there does not take its place.
+    #[tokio::test]
+    async fn a_catalog_behind_a_link_is_not_replaced() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("catalogs/t.db", b"a file, once")?;
+        fx.put("catalogs/t.db-wal", b"another, once")?;
+        fx.put("plain.txt", b"plain")?;
+        fx.run().await?;
+
+        // The catalog moves to where those files were, and the configuration
+        // has a link to it.
+        let moved = fx.src.join("catalogs").join("t.db");
+        {
+            let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        fs::remove_file(fx.src.join("catalogs").join("t.db-wal"))?;
+        fs::rename(fx.cfg.join("t.db"), &moved)?;
+        for sidecar in ["t.db-wal", "t.db-shm"] {
+            match fs::remove_file(fx.cfg.join(sidecar)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        std::os::unix::fs::symlink(&moved, fx.cfg.join("t.db"))?;
+        fs::remove_file(fx.src.join("plain.txt"))?;
+        let catalog = fs::metadata(&moved)?.ino();
+
+        // To the original paths, replacing what is there.
+        let report = fx.restore(Path::new("/"), None, None, true).await?;
+
+        assert_eq!((report.selected, report.restored), (3, 1));
+        let failed: Vec<&Path> = report
+            .failed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(
+            failed,
+            vec![moved.as_path(), fx.src.join("catalogs/t.db-wal").as_path()]
+        );
+        for (_, reason) in &report.failed {
+            assert!(reason.contains("belongs to the backup"), "{reason}");
+        }
+        // Still the catalog, where it was, and still what the link leads to.
+        assert_eq!(fs::metadata(&moved)?.ino(), catalog);
+        assert!(fs::symlink_metadata(fx.cfg.join("t.db"))?.is_symlink());
+        assert!(fx.catalog()?.latest_version()?.is_some());
+        assert_eq!(fs::read(fx.src.join("plain.txt"))?, b"plain");
+
+        Ok(())
+    }
+
+    /// A directory of the backup is known under another spelling of its name,
+    /// where the filesystem takes the two for one name (as the usual volume of
+    /// macOS does). Where it does not, the other spelling is another
+    /// directory, and is restored into.
+    #[tokio::test]
+    async fn a_directory_of_the_backup_is_known_under_another_spelling() -> Result<()> {
+        let fx = backed_up(&[("a.txt", b"hello world")], 1).await?;
+        let spelled = fx.tmp.path().join("CFG");
+        let one_name = fs::metadata(&spelled).is_ok();
+
+        let restored = fx.restore_all(&spelled.join("out")).await;
+
+        if one_name {
+            let Err(err) = restored else {
+                return Err(anyhow!("restored into the configuration directory"));
+            };
+            assert!(err.to_string().contains("belongs to the backup"), "{err:#}");
+            assert!(!fx.cfg.join("out").exists());
+        } else {
+            assert!(restored?.is_complete());
+            assert!(spelled.join("out").is_dir());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_is_followed_link_by_link() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let base = tmp.path();
+        let real = base.join("real");
+        fs::create_dir_all(real.join("inner"))?;
+        let way = |reached: PathBuf, links: &[PathBuf]| Way {
+            reached,
+            links: links.to_vec(),
+        };
+
+        // What has no link is itself, there or not.
+        assert_eq!(follow(&real)?, way(real.clone(), &[]));
+        assert_eq!(
+            follow(&real.join("not").join("yet"))?,
+            way(real.join("not").join("yet"), &[])
+        );
+        assert_eq!(follow(Path::new("/"))?, way(PathBuf::from("/"), &[]));
+        assert_eq!(
+            follow(&real.join("inner").join("..").join("x"))?,
+            way(real.join("x"), &[])
+        );
+        // Below a file there is nothing, and so no link.
+        fs::write(real.join("file"), b"x")?;
+        assert_eq!(
+            follow(&real.join("file").join("below"))?,
+            way(real.join("file").join("below"), &[])
+        );
+
+        // A link at the end, in the middle, and one that leads to another.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert_eq!(
+            follow(&link)?,
+            way(real.clone(), std::slice::from_ref(&link))
+        );
+        assert_eq!(
+            follow(&link.join("not").join("yet"))?,
+            way(real.join("not").join("yet"), std::slice::from_ref(&link))
+        );
+        let relative = real.join("inner").join("up");
+        std::os::unix::fs::symlink("../../link/inner", &relative)?;
+        assert_eq!(
+            follow(&relative.join("x"))?,
+            way(
+                real.join("inner").join("x"),
+                &[relative.clone(), link.clone()]
+            )
+        );
+
+        // A link to what is not there says where that would be.
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("not-mounted").join("store"), &dangling)?;
+        assert_eq!(
+            follow(&dangling.join("ab"))?,
+            way(
+                base.join("not-mounted").join("store").join("ab"),
+                std::slice::from_ref(&dangling)
+            )
+        );
+
+        // Links that lead to each other lead nowhere.
+        let (one, other) = (base.join("one"), base.join("other"));
+        std::os::unix::fs::symlink(&other, &one)?;
+        std::os::unix::fs::symlink(&one, &other)?;
+        assert!(follow(&one).is_err());
+
+        Ok(())
+    }
+}

@@ -8,7 +8,7 @@ with shared modules exported from `src/lib.rs`.
 - `src/cli/commands`: clap command definitions.
 - `src/cli/dispatch`: command-to-action mapping.
 - `src/cli/actions`: thin CLI adapters and terminal output.
-- `src/engine`: backup workflows such as create, run, and show.
+- `src/engine`: backup workflows such as create, run, verify, restore, and show.
 - `src/db`: SQLite metadata catalog and schema logic.
 - `src/storage`: the storage backend trait, typed object keys, and the
   filesystem backend (S3 is not wired yet).
@@ -60,10 +60,10 @@ reverted content, deduplication, and ignore-rule behavior.
 
 ## Architecture Notes
 
-SQLite metadata correctness is the priority. The project currently scans files,
-hashes content, tracks versions, and records restore metadata. Blob storage,
-encrypted content persistence, upload queues, and restore commands are not
-complete yet.
+SQLite metadata correctness is the priority. The project scans files, hashes
+content, tracks versions, stores each content as an encrypted blob at the
+filesystem destinations, verifies and repairs those copies, and restores the
+files of a version. File attributes, chunking, S3 and pruning are not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a
@@ -90,6 +90,18 @@ and a destination string is classified in one place
 backend passes the contract tests in `src/storage/contract.rs`; `head` and
 `list_blobs` fail when they cannot tell, they never answer "absent" or give a
 part.
+
+`restore` (`src/engine/restore`) reads: it takes no lock and records nothing. It
+resolves the version and the files before the mnemonic is asked for, and checks
+the mnemonic against the catalog's public key before it fetches a blob or
+creates anything in the output. Content is written only when the blob opens
+under the key on record and its keyed digest is the content id; recorded copies
+are tried first, then any destination, without touching the records. Files are
+written only through `restore::output`, which works relative to the opened
+`--into` directory, never follows a link below it, never writes into a
+directory of the backup or replaces a link that leads to one (known by device
+and file number), and never replaces what exists unless `--overwrite` is given
+(then a file or a link, nothing else).
 
 Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): a repair
 overwrites a blob only after the loss of its copy is committed.

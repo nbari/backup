@@ -170,6 +170,24 @@ pub fn decrypt(
     mnemonic: &bip39::Mnemonic,
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
+    let (private_key, _) = content_keypair(mnemonic)?;
+    unwrap_key(encrypted_data, eph_pub_bytes, &private_key, aad)
+}
+
+/// Decrypt (unwrap) a wrapped key with the private key that
+/// [`content_keypair`] derives from the mnemonic.
+///
+/// This is [`decrypt`] for whoever unwraps many keys: deriving the private key
+/// from the mnemonic is slow by design, and is done once.
+///
+/// # Errors
+/// Returns an error if the encrypted payload is malformed or key unwrapping fails.
+pub fn unwrap_key(
+    encrypted_data: &[u8],
+    eph_pub_bytes: &[u8; 32],
+    private_key: &StaticSecret,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     // Legacy wraps start with an arbitrary nonce byte, so check length first.
     let (version, body) = match encrypted_data {
         body if body.len() == WRAP_BODY_LEN => (WrapVersion::V1, body),
@@ -186,7 +204,7 @@ pub fn decrypt(
             ));
         }
     };
-    let (private_key, recipient) = content_keypair(mnemonic)?;
+    let recipient = PublicKey::from(private_key);
     let eph_pub = PublicKey::from(*eph_pub_bytes);
     let shared = private_key.diffie_hellman(&eph_pub);
     let kek = wrap_kek(version, &shared, &eph_pub, &recipient)?;
@@ -229,6 +247,19 @@ pub fn seal_naming_key(naming_key: &[u8; 32], public_key: &PublicKey) -> Result<
 /// # Errors
 /// Returns an error if the sealed blob is malformed or unsealing fails.
 pub fn unseal_naming_key(sealed: &[u8], mnemonic: &bip39::Mnemonic) -> Result<Zeroizing<[u8; 32]>> {
+    let (private_key, _) = content_keypair(mnemonic)?;
+    unseal_naming_key_with(sealed, &private_key)
+}
+
+/// Recover a naming key sealed with [`seal_naming_key`] with the private key
+/// that [`content_keypair`] derives from the mnemonic (see [`unwrap_key`]).
+///
+/// # Errors
+/// Returns an error if the sealed blob is malformed or unsealing fails.
+pub fn unseal_naming_key_with(
+    sealed: &[u8],
+    private_key: &StaticSecret,
+) -> Result<Zeroizing<[u8; 32]>> {
     let eph_pub: [u8; 32] = sealed
         .get(..32)
         .ok_or_else(|| anyhow!("Sealed naming key too short"))?
@@ -239,7 +270,7 @@ pub fn unseal_naming_key(sealed: &[u8], mnemonic: &bip39::Mnemonic) -> Result<Ze
         .get(32..)
         .ok_or_else(|| anyhow!("Sealed naming key missing payload"))?;
 
-    let plaintext = decrypt(wrapped, &eph_pub, mnemonic, NAMING_KEY_AAD)?;
+    let plaintext = unwrap_key(wrapped, &eph_pub, private_key, NAMING_KEY_AAD)?;
 
     let key: [u8; 32] = plaintext
         .as_slice()

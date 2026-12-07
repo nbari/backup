@@ -1,0 +1,1201 @@
+//! Where a restore writes: the directory it was given, and nothing outside it.
+//!
+//! Every step is relative to a directory that is held open, from the root
+//! down, and no step follows a link below the root. So a file is written where
+//! its path under the root says: a directory that is a link, or that is swapped
+//! for one, is refused, not followed. The root itself may be a link; it names
+//! what it leads to.
+//!
+//! A file's content goes to a temporary file in the directory of the file, is
+//! synced, and is put in place in one step that either leaves nothing or the
+//! whole file. Without `overwrite` that step is a hard link, which fails when
+//! the name is taken, so nothing that exists is replaced, also not something
+//! that appeared a moment ago. With it, the step is a rename, which replaces a
+//! file or a link, and nothing else.
+//!
+//! A temporary file has a name with 128 random bits in it, made up after the
+//! files to restore are known, so that none of them has it, however the
+//! filesystem compares names. And should one have it all the same, it is told:
+//! the temporary files that exist are known by what they are (device and file
+//! number), and a file whose name leads to one of them fails. It is never
+//! taken for a file that exists, and never replaced. (A filesystem that gives
+//! each file a second, short name, as FAT does, derives it from the start of
+//! the name, which is not random. A file of the backup with that very name
+//! fails in the same way.)
+//!
+//! The directories of the backup itself, and the links that lead to them, are
+//! known in the same way, not by how they are spelled: a file is refused when
+//! a directory on its way is one of them, or when its name is one of them.
+//!
+//! What this cannot do is hold the tree still. Someone else who may write
+//! below the root can move a directory that is held open here, or put another
+//! file under a temporary name; after a file is in place it is looked at again
+//! and reported if it is not the file that was written, but the tree is the
+//! user's to keep unchanged while a restore runs.
+
+use crate::utils::format::escaped_path;
+use anyhow::{Result, anyhow};
+use rand::Rng;
+use rustix::{
+    fd::OwnedFd,
+    fs::{
+        AtFlags, FileType, Mode, OFlags, fstat, linkat, lstat, mkdirat, open, openat, renameat,
+        statat, unlinkat,
+    },
+    io::Errno,
+};
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+/// What a new file is asked to be: read and written by its owner (0600). The
+/// modes of the files that were backed up are not on record, and a backup can
+/// hold secrets. (The umask can take more away.)
+const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
+
+/// What a new directory is asked to be: its owner's (0700).
+const DIRECTORY_MODE: Mode = Mode::RWXU;
+
+/// How the name of every temporary file begins.
+const TEMPORARY_PREFIX: &str = ".backup-restore.";
+
+/// How many names are tried for a temporary file before giving up.
+const TEMPORARY_NAMES_TRIED: usize = 16;
+
+/// How far up a directory is looked at to tell that it is not inside a
+/// directory of the backup: deeper than a tree gets.
+const LEVELS_ABOVE: usize = 1 << 20;
+
+/// How many levels up are named in one path (`../../..`), which has to stay
+/// shorter than the system takes; then a directory is opened to go on from.
+const LEVELS_AT_ONCE: usize = 256;
+
+/// What became of a file that was to be written.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Written {
+    /// The file is in place, with this many bytes.
+    Restored(u64),
+    /// Something has the name of the file, and was left alone.
+    Exists,
+}
+
+/// A file by the device it is on and its number there. (The two are numbers of
+/// different widths on different systems; this holds any of them.)
+type Inode = (i128, i128);
+
+/// How a restore writes.
+#[derive(Default)]
+pub(super) struct OutputOptions {
+    /// Replace a file or a link that has the name of a restored file.
+    pub(super) overwrite: bool,
+    /// What nothing is written into, and what is not replaced: the directories
+    /// of the backup, and the links that lead to them. Each path is the entry
+    /// it names; a link is not followed.
+    pub(super) kept_out: Vec<PathBuf>,
+}
+
+/// The directory a restore writes into.
+pub(super) struct Output {
+    root: OwnedFd,
+    overwrite: bool,
+    /// The directories of the backup and the links to them that exist, by
+    /// what they are.
+    kept_out: HashSet<Inode>,
+    /// In the name of every temporary file: what no name of the restore has.
+    nonce: u128,
+    /// Makes the names of the temporary files differ.
+    sequence: AtomicU64,
+    files: Mutex<Files>,
+}
+
+/// The files of a restore, by what they are. Looked at and changed under one
+/// lock, together with the step that makes a temporary file or puts a file in
+/// place: so a name is compared with every file that is there by then.
+#[derive(Default)]
+struct Files {
+    /// The files that are in place. A name that leads to one of them is
+    /// another spelling of it on this filesystem (which may take `A` and `a`
+    /// for one name), not a file to replace.
+    published: HashSet<Inode>,
+    /// The temporary files that exist.
+    staged: HashSet<Inode>,
+}
+
+impl Output {
+    /// Open the directory `root` to restore into, and make it and the
+    /// directories above it that are missing.
+    ///
+    /// # Errors
+    /// Returns an error if the directory is one of those to keep out of or is
+    /// inside one, if it cannot be made or opened, or if it cannot be told
+    /// what one of those to keep out of is.
+    pub(super) fn open(root: &Path, options: OutputOptions) -> Result<Self> {
+        let OutputOptions {
+            overwrite,
+            kept_out,
+        } = options;
+        let mut identities = HashSet::new();
+        for path in &kept_out {
+            match lstat(path) {
+                Ok(stat) => {
+                    identities.insert(inode_of(&stat));
+                }
+                // One that is not there has nothing that could be it; where a
+                // file would make it, the caller goes by its path.
+                Err(Errno::NOENT | Errno::NOTDIR) => {}
+                // Not knowing is not the same: a file could be written into it
+                // under another name.
+                Err(err) => {
+                    return Err(anyhow!(
+                        "Cannot tell what {} is, which belongs to the backup: {err}",
+                        escaped_path(path)
+                    ));
+                }
+            }
+        }
+
+        let root = open_root(root, &identities)
+            .map_err(|err| anyhow!("Cannot restore into {}: {err}", escaped_path(root)))?;
+        let mut nonce = [0; 16];
+        rand::rng().fill_bytes(&mut nonce);
+
+        Ok(Self {
+            root,
+            overwrite,
+            kept_out: identities,
+            nonce: u128::from_le_bytes(nonce),
+            sequence: AtomicU64::new(0),
+            files: Mutex::new(Files::default()),
+        })
+    }
+
+    fn files(&self) -> std::sync::MutexGuard<'_, Files> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The name of the temporary file with the number `sequence`.
+    fn temporary_name(&self, sequence: u64) -> OsString {
+        OsString::from(format!(
+            "{TEMPORARY_PREFIX}{:032x}.{sequence}.tmp",
+            self.nonce
+        ))
+    }
+
+    /// Write `bytes` to the file that `names` leads to from the root: the
+    /// directories on the way, which are made where they are missing, and the
+    /// name of the file last.
+    ///
+    /// # Errors
+    /// Returns an error if a name on the way is something else than a
+    /// directory or is a directory of the backup, if the file cannot be
+    /// written or put in place, or if something that is not replaced has its
+    /// name.
+    pub(super) fn write(&self, names: &[OsString], bytes: &[u8]) -> Result<Written> {
+        let Some((name, parents)) = names.split_last() else {
+            return Err(anyhow!("there is no file name"));
+        };
+
+        let mut directory = self.root.try_clone()?;
+        let mut so_far = PathBuf::new();
+        for parent in parents {
+            so_far.push(parent);
+            directory = open_directory(&directory, parent)
+                .map_err(|err| anyhow!("{}: {err}", escaped_path(&so_far)))?;
+            if !self.kept_out.is_empty() && self.kept_out.contains(&inode_of(&fstat(&directory)?)) {
+                return Err(anyhow!(
+                    "{}: {BELONGS_TO_THE_BACKUP}",
+                    escaped_path(&so_far)
+                ));
+            }
+        }
+
+        let (temporary, file) = self
+            .create_temporary(&directory)
+            .map_err(|err| anyhow!("cannot create a file in its directory: {err}"))?;
+        // Whether the temporary name is the file's no more: it was moved.
+        let mut moved = false;
+        let written = self.write_in(&directory, file, &temporary, name, bytes, &mut moved);
+        // Removed and forgotten in one step: until then, no other temporary
+        // file can be made, and so none that would be the same file number.
+        let mut files = self.files();
+        let removed = if moved {
+            Ok(())
+        } else {
+            // Still there: the link left it, or a step before the move failed.
+            match unlinkat(&directory, &temporary.name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(err),
+            }
+        };
+        // One that could not be removed is still a temporary file.
+        if removed.is_ok() {
+            files.staged.remove(&temporary.inode);
+        }
+        drop(files);
+        if let Err(err) = removed {
+            let left = escaped_path(&so_far.join(&temporary.name));
+            return Err(match written {
+                Ok(_) => anyhow!("its temporary file {left} was not removed: {err}"),
+                Err(cause) => anyhow!("{cause} (and {left} was not removed: {err})"),
+            });
+        }
+
+        match written? {
+            Published::Linked | Published::Renamed => {
+                Ok(Written::Restored(u64::try_from(bytes.len())?))
+            }
+            Published::Taken => Ok(Written::Exists),
+        }
+    }
+
+    /// Make a file in `directory` under a name that nothing has, to write what
+    /// will be put in place under the name of a restored file. With the file,
+    /// its name and what it is, which is known as a temporary file from now.
+    fn create_temporary(&self, directory: &OwnedFd) -> Result<(Temporary, OwnedFd)> {
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // Made and made known in one step: a name that leads to it is never
+        // looked at in between.
+        let mut files = self.files();
+        // A name can be taken, however unlikely: by another file of this
+        // restore, as the filesystem compares names.
+        for _ in 0..TEMPORARY_NAMES_TRIED {
+            let name = self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed));
+            match openat(directory, &name, flags, FILE_MODE) {
+                Ok(file) => {
+                    let inode = match fstat(&file) {
+                        Ok(stat) => inode_of(&stat),
+                        Err(err) => {
+                            // Nobody else knows its name to remove it.
+                            return Err(match unlinkat(directory, &name, AtFlags::empty()) {
+                                Ok(()) => err.into(),
+                                Err(left) => anyhow!(
+                                    "{err} (and the temporary file {} was not removed: {left})",
+                                    escaped_path(Path::new(&name))
+                                ),
+                            });
+                        }
+                    };
+                    files.staged.insert(inode);
+                    return Ok((Temporary { name, inode }, file));
+                }
+                Err(Errno::EXIST) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        Err(Errno::EXIST.into())
+    }
+
+    /// Write `bytes` to `file`, which is `temporary` in `directory`, and put it
+    /// in place as `name`. `moved` is set once the temporary name is gone.
+    fn write_in(
+        &self,
+        directory: &OwnedFd,
+        file: OwnedFd,
+        temporary: &Temporary,
+        name: &OsStr,
+        bytes: &[u8],
+        moved: &mut bool,
+    ) -> Result<Published> {
+        let mut file = std::fs::File::from(file);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        let mut files = self.files();
+        let in_place = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Some(stat),
+            Err(Errno::NOENT) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(stat) = &in_place {
+            self.may_take_the_place_of(stat, &files)?;
+        }
+
+        let outcome = if self.overwrite {
+            renameat(directory, &temporary.name, directory, name)?;
+            *moved = true;
+            Published::Renamed
+        } else {
+            // Fails when the name is taken, also by what appeared after the
+            // name was looked at: this is what keeps what exists.
+            match linkat(
+                directory,
+                &temporary.name,
+                directory,
+                name,
+                AtFlags::empty(),
+            ) {
+                Ok(()) => Published::Linked,
+                Err(Errno::EXIST) => return Ok(Published::Taken),
+                Err(err) => {
+                    return Err(anyhow!(
+                        "cannot put it in place without replacing anything: {err} (a filesystem \
+                         without hard links takes a restore only with `--overwrite`)"
+                    ));
+                }
+            }
+        };
+
+        // The temporary name was this file when it was made. If someone gave
+        // the name to another file since, that one is in place now: this
+        // tells, it does not undo.
+        let now = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if inode_of(&now) != temporary.inode {
+            return Err(anyhow!(
+                "what has its name now is not the file that was written: its directory was \
+                 changed during the restore"
+            ));
+        }
+        files.published.insert(temporary.inode);
+
+        Ok(outcome)
+    }
+
+    /// Whether a file may be put where `in_place` is, with or without
+    /// replacing it.
+    fn may_take_the_place_of(&self, in_place: &rustix::fs::Stat, files: &Files) -> Result<()> {
+        let identity = inode_of(in_place);
+        if files.published.contains(&identity) {
+            return Err(anyhow!(
+                "another file of this restore has this name on this filesystem"
+            ));
+        }
+        // Not a file that exists, and not one to replace: it is being written.
+        if files.staged.contains(&identity) {
+            return Err(anyhow!(
+                "its name is, on this filesystem, the name of a temporary file of this restore"
+            ));
+        }
+        if self.kept_out.contains(&identity) {
+            return Err(anyhow!("it {BELONGS_TO_THE_BACKUP}"));
+        }
+        match FileType::from_raw_mode(in_place.st_mode) {
+            // Never replaced, and not something that `--overwrite` is for.
+            FileType::Directory => Err(anyhow!("a directory has its name")),
+            FileType::RegularFile | FileType::Symlink => Ok(()),
+            // A device, a pipe, a socket: left alone like anything else
+            // without `overwrite`, and not replaced with it.
+            _ if self.overwrite => Err(anyhow!(
+                "something that is neither a file nor a link has its name, and is not replaced"
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What is said of a directory that nothing is restored into, and of a link to
+/// one, which is not replaced.
+const BELONGS_TO_THE_BACKUP: &str =
+    "belongs to the backup (its configuration or a destination), and nothing is restored there";
+
+/// A temporary file: its name in the directory of the file it is for, and
+/// what it is.
+struct Temporary {
+    name: OsString,
+    inode: Inode,
+}
+
+/// How a file got its name, or did not.
+enum Published {
+    /// By a link: the temporary file is still there.
+    Linked,
+    /// By a rename: the temporary file is the file now.
+    Renamed,
+    /// The name is taken, and nothing was put there.
+    Taken,
+}
+
+fn inode_of(stat: &rustix::fs::Stat) -> Inode {
+    (i128::from(stat.st_dev), i128::from(stat.st_ino))
+}
+
+/// Open the directory `root`, and make the directories of its path that are
+/// missing. The part of the path that exists is taken as the system resolves
+/// it, links and all; what is made is made below that, one directory at a time.
+fn open_root(root: &Path, kept_out: &HashSet<Inode>) -> Result<OwnedFd> {
+    let path = std::path::absolute(root)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+
+    let mut existing = path.as_path();
+    let mut missing = Vec::new();
+    let mut directory = loop {
+        match open(existing, flags, Mode::empty()) {
+            Ok(directory) => break directory,
+            Err(Errno::NOENT) => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(anyhow!("{} does not exist", escaped_path(existing)));
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(err) => return Err(anyhow!("cannot open {}: {err}", escaped_path(existing))),
+        }
+    };
+
+    // Before anything is made: where the root is, or will be, is inside
+    // whatever this directory is inside.
+    if is_inside(&directory, kept_out)? {
+        return Err(anyhow!("it {BELONGS_TO_THE_BACKUP}"));
+    }
+    for name in missing.iter().rev() {
+        directory = open_directory(&directory, name)
+            .map_err(|err| anyhow!("{}: {err}", escaped_path(Path::new(name))))?;
+    }
+
+    Ok(directory)
+}
+
+/// Whether `directory` is one of `kept_out`, or is below one.
+fn is_inside(directory: &OwnedFd, kept_out: &HashSet<Inode>) -> Result<bool> {
+    if kept_out.is_empty() {
+        return Ok(false);
+    }
+
+    let mut identity = inode_of(&fstat(directory)?);
+    // By `..`, `../..` and so on from a directory that is held open, which
+    // asks for nothing but the right to pass through the directories above.
+    let mut from = directory.try_clone()?;
+    let mut above = PathBuf::new();
+    for level in 1..=LEVELS_ABOVE {
+        if kept_out.contains(&identity) {
+            return Ok(true);
+        }
+        above.push("..");
+        let parent = inode_of(&statat(&from, &above, AtFlags::empty())?);
+        // The top is its own parent.
+        if parent == identity {
+            return Ok(false);
+        }
+        identity = parent;
+        // Before the path gets longer than a path may be.
+        if level % LEVELS_AT_ONCE == 0 {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            from = openat(&from, &above, flags, Mode::empty())?;
+            above = PathBuf::new();
+        }
+    }
+
+    Err(anyhow!("the directory is too deep to tell where it is"))
+}
+
+/// Open the directory `name` in `parent`, and make it if nothing has the name.
+/// A link is not followed: what is there has to be a directory itself.
+fn open_directory(parent: &OwnedFd, name: &OsStr) -> Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // Twice: a directory that is missing is made and then opened. Another
+    // restore may make it at the same moment.
+    for _ in 0..2 {
+        match openat(parent, name, flags, Mode::empty()) {
+            Ok(directory) => return Ok(directory),
+            Err(Errno::NOENT) => match mkdirat(parent, name, DIRECTORY_MODE) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(err) => return Err(anyhow!("cannot create the directory: {err}")),
+            },
+            // What a system answers for a link, or for a file.
+            Err(Errno::LOOP | Errno::NOTDIR | Errno::MLINK) => {
+                return Err(anyhow!("is not a directory (a link is not followed)"));
+            }
+            Err(err) => return Err(anyhow!("cannot open the directory: {err}")),
+        }
+    }
+
+    Err(anyhow!("the directory was removed while it was opened"))
+}
+
+/// The names that lead to a file from the root of a restore: those of its
+/// absolute `path`, as its bytes have them.
+///
+/// # Errors
+/// Returns an error if the path is not absolute, names no file, or has a `.`
+/// or `..` in it: a path of a catalog has none, and one that did would lead
+/// somewhere else than it says.
+pub(super) fn names_of(path: &Path) -> Result<Vec<OsString>> {
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.starts_with(b"/") {
+        return Err(anyhow!("its path on record is not absolute"));
+    }
+    let names: Vec<OsString> = bytes
+        .split(|byte| *byte == b'/')
+        .filter(|name| !name.is_empty())
+        .map(|name| OsStr::from_bytes(name).to_os_string())
+        .collect();
+    if names.is_empty() {
+        return Err(anyhow!("its path on record names no file"));
+    }
+    if names
+        .iter()
+        .any(|name| name == "." || name == ".." || name.as_bytes().contains(&0))
+    {
+        return Err(anyhow!("its path on record does not lead straight to it"));
+    }
+
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
+
+    /// A directory to restore into, with nothing to keep out of.
+    fn open(root: &Path, overwrite: bool) -> Result<Output> {
+        Output::open(
+            root,
+            OutputOptions {
+                overwrite,
+                ..OutputOptions::default()
+            },
+        )
+    }
+
+    fn names(names: &[&str]) -> Vec<OsString> {
+        names.iter().map(OsString::from).collect()
+    }
+
+    /// The mode bits of what is at `path` itself.
+    fn mode(path: &Path) -> Result<u32> {
+        Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
+    }
+
+    /// Every temporary file of a restore that is left below `root`.
+    fn leftovers(root: &Path) -> Result<Vec<PathBuf>> {
+        let mut left = Vec::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    directories.push(entry.path());
+                } else if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".backup-restore.")
+                {
+                    left.push(entry.path());
+                }
+            }
+        }
+        Ok(left)
+    }
+
+    #[test]
+    fn a_path_gives_the_names_that_lead_to_the_file() -> Result<()> {
+        assert_eq!(
+            names_of(Path::new("/a/b/c.txt"))?,
+            names(&["a", "b", "c.txt"])
+        );
+        // More slashes are not more names.
+        assert_eq!(names_of(Path::new("//a///b/"))?, names(&["a", "b"]));
+        // A name is the bytes it has, text or not.
+        let odd = OsString::from_vec(b"caf\xe9 \n".to_vec());
+        let mut path = PathBuf::from("/a");
+        path.push(&odd);
+        assert_eq!(names_of(&path)?, vec![OsString::from("a"), odd]);
+        // Dots that are part of a name are names.
+        assert_eq!(
+            names_of(Path::new("/a/..b/c../..."))?,
+            names(&["a", "..b", "c..", "..."])
+        );
+
+        Ok(())
+    }
+
+    /// A path that would lead somewhere else than under the root is refused.
+    #[test]
+    fn a_path_that_does_not_lead_straight_to_a_file_is_refused() {
+        for path in [
+            "relative/file",
+            "",
+            "/",
+            "//",
+            "/a/../b",
+            "/..",
+            "/a/..",
+            "/a/./b",
+            "/./a",
+            "/a/.",
+            "../a",
+        ] {
+            assert!(names_of(Path::new(path)).is_err(), "{path:?}");
+        }
+        let nul = OsString::from_vec(b"/a/b\0c".to_vec());
+        assert!(names_of(Path::new(&nul)).is_err());
+    }
+
+    /// A file is written with its directories, for its owner alone, and no
+    /// temporary file is left.
+    #[test]
+    fn a_file_is_written_with_the_directories_on_its_way() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("not").join("yet");
+        let output = open(&root, false)?;
+
+        assert_eq!(
+            output.write(&names(&["a", "b", "c.txt"]), b"content")?,
+            Written::Restored(7)
+        );
+        assert_eq!(
+            output.write(&names(&["a", "empty"]), b"")?,
+            Written::Restored(0)
+        );
+        assert_eq!(
+            output.write(&names(&["top"]), b"top")?,
+            Written::Restored(3)
+        );
+
+        assert_eq!(
+            std::fs::read(root.join("a").join("b").join("c.txt"))?,
+            b"content"
+        );
+        assert_eq!(std::fs::read(root.join("a").join("empty"))?, b"");
+        assert_eq!(std::fs::read(root.join("top"))?, b"top");
+        for file in [root.join("a").join("b").join("c.txt"), root.join("top")] {
+            assert_eq!(mode(&file)?, 0o600, "{file:?}");
+        }
+        for directory in [
+            root.clone(),
+            dir.path().join("not"),
+            root.join("a"),
+            root.join("a").join("b"),
+        ] {
+            assert_eq!(mode(&directory)?, 0o700, "{directory:?}");
+        }
+        assert_eq!(leftovers(&root)?, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+
+    /// A directory that is there already is used as it is.
+    #[test]
+    fn a_directory_that_exists_keeps_its_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared)?;
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755))?;
+
+        let output = open(dir.path(), false)?;
+        output.write(&names(&["shared", "file"]), b"x")?;
+        assert_eq!(mode(&shared)?, 0o755);
+
+        Ok(())
+    }
+
+    /// Without `overwrite`, whatever has the name of a file stays as it is.
+    #[test]
+    fn what_exists_is_left_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+
+        std::fs::write(dir.path().join("file"), b"mine")?;
+        std::fs::create_dir(dir.path().join("directory"))?;
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("dangling"))?;
+        std::fs::write(dir.path().join("elsewhere"), b"target")?;
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("link"))?;
+
+        for name in ["file", "dangling", "link"] {
+            assert_eq!(
+                output.write(&names(&[name]), b"restored")?,
+                Written::Exists,
+                "{name}"
+            );
+        }
+        // A directory is in the way with or without `overwrite`, and says so.
+        assert!(output.write(&names(&["directory"]), b"restored").is_err());
+        assert_eq!(std::fs::read(dir.path().join("file"))?, b"mine");
+        assert!(dir.path().join("directory").is_dir());
+        assert!(!dir.path().join("nowhere").exists());
+        assert_eq!(std::fs::read(dir.path().join("elsewhere"))?, b"target");
+        assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+
+    /// With `overwrite`, a file or a link is replaced (the link, not what it
+    /// leads to), and a directory is not.
+    #[test]
+    fn overwrite_replaces_a_file_or_a_link_and_never_a_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), true)?;
+
+        std::fs::write(dir.path().join("file"), b"mine")?;
+        std::fs::set_permissions(
+            dir.path().join("file"),
+            std::fs::Permissions::from_mode(0o644),
+        )?;
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("dangling"))?;
+        std::fs::write(dir.path().join("elsewhere"), b"target")?;
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("link"))?;
+        // A link to a directory is a link: replaced, and the directory stays.
+        let led_to = dir.path().join("led-to");
+        std::fs::create_dir(&led_to)?;
+        std::os::unix::fs::symlink(&led_to, dir.path().join("link-to-directory"))?;
+
+        for name in ["file", "dangling", "link", "link-to-directory"] {
+            assert_eq!(
+                output.write(&names(&[name]), b"restored")?,
+                Written::Restored(8),
+                "{name}"
+            );
+            let path = dir.path().join(name);
+            assert!(std::fs::symlink_metadata(&path)?.is_file(), "{name}");
+            assert_eq!(std::fs::read(&path)?, b"restored", "{name}");
+            // A new file, with the mode of a restored one.
+            assert_eq!(mode(&path)?, 0o600, "{name}");
+        }
+        assert!(!dir.path().join("nowhere").exists());
+        assert_eq!(std::fs::read(dir.path().join("elsewhere"))?, b"target");
+        assert_eq!(std::fs::read_dir(&led_to)?.count(), 0);
+
+        let directory = dir.path().join("directory");
+        std::fs::create_dir(&directory)?;
+        std::fs::write(directory.join("kept"), b"kept")?;
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty)?;
+        for name in ["directory", "empty"] {
+            assert!(
+                output.write(&names(&[name]), b"restored").is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(std::fs::read(directory.join("kept"))?, b"kept");
+        assert!(empty.is_dir());
+        assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+
+    /// Below the root, a name on the way to a file has to be a directory
+    /// itself: a link to one is not followed, so nothing is written where the
+    /// link leads.
+    #[test]
+    fn a_link_on_the_way_is_not_followed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("real"))?;
+        std::fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, root.join("link"))?;
+        std::os::unix::fs::symlink(&outside, root.join("real").join("deep"))?;
+        std::fs::write(root.join("file"), b"a file")?;
+
+        for overwrite in [false, true] {
+            let output = open(&root, overwrite)?;
+            for way in [
+                names(&["link", "x"]),
+                names(&["link", "sub", "x"]),
+                names(&["real", "deep", "x"]),
+                names(&["file", "x"]),
+            ] {
+                let refused = output.write(&way, b"restored");
+                assert!(refused.is_err(), "{way:?}");
+            }
+            assert_eq!(std::fs::read_dir(&outside)?.count(), 0);
+            assert_eq!(std::fs::read(root.join("file"))?, b"a file");
+        }
+        assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+
+    /// The root is what it leads to, when it is a link.
+    #[test]
+    fn the_root_may_be_a_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real)?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let output = open(&link, false)?;
+        assert_eq!(
+            output.write(&names(&["a", "b"]), b"x")?,
+            Written::Restored(1)
+        );
+        assert_eq!(std::fs::read(real.join("a").join("b"))?, b"x");
+
+        Ok(())
+    }
+
+    /// Two names that are one file on the filesystem (as `A` and `a` are on
+    /// some) are a conflict: the second does not take the place of the first,
+    /// with or without `overwrite`.
+    #[test]
+    fn another_name_of_a_restored_file_is_a_conflict() -> Result<()> {
+        for overwrite in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let output = open(dir.path(), overwrite)?;
+            assert_eq!(
+                output.write(&names(&["a"]), b"first")?,
+                Written::Restored(5)
+            );
+            // The same file under a second name, as a filesystem that takes
+            // names in any case would have it.
+            match std::fs::hard_link(dir.path().join("a"), dir.path().join("A")) {
+                Ok(()) => {}
+                // This filesystem is one of those: `A` is `a` already.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+
+            let Err(err) = output.write(&names(&["A"]), b"second") else {
+                return Err(anyhow!("the second name was written"));
+            };
+            assert!(
+                err.to_string().contains("another file of this restore"),
+                "{err:#}"
+            );
+            assert_eq!(std::fs::read(dir.path().join("a"))?, b"first");
+            assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+        }
+
+        Ok(())
+    }
+
+    /// Many writers of one name leave one whole file, and each of the others
+    /// is told that it did not write.
+    #[test]
+    fn one_of_many_writers_of_a_name_wins() -> Result<()> {
+        for overwrite in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let output = open(dir.path(), overwrite)?;
+            let contents: Vec<Vec<u8>> = (0..16_u8).map(|writer| vec![writer; 4096]).collect();
+
+            let written: Vec<Result<Written>> = std::thread::scope(|scope| {
+                let writers: Vec<_> = contents
+                    .iter()
+                    .map(|content| scope.spawn(|| output.write(&names(&["d", "file"]), content)))
+                    .collect();
+                writers
+                    .into_iter()
+                    .map(|writer| writer.join().unwrap_or_else(|_| Err(anyhow!("panicked"))))
+                    .collect()
+            });
+
+            let restored = written
+                .iter()
+                .filter(|written| matches!(written, Ok(Written::Restored(4096))))
+                .count();
+            assert_eq!(restored, 1, "{written:?}");
+            let in_place = std::fs::read(dir.path().join("d").join("file"))?;
+            assert!(contents.contains(&in_place));
+            assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+        }
+
+        Ok(())
+    }
+
+    /// A name that is taken is passed over.
+    #[test]
+    fn a_temporary_name_that_is_taken_is_passed_over() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+        // The names that this restore tries first.
+        let taken: Vec<PathBuf> = (0..8)
+            .map(|sequence| dir.path().join(output.temporary_name(sequence)))
+            .collect();
+        for path in &taken {
+            std::fs::write(path, b"not of this restore")?;
+        }
+
+        assert_eq!(output.write(&names(&["file"]), b"x")?, Written::Restored(1));
+        assert_eq!(std::fs::read(dir.path().join("file"))?, b"x");
+        // What was there is not this restore's to remove.
+        for path in &taken {
+            assert_eq!(std::fs::read(path)?, b"not of this restore");
+        }
+
+        Ok(())
+    }
+
+    /// The names of the temporary files of two restores differ, and cannot be
+    /// told beforehand.
+    #[test]
+    fn the_name_of_a_temporary_file_cannot_be_told_beforehand() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (first, second) = (open(dir.path(), false)?, open(dir.path(), false)?);
+
+        assert_ne!(first.temporary_name(0), second.temporary_name(0));
+        assert_ne!(first.temporary_name(0), first.temporary_name(1));
+        let name = first.temporary_name(7);
+        let name = name.to_string_lossy();
+        // 128 bits, spelled in 32 digits.
+        assert_eq!(name.len(), ".backup-restore.".len() + 32 + ".7.tmp".len());
+        assert!(name.starts_with(".backup-restore.") && name.ends_with(".7.tmp"));
+
+        Ok(())
+    }
+
+    /// A file whose name leads to a temporary file of the restore, however the
+    /// filesystem compares names, fails: the temporary file is not taken for a
+    /// file that exists, and it is not replaced. Here the name is the one the
+    /// file's own temporary file gets, and then that of the temporary file of
+    /// another writer.
+    #[test]
+    fn a_name_that_leads_to_a_temporary_file_fails() -> Result<()> {
+        for overwrite in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let output = open(dir.path(), overwrite)?;
+
+            let own = output.temporary_name(output.sequence.load(Ordering::Relaxed));
+            let Err(err) = output.write(std::slice::from_ref(&own), b"restored") else {
+                return Err(anyhow!("wrote a file over its own temporary file"));
+            };
+            assert!(
+                err.to_string().contains("temporary file of this restore"),
+                "{err:#}"
+            );
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+
+            // What another writer is writing just now.
+            let other = dir.path().join("being-written");
+            std::fs::write(&other, b"half of anoth")?;
+            let identity = inode_of(&lstat(&other)?);
+            output.files().staged.insert(identity);
+            let Err(err) = output.write(&names(&["being-written"]), b"restored") else {
+                return Err(anyhow!("wrote a file over the temporary file of another"));
+            };
+            assert!(
+                err.to_string().contains("temporary file of this restore"),
+                "{err:#}"
+            );
+            assert_eq!(std::fs::read(&other)?, b"half of anoth");
+            assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+            // Once that writer is done, the name is a name like any other.
+            output.files().staged.remove(&identity);
+            let after = output.write(&names(&["being-written"]), b"restored")?;
+            assert_eq!(after == Written::Restored(8), overwrite);
+        }
+
+        Ok(())
+    }
+
+    /// Nothing is written into a directory that is kept out of, whatever the
+    /// way to it is called, and nothing is made on the way to refusing.
+    #[test]
+    fn a_directory_that_is_kept_out_of_is_known_by_what_it_is() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let kept = root.join("kept");
+        std::fs::create_dir_all(kept.join("below"))?;
+        // Another way to it than the one a file takes.
+        let other_name = dir.path().join("other-name");
+        std::os::unix::fs::symlink(&kept, &other_name)?;
+        let options = |overwrite| OutputOptions {
+            overwrite,
+            kept_out: vec![
+                kept.clone(),
+                dir.path().join("not-there"),
+                // Below what is no directory: not there either.
+                other_name.join("below").join("file").join("x"),
+            ],
+        };
+        std::fs::write(kept.join("below").join("file"), b"in the backup")?;
+
+        for overwrite in [false, true] {
+            // Below a root that is above it.
+            let output = Output::open(&root, options(overwrite))?;
+            for way in [
+                names(&["kept", "x"]),
+                names(&["kept", "below", "deeper", "x"]),
+            ] {
+                let Err(err) = output.write(&way, b"restored") else {
+                    return Err(anyhow!("wrote {way:?}"));
+                };
+                assert!(err.to_string().contains("belongs to the backup"), "{err:#}");
+            }
+            // In its place.
+            assert!(output.write(&names(&["kept"]), b"restored").is_err());
+            // Next to it is fine.
+            assert_eq!(
+                output.write(&names(&["beside", "x"]), b"restored")?,
+                Written::Restored(8)
+            );
+            std::fs::remove_dir_all(root.join("beside"))?;
+
+            // As the root, or above the root: by its path, through the link,
+            // and where the root is yet to be made.
+            for into in [
+                kept.clone(),
+                other_name.clone(),
+                kept.join("below"),
+                kept.join("below").join("not").join("yet"),
+                other_name.join("not-yet"),
+            ] {
+                let Err(err) = Output::open(&into, options(overwrite)).map(|_| ()) else {
+                    return Err(anyhow!("opened {into:?}"));
+                };
+                assert!(err.to_string().contains("belongs to the backup"), "{err:#}");
+            }
+        }
+        // Nothing was made or written in it.
+        assert_eq!(std::fs::read_dir(&kept)?.count(), 1);
+        assert_eq!(std::fs::read_dir(kept.join("below"))?.count(), 1);
+
+        Ok(())
+    }
+
+    /// A link that is kept out of is not replaced: it is how the backup gets
+    /// to one of its directories. Neither is it followed.
+    #[test]
+    fn a_link_that_is_kept_out_of_is_not_replaced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir(&store)?;
+        let link = root.join("to-the-store");
+        std::os::unix::fs::symlink(&store, &link)?;
+
+        for overwrite in [false, true] {
+            let output = Output::open(
+                &root,
+                OutputOptions {
+                    overwrite,
+                    kept_out: vec![link.clone(), store.clone()],
+                },
+            )?;
+            for way in [names(&["to-the-store"]), names(&["to-the-store", "x"])] {
+                assert!(output.write(&way, b"restored").is_err(), "{way:?}");
+            }
+            let Err(err) = output.write(&names(&["to-the-store"]), b"restored") else {
+                return Err(anyhow!("replaced the link"));
+            };
+            assert!(err.to_string().contains("belongs to the backup"), "{err:#}");
+            assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+            assert_eq!(std::fs::read_dir(&store)?.count(), 0);
+            assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+        }
+
+        Ok(())
+    }
+
+    /// What is to be kept out of has to be known: one that cannot be looked at
+    /// stops the restore, where one that is not there does not.
+    #[test]
+    fn what_is_kept_out_of_has_to_be_known() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let closed = dir.path().join("closed");
+        std::fs::create_dir_all(closed.join("store"))?;
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))?;
+        let options = || OutputOptions {
+            overwrite: false,
+            kept_out: vec![closed.join("store")],
+        };
+        // Whoever may pass through every directory (root) is not kept from it.
+        let hidden = std::fs::symlink_metadata(closed.join("store")).is_err();
+
+        let opened = Output::open(&dir.path().join("out"), options()).map(|_| ());
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))?;
+
+        if hidden {
+            let Err(err) = opened else {
+                return Err(anyhow!("opened without knowing what to keep out of"));
+            };
+            assert!(err.to_string().contains("Cannot tell what"), "{err:#}");
+            assert!(!dir.path().join("out").exists());
+        }
+        assert!(Output::open(&dir.path().join("out"), options()).is_ok());
+
+        Ok(())
+    }
+
+    /// A root far down is told to be inside a directory far above it, also
+    /// when the way up (`../..` and so on) is longer than a path may be.
+    #[test]
+    fn a_deep_root_is_known_to_be_inside() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let kept = dir.path().join("kept");
+        let beside = dir.path().join("beside");
+        // Three bytes a level: more than the 4096 that a path may have.
+        let levels = 1500;
+        for top in [&kept, &beside] {
+            std::fs::create_dir(top)?;
+            let mut directory = open(top, false)?.root;
+            for _ in 0..levels {
+                directory = open_directory(&directory, OsStr::new("d"))?;
+            }
+
+            assert_eq!(
+                is_inside(&directory, &HashSet::from([inode_of(&lstat(&kept)?)]))?,
+                top == &kept
+            );
+            // The same from the path, as far as a path goes.
+            let options = OutputOptions {
+                overwrite: false,
+                kept_out: vec![kept.clone()],
+            };
+            let shallow = top.join("d").join("d");
+            assert_eq!(Output::open(&shallow, options).is_err(), top == &kept);
+
+            // Taken down level by level from the top, with short paths: what
+            // removes a tree afterwards need not go that deep.
+            drop(directory);
+            let (first, second, aside) = (top.join("d"), top.join("d").join("d"), top.join("e"));
+            while second.exists() {
+                std::fs::rename(&second, &aside)?;
+                std::fs::remove_dir(&first)?;
+                std::fs::rename(&aside, &first)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// What is neither a file nor a link is not replaced, with `overwrite`
+    /// either: here a socket.
+    #[test]
+    fn something_that_is_no_file_is_not_replaced() -> Result<()> {
+        use std::os::unix::fs::FileTypeExt;
+
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
+
+        let kept = open(dir.path(), false)?;
+        assert_eq!(kept.write(&names(&["s"]), b"restored")?, Written::Exists);
+        let replacing = open(dir.path(), true)?;
+        let Err(err) = replacing.write(&names(&["s"]), b"restored") else {
+            return Err(anyhow!("replaced a socket"));
+        };
+        assert!(
+            err.to_string().contains("neither a file nor a link"),
+            "{err:#}"
+        );
+
+        assert!(std::fs::symlink_metadata(&socket)?.file_type().is_socket());
+        assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+
+    /// A file that cannot be put in place leaves nothing behind.
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed)?;
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500))?;
+
+        let output = open(dir.path(), false)?;
+        let written = output.write(&names(&["closed", "file"]), b"x");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))?;
+
+        // Whoever may write everywhere (root) is not kept out by a mode.
+        if written.is_err() {
+            assert_eq!(std::fs::read_dir(&closed)?.count(), 0);
+        }
+        assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+
+        Ok(())
+    }
+}

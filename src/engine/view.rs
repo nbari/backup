@@ -201,7 +201,10 @@ pub fn render_lines(root: &TreeNode, depth: usize) -> Vec<String> {
         .collect()
 }
 
-fn open_at_version(
+/// Open the catalog of backup `name` at a version: the one given, which has to
+/// be a completed one, or the latest completed one. `None` when the backup has
+/// no completed version yet.
+pub(crate) fn open_at_version(
     config_dir: &Path,
     name: &str,
     version: Option<i64>,
