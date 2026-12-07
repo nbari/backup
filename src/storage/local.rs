@@ -1,20 +1,31 @@
-//! Local filesystem blob store.
+//! Local filesystem store.
 //!
-//! A content-addressed object store under a root directory: objects are named by
-//! their (keyed) content id and laid out in a sharded tree (`ab/cd/<id>`) to keep
-//! directories small. Writes are atomic (temp file + rename) and **overwrite** any
-//! existing object — the caller (the engine) holds the bytes that match the key it
-//! is recording, so an earlier orphan blob (e.g. from an interrupted run) must be
-//! replaced, not kept. Dedup happens a layer up (the engine skips content already
-//! recorded in the catalog), so `put` is only called for content that must be
-//! (re)written. An object is a regular file: whatever else is at an object's path
-//! is neither counted nor read. This is the §6.5 filesystem backend (packs come
-//! later); because it only needs a path, it also covers NFS, external drives, and
-//! FUSE mounts.
+//! The objects of a backup under a root directory. A blob is named by its
+//! (keyed) content id and laid out in a sharded tree (`ab/cd/<id>`) to keep
+//! directories small; the sealed catalog of a version is `catalog/<version>`
+//! and the pointer to the newest one is `head`. Writes are atomic (temp file +
+//! rename) and **replace** an object that is there: the caller (the engine)
+//! holds the bytes that match the key it is recording, so an earlier orphan blob
+//! (e.g. from an interrupted run) must be replaced, not kept. Dedup happens a
+//! layer up (the engine skips content already recorded in the catalog), so `put`
+//! is only called for content that must be (re)written. An object is a regular
+//! file: whatever else is at an object's path is neither counted nor read. This
+//! is the §6.5 filesystem backend (packs come later); because it only needs a
+//! path, it also covers NFS, external drives, and FUSE mounts.
+//!
+//! A key gives a path under the root by its names alone: a blob id is one name
+//! with no separator in it. What the filesystem then makes of the path is the
+//! filesystem's: a link is followed, so a store may be laid out with links, and
+//! what a link leads to is part of the store; where names are found in any
+//! case, an object is found under a name spelled otherwise.
 
+use super::{BlobId, BlobStore, ObjectKey, ObjectMeta};
 use anyhow::{Result, anyhow};
 use std::{
     any::Any,
+    collections::BTreeSet,
+    io::{ErrorKind, Read, Seek, SeekFrom},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -30,11 +41,17 @@ use tokio::{
 /// same object key never share a temp path (which would defeat the atomic rename).
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The directory of the sealed catalogs, under the root.
+const CATALOG_DIR: &str = "catalog";
+
+/// The name of the head pointer, under the root.
+const HEAD_NAME: &str = "head";
+
 #[derive(Clone)]
 pub struct LocalStore {
     root: PathBuf,
-    /// Kept alive until every object this store has begun to publish is in place
-    /// (see [`LocalStore::holding`]).
+    /// Kept alive until every object this store has begun to publish or to
+    /// remove is dealt with (see [`LocalStore::holding`]).
     hold: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -48,47 +65,42 @@ impl LocalStore {
     }
 
     /// Tie `guard` to this store's writes: a share of it lives until each object
-    /// that `put` has begun to move into place is there.
+    /// that `put` has begun to move into place is there, and until each one that
+    /// `delete` has begun to remove is gone.
     ///
-    /// The engine passes the backup's lock. The step that publishes an object is
-    /// handed to a thread, and it goes through even when the task that asked for
-    /// it is dropped meanwhile; the share keeps the lock held until it has.
+    /// The engine passes the backup's lock. The step that publishes or removes
+    /// an object is handed to a thread, and it goes through even when the task
+    /// that asked for it is dropped meanwhile; the share keeps the lock held
+    /// until it has.
     #[must_use]
     pub fn holding(mut self, guard: Arc<dyn Any + Send + Sync>) -> Self {
         self.hold = Some(guard);
         self
     }
 
-    /// Sharded path for an object id: `<root>/<id[0..2]>/<id[2..4]>/<id>`.
+    /// Where the object of `key` is: its directory, and its name there.
     ///
-    /// Object keys are keyed-BLAKE3 content ids (lowercase hex). We reject any
-    /// non-hex key so a crafted id can never escape the store root — `/`, `..`,
-    /// and absolute paths are all non-hex, so this also blocks path traversal.
-    fn object_path(&self, key: &str) -> Result<PathBuf> {
-        if key.len() < 4 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(anyhow!("invalid object key: {key:?}"));
+    /// A blob is at `<root>/<id[0..2]>/<id[2..4]>/<id>`. Its id is hex, so
+    /// none of the three names leads anywhere else.
+    fn place(&self, key: &ObjectKey) -> (PathBuf, String) {
+        match key {
+            ObjectKey::Blob(id) => (blob_directory(&self.root, id), id.to_string()),
+            ObjectKey::Catalog(version) => (self.root.join(CATALOG_DIR), version.to_string()),
+            ObjectKey::Head => (self.root.clone(), HEAD_NAME.to_string()),
         }
-        let shard_a = key
-            .get(0..2)
-            .ok_or_else(|| anyhow!("object key too short: {key:?}"))?;
-        let shard_b = key
-            .get(2..4)
-            .ok_or_else(|| anyhow!("object key too short: {key:?}"))?;
-
-        Ok(self.root.join(shard_a).join(shard_b).join(key))
     }
 
-    /// Store `bytes` under `key`, atomically replacing any existing object.
-    ///
-    /// # Errors
-    /// Returns an error if the object cannot be written.
-    pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        let path = self.object_path(key)?;
+    fn object_path(&self, key: &ObjectKey) -> PathBuf {
+        let (directory, name) = self.place(key);
+        directory.join(name)
+    }
+}
 
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow!("object path has no parent: {}", path.display()))?;
-        fs::create_dir_all(parent).await?;
+impl BlobStore for LocalStore {
+    async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
+        let (directory, name) = self.place(key);
+        let path = directory.join(&name);
+        fs::create_dir_all(&directory).await?;
 
         // Write to a unique temp file in the same directory, fsync, then atomically
         // rename into place (replacing any existing object) so a reader never sees
@@ -96,7 +108,7 @@ impl LocalStore {
         // so concurrent writers (or a second process) targeting the same key don't
         // clobber each other's temp file mid-write.
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+        let tmp = directory.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
 
         if let Err(err) = write_then_rename(&tmp, &path, bytes, self.hold.clone()).await {
             // Best-effort cleanup so a failed write doesn't leave a temp behind.
@@ -107,55 +119,194 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Read the object stored under `key`. Only a regular file is an object: a
-    /// directory, a pipe or a device that is where one should be is refused, not
-    /// read.
-    ///
-    /// # Errors
-    /// Returns an error if the object is missing, is not a regular file, or
-    /// cannot be read.
-    pub async fn get(&self, key: &str) -> Result<Vec<u8>> {
-        let path = self.object_path(key)?;
+    /// Only a regular file is an object: a directory, a pipe or a device that is
+    /// where one should be is refused, not read.
+    async fn get(&self, key: &ObjectKey, range: Option<Range<u64>>) -> Result<Vec<u8>> {
+        let path = self.object_path(key);
         let mut file = open_without_waiting(&path).await?;
         // Asked of the file that was opened, so that it is the one that is read.
-        if !file.metadata().await?.is_file() {
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
             return Err(anyhow!("not a regular file: {}", path.display()));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).await?;
+
+        let Some(range) = range else {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).await?;
+            return Ok(bytes);
+        };
+        if range.start > range.end || range.end > metadata.len() {
+            return Err(anyhow!(
+                "cannot read bytes {}..{} of the {} in {}",
+                range.start,
+                range.end,
+                metadata.len(),
+                path.display()
+            ));
+        }
+        let length = range.end - range.start;
+        let file = file.into_std().await;
+        let read = move || read_exactly(file, range.start, length);
+        let bytes = tokio::task::spawn_blocking(read).await??;
+        // All of them, or an error: a file that became shorter meanwhile does
+        // not give a short answer.
+        if u64::try_from(bytes.len())? != length {
+            return Err(anyhow!(
+                "{} ended {} bytes into the {length} asked for",
+                path.display(),
+                bytes.len()
+            ));
+        }
 
         Ok(bytes)
     }
 
-    /// Whether an object exists under `key`. Only a regular file is an object,
-    /// and there is none below something that is not a directory.
-    ///
-    /// # Errors
-    /// Returns an error if existence cannot be determined.
-    pub async fn exists(&self, key: &str) -> Result<bool> {
-        use std::io::ErrorKind;
-
-        match fs::metadata(self.object_path(key)?).await {
-            Ok(metadata) => Ok(metadata.is_file()),
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                Ok(false)
-            }
+    /// Only a regular file is an object, and there is none below something that
+    /// is not a directory.
+    async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
+        match fs::metadata(self.object_path(key)).await {
+            Ok(metadata) if metadata.is_file() => Ok(Some(ObjectMeta {
+                size: metadata.len(),
+            })),
+            Ok(_) => Ok(None),
+            Err(err) if is_absent(&err) => Ok(None),
             Err(err) => Err(err.into()),
         }
     }
 
-    /// Remove the object stored under `key`, if present. Missing objects are not
-    /// an error (removal is idempotent).
-    ///
-    /// # Errors
-    /// Returns an error if an existing object cannot be removed.
-    pub async fn remove(&self, key: &str) -> Result<()> {
-        match fs::remove_file(self.object_path(key)?).await {
+    async fn list_blobs(&self) -> Result<Vec<(BlobId, ObjectMeta)>> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || blobs_under(&root)).await?
+    }
+
+    /// Whatever has the name of the object is removed, so that nothing is there
+    /// afterwards: a link (and not what it leads to), a pipe. A directory is
+    /// left where it is, and is an error: it is in the way of the object, and
+    /// what is in it is not this store's to remove.
+    async fn delete(&self, key: &ObjectKey) -> Result<()> {
+        let path = self.object_path(key);
+        let hold = self.hold.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            std::fs::remove_file(path)
+        })
+        .await?;
+
+        match removed {
             Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) if is_absent(&err) => Ok(()),
             Err(err) => Err(err.into()),
         }
     }
+}
+
+/// Read up to `length` bytes of `file` from `start` on: fewer only where the
+/// file ends.
+///
+/// The room for them is asked for once, and not having it is an error like any
+/// other of the read. The bytes are read straight into it, so nothing more is
+/// needed while they come.
+fn read_exactly(mut file: std::fs::File, start: u64, length: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(length)?)
+        .map_err(|err| anyhow!("no room to read {length} bytes: {err}"))?;
+    file.seek(SeekFrom::Start(start))?;
+    file.take(length).read_to_end(&mut bytes)?;
+
+    Ok(bytes)
+}
+
+/// The directory of the blob `id` under `root`.
+fn blob_directory(root: &Path, id: &BlobId) -> PathBuf {
+    let (first, second) = shards(id.as_str());
+    root.join(first).join(second)
+}
+
+/// The names of the two directories a blob id is sharded by: its first two
+/// characters, and the two after them.
+fn shards(id: &str) -> (&str, &str) {
+    let (first, rest) = id.split_at_checked(2).unwrap_or((id, ""));
+    let (second, _) = rest.split_at_checked(2).unwrap_or((rest, ""));
+    (first, second)
+}
+
+/// Whether the error of looking at a path says that nothing is there: no such
+/// entry, or something on the way to it that is not a directory.
+fn is_absent(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The blobs under `root`: every id that an entry of its shard names and that
+/// `head` finds. What else is in the tree (a temp file, a file in the shard of
+/// another id, a directory) is not a blob, as it is none for `head`.
+///
+/// A name counts in whatever case it is spelled, but nothing is looked at
+/// under that spelling: a shard is read, and a blob is looked for, at the path
+/// that its id gives, as `head` goes. Where the filesystem finds a name in any
+/// case, a blob that is spelled otherwise is so listed like any other, once;
+/// elsewhere such an entry leads nowhere, and what is under it does not matter.
+///
+/// A directory on the way to a blob that cannot be read is an error, not an
+/// empty one.
+fn blobs_under(root: &Path) -> Result<Vec<(BlobId, ObjectMeta)>> {
+    let mut blobs = Vec::new();
+    for first in shard_names(root)? {
+        let first_path = root.join(&first);
+        for second in shard_names(&first_path)? {
+            let directory = first_path.join(&second);
+            let ids: BTreeSet<BlobId> = names(&directory)?
+                .into_iter()
+                .filter_map(|name| BlobId::new(name.to_ascii_lowercase()).ok())
+                .filter(|id| shards(id.as_str()) == (first.as_str(), second.as_str()))
+                .collect();
+            for id in ids {
+                let path = directory.join(id.as_str());
+                match std::fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        let size = metadata.len();
+                        blobs.push((id, ObjectMeta { size }));
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_absent(&err) => {}
+                    Err(err) => return Err(anyhow!("cannot look at {}: {err}", path.display())),
+                }
+            }
+        }
+    }
+
+    Ok(blobs)
+}
+
+/// The shard directories that the entries of `path` name, each once and in
+/// lowercase, as an id has them: two characters of a blob id.
+fn shard_names(path: &Path) -> Result<BTreeSet<String>> {
+    Ok(names(path)?
+        .into_iter()
+        .map(|name| name.to_ascii_lowercase())
+        .filter(|name| name.len() == 2 && BlobId::new(format!("{name}{name}")).is_ok())
+        .collect())
+}
+
+/// The names of the entries of the directory `path`. There are none where
+/// there is no directory. A name that is not text is left out: it is not that
+/// of a shard or of a blob.
+fn names(path: &Path) -> Result<Vec<String>> {
+    let listing = match std::fs::read_dir(path) {
+        Ok(listing) => listing,
+        Err(err) if is_absent(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(anyhow!("cannot list {}: {err}", path.display())),
+    };
+
+    let mut names = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push(name);
+        }
+    }
+
+    Ok(names)
 }
 
 /// Open a file to read it, without waiting for it: a pipe is opened at once (for
@@ -197,6 +348,10 @@ async fn write_then_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        engine::testing::{Stepper, stepping_runtime},
+        storage::contract,
+    };
 
     fn store() -> Result<(tempfile::TempDir, LocalStore)> {
         let dir = tempfile::tempdir()?;
@@ -204,83 +359,377 @@ mod tests {
         Ok((dir, store))
     }
 
+    fn blob(id: &str) -> Result<ObjectKey> {
+        Ok(ObjectKey::Blob(BlobId::new(id)?))
+    }
+
+    /// The ids and sizes of a listing, in order.
+    async fn listed(store: &LocalStore) -> Result<Vec<(String, u64)>> {
+        let mut blobs: Vec<(String, u64)> = store
+            .list_blobs()
+            .await?
+            .into_iter()
+            .map(|(id, meta)| (id.to_string(), meta.size))
+            .collect();
+        blobs.sort();
+        Ok(blobs)
+    }
+
     #[tokio::test]
-    async fn put_then_get_round_trips() -> Result<()> {
+    async fn the_local_store_does_what_a_backend_does() -> Result<()> {
         let (_dir, store) = store()?;
-        let key = "abcd1234deadbeef";
+        contract::check(&store).await
+    }
 
-        assert!(!store.exists(key).await?);
-        store.put(key, b"hello world").await?;
-        assert!(store.exists(key).await?);
-        assert_eq!(store.get(key).await?, b"hello world");
+    /// A root that is not there yet is an empty store.
+    #[tokio::test]
+    async fn a_root_that_does_not_exist_is_an_empty_store() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = LocalStore::new(dir.path().join("not").join("yet"));
 
-        Ok(())
+        contract::check(&store).await
     }
 
     #[tokio::test]
     async fn put_overwrites_existing_object() -> Result<()> {
         let (_dir, store) = store()?;
-        let key = "abcd1234deadbeef";
+        let key = blob("abcd1234deadbeef")?;
 
         // An orphan/old blob under this key must be replaced, not kept — the
         // caller holds the bytes that match the key it records.
-        store.put(key, b"old orphan bytes").await?;
-        store.put(key, b"new authoritative bytes").await?;
-        assert_eq!(store.get(key).await?, b"new authoritative bytes");
+        store.put(&key, b"old orphan bytes").await?;
+        store.put(&key, b"new authoritative bytes").await?;
+        assert_eq!(store.get(&key, None).await?, b"new authoritative bytes");
 
         Ok(())
     }
 
-    /// A guard tied to the store is shared with each write for as long as the
-    /// write takes, and given back when the object is in place.
+    /// A guard tied to the store is shared with each write and each removal for
+    /// as long as it takes, and given back when the object is dealt with.
     #[tokio::test]
-    async fn a_held_guard_is_given_back_after_each_put() -> Result<()> {
+    async fn a_held_guard_is_given_back_after_each_write() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let guard: Arc<dyn Any + Send + Sync> = Arc::new(());
         let store = LocalStore::new(dir.path()).holding(guard.clone());
-        let key = "abcd1234deadbeef";
+        let key = blob("abcd1234deadbeef")?;
 
-        store.put(key, b"hello world").await?;
-        assert_eq!(store.get(key).await?, b"hello world");
+        store.put(&key, b"hello world").await?;
+        assert_eq!(store.get(&key, None).await?, b"hello world");
         // The store's share and this one.
+        assert_eq!(Arc::strong_count(&guard), 2);
+
+        store.delete(&key).await?;
+        assert_eq!(store.head(&key).await?, None);
         assert_eq!(Arc::strong_count(&guard), 2);
 
         Ok(())
     }
 
+    /// Each kind of object has its place under the root.
     #[tokio::test]
-    async fn objects_are_sharded() -> Result<()> {
+    async fn each_object_has_its_place() -> Result<()> {
         let (dir, store) = store()?;
-        let key = "abcd1234deadbeef";
+        let id = "abcd1234deadbeef";
 
-        store.put(key, b"x").await?;
+        store.put(&blob(id)?, b"x").await?;
+        store.put(&ObjectKey::Catalog(7), b"catalog").await?;
+        store.put(&ObjectKey::Head, b"head").await?;
 
-        let expected = dir.path().join("ab").join("cd").join(key);
-        assert!(
-            expected.is_file(),
-            "expected sharded object at {expected:?}"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn short_key_is_rejected() -> Result<()> {
-        let (_dir, store) = store()?;
-        assert!(store.put("abc", b"x").await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn non_hex_and_traversal_keys_are_rejected() -> Result<()> {
-        let (_dir, store) = store()?;
-        // Anything that isn't lowercase/upper hex can't form a path that escapes
-        // the root: slashes, dot-dot, absolute paths, and stray letters all fail.
-        for key in ["../../etc/passwd", "/etc/passwd", "ab/cd", "zzzz", "abc!"] {
-            assert!(store.put(key, b"x").await.is_err(), "should reject {key:?}");
-            assert!(store.get(key).await.is_err(), "should reject {key:?}");
-            assert!(store.exists(key).await.is_err(), "should reject {key:?}");
+        for expected in [
+            dir.path().join("ab").join("cd").join(id),
+            dir.path().join("catalog").join("7"),
+            dir.path().join("head"),
+        ] {
+            assert!(expected.is_file(), "expected an object at {expected:?}");
         }
+        // Nothing is left of the temp files they were written to.
+        for directory in [
+            dir.path().to_path_buf(),
+            dir.path().join("ab").join("cd"),
+            dir.path().join("catalog"),
+        ] {
+            for entry in std::fs::read_dir(directory)? {
+                let name = entry?.file_name();
+                assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Only what `head` finds is a blob: the listing has those, each once, and
+    /// leaves out everything else that is in the tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_has_the_blobs_and_nothing_else() -> Result<()> {
+        let (dir, store) = store()?;
+        let shard = dir.path().join("ab").join("cd");
+        store.put(&blob("abcd0001")?, b"one").await?;
+        store.put(&blob("abcd0002")?, b"second").await?;
+        store.put(&blob("0123456789")?, b"").await?;
+        store.put(&ObjectKey::Catalog(3), b"catalog").await?;
+        store.put(&ObjectKey::Head, b"head").await?;
+
+        // A temp file that a stopped write left behind.
+        std::fs::write(shard.join(".abcd0003.1.1.tmp"), b"part")?;
+        // A blob in the shard of another id, and a name that is not an id.
+        std::fs::write(shard.join("ef010004"), b"misplaced")?;
+        std::fs::write(shard.join("notes.txt"), b"notes")?;
+        // What is not a regular file.
+        std::fs::create_dir(shard.join("abcd0006"))?;
+        std::os::unix::fs::symlink("/dev/null", shard.join("abcd0007"))?;
+        std::os::unix::fs::symlink(shard.join("nowhere"), shard.join("abcd0008"))?;
+        // Files where shard directories are, and directories that are no shards.
+        std::fs::write(dir.path().join("ff"), b"not a directory")?;
+        std::fs::write(dir.path().join("ab").join("ee"), b"not a directory")?;
+        std::fs::create_dir_all(dir.path().join("abc").join("cd"))?;
+        std::fs::write(dir.path().join("abc").join("cd").join("abcd0009"), b"x")?;
+        // A link to a regular file is a blob (a store may be laid out with links).
+        std::fs::write(dir.path().join("elsewhere"), b"payload")?;
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join("abcd000a"))?;
+        // Names in another case. Where the filesystem takes a name in any case
+        // they are the blobs of their ids, and elsewhere they are no blobs. The
+        // third is the first blob once more, or a file of its own beside it.
+        std::fs::write(shard.join("ABCD0005"), b"upper")?;
+        std::fs::create_dir_all(dir.path().join("CD").join("EF"))?;
+        std::fs::write(
+            dir.path().join("CD").join("EF").join("CDEF000B"),
+            b"shouted",
+        )?;
+        std::fs::create_dir_all(dir.path().join("AB").join("CD"))?;
+        std::fs::write(dir.path().join("AB").join("CD").join("ABCD0001"), b"one")?;
+
+        let listing = listed(&store).await?;
+        // What `head` finds, of every id that anything in the tree could name.
+        let mut found = Vec::new();
+        for id in [
+            "0123456789",
+            "abcd0001",
+            "abcd0002",
+            "abcd0003",
+            "abcd0005",
+            "abcd0006",
+            "abcd0007",
+            "abcd0008",
+            "abcd0009",
+            "abcd000a",
+            "cdef000b",
+            "ef010004",
+        ] {
+            if let Some(meta) = store.head(&blob(id)?).await? {
+                found.push((id.to_string(), meta.size));
+            }
+        }
+        assert_eq!(listing, found);
+
+        // Whatever the filesystem makes of the case of a name.
+        for expected in [
+            ("0123456789", 0),
+            ("abcd0001", 3),
+            ("abcd0002", 6),
+            ("abcd000a", 7),
+        ] {
+            let (id, size) = expected;
+            assert!(listing.contains(&(id.to_string(), size)), "{id}");
+        }
+        for id in [
+            "abcd0003", "abcd0006", "abcd0007", "abcd0008", "abcd0009", "ef010004",
+        ] {
+            assert!(listing.iter().all(|(listed, _)| listed != id), "{id}");
+        }
+        // Both of the ones in another case where the filesystem finds a name in
+        // any case (as it finds the second blob here), and neither elsewhere.
+        let any_case = shard.join("ABCD0002").is_file();
+        for id in ["abcd0005", "cdef000b"] {
+            let is_listed = listing.iter().any(|(listed, _)| listed == id);
+            assert_eq!(is_listed, any_case, "{id}");
+        }
+
+        Ok(())
+    }
+
+    /// An object that becomes shorter while a range of it is read gives an
+    /// error, never fewer bytes than were asked for.
+    #[test]
+    fn a_range_of_an_object_that_shrinks_is_an_error() -> Result<()> {
+        let mut failed = 0;
+        // The object shrinks after each of the steps the read is made of.
+        for steps in 0..8 {
+            stepping_runtime()?.block_on(async {
+                let (dir, store) = store()?;
+                let key = blob("abcd0001")?;
+                store.put(&key, &[7; 4096]).await?;
+                let path = dir.path().join("ab").join("cd").join("abcd0001");
+
+                let mut stepper = Stepper::hold().await?;
+                let read = tokio::spawn({
+                    let (store, key) = (store.clone(), key.clone());
+                    async move { store.get(&key, Some(1000..3000)).await }
+                });
+                stepper.let_tasks_run().await;
+                for _ in 0..steps {
+                    stepper.step().await?;
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(1500)?;
+                drop(stepper);
+
+                match read.await? {
+                    // The read was over before the object shrank.
+                    Ok(bytes) => assert_eq!(bytes.len(), 2000, "after {steps} steps"),
+                    Err(_) => failed += 1,
+                }
+
+                anyhow::Ok(())
+            })?;
+        }
+        assert!(failed > 0);
+
+        Ok(())
+    }
+
+    /// A range that memory has no room for is an error of the read, not the
+    /// end of the process: checked in a process of its own that may not have
+    /// that much memory. (The test runs itself there, and is that process when
+    /// it is given the store to read.)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_range_that_memory_has_no_room_for_is_an_error() -> Result<()> {
+        const STORE: &str = "BACKUP_TEST_RANGE_STORE";
+        const GIB: u64 = 1 << 30;
+
+        if let Some(root) = std::env::var_os(STORE) {
+            let store = LocalStore::new(PathBuf::from(root));
+            let key = blob("abcd0001")?;
+            let Err(err) = store.get(&key, Some(0..2 * GIB)).await else {
+                return Err(anyhow!("two GiB were read where one is allowed"));
+            };
+            assert!(err.to_string().contains("no room to read"), "{err:#}");
+            // The store goes on working: what fits is read.
+            let fits = store.get(&key, Some(GIB..GIB + (16 << 20))).await?;
+            assert_eq!(fits.len(), 16 << 20);
+            return Ok(());
+        }
+
+        // An object of four GiB that takes no room on the disk.
+        let (dir, store) = store()?;
+        let key = blob("abcd0001")?;
+        store.put(&key, b"").await?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("ab").join("cd").join("abcd0001"))?
+            .set_len(4 * GIB)?;
+
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            // One GiB of address space, in KiB.
+            .arg(r#"ulimit -v 1048576 && exec "$0" "$@""#)
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "storage::local::tests::a_range_that_memory_has_no_room_for_is_an_error",
+                "--nocapture",
+            ])
+            .env(STORE, dir.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The process did run the read.
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+
+        Ok(())
+    }
+
+    /// What is in the place of an object and is not a directory is removed with
+    /// it; a directory is left, and is an error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_leaves_nothing_but_a_directory() -> Result<()> {
+        use std::process::Command;
+
+        let (dir, store) = store()?;
+        let shard = dir.path().join("ab").join("cd");
+        std::fs::create_dir_all(&shard)?;
+
+        std::fs::write(dir.path().join("elsewhere"), b"payload")?;
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join("abcd0001"))?;
+        std::os::unix::fs::symlink(shard.join("nowhere"), shard.join("abcd0002"))?;
+        assert!(
+            Command::new("mkfifo")
+                .arg(shard.join("abcd0003"))
+                .status()?
+                .success()
+        );
+        for id in ["abcd0001", "abcd0002", "abcd0003"] {
+            store.delete(&blob(id)?).await?;
+            assert!(shard.join(id).symlink_metadata().is_err(), "{id}");
+        }
+        // The link went, not the file it led to.
+        assert_eq!(std::fs::read(dir.path().join("elsewhere"))?, b"payload");
+
+        let directory = shard.join("abcd0004");
+        std::fs::create_dir(&directory)?;
+        std::fs::write(directory.join("kept"), b"kept")?;
+        assert!(store.delete(&blob("abcd0004")?).await.is_err());
+        assert_eq!(std::fs::read(directory.join("kept"))?, b"kept");
+        assert_eq!(store.head(&blob("abcd0004")?).await?, None);
+
+        Ok(())
+    }
+
+    /// A directory that cannot be read is not an empty one: the listing fails,
+    /// and `head` does not say that a blob in it is absent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_read_fails_the_listing() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, store) = store()?;
+        let key = blob("abcd0001")?;
+        store.put(&key, b"one").await?;
+        store.put(&blob("ef010002")?, b"two").await?;
+        let shard = dir.path().join("ab").join("cd");
+
+        // A directory that no blob can be in is not looked into: one that is
+        // no shard, and, where a name is found in one case only, a shard that
+        // is spelled as no id is.
+        let any_case = dir.path().join("AB").is_dir();
+        let mut closed = vec![dir.path().join("private")];
+        if !any_case {
+            closed.extend([dir.path().join("EE"), dir.path().join("ab").join("CD")]);
+        }
+        for directory in &closed {
+            std::fs::create_dir(directory)?;
+            std::fs::write(directory.join("abcd0001"), b"inside")?;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o000))?;
+        }
+        let with_closed = listed(&store).await;
+        for directory in &closed {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::remove_dir_all(directory)?;
+        }
+        assert_eq!(with_closed?.len(), 2);
+
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000))?;
+        // Whoever may read every directory (root) is not kept out by its mode.
+        let kept_out = std::fs::read_dir(&shard).is_err();
+        let listing = store.list_blobs().await;
+        let found = store.head(&key).await;
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755))?;
+
+        if kept_out {
+            assert!(listing.is_err(), "a part of the store was not listed");
+            assert!(found.is_err(), "the blob was not looked at");
+        }
+        assert_eq!(listed(&store).await?.len(), 2);
+
         Ok(())
     }
 
@@ -310,53 +759,47 @@ mod tests {
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join(linked))?;
 
-        for key in [directory, pipe, device] {
-            assert!(!store.exists(key).await?, "{key}");
+        for id in [directory, pipe, device] {
+            let key = blob(id)?;
+            assert_eq!(store.head(&key).await?, None, "{id}");
             // Refused at once: nobody ever writes to the pipe.
-            let read = tokio::time::timeout(Duration::from_secs(10), store.get(key)).await;
-            if read.is_err() {
-                // A reader that waits on the pipe is let go, for the test to end.
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(shard.join(key));
+            for range in [None, Some(0..0)] {
+                let read =
+                    tokio::time::timeout(Duration::from_secs(10), store.get(&key, range)).await;
+                if read.is_err() {
+                    // A reader that waits on the pipe is let go, for the test to end.
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(shard.join(id));
+                }
+                assert!(read?.is_err(), "{id}");
             }
-            assert!(read?.is_err(), "{key}");
         }
         // A link to a regular file is one (a store may be laid out with links).
-        assert!(store.exists(linked).await?);
-        assert_eq!(store.get(linked).await?, b"payload");
+        assert_eq!(
+            store.head(&blob(linked)?).await?,
+            Some(ObjectMeta { size: 7 })
+        );
+        assert_eq!(store.get(&blob(linked)?, None).await?, b"payload");
+        assert_eq!(store.get(&blob(linked)?, Some(3..7)).await?, b"load");
 
         // Where a file is in the place of a shard directory, there is no object
-        // (and none can be put there).
+        // (and none can be put there, and there is none to remove).
         std::fs::write(dir.path().join("ef"), b"not a directory")?;
-        assert!(!store.exists("efcd0005").await?);
-        assert!(store.get("efcd0005").await.is_err());
-        assert!(store.put("efcd0005", b"x").await.is_err());
+        let below = blob("efcd0005")?;
+        assert_eq!(store.head(&below).await?, None);
+        assert!(store.get(&below, None).await.is_err());
+        assert!(store.put(&below, b"x").await.is_err());
+        store.delete(&below).await?;
+        assert!(
+            store
+                .list_blobs()
+                .await?
+                .iter()
+                .all(|(id, _)| id.as_str() != "efcd0005")
+        );
 
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn missing_object_get_errors() -> Result<()> {
-        let (_dir, store) = store()?;
-        assert!(store.get("abcd1234deadbeef").await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn remove_deletes_then_is_idempotent() -> Result<()> {
-        let (_dir, store) = store()?;
-        let key = "abcd1234deadbeef";
-
-        store.put(key, b"x").await?;
-        assert!(store.exists(key).await?);
-
-        store.remove(key).await?;
-        assert!(!store.exists(key).await?);
-
-        // Removing a missing object is not an error (idempotent).
-        store.remove(key).await?;
         Ok(())
     }
 }

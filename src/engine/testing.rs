@@ -1,5 +1,6 @@
 //! Helpers shared by the engine's tests.
 
+use crate::storage::{BlobId, BlobStore, ObjectKey, local::LocalStore};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,36 @@ impl TempRoot {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// The blobs of a destination directory, by the content id the catalog has for
+/// each: what a test puts there, takes away, and looks for.
+pub(crate) struct Blobs(LocalStore);
+
+impl Blobs {
+    pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
+        Self(LocalStore::new(root))
+    }
+
+    fn key(id: &str) -> Result<ObjectKey> {
+        Ok(ObjectKey::Blob(BlobId::new(id)?))
+    }
+
+    pub(crate) async fn put(&self, id: &str, bytes: &[u8]) -> Result<()> {
+        self.0.put(&Self::key(id)?, bytes).await
+    }
+
+    pub(crate) async fn get(&self, id: &str) -> Result<Vec<u8>> {
+        self.0.get(&Self::key(id)?, None).await
+    }
+
+    pub(crate) async fn exists(&self, id: &str) -> Result<bool> {
+        Ok(self.0.head(&Self::key(id)?).await?.is_some())
+    }
+
+    pub(crate) async fn remove(&self, id: &str) -> Result<()> {
+        self.0.delete(&Self::key(id)?).await
     }
 }
 

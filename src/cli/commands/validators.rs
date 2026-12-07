@@ -1,6 +1,6 @@
 //! Shared clap value parsers for backup command arguments.
 
-use crate::utils::format::escaped_path;
+use crate::{storage::DestinationKind, utils::format::escaped_path};
 use clap::{
     Arg, Command,
     builder::{TypedValueParser, ValueParser},
@@ -78,7 +78,7 @@ pub fn destination() -> ValueParser {
         if target.is_empty() {
             return Err("A destination cannot be empty".to_string());
         }
-        if target.starts_with("s3://") {
+        if DestinationKind::of_target(target) == DestinationKind::S3 {
             return Ok(target.to_string());
         }
 

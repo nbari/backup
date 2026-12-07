@@ -10,7 +10,8 @@ with shared modules exported from `src/lib.rs`.
 - `src/cli/actions`: thin CLI adapters and terminal output.
 - `src/engine`: backup workflows such as create, run, and show.
 - `src/db`: SQLite metadata catalog and schema logic.
-- `src/storage`: future local and S3-compatible storage abstractions.
+- `src/storage`: the storage backend trait, typed object keys, and the
+  filesystem backend (S3 is not wired yet).
 - `src/utils`: crypto, hashing, formatting, and small helpers.
 
 Tests are colocated with the modules they exercise using `#[cfg(test)]`.
@@ -82,6 +83,14 @@ transaction that records the first copy made under the new one. Content can be
 on record without a version that has it (a stopped run): `run` uses such
 copies; `verify` owes that content to no destination, but checks the copies on
 record, because the next run goes by them.
+The engine reaches a destination only through the `BlobStore` trait and typed
+`ObjectKey`s (`src/storage/mod.rs`); it never builds a path or an object name,
+and a destination string is classified in one place
+(`DestinationKind::of_target`). A blob is written only through `store_blob`. A
+backend passes the contract tests in `src/storage/contract.rs`; `head` and
+`list_blobs` fail when they cannot tell, they never answer "absent" or give a
+part.
+
 Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): a repair
 overwrites a blob only after the loss of its copy is committed.
 

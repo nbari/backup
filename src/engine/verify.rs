@@ -47,12 +47,12 @@
 //! backup's lock like `run` does; a check alone only reads and needs no lock.
 
 use crate::{
-    db::sqlite::{CopyState, DestinationKind, SqliteCatalog},
+    db::sqlite::{CopyState, SqliteCatalog},
     engine::{
         lock::CatalogLock,
         run::{NamingKey, is_plain_source_file, scan_worker_count},
     },
-    storage::local::LocalStore,
+    storage::{BlobId, BlobStore, ObjectKey, Store, store_blob},
     utils::{
         crypto::{SealedContent, seal_content},
         hash::blake3_keyed_bytes,
@@ -270,23 +270,21 @@ fn contents_to_check(catalog: &SqliteCatalog) -> Result<Vec<(String, Vec<i64>, b
 fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Result<Vec<Dest>> {
     let mut stores = Vec::new();
     for destination in catalog.destinations()? {
-        match destination.kind {
-            DestinationKind::S3 => tracing::warn!(
+        let Some(store) = Store::open(destination.kind, &destination.target) else {
+            tracing::warn!(
                 "S3 destination not yet supported, skipping: {}",
                 destination.target
-            ),
-            DestinationKind::Filesystem => {
-                let store = LocalStore::new(&destination.target);
-                stores.push(Dest {
-                    id: destination.id,
-                    name: destination.target,
-                    store: match lock {
-                        Some(lock) => store.holding(lock.clone()),
-                        None => store,
-                    },
-                });
-            }
-        }
+            );
+            continue;
+        };
+        stores.push(Dest {
+            id: destination.id,
+            name: destination.target,
+            store: match lock {
+                Some(lock) => store.holding(lock.clone()),
+                None => store,
+            },
+        });
     }
     if stores.is_empty() {
         return Err(anyhow!("no usable (filesystem) destinations configured"));
@@ -299,7 +297,7 @@ fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Re
 struct Dest {
     id: i64,
     name: String,
-    store: LocalStore,
+    store: Store,
 }
 
 /// One content id to check.
@@ -384,8 +382,9 @@ async fn check_into(
         owed,
         sources,
     } = content;
+    let blob_id = BlobId::new(id)?;
     if !owed {
-        return check_unused(outcome, id, holders, stores, repair).await;
+        return check_unused(outcome, &blob_id, holders, stores, repair).await;
     }
 
     // What each destination has of this blob: it holds it (recorded, and in
@@ -398,7 +397,7 @@ async fn check_into(
             lacking.push(idx);
             continue;
         }
-        match look_for(repair, dest, id).await? {
+        match look_for(repair, dest, &blob_id).await? {
             Found::InPlace => holding.push(idx),
             Found::Gone => lacking.push(idx),
             Found::Unknown(trouble) => outcome.trouble(dest, trouble),
@@ -412,11 +411,12 @@ async fn check_into(
     // A copy to work from: the blob of the first holder that gives it. One that
     // does not give it keeps its record (the blob is there, and may be readable
     // another time), but it is neither a source nor verified.
+    let key = ObjectKey::Blob(blob_id.clone());
     let mut blob = None;
     for idx in holding {
         let dest = store_at(stores, idx)?;
         if blob.is_none() && !lacking.is_empty() {
-            match dest.store.get(id).await {
+            match dest.store.get(&key, None).await {
                 Ok(bytes) => blob = Some(bytes),
                 Err(err) => {
                     outcome.trouble(dest, format!("cannot read {id} at {}: {err:#}", dest.name));
@@ -441,7 +441,7 @@ async fn check_into(
         // take it does not keep the others from getting theirs.
         for idx in &lacking {
             let dest = store_at(stores, *idx)?;
-            if store_copy(outcome, repair, dest, id, &blob, None).await? {
+            if store_copy(outcome, repair, dest, &blob_id, &blob, None).await? {
                 outcome.repaired_by_copy += 1;
             }
         }
@@ -470,7 +470,7 @@ async fn check_into(
         for idx in &lacking {
             let dest = store_at(stores, *idx)?;
             let fresh = (!has_copy).then_some(&sealed);
-            has_copy |= store_copy(outcome, repair, dest, id, &sealed.blob, fresh).await?;
+            has_copy |= store_copy(outcome, repair, dest, &blob_id, &sealed.blob, fresh).await?;
         }
         outcome.repaired_by_reseal = usize::from(has_copy);
     }
@@ -485,7 +485,7 @@ async fn check_into(
 /// repair records it as lost, like any other.
 async fn check_unused(
     outcome: &mut ContentOutcome,
-    id: &str,
+    id: &BlobId,
     holders: &[i64],
     stores: &[Dest],
     repair: Option<Repair<'_>>,
@@ -516,10 +516,10 @@ enum Found {
 /// Look for a recorded copy. With a repair, one that is gone stops counting at
 /// once: before the next destination is looked at, and before anything is tried
 /// about it.
-async fn look_for(repair: Option<Repair<'_>>, dest: &Dest, id: &str) -> Result<Found> {
-    match dest.store.exists(id).await {
-        Ok(true) => Ok(Found::InPlace),
-        Ok(false) => {
+async fn look_for(repair: Option<Repair<'_>>, dest: &Dest, id: &BlobId) -> Result<Found> {
+    match dest.store.head(&ObjectKey::Blob(id.clone())).await {
+        Ok(Some(_)) => Ok(Found::InPlace),
+        Ok(None) => {
             if let Some(repair) = repair {
                 repair
                     .catalog
@@ -545,17 +545,17 @@ async fn store_copy(
     outcome: &mut ContentOutcome,
     repair: Repair<'_>,
     dest: &Dest,
-    id: &str,
+    id: &BlobId,
     blob: &[u8],
     fresh: Option<&SealedContent>,
 ) -> Result<bool> {
-    if let Err(err) = dest.store.put(id, blob).await {
+    if let Err(err) = store_blob(&dest.store, id, blob).await {
         outcome.trouble(dest, format!("cannot store {id} at {}: {err:#}", dest.name));
         return Ok(false);
     }
     match fresh {
         Some(sealed) => repair.catalog.record_sealed_copy(
-            id,
+            id.as_str(),
             &sealed.wrapped_key,
             &sealed.ephemeral_public_key,
             dest.id,
@@ -644,7 +644,7 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, create},
             run::{IgnoreRules, RunBackupRequest, run},
-            testing::{Stepper, TempRoot, stepping_runtime},
+            testing::{Blobs, Stepper, TempRoot, stepping_runtime},
             wkey,
         },
         utils::crypto::{content_key_aad, decrypt, open_content},
@@ -735,10 +735,10 @@ mod tests {
             CatalogLock::try_acquire(&self.cfg, "t")
         }
 
-        fn store(&self, i: usize) -> Result<LocalStore> {
+        fn store(&self, i: usize) -> Result<Blobs> {
             self.dests
                 .get(i)
-                .map(LocalStore::new)
+                .map(Blobs::new)
                 .ok_or_else(|| anyhow!("no destination {i}"))
         }
     }
@@ -747,7 +747,7 @@ mod tests {
     /// wrapped key and the recovery mnemonic.
     async fn decrypt_blob(
         catalog: &SqliteCatalog,
-        store: &LocalStore,
+        store: &Blobs,
         mnemonic: &Mnemonic,
         id: &str,
     ) -> Result<Vec<u8>> {
@@ -1174,8 +1174,12 @@ mod tests {
         let stores = usable_stores(&catalog, None)?;
         let first = stores.first().ok_or_else(|| anyhow!("no destination"))?;
         let uploaded = state("uploaded", true, false);
+        let blob_id = BlobId::new(id.as_str())?;
 
-        assert!(matches!(look_for(None, first, &id).await?, Found::Gone));
+        assert!(matches!(
+            look_for(None, first, &blob_id).await?,
+            Found::Gone
+        ));
         assert_eq!(fx.copies(&id)?, vec![uploaded.clone(), uploaded.clone()]);
 
         let repair = Repair {
@@ -1184,7 +1188,7 @@ mod tests {
             naming_key: Some(&fx.naming_key),
         };
         assert!(matches!(
-            look_for(Some(repair), first, &id).await?,
+            look_for(Some(repair), first, &blob_id).await?,
             Found::Gone
         ));
         assert_eq!(
@@ -1270,7 +1274,8 @@ mod tests {
         catalog.record_copy_states(&[lost(1)?, lost(2)?])?;
 
         let mut outcome = ContentOutcome::default();
-        assert!(store_copy(&mut outcome, repair, dest(1)?, &id, &blob, None).await?);
+        let blob_id = BlobId::new(id.as_str())?;
+        assert!(store_copy(&mut outcome, repair, dest(1)?, &blob_id, &blob, None).await?);
         assert_eq!(
             fx.copies(&id)?,
             vec![uploaded.clone(), uploaded.clone(), pending.clone()]
@@ -1291,7 +1296,7 @@ mod tests {
                 &mut outcome,
                 repair,
                 dest(2)?,
-                &id,
+                &blob_id,
                 &sealed.blob,
                 Some(&sealed)
             )
@@ -1319,7 +1324,7 @@ mod tests {
         let bucket = catalog
             .destinations()?
             .into_iter()
-            .find(|destination| destination.kind == DestinationKind::S3)
+            .find(|destination| destination.kind == crate::storage::DestinationKind::S3)
             .ok_or_else(|| anyhow!("no bucket"))?;
         catalog.record_copy_states(&[(id.clone(), bucket.id, CopyState::Uploaded)])?;
         fx.store(0)?.remove(&id).await?;
@@ -1830,7 +1835,7 @@ mod tests {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         for dest in &fx.dests {
-            LocalStore::new(dest).remove(&id).await?;
+            Blobs::new(dest).remove(&id).await?;
         }
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
@@ -1842,7 +1847,7 @@ mod tests {
         // Re-sealed into every destination; the new (updated) key decrypts it.
         let catalog = SqliteCatalog::open(&fx.cfg.join("t.db"))?;
         for dest in &fx.dests {
-            let store = LocalStore::new(dest);
+            let store = Blobs::new(dest);
             assert!(store.exists(&id).await?);
             let plaintext = decrypt_blob(&catalog, &store, &fx.mnemonic, &id).await?;
             assert_eq!(plaintext, b"hello world");

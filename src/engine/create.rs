@@ -1,6 +1,7 @@
 use crate::{
-    db::sqlite::{DestinationKind, SqliteCatalog},
+    db::sqlite::SqliteCatalog,
     engine::{lock::CatalogLock, wkey},
+    storage::DestinationKind,
     utils::{
         crypto::{content_keypair, generate_naming_key, seal_naming_key},
         format::escaped_path,

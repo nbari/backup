@@ -182,8 +182,37 @@ of a single hash.
 
 ### 6.5 Storage trait, backends & packs (#3, #8)
 ```
-trait Storage { put(key,bytes); get(key[,range]); exists(key); delete(key); list(prefix); }
+enum ObjectKey { Blob(BlobId), Catalog(version), Head }
+trait BlobStore { put(key,bytes); get(key[,range]); head(key); list_blobs(); delete(key); }
 ```
+The engine names an object by what it is, a typed key, and each backend maps
+the key to its own path or object name (`src/storage`). A `BlobId` can only be
+made from lowercase hex, so a key is a single name with no separator and no
+`..` in it. (What the filesystem makes of the resulting path is another matter,
+and intended: a directory store follows links, so it can be laid out with them,
+and on a filesystem that finds names in any case it finds a blob under a name
+spelled otherwise.) `run` and `verify` use nothing but the trait, through
+`Store`, the closed set of backends; `DestinationKind::of_target` is the one
+place that tells an `s3://` target from a path. Every backend passes the same
+contract tests (`storage::contract`).
+
+- `put` replaces an object that is there (§6.7 says why a blob found in place
+  is not kept yet). `run` and `verify --repair` write a blob only through
+  `store_blob`, which is where a blob will be created only if absent once the
+  catalog records what the sealed bytes are.
+- `get` with a range gives exactly those bytes or fails; `head` tells "absent"
+  from "could not tell", which is an error.
+- `list_blobs` gives every blob or fails. `verify` does not use it: it asks
+  `head` for each recorded copy, because a repair has to tell, copy by copy, a
+  blob that is gone (recorded at once) from one that could not be looked at
+  (its record is kept). The listing is for prune and for a backend where a
+  request for each blob costs.
+- The filesystem backend keeps a blob at `<ab>/<cd>/<id>`, the sealed catalog of
+  a version at `catalog/<version>` and the pointer to the newest one at `head`.
+  The last two are the same names in every backup, and nothing writes them yet:
+  before the sealed catalog is uploaded, a backup needs a root or a namespace
+  of its own at each destination. Two backups can be given the same root today.
+
 A backup has one or more **destinations** (§6.7, #19), each one of two backends:
 
 - **Filesystem backend (a universal adapter).** Writes packs/blobs to a
@@ -511,6 +540,8 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [x] Per-content encryption: ChaCha20-Poly1305, content id + codec bound as AAD,
       per-content key wrapped to the public key (whole-file blobs; per-chunk later) (§6.3)
 - [x] Local `Storage` backend (sharded blobs, temp+rename) (§6.5)
+- [x] Storage backend trait with typed object keys and a backend contract test
+      suite; `run` and `verify` use only the trait (§6.5)
 - [ ] `restore` (real): manifest → fetch → decrypt → decompress → verify →
       write + re-apply attributes (§8)
 - [x] Catalog lock against concurrent `run`/`verify --repair`/`edit`/`new` (§8);

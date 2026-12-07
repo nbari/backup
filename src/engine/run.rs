@@ -1,10 +1,7 @@
 use crate::{
-    db::sqlite::{
-        CopyState, Destination, DestinationKind, DestinationSeal, ScanRecord, ScannedFile,
-        SqliteCatalog,
-    },
+    db::sqlite::{CopyState, Destination, DestinationSeal, ScanRecord, ScannedFile, SqliteCatalog},
     engine::lock::CatalogLock,
-    storage::local::LocalStore,
+    storage::{BlobId, BlobStore, ObjectKey, Store, store_blob},
     utils::{
         crypto::{SealedContent, seal_content},
         format::escaped_path,
@@ -150,7 +147,7 @@ pub enum DestinationOutcome {
 struct Target {
     id: i64,
     name: String,
-    store: LocalStore,
+    store: Store,
 }
 
 /// How the blob of one content id gets to the destinations that lack it.
@@ -559,16 +556,17 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
 fn usable_targets(destinations: &[Destination], lock: &LockShare) -> Vec<Target> {
     let mut targets = Vec::new();
     for destination in destinations {
-        match destination.kind {
-            DestinationKind::Filesystem => targets.push(Target {
+        if let Some(store) = Store::open(destination.kind, &destination.target) {
+            targets.push(Target {
                 id: destination.id,
                 name: destination.target.clone(),
-                store: LocalStore::new(&destination.target).holding(lock.clone()),
-            }),
-            DestinationKind::S3 => warn!(
+                store: store.holding(lock.clone()),
+            });
+        } else {
+            warn!(
                 "S3 destination not yet supported, skipping: {}",
                 destination.target
-            ),
+            );
         }
     }
 
@@ -979,11 +977,12 @@ impl Supplier {
         if to.is_empty() {
             return Ok(supplied);
         }
+        let id = BlobId::new(hash)?;
 
         // The key comes with a blob that is sealed now. A blob that is copied
         // is opened by the key on record.
         let (blob, key) = match supply {
-            Supply::Copy(holders) => match self.read_copy(hash, &holders).await? {
+            Supply::Copy(holders) => match self.read_copy(&id, &holders).await? {
                 Ok(blob) => (blob, None),
                 Err(reason) => {
                     for index in to {
@@ -1008,7 +1007,7 @@ impl Supplier {
                 continue;
             }
             let target = target_at(&self.targets, index)?;
-            match target.store.put(hash, &blob).await {
+            match store_blob(&target.store, &id, &blob).await {
                 // Until the copy is on record nothing says that the destination
                 // holds this blob, so a run that ends in between leaves a blob
                 // that is not trusted: the next run writes it again.
@@ -1053,17 +1052,18 @@ impl Supplier {
     /// gives it. The inner error says why none did.
     async fn read_copy(
         &self,
-        hash: &str,
+        id: &BlobId,
         holders: &[usize],
     ) -> Result<std::result::Result<Vec<u8>, String>> {
-        let mut reason = format!("no destination holds {hash}");
+        let key = ObjectKey::Blob(id.clone());
+        let mut reason = format!("no destination holds {id}");
         for holder in holders {
             let holder = target_at(&self.targets, *holder)?;
-            match holder.store.get(hash).await {
+            match holder.store.get(&key, None).await {
                 Ok(blob) => return Ok(Ok(blob)),
                 Err(err) => {
                     reason = format!(
-                        "cannot copy {hash} from {}: {err}. Run `verify --repair` to restore \
+                        "cannot copy {id} from {}: {err}. Run `verify --repair` to restore \
                          it there.",
                         holder.name
                     );
@@ -1708,7 +1708,7 @@ mod tests {
     use super::*;
     use crate::{
         db::sqlite::{RestoreEntry, SqliteCatalog},
-        engine::testing::TempRoot,
+        engine::testing::{Blobs, TempRoot},
         utils::crypto::{
             content_key_aad, content_keypair, decrypt, generate_naming_key, seal_naming_key,
         },
@@ -2388,7 +2388,6 @@ mod tests {
                 create::{CreateBackupRequest, create},
                 wkey,
             },
-            storage::local::LocalStore,
             utils::crypto::open_content,
         };
 
@@ -2434,7 +2433,7 @@ mod tests {
 
         // The stored blob for "hello world" decrypts byte-for-byte.
         let id = blake3_keyed_bytes(b"hello world", &naming_key);
-        let store = LocalStore::new(&dest);
+        let store = Blobs::new(&dest);
         assert!(store.exists(&id).await?);
 
         let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
@@ -2473,7 +2472,6 @@ mod tests {
                 create::{CreateBackupRequest, create},
                 wkey,
             },
-            storage::local::LocalStore,
             utils::crypto::open_content,
         };
 
@@ -2499,7 +2497,7 @@ mod tests {
         // Simulate an interrupted run: an orphan blob exists at the content id
         // (bytes from a lost key), but there is no Files row for it.
         let id = blake3_keyed_bytes(b"hello world", &naming_key);
-        let store = LocalStore::new(&dest);
+        let store = Blobs::new(&dest);
         store.put(&id, b"garbage from a cancelled run").await?;
 
         run(RunBackupRequest {
@@ -2655,7 +2653,7 @@ mod tests {
                 .as_slice()
                 .try_into()
                 .map_err(|_| anyhow!("bad key length"))?;
-            let blob = LocalStore::new(destination).get(id).await?;
+            let blob = Blobs::new(destination).get(id).await?;
 
             Ok(open_content(&blob, id, &key)
                 .is_ok_and(|plain| blake3_keyed_bytes(&plain, &self.naming_key) == id))
@@ -2680,7 +2678,7 @@ mod tests {
             use crate::utils::crypto::open_content;
 
             let id = blake3_keyed_bytes(contents, &self.naming_key);
-            let store = LocalStore::new(destination);
+            let store = Blobs::new(destination);
             if !store.exists(&id).await? {
                 return Ok(false);
             }
@@ -2721,7 +2719,7 @@ mod tests {
         async fn is_stored(&self, contents: &[u8]) -> Result<bool> {
             let id = blake3_keyed_bytes(contents, &self.naming_key);
             let catalog = SqliteCatalog::open(&self.cfg.join("t.db"))?;
-            Ok(catalog.is_stored(&id)? || LocalStore::new(&self.dest).exists(&id).await?)
+            Ok(catalog.is_stored(&id)? || Blobs::new(&self.dest).exists(&id).await?)
         }
 
         fn restored_paths(&self, version: i64) -> Result<Vec<PathBuf>> {
@@ -2760,7 +2758,7 @@ mod tests {
                 },
             ]
         );
-        assert!(LocalStore::new(&backup.dest).exists(&id).await?);
+        assert!(Blobs::new(&backup.dest).exists(&id).await?);
 
         Ok(())
     }
@@ -3001,8 +2999,8 @@ mod tests {
             assert!(backup.restores_from(&second_dest, contents).await?);
             let id = blake3_keyed_bytes(contents, &backup.naming_key);
             assert_eq!(
-                LocalStore::new(&second_dest).get(&id).await?,
-                LocalStore::new(&backup.dest).get(&id).await?
+                Blobs::new(&second_dest).get(&id).await?,
+                Blobs::new(&backup.dest).get(&id).await?
             );
         }
 
@@ -3160,8 +3158,8 @@ mod tests {
         catalog.create_version()?;
         for contents in [&b"in the directory"[..], b"only by file"] {
             let id = blake3_keyed_bytes(contents, &backup.naming_key);
-            let blob = LocalStore::new(&backup.dest).get(&id).await?;
-            LocalStore::new(&second).put(&id, &blob).await?;
+            let blob = Blobs::new(&backup.dest).get(&id).await?;
+            Blobs::new(&second).put(&id, &blob).await?;
             catalog.record_copy_states(&[(id, added, CopyState::Uploaded)])?;
         }
         assert_eq!(backup.sealed(v1.version)?, vec![true, false]);
@@ -3545,7 +3543,7 @@ mod tests {
         backup.run().await?;
 
         let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
-        LocalStore::new(&backup.dest).remove(&id).await?;
+        Blobs::new(&backup.dest).remove(&id).await?;
         backup.set_destinations(&[&backup.dest, &second_dest, &third_dest])?;
 
         let result = backup.run().await?;

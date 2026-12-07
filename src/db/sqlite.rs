@@ -1,4 +1,7 @@
-use crate::utils::crypto::{content_key_aad, encrypt, generate_file_key};
+use crate::{
+    storage::DestinationKind,
+    utils::crypto::{content_key_aad, encrypt, generate_file_key},
+};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
 use r2d2::Pool;
@@ -42,42 +45,6 @@ const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 pub struct ScannedFile {
     pub path: PathBuf,
     pub hash: String,
-}
-
-/// What kind of storage a destination is.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DestinationKind {
-    /// A directory: a local disk, a mount, a removable drive.
-    Filesystem,
-    /// An S3-compatible bucket (`s3://bucket/prefix`).
-    S3,
-}
-
-impl DestinationKind {
-    /// The kind a target names: `s3://…` is a bucket, anything else a path.
-    #[must_use]
-    pub fn of_target(target: &str) -> Self {
-        if target.starts_with("s3://") {
-            Self::S3
-        } else {
-            Self::Filesystem
-        }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Filesystem => "filesystem",
-            Self::S3 => "s3",
-        }
-    }
-
-    fn from_stored(kind: &str) -> Result<Self> {
-        match kind {
-            "filesystem" => Ok(Self::Filesystem),
-            "s3" => Ok(Self::S3),
-            other => Err(anyhow!("Unknown destination kind in the catalog: {other}")),
-        }
-    }
 }
 
 /// A place the backup's blobs are stored in (a `Destinations` row).
@@ -1203,7 +1170,8 @@ fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
         .map(|(id, kind, target)| {
             Ok(Destination {
                 id,
-                kind: DestinationKind::from_stored(&kind)?,
+                kind: DestinationKind::from_tag(&kind)
+                    .ok_or_else(|| anyhow!("Unknown destination kind in the catalog: {kind}"))?,
                 target,
             })
         })
@@ -1217,7 +1185,7 @@ fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
 fn add_destination(conn: &Connection, target: &str) -> Result<()> {
     let added = conn.execute(
         "INSERT OR IGNORE INTO Destinations (kind, target) VALUES (?1, ?2)",
-        params![DestinationKind::of_target(target).as_str(), target],
+        params![DestinationKind::of_target(target).tag(), target],
     )?;
     if added == 1 {
         seal_versions(conn, Some(conn.last_insert_rowid()))?;
