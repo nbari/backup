@@ -648,7 +648,6 @@ mod tests {
     };
     use bip39::Language;
     use std::{
-        ffi::OsString,
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
