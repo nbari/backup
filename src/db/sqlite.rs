@@ -7,6 +7,7 @@ use base64::{Engine as _, engine::general_purpose};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use scheduled_thread_pool::{OnPoolDropBehavior, ScheduledThreadPool};
 use std::{
     cmp,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -1122,8 +1123,28 @@ fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionMan
     let pool_size = u32::try_from(cmp::min(logical, 32))?;
 
     Ok(Arc::new(
-        Pool::builder().max_size(pool_size).build(manager)?,
+        Pool::builder()
+            .max_size(pool_size)
+            .thread_pool(Arc::new(pool_threads()))
+            .build(manager)?,
     ))
+}
+
+/// How many threads keep a connection pool supplied, as the pool has by
+/// default.
+const POOL_THREADS: usize = 3;
+
+/// The threads that keep a connection pool supplied with connections. They end
+/// with the pool. Left to itself a pool keeps them until its next upkeep is
+/// due, half a minute after it is dropped: a process that opens many catalogs
+/// one after the other (the tests do) would pile them up until the system
+/// gives it no more threads.
+fn pool_threads() -> ScheduledThreadPool {
+    ScheduledThreadPool::builder()
+        .num_threads(POOL_THREADS)
+        .thread_name_pattern("catalog-pool-{}")
+        .on_drop_behavior(OnPoolDropBehavior::DiscardPendingScheduled)
+        .build()
 }
 
 /// A path as the catalog stores it: its bytes, exactly as the file system gave
@@ -2588,6 +2609,24 @@ mod tests {
         assert_eq!(std::fs::read(&db_path)?, before);
 
         Ok(())
+    }
+
+    /// The threads of a connection pool end with the pool: what the pool left
+    /// scheduled for later (its upkeep) is dropped, not waited for.
+    #[test]
+    fn the_threads_of_a_pool_end_with_it() {
+        use std::{sync::mpsc, time::Duration};
+
+        let (done, ended) = mpsc::channel::<()>();
+        let threads = pool_threads();
+        threads.execute_after(Duration::from_secs(3600), move || drop(done));
+        drop(threads);
+
+        // The job goes with the last thread, and its end of the channel with it.
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(30)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]

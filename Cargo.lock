@@ -107,6 +107,7 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "rustix",
+ "scheduled-thread-pool",
  "sha2",
  "tempfile",
  "tokio",
