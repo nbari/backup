@@ -223,6 +223,12 @@ would otherwise go unnoticed. `verify` re-checks every destination against the
 catalog and reports any missing blob copies. It reads no secrets and does not
 update backup records or blobs.
 
+`verify` **exits with status 1 when a copy is missing**, also with `-q`, so a
+scheduled check can be relied on to say so. `verify --repair` exits with status
+1 only for what it could not put right: content that is gone from every
+destination and from the source, or a destination that could not be read or
+written.
+
 A destination holds a blob when the catalog records the copy **and** the file is
 in place as a regular file (a directory, a pipe or a device at its path is not
 one, and is not read). A file that is there without a record (left by a run that
