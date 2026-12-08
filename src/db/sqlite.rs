@@ -37,8 +37,10 @@ use x25519_dalek::PublicKey;
 /// destination's directory, where they are now under the backup's namespace.
 /// Format 7 sealed a version at a destination once the destination held its
 /// blobs, without the catalog that opens them. Format 8 (never released) had
-/// no bound on a generation and let credit go above the floor.
-const CATALOG_FORMAT: i64 = 9;
+/// no bound on a generation and let credit go above the floor, and format 9
+/// (never released either) marked a backup that `new` had not finished with
+/// a row that a reader could pass over.
+pub(crate) const CATALOG_FORMAT: i64 = 10;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any

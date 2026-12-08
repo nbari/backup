@@ -353,17 +353,21 @@ contract tests (`storage::contract`).
   link there is not an object and leads nowhere, for it may lead to another
   disk. `new` and `edit` make the namespace and write the marker in the
   directories they looked at and made, held open between the two.
-- `new` first writes and syncs a record (`<name>.creating`), then makes the
-  catalog marked unfinished (application id "bckn" instead of "bckp", in the
-  transaction that makes the schema, so that no reader, not even an earlier
-  version, takes it for a catalog), then the destinations and their markers
-  and the key cache, then saves the whole definition in one transaction. Once
-  the recovery phrase was written and flushed it switches the id, under the
-  lock, and removes the record. Every command refuses an unfinished catalog,
-  so nothing is ever stored under keys whose phrase was never surely given.
-  A `new` of the same name that finds the record removes what the one before
-  made (the record last), wherever it stopped, unless that one finished; a
-  catalog without a record is never removed.
+- `new` first publishes a record (`<name>.creating`, a fixed line, written
+  under a name of its own, synced, then hard-linked to its name, so it is
+  never seen in part), then makes the catalog marked unfinished (application
+  id "bckn" instead of "bckp", in the transaction that makes the schema: a
+  reader of this format refuses it, and an earlier one takes it for no
+  catalog), then the destinations and their markers and the key cache, then
+  saves the whole definition in one transaction. Once the recovery phrase
+  was written and flushed it switches the id, under the lock, and removes the
+  record. A `new` of the same name that finds the record removes what the one
+  before made, syncs, and removes the record, only where that one surely did
+  not finish: no catalog, an empty catalog file, or a catalog that opens as
+  unfinished. A finished catalog keeps everything but the record; one that
+  cannot be told either way (unreadable, of another format, not a file), and
+  a file under the record's name with other content, are left as they are,
+  with an error. A catalog without a record is never removed.
 - `highest` gives the highest generation among the heads or the catalogs, by
   number, and fails when a name there is not a generation (a canonical positive
   decimal up to `i64::MAX`) or a part cannot be listed.
@@ -439,7 +443,7 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   and `HeldVersions(version_id, dest_id, held_at)`. A blob is at a destination
   when its `BlobCopies` row says `uploaded` or `verified`; no row, or `pending`,
   means it is not. Removing a destination removes its rows. Since catalog
-  format 9 a destination also has its identity (`ident`, the marker's), its
+  format 10 a destination also has its identity (`ident`, the marker's), its
   credit (`acked_gen`: the last generation whose catalog is confirmed there)
   and its rollback floor (`floor_gen`, `floor_head`); `Generations` holds
   `catalog_gen`, `rekey_gen` and `copies_changed_gen`, `Versions.needs_gen`

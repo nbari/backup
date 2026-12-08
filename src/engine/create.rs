@@ -248,30 +248,13 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     let made = made_paths(&db_path, &wkey_path);
 
     // A `new` of this name that stopped left its record (no other is at
-    // work, under the lock): what it made is removed, the record last, unless
-    // it got to finish the backup.
+    // work, under the lock): what it made is removed, the record last, where
+    // it is proven not to have finished the backup.
     let record = request
         .config_dir
         .join(format!("{}.creating", request.name));
     if !is_absent(&record)? {
-        if !std::fs::symlink_metadata(&record)?.is_file() {
-            return Err(anyhow!(
-                "{} is in the way of the backup named '{}': remove it",
-                escaped_path(&record),
-                request.name
-            ));
-        }
-        let finished = std::fs::symlink_metadata(&db_path).is_ok_and(|meta| meta.is_file())
-            && matches!(SqliteCatalog::is_unfinished(&db_path), Ok(false));
-        if !finished {
-            discard(&made).map_err(|left| {
-                anyhow!(
-                    "The unfinished backup '{}' cannot be removed to make it anew: {left}",
-                    request.name
-                )
-            })?;
-        }
-        remove_record(&record)?;
+        resume_after(&record, &db_path, &made, &request.name)?;
     }
 
     // Whatever else is there under a name this backup would use (a link to a
@@ -309,7 +292,10 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
             record,
             _lock: lock,
         }),
-        Err(err) => match discard(&made).and_then(|()| remove_record(&record)) {
+        Err(err) => match discard(&made)
+            .and_then(|()| sync_parent(&record))
+            .and_then(|()| remove_record(&record))
+        {
             Ok(()) => Err(err),
             Err(left) => Err(err.context(format!("and it was not removed: {left}"))),
         },
@@ -370,15 +356,97 @@ fn is_absent(path: &Path) -> Result<bool> {
     }
 }
 
-/// Write the record of a `new` that is at work, `record`, and put it on disk
-/// with its name.
+/// What the record of a `new` holds, and nothing else: a file of another
+/// content under its name is not one, and is never removed.
+const RECORD: &[u8] = b"backup new: at work, or stopped before the backup was finished\n";
+
+/// Take up from the `new` whose record is `record`: remove what it made
+/// (`made`, with the catalog `db_path`) where it surely did not finish the
+/// backup, and then the record; only the record where it did.
+///
+/// # Errors
+/// Returns an error, and removes nothing, where `record` is not a record
+/// that a `new` wrote, or where the catalog is there and cannot be told
+/// finished or unfinished (it cannot be read, or is of another format).
+fn resume_after(record: &Path, db_path: &Path, made: &[PathBuf], name: &str) -> Result<()> {
+    if !is_record(record)? {
+        return Err(anyhow!(
+            "{} is in the way of the backup named '{name}' (it is not what `backup new` \
+             writes there): move it elsewhere",
+            escaped_path(record)
+        ));
+    }
+    let finished = match std::fs::symlink_metadata(db_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(anyhow!("Cannot look at {}: {err}", escaped_path(db_path))),
+        Ok(meta) if meta.is_file() && meta.len() == 0 => false,
+        Ok(meta) if meta.is_file() => match SqliteCatalog::is_unfinished(db_path) {
+            Ok(unfinished) => !unfinished,
+            Err(err) => {
+                return Err(err.context(format!(
+                    "A `backup new` of '{name}' stopped, and {} cannot be told finished or \
+                     not: it is left as it is",
+                    escaped_path(db_path)
+                )));
+            }
+        },
+        Ok(_) => {
+            return Err(anyhow!(
+                "A `backup new` of '{name}' stopped, and {} is not a file: it is left as it is",
+                escaped_path(db_path)
+            ));
+        }
+    };
+    if !finished {
+        discard(made).map_err(|left| {
+            anyhow!("The unfinished backup '{name}' cannot be removed to make it anew: {left}")
+        })?;
+        // What it made is gone before the record is, also after a loss of power.
+        sync_parent(record)?;
+    }
+    remove_record(record)
+}
+
+/// Whether `record` is a file with exactly what a record holds.
+fn is_record(record: &Path) -> Result<bool> {
+    use std::io::Read;
+
+    if !std::fs::symlink_metadata(record)?.is_file() {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(record)?
+        .take(u64::try_from(RECORD.len())? + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes == RECORD)
+}
+
+/// Write the record of a `new` that is at work, `record`, whole: under a name
+/// of its own first, then linked to its name, which is put on disk. A record
+/// is never seen in part.
 fn write_record(record: &Path) -> Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(record)
-        .map_err(|err| anyhow!("Cannot make {}: {err}", escaped_path(record)))?;
-    file.sync_all()?;
+    use std::io::Write;
+
+    let directory = record.parent().unwrap_or_else(|| Path::new("/"));
+    let mut name = record.file_name().unwrap_or_default().to_owned();
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let staged = directory.join(name);
+    let written = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        file.write_all(RECORD)?;
+        file.sync_all()?;
+        std::fs::hard_link(&staged, record)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&staged);
+    written.map_err(|err| anyhow!("Cannot make {}: {err:#}", escaped_path(record)))?;
     sync_parent(record)
 }
 
@@ -535,7 +603,7 @@ mod tests {
         assert!(!cfg.join("t.creating").exists());
 
         // A `new` that stopped once it had finished: its backup stays.
-        std::fs::write(cfg.join("t.creating"), b"")?;
+        std::fs::write(cfg.join("t.creating"), RECORD)?;
         let Err(err) = created(request()) else {
             return Err(anyhow!("a finished backup was made anew"));
         };
@@ -583,13 +651,13 @@ mod tests {
             files: Vec::new(),
             destinations: Vec::new(),
         };
-        std::fs::write(cfg.join("u.creating"), b"")?;
+        std::fs::write(cfg.join("u.creating"), RECORD)?;
         std::fs::write(cfg.join("u.db"), b"")?;
         created(other("u"))?;
-        std::fs::write(cfg.join("v.creating"), b"")?;
+        std::fs::write(cfg.join("v.creating"), RECORD)?;
         drop(SqliteCatalog::initialize_unfinished(&cfg.join("v.db"))?);
         created(other("v"))?;
-        std::fs::write(cfg.join("w.creating"), b"")?;
+        std::fs::write(cfg.join("w.creating"), RECORD)?;
         std::fs::write(cfg.join("w.db-wal"), b"left")?;
         std::fs::write(cfg.join("w.wkey"), b"left")?;
         created(other("w"))?;
@@ -597,6 +665,80 @@ mod tests {
             SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
             assert!(!cfg.join(format!("{name}.creating")).exists());
         }
+
+        Ok(())
+    }
+
+    /// Nothing is removed that is not surely what a `new` that stopped made:
+    /// not a catalog that cannot be told finished or not (one that cannot be
+    /// read, or of another format), and not a file in the place of the record
+    /// that a `new` never wrote, here one that is a source of the backup.
+    #[test]
+    fn what_a_new_cannot_tell_its_own_is_left_alone() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        std::fs::create_dir_all(&cfg)?;
+        std::fs::create_dir_all(&src)?;
+        let request = |name: &str, files: Vec<PathBuf>| CreateBackupRequest {
+            name: name.to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files,
+            destinations: Vec::new(),
+        };
+
+        // A finished backup whose `new` stopped before it removed its record,
+        // and whose catalog cannot be read now.
+        let made = created(request("t", Vec::new()))?;
+        std::fs::write(cfg.join("t.creating"), RECORD)?;
+        let db = cfg.join("t.db");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000))?;
+        let unreadable = std::fs::File::open(&db).is_err();
+        let result = created(request("t", Vec::new()));
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600))?;
+        if unreadable {
+            let Err(err) = result else {
+                return Err(anyhow!("a catalog that could not be read was made anew"));
+            };
+            assert!(format!("{err:#}").contains("left as it is"), "{err:#}");
+            assert!(cfg.join("t.creating").exists());
+            assert!(cfg.join("t.wkey").exists());
+        }
+        // Of another format.
+        rusqlite::Connection::open(&db)?.pragma_update(None, "user_version", 1)?;
+        let Err(err) = created(request("t", Vec::new())) else {
+            return Err(anyhow!("a catalog of another format was made anew"));
+        };
+        assert!(format!("{err:#}").contains("left as it is"), "{err:#}");
+        rusqlite::Connection::open(&db)?.pragma_update(
+            None,
+            "user_version",
+            crate::db::sqlite::CATALOG_FORMAT,
+        )?;
+        assert_eq!(
+            SqliteCatalog::open(&db)?.public_key()?.as_bytes(),
+            backup_keys(&Mnemonic::parse_in_normalized(
+                Language::English,
+                &made.recovery_phrase
+            )?)?
+            .public_key
+            .as_bytes()
+        );
+
+        // A file of the user's where the record of `u` would be, given as a
+        // source of the backup `u`.
+        let theirs = cfg.join("u.creating");
+        std::fs::write(&theirs, b"notes")?;
+        let Err(err) = created(request("u", vec![theirs.clone()])) else {
+            return Err(anyhow!(
+                "a file in the place of the record was taken for one"
+            ));
+        };
+        assert!(err.to_string().contains("in the way"), "{err:#}");
+        assert_eq!(std::fs::read(&theirs)?, b"notes");
+        assert!(!cfg.join("u.db").exists());
 
         Ok(())
     }
