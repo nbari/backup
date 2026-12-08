@@ -860,6 +860,11 @@ impl SqliteCatalog {
             "UPDATE Generations SET catalog_gen = MAX(catalog_gen, ?1)",
             params![generation],
         )?;
+        // The next catalog says where the destinations are now, as after an
+        // `edit`: every destination is owed it.
+        if rebound.moved_from.is_some() || !rebound.detached.is_empty() {
+            note_copies_changed(&tx)?;
+        }
 
         tx.commit()?;
         Ok(rebound)
