@@ -105,12 +105,11 @@ mod tests {
             return Err(anyhow!("finished without giving the phrase"));
         };
         assert!(err.to_string().contains("was not finished"), "{err:#}");
-        assert!(SqliteCatalog::is_unfinished(&cfg.join("t.db"))?);
+        assert!(!cfg.join("t.db").exists());
 
         let mut out = Vec::new();
         handle_to(new(&cfg), &mut out)?;
         assert!(String::from_utf8(out)?.contains("Your recovery phrase is"));
-        assert!(!SqliteCatalog::is_unfinished(&cfg.join("t.db"))?);
         SqliteCatalog::open(&cfg.join("t.db"))?;
 
         Ok(())

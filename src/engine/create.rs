@@ -9,7 +9,11 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use bip39::{Language, Mnemonic};
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+};
 use tracing::debug;
 
 pub struct CreateBackupRequest {
@@ -29,13 +33,13 @@ pub struct CreateBackupResult {
 }
 
 /// A backup that `new` made and has not finished: whole, with its
-/// destinations and key cache, but no command takes it for a backup until
-/// [`Created::finish`], which the caller calls once it has given the
-/// recovery phrase. It holds the backup's lock until then.
+/// destinations and key cache, but in a directory of its own (the staging
+/// directory) where no command looks for a backup, until [`Created::finish`]
+/// puts it in place, which the caller does once it has given the recovery
+/// phrase. It holds the backup's lock until then.
 pub struct Created {
     result: CreateBackupResult,
-    catalog: SqliteCatalog,
-    record: PathBuf,
+    staging: Staging,
     _lock: CatalogLock,
 }
 
@@ -46,18 +50,42 @@ impl Created {
         &self.result.recovery_phrase
     }
 
-    /// Finish the backup: from now on it is one that commands take. A `new`
-    /// that stops before leaves it unfinished, and a `new` of the same name
-    /// makes it anew.
+    /// Finish the backup: put its catalog in place, then its key cache. From
+    /// then on it is one that commands take. A `new` that stops before leaves
+    /// only its staging directory, which the next `new` of the name removes.
     ///
     /// # Errors
-    /// Returns an error if the catalog cannot be written.
+    /// Returns an error if something came to be where the catalog goes, or if
+    /// a file cannot be moved. Once the catalog is in place the backup is
+    /// one: an error after that leaves only the key cache out, which the
+    /// phrase gives again.
     pub fn finish(self) -> Result<CreateBackupResult> {
-        self.catalog.finish()?;
-        // The backup is whole now; a record that is left (this could not
-        // remove it) is removed by the next `new` of the name, which finds the
-        // backup finished.
-        let _ = remove_record(&self.record);
+        let db_path = &self.result.db_path;
+        let config_dir = db_path.parent().unwrap_or_else(|| Path::new("/"));
+        let name = &self.staging.name;
+        // Under the lock, and looked at again: nothing is replaced.
+        if !is_absent(db_path)? {
+            return Err(anyhow!("A backup with the name '{name}' already exists"));
+        }
+        std::fs::rename(self.staging.dir.join(format!("{name}.db")), db_path)
+            .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))?;
+        sync_directory(config_dir)?;
+        let wkey_path = wkey::wkey_path(config_dir, name);
+        let installed = if is_absent(&wkey_path)? {
+            std::fs::rename(wkey::wkey_path(&self.staging.dir, name), &wkey_path)
+                .map_err(|err| anyhow!("{err}"))
+                .and_then(|()| sync_directory(config_dir))
+        } else {
+            Err(anyhow!("something is there already"))
+        };
+        let _ = self.staging.remove();
+        installed.map_err(|err| {
+            anyhow!(
+                "The backup '{name}' was made, but its key cache {} could not be put in place \
+                 ({err:#}): a run asks for the recovery phrase",
+                escaped_path(&wkey_path)
+            )
+        })?;
         Ok(self.result)
     }
 }
@@ -222,10 +250,10 @@ pub(crate) fn make_destination_directories<'a>(
     Ok(made)
 }
 
-/// Create a backup definition and initialize its metadata catalog, which is
-/// unfinished until the caller has given the recovery phrase (see
-/// [`Created`]). An unfinished catalog of the same name, which a `new` that
-/// stopped left, is made anew.
+/// Create a backup definition and initialize its metadata catalog, in a
+/// staging directory until the caller has given the recovery phrase (see
+/// [`Created`]). What a `new` of the same name that stopped left in its
+/// staging directory is removed first.
 ///
 /// # Errors
 /// Returns an error if a source or destination path is relative, if another command is at work
@@ -245,78 +273,60 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
     let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
-    let made = made_paths(&db_path, &wkey_path);
 
-    // A `new` of this name that stopped left its record (no other is at
-    // work, under the lock): what it made is removed, the record last, where
-    // it is proven not to have finished the backup.
-    let record = request
-        .config_dir
-        .join(format!("{}.creating", request.name));
-    if !is_absent(&record)? {
-        resume_after(&record, &db_path, &made, &request.name)?;
-    }
+    // What a `new` of this name that stopped left is in staging directories
+    // of its own, which nothing else uses (no other is at work, under the
+    // lock): they go. What is where a backup is kept is never removed.
+    Staging::remove_left(&request.config_dir, &request.name)?;
 
-    // Whatever else is there under a name this backup would use (a link to a
-    // catalog included) is not this `new`'s: it is not taken over, and so a
-    // `new` that fails removes only what it made.
+    // Whatever is there under a name this backup would use (a link to a
+    // catalog included) is not this `new`'s: it is not taken over.
     if !is_absent(&db_path)? {
         return Err(anyhow!(
             "A backup with the name '{}' already exists",
             request.name
         ));
     }
-    for left in &made {
-        if !is_absent(left)? {
+    for left in made_paths(&db_path, &wkey_path) {
+        if !is_absent(&left)? {
             return Err(anyhow!(
                 "{} is left from a backup named '{}' that is not there any more: remove \
                  it to create the backup again",
-                escaped_path(left),
+                escaped_path(&left),
                 request.name
             ));
         }
     }
-    // On disk before anything else is made, so that whatever this `new` makes
-    // is known for its own by the next one, wherever this one stops.
-    write_record(&record)?;
 
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
-    match initialize(&db_path, request) {
-        Ok((recovery_phrase, catalog)) => Ok(Created {
+    let staging = Staging::make(&request.config_dir, &request.name)?;
+    match initialize(&staging, request) {
+        Ok(recovery_phrase) => Ok(Created {
             result: CreateBackupResult {
                 recovery_phrase,
                 db_path,
             },
-            catalog,
-            record,
+            staging,
             _lock: lock,
         }),
-        Err(err) => match discard(&made)
-            .and_then(|()| sync_parent(&record))
-            .and_then(|()| remove_record(&record))
-        {
+        Err(err) => match staging.remove() {
             Ok(()) => Err(err),
-            Err(left) => Err(err.context(format!("and it was not removed: {left}"))),
+            Err(left) => Err(err.context(format!("and it was not removed: {left:#}"))),
         },
     }
 }
 
-/// Make the catalog, the destinations and the key cache of a new backup; the
-/// recovery phrase and the catalog, unfinished.
-///
-/// The catalog is made first, marked unfinished in the transaction that makes
-/// it, and its whole definition is saved in one transaction at the end: a
-/// `new` that is stopped at any point leaves a catalog that no command but
-/// `new` takes for a backup, and no `run` stores anything under keys whose
-/// phrase was never given.
-fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<(String, SqliteCatalog)> {
+/// Make the catalog, the destinations and the key cache of a new backup in
+/// `staging`; the recovery phrase. The catalog is left as one file, closed.
+fn initialize(staging: &Staging, request: CreateBackupRequest) -> Result<String> {
     let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
     let keys = backup_keys(&mnemonic)?;
 
     debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
 
-    let catalog = SqliteCatalog::initialize_unfinished(db_path)?;
+    let db_path = staging.dir.join(format!("{}.db", request.name));
+    let catalog = SqliteCatalog::initialize(&db_path)?;
     let namespace = Namespace::of(&keys.public_key);
     let made = make_destination_directories(&request.destinations, &[], &namespace)?;
     let idents = destination::enroll(made, &keys.catalog_key, &[])?;
@@ -325,7 +335,7 @@ fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<(String, S
     // key are cached in {name}.wkey so cron runs stay unattended; the phrase
     // gives them again.
     wkey::write_keys(
-        &request.config_dir,
+        &staging.dir,
         &request.name,
         &keys.public_key,
         &keys.naming_key,
@@ -340,8 +350,115 @@ fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<(String, S
         &request.destinations,
         &idents,
     )?;
+    drop(catalog);
+    SqliteCatalog::fold_into_file(&db_path)?;
 
-    Ok((mnemonic.to_string(), catalog))
+    Ok(mnemonic.to_string())
+}
+
+/// Where a `new` makes a backup until it is finished: a directory of its own
+/// in the configuration directory, `.new-` and 16 hex digits, that names the
+/// backup in its file `backup`. No command looks for a backup there.
+struct Staging {
+    dir: PathBuf,
+    name: String,
+}
+
+/// The beginning of the name of a staging directory.
+const STAGING_PREFIX: &str = ".new-";
+
+impl Staging {
+    /// Make a staging directory for the backup `name` in `config_dir`, with
+    /// the file that names the backup in it, on disk.
+    fn make(config_dir: &Path, name: &str) -> Result<Self> {
+        let dir = config_dir.join(format!("{STAGING_PREFIX}{:016x}", rand::random::<u64>()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|err| anyhow!("Cannot make {}: {err}", escaped_path(&dir)))?;
+        let staging = Self {
+            dir,
+            name: name.to_string(),
+        };
+        let named = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(staging.dir.join("backup"))?;
+            file.write_all(name.as_bytes())?;
+            file.sync_all()?;
+            sync_directory(&staging.dir)?;
+            sync_directory(config_dir)
+        })();
+        if let Err(err) = named {
+            let _ = staging.remove();
+            return Err(err.context(format!("Cannot make {}", escaped_path(&staging.dir))));
+        }
+        Ok(staging)
+    }
+
+    /// Remove the staging directories of the backup `name` in `config_dir`
+    /// that a `new` left: directories (not links) with a staging name whose
+    /// file `backup` names it.
+    fn remove_left(config_dir: &Path, name: &str) -> Result<()> {
+        let entries = match std::fs::read_dir(config_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(anyhow!("Cannot list {}: {err}", escaped_path(config_dir)));
+            }
+        };
+        for entry in entries {
+            let entry = entry?;
+            let is_staging = entry
+                .file_name()
+                .to_str()
+                .and_then(|file_name| file_name.strip_prefix(STAGING_PREFIX))
+                .is_some_and(|digits| {
+                    digits.len() == 16 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            if !is_staging || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            if std::fs::read(dir.join("backup")).is_ok_and(|named| named == name.as_bytes()) {
+                Self {
+                    dir,
+                    name: name.to_string(),
+                }
+                .remove()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove what a `new` makes in the staging directory, then the directory.
+    /// A directory that holds anything else is left.
+    fn remove(&self) -> Result<()> {
+        let db_path = self.dir.join(format!("{}.db", self.name));
+        let wkey_path = wkey::wkey_path(&self.dir, &self.name);
+        wkey::remove_leftover(&self.dir, &self.name)?;
+        for path in made_paths(&db_path, &wkey_path)
+            .iter()
+            .chain([&self.dir.join("backup")])
+        {
+            match std::fs::remove_file(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(anyhow!("Cannot remove {}: {err}", escaped_path(path)));
+                }
+                _ => {}
+            }
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+        Ok(())
+    }
+}
+
+/// Put the entries of `directory` on disk.
+fn sync_directory(directory: &Path) -> Result<()> {
+    std::fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|err| anyhow!("Cannot sync {}: {err}", escaped_path(directory)))
 }
 
 /// Whether nothing at all is at `path`, not even a link.
@@ -354,118 +471,6 @@ fn is_absent(path: &Path) -> Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(err) => Err(anyhow!("Cannot look at {}: {err}", escaped_path(path))),
     }
-}
-
-/// What the record of a `new` holds, and nothing else: a file of another
-/// content under its name is not one, and is never removed.
-const RECORD: &[u8] = b"backup new: at work, or stopped before the backup was finished\n";
-
-/// Take up from the `new` whose record is `record`: remove what it made
-/// (`made`, with the catalog `db_path`) where it surely did not finish the
-/// backup, and then the record; only the record where it did.
-///
-/// # Errors
-/// Returns an error, and removes nothing, where `record` is not a record
-/// that a `new` wrote, or where the catalog is there and cannot be told
-/// finished or unfinished (it cannot be read, or is of another format).
-fn resume_after(record: &Path, db_path: &Path, made: &[PathBuf], name: &str) -> Result<()> {
-    if !is_record(record)? {
-        return Err(anyhow!(
-            "{} is in the way of the backup named '{name}' (it is not what `backup new` \
-             writes there): move it elsewhere",
-            escaped_path(record)
-        ));
-    }
-    let finished = match std::fs::symlink_metadata(db_path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(anyhow!("Cannot look at {}: {err}", escaped_path(db_path))),
-        Ok(meta) if meta.is_file() && meta.len() == 0 => false,
-        Ok(meta) if meta.is_file() => match SqliteCatalog::is_unfinished(db_path) {
-            Ok(unfinished) => !unfinished,
-            Err(err) => {
-                return Err(err.context(format!(
-                    "A `backup new` of '{name}' stopped, and {} cannot be told finished or \
-                     not: it is left as it is",
-                    escaped_path(db_path)
-                )));
-            }
-        },
-        Ok(_) => {
-            return Err(anyhow!(
-                "A `backup new` of '{name}' stopped, and {} is not a file: it is left as it is",
-                escaped_path(db_path)
-            ));
-        }
-    };
-    if !finished {
-        discard(made).map_err(|left| {
-            anyhow!("The unfinished backup '{name}' cannot be removed to make it anew: {left}")
-        })?;
-        // What it made is gone before the record is, also after a loss of power.
-        sync_parent(record)?;
-    }
-    remove_record(record)
-}
-
-/// Whether `record` is a file with exactly what a record holds.
-fn is_record(record: &Path) -> Result<bool> {
-    use std::io::Read;
-
-    if !std::fs::symlink_metadata(record)?.is_file() {
-        return Ok(false);
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(record)?
-        .take(u64::try_from(RECORD.len())? + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes == RECORD)
-}
-
-/// Write the record of a `new` that is at work, `record`, whole: under a name
-/// of its own first, then linked to its name, which is put on disk. A record
-/// is never seen in part.
-fn write_record(record: &Path) -> Result<()> {
-    use std::io::Write;
-
-    let directory = record.parent().unwrap_or_else(|| Path::new("/"));
-    let mut name = record.file_name().unwrap_or_default().to_owned();
-    name.push(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let staged = directory.join(name);
-    let written = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
-        file.write_all(RECORD)?;
-        file.sync_all()?;
-        std::fs::hard_link(&staged, record)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(&staged);
-    written.map_err(|err| anyhow!("Cannot make {}: {err:#}", escaped_path(record)))?;
-    sync_parent(record)
-}
-
-/// Remove the record of a `new`, and put that on disk.
-fn remove_record(record: &Path) -> Result<()> {
-    match std::fs::remove_file(record) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            return Err(anyhow!("Cannot remove {}: {err}", escaped_path(record)));
-        }
-        _ => {}
-    }
-    sync_parent(record)
-}
-
-fn sync_parent(path: &Path) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-    std::fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|err| anyhow!("Cannot sync {}: {err}", escaped_path(parent)))
 }
 
 /// What a `new` makes: the catalog, its journal files and the key cache.
@@ -483,19 +488,6 @@ fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
         journal("-shm"),
         wkey_path.to_path_buf(),
     ]
-}
-
-/// Remove what a `new` that failed made (see [`made_paths`]).
-fn discard(made: &[PathBuf]) -> Result<()> {
-    for path in made {
-        match std::fs::remove_file(path) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                return Err(anyhow!("{}: {err}", escaped_path(path)));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Collapse a set of directories to non-overlapping parents (drops any directory
@@ -517,15 +509,22 @@ pub(crate) fn get_unique_dir_parents(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// The entries of `dir`, by name, sorted.
+    fn entries(dir: &Path) -> Result<Vec<String>> {
+        let mut names = std::fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
     /// A backup that `new` made and did not finish (it stopped before the
-    /// phrase was surely given) is no backup to any command: it is not opened,
-    /// to read or to write, nor run. A `new` of the same name makes it anew,
-    /// wherever the one before stopped: the record it wrote first says what
-    /// is its own. A finished backup is never made anew, nor a catalog that
-    /// no record says is a `new`'s.
+    /// phrase was surely given) is nowhere a command looks for one: not run,
+    /// not opened. A `new` of the same name removes what it left and makes
+    /// the backup anew; only the phrase of the `new` that finished applies.
     #[tokio::test]
-    async fn an_unfinished_backup_is_made_anew() -> Result<()> {
-        use crate::engine::run::{RunBackupRequest, run};
+    async fn a_backup_is_there_only_once_it_is_finished() -> Result<()> {
+        use crate::engine::run::{IgnoreRules, RunBackupRequest, run};
 
         let tmp = crate::engine::testing::TempRoot::new()?;
         let (cfg, src, dest) = (
@@ -547,28 +546,19 @@ mod tests {
 
         let stopped = create(request())?;
         let first = stopped.recovery_phrase().to_string();
+        let staged = entries(&cfg)?;
+        assert!(
+            !db_path.exists() && !cfg.join("t.wkey").exists(),
+            "{staged:?}"
+        );
+        // A `new` that stops: what it made stays in its staging directory.
         drop(stopped);
-        for opened in [
-            SqliteCatalog::open(&db_path).map(|_| ()),
-            SqliteCatalog::open_to_read(&db_path).map(|_| ()),
-            crate::db::sqlite::get_public_key(&db_path).map(|_| ()),
-        ] {
-            let err = opened
-                .err()
-                .ok_or_else(|| anyhow!("an unfinished backup was opened"))?;
-            assert!(err.to_string().contains("was not finished"), "{err:#}");
-        }
-        // Not even with the keys of its phrase, which was never given.
-        let Err(err) = wkey::unlock(&cfg, "t", || Ok(zeroize::Zeroizing::new(first.clone())))
-        else {
-            return Err(anyhow!("the keys of an unfinished backup were given"));
-        };
-        assert!(err.to_string().contains("was not finished"), "{err:#}");
+        assert!(SqliteCatalog::open(&db_path).is_err());
         let keys = backup_keys(&Mnemonic::parse_in_normalized(Language::English, &first)?)?;
-        let Err(err) = run(RunBackupRequest {
+        let ran = run(RunBackupRequest {
             name: "t".to_string(),
             config_dir: cfg.clone(),
-            ignore_rules: crate::engine::run::IgnoreRules::backupignore_only(),
+            ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -576,169 +566,73 @@ mod tests {
             naming_key: std::sync::Arc::new(keys.naming_key),
             catalog_key: std::sync::Arc::new(keys.catalog_key),
         })
-        .await
-        else {
-            return Err(anyhow!("an unfinished backup was run"));
-        };
-        assert!(err.to_string().contains("was not finished"), "{err:#}");
-        assert!(
-            std::fs::read_dir(crate::engine::testing::namespace_dir(&dest)?)?
-                .filter_map(Result::ok)
-                .all(|entry| [".tmp", "destination"]
-                    .contains(&&*entry.file_name().to_string_lossy()))
-        );
-
-        // The mark is one that an earlier version of the program does not
-        // take for a catalog at all.
-        let id = |db: &Path| -> Result<i64> {
-            Ok(rusqlite::Connection::open(db)?
-                .query_row("PRAGMA application_id", [], |row| row.get(0))?)
-        };
-        assert_ne!(id(&db_path)?, 0x6263_6B70);
+        .await;
+        assert!(ran.is_err());
 
         let made = created(request())?;
         assert_ne!(made.recovery_phrase, first);
         SqliteCatalog::open(&db_path)?;
-        assert_eq!(id(&db_path)?, 0x6263_6B70);
-        assert!(!cfg.join("t.creating").exists());
+        assert_eq!(entries(&cfg)?, ["t.db", "t.lock", "t.wkey"]);
 
-        // A `new` that stopped once it had finished: its backup stays.
-        std::fs::write(cfg.join("t.creating"), RECORD)?;
+        // A finished backup is never made anew.
         let Err(err) = created(request()) else {
             return Err(anyhow!("a finished backup was made anew"));
         };
         assert!(err.to_string().contains("already exists"), "{err:#}");
-        assert!(!cfg.join("t.creating").exists());
-        assert_eq!(
-            SqliteCatalog::open(&db_path)?.public_key()?.as_bytes(),
-            backup_keys(&Mnemonic::parse_in_normalized(
-                Language::English,
-                &made.recovery_phrase
-            )?)?
-            .public_key
-            .as_bytes()
-        );
-
-        // Without a record, an unfinished catalog is not taken for one that a
-        // `new` left: it is left as it is.
-        drop(SqliteCatalog::initialize_unfinished(&cfg.join("x.db"))?);
-        let Err(err) = created(CreateBackupRequest {
-            name: "x".to_string(),
-            destinations: Vec::new(),
-            ..request()
-        }) else {
-            return Err(anyhow!("a catalog without a record was made anew"));
-        };
-        assert!(err.to_string().contains("already exists"), "{err:#}");
-        assert!(SqliteCatalog::is_unfinished(&cfg.join("x.db"))?);
 
         Ok(())
     }
 
-    /// What a `new` that stopped leaves is made anew by the next one,
-    /// wherever it stopped: an empty catalog file, a catalog made and nothing
-    /// more, or what was left when the removal of all it made was stopped.
+    /// A `new` removes only staging directories that a `new` of its name
+    /// left, and in them only what a `new` makes there: never what is where a
+    /// backup is kept, nor another backup's staging, nor what else is there.
     #[test]
-    fn a_new_that_stopped_is_made_anew_wherever_it_stopped() -> Result<()> {
+    fn a_new_removes_only_what_a_new_of_its_name_left() -> Result<()> {
         let tmp = crate::engine::testing::TempRoot::new()?;
-        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        std::fs::create_dir_all(&cfg)?;
-        std::fs::create_dir_all(&src)?;
-        let other = |name: &str| CreateBackupRequest {
+        let cfg = tmp.path().to_path_buf();
+        let request = |name: &str| CreateBackupRequest {
             name: name.to_string(),
             config_dir: cfg.clone(),
-            directories: vec![src.clone()],
+            directories: Vec::new(),
             files: Vec::new(),
             destinations: Vec::new(),
         };
-        std::fs::write(cfg.join("u.creating"), RECORD)?;
-        std::fs::write(cfg.join("u.db"), b"")?;
-        created(other("u"))?;
-        std::fs::write(cfg.join("v.creating"), RECORD)?;
-        drop(SqliteCatalog::initialize_unfinished(&cfg.join("v.db"))?);
-        created(other("v"))?;
-        std::fs::write(cfg.join("w.creating"), RECORD)?;
-        std::fs::write(cfg.join("w.db-wal"), b"left")?;
-        std::fs::write(cfg.join("w.wkey"), b"left")?;
-        created(other("w"))?;
-        for name in ["u", "v", "w"] {
-            SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
-            assert!(!cfg.join(format!("{name}.creating")).exists());
-        }
-
-        Ok(())
-    }
-
-    /// Nothing is removed that is not surely what a `new` that stopped made:
-    /// not a catalog that cannot be told finished or not (one that cannot be
-    /// read, or of another format), and not a file in the place of the record
-    /// that a `new` never wrote, here one that is a source of the backup.
-    #[test]
-    fn what_a_new_cannot_tell_its_own_is_left_alone() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = crate::engine::testing::TempRoot::new()?;
-        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        std::fs::create_dir_all(&cfg)?;
-        std::fs::create_dir_all(&src)?;
-        let request = |name: &str, files: Vec<PathBuf>| CreateBackupRequest {
-            name: name.to_string(),
-            config_dir: cfg.clone(),
-            directories: vec![src.clone()],
-            files,
-            destinations: Vec::new(),
+        // Stopped `new`s of `t` and of `u`; the one of `t` with a file of the
+        // user's in it.
+        drop(create(request("t"))?);
+        drop(create(request("u"))?);
+        let staging_of = |name: &str| -> Result<Vec<PathBuf>> {
+            Ok(entries(&cfg)?
+                .into_iter()
+                .filter(|entry| entry.starts_with(".new-"))
+                .map(|entry| cfg.join(entry))
+                .filter(|dir| {
+                    std::fs::read(dir.join("backup")).is_ok_and(|named| named == name.as_bytes())
+                })
+                .collect())
         };
+        let [of_t] = staging_of("t")?
+            .try_into()
+            .map_err(|_| anyhow!("one staging of t"))?;
+        std::fs::write(of_t.join("notes"), b"mine")?;
+        // A directory named like a staging one that names no backup.
+        let other = cfg.join(".new-0123456789abcdef");
+        std::fs::create_dir(&other)?;
+        std::fs::write(other.join("notes"), b"mine")?;
 
-        // A finished backup whose `new` stopped before it removed its record,
-        // and whose catalog cannot be read now.
-        let made = created(request("t", Vec::new()))?;
-        std::fs::write(cfg.join("t.creating"), RECORD)?;
-        let db = cfg.join("t.db");
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000))?;
-        let unreadable = std::fs::File::open(&db).is_err();
-        let result = created(request("t", Vec::new()));
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600))?;
-        if unreadable {
-            let Err(err) = result else {
-                return Err(anyhow!("a catalog that could not be read was made anew"));
-            };
-            assert!(format!("{err:#}").contains("left as it is"), "{err:#}");
-            assert!(cfg.join("t.creating").exists());
-            assert!(cfg.join("t.wkey").exists());
-        }
-        // Of another format.
-        rusqlite::Connection::open(&db)?.pragma_update(None, "user_version", 1)?;
-        let Err(err) = created(request("t", Vec::new())) else {
-            return Err(anyhow!("a catalog of another format was made anew"));
-        };
-        assert!(format!("{err:#}").contains("left as it is"), "{err:#}");
-        rusqlite::Connection::open(&db)?.pragma_update(
-            None,
-            "user_version",
-            crate::db::sqlite::CATALOG_FORMAT,
-        )?;
-        assert_eq!(
-            SqliteCatalog::open(&db)?.public_key()?.as_bytes(),
-            backup_keys(&Mnemonic::parse_in_normalized(
-                Language::English,
-                &made.recovery_phrase
-            )?)?
-            .public_key
-            .as_bytes()
-        );
+        created(request("t"))?;
+        assert_eq!(entries(&of_t)?, ["notes"]);
+        assert_eq!(staging_of("u")?.len(), 1);
+        assert_eq!(entries(&other)?, ["notes"]);
 
-        // A file of the user's where the record of `u` would be, given as a
-        // source of the backup `u`.
-        let theirs = cfg.join("u.creating");
-        std::fs::write(&theirs, b"notes")?;
-        let Err(err) = created(request("u", vec![theirs.clone()])) else {
-            return Err(anyhow!(
-                "a file in the place of the record was taken for one"
-            ));
+        // Files where a backup is kept, without its catalog, are left as
+        // they are.
+        std::fs::write(cfg.join("v.wkey"), b"left")?;
+        let Err(err) = created(request("v")) else {
+            return Err(anyhow!("a key cache in the way was taken over"));
         };
-        assert!(err.to_string().contains("in the way"), "{err:#}");
-        assert_eq!(std::fs::read(&theirs)?, b"notes");
-        assert!(!cfg.join("u.db").exists());
+        assert!(err.to_string().contains("is left from a backup"), "{err:#}");
+        assert_eq!(std::fs::read(cfg.join("v.wkey"))?, b"left");
 
         Ok(())
     }
@@ -772,8 +666,8 @@ mod tests {
         Ok(())
     }
 
-    /// A `new` that fails after it made the catalog removes it, so it can be
-    /// tried again.
+    /// A `new` that fails after it made the catalog removes what it made, so
+    /// it can be tried again.
     #[test]
     fn a_new_that_fails_can_be_tried_again() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
@@ -784,12 +678,17 @@ mod tests {
             files: Vec::new(),
             destinations: Vec::new(),
         };
-        // The cache cannot be written while a directory is where its new file
-        // goes.
-        let blocking = temp_dir.path().join(".demo.tmp.wkey");
-        std::fs::create_dir(&blocking)?;
-        assert!(create(request()).is_err());
-        std::fs::remove_dir(&blocking)?;
+        // A destination cannot be made below a file.
+        let blocking = temp_dir.path().join("file");
+        std::fs::write(&blocking, b"")?;
+        assert!(
+            create(CreateBackupRequest {
+                destinations: vec![blocking.join("dest").to_string_lossy().into_owned()],
+                ..request()
+            })
+            .is_err()
+        );
+        std::fs::remove_file(&blocking)?;
         let names = || -> Result<Vec<std::ffi::OsString>> {
             let mut names = std::fs::read_dir(temp_dir.path())?
                 .map(|entry| entry.map(|entry| entry.file_name()))
@@ -820,7 +719,7 @@ mod tests {
             std::fs::remove_file(&path)?;
         }
 
-        create(request())?;
+        created(request())?;
         assert!(temp_dir.path().join("demo.db").exists());
         Ok(())
     }
@@ -865,7 +764,7 @@ mod tests {
         assert!(!wkey::wkey_path(temp_dir.path(), "demo").exists());
 
         drop(lock);
-        create(request())?;
+        created(request())?;
         assert!(temp_dir.path().join("demo.db").exists());
 
         Ok(())

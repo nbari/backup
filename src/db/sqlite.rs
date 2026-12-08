@@ -38,8 +38,7 @@ use x25519_dalek::PublicKey;
 /// Format 7 sealed a version at a destination once the destination held its
 /// blobs, without the catalog that opens them. Format 8 (never released) had
 /// no bound on a generation and let credit go above the floor, and format 9
-/// (never released either) marked a backup that `new` had not finished with
-/// a row that a reader could pass over.
+/// (never released either) could hold a backup that `new` had not finished.
 pub(crate) const CATALOG_FORMAT: i64 = 10;
 
 /// The highest generation a catalog allocates. A threshold one above it
@@ -51,12 +50,6 @@ pub const GENERATION_MAX: i64 = 1 << 62;
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.
 const APPLICATION_ID: i64 = 0x6263_6B70;
-
-/// What marks the catalog of a backup that `new` has not finished ("bckn"):
-/// a reader that does not know it takes the database for no catalog at all,
-/// so not even an older version of the program stores anything under keys
-/// whose phrase was never given.
-const UNFINISHED_ID: i64 = 0x6263_6B6E;
 
 /// How a database is opened to look at it without changing it.
 const READ_ONLY: OpenFlags =
@@ -199,51 +192,6 @@ impl SqliteCatalog {
     pub fn initialize(db_path: &Path) -> Result<Self> {
         create_metadata_schema(db_path)?;
         Self::open(db_path)
-    }
-
-    /// Initialize the catalog of a backup that `new` makes: marked unfinished
-    /// (its application id) in the transaction that makes it, so that no
-    /// command takes it for a backup (see [`check_catalog_format`]) until
-    /// [`Self::finish`].
-    ///
-    /// # Errors
-    /// Returns an error if something is at `db_path` already, or the database
-    /// cannot be initialized.
-    pub fn initialize_unfinished(db_path: &Path) -> Result<Self> {
-        let db_path = &catalog_file(db_path)?;
-        create_schema(db_path, true)?;
-        Ok(Self {
-            db_path: db_path.clone(),
-            pool: create_connection_pool(db_path)?,
-        })
-    }
-
-    /// Mark the catalog finished: the backup is one from now on. Called by
-    /// `new` once the recovery phrase was given.
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be written.
-    pub fn finish(&self) -> Result<()> {
-        self.pool
-            .get()?
-            .pragma_update(None, "application_id", APPLICATION_ID)?;
-        Ok(())
-    }
-
-    /// Whether the catalog at `db_path` is one that `new` made and did not
-    /// finish (it stopped before the recovery phrase was given).
-    ///
-    /// # Errors
-    /// Returns an error if it is not a catalog in this format, or cannot be
-    /// read.
-    pub fn is_unfinished(db_path: &Path) -> Result<bool> {
-        let db_path = &catalog_file(db_path)?;
-        let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
-        match check_catalog_format(&conn) {
-            Ok(()) => Ok(false),
-            Err(err) if err.downcast_ref::<Unfinished>().is_some() => Ok(true),
-            Err(err) => Err(err),
-        }
     }
 
     /// Open an existing metadata catalog database.
@@ -751,6 +699,36 @@ impl SqliteCatalog {
             ours: ours.map(digest_of).transpose()?,
             catalog: catalog.map(digest_of).transpose()?,
         })
+    }
+
+    /// Fold the write-ahead log of the catalog at `db_path`, which nothing has
+    /// open, into the file and leave the log: the file is then the whole
+    /// catalog, to be moved as it is.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog is open elsewhere, or cannot be written.
+    pub fn fold_into_file(db_path: &Path) -> Result<()> {
+        let db_path = &catalog_file(db_path)?;
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        drop(conn);
+        let beside = |suffix: &str| {
+            let mut path = db_path.as_os_str().to_owned();
+            path.push(suffix);
+            PathBuf::from(path)
+        };
+        if !mode.eq_ignore_ascii_case("delete")
+            || beside("-wal").exists()
+            || beside("-shm").exists()
+            || beside("-journal").exists()
+        {
+            return Err(anyhow!(
+                "The catalog {} could not be made one file (it is open elsewhere)",
+                escaped_path(db_path)
+            ));
+        }
+        Ok(())
     }
 
     /// Raise the floor of the destination `dest_id` to the head `generation`,
@@ -1280,20 +1258,11 @@ const DESTINATION_SCHEMA: &str = "
 /// Returns an error if the database cannot be opened, already holds something
 /// else than a catalog in the current format, or a schema statement fails.
 pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
-    create_schema(&catalog_file(db_path)?, false)
-}
-
-/// [`create_metadata_schema`]; `unfinished` marks the catalog as one that
-/// `new` has not finished, in the same transaction. Only a database with
-/// nothing in it is made unfinished: anything else is an error then.
-fn create_schema(db_path: &Path, unfinished: bool) -> Result<()> {
+    let db_path = &catalog_file(db_path)?;
     // A file with something in it is only looked at: it must already be a
     // catalog in this format, and a writable connection would change it (it
     // checkpoints a write-ahead log, for one).
     if std::fs::metadata(db_path).is_ok_and(|metadata| metadata.len() > 0) {
-        if unfinished {
-            return Err(anyhow!("{} is there already", escaped_path(db_path)));
-        }
         let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
         return check_catalog_format(&conn);
     }
@@ -1304,9 +1273,6 @@ fn create_schema(db_path: &Path, unfinished: bool) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let objects: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))?;
     if objects != 0 || format_number(&tx)? != 0 || application_id(&tx)? != 0 {
-        if unfinished {
-            return Err(anyhow!("{} is there already", escaped_path(db_path)));
-        }
         return check_catalog_format(&tx);
     }
 
@@ -1381,15 +1347,7 @@ fn create_schema(db_path: &Path, unfinished: bool) -> Result<()> {
             ON FileNames(path_id, name, first_version, last_version);",
     )?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
-    tx.pragma_update(
-        None,
-        "application_id",
-        if unfinished {
-            UNFINISHED_ID
-        } else {
-            APPLICATION_ID
-        },
-    )?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     tx.commit()?;
 
@@ -1421,40 +1379,17 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
-/// The catalog of a backup that `new` did not finish: it stopped before it
-/// was done (before the recovery phrase was surely given), so nothing may be
-/// stored under its keys.
-#[derive(Debug)]
-pub struct Unfinished;
-
-impl std::fmt::Display for Unfinished {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "This backup was not finished: `backup new` stopped before it was done, and a \
-             recovery phrase it may have shown does not apply. Run `backup new` with the same \
-             name again to make it anew: only the phrase that it shows then applies",
-        )
-    }
-}
-
-impl std::error::Error for Unfinished {}
-
 /// Refuse a database that is not a catalog in the format this version supports:
-/// it must carry the catalog mark and this format number, and be finished.
+/// it must carry the catalog mark and this format number.
 ///
 /// # Errors
 /// Returns an error that says what the database is instead; it is not modified.
 fn check_catalog_format(conn: &Connection) -> Result<()> {
     let format = format_number(conn)?;
 
-    let id = application_id(conn)?;
-    if id == APPLICATION_ID || id == UNFINISHED_ID {
+    if application_id(conn)? == APPLICATION_ID {
         if format == CATALOG_FORMAT {
-            return if id == UNFINISHED_ID {
-                Err(Unfinished.into())
-            } else {
-                Ok(())
-            };
+            return Ok(());
         }
         return Err(anyhow!(
             "Catalog format {format} is not supported by this version of backup, which \
