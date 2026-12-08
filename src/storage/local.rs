@@ -585,19 +585,21 @@ impl BlobStore for LocalStore {
             let root = store.open_root_to_write(durability)?;
             let fd = store.make_directory(&root, &components, durability)?;
             let created = if exists_at(&fd, &name, &directory.join(&name))? {
-                confirm(&fd, &directory, &name, &blob, durability).and_then(|identity| {
-                    // Found again from the root, which is held: a directory
-                    // put in place of one that leads to it is not taken for it.
-                    let again = store.find_directory(root.try_clone()?, &components)?;
-                    still_named(again.as_ref(), &name, &directory.join(&name), identity)
-                })
+                confirm(&fd, &directory, &name, &blob, durability)
             } else {
                 store
                     .make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)
                     .and_then(|tmp| {
                         create_by_link(&tmp, &fd, (&directory, &name), &blob, durability)
                     })
-            };
+            }
+            .and_then(|fingerprint| {
+                // Found again from the root, which is held: a directory put
+                // in place of one that leads to it is not taken for it, nor
+                // a file that changed since it was last looked at.
+                let again = store.find_directory(root.try_clone()?, &components)?;
+                still_named(again.as_ref(), &name, &directory.join(&name), fingerprint)
+            });
             created.map_err(|err| match err.downcast::<Taken>() {
                 Ok(Taken) => AlreadyThere { key }.into(),
                 Err(err) => err,
@@ -826,11 +828,10 @@ fn create_by_link(
     (path, name): (&Path, &str),
     blob: &Spooled,
     durability: Durability,
-) -> Result<()> {
+) -> Result<Fingerprint> {
     let object = path.join(name);
     let (tmp, mut file) = temporary_file(tmp_directory, path, name)?;
     let written = blob.write_to(&mut file).and_then(|()| file.sync_all());
-    drop(file);
     if let Err(err) = written {
         let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
         return Err(anyhow!("cannot write {}: {err}", object.display()));
@@ -852,9 +853,12 @@ fn create_by_link(
     let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
 
     match linked {
-        Ok(()) => sync_directory_fd(directory, path, durability).map(|_| ()),
-        Err(Errno::EXIST) => confirm(directory, path, name, blob, durability)
-            .and_then(|identity| still_named(Some(directory), name, &object, identity)),
+        Ok(()) => {
+            sync_directory_fd(directory, path, durability)?;
+            // Taken once it has its name: what the name is to lead to.
+            Ok(fingerprint(&rustix::fs::fstat(&file)?))
+        }
+        Err(Errno::EXIST) => confirm(directory, path, name, blob, durability),
         Err(err) => Err(anyhow!("cannot create {}: {err}", object.display())),
     }
 }
@@ -921,9 +925,12 @@ fn regular_file_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool>
 /// Take the object `name` in `directory` (at `path`) as `blob` if it has
 /// exactly its bytes, once it and its name are on disk; [`Taken`] if it has
 /// other bytes or is not a file.
-/// What tells a file that is compared from one that changed meanwhile: its
-/// identity, size and times.
-fn unchanged(stat: &rustix::fs::Stat) -> [i128; 7] {
+/// What tells a file that was looked at from one that changed meanwhile, or
+/// another one: its device, file number, size and times (not the time it was
+/// read at).
+type Fingerprint = [i128; 7];
+
+fn fingerprint(stat: &rustix::fs::Stat) -> Fingerprint {
     // The types of these differ from one system to the other; every one of
     // them fits.
     [
@@ -938,43 +945,36 @@ fn unchanged(stat: &rustix::fs::Stat) -> [i128; 7] {
 }
 
 /// Whether the name `name` in `directory` (found again; at `path`) still
-/// leads to the file `identity` (device and file number).
+/// leads to the file that was created or confirmed there, as it was then.
 fn still_named(
     directory: Option<&OwnedFd>,
     name: &str,
     path: &Path,
-    identity: (i128, i128),
+    expected: Fingerprint,
 ) -> Result<()> {
     let replaced = || anyhow!("{} was replaced while it was compared", path.display());
     let Some(directory) = directory else {
         return Err(replaced());
     };
     match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(named) => {
-            let [dev, ino, ..] = unchanged(&named);
-            if (dev, ino) == identity {
-                Ok(())
-            } else {
-                Err(replaced())
-            }
-        }
-        Err(Errno::NOENT) => Err(replaced()),
+        Ok(named) if fingerprint(&named) == expected => Ok(()),
+        Ok(_) | Err(Errno::NOENT) => Err(replaced()),
         Err(err) => Err(anyhow!("cannot look at {}: {err}", path.display())),
     }
 }
 
 /// Take the object that is at `name` in `directory` (at `path`) for `blob`
 /// when it has exactly its bytes: it and its directory are synced again.
-/// Gives the identity of the file (device and file number), for the caller
-/// to check that the name still leads to it. Another object is [`Taken`]; one
-/// that changed while it was compared is an error, which says nothing of it.
+/// Gives the fingerprint of the file, for the caller to check that the name
+/// still leads to it as it was. Another object is [`Taken`]; one that changed
+/// while it was compared is an error, which says nothing of it either way.
 fn confirm(
     directory: &OwnedFd,
     path: &Path,
     name: &str,
     blob: &Spooled,
     durability: Durability,
-) -> Result<(i128, i128)> {
+) -> Result<Fingerprint> {
     let object = path.join(name);
     // A link is not the object, whatever it leads to.
     let fd = match openat(
@@ -987,7 +987,7 @@ fn confirm(
         Err(_) if !regular_file_at(directory, name, &object)? => return Err(Taken.into()),
         Err(err) => return Err(anyhow!("cannot read {}: {err}", object.display())),
     };
-    let opened = unchanged(&rustix::fs::fstat(&fd)?);
+    let opened = fingerprint(&rustix::fs::fstat(&fd)?);
     let file = std::fs::File::from(fd);
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() != blob.digest().len {
@@ -1001,22 +1001,23 @@ fn confirm(
         .map_err(|err| anyhow!("cannot read {}: {err}", object.display()))?;
     let Compared { mut file, differs } = compared;
     let mut past = [0_u8; 1];
-    if differs || file.read(&mut past)? != 0 {
+    let other = differs || file.read(&mut past)? != 0;
+    // A file written to while it was compared is neither taken nor said to
+    // be another object: what it is was not seen.
+    let changed = || anyhow!("{} changed while it was compared", object.display());
+    if fingerprint(&rustix::fs::fstat(&file)?) != opened {
+        return Err(changed());
+    }
+    if other {
         return Err(Taken.into());
     }
     file.sync_all()
         .map_err(|err| anyhow!("cannot sync {}: {err}", object.display()))?;
     sync_directory_fd(directory, path, durability)?;
-    // What was compared is what was synced: a file written to meanwhile is
-    // not taken (nor said to be another object, which it was not seen to be).
-    if unchanged(&rustix::fs::fstat(&file)?) != opened {
-        return Err(anyhow!(
-            "{} changed while it was compared",
-            object.display()
-        ));
+    if fingerprint(&rustix::fs::fstat(&file)?) != opened {
+        return Err(changed());
     }
-    let [dev, ino, ..] = opened;
-    Ok((dev, ino))
+    Ok(opened)
 }
 
 /// Compares what is written to it with what `file` holds from where it is on.
