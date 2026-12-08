@@ -80,7 +80,7 @@
 //! backup's lock like `run` does; a check alone only reads and needs no lock.
 
 use crate::{
-    db::sqlite::{ContentToCheck, CopyState, SqliteCatalog},
+    db::sqlite::{ContentToCheck, CopyState, Destination, SqliteCatalog},
     engine::{
         destination,
         lock::CatalogLock,
@@ -319,7 +319,10 @@ pub async fn verify_to(
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
     let scratch = scratch_for(repair, temp_dir.unwrap_or(&config_dir))?;
-    let stores = usable_stores(&catalog, lock.as_ref())?;
+    // Read once: the destinations a check looks at are those it compares
+    // with the destinations at its end.
+    let configured = catalog.destinations()?;
+    let stores = usable_stores(&catalog, &configured, lock.as_ref())?;
     let (stores, refused) = admit_for(repair, keys.as_ref(), &catalog, stores).await?;
     let recorder = lock
         .as_ref()
@@ -383,7 +386,9 @@ pub async fn verify_to(
             scratch: &scratch,
         });
     // What the catalog was when a check began to go through the contents.
-    let began = (!repair).then(|| Began::of(&catalog)).transpose()?;
+    let began = (!repair)
+        .then(|| Began::of(&catalog, &configured))
+        .transpose()?;
     let failure = check_contents(
         &catalog,
         depth,
@@ -838,7 +843,7 @@ async fn published_last<'a>(
                 .to_string(),
         );
     }
-    let now = Began::of(catalog)?;
+    let now = Began::of(catalog, &catalog.destinations()?)?;
     if let Some(latest) = now.latest
         && began.latest != Some(latest)
     {
@@ -874,14 +879,14 @@ struct Began {
 }
 
 impl Began {
-    fn of(catalog: &SqliteCatalog) -> Result<Self> {
+    /// The catalog as it is now, with the destinations `configured` in it.
+    fn of(catalog: &SqliteCatalog, configured: &[Destination]) -> Result<Self> {
         Ok(Self {
             latest: catalog.latest_version()?,
             losses: catalog.losses()?,
-            destinations: catalog
-                .destinations()?
-                .into_iter()
-                .map(|dest| (dest.id, dest.target, dest.ident))
+            destinations: configured
+                .iter()
+                .map(|dest| (dest.id, dest.target.clone(), dest.ident))
                 .collect(),
         })
     }
@@ -1015,10 +1020,14 @@ async fn reconcile_stores(
     reconcile(recorder, &places, scratch).await
 }
 
-fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Result<Vec<Dest>> {
+fn usable_stores(
+    catalog: &SqliteCatalog,
+    configured: &[Destination],
+    lock: Option<&Arc<CatalogLock>>,
+) -> Result<Vec<Dest>> {
     let mut stores = Vec::new();
     let namespace = Namespace::of(&catalog.public_key()?);
-    for destination in catalog.destinations()? {
+    for destination in configured {
         let Some(store) = Store::open(destination.kind, &destination.target, &namespace) else {
             tracing::warn!(
                 "S3 destination not yet supported, skipping: {}",
@@ -1028,7 +1037,7 @@ fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Re
         };
         stores.push(Dest {
             id: destination.id,
-            name: destination.target,
+            name: destination.target.clone(),
             store: match lock {
                 Some(lock) => store.holding(lock.clone()),
                 None => store,
@@ -3794,13 +3803,13 @@ mod tests {
     async fn a_version_completed_during_a_check_is_not_vouched_for() -> Result<()> {
         let fx = setup(1).await?;
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, None)?;
+        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let latest = catalog.latest_version()?;
         let told = |latest: Option<i64>| {
             let (catalog, stores) = (&catalog, &stores);
             async move {
                 let mut report = VerifyReport::of(1, 0);
-                let mut began = Began::of(catalog)?;
+                let mut began = Began::of(catalog, &catalog.destinations()?)?;
                 began.latest = latest;
                 published_last(
                     catalog,
@@ -3824,7 +3833,7 @@ mod tests {
         // A copy that a repair records lost while the check goes on takes the
         // version off what the destination holds: the check does not vouch
         // for it either.
-        let began = Began::of(&catalog)?;
+        let began = Began::of(&catalog, &catalog.destinations()?)?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let dest_id = stores
             .first()
@@ -3849,11 +3858,14 @@ mod tests {
             report.troubles
         );
 
-        // A destination added while the check goes on was not looked at.
-        let began = Began::of(&catalog)?;
+        // A destination added while the check goes on was not looked at, also
+        // one added after the destinations to look at were read and before
+        // the contents were gone through.
+        let configured = catalog.destinations()?;
         let other = fx.dests.first().ok_or_else(|| anyhow!("no destination"))?;
         let added = other.with_file_name("added");
         crate::engine::testing::set_destinations(&fx.cfg, "t", &[other, &added])?;
+        let began = Began::of(&catalog, &configured)?;
         let mut report = VerifyReport::of(1, 0);
         published_last(
             &catalog,
@@ -3902,7 +3914,7 @@ mod tests {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, None)?;
+        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let (page, _) = catalog.contents_page(i64::MIN, 10, None)?;
         let now = page
             .into_iter()
@@ -3939,7 +3951,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         fx.store(0)?.remove(&id).await?;
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, None)?;
+        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let holders: Vec<i64> = stores.iter().map(|dest| dest.id).collect();
 
         // The check of this one content, as a repair runs it.
@@ -3996,7 +4008,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         fx.store(0)?.remove(&id).await?;
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, None)?;
+        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let first = stores.first().ok_or_else(|| anyhow!("no destination"))?;
         let uploaded = state("uploaded", true, false);
         let blob_id = BlobId::new(id.as_str())?;
@@ -4082,7 +4094,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let blob = Spooled::of(fx.store(0)?.get(&id).await?);
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, None)?;
+        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let recorder = Recorder::new(catalog.clone(), Arc::new(fx.lock()?));
         let repair = Repair {
             catalog: &catalog,
