@@ -5229,8 +5229,9 @@ mod tests {
         tx.commit()?;
         let rows: i64 = conn.query_row("SELECT COUNT(*) FROM FileNames", [], |row| row.get(0))?;
 
+        // Each listing takes its connection when it runs and gives it back,
+        // as `view` does: with a pool of one, nothing waits for another.
         drop(conn);
-        let conn = catalog.pool.get()?;
         let time = |list: &dyn Fn() -> Result<usize>| -> Result<std::time::Duration> {
             let started = Instant::now();
             assert_eq!(list()?, usize::try_from(FILES)?);
@@ -5242,7 +5243,13 @@ mod tests {
         let (mut active, mut spanned) = (Vec::new(), Vec::new());
         for round in 0..6 {
             let new = || Ok(catalog.view_entries(VERSIONS, None)?.len());
-            let old = || Ok(view_listing(&conn, NamesOf::At(VERSIONS), None)?.len());
+            let old = || {
+                let conn = catalog.pool.get()?;
+                let tx = conn.unchecked_transaction()?;
+                let listed = view_listing(&tx, NamesOf::At(VERSIONS), None)?.len();
+                tx.finish()?;
+                Ok(listed)
+            };
             if round % 2 == 0 {
                 active.push(time(&new)?);
                 spanned.push(time(&old)?);

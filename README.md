@@ -551,11 +551,14 @@ What is in the way stays, unless you say otherwise:
   has a link to it, and a link that leads to one of them is not replaced. They
   are recognized by what they are, so also through a link or under another
   spelling of their name; what is not there (a destination whose disk is not
-  mounted) is known by its path alone, as it is written. The files SQLite makes
-  next to the catalog (`-wal`, `-shm`, `-journal`) are kept free in its
-  directory under any spelling that differs only in case, whether they are
-  there or not, since a volume that ignores case takes those for one name: a
-  restored file with such a name is reported, not written. Two things are not recognized: a part of
+  mounted) is known by its path alone, as it is written. The names of the files
+  SQLite makes next to the catalog (`-wal`, `-shm`, `-journal`) are kept free
+  in its directory, whether the files are there or not, under any spelling that
+  a volume may take for the same name: one that differs in case, in Unicode
+  normalization (`é` composed or as `e` and an accent), or by characters a
+  volume does not see (such as a zero-width joiner), as APFS, HFS+ and a
+  casefolded ext4 may. A restored file or directory with such a name is
+  reported, not written. Two things are not recognized: a part of
   such a directory that is mounted a second time somewhere else, and what a
   link *inside* a destination leads to. Do not restore over those.
 - Two files whose names are the same to the filesystem restored into (`A` and
@@ -672,8 +675,9 @@ valid UTF-8 and each control character, such as a line break, is written as
 `\xNN`, and a literal backslash as `\\`: every name takes one line and no two
 names look the same.
 
-`view` and `restore` take a path of the backup back as it was printed: what
-`view` listed or a message showed can be copied and given as it is.
+`view` and `restore` take a path of the backup back as it was printed: a path
+that a message or the `Path:` line of `view` showed, or one put together from
+the names `view` lists, can be given as it is.
 
 ```bash
 backup view mybackup                                   # lists /data/caf\xE9.txt
@@ -684,12 +688,14 @@ backup restore mybackup '/data/a\\b' --into /tmp/restored    # a name with a bac
 A path is looked up as it is typed first, so one typed with a single backslash
 of a name (`/data/a\b`) still finds it. When nothing is there as typed, it is
 read as a listing spells it (`\xNN` a byte, `\\` a backslash), and a malformed
-escape there (`\x4`, a backslash at the end) is an error that says what is
-wrong. When both readings find something (a name with the characters `\xE9`
-in it, and one with that byte), nothing is chosen: both are shown, as a listing
-spells them, and the one meant is given that way, or by its file id. Typing the
-raw bytes, for example `$'/data/caf\xe9'` in bash or zsh, works too, and is the
-way to give such a path to `-d`, `-f`, `--rm-dir` or `--rm-file`.
+escape there (`\x4`, a backslash at the end, `\x2F`, which is never a name's)
+is an error that says what is wrong. When both readings find something (a name
+with the characters `\xE9` in it, and one with that byte), nothing is chosen:
+both are shown, as a listing spells them. The first is then given as it is
+listed (its backslash doubled), the second by its raw bytes, or, for a file, by
+its id. Typing the raw bytes, for example `$'/data/caf\xe9'` in bash or zsh,
+always works, and is the way to give such a path to `-d`, `-f`, `--rm-dir` or
+`--rm-file`.
 Destinations (`-t`) are text: the path of a local destination has to be valid
 UTF-8.
 

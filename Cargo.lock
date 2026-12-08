@@ -113,6 +113,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "x25519-dalek",
  "zeroize",
  "zstd",

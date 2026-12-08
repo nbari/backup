@@ -59,6 +59,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use unicode_normalization::UnicodeNormalization;
 
 /// What a new file is asked to be: read and written by its owner (0600). The
 /// modes of the files that were backed up are not on record, and a backup can
@@ -192,7 +193,7 @@ impl Output {
             }
         }
 
-        let root = open_root(root, &identities)
+        let root = open_root(root, &identities, &kept_free)
             .map_err(|err| anyhow!("Cannot restore into {}: {err}", escaped_path(root)))?;
         let mut nonce = [0; 16];
         rand::rng().fill_bytes(&mut nonce);
@@ -238,6 +239,8 @@ impl Output {
         let mut so_far = PathBuf::new();
         for parent in parents {
             so_far.push(parent);
+            may_have_name(&self.kept_free, &directory, parent)
+                .map_err(|err| anyhow!("{}: {err}", escaped_path(&so_far)))?;
             directory = open_directory(&directory, parent)
                 .map_err(|err| anyhow!("{}: {err}", escaped_path(&so_far)))?;
             if !self.kept_out.is_empty() && self.kept_out.contains(&inode_of(&fstat(&directory)?)) {
@@ -248,7 +251,7 @@ impl Output {
             }
         }
 
-        self.may_have_name(&directory, name)?;
+        may_have_name(&self.kept_free, &directory, name)?;
 
         // What has the name now is what would be found when the file is put
         // in place: told before its content is fetched for nothing. (The step
@@ -451,25 +454,6 @@ impl Output {
         Ok(outcome)
     }
 
-    /// Whether a file may have `name` in `directory`: not a name kept free
-    /// there, under any spelling that differs from it only in case.
-    fn may_have_name(&self, directory: &OwnedFd, name: &OsStr) -> Result<()> {
-        if self.kept_free.is_empty() {
-            return Ok(());
-        }
-        let here = inode_of(&fstat(directory)?);
-        let taken = self
-            .kept_free
-            .iter()
-            .any(|(there, kept)| *there == here && same_but_for_case(kept, name));
-        if taken {
-            return Err(anyhow!(
-                "its name is, but for case, one the catalog of the backup needs next to it"
-            ));
-        }
-        Ok(())
-    }
-
     /// Whether a file may be put where `in_place` is, with or without
     /// replacing it.
     fn may_take_the_place_of(&self, in_place: &rustix::fs::Stat, files: &Files) -> Result<()> {
@@ -645,20 +629,82 @@ enum Published {
     Taken,
 }
 
-/// Whether `a` and `b` are one name but for case, as a volume that does not
-/// tell case apart may take them: byte for byte, or as text with every letter
-/// in one case (both ways: some letters have one form in one case only, as
-/// the Kelvin sign and the long s).
-fn same_but_for_case(a: &OsStr, b: &OsStr) -> bool {
+/// Whether `a` and `b` may be one name to a volume that does not tell some
+/// names apart: byte for byte, or, as text, once each is taken as such a
+/// volume may take it (see [`as_one_name`]). It errs on the side of "one".
+fn may_be_one_name(a: &OsStr, b: &OsStr) -> bool {
     if a == b {
         return true;
     }
     match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => {
-            a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase()
-        }
+        (Some(a), Some(b)) => as_one_name(a) == as_one_name(b),
         _ => false,
     }
+}
+
+/// `name` as a volume that ignores case, Unicode normalization, or
+/// characters that are not seen (APFS, HFS+, a casefolded ext4) may take
+/// it: decomposed (NFD), without the default ignorable code points, and with
+/// every letter in one case, both ways and twice, for the letters that have a
+/// form in one case only (the Kelvin sign, the long s, the sharp s), then
+/// decomposed again. Letter by letter: a final sigma is a sigma.
+fn as_one_name(name: &str) -> String {
+    let folded: String = name
+        .nfd()
+        .filter(|character| !is_default_ignorable(*character))
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect();
+    folded.nfd().collect()
+}
+
+/// Whether `character` is a default ignorable code point of Unicode
+/// (`Default_Ignorable_Code_Point`): one a volume may skip in a name.
+fn is_default_ignorable(character: char) -> bool {
+    const IGNORABLE: [(u32, u32); 17] = [
+        (0x00AD, 0x00AD),
+        (0x034F, 0x034F),
+        (0x061C, 0x061C),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1_BCA0, 0x1_BCA3),
+        (0x1_D173, 0x1_D17A),
+        (0xE_0000, 0xE_0FFF),
+    ];
+    let code = u32::from(character);
+    IGNORABLE
+        .iter()
+        .any(|(first, last)| (*first..=*last).contains(&code))
+}
+
+/// Whether a file or a directory may have `name` in `directory`: not one of
+/// `kept_free` (a directory, by what it is, and a name there), under any
+/// spelling a volume may take for it (see [`may_be_one_name`]).
+fn may_have_name(kept_free: &[(Inode, OsString)], directory: &OwnedFd, name: &OsStr) -> Result<()> {
+    if kept_free.is_empty() {
+        return Ok(());
+    }
+    let here = inode_of(&fstat(directory)?);
+    let taken = kept_free
+        .iter()
+        .any(|(there, kept)| *there == here && may_be_one_name(kept, name));
+    if taken {
+        return Err(anyhow!(
+            "its name may be, to the volume, one the catalog of the backup needs next to it"
+        ));
+    }
+    Ok(())
 }
 
 fn inode_of(stat: &rustix::fs::Stat) -> Inode {
@@ -668,7 +714,11 @@ fn inode_of(stat: &rustix::fs::Stat) -> Inode {
 /// Open the directory `root`, and make the directories of its path that are
 /// missing. The part of the path that exists is taken as the system resolves
 /// it, links and all; what is made is made below that, one directory at a time.
-fn open_root(root: &Path, kept_out: &HashSet<Inode>) -> Result<OwnedFd> {
+fn open_root(
+    root: &Path,
+    kept_out: &HashSet<Inode>,
+    kept_free: &[(Inode, OsString)],
+) -> Result<OwnedFd> {
     let path = std::path::absolute(root)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
 
@@ -694,7 +744,8 @@ fn open_root(root: &Path, kept_out: &HashSet<Inode>) -> Result<OwnedFd> {
         return Err(anyhow!("it {BELONGS_TO_THE_BACKUP}"));
     }
     for name in missing.iter().rev() {
-        directory = open_directory(&directory, name)
+        directory = may_have_name(kept_free, &directory, name)
+            .and_then(|()| open_directory(&directory, name))
             .map_err(|err| anyhow!("{}: {err}", escaped_path(Path::new(name))))?;
     }
 
@@ -1367,23 +1418,76 @@ mod tests {
 
     /// What is to be kept out of has to be known: one that cannot be looked at
     /// stops the restore, where one that is not there does not.
-    /// One name but for case, as a volume that does not tell case apart
-    /// takes it, in either direction of every letter; bytes that are not
-    /// text only as they are.
+    /// One name to a volume that ignores case, normalization or characters
+    /// it does not see, in either direction of every letter; bytes that are
+    /// not text only as they are.
     #[test]
-    fn names_are_compared_but_for_case() {
-        let same = |a: &str, b: &str| same_but_for_case(OsStr::new(a), OsStr::new(b));
+    fn names_are_compared_as_a_volume_may_take_them() {
+        let same = |a: &str, b: &str| may_be_one_name(OsStr::new(a), OsStr::new(b));
         assert!(same("t.db-wal", "t.db-wal"));
         assert!(same("t.db-wal", "T.DB-WAL"));
         assert!(same("t.db-journal", "t.db-Journal"));
-        // The Kelvin sign is a K, and the long s an s, but for case.
+        // The Kelvin sign is a K, the long s an s, the sharp s two.
         assert!(same("k.db-wal", "\u{212A}.db-wal"));
         assert!(same("t.db-shm", "t.db-\u{17F}hm"));
+        assert!(same("stra\u{DF}e.db-wal", "STRASSE.db-wal"));
+        assert!(same("stra\u{1E9E}e.db-wal", "strasse.db-wal"));
+        // A final sigma is a sigma.
+        assert!(same("\u{3C3}\u{3C2}.db-wal", "\u{3A3}\u{3A3}.db-wal"));
+        // Characters a volume does not see.
+        assert!(same("t.db-wal", "t.db-wal\u{200C}"));
+        assert!(same("t.db-wal", "\u{FEFF}t.db\u{AD}-wal"));
+        // Composed and decomposed, in any case.
+        assert!(same("caf\u{E9}.db-wal", "cafe\u{301}.db-wal"));
+        assert!(same("caf\u{E9}.db-wal", "CAFE\u{301}.DB-WAL"));
+        assert!(same("\u{212B}.db-wal", "\u{E5}.db-wal"));
         assert!(!same("t.db-wal", "t.db-wa1"));
         assert!(!same("t.db-wal", "t.db-wal "));
+        assert!(!same("caf\u{E9}.db-wal", "cafe.db-wal"));
         let raw = |bytes: &[u8]| OsStr::from_bytes(bytes).to_os_string();
-        assert!(same_but_for_case(&raw(b"a\xff"), &raw(b"a\xff")));
-        assert!(!same_but_for_case(&raw(b"A\xff"), &raw(b"a\xff")));
+        assert!(may_be_one_name(&raw(b"a\xff"), &raw(b"a\xff")));
+        assert!(!may_be_one_name(&raw(b"A\xff"), &raw(b"a\xff")));
+    }
+
+    /// A name kept free is not given to a directory either: not to one a
+    /// restored file is below, nor to one on the way to the directory to
+    /// restore into.
+    #[test]
+    fn a_name_kept_free_is_given_to_no_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalogs = dir.path().join("catalogs");
+        std::fs::create_dir(&catalogs)?;
+        let options = || OutputOptions {
+            overwrite: false,
+            kept_out: Vec::new(),
+            kept_free: vec![catalogs.join("t.db-journal")],
+        };
+        let output = Output::open(dir.path(), options())?;
+        let Err(err) = output.write(&names(&["catalogs", "T.DB-Journal", "inner"]), b"a") else {
+            return Err(anyhow!("a directory took a name kept free"));
+        };
+        assert!(
+            err.to_string().contains("the catalog of the backup needs"),
+            "{err:#}"
+        );
+        let Err(err) = Output::open(
+            &catalogs.join("t.db-JOURNAL\u{200C}").join("out"),
+            options(),
+        ) else {
+            return Err(anyhow!(
+                "the directory to restore into took a name kept free"
+            ));
+        };
+        assert!(
+            format!("{err:#}").contains("the catalog of the backup needs"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_dir(&catalogs)?.count(), 0);
+        // Elsewhere, the name is free.
+        let elsewhere = dir.path().join("t.db-journal").join("out");
+        Output::open(&elsewhere, options())?;
+        assert!(elsewhere.is_dir());
+        Ok(())
     }
 
     /// A name kept free is not given to a restored file in its directory,

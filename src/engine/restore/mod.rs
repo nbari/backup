@@ -1205,8 +1205,22 @@ mod tests {
         assert!(told.contains("Two entries answer"), "{told}");
         assert!(told.contains(&escaped_path(&typed)), "{told}");
         assert!(told.contains(&escaped_path(&fx.src.join("xA"))), "{told}");
-        // Each one, as it is listed.
+        assert!(told.contains("raw bytes"), "{told}");
+        // The first as it is listed, the second by its bytes.
         assert_eq!(selected(&printed(&typed))?, vec![bytes(&typed)]);
+        let spelled = fx.src.join("xA");
+        assert_eq!(selected(spelled.as_os_str())?, vec![bytes(&spelled)]);
+
+        // An escaped `/` is no `/`: it does not reach below a directory.
+        let Err(err) = select(
+            &fx.cfg,
+            "t",
+            Some(fx.src.join("d\\xFF\\x2Fline").as_os_str()),
+            None,
+        ) else {
+            return Err(anyhow!("an escaped slash selected something"));
+        };
+        assert!(err.to_string().contains("is a `/`"), "{err:#}");
 
         // A malformed escape that names nothing as typed says what is wrong.
         let Err(err) = select(&fx.cfg, "t", Some(fx.src.join("caf\\x4").as_os_str()), None) else {

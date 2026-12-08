@@ -63,11 +63,12 @@ pub fn escaped_path(path: &Path) -> String {
 /// The path that [`escaped_path`] spells as `text`, if `text` has a backslash
 /// (without one, it is spelled as it is): `\\` is a backslash and `\xNN` the
 /// byte of the hex digits `NN`, in either case. Every spelling that
-/// [`escaped_path`] gives comes back to the path it was made from.
+/// [`escaped_path`] gives comes back to the path it was made from; `\x2F`,
+/// which it never gives, is not taken for a `/` that would end a name.
 ///
 /// # Errors
 /// Returns what is wrong with an escape: a backslash at the end, `\x` without
-/// two hex digits, or a backslash before anything else.
+/// two hex digits, `\x2F`, or a backslash before anything else.
 pub fn unescaped_path(text: &OsStr) -> Result<Option<PathBuf>, String> {
     let bytes = text.as_bytes();
     if !bytes.contains(&b'\\') {
@@ -97,6 +98,13 @@ pub fn unescaped_path(text: &OsStr) -> Result<Option<PathBuf>, String> {
                         at + 1
                     ));
                 };
+                if value == b'/' {
+                    return Err(format!(
+                        "the escape at character {} is a `/`, which a listing never \
+                         escapes: a name has none",
+                        at + 1
+                    ));
+                }
                 out.push(value);
             }
             Some((_, other)) => {
@@ -178,6 +186,8 @@ mod tests {
             ("/a\\x4", "two hex digits"),
             ("/a\\xZZ", "two hex digits"),
             ("/a\\x", "two hex digits"),
+            ("/a\\x2Fb", "is a `/`"),
+            ("/a\\x2fb", "is a `/`"),
             ("/a\\", "ends with a backslash"),
             ("/a\\b", "followed by `b`"),
         ] {

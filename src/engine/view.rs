@@ -110,8 +110,9 @@ pub fn path_named(typed: &Path, has: impl Fn(&Path) -> Result<bool>) -> Result<P
         (true, true) => Err(anyhow!(
             "Two entries answer to the path given: {}, whose name has the characters as \
              they were typed, and {}, which they spell as a listing does. Nothing was \
-             chosen: give the one meant as it is listed here (where a backslash of a name \
-             is doubled), or its file id",
+             chosen. Give the first as it is listed here (a backslash of its name \
+             doubled); give the second by its raw bytes, as $'…' in bash or zsh, or, for \
+             a file, by its id",
             escaped_path(typed),
             escaped_path(&spelled)
         )),
