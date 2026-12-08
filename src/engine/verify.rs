@@ -59,7 +59,9 @@
 //! a run completed meanwhile is the latest one by then. A check during which
 //! a version was completed cannot tell whether that version is whole, nor
 //! one during which a repair recorded a copy lost (`losses` in the catalog)
-//! whether it found that copy in place: it fails, saying so.
+//! whether it found that copy in place, nor one during which a destination
+//! was added, removed or replaced anything of that destination: it fails,
+//! saying so.
 //!
 //! The content that every destination is to hold is that of the versions, old
 //! ones included. Content that is on record and that no version has (a run
@@ -807,9 +809,9 @@ const PUBLISHED_TRIES: usize = 3;
 /// looks again; when the credits keep changing, it cannot tell, and says so.
 /// And what the check found of the contents is of the catalog as it `began`:
 /// a version that a run completed after that may have content the check did
-/// not get to, and a copy that a repair recorded lost meanwhile (so that a
-/// version is not held where it was) may be one the check found in place.
-/// Nothing it says stands for those, and it says so.
+/// not get to, a copy that a repair recorded lost meanwhile may be one the
+/// check found in place, and a destination added or replaced meanwhile was
+/// not looked at. Nothing it says stands for those, and it says so.
 async fn published_last<'a>(
     catalog: &SqliteCatalog,
     (admitted, looked_at): (&[Dest], impl Iterator<Item = &'a Dest> + Clone),
@@ -845,6 +847,11 @@ async fn published_last<'a>(
              again once no run is going on"
         ));
     }
+    if now.destinations != began.destinations {
+        report
+            .troubles
+            .push("the destinations were changed while the check went on: check again".to_string());
+    }
     if now.losses != began.losses {
         report.troubles.push(
             "a copy on record was recorded lost while the check went on: check again once no \
@@ -862,6 +869,8 @@ struct Began {
     latest: Option<i64>,
     /// How many copies that counted were recorded lost by then.
     losses: i64,
+    /// The destinations, each with the identity it was enrolled with.
+    destinations: Vec<(i64, String, Option<[u8; 16]>)>,
 }
 
 impl Began {
@@ -869,6 +878,11 @@ impl Began {
         Ok(Self {
             latest: catalog.latest_version()?,
             losses: catalog.losses()?,
+            destinations: catalog
+                .destinations()?
+                .into_iter()
+                .map(|dest| (dest.id, dest.target, dest.ident))
+                .collect(),
         })
     }
 }
@@ -3831,6 +3845,29 @@ mod tests {
                 .troubles
                 .iter()
                 .any(|said| said.contains("was recorded lost while the check went on")),
+            "{:?}",
+            report.troubles
+        );
+
+        // A destination added while the check goes on was not looked at.
+        let began = Began::of(&catalog)?;
+        let other = fx.dests.first().ok_or_else(|| anyhow!("no destination"))?;
+        let added = other.with_file_name("added");
+        crate::engine::testing::set_destinations(&fx.cfg, "t", &[other, &added])?;
+        let mut report = VerifyReport::of(1, 0);
+        published_last(
+            &catalog,
+            (&stores, stores.iter()),
+            Depth::Size,
+            &began,
+            &mut report,
+        )
+        .await?;
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|said| said.contains("destinations were changed")),
             "{:?}",
             report.troubles
         );
