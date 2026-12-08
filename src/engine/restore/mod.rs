@@ -944,6 +944,26 @@ mod tests {
 
     impl Fixture {
         /// Write a file below the source.
+        /// A spelling of `name` that the volume of the source keeps apart from
+        /// it, and that another volume may take for it: another case, or,
+        /// where this one does not tell case apart, a character it does not
+        /// see as well.
+        fn name_kept_apart_from(&self, name: &str) -> Result<String> {
+            let probe = self.tmp.path().join("probe");
+            fs::create_dir_all(&probe)?;
+            fs::write(probe.join(name), b"")?;
+            let candidates = [
+                name.to_uppercase(),
+                format!("{}\u{200C}", name.to_uppercase()),
+                format!("{name}\u{200C}"),
+            ];
+            let apart = candidates
+                .into_iter()
+                .find(|candidate| !probe.join(candidate).exists());
+            fs::remove_dir_all(&probe)?;
+            apart.ok_or_else(|| anyhow!("this volume takes every spelling of {name} for it"))
+        }
+
         fn put(&self, name: &str, content: &[u8]) -> Result<()> {
             let path = self.src.join(name);
             if let Some(parent) = path.parent() {
@@ -2292,15 +2312,17 @@ mod tests {
 
     /// A catalog that the configuration reaches through a link is kept as it
     /// is, where it really is, with what SQLite keeps next to it: a file that
-    /// was once there does not take its place, nor one whose name is the name
-    /// of one of them but for case (one name on a volume that does not tell
-    /// case apart).
+    /// was once there does not take its place, nor one whose name another
+    /// volume may take for the name of one of them (here, one this volume
+    /// keeps apart: another case where it tells case apart, a character it
+    /// does not see where it does not).
     #[tokio::test]
     async fn a_catalog_behind_a_link_is_not_replaced() -> Result<()> {
         let fx = backup(1)?;
+        let alike = fx.name_kept_apart_from("t.db-journal")?;
         fx.put("catalogs/t.db", b"a file, once")?;
         fx.put("catalogs/t.db-wal", b"another, once")?;
-        fx.put("catalogs/T.DB-Journal", b"a journal, once")?;
+        fx.put(&format!("catalogs/{alike}"), b"a journal, once")?;
         fx.put("plain.txt", b"plain")?;
         fx.run().await?;
 
@@ -2322,7 +2344,8 @@ mod tests {
         }
         std::os::unix::fs::symlink(&moved, fx.cfg.join("t.db"))?;
         fs::remove_file(fx.src.join("plain.txt"))?;
-        fs::write(fx.src.join("catalogs/T.DB-Journal"), b"as it is now")?;
+        let journal = fx.src.join("catalogs").join(&alike);
+        fs::write(&journal, b"as it is now")?;
         let catalog = fs::metadata(&moved)?.ino();
 
         // To the original paths, replacing what is there.
@@ -2335,7 +2358,6 @@ mod tests {
             .map(|(path, _)| path.as_path())
             .collect();
         failed.sort();
-        let journal = fx.src.join("catalogs/T.DB-Journal");
         let log = fx.src.join("catalogs/t.db-wal");
         let mut expected = vec![journal.as_path(), moved.as_path(), log.as_path()];
         expected.sort();
