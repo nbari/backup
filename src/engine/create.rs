@@ -605,7 +605,12 @@ mod tests {
         let made = created(request())?;
         assert_ne!(made.recovery_phrase, first);
         SqliteCatalog::open(&db_path)?;
-        assert_eq!(entries(&cfg)?, ["t.db", "t.lock", "t.wkey"]);
+        // But for what SQLite keeps beside the catalog that was just opened.
+        let kept: Vec<String> = entries(&cfg)?
+            .into_iter()
+            .filter(|entry| !entry.starts_with("t.db-"))
+            .collect();
+        assert_eq!(kept, ["t.db", "t.lock", "t.wkey"]);
 
         // A finished backup is never made anew.
         let Err(err) = created(request()) else {

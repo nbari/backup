@@ -703,32 +703,42 @@ impl SqliteCatalog {
 
     /// Fold the write-ahead log of the catalog at `db_path`, which nothing has
     /// open, into the file and leave the log: the file is then the whole
-    /// catalog, to be moved as it is.
+    /// catalog, to be moved as it is. A pool that was dropped can close its
+    /// last connection a moment later (on a thread of its own): this waits for
+    /// that, up to a limit.
     ///
     /// # Errors
-    /// Returns an error if the catalog is open elsewhere, or cannot be written.
+    /// Returns an error if the catalog stays open elsewhere, or cannot be
+    /// written.
     pub fn fold_into_file(db_path: &Path) -> Result<()> {
         let db_path = &catalog_file(db_path)?;
-        let conn = Connection::open(db_path)?;
-        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
-        let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
-        drop(conn);
         let beside = |suffix: &str| {
             let mut path = db_path.as_os_str().to_owned();
             path.push(suffix);
             PathBuf::from(path)
         };
-        if !mode.eq_ignore_ascii_case("delete")
-            || beside("-wal").exists()
-            || beside("-shm").exists()
-            || beside("-journal").exists()
-        {
-            return Err(anyhow!(
-                "The catalog {} could not be made one file (it is open elsewhere)",
-                escaped_path(db_path)
-            ));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let conn = Connection::open(db_path)?;
+            conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
+            let mode: String =
+                conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+            drop(conn);
+            let folded = mode.eq_ignore_ascii_case("delete")
+                && ["-wal", "-shm", "-journal"]
+                    .iter()
+                    .all(|suffix| !beside(suffix).exists());
+            if folded {
+                return Ok(());
+            }
+            if std::time::Instant::now() > until {
+                return Err(anyhow!(
+                    "The catalog {} could not be made one file (it is open elsewhere)",
+                    escaped_path(db_path)
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Ok(())
     }
 
     /// Raise the floor of the destination `dest_id` to the head `generation`,
