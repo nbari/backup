@@ -619,6 +619,39 @@ impl SqliteCatalog {
         }
     }
 
+    /// The completed versions that the destinations `at` do not hold, each
+    /// with the destination: as the catalog is at one time.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn unheld_versions(&self, at: &[i64]) -> Result<BTreeSet<(i64, i64)>> {
+        let mut conn = self.pool.get()?;
+        // Deferred: a read, also of a catalog opened only to be read.
+        let conn = conn.transaction()?;
+        let mut unheld = BTreeSet::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT Versions.version_id
+                 FROM Versions
+                 WHERE Versions.completed_at IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM HeldVersions
+                       WHERE HeldVersions.version_id = Versions.version_id
+                         AND HeldVersions.dest_id = ?1
+                   )",
+            )?;
+            for &dest_id in at {
+                let mut rows = stmt.query(params![dest_id])?;
+                while let Some(row) = rows.next()? {
+                    unheld.insert((row.get(0)?, dest_id));
+                }
+            }
+        }
+        conn.finish()?;
+        Ok(unheld)
+    }
+
     /// For every content id the catalog knows, the destinations that are
     /// recorded as holding its blob. Content that was never stored anywhere is
     /// listed with no destination: its key is recorded, a blob under it is not.

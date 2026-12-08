@@ -57,8 +57,9 @@
 //! checked, as they are credited then, and whether the latest version can be
 //! recovered from there alone is told as the catalog is then: a version that
 //! a run completed meanwhile is the latest one by then. A check during which
-//! a version was completed cannot tell whether that version is whole, and
-//! fails, saying so.
+//! a version was completed cannot tell whether that version is whole, nor
+//! one during which a repair recorded lost a copy that a version held at a
+//! destination needs: it fails, saying so.
 //!
 //! The content that every destination is to hold is that of the versions, old
 //! ones included. Content that is on record and that no version has (a run
@@ -324,14 +325,7 @@ pub async fn verify_to(
     // The published catalogs of the destinations that were refused for what
     // they hold (their marker is their own) are looked at all the same: a
     // head or a catalog that is gone there is no credit of theirs any more.
-    let mut identified = Vec::new();
-    let refused: Vec<String> = refused
-        .into_iter()
-        .map(|refusal| {
-            identified.extend(refusal.identified);
-            refusal.why
-        })
-        .collect();
+    let (refused, identified) = Refusal::split(refused);
     // A repair looks at them first, so that it publishes again where one is
     // lost; nothing else writes meanwhile. A check looks at them last, with
     // the catalog as it is then (see the module doc).
@@ -386,8 +380,10 @@ pub async fn verify_to(
             naming_key: &keys.naming_key,
             scratch: &scratch,
         });
-    // What was backed up last when a check begins to go through the contents.
-    let latest = catalog.latest_version()?;
+    // What the catalog was when a check began to go through the contents.
+    let began = (!repair)
+        .then(|| Began::of(&catalog, &stores))
+        .transpose()?;
     let failure = check_contents(
         &catalog,
         depth,
@@ -397,7 +393,7 @@ pub async fn verify_to(
         &mut unresolved,
     )
     .await?;
-    if !repair {
+    if let Some(began) = &began {
         // What a check tells is lacking: the published catalogs as they are
         // credited once it has gone through the contents, and the latest
         // version by then. A repair tells what it could not put right.
@@ -405,7 +401,7 @@ pub async fn verify_to(
             &catalog,
             (&stores, stores.iter().chain(&identified)),
             depth,
-            latest,
+            began,
             &mut report,
         )
         .await?;
@@ -690,6 +686,22 @@ struct Lost {
     what: String,
 }
 
+impl Refusal {
+    /// Why each was refused, and the destinations of those that were refused
+    /// for what they hold.
+    fn split(refused: Vec<Self>) -> (Vec<String>, Vec<Dest>) {
+        let mut identified = Vec::new();
+        let why = refused
+            .into_iter()
+            .map(|refusal| {
+                identified.extend(refusal.identified);
+                refusal.why
+            })
+            .collect();
+        (why, identified)
+    }
+}
+
 /// What [`check_published`] found.
 #[derive(Default)]
 struct Published {
@@ -795,14 +807,16 @@ const PUBLISHED_TRIES: usize = 3;
 /// counts only when the credits it looked at are still the credits once it
 /// has applied the seal rule, the catalog as it was at one time. Otherwise it
 /// looks again; when the credits keep changing, it cannot tell, and says so.
-/// And a version that a run completed after the check began to go through
-/// the contents (`latest` was the latest then) may have content the check
-/// did not get to: nothing it says stands for that version, and it says so.
+/// And what the check found of the contents is of the catalog as it `began`:
+/// a version that a run completed after that may have content the check did
+/// not get to, and a copy that a repair recorded lost meanwhile (so that a
+/// version is not held where it was) may be one the check found in place.
+/// Nothing it says stands for those, and it says so.
 async fn published_last<'a>(
     catalog: &SqliteCatalog,
     (admitted, looked_at): (&[Dest], impl Iterator<Item = &'a Dest> + Clone),
     depth: Depth,
-    latest: Option<i64>,
+    began: &Began,
     report: &mut VerifyReport,
 ) -> Result<()> {
     let mut settled = false;
@@ -824,15 +838,46 @@ async fn published_last<'a>(
                 .to_string(),
         );
     }
-    if let Some(now) = catalog.latest_version()?
-        && latest != Some(now)
+    let now = Began::of(catalog, admitted)?;
+    if let Some(latest) = now.latest
+        && began.latest != Some(latest)
     {
         report.troubles.push(format!(
-            "version {now} was completed while the check went through the contents: check \
+            "version {latest} was completed while the check went through the contents: check \
              again once no run is going on"
         ));
     }
+    for (version, dest_id) in now.unheld.difference(&began.unheld) {
+        let name = admitted
+            .iter()
+            .find(|dest| dest.id == *dest_id)
+            .map_or("a destination", |dest| dest.name.as_str());
+        report.troubles.push(format!(
+            "{name}: a copy that version {version} needs there was recorded lost while the \
+             check went on: check again once no repair is going on"
+        ));
+    }
     Ok(())
+}
+
+/// What the catalog is when a check begins to go through the contents, as
+/// far as what the check tells depends on it.
+struct Began {
+    /// The latest version.
+    latest: Option<i64>,
+    /// The completed versions the admitted destinations do not hold, each
+    /// with the destination.
+    unheld: std::collections::BTreeSet<(i64, i64)>,
+}
+
+impl Began {
+    fn of(catalog: &SqliteCatalog, admitted: &[Dest]) -> Result<Self> {
+        let ids: Vec<i64> = admitted.iter().map(|dest| dest.id).collect();
+        Ok(Self {
+            latest: catalog.latest_version()?,
+            unheld: catalog.unheld_versions(&ids)?,
+        })
+    }
 }
 
 /// What a check found lacking of the published catalogs at `stores`: the
@@ -3734,23 +3779,27 @@ mod tests {
     }
 
     /// A check that began to go through the contents before the latest
-    /// version was completed does not stand for that version: it tells so,
-    /// and fails. One that went through them all with it tells nothing.
+    /// version was completed does not stand for that version, nor for one
+    /// that a destination no longer holds by a loss recorded meanwhile: it
+    /// tells so, and fails. One that went through them all with it tells
+    /// nothing.
     #[tokio::test]
     async fn a_version_completed_during_a_check_is_not_vouched_for() -> Result<()> {
         let fx = setup(1).await?;
         let catalog = fx.catalog()?;
         let stores = usable_stores(&catalog, None)?;
         let latest = catalog.latest_version()?;
-        let told = |began: Option<i64>| {
+        let told = |latest: Option<i64>| {
             let (catalog, stores) = (&catalog, &stores);
             async move {
                 let mut report = VerifyReport::of(1, 0);
+                let mut began = Began::of(catalog, stores)?;
+                began.latest = latest;
                 published_last(
                     catalog,
                     (stores, stores.iter()),
                     Depth::Size,
-                    began,
+                    &began,
                     &mut report,
                 )
                 .await?;
@@ -3764,6 +3813,34 @@ mod tests {
             "{troubles:?}"
         );
         assert_eq!(lost, Vec::<String>::new());
+
+        // A copy that a repair records lost while the check goes on takes the
+        // version off what the destination holds: the check does not vouch
+        // for it either.
+        let began = Began::of(&catalog, &stores)?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let dest_id = stores
+            .first()
+            .map(|dest| dest.id)
+            .ok_or_else(|| anyhow!("no store"))?;
+        catalog.record_copy_states(&[(id, dest_id, CopyState::Lost)])?;
+        let mut report = VerifyReport::of(1, 0);
+        published_last(
+            &catalog,
+            (&stores, stores.iter()),
+            Depth::Size,
+            &began,
+            &mut report,
+        )
+        .await?;
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|said| said.contains("version 1 needs there was recorded lost")),
+            "{:?}",
+            report.troubles
+        );
         Ok(())
     }
 
