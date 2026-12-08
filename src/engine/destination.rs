@@ -152,7 +152,14 @@ pub(crate) struct Tip {
 
 /// How long a temporary file in the staging place of a destination is to be
 /// left alone before admission takes it for what a stopped write left.
-const STAGING_IDLE: std::time::Duration = std::time::Duration::from_hours(1);
+///
+/// The backup's lock keeps every other writer on this host away; a backup has
+/// one writer, so another host writes there only when that rule is broken
+/// (the old host of a recovered backup still running). A day is far longer
+/// than a write stalls, and than the clocks of two hosts differ: a file that
+/// old is no write's. Should one still be, its write fails and is reconciled
+/// like any write that was stopped; nothing on record is lost.
+const STAGING_IDLE: std::time::Duration = std::time::Duration::from_hours(24);
 
 /// Admit `destination`, whose store is `store`, for a command: see the module
 /// documentation. The store that is given back is held to the namespace that
@@ -200,8 +207,8 @@ pub(crate) async fn admit(
     };
 
     // Admitted under the backup's lock, which no other writer of it holds:
-    // what a write that was stopped left in staging there goes. A file that
-    // something still writes to is left (it is written to now and then).
+    // what a write that was stopped left in staging there goes (see
+    // `STAGING_IDLE`).
     match store.sweep_staging(STAGING_IDLE).await {
         Ok(0) => {}
         Ok(removed) => tracing::debug!("{target}: removed {removed} file(s) left in staging"),

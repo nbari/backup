@@ -3,7 +3,7 @@ use crate::{
         actions::{Action, lock_backup, run::resolve_keys},
         globals::GlobalArgs,
     },
-    engine::verify::{Depth, VerifyReport, verify_to},
+    engine::verify::{Depth, Sample, VerifyReport, verify_to},
 };
 use anyhow::{Result, anyhow};
 
@@ -157,7 +157,7 @@ fn damaged_note(report: &VerifyReport) -> String {
 }
 
 /// The troubles of a check or a repair as one message, if there are any.
-fn trouble_summary(troubles: &[String], repair: bool) -> Option<String> {
+fn trouble_summary(troubles: &Sample, repair: bool) -> Option<String> {
     if troubles.is_empty() {
         return None;
     }
@@ -312,6 +312,9 @@ fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
         for id in &report.unrecoverable {
             println!("  {id}");
         }
+        if report.unrecoverable.more() > 0 {
+            println!("  (and {} more)", report.unrecoverable.more());
+        }
     }
 }
 
@@ -333,12 +336,12 @@ mod tests {
     /// Troubles are listed, up to a point, and make the command fail.
     #[test]
     fn troubles_are_listed_and_counted() -> Result<()> {
-        assert_eq!(trouble_summary(&[], true), None);
+        assert_eq!(trouble_summary(&Sample::default(), true), None);
 
-        let two = [
-            "cannot read a at /x".to_string(),
+        let two = Sample::from(vec![
             "cannot store b at /y".to_string(),
-        ];
+            "cannot read a at /x".to_string(),
+        ]);
         let summary = trouble_summary(&two, true).ok_or_else(|| anyhow!("no summary"))?;
         assert!(summary.starts_with(
             "2 thing(s) at the destinations could not be checked, repaired or published:"
@@ -353,9 +356,11 @@ mod tests {
         assert!(summary.contains("Nothing was recorded"));
         assert!(!summary.contains("is recorded as such"));
 
-        let many: Vec<String> = (0..TROUBLES_SHOWN + 3)
-            .map(|n| format!("trouble {n}"))
-            .collect();
+        let many: Sample = (0..TROUBLES_SHOWN + 3)
+            .rev()
+            .map(|n| format!("trouble {n:02}"))
+            .collect::<Vec<_>>()
+            .into();
         let summary = trouble_summary(&many, true).ok_or_else(|| anyhow!("no summary"))?;
         assert!(summary.contains("trouble 19\n  (and 3 more)"));
         assert!(!summary.contains("trouble 20"));
@@ -373,10 +378,10 @@ mod tests {
             from_unrecorded: 0,
             repaired_by_copy: 0,
             repaired_by_reseal: 0,
-            unrecoverable: Vec::new(),
+            unrecoverable: Sample::default(),
             lost_catalogs: Vec::new(),
             republished: Vec::new(),
-            troubles: Vec::new(),
+            troubles: Sample::default(),
         }
     }
 
@@ -437,7 +442,7 @@ mod tests {
 
         let lost = VerifyReport {
             missing: 2,
-            unrecoverable: vec!["aa".to_string(), "bb".to_string()],
+            unrecoverable: vec!["aa".to_string(), "bb".to_string()].into(),
             ..report()
         };
         let said = failure("t", true, false, &lost).ok_or_else(|| anyhow!("a repair passed"))?;
@@ -446,7 +451,7 @@ mod tests {
         // What could not be checked comes first, and what is missing is still said.
         let both = VerifyReport {
             missing: 1,
-            troubles: vec!["cannot read a at /x".to_string()],
+            troubles: vec!["cannot read a at /x".to_string()].into(),
             ..report()
         };
         let said = failure("t", false, false, &both).ok_or_else(|| anyhow!("a check passed"))?;

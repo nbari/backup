@@ -294,9 +294,12 @@ contract tests (`storage::contract`).
   and on disk. Heads, catalogs and markers are only ever created, never
   replaced. A write that is stopped leaves its file in `.tmp/`; admission for a
   run or a repair, under the backup's lock, removes the temporary files there
-  that were not written to for an hour (`sweep_staging`): regular files with a
+  that were not written to for a day (`sweep_staging`): regular files with a
   temporary name only, never through a link. A warning is all a sweep that
-  fails costs.
+  fails costs. The lock keeps the writers of this host away, and a backup has
+  one writer; a day is far longer than a write stalls or two clocks differ.
+  A write of another host that breaks that rule and is swept fails, and is
+  reconciled like any stopped write.
 - The filesystem backend opens the namespace once for a write or a look and
   works relative to that handle (listings too), so a disk that is taken away
   meanwhile is not made again in its place, and an object that went with it
@@ -428,9 +431,11 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   `restore` is bounded by the number of workers, not by the files. `verify`
   takes the contents from the catalog a page at a time (`contents_page`: each
   content with its digest, its copies on record and, for a repair, its files in
-  the latest version), and a repair records the copies of a page it found in
-  place when the page is done; the versions a destination holds are worked out
-  one destination at a time. The spool
+  the latest version), each page read in one transaction, and a repair
+  records the copies of a page it found in place when the page is done; the
+  versions a destination holds are worked out one destination at a time. What
+  a report keeps of a list as long as the backup (the troubles, the contents
+  that cannot be recovered) is its count and the first hundred (`Sample`). The spool
   holds ciphertext only. Writing the blob of a single filesystem destination
   without a spool is still to come.
 

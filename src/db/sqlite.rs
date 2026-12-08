@@ -510,7 +510,9 @@ impl SqliteCatalog {
     /// Gives the page, and the file id to go on after (none at the end).
     ///
     /// A check goes through a backup of any size in pages, so what it holds
-    /// does not grow with the number of contents.
+    /// does not grow with the number of contents. A page is read in one
+    /// transaction: it is the catalog as it was at one time. The sources of a
+    /// content come in the order of their paths.
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
@@ -520,7 +522,9 @@ impl SqliteCatalog {
         limit: usize,
         sources_at: Option<i64>,
     ) -> Result<(Vec<ContentToCheck>, Option<i64>)> {
-        let conn = self.pool.get()?;
+        let mut conn = self.pool.get()?;
+        // Deferred: a read, also of a catalog opened only to be read.
+        let conn = conn.transaction()?;
         let mut page: BTreeMap<i64, ContentToCheck> = BTreeMap::new();
         {
             let mut stmt = conn.prepare_cached(
@@ -581,10 +585,15 @@ impl SqliteCatalog {
                 }
             }
         }
+        conn.finish()?;
         let next = (page.len() == limit).then_some(last);
         Ok((
             page.into_values()
                 .filter(|content| content.owed || !content.holders.is_empty())
+                .map(|mut content| {
+                    content.sources.sort();
+                    content
+                })
                 .collect(),
             next,
         ))
@@ -3498,6 +3507,30 @@ mod tests {
 
     /// A blob is on record, with the key it was sealed under, from the moment
     /// it is written: before its version is, and also if that never comes.
+    /// The files of a content come in the order of their paths, whatever the
+    /// order they were recorded in: a repair tries them in that order.
+    #[test]
+    fn the_sources_of_a_content_come_in_order() -> Result<()> {
+        let (_dir, catalog, _, _) = catalog_with_destinations()?;
+        let version = scan(
+            &catalog,
+            &[(b"/b/z", "h1"), (b"/b/a\xff", "h1"), (b"/a/m", "h1")],
+        )?;
+        let sources: Vec<Vec<PathBuf>> = contents(&catalog, Some(version))?
+            .into_iter()
+            .map(|content| content.sources)
+            .collect();
+        assert_eq!(
+            sources,
+            vec![vec![
+                PathBuf::from("/a/m"),
+                PathBuf::from(std::ffi::OsStr::from_bytes(b"/b/a\xff")),
+                PathBuf::from("/b/z"),
+            ]]
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_blob_is_on_record_with_its_key_before_its_version() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;

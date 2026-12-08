@@ -112,7 +112,7 @@ pub struct VerifyReport {
     pub repaired_by_copy: usize,
     pub repaired_by_reseal: usize,
     /// Content ids missing everywhere with no usable source to re-seal from.
-    pub unrecoverable: Vec<String>,
+    pub unrecoverable: Sample,
     /// The destinations where the catalog published there that seals their
     /// versions (or its head) is gone or damaged, or (for a check) where no
     /// catalog published there seals the latest version, in words: what was
@@ -126,7 +126,94 @@ pub struct VerifyReport {
     /// What could not be looked at, read or written at a destination, in words.
     /// The copies concerned are on record as they were; everything else was
     /// checked (and repaired) all the same. A command that has any has failed.
-    pub troubles: Vec<String>,
+    pub troubles: Sample,
+}
+
+/// What a report keeps of a list that can be as long as the backup (a
+/// destination that cannot be read gives a trouble for every blob): how many
+/// there are, and the first [`Sample::KEPT`] of them in order, so that what
+/// is held does not grow with the backup and what is told does not depend on
+/// the order the checks completed in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sample {
+    total: usize,
+    kept: Vec<String>,
+}
+
+impl Sample {
+    /// How many are kept.
+    pub const KEPT: usize = 100;
+
+    /// Count `item`, and keep it if it is among the first.
+    pub fn push(&mut self, item: String) {
+        self.total += 1;
+        let at = self.kept.partition_point(|kept| *kept <= item);
+        if at < Self::KEPT {
+            self.kept.insert(at, item);
+            self.kept.truncate(Self::KEPT);
+        }
+    }
+
+    /// How many there are, kept or not.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    /// The ones kept, in order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.kept
+    }
+
+    /// How many there are beyond the ones kept.
+    #[must_use]
+    pub fn more(&self) -> usize {
+        self.total.saturating_sub(self.kept.len())
+    }
+
+    /// The ones kept, in order.
+    pub fn iter(&self) -> std::slice::Iter<'_, String> {
+        self.kept.iter()
+    }
+}
+
+impl Extend<String> for Sample {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, items: I) {
+        for item in items {
+            self.push(item);
+        }
+    }
+}
+
+impl From<Vec<String>> for Sample {
+    fn from(items: Vec<String>) -> Self {
+        let mut sample = Self::default();
+        sample.extend(items);
+        sample
+    }
+}
+
+impl<'a> IntoIterator for &'a Sample {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.kept.iter()
+    }
+}
+
+/// A sample that has kept everything it counted is equal to the list of
+/// them in order.
+impl PartialEq<Vec<String>> for Sample {
+    fn eq(&self, other: &Vec<String>) -> bool {
+        self.total == other.len() && self.kept == *other
+    }
 }
 
 impl VerifyReport {
@@ -141,10 +228,10 @@ impl VerifyReport {
             from_unrecorded: 0,
             repaired_by_copy: 0,
             repaired_by_reseal: 0,
-            unrecoverable: Vec::new(),
+            unrecoverable: Sample::default(),
             lost_catalogs: Vec::new(),
             republished: Vec::new(),
-            troubles: Vec::new(),
+            troubles: Sample::default(),
         }
     }
 
@@ -157,7 +244,7 @@ impl VerifyReport {
         self.repaired_by_copy += outcome.repaired_by_copy;
         self.repaired_by_reseal += outcome.repaired_by_reseal;
         self.unrecoverable.extend(outcome.unrecoverable.take());
-        self.troubles.append(&mut outcome.troubles);
+        self.troubles.extend(outcome.troubles.drain(..));
     }
 }
 
@@ -307,9 +394,6 @@ pub async fn verify_to(
     if let Some(publisher) = &publisher {
         publish_repair(publisher, &stores, resumed, lost, &mut report).await?;
     }
-    // The checks complete out of order; sort so the report is deterministic.
-    report.troubles.sort();
-    report.unrecoverable.sort();
 
     Ok(report)
 }
@@ -1969,8 +2053,7 @@ mod tests {
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&recorded)?;
         allow_writes(shard)?;
-        let mut troubles = repaired?.troubles;
-        troubles.sort();
+        let troubles = repaired?.troubles;
         assert!(
             matches!(
                 troubles.as_slice(),
@@ -3005,7 +3088,7 @@ mod tests {
             .join(".tmp");
             let left = tmp.join(".1.123.0.tmp");
             std::fs::File::create(&left)?
-                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(2))?;
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(25))?;
             let fresh = tmp.join(".1.123.1.tmp");
             fs::write(&fresh, b"still written")?;
             if by_run {
@@ -3017,6 +3100,24 @@ mod tests {
             assert!(fresh.exists());
         }
         Ok(())
+    }
+
+    /// A sample counts everything and keeps the first of it in order, however
+    /// much there is and in whatever order it comes.
+    #[test]
+    fn a_sample_keeps_the_first_and_counts_the_rest() {
+        let mut sample = Sample::default();
+        assert!(sample.is_empty());
+        let all = Sample::KEPT * 3;
+        for n in (0..all).rev() {
+            sample.push(format!("{n:04}"));
+        }
+        assert_eq!(sample.len(), all);
+        assert_eq!(sample.more(), all - Sample::KEPT);
+        let first: Vec<String> = (0..Sample::KEPT).map(|n| format!("{n:04}")).collect();
+        assert_eq!(sample.as_slice(), first.as_slice());
+        assert_ne!(sample, first);
+        assert_eq!(Sample::from(first.clone()), first);
     }
 
     /// What is in place of a kept catalog and cannot be it (a link) gives its
