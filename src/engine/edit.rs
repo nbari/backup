@@ -356,7 +356,22 @@ mod tests {
     fn a_destination_at_the_files_of_a_backup_is_refused() -> Result<()> {
         let (temp_dir, name) = setup(&[], &[])?;
         let cfg = temp_dir.path();
-        let before: Vec<_> = fs::read_dir(cfg)?.collect::<Result<_, _>>()?;
+        // What the directory holds, but for the files SQLite keeps next to a
+        // catalog while it is open, which come and go with its connections.
+        let held = || -> Result<Vec<std::ffi::OsString>> {
+            let mut names = fs::read_dir(cfg)?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<Result<Vec<_>>>()?;
+            names.retain(|name| {
+                let name = name.as_encoded_bytes();
+                ![&b"-wal"[..], b"-shm", b"-journal"]
+                    .iter()
+                    .any(|side| name.ends_with(side))
+            });
+            names.sort();
+            Ok(names)
+        };
+        let before = held()?;
         for target in [
             cfg.join("demo-skipped_files.log"),
             cfg.join("..")
@@ -373,7 +388,7 @@ mod tests {
                 "{err:#}"
             );
         }
-        assert_eq!(fs::read_dir(cfg)?.count(), before.len());
+        assert_eq!(held()?, before);
         Ok(())
     }
 
