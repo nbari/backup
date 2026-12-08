@@ -671,9 +671,11 @@ A faithful restore needs more than bytes:
   owed it: its credit (`acked_gen`) is below the generation of a replaced
   key (`rekey_gen`), of a change of its copies, or of a completed version.
   The publication takes a new generation `g`, above the catalog's and above
-  every generation seen at those destinations when they were admitted (a
-  destination already at the last generation, `2^62`, is left out and told
-  to be added again; it holds no other back). The whole catalog is copied
+  the head taken at each of those destinations when it was admitted. The
+  name of a sealed catalog is no evidence of anything (anyone who can write
+  there can make one, also at the last generation, `2^62`): an object in the
+  way of a publication is a conflict at that destination alone, left as it
+  is, and the next publication takes the next name. The whole catalog is copied
   with SQLite's backup API, sealed, and put on record with `g`, its digest
   and the digest of the head made for each destination (heads are
   deterministic: the same bytes are made again on resume). Only then is the
@@ -687,7 +689,12 @@ A faithful restore needs more than bytes:
   record, abandons the publication (its `g` is never reused) and the
   destinations that did not confirm it are owed a new one. A pending head
   that a newer publication replaced at its destination is settled, and the
-  kept catalog goes once nothing waits for it. A dry run publishes nothing.
+  kept catalog goes once nothing waits for it (a command that stopped before
+  it let one go leaves it to the next). A dry run publishes nothing. `verify`
+  looks at the catalog and the head that each destination has the credit
+  of, by size or with `--deep` by bytes: one that is gone or damaged fails a
+  check, and a repair takes the credit off (the floor stays) and publishes
+  there again.
 - **Store layout:** well-known keys so a fresh client can bootstrap — the sealed
   catalog object, the latest manifest, and a `packs/` prefix. DR = fetch manifest
   + sealed catalog → decrypt with the mnemonic → restore.

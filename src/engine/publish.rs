@@ -16,7 +16,8 @@
 //! The next command takes up what is pending, from the kept catalog, before
 //! it writes anything else at a destination. A kept catalog that is gone, or
 //! is not the one on record, abandons its publication: the destinations that
-//! did not confirm it are owed a new one.
+//! did not confirm it are owed a new one. A kept catalog that nothing waits
+//! for any more is let go by any command that publishes or takes up.
 
 use crate::{
     db::sqlite::{PendingPublication, SqliteCatalog},
@@ -28,10 +29,11 @@ use crate::{
         AlreadyThere, BlobStore, Generation, ObjectKey, Store,
         spool::{Scratch, Spooled},
     },
-    utils::{format::escaped_path, tag::CatalogKey},
+    utils::{format::escaped_path, hash::BlobDigest, tag::CatalogKey},
 };
 use anyhow::{Result, anyhow};
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -87,19 +89,22 @@ impl Published {
 /// Take up the publications that are pending at the destinations `outlets`:
 /// the catalog and the head are created (or confirmed) there from the kept
 /// catalog, and acknowledged. Gives why at each destination where that could
-/// not be done: it stays pending there.
+/// not be done: it stays pending there, unless its kept catalog is lost.
+///
+/// A kept catalog that is gone, is not a file, or is not the one on record
+/// gives its publication up (its generation with it): the destinations that
+/// did not confirm it are owed a new one. One that cannot be read holds back
+/// only the destinations of its publication.
 ///
 /// # Errors
-/// Returns an error if the catalog cannot be read or written, or the
-/// publication directory cannot be used.
+/// Returns an error if the catalog cannot be read or written.
 pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
-    let directory = publisher.directory()?;
-    publisher.settle(&directory).await?;
     let pending = publisher
         .recorder
         .call(SqliteCatalog::pending_publications)
         .await?;
     let mut troubles = Troubles::new();
+    let mut directory = None;
     for publication in pending {
         let here: Vec<(&Outlet<'_>, [u8; 32])> = publication
             .heads
@@ -114,49 +119,76 @@ pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) ->
         if here.is_empty() {
             continue;
         }
-        let Some(catalog) = directory.kept(&publication, publisher.scratch)? else {
-            // Lost: given up, and its number with it. A new one is made for
-            // the destinations that did not confirm it.
-            let generation = publication.generation;
-            publisher
-                .recorder
-                .call(move |catalog| catalog.abandon_publication(generation))
-                .await?;
-            directory.remove(generation)?;
-            continue;
+        let generation = publication.generation;
+        let not_taken_up = |reason: &str| {
+            here.iter()
+                .map(|(outlet, _)| {
+                    (
+                        outlet.dest_id,
+                        format!(
+                            "generation {generation} of the catalog is pending at {} and cannot \
+                             be taken up: {reason}",
+                            outlet.name
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
         };
-        for (outlet, head) in here {
+        let opened = match &directory {
+            Some(opened) => opened,
+            None => match publisher.directory() {
+                Ok(opened) => directory.insert(opened),
+                Err(err) => {
+                    troubles.extend(not_taken_up(&format!("{err:#}")));
+                    continue;
+                }
+            },
+        };
+        let catalog = match opened.kept(&publication, publisher.scratch).await {
+            Kept::Found(catalog) => catalog,
+            Kept::Lost => {
+                publisher
+                    .recorder
+                    .call(move |catalog| catalog.abandon_publication(generation))
+                    .await?;
+                opened.remove(generation).await;
+                continue;
+            }
+            Kept::Unread(err) => {
+                troubles.extend(not_taken_up(&format!("{err:#}")));
+                continue;
+            }
+        };
+        for &(outlet, head) in &here {
             let bytes = publisher.head(&publication, outlet)?;
             if *blake3::hash(&bytes).as_bytes() != head {
                 troubles.push((
                     outlet.dest_id,
                     format!(
-                        "generation {} of the catalog is pending at {}, with a head that is not \
-                         the one this catalog makes for it",
-                        publication.generation, outlet.name
+                        "generation {generation} of the catalog is pending at {} and cannot be \
+                         taken up: its head on record is not the one this catalog makes for it",
+                        outlet.name
                     ),
                 ));
                 continue;
             }
-            if let Some(trouble) = publisher
-                .put(outlet, publication.generation, &catalog, bytes)
-                .await?
-            {
+            if let Some(trouble) = publisher.put(outlet, generation, &catalog, bytes).await? {
                 troubles.push((outlet.dest_id, trouble));
             }
         }
     }
-    publisher.settle(&directory).await?;
+    publisher.settle(directory.as_ref()).await?;
     Ok(troubles)
 }
 
 /// Publish the catalog at the destinations `outlets`, when one of them is
 /// owed one ([`SqliteCatalog::owed_publication`]): a new generation, sealed,
-/// recorded, kept, and then created and acknowledged at each of them.
+/// recorded, kept, and then created and acknowledged at each of them. What
+/// cannot be done here (the publication directory cannot be used, the catalog
+/// cannot be sealed) is why at each destination.
 ///
 /// # Errors
-/// Returns an error if the catalog cannot be read, sealed or written, or the
-/// sealed catalog cannot be kept.
+/// Returns an error if the catalog cannot be read or written.
 pub(crate) async fn publish(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
@@ -174,66 +206,48 @@ pub(crate) async fn publish(
         return Ok(Published::default());
     };
     let latest_version = u64::try_from(latest)?;
+    let not_published = |reason: &str| Published {
+        reached: Vec::new(),
+        troubles: outlets
+            .iter()
+            .map(|outlet| {
+                (
+                    outlet.dest_id,
+                    format!("cannot publish the catalog at {}: {reason}", outlet.name),
+                )
+            })
+            .collect(),
+    };
 
-    // A destination at the last generation there is cannot take a newer one:
-    // it is left out, and the others are not held back by it.
-    let mut troubles = Troubles::new();
-    let (open, full): (Vec<&Outlet<'_>>, Vec<&Outlet<'_>>) = outlets
-        .iter()
-        .partition(|outlet| outlet.seen < crate::db::sqlite::GENERATION_MAX.unsigned_abs());
-    for outlet in full {
-        troubles.push((
-            outlet.dest_id,
-            format!(
-                "{} holds generation {} of the catalog, the last one there is: no newer one can \
-                 be published there. Remove the destination (`backup edit --rm-to`) and add it \
-                 again",
-                outlet.name, outlet.seen
-            ),
-        ));
-    }
-    if open.is_empty() {
-        return Ok(Published {
-            troubles,
-            ..Published::default()
-        });
-    }
-    let seen = open.iter().map(|outlet| outlet.seen).max().unwrap_or(0);
+    let seen = outlets.iter().map(|outlet| outlet.seen).max().unwrap_or(0);
     let allocated = publisher
         .recorder
         .call(move |catalog| catalog.next_generation(seen))
         .await?;
     let Some(generation) = allocated else {
-        for outlet in open {
-            troubles.push((
-                outlet.dest_id,
-                format!(
-                    "no generation of the catalog is left to publish at {}",
-                    outlet.name
-                ),
-            ));
-        }
-        return Ok(Published {
-            troubles,
-            ..Published::default()
-        });
+        return Ok(not_published("no generation of the catalog is left"));
     };
-
-    let directory = publisher.directory()?;
-    let sealed = publisher.seal(&directory, generation).await?;
+    let directory = match publisher.directory() {
+        Ok(directory) => directory,
+        Err(err) => return Ok(not_published(&format!("{err:#}"))),
+    };
+    let sealed = match publisher.seal(&directory, generation).await {
+        Ok(sealed) => sealed,
+        Err(err) => return Ok(not_published(&format!("{err:#}"))),
+    };
     let pending = PendingPublication {
         generation,
         catalog: sealed.digest(),
         latest_version,
         heads: Vec::new(),
     };
-    let heads = open
+    let heads = outlets
         .iter()
-        .map(|outlet| Ok((outlet.dest_id, publisher.head(&pending, outlet)?)))
+        .map(|outlet| Ok((outlet, publisher.head(&pending, outlet)?)))
         .collect::<Result<Vec<_>>>()?;
     let digests: Vec<(i64, [u8; 32])> = heads
         .iter()
-        .map(|(dest_id, bytes)| (*dest_id, *blake3::hash(bytes).as_bytes()))
+        .map(|(outlet, bytes)| (outlet.dest_id, *blake3::hash(bytes).as_bytes()))
         .collect();
     let catalog = pending.catalog;
     publisher
@@ -245,22 +259,19 @@ pub(crate) async fn publish(
     // On record before it is kept: a kept catalog is always one that is on
     // record. One that cannot be kept is published all the same; what is
     // left pending of it is given up by the next command.
-    if let Err(err) = directory.keep(generation, &sealed) {
+    if let Err(err) = directory.keep(generation, &sealed).await {
         warn!("{err:#}");
     }
 
-    let mut reached = Vec::new();
-    for (dest_id, bytes) in heads {
-        let Some(outlet) = open.iter().find(|outlet| outlet.dest_id == dest_id) else {
-            continue;
-        };
+    let mut outcome = Published::default();
+    for (outlet, bytes) in heads {
         match publisher.put(outlet, generation, &sealed, bytes).await? {
-            Some(trouble) => troubles.push((dest_id, trouble)),
-            None => reached.push(dest_id),
+            Some(trouble) => outcome.troubles.push((outlet.dest_id, trouble)),
+            None => outcome.reached.push(outlet.dest_id),
         }
     }
-    publisher.settle(&directory).await?;
-    Ok(Published { reached, troubles })
+    publisher.settle(Some(&directory)).await?;
+    Ok(outcome)
 }
 
 impl Publisher<'_> {
@@ -280,16 +291,25 @@ impl Publisher<'_> {
         .encode(self.key)
     }
 
-    /// Settle the publications that nothing waits for any more, and let their
-    /// kept catalogs go.
-    async fn settle(&self, directory: &PublicationDir) -> Result<()> {
-        let done = self
-            .recorder
+    /// Settle the publications that nothing waits for any more, and let go
+    /// of every kept catalog in `directory` (when it was opened) that is not
+    /// one of a pending publication: those settled now, and those that a
+    /// command stopped before it let them go.
+    async fn settle(&self, directory: Option<&PublicationDir>) -> Result<()> {
+        self.recorder
             .call(SqliteCatalog::settle_publications)
             .await?;
-        for generation in done {
-            directory.remove(generation)?;
-        }
+        let Some(directory) = directory else {
+            return Ok(());
+        };
+        let pending: HashSet<u64> = self
+            .recorder
+            .call(SqliteCatalog::pending_publications)
+            .await?
+            .iter()
+            .map(|publication| publication.generation)
+            .collect();
+        directory.sweep(pending).await;
         Ok(())
     }
 
@@ -352,7 +372,8 @@ impl Publisher<'_> {
             }
             Err(err) if err.downcast_ref::<AlreadyThere>().is_some() => Ok(Some(format!(
                 "cannot publish generation {generation} of the catalog at {}: another object \
-                 has its name there",
+                 has its name there (it is left as it is; the next publication takes another \
+                 name)",
                 outlet.name
             ))),
             Err(err) => Ok(Some(format!(
@@ -367,9 +388,24 @@ impl Publisher<'_> {
 /// directory, while it is made.
 const SNAPSHOT: &str = "snapshot";
 
+/// The suffix of the name of a kept catalog: `{generation}.catalog`.
+const KEPT_SUFFIX: &str = ".catalog";
+
+/// What is kept of a publication that is pending.
+enum Kept {
+    /// Its sealed catalog, the one on record.
+    Found(Spooled),
+    /// Nothing that can be it: no file, something else than a file, or
+    /// another catalog. The publication is given up.
+    Lost,
+    /// A file that could not be read: it may still be the catalog.
+    Unread(anyhow::Error),
+}
+
 /// The publication directory of a backup: `.{name}.publish` in the
 /// configuration directory, only its owner's. It keeps the sealed catalog of
 /// each publication that is pending, as `{generation}.catalog`.
+#[derive(Clone)]
 struct PublicationDir {
     path: PathBuf,
 }
@@ -391,7 +427,8 @@ impl PublicationDir {
                 ));
             }
         }
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| anyhow!("Cannot look at {}: {err}", escaped_path(&path)))?;
         if !metadata.is_dir()
             || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.permissions().mode() & 0o077 != 0
@@ -406,68 +443,145 @@ impl PublicationDir {
     }
 
     fn file(&self, generation: u64) -> PathBuf {
-        self.path.join(format!("{generation}.catalog"))
+        self.path.join(format!("{generation}{KEPT_SUFFIX}"))
     }
 
     /// Keep the sealed catalog `sealed` of the publication `generation`, on
     /// disk with its name.
-    fn keep(&self, generation: u64, sealed: &Spooled) -> Result<()> {
+    async fn keep(&self, generation: u64, sealed: &Spooled) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (directory, sealed) = (self.clone(), sealed.clone());
+        tokio::task::spawn_blocking(move || {
+            let path = directory.file(generation);
+            let kept = (|| -> io::Result<()> {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)?;
+                sealed.write_to(&mut file)?;
+                file.flush()?;
+                file.sync_all()
+            })();
+            kept.map_err(|err| {
+                anyhow!(
+                    "Cannot keep the sealed catalog {}: {err}",
+                    escaped_path(&path)
+                )
+            })?;
+            sync_directory(&directory.path)
+        })
+        .await?
+    }
+
+    /// What is kept of `publication`.
+    async fn kept(&self, publication: &PendingPublication, scratch: &Scratch) -> Kept {
+        let (directory, scratch) = (self.clone(), scratch.clone());
+        let (generation, digest) = (publication.generation, publication.catalog);
+        tokio::task::spawn_blocking(move || directory.read_kept(generation, digest, &scratch))
+            .await
+            .unwrap_or_else(|err| Kept::Unread(err.into()))
+    }
+
+    fn read_kept(&self, generation: u64, digest: BlobDigest, scratch: &Scratch) -> Kept {
         use std::os::unix::fs::OpenOptionsExt;
 
         let path = self.file(generation);
-        let kept = (|| -> io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?;
-            sealed.write_to(&mut file)?;
-            file.flush()?;
-            file.sync_all()
-        })();
-        kept.map_err(|err| {
-            anyhow!(
-                "Cannot keep the sealed catalog {}: {err}",
+        let unread = |err: io::Error| {
+            Kept::Unread(anyhow!(
+                "cannot read the sealed catalog {}: {err}",
                 escaped_path(&path)
-            )
-        })?;
-        sync_directory(&self.path)
-    }
-
-    /// The kept catalog of `publication`, if it is there and is the one on
-    /// record.
-    fn kept(&self, publication: &PendingPublication, scratch: &Scratch) -> Result<Option<Spooled>> {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let path = self.file(publication.generation);
+            ))
+        };
         let mut file = match fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(anyhow!(
-                    "Cannot read the sealed catalog {}: {err}",
-                    escaped_path(&path)
-                ));
+            // Not there, or a link: nothing that can be the catalog.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                return Kept::Lost;
             }
+            Err(err) => return unread(err),
         };
-        if !file.metadata()?.is_file() {
-            return Ok(None);
+        match file.metadata() {
+            Ok(metadata) if !metadata.is_file() => return Kept::Lost,
+            Ok(metadata) if metadata.len() != digest.len => return Kept::Lost,
+            Ok(_) => {}
+            Err(err) => return unread(err),
         }
         let mut spool = scratch.spool();
-        io::copy(&mut file, &mut spool)?;
+        if let Err(err) = io::copy(&mut file, &mut spool) {
+            return unread(err);
+        }
         let kept = spool.finish();
-        Ok((kept.digest() == publication.catalog).then_some(kept))
+        if kept.digest() == digest {
+            Kept::Found(kept)
+        } else {
+            Kept::Lost
+        }
     }
 
-    /// Let the kept catalog of `generation` go, if it is there.
-    fn remove(&self, generation: u64) -> Result<()> {
-        remove_file(&self.file(generation))?;
-        sync_directory(&self.path)
+    /// Let the kept catalog of `generation` go, if it is there. What cannot
+    /// be removed is left to a later command.
+    async fn remove(&self, generation: u64) {
+        let directory = self.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            remove_file(&directory.file(generation))?;
+            sync_directory(&directory.path)
+        })
+        .await;
+        match removed {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!("{err:#}"),
+            Err(err) => warn!("{err:#}"),
+        }
+    }
+
+    /// Let go of every kept catalog that is not of a publication in
+    /// `pending`. Anything else in the directory is left as it is. What
+    /// cannot be removed is left to a later command.
+    async fn sweep(&self, pending: HashSet<u64>) {
+        let directory = self.clone();
+        let swept = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut removed = false;
+            let entries = fs::read_dir(&directory.path)
+                .map_err(|err| anyhow!("Cannot list {}: {err}", escaped_path(&directory.path)))?;
+            for entry in entries {
+                let entry = entry.map_err(|err| {
+                    anyhow!("Cannot list {}: {err}", escaped_path(&directory.path))
+                })?;
+                let Some(generation) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(KEPT_SUFFIX))
+                    .and_then(|number| number.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if pending.contains(&generation) || entry.path() != directory.file(generation) {
+                    continue;
+                }
+                remove_file(&entry.path())?;
+                removed = true;
+            }
+            if removed {
+                sync_directory(&directory.path)?;
+            }
+            Ok(())
+        })
+        .await;
+        match swept {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!("{err:#}"),
+            Err(err) => warn!("{err:#}"),
+        }
     }
 }
 

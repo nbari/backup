@@ -136,8 +136,8 @@ pub(crate) struct Admitted {
     /// there yet).
     #[allow(dead_code)]
     pub tip: Option<Tip>,
-    /// The highest generation there of a head or of a sealed catalog (0:
-    /// none): a publication there takes one above it.
+    /// The generation of the head that was taken there (0: none): a
+    /// publication there takes one above it.
     pub seen: u64,
 }
 
@@ -189,18 +189,6 @@ pub(crate) async fn admit(
     }
 
     let floor = destination.heads.floor;
-    // A catalog with no head yet (a publication that stopped in between)
-    // takes a generation too: none past the last one.
-    let catalogs = store
-        .highest(Numbered::Catalogs)
-        .await?
-        .map_or(0, crate::storage::Generation::get);
-    if catalogs > GENERATION_MAX.unsigned_abs() {
-        return Err(anyhow!(
-            "{target} holds catalog {catalogs}, past every generation this backup publishes: \
-             it is not a catalog of this backup"
-        ));
-    }
     let tip = match store.highest(Numbered::Heads).await? {
         None => None,
         Some(generation) => {
@@ -245,10 +233,10 @@ pub(crate) async fn admit(
         catalog.raise_floor(destination.id, tip.head.generation.get(), &tip.digest)?;
     }
 
-    let seen = tip
-        .as_ref()
-        .map_or(0, |tip| tip.head.generation.get())
-        .max(catalogs);
+    // Only a head that was taken counts: the name of a catalog is no
+    // evidence of anything (an object there that is not the catalog of a
+    // publication is a conflict when that publication is written).
+    let seen = tip.as_ref().map_or(0, |tip| tip.head.generation.get());
     Ok(Admitted { store, tip, seen })
 }
 
@@ -548,8 +536,9 @@ mod tests {
 
     /// A head of a publication of this catalog is taken, also of one that was
     /// abandoned here, and it is the floor of the destination from then on:
-    /// a destination that loses it is refused. A catalog past every
-    /// generation is refused like such a head.
+    /// a destination that loses it is refused. The name of a catalog is no
+    /// evidence of anything: one past every generation is not looked at, and
+    /// does not raise what was seen there.
     #[tokio::test]
     async fn a_head_that_is_taken_is_the_floor_from_then_on() -> Result<()> {
         let fx = Fixture::new()?;
@@ -579,7 +568,7 @@ mod tests {
         fx.store(fx.dest(1)?)?
             .create_spooled(&ObjectKey::Catalog(past), &Spooled::of(vec![1]))
             .await?;
-        refused(fx.admit(fx.dest(1)?).await, "past every generation")?;
+        assert_eq!(fx.admit(fx.dest(1)?).await?.seen, 0);
 
         Ok(())
     }

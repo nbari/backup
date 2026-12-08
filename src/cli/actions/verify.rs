@@ -103,6 +103,12 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
     if report.missing > 0 {
         lacks.push(format!("{} blob copy(ies) are missing", report.missing));
     }
+    if !report.lost_catalogs.is_empty() {
+        lacks.push(format!(
+            "the published catalog is gone or damaged at {} destination(s)",
+            report.lost_catalogs.len()
+        ));
+    }
     if report.unused_missing > 0 {
         lacks.push(format!(
             "{} copy(ies) on record of content that no version uses are gone",
@@ -149,10 +155,10 @@ fn trouble_summary(troubles: &[String], repair: bool) -> Option<String> {
         return None;
     }
     let mut summary = format!(
-        "{} blob copy(ies) could not be {}:",
+        "{} thing(s) at the destinations could not be {}:",
         troubles.len(),
         if repair {
-            "checked or repaired"
+            "checked, repaired or published"
         } else {
             "checked"
         }
@@ -178,6 +184,31 @@ fn trouble_summary(troubles: &[String], repair: bool) -> Option<String> {
     });
 
     Some(summary)
+}
+
+/// The destinations where the published catalog that seals the versions is
+/// gone or damaged, and what was done about it.
+fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
+    if report.lost_catalogs.is_empty() {
+        return;
+    }
+    if repair {
+        println!(
+            "The published catalog was gone or damaged at {} destination(s); it was published \
+             there again:",
+            report.lost_catalogs.len()
+        );
+    } else {
+        println!(
+            "The published catalog is gone or damaged at {} destination(s): their versions \
+             cannot be recovered from there alone. Run `{}` to publish it again:",
+            report.lost_catalogs.len(),
+            repair_command(name, deep)
+        );
+    }
+    for lost in &report.lost_catalogs {
+        println!("  {lost}");
+    }
 }
 
 fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
@@ -209,8 +240,12 @@ fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
             report.damaged
         );
     }
+    print_lost_catalogs(name, repair, deep, report);
     if report.missing == 0 {
-        if report.troubles.is_empty() && report.unused_missing == 0 {
+        if report.troubles.is_empty()
+            && report.unused_missing == 0
+            && report.lost_catalogs.is_empty()
+        {
             if deep {
                 println!("All blobs present, with the bytes that were stored. Nothing to repair.");
             } else {
@@ -287,14 +322,16 @@ mod tests {
             "cannot store b at /y".to_string(),
         ];
         let summary = trouble_summary(&two, true).ok_or_else(|| anyhow!("no summary"))?;
-        assert!(summary.starts_with("2 blob copy(ies) could not be checked or repaired:"));
+        assert!(summary.starts_with(
+            "2 thing(s) at the destinations could not be checked, repaired or published:"
+        ));
         assert!(summary.contains("\n  cannot read a at /x\n  cannot store b at /y\n"));
         assert!(summary.contains("found gone or damaged is recorded"));
         assert!(!summary.contains("more)"));
 
         // A check changes nothing, and does not say that it did.
         let summary = trouble_summary(&two, false).ok_or_else(|| anyhow!("no summary"))?;
-        assert!(summary.starts_with("2 blob copy(ies) could not be checked:"));
+        assert!(summary.starts_with("2 thing(s) at the destinations could not be checked:"));
         assert!(summary.contains("Nothing was recorded"));
         assert!(!summary.contains("is recorded as such"));
 
@@ -319,6 +356,7 @@ mod tests {
             repaired_by_copy: 0,
             repaired_by_reseal: 0,
             unrecoverable: Vec::new(),
+            lost_catalogs: Vec::new(),
             troubles: Vec::new(),
         }
     }
@@ -393,7 +431,7 @@ mod tests {
             ..report()
         };
         let said = failure("t", false, false, &both).ok_or_else(|| anyhow!("a check passed"))?;
-        assert!(said.starts_with("1 blob copy(ies) could not be checked:"));
+        assert!(said.starts_with("1 thing(s) at the destinations could not be checked:"));
         assert!(said.ends_with("\n1 blob copy(ies) are missing. Run `backup verify t --repair`."));
         Ok(())
     }

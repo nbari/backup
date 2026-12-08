@@ -76,7 +76,8 @@ use crate::{
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
     },
     storage::{
-        BlobCopy, BlobId, BlobStore, Namespace, ObjectKey, Store, check_blob, read_blob,
+        BlobCopy, BlobId, BlobStore, Generation, Namespace, ObjectKey, Store, check_blob,
+        check_object, read_blob,
         spool::{Scratch, Spooled},
     },
     utils::{hash::BlobDigest, tag::CatalogKey},
@@ -112,6 +113,11 @@ pub struct VerifyReport {
     pub repaired_by_reseal: usize,
     /// Content ids missing everywhere with no usable source to re-seal from.
     pub unrecoverable: Vec<String>,
+    /// The destinations where the catalog published there that seals their
+    /// versions (or its head) is gone or damaged, in words: the versions
+    /// cannot be recovered from there alone. A repair takes the seals off
+    /// and publishes the catalog there again.
+    pub lost_catalogs: Vec<String>,
     /// What could not be looked at, read or written at a destination, in words.
     /// The copies concerned are on record as they were; everything else was
     /// checked (and repaired) all the same. A command that has any has failed.
@@ -131,6 +137,7 @@ impl VerifyReport {
             repaired_by_copy: 0,
             repaired_by_reseal: 0,
             unrecoverable: Vec::new(),
+            lost_catalogs: Vec::new(),
             troubles: Vec::new(),
         }
     }
@@ -231,14 +238,12 @@ pub async fn verify_to(
     let contents = contents_to_check(&catalog)?;
     let digests = catalog.blob_digests()?;
 
-    // For re-seal repair we need a live source file to regenerate a lost blob.
-    // Build the map only when repairing (it reads the catalog) — an existence-only
-    // verify needs no sources.
-    let source_by_id = if repair {
-        latest_source_paths(&catalog)?
-    } else {
-        HashMap::new()
-    };
+    // A repair seals a lost blob again from its source file; a check needs
+    // none (the map is read from the catalog only for a repair).
+    let source_by_id = repair
+        .then(|| latest_source_paths(&catalog))
+        .transpose()?
+        .unwrap_or_default();
 
     // Each content id is independent, so check (and repair) them concurrently with
     // a bounded pool — the same bound the upload phase uses. The work is dominated
@@ -261,6 +266,7 @@ pub async fn verify_to(
         report.troubles.push(trouble);
         unresolved.insert(dest_id);
     }
+    check_published(&catalog, recorder.as_ref(), &stores, depth, &mut report).await?;
     let mut failure = None;
     let mut ids = contents.iter();
     let mut checks = FuturesUnordered::new();
@@ -425,6 +431,83 @@ async fn admit_for(
         (true, Some(keys)) => admit_stores(catalog, stores, &keys.catalog_key).await,
         (true, None) => Err(anyhow!("A repair needs the keys of the backup")),
     }
+}
+
+/// Look at the catalog and the head, at each of `stores`, of the publication
+/// the destination has the credit of, as far as `depth` says: one that is
+/// gone or damaged is told in the report (`lost_catalogs`), and a repair (with
+/// its `recorder`) takes the credit off, so that the versions are not sealed
+/// there and the destination is owed a new publication. What cannot be
+/// looked at is a trouble, and the credit stays.
+async fn check_published(
+    catalog: &SqliteCatalog,
+    recorder: Option<&Recorder>,
+    stores: &[Dest],
+    depth: Depth,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    let head_len = u64::try_from(crate::engine::published::HEAD_LEN)?;
+    for credited in catalog.credited_publications()? {
+        let Some(dest) = stores.iter().find(|dest| dest.id == credited.dest_id) else {
+            continue;
+        };
+        let generation = Generation::new(credited.generation)?;
+        let objects = [
+            ("catalog", ObjectKey::Catalog(generation), credited.catalog),
+            (
+                "head",
+                ObjectKey::Head(generation),
+                BlobDigest {
+                    len: head_len,
+                    hash: credited.head,
+                },
+            ),
+        ];
+        let mut lost = None;
+        for (what, key, digest) in objects {
+            match look_at(&dest.store, &key, digest, depth).await? {
+                BlobCopy::Blob(()) => {}
+                BlobCopy::Gone => lost = lost.or(Some(format!("{what} {generation} is gone"))),
+                BlobCopy::Damaged => {
+                    lost = lost.or(Some(format!("{what} {generation} is damaged")));
+                }
+                BlobCopy::Unread(err) => report.troubles.push(format!(
+                    "{}: cannot look at the published {what} {generation}: {err:#}",
+                    dest.name
+                )),
+            }
+        }
+        let Some(lost) = lost else {
+            continue;
+        };
+        if let Some(recorder) = recorder {
+            let (dest_id, generation) = (credited.dest_id, credited.generation);
+            recorder
+                .call(move |records| records.withdraw_credit(dest_id, generation))
+                .await?;
+        }
+        report.lost_catalogs.push(format!("{}: {lost}", dest.name));
+    }
+    Ok(())
+}
+
+/// What the object `key` at `store` is, against `digest`, as far as `depth`
+/// says: by its size, or by its bytes.
+async fn look_at(
+    store: &Store,
+    key: &ObjectKey,
+    digest: BlobDigest,
+    depth: Depth,
+) -> Result<BlobCopy<()>> {
+    Ok(match depth {
+        Depth::Bytes => check_object(store, key, digest).await?,
+        Depth::Size => match store.head(key).await {
+            Ok(None) => BlobCopy::Gone,
+            Ok(Some(meta)) if meta.size != digest.len => BlobCopy::Damaged,
+            Ok(Some(_)) => BlobCopy::Blob(()),
+            Err(err) => BlobCopy::Unread(err),
+        },
+    })
 }
 
 /// Publish what a repair changed at the admitted `stores`, and what one of
@@ -2446,22 +2529,24 @@ mod tests {
         Ok(())
     }
 
-    /// A publication takes a generation above every one found at the
-    /// destinations it goes to (here a sealed catalog without a head, as a
-    /// host that was lost could have left). A destination that holds the last
-    /// generation there is is left out of it, and does not hold the others
-    /// back.
+    /// An object at the name of a catalog is no evidence of anything (it does
+    /// not raise the generation a publication takes, also one at the last
+    /// generation there is). Where it is in the way of a publication, it is a
+    /// conflict there alone: it is left as it is, the other destination is
+    /// published at, and the next publication takes another name.
     #[tokio::test]
-    async fn a_publication_takes_a_generation_above_any_found() -> Result<()> {
+    async fn an_object_at_the_name_of_a_catalog_holds_back_only_its_destination() -> Result<()> {
         let fx = setup(2).await?;
-        put_object(&fx, 0, "catalog/7", b"left by another host")?;
-        run_again(&fx).await?;
-        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 8]);
-        assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 8]);
-        assert_eq!(acked(&fx)?, vec![8, 8]);
-
         let last = crate::db::sqlite::GENERATION_MAX;
+        put_object(&fx, 0, "catalog/2", b"left by another host")?;
+        put_object(
+            &fx,
+            1,
+            &format!("catalog/{}", last - 1),
+            b"one below the last",
+        )?;
         put_object(&fx, 1, &format!("catalog/{last}"), b"the last one")?;
+
         let result = run_again(&fx).await?;
         let outcomes: Vec<bool> = result
             .destinations
@@ -2470,13 +2555,127 @@ mod tests {
                 matches!(
                     &report.outcome,
                     crate::engine::run::DestinationOutcome::Failed(reason)
-                        if reason.contains("the last one there is")
+                        if reason.contains("another object has its name there")
                 )
             })
             .collect();
-        assert_eq!(outcomes, vec![false, true]);
-        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 8, 9]);
-        assert_eq!(acked(&fx)?, vec![9, 8]);
+        assert_eq!(outcomes, vec![true, false]);
+        assert_eq!(acked(&fx)?, vec![1, 2]);
+        assert_eq!(sealed(&fx)?, vec![false, true]);
+
+        run_again(&fx).await?;
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 3]);
+        assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 2, 3]);
+        assert_eq!(acked(&fx)?, vec![3, 3]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
+        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        let namespace = crate::engine::testing::namespace_dir(
+            fx.dests.first().ok_or_else(|| anyhow!("no destination"))?,
+        )?;
+        assert_eq!(
+            fs::read(namespace.join("catalog/2"))?,
+            b"left by another host"
+        );
+
+        Ok(())
+    }
+
+    /// The catalog published at a destination is checked like a blob copy:
+    /// one that is gone (or, with `--deep`, has other bytes of its length)
+    /// makes a check fail, since the versions it seals cannot be recovered
+    /// from there alone. A repair takes the seals off and publishes the
+    /// catalog there again.
+    #[tokio::test]
+    async fn a_published_catalog_that_is_lost_is_published_again() -> Result<()> {
+        let fx = setup(2).await?;
+        let namespace = crate::engine::testing::namespace_dir(
+            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+        )?;
+        let catalog = namespace.join("catalog/1");
+
+        // Other bytes of the same length: only a check that reads them sees it.
+        let mut bytes = fs::read(&catalog)?;
+        if let Some(byte) = bytes.last_mut() {
+            *byte ^= 1;
+        }
+        fs::remove_file(&catalog)?;
+        fs::write(&catalog, &bytes)?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+        let report = deep_check(&fx).await?;
+        assert_eq!(report.lost_catalogs.len(), 1, "{:?}", report.lost_catalogs);
+        assert!(
+            report
+                .lost_catalogs
+                .iter()
+                .all(|lost| lost.contains("catalog 1 is damaged")),
+            "{:?}",
+            report.lost_catalogs
+        );
+
+        fs::remove_file(&catalog)?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
+        assert!(
+            report
+                .lost_catalogs
+                .iter()
+                .all(|lost| lost.contains("catalog 1 is gone")),
+            "{:?}",
+            report.lost_catalogs
+        );
+        assert_eq!(report.lost_catalogs.len(), 1);
+        assert_eq!(sealed(&fx)?, vec![true, true], "a check records nothing");
+
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.lost_catalogs.len(), 1);
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
+        assert_eq!(generations_at(&fx, 1, "catalog")?, vec![2]);
+        assert_eq!(acked(&fx)?, vec![2, 2]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
+
+        let report = deep_check(&fx).await?;
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+        assert_eq!(report.troubles, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    /// What is in place of a kept catalog and cannot be it (a link) gives its
+    /// publication up, as a kept catalog that is gone does: it holds back
+    /// nothing else (here the repair of a blob at the other destination). A
+    /// kept catalog that nothing waits for any more (a command stopped before
+    /// it let it go) is let go by the next command that publishes.
+    #[tokio::test]
+    async fn what_cannot_be_a_kept_catalog_gives_its_publication_up() -> Result<()> {
+        let fx = setup(2).await?;
+        let heads = crate::engine::testing::namespace_dir(
+            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+        )?
+        .join("heads");
+        if !deny_writes(&heads)? {
+            return Ok(());
+        }
+        let ran = run_again(&fx).await;
+        allow_writes(&heads)?;
+        ran?;
+        let directory = crate::engine::publish::publication_dir(&fx.cfg, "t");
+        let kept_file = directory.join("2.catalog");
+        let target = fx.cfg.join("kept elsewhere");
+        fs::rename(&kept_file, &target)?;
+        std::os::unix::fs::symlink(&target, &kept_file)?;
+        // Left behind by a command that settled its publication and stopped.
+        fs::write(directory.join("1.catalog"), b"settled")?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        fx.store(0)?.remove(&id).await?;
+
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(report.repaired_by_copy, 1);
+        assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 3]);
+        assert_eq!(acked(&fx)?, vec![3, 3]);
+        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert!(target.exists(), "what a link leads to is left as it is");
 
         Ok(())
     }

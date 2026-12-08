@@ -431,19 +431,28 @@ pub async fn read_blob<S: BlobStore>(
     digest: BlobDigest,
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
-    Ok(match fetch(store, id, digest.len, scratch.spool()).await? {
-        BlobCopy::Blob(spool) => {
-            let blob = spool.finish();
-            if blob.digest() == digest {
-                BlobCopy::Blob(blob)
-            } else {
-                BlobCopy::Damaged
+    Ok(
+        match fetch(
+            store,
+            &ObjectKey::Blob(id.clone()),
+            digest.len,
+            scratch.spool(),
+        )
+        .await?
+        {
+            BlobCopy::Blob(spool) => {
+                let blob = spool.finish();
+                if blob.digest() == digest {
+                    BlobCopy::Blob(blob)
+                } else {
+                    BlobCopy::Damaged
+                }
             }
-        }
-        BlobCopy::Damaged => BlobCopy::Damaged,
-        BlobCopy::Gone => BlobCopy::Gone,
-        BlobCopy::Unread(err) => BlobCopy::Unread(err),
-    })
+            BlobCopy::Damaged => BlobCopy::Damaged,
+            BlobCopy::Gone => BlobCopy::Gone,
+            BlobCopy::Unread(err) => BlobCopy::Unread(err),
+        },
+    )
 }
 
 /// [`read_blob`] without the blob: whether the copy at `store` is the blob
@@ -456,8 +465,22 @@ pub async fn check_blob<S: BlobStore>(
     id: &BlobId,
     digest: BlobDigest,
 ) -> Result<BlobCopy<()>> {
+    check_object(store, &ObjectKey::Blob(id.clone()), digest).await
+}
+
+/// [`check_blob`] for any object: a sealed catalog or a head, which are
+/// counted only when the whole object has the digest on record.
+///
+/// # Errors
+/// Returns an error only when the digest could not be taken (not about the
+/// object).
+pub async fn check_object<S: BlobStore>(
+    store: &S,
+    key: &ObjectKey,
+    digest: BlobDigest,
+) -> Result<BlobCopy<()>> {
     Ok(
-        match fetch(store, id, digest.len, BlobDigester::default()).await? {
+        match fetch(store, key, digest.len, BlobDigester::default()).await? {
             BlobCopy::Blob(digester) if digester.digest() == digest => BlobCopy::Blob(()),
             BlobCopy::Blob(_) | BlobCopy::Damaged => BlobCopy::Damaged,
             BlobCopy::Gone => BlobCopy::Gone,
@@ -466,16 +489,15 @@ pub async fn check_blob<S: BlobStore>(
     )
 }
 
-/// Read the copy of the blob of `id` at `store`, which is `len` bytes long,
-/// into `sink`: what it is when it cannot be read, and the sink when it was.
+/// Read the object `key` at `store`, which is `len` bytes long, into `sink`:
+/// what it is when it cannot be read, and the sink when it was.
 async fn fetch<S: BlobStore, W: Write + Send + 'static>(
     store: &S,
-    id: &BlobId,
+    key: &ObjectKey,
     len: u64,
     sink: W,
 ) -> Result<BlobCopy<W>> {
-    let key = ObjectKey::Blob(id.clone());
-    let err = match store.get_whole_into(&key, len, sink).await {
+    let err = match store.get_whole_into(key, len, sink).await {
         Ok(sink) => return Ok(BlobCopy::Blob(sink)),
         Err(err) if err.downcast_ref::<OtherLength>().is_some() => return Ok(BlobCopy::Damaged),
         // Not about the copy: it was not compared.
@@ -488,7 +510,7 @@ async fn fetch<S: BlobStore, W: Write + Send + 'static>(
     // it was last looked at is gone, and one that is there with another
     // length is not the blob, read or not. Only what may still be the blob is
     // unread.
-    Ok(match store.head(&key).await {
+    Ok(match store.head(key).await {
         Ok(None) => BlobCopy::Gone,
         Ok(Some(meta)) if meta.size != len => BlobCopy::Damaged,
         Ok(Some(_)) | Err(_) => BlobCopy::Unread(err),

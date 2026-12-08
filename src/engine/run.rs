@@ -1651,6 +1651,20 @@ impl KeyCaches {
         })
     }
 
+    /// Whether a configured file is in the publication directory of a backup
+    /// of the configuration directory, whichever way its directory is named.
+    /// What cannot be told (its directory cannot be looked at) is not scanned:
+    /// the message says why.
+    async fn publishes_configured(&self, file: &Path) -> Result<bool, String> {
+        let (Some(directory), Some(name)) = (file.parent(), file.file_name()) else {
+            return Ok(false);
+        };
+        let directory = tokio::fs::canonicalize(directory)
+            .await
+            .map_err(|err| format!("Cannot read configured file {}: {err}", escaped_path(file)))?;
+        Ok(self.in_publication_directory(&directory.join(name)))
+    }
+
     /// Whether a configured file, which was just found to be a regular file,
     /// is a key cache, whichever way it is named. What cannot be told (its
     /// directory or the file cannot be looked at, or the file is not there any
@@ -1702,6 +1716,19 @@ async fn leave_out_configured(
     skipped_files_log: &Path,
     queued: &mut QueuedScan,
 ) -> Result<bool> {
+    match key_caches.publishes_configured(file).await {
+        Ok(false) => {}
+        Ok(true) => {
+            log_publication_file(skipped_files_log, file).await?;
+            queued.reported_entries += 1;
+            return Ok(true);
+        }
+        Err(message) => {
+            log_skipped_entry(skipped_files_log, &message).await?;
+            queued.skipped_entries += 1;
+            return Ok(true);
+        }
+    }
     match key_caches.holds_configured(file).await {
         Ok(false) => Ok(false),
         Ok(true) => {
@@ -3655,6 +3682,65 @@ mod tests {
             log.contains(&linked.join("other.wkey").display().to_string()),
             "{log}"
         );
+        Ok(())
+    }
+
+    /// What is in the publication directory of a backup of the configuration
+    /// directory (a catalog being sealed, a sealed one kept until it is
+    /// published) is not stored, whether a directory walk reaches it or it is
+    /// a configured file, and the log says so.
+    #[tokio::test]
+    async fn the_publication_directories_are_left_out_of_the_sources() -> Result<()> {
+        use crate::engine::create::{CreateBackupRequest, created as create};
+
+        let tmp = TempRoot::new()?;
+        let src = std::fs::canonicalize(tmp.path())?.join("src");
+        let cfg = src.join(".backup");
+        let publishing = cfg.join(".other.publish");
+        fs::create_dir_all(&publishing)?;
+        fs::write(publishing.join("snapshot"), b"a catalog being sealed")?;
+        fs::write(publishing.join("4.catalog"), b"a sealed catalog")?;
+        fs::write(src.join("a.txt"), b"a")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: vec![publishing.join("snapshot")],
+            destinations: Vec::new(),
+        })?;
+
+        let naming_key: NamingKey =
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let result = run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            temp_dir: None,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+            progress: None,
+            naming_key,
+            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
+        })
+        .await?;
+
+        let stored: Vec<PathBuf> = SqliteCatalog::open(&cfg.join("t.db"))?
+            .restore_entries(result.version)?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert!(stored.contains(&src.join("a.txt")), "{stored:?}");
+        let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
+        for file in [publishing.join("snapshot"), publishing.join("4.catalog")] {
+            assert!(!stored.contains(&file), "{stored:?}");
+            assert!(
+                log.contains(&format!(
+                    "Catalog being published left out: {}",
+                    file.display()
+                )),
+                "{log}"
+            );
+        }
         Ok(())
     }
 

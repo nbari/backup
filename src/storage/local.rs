@@ -1059,11 +1059,14 @@ fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Gen
     };
 
     // One entry at a time: only the highest is kept, however many there are.
+    // The type of each comes with the listing; only a file system that does
+    // not give it has each entry looked at.
     let listing = rustix::fs::Dir::read_from(&directory)
         .map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
     let mut highest = None;
     for entry in listing {
         let entry = entry.map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+        let listed = entry.file_type();
         let entry = entry.file_name().to_bytes();
         if entry == b"." || entry == b".." {
             continue;
@@ -1074,9 +1077,14 @@ fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Gen
             .map_err(|err| anyhow!("{err} (in {})", path.display()))?;
         let name = generation.to_string();
         let object = path.join(&name);
-        let stat = rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|err| anyhow!("cannot look at {}: {err}", object.display()))?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        let file_type = if listed == FileType::Unknown {
+            let stat = rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|err| anyhow!("cannot look at {}: {err}", object.display()))?;
+            FileType::from_raw_mode(stat.st_mode)
+        } else {
+            listed
+        };
+        if file_type != FileType::RegularFile {
             return Err(anyhow!("{} is not an object", object.display()));
         }
         highest = highest.max(Some(generation));

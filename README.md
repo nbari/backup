@@ -167,7 +167,10 @@ finishes it there before it does anything else; that destination is reported
 as failed until then. Leave that directory alone: a kept catalog that is gone
 is given up, and the next command publishes a new one in its place. A run
 never stores what is in it (the skipped-files log says "Catalog being
-published left out").
+published left out"). `backup verify` checks the published catalog at each
+destination too (its size, or with `--deep` its bytes): one that is gone or
+damaged makes the check fail, and `verify --repair` publishes it there
+again.
 
 A run fills a destination with what is backed up *now*. Files that only earlier
 versions have are not copied to a destination that was added later, so those

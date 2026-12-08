@@ -204,17 +204,24 @@ The catalog is published (`engine::publish`) at the end of a run, and of a
 repair, when an admitted destination is owed one (`owed_publication`: its
 credit is below the generation of a replaced key, of a change of copies, or
 of a completed version). A publication takes a generation above the
-catalog's and above every one seen at the destinations it goes to
-(`Admitted::seen`; one at `GENERATION_MAX` is left out, the others go on), and
-is on record (`record_publication`: the sealed catalog's digest and each
+catalog's and above the head taken at each destination it goes to
+(`Admitted::seen`; the name of a catalog there is no evidence, and an object
+at it is a conflict at that destination alone), and is on record (`record_publication`: the sealed catalog's digest and each
 head's) before the sealed catalog is kept in `.{name}.publish/{g}.catalog` of
 the configuration directory, then created at each destination, catalog
 first, then the head, and acknowledged (`acknowledge`: the floor raised, the
 credit given). What is pending is taken up from the kept catalog (`resume`)
 after the reconcile and before anything else is written; a kept catalog
-that is gone, or not the one on record, gives its publication up, and its
-generation is never used again. A run never scans that directory, and `new`
-refuses a name that has one.
+that is gone, a link, or not the one on record, gives its publication up,
+and its generation is never used again; one that cannot be read holds back
+only its destinations. A kept catalog that nothing waits for is let go by the
+next command that opens the directory. What cannot be done locally (the
+directory, the seal) is a failure of the destinations, not of the command.
+`verify` looks at the catalog and the head each destination has the credit
+of (`credited_publications`), by size or, with `--deep`, by bytes: one that
+is gone or damaged fails a check, and a repair takes the credit off
+(`withdraw_credit`, the floor stays) and publishes again. A run never scans
+that directory, and `new` refuses a name that has one.
 
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are

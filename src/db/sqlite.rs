@@ -111,6 +111,18 @@ pub struct HeadEvidence {
     pub catalog: Option<[u8; 32]>,
 }
 
+/// The publication a destination has the credit of
+/// ([`SqliteCatalog::credited_publications`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreditedPublication {
+    pub dest_id: i64,
+    pub generation: u64,
+    /// The BLAKE3 of the head made for the destination.
+    pub head: [u8; 32],
+    /// The digest of the sealed catalog.
+    pub catalog: BlobDigest,
+}
+
 /// A publication of the catalog that is not confirmed everywhere it was
 /// meant for yet: what it is, and where it is still to be confirmed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1249,6 +1261,63 @@ impl SqliteCatalog {
             params![generation, dest_id],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// The publication each destination has the credit of (its catalog and
+    /// head are to be there for the versions it seals to be recoverable from
+    /// it alone): its destination, its generation, the BLAKE3 of the head
+    /// made for the destination, and the digest of the sealed catalog.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn credited_publications(&self) -> Result<Vec<CreditedPublication>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.dest_id, h.gen, h.head_digest, p.catalog_len, p.catalog_digest
+             FROM Destinations d
+             JOIN PublicationHeads h
+               ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
+             JOIN Publications p ON p.gen = h.gen
+             ORDER BY d.dest_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (dest_id, generation, head, len, hash) = row?;
+            Ok(CreditedPublication {
+                dest_id,
+                generation: u64::try_from(generation)?,
+                head: digest_of(head)?,
+                catalog: BlobDigest {
+                    len: u64::try_from(len)?,
+                    hash: digest_of(hash)?,
+                },
+            })
+        })
+        .collect()
+    }
+
+    /// Take the credit of the publication `generation` from the destination
+    /// `dest_id`, whose catalog or head was found gone or damaged there: the
+    /// versions it sealed there are not sealed any more, and the destination
+    /// is owed a new publication. Its floor stays where it is.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be written.
+    pub fn withdraw_credit(&self, dest_id: i64, generation: u64) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "UPDATE Destinations SET acked_gen = 0 WHERE dest_id = ?1 AND acked_gen = ?2",
+            params![dest_id, i64::try_from(generation)?],
+        )?;
         Ok(())
     }
 
