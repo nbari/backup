@@ -355,13 +355,15 @@ contract tests (`storage::contract`).
   directories they looked at and made, held open between the two.
 - `new` makes a backup in a staging directory of its own in the
   configuration directory (`.new-` and 16 hex digits, mode 0700, its file
-  `backup` naming the backup), where no command looks for one: the catalog,
-  then the destinations and their markers, then the key cache, then the whole
-  definition in one transaction, after which the catalog is folded into one
-  file (no write-ahead log beside it). Once the recovery phrase was written
-  and flushed it moves the catalog to its place (looked at again, under the
-  lock: nothing is replaced) and then the key cache, and removes the staging
-  directory. A `new` that stops leaves only its staging directory, and
+  `backup` naming the backup), where no command looks for one (its catalog is
+  `catalog`, no backup's name, so not even a command pointed at it with
+  `--config` finds one): the catalog, then the destinations and their
+  markers, then the whole definition in one transaction, after which the
+  catalog is folded into one file (no write-ahead log beside it). The keys
+  stay in memory: no key is written there. Once the recovery phrase was
+  written and flushed it moves the catalog to its place (looked at again,
+  under the lock: nothing is replaced), removes the staging directory and
+  writes the key cache. A `new` that stops leaves only its staging directory, and
   nothing is ever stored under keys whose phrase was never surely given. The
   next `new` of the same name removes the staging directories that name it,
   and in them only what a `new` makes there; what is where a backup is kept

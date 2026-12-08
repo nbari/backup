@@ -32,14 +32,16 @@ pub struct CreateBackupResult {
     pub db_path: PathBuf,
 }
 
-/// A backup that `new` made and has not finished: whole, with its
-/// destinations and key cache, but in a directory of its own (the staging
-/// directory) where no command looks for a backup, until [`Created::finish`]
-/// puts it in place, which the caller does once it has given the recovery
-/// phrase. It holds the backup's lock until then.
+/// A backup that `new` made and has not finished: its catalog whole, with its
+/// destinations, but in a directory of its own (the staging directory) where
+/// no command looks for a backup, until [`Created::finish`] puts it in place
+/// and writes its key cache, which the caller does once it has given the
+/// recovery phrase. It holds the backup's lock and the keys until then: a
+/// `new` that stops leaves no key anywhere.
 pub struct Created {
     result: CreateBackupResult,
     staging: Staging,
+    keys: crate::utils::crypto::BackupKeys,
     _lock: CatalogLock,
 }
 
@@ -50,9 +52,10 @@ impl Created {
         &self.result.recovery_phrase
     }
 
-    /// Finish the backup: put its catalog in place, then its key cache. From
-    /// then on it is one that commands take. A `new` that stops before leaves
-    /// only its staging directory, which the next `new` of the name removes.
+    /// Finish the backup: put its catalog in place, then write its key cache.
+    /// From then on it is one that commands take. A `new` that stops before
+    /// leaves only its staging directory, which the next `new` of the name
+    /// removes.
     ///
     /// # Errors
     /// Returns an error if something came to be where the catalog goes, or if
@@ -67,18 +70,25 @@ impl Created {
         if !is_absent(db_path)? {
             return Err(anyhow!("A backup with the name '{name}' already exists"));
         }
-        std::fs::rename(self.staging.dir.join(format!("{name}.db")), db_path)
+        std::fs::rename(self.staging.catalog(), db_path)
             .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))?;
         sync_directory(config_dir)?;
+        let _ = self.staging.remove();
+        // The catalog keeps the public key only. The naming key and the
+        // catalog key are cached in {name}.wkey so cron runs stay unattended;
+        // the phrase gives them again.
         let wkey_path = wkey::wkey_path(config_dir, name);
         let installed = if is_absent(&wkey_path)? {
-            std::fs::rename(wkey::wkey_path(&self.staging.dir, name), &wkey_path)
-                .map_err(|err| anyhow!("{err}"))
-                .and_then(|()| sync_directory(config_dir))
+            wkey::write_keys(
+                config_dir,
+                name,
+                &self.keys.public_key,
+                &self.keys.naming_key,
+                &self.keys.catalog_key,
+            )
         } else {
             Err(anyhow!("something is there already"))
         };
-        let _ = self.staging.remove();
         installed.map_err(|err| {
             anyhow!(
                 "The backup '{name}' was made, but its key cache {} could not be put in place \
@@ -302,12 +312,13 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     // of the same name can be tried again.
     let staging = Staging::make(&request.config_dir, &request.name)?;
     match initialize(&staging, request) {
-        Ok(recovery_phrase) => Ok(Created {
+        Ok((recovery_phrase, keys)) => Ok(Created {
             result: CreateBackupResult {
                 recovery_phrase,
                 db_path,
             },
             staging,
+            keys,
             _lock: lock,
         }),
         Err(err) => match staging.remove() {
@@ -317,30 +328,23 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     }
 }
 
-/// Make the catalog, the destinations and the key cache of a new backup in
-/// `staging`; the recovery phrase. The catalog is left as one file, closed.
-fn initialize(staging: &Staging, request: CreateBackupRequest) -> Result<String> {
+/// Make the catalog and the destinations of a new backup, the catalog in
+/// `staging`; the recovery phrase and the keys. The catalog is left as one
+/// file, closed.
+fn initialize(
+    staging: &Staging,
+    request: CreateBackupRequest,
+) -> Result<(String, crate::utils::crypto::BackupKeys)> {
     let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
     let keys = backup_keys(&mnemonic)?;
 
     debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
 
-    let db_path = staging.dir.join(format!("{}.db", request.name));
+    let db_path = staging.catalog();
     let catalog = SqliteCatalog::initialize(&db_path)?;
     let namespace = Namespace::of(&keys.public_key);
     let made = make_destination_directories(&request.destinations, &[], &namespace)?;
     let idents = destination::enroll(made, &keys.catalog_key, &[])?;
-
-    // The catalog keeps the public key only. The naming key and the catalog
-    // key are cached in {name}.wkey so cron runs stay unattended; the phrase
-    // gives them again.
-    wkey::write_keys(
-        &staging.dir,
-        &request.name,
-        &keys.public_key,
-        &keys.naming_key,
-        &keys.catalog_key,
-    )?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);
     catalog.save_definition(
@@ -353,12 +357,14 @@ fn initialize(staging: &Staging, request: CreateBackupRequest) -> Result<String>
     drop(catalog);
     SqliteCatalog::fold_into_file(&db_path)?;
 
-    Ok(mnemonic.to_string())
+    Ok((mnemonic.to_string(), keys))
 }
 
 /// Where a `new` makes a backup until it is finished: a directory of its own
 /// in the configuration directory, `.new-` and 16 hex digits, that names the
-/// backup in its file `backup`. No command looks for a backup there.
+/// backup in its file `backup`. No command looks for a backup there, not even
+/// one pointed at it (`--config`): its catalog is `catalog`, which is no
+/// backup's name. It holds no key.
 struct Staging {
     dir: PathBuf,
     name: String,
@@ -432,19 +438,30 @@ impl Staging {
         Ok(())
     }
 
+    /// The catalog in the staging directory.
+    fn catalog(&self) -> PathBuf {
+        self.dir.join("catalog")
+    }
+
     /// Remove what a `new` makes in the staging directory, then the directory.
     /// A directory that holds anything else is left.
     fn remove(&self) -> Result<()> {
-        let db_path = self.dir.join(format!("{}.db", self.name));
-        let wkey_path = wkey::wkey_path(&self.dir, &self.name);
-        wkey::remove_leftover(&self.dir, &self.name)?;
-        for path in made_paths(&db_path, &wkey_path)
-            .iter()
-            .chain([&self.dir.join("backup")])
-        {
-            match std::fs::remove_file(path) {
+        let catalog = self.catalog();
+        let beside = |suffix: &str| {
+            let mut path = catalog.as_os_str().to_owned();
+            path.push(suffix);
+            PathBuf::from(path)
+        };
+        for path in [
+            catalog.clone(),
+            beside("-journal"),
+            beside("-wal"),
+            beside("-shm"),
+            self.dir.join("backup"),
+        ] {
+            match std::fs::remove_file(&path) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(anyhow!("Cannot remove {}: {err}", escaped_path(path)));
+                    return Err(anyhow!("Cannot remove {}: {err}", escaped_path(&path)));
                 }
                 _ => {}
             }
@@ -551,8 +568,24 @@ mod tests {
             !db_path.exists() && !cfg.join("t.wkey").exists(),
             "{staged:?}"
         );
-        // A `new` that stops: what it made stays in its staging directory.
+        // A `new` that stops: what it made stays in its staging directory,
+        // which holds no key cache, and no catalog that a command pointed at
+        // it would take for a backup.
         drop(stopped);
+        let mut found = Vec::new();
+        let mut dirs = vec![cfg.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    found.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(found, ["backup", "catalog", "t.lock"]);
         assert!(SqliteCatalog::open(&db_path).is_err());
         let keys = backup_keys(&Mnemonic::parse_in_normalized(Language::English, &first)?)?;
         let ran = run(RunBackupRequest {
