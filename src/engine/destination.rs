@@ -190,9 +190,10 @@ pub(crate) async fn admit(
 
     // It is the destination on record from here on: what is refused now is
     // what it holds.
-    let tip = take_tip(catalog, destination, &store, key, ident)
-        .await
-        .map_err(|err| anyhow::Error::new(Identified(err)))?;
+    let tip = match take_tip(catalog, destination, &store, key, ident).await {
+        Ok(tip) => tip,
+        Err(error) => return Err(anyhow::Error::new(Identified { error, store })),
+    };
 
     // Only a head that was taken counts: the name of a catalog is no
     // evidence of anything (an object there that is not the catalog of a
@@ -203,21 +204,34 @@ pub(crate) async fn admit(
 
 /// A refusal of a destination that holds its own marker: it is the
 /// destination on record, and what is refused is what it holds (its heads).
-#[derive(Debug)]
-pub(crate) struct Identified(anyhow::Error);
+pub(crate) struct Identified {
+    error: anyhow::Error,
+    /// Its store, held to the namespace in which the marker was found: what
+    /// is looked at there after the refusal is on that disk, wherever its
+    /// path leads meanwhile.
+    store: Store,
+}
+
+impl std::fmt::Debug for Identified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.error)
+    }
+}
 
 impl std::fmt::Display for Identified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.0)
+        write!(f, "{:#}", self.error)
     }
 }
 
 impl std::error::Error for Identified {}
 
-/// Whether `err`, a refusal of [`admit`], is of a destination that holds its
-/// own marker.
-pub(crate) fn is_identified(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Identified>().is_some()
+/// The store of the destination that `err`, a refusal of [`admit`], refused
+/// for what it holds (it holds its own marker), held to the namespace in
+/// which the marker was found; none for any other refusal.
+pub(crate) fn identified_store(err: &anyhow::Error) -> Option<Store> {
+    err.downcast_ref::<Identified>()
+        .map(|identified| identified.store.clone())
 }
 
 /// The head of `store` (the destination `destination`, identified as
@@ -608,6 +622,39 @@ mod tests {
             .create_spooled(&ObjectKey::Catalog(past), &Spooled::of(vec![1]))
             .await?;
         assert_eq!(fx.admit(fx.dest(1)?).await?.seen, 0);
+
+        Ok(())
+    }
+
+    /// A destination refused for what it holds (its marker is its own) gives
+    /// its store held to the namespace where the marker was found: what is
+    /// looked at there after the refusal is on that disk, also once its path
+    /// leads to another one; any other refusal gives none.
+    #[tokio::test]
+    async fn a_refusal_for_what_is_held_keeps_the_disk_it_looked_at() -> Result<()> {
+        let fx = Fixture::new()?;
+        let (one, two) = (fx.dest(0)?, fx.dest(1)?);
+        let ident = fx
+            .record(one)?
+            .ident
+            .ok_or_else(|| anyhow!("not enrolled"))?;
+        fx.put_head(one, 1, fx.head(1, ident)?).await?;
+        let Err(err) = fx.admit(one).await else {
+            return Err(anyhow!("a head this catalog does not know was taken"));
+        };
+        let store = identified_store(&err).ok_or_else(|| anyhow!("not identified"))?;
+
+        let aside = fx.tmp.path().join("aside");
+        fs::rename(one, &aside)?;
+        fs::rename(two, one)?;
+        fs::rename(&aside, two)?;
+        let found = read_marker(&*fx.key()?, &read_marker_bytes(&store).await?)?;
+        assert_eq!(found, ident);
+        // The disk at its path now is the other one: refused for its marker.
+        let Err(err) = fx.admit(one).await else {
+            return Err(anyhow!("a swapped disk was admitted"));
+        };
+        assert!(identified_store(&err).is_none());
 
         Ok(())
     }

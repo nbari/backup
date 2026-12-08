@@ -231,7 +231,7 @@ pub async fn verify_to(
         stores.iter().chain(
             refused
                 .iter()
-                .filter_map(|refusal| refusal.identified.then_some(&refusal.dest)),
+                .filter_map(|refusal| refusal.identified.as_ref()),
         ),
         depth,
     )
@@ -766,9 +766,8 @@ async fn admit_stores(
                 ..dest
             }),
             Err(err) => refused.push(Refusal {
-                identified: destination::is_identified(&err),
+                identified: destination::identified_store(&err).map(|store| Dest { store, ..dest }),
                 why: format!("{err:#}; nothing there was checked or repaired"),
-                dest,
             }),
         }
     }
@@ -777,10 +776,10 @@ async fn admit_stores(
 
 /// A destination that a repair refused.
 struct Refusal {
-    dest: Dest,
-    /// Whether it holds its own marker: it is the destination on record, and
-    /// what was refused is what it holds.
-    identified: bool,
+    /// When it holds its own marker (it is the destination on record, and
+    /// what was refused is what it holds): the destination, its store held
+    /// to the namespace in which the marker was found.
+    identified: Option<Dest>,
     /// Why, in words.
     why: String,
 }
