@@ -40,8 +40,9 @@ use x25519_dalek::PublicKey;
 /// no bound on a generation and let credit go above the floor, and format 9
 /// (never released either) could hold a backup that `new` had not finished.
 /// Format 10 (never released) had no attempt number for an intended write,
-/// nor an index of file names by content.
-pub(crate) const CATALOG_FORMAT: i64 = 11;
+/// nor an index of file names by content, and format 11 (never released) did
+/// not count the copies recorded lost.
+pub(crate) const CATALOG_FORMAT: i64 = 12;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -619,39 +620,6 @@ impl SqliteCatalog {
         }
     }
 
-    /// The completed versions that the destinations `at` do not hold, each
-    /// with the destination: as the catalog is at one time.
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be read.
-    pub fn unheld_versions(&self, at: &[i64]) -> Result<BTreeSet<(i64, i64)>> {
-        let mut conn = self.pool.get()?;
-        // Deferred: a read, also of a catalog opened only to be read.
-        let conn = conn.transaction()?;
-        let mut unheld = BTreeSet::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT Versions.version_id
-                 FROM Versions
-                 WHERE Versions.completed_at IS NOT NULL
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM HeldVersions
-                       WHERE HeldVersions.version_id = Versions.version_id
-                         AND HeldVersions.dest_id = ?1
-                   )",
-            )?;
-            for &dest_id in at {
-                let mut rows = stmt.query(params![dest_id])?;
-                while let Some(row) = rows.next()? {
-                    unheld.insert((row.get(0)?, dest_id));
-                }
-            }
-        }
-        conn.finish()?;
-        Ok(unheld)
-    }
-
     /// For every content id the catalog knows, the destinations that are
     /// recorded as holding its blob. Content that was never stored anywhere is
     /// listed with no destination: its key is recorded, a blob under it is not.
@@ -723,6 +691,15 @@ impl SqliteCatalog {
                 }
                 CopyState::Lost => {
                     tx.execute(
+                        "UPDATE Generations SET losses = losses + 1
+                         WHERE EXISTS (
+                             SELECT 1 FROM BlobCopies
+                             WHERE file_id = ?1 AND dest_id = ?2
+                               AND state IN ('uploaded', 'verified')
+                         )",
+                        params![file_id, dest_id],
+                    )?;
+                    tx.execute(
                         "INSERT INTO BlobCopies (file_id, dest_id, state)
                          VALUES (?1, ?2, 'pending')
                          ON CONFLICT (file_id, dest_id) DO UPDATE
@@ -738,6 +715,16 @@ impl SqliteCatalog {
         tx.commit()?;
 
         Ok(())
+    }
+
+    /// How many copies that counted were recorded lost, ever: a number that
+    /// only grows.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn losses(&self) -> Result<i64> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row("SELECT losses FROM Generations", [], |row| row.get(0))?)
     }
 
     /// Record, at each of these destinations, the completed versions that it
@@ -1981,6 +1968,8 @@ const DESTINATION_SCHEMA: &str = "
     -- generation on a catalog is owed to every destination: `rekey_gen` since
     -- a content key was replaced (a catalog before it holds the old key),
     -- `copies_changed_gen` since a copy was recorded written or lost.
+    -- `losses` counts the copies that counted and were recorded lost: a check,
+    -- which takes no lock, tells by it whether one was while it went on.
     CREATE TABLE Generations (
         one INTEGER PRIMARY KEY CHECK (one = 1),
         catalog_gen INTEGER NOT NULL DEFAULT 0
@@ -1988,7 +1977,8 @@ const DESTINATION_SCHEMA: &str = "
         rekey_gen INTEGER NOT NULL DEFAULT 0
             CHECK (rekey_gen BETWEEN 0 AND 4611686018427387905),
         copies_changed_gen INTEGER NOT NULL DEFAULT 0
-            CHECK (copies_changed_gen BETWEEN 0 AND 4611686018427387905)
+            CHECK (copies_changed_gen BETWEEN 0 AND 4611686018427387905),
+        losses INTEGER NOT NULL DEFAULT 0 CHECK (losses >= 0)
     ) STRICT;
     INSERT INTO Generations (one) VALUES (1);
 
@@ -3540,6 +3530,22 @@ mod tests {
 
     /// A blob is on record, with the key it was sealed under, from the moment
     /// it is written: before its version is, and also if that never comes.
+    /// Only a copy that counted is a loss when it is recorded lost: one that
+    /// was lost already, or never made, is not counted again.
+    #[test]
+    fn a_loss_is_counted_once() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with_destinations()?;
+        scan(&catalog, &[(b"/b/x", "h1")])?;
+        catalog.record_sealed_copy("h1", &sealed_key(&[5; 61], &[4; 32]), a)?;
+        assert_eq!(catalog.losses()?, 0);
+        let lost = |dest_id| ("h1".to_string(), dest_id, CopyState::Lost);
+        catalog.record_copy_states(&[lost(a)])?;
+        assert_eq!(catalog.losses()?, 1);
+        catalog.record_copy_states(&[lost(a), lost(b)])?;
+        assert_eq!(catalog.losses()?, 1);
+        Ok(())
+    }
+
     /// The files of a content come in the order of their paths, whatever the
     /// order they were recorded in: a repair tries them in that order.
     #[test]

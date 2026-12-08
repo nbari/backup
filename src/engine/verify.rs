@@ -58,8 +58,8 @@
 //! recovered from there alone is told as the catalog is then: a version that
 //! a run completed meanwhile is the latest one by then. A check during which
 //! a version was completed cannot tell whether that version is whole, nor
-//! one during which a repair recorded lost a copy that a version held at a
-//! destination needs: it fails, saying so.
+//! one during which a repair recorded a copy lost (`losses` in the catalog)
+//! whether it found that copy in place: it fails, saying so.
 //!
 //! The content that every destination is to hold is that of the versions, old
 //! ones included. Content that is on record and that no version has (a run
@@ -381,9 +381,7 @@ pub async fn verify_to(
             scratch: &scratch,
         });
     // What the catalog was when a check began to go through the contents.
-    let began = (!repair)
-        .then(|| Began::of(&catalog, &stores))
-        .transpose()?;
+    let began = (!repair).then(|| Began::of(&catalog)).transpose()?;
     let failure = check_contents(
         &catalog,
         depth,
@@ -838,7 +836,7 @@ async fn published_last<'a>(
                 .to_string(),
         );
     }
-    let now = Began::of(catalog, admitted)?;
+    let now = Began::of(catalog)?;
     if let Some(latest) = now.latest
         && began.latest != Some(latest)
     {
@@ -847,15 +845,12 @@ async fn published_last<'a>(
              again once no run is going on"
         ));
     }
-    for (version, dest_id) in now.unheld.difference(&began.unheld) {
-        let name = admitted
-            .iter()
-            .find(|dest| dest.id == *dest_id)
-            .map_or("a destination", |dest| dest.name.as_str());
-        report.troubles.push(format!(
-            "{name}: a copy that version {version} needs there was recorded lost while the \
-             check went on: check again once no repair is going on"
-        ));
+    if now.losses != began.losses {
+        report.troubles.push(
+            "a copy on record was recorded lost while the check went on: check again once no \
+             repair is going on"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -865,17 +860,15 @@ async fn published_last<'a>(
 struct Began {
     /// The latest version.
     latest: Option<i64>,
-    /// The completed versions the admitted destinations do not hold, each
-    /// with the destination.
-    unheld: std::collections::BTreeSet<(i64, i64)>,
+    /// How many copies that counted were recorded lost by then.
+    losses: i64,
 }
 
 impl Began {
-    fn of(catalog: &SqliteCatalog, admitted: &[Dest]) -> Result<Self> {
-        let ids: Vec<i64> = admitted.iter().map(|dest| dest.id).collect();
+    fn of(catalog: &SqliteCatalog) -> Result<Self> {
         Ok(Self {
             latest: catalog.latest_version()?,
-            unheld: catalog.unheld_versions(&ids)?,
+            losses: catalog.losses()?,
         })
     }
 }
@@ -3793,7 +3786,7 @@ mod tests {
             let (catalog, stores) = (&catalog, &stores);
             async move {
                 let mut report = VerifyReport::of(1, 0);
-                let mut began = Began::of(catalog, stores)?;
+                let mut began = Began::of(catalog)?;
                 began.latest = latest;
                 published_last(
                     catalog,
@@ -3817,7 +3810,7 @@ mod tests {
         // A copy that a repair records lost while the check goes on takes the
         // version off what the destination holds: the check does not vouch
         // for it either.
-        let began = Began::of(&catalog, &stores)?;
+        let began = Began::of(&catalog)?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let dest_id = stores
             .first()
@@ -3837,7 +3830,7 @@ mod tests {
             report
                 .troubles
                 .iter()
-                .any(|said| said.contains("version 1 needs there was recorded lost")),
+                .any(|said| said.contains("was recorded lost while the check went on")),
             "{:?}",
             report.troubles
         );

@@ -477,7 +477,10 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   the first generation that has a version, and `Publications`,
   `PublicationHeads`, `Proposals` and `WriteIntents` record the catalogs being
   published and the blob writes that may have left something at a
-  destination. `VersionSeals` is a view: the one seal rule (below).
+  destination. `VersionSeals` is a view: the one seal rule (below). Since
+  format 12 `Generations.losses` counts the copies that counted and were
+  recorded lost, so that a check, which takes no lock, can tell whether a
+  repair recorded one while it went on.
 - `Paths` / `Versions` otherwise unchanged.
 
 ### 6.7 Snapshot / upload split (#19, #8)
