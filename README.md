@@ -551,8 +551,11 @@ What is in the way stays, unless you say otherwise:
   has a link to it, and a link that leads to one of them is not replaced. They
   are recognized by what they are, so also through a link or under another
   spelling of their name; what is not there (a destination whose disk is not
-  mounted, a file that SQLite has not made next to the catalog yet) is known by
-  its path alone, as it is written. Two things are not recognized: a part of
+  mounted) is known by its path alone, as it is written. The files SQLite makes
+  next to the catalog (`-wal`, `-shm`, `-journal`) are kept free in its
+  directory under any spelling that differs only in case, whether they are
+  there or not, since a volume that ignores case takes those for one name: a
+  restored file with such a name is reported, not written. Two things are not recognized: a part of
   such a directory that is mounted a second time somewhere else, and what a
   link *inside* a destination leads to. Do not restore over those.
 - Two files whose names are the same to the filesystem restored into (`A` and

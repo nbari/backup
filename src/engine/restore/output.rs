@@ -104,6 +104,13 @@ pub(super) struct OutputOptions {
     /// of the backup, and the links that lead to them. Each path is the entry
     /// it names; a link is not followed.
     pub(super) kept_out: Vec<PathBuf>,
+    /// Names that are kept free in the directory they are in, whether or not
+    /// something has them now, under any spelling that differs only in case:
+    /// what SQLite makes next to the catalog when it needs it. A volume that
+    /// takes `A` and `a` for one name would give a restored file the name.
+    /// Each path's directory exists (the catalog is in it), and is known by
+    /// what it is.
+    pub(super) kept_free: Vec<PathBuf>,
 }
 
 /// The directory a restore writes into.
@@ -113,6 +120,9 @@ pub(super) struct Output {
     /// The directories of the backup and the links to them that exist, by
     /// what they are.
     kept_out: HashSet<Inode>,
+    /// The names kept free, by the directory they are in (see
+    /// [`OutputOptions::kept_free`]).
+    kept_free: Vec<(Inode, OsString)>,
     /// In the name of every temporary file: what no name of the restore has.
     nonce: u128,
     /// Makes the names of the temporary files differ.
@@ -145,7 +155,23 @@ impl Output {
         let OutputOptions {
             overwrite,
             kept_out,
+            kept_free,
         } = options;
+        let kept_free = kept_free
+            .iter()
+            .map(|path| {
+                let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+                    return Err(anyhow!("{} names no file", escaped_path(path)));
+                };
+                let held = rustix::fs::stat(directory).map_err(|err| {
+                    anyhow!(
+                        "Cannot tell what {} is, which belongs to the backup: {err}",
+                        escaped_path(directory)
+                    )
+                })?;
+                Ok((inode_of(&held), name.to_os_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut identities = HashSet::new();
         for path in &kept_out {
             match lstat(path) {
@@ -175,6 +201,7 @@ impl Output {
             root,
             overwrite,
             kept_out: identities,
+            kept_free,
             nonce: u128::from_le_bytes(nonce),
             sequence: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
@@ -220,6 +247,8 @@ impl Output {
                 ));
             }
         }
+
+        self.may_have_name(&directory, name)?;
 
         // What has the name now is what would be found when the file is put
         // in place: told before its content is fetched for nothing. (The step
@@ -422,6 +451,25 @@ impl Output {
         Ok(outcome)
     }
 
+    /// Whether a file may have `name` in `directory`: not a name kept free
+    /// there, under any spelling that differs from it only in case.
+    fn may_have_name(&self, directory: &OwnedFd, name: &OsStr) -> Result<()> {
+        if self.kept_free.is_empty() {
+            return Ok(());
+        }
+        let here = inode_of(&fstat(directory)?);
+        let taken = self
+            .kept_free
+            .iter()
+            .any(|(there, kept)| *there == here && same_but_for_case(kept, name));
+        if taken {
+            return Err(anyhow!(
+                "its name is, but for case, one the catalog of the backup needs next to it"
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether a file may be put where `in_place` is, with or without
     /// replacing it.
     fn may_take_the_place_of(&self, in_place: &rustix::fs::Stat, files: &Files) -> Result<()> {
@@ -597,6 +645,22 @@ enum Published {
     Taken,
 }
 
+/// Whether `a` and `b` are one name but for case, as a volume that does not
+/// tell case apart may take them: byte for byte, or as text with every letter
+/// in one case (both ways: some letters have one form in one case only, as
+/// the Kelvin sign and the long s).
+fn same_but_for_case(a: &OsStr, b: &OsStr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => {
+            a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase()
+        }
+        _ => false,
+    }
+}
+
 fn inode_of(stat: &rustix::fs::Stat) -> Inode {
     (i128::from(stat.st_dev), i128::from(stat.st_ino))
 }
@@ -734,6 +798,7 @@ mod tests {
         Output::open(
             root,
             OutputOptions {
+                kept_free: Vec::new(),
                 overwrite,
                 ..OutputOptions::default()
             },
@@ -1174,6 +1239,7 @@ mod tests {
         let other_name = dir.path().join("other-name");
         std::os::unix::fs::symlink(&kept, &other_name)?;
         let options = |overwrite| OutputOptions {
+            kept_free: Vec::new(),
             overwrite,
             kept_out: vec![
                 kept.clone(),
@@ -1243,6 +1309,7 @@ mod tests {
             let output = Output::open(
                 &root,
                 OutputOptions {
+                    kept_free: Vec::new(),
                     overwrite,
                     kept_out: Vec::new(),
                 },
@@ -1278,6 +1345,7 @@ mod tests {
             let output = Output::open(
                 &root,
                 OutputOptions {
+                    kept_free: Vec::new(),
                     overwrite,
                     kept_out: vec![link.clone(), store.clone()],
                 },
@@ -1299,6 +1367,64 @@ mod tests {
 
     /// What is to be kept out of has to be known: one that cannot be looked at
     /// stops the restore, where one that is not there does not.
+    /// One name but for case, as a volume that does not tell case apart
+    /// takes it, in either direction of every letter; bytes that are not
+    /// text only as they are.
+    #[test]
+    fn names_are_compared_but_for_case() {
+        let same = |a: &str, b: &str| same_but_for_case(OsStr::new(a), OsStr::new(b));
+        assert!(same("t.db-wal", "t.db-wal"));
+        assert!(same("t.db-wal", "T.DB-WAL"));
+        assert!(same("t.db-journal", "t.db-Journal"));
+        // The Kelvin sign is a K, and the long s an s, but for case.
+        assert!(same("k.db-wal", "\u{212A}.db-wal"));
+        assert!(same("t.db-shm", "t.db-\u{17F}hm"));
+        assert!(!same("t.db-wal", "t.db-wa1"));
+        assert!(!same("t.db-wal", "t.db-wal "));
+        let raw = |bytes: &[u8]| OsStr::from_bytes(bytes).to_os_string();
+        assert!(same_but_for_case(&raw(b"a\xff"), &raw(b"a\xff")));
+        assert!(!same_but_for_case(&raw(b"A\xff"), &raw(b"a\xff")));
+    }
+
+    /// A name kept free is not given to a restored file in its directory,
+    /// under any case, also when the directory is reached under another
+    /// name; elsewhere, and other names, are restored.
+    #[test]
+    fn a_name_kept_free_is_kept_free_under_any_case() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(out.join("catalogs"))?;
+        std::fs::create_dir_all(out.join("other"))?;
+        std::os::unix::fs::symlink(out.join("catalogs"), dir.path().join("link"))?;
+        let output = Output::open(
+            &out,
+            OutputOptions {
+                overwrite: true,
+                kept_out: Vec::new(),
+                kept_free: vec![dir.path().join("link").join("t.db-wal")],
+            },
+        )?;
+        for name in ["t.db-wal", "T.DB-WAL", "t.db-Wal"] {
+            let Err(err) = output.write(&names(&["catalogs", name]), b"a log") else {
+                return Err(anyhow!("{name} was restored next to the catalog"));
+            };
+            assert!(
+                err.to_string().contains("the catalog of the backup needs"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(out.join("catalogs"))?.count(), 0);
+        assert_eq!(
+            output.write(&names(&["catalogs", "t.db-wal.txt"]), b"a")?,
+            Written::Restored(1)
+        );
+        assert_eq!(
+            output.write(&names(&["other", "T.DB-WAL"]), b"a")?,
+            Written::Restored(1)
+        );
+        Ok(())
+    }
+
     #[test]
     fn what_is_kept_out_of_has_to_be_known() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1306,6 +1432,7 @@ mod tests {
         std::fs::create_dir_all(closed.join("store"))?;
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))?;
         let options = || OutputOptions {
+            kept_free: Vec::new(),
             overwrite: false,
             kept_out: vec![closed.join("store")],
         };
@@ -1349,6 +1476,7 @@ mod tests {
             );
             // The same from the path, as far as a path goes.
             let options = OutputOptions {
+                kept_free: Vec::new(),
                 overwrite: false,
                 kept_out: vec![kept.clone()],
             };

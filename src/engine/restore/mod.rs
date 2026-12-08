@@ -403,10 +403,12 @@ fn open_output(
     }
     // What SQLite keeps next to the catalog, where the catalog itself is.
     let catalog = follow(backup.catalog)?.reached;
+    let mut kept_free = Vec::new();
     for sidecar in ["-wal", "-shm", "-journal"] {
         let mut path = catalog.clone().into_os_string();
         path.push(sidecar);
-        kept_out.push(PathBuf::from(path));
+        kept_out.push(PathBuf::from(&path));
+        kept_free.push(PathBuf::from(path));
     }
 
     let root = follow(&options.into)?.reached;
@@ -423,6 +425,7 @@ fn open_output(
         OutputOptions {
             overwrite: options.overwrite,
             kept_out: kept_out.clone(),
+            kept_free,
         },
     )?;
 
@@ -2147,12 +2150,15 @@ mod tests {
 
     /// A catalog that the configuration reaches through a link is kept as it
     /// is, where it really is, with what SQLite keeps next to it: a file that
-    /// was once there does not take its place.
+    /// was once there does not take its place, nor one whose name is the name
+    /// of one of them but for case (one name on a volume that does not tell
+    /// case apart).
     #[tokio::test]
     async fn a_catalog_behind_a_link_is_not_replaced() -> Result<()> {
         let fx = backup(1)?;
         fx.put("catalogs/t.db", b"a file, once")?;
         fx.put("catalogs/t.db-wal", b"another, once")?;
+        fx.put("catalogs/T.DB-Journal", b"a journal, once")?;
         fx.put("plain.txt", b"plain")?;
         fx.run().await?;
 
@@ -2174,24 +2180,33 @@ mod tests {
         }
         std::os::unix::fs::symlink(&moved, fx.cfg.join("t.db"))?;
         fs::remove_file(fx.src.join("plain.txt"))?;
+        fs::write(fx.src.join("catalogs/T.DB-Journal"), b"as it is now")?;
         let catalog = fs::metadata(&moved)?.ino();
 
         // To the original paths, replacing what is there.
         let report = fx.restore(Path::new("/"), None, None, true).await?;
 
-        assert_eq!((report.selected, report.restored), (3, 1));
-        let failed: Vec<&Path> = report
+        assert_eq!((report.selected, report.restored), (4, 1));
+        let mut failed: Vec<&Path> = report
             .failed
             .iter()
             .map(|(path, _)| path.as_path())
             .collect();
-        assert_eq!(
-            failed,
-            vec![moved.as_path(), fx.src.join("catalogs/t.db-wal").as_path()]
-        );
-        for (_, reason) in &report.failed {
-            assert!(reason.contains("belongs to the backup"), "{reason}");
+        failed.sort();
+        let journal = fx.src.join("catalogs/T.DB-Journal");
+        let log = fx.src.join("catalogs/t.db-wal");
+        let mut expected = vec![journal.as_path(), moved.as_path(), log.as_path()];
+        expected.sort();
+        assert_eq!(failed, expected);
+        for (path, reason) in &report.failed {
+            let why = if *path == journal {
+                "the catalog of the backup needs"
+            } else {
+                "belongs to the backup"
+            };
+            assert!(reason.contains(why), "{reason}");
         }
+        assert_eq!(fs::read(&journal)?, b"as it is now");
         // Still the catalog, where it was, and still what the link leads to.
         assert_eq!(fs::metadata(&moved)?.ino(), catalog);
         assert!(fs::symlink_metadata(fx.cfg.join("t.db"))?.is_symlink());
