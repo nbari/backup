@@ -940,6 +940,7 @@ mod tests {
                 temp_dir: None,
                 progress: None,
                 naming_key: self.naming_key.clone(),
+                catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
             })
             .await?;
@@ -1502,11 +1503,8 @@ mod tests {
             (at_second, first, CopyState::Lost),
         ])?;
         let version = fx.catalog()?.latest_version()?.unwrap_or_default();
-        let sealed = fx.catalog()?.version_seals(version)?;
-        assert!(
-            sealed.iter().all(|seal| seal.sealed_at.is_none()),
-            "{sealed:?}"
-        );
+        let held = fx.catalog()?.version_seals(version)?;
+        assert!(held.iter().all(|seal| seal.held_at.is_none()), "{held:?}");
 
         let out = fx.out("out");
         let report = fx.restore_all(&out).await?;

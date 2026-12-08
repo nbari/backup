@@ -140,13 +140,15 @@ blobs of the current files that it does not hold yet:
   the run exits with status 1, until the file can be read again.
 
 A version can be restored from a destination once that destination holds every
-blob of it. `run` prints this for each destination, and `view` and `restore`
-show it for the version they are asked about:
+blob of it. It can be recovered from that destination alone, without this
+host's catalog, once a catalog that has the version is published there too (the
+version is then sealed there). `run` prints this for each destination, and
+`view` and `restore` show it for the version they are asked about:
 
 ```text
 Stored 2 object(s).
-  /mnt/disk-a: 2 stored, holds version 3 in full
-  /mnt/disk-b: 0 stored, holds version 3 in full
+  /mnt/disk-a: 2 stored, holds version 3 in full, not yet a catalog that has it
+  /mnt/disk-b: 0 stored, holds version 3 in full, not yet a catalog that has it
 ```
 
 A run fills a destination with what is backed up *now*. Files that only earlier

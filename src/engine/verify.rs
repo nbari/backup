@@ -64,6 +64,7 @@ use crate::{
         lock::CatalogLock,
         run::{NamingKey, is_plain_source_file, scan_worker_count},
         seal::{Sealed, Sealing, Source},
+        wkey::Keys,
     },
     storage::{
         BlobCopy, BlobId, BlobStore, Namespace, ObjectKey, Store, check_blob, read_blob,
@@ -142,8 +143,9 @@ impl VerifyReport {
 /// Verify a backup's destinations, repairing missing blobs when `repair` brings
 /// the backup's lock.
 ///
-/// `naming_key` is required only to repair by re-sealing from source (it verifies
-/// the source still matches the content id); pass `None` for an existence-only check.
+/// `keys` are needed only by a repair: the naming key re-seals from source (it
+/// verifies the source still matches the content id), the catalog key
+/// authenticates the destinations; pass `None` for a check.
 ///
 /// A repair writes, so it is given the lock it works under. Each step that puts
 /// a blob in place holds a share of it until the blob is there, so the lock is
@@ -157,9 +159,9 @@ pub async fn verify(
     config_dir: &Path,
     name: &str,
     repair: Option<CatalogLock>,
-    naming_key: Option<NamingKey>,
+    keys: Option<Keys>,
 ) -> Result<VerifyReport> {
-    verify_to(config_dir, name, repair, naming_key, Depth::Size, None).await
+    verify_to(config_dir, name, repair, keys, Depth::Size, None).await
 }
 
 /// How far a check looks at a copy that is in place.
@@ -181,7 +183,7 @@ pub async fn verify_to(
     config_dir: &Path,
     name: &str,
     repair: Option<CatalogLock>,
-    naming_key: Option<NamingKey>,
+    keys: Option<Keys>,
     depth: Depth,
     temp_dir: Option<&Path>,
 ) -> Result<VerifyReport> {
@@ -269,7 +271,7 @@ pub async fn verify_to(
                 repair.then_some(Repair {
                     catalog: &catalog,
                     public_key,
-                    naming_key: naming_key.as_ref(),
+                    naming_key: keys.as_ref().map(|keys| &keys.naming_key),
                     scratch: &scratch,
                 }),
             ));
@@ -291,11 +293,11 @@ pub async fn verify_to(
     // were found in place are marked in one go, also when a check failed.
     //
     // So are the versions that a destination now holds in full (also the ones
-    // an earlier repair completed and did not get to seal), but only where this
-    // repair got an answer for every blob: a destination where a copy could not
-    // be looked at, read or written gets no new seal from records that were not
-    // confirmed, and after a check that failed nothing was confirmed for the
-    // blobs that were not checked.
+    // an earlier repair completed and did not get to record), but only where
+    // this repair got an answer for every blob: a destination where a copy
+    // could not be looked at, read or written holds no more versions on the
+    // strength of records that were not confirmed, and after a check that
+    // failed nothing was confirmed for the blobs that were not checked.
     if let Some(lock) = lock {
         let checked: Vec<i64> = stores
             .iter()
@@ -307,7 +309,7 @@ pub async fn verify_to(
             // longer waits for the report.
             let _lock = lock;
             catalog.record_copy_states(&verified)?;
-            catalog.seal_complete_versions(&checked)
+            catalog.hold_complete_versions(&checked)
         })
         .await??;
     }
@@ -991,7 +993,7 @@ mod tests {
     };
     use anyhow::anyhow;
     use bip39::{Language, Mnemonic};
-    use std::{fs, sync::Arc};
+    use std::fs;
 
     struct Fixture {
         _tmp: TempRoot,
@@ -1000,6 +1002,7 @@ mod tests {
         dests: Vec<PathBuf>,
         mnemonic: Mnemonic,
         naming_key: NamingKey,
+        keys: Keys,
     }
 
     /// Build a backup, write `files` into the source dir, and run it so every
@@ -1043,8 +1046,8 @@ mod tests {
             destinations: configured,
         })?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        let naming_key = keys.naming_key.clone();
 
         run(RunBackupRequest {
             name: "t".to_string(),
@@ -1054,6 +1057,7 @@ mod tests {
             temp_dir: None,
             progress: None,
             naming_key: naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
             lock: CatalogLock::try_acquire(&cfg, "t")?,
         })
         .await?;
@@ -1065,6 +1069,7 @@ mod tests {
             dests,
             mnemonic,
             naming_key,
+            keys,
         })
     }
 
@@ -1133,8 +1138,9 @@ mod tests {
             Ok(copies)
         }
 
-        /// For each destination, whether the latest version is sealed there.
-        fn sealed(&self) -> Result<Vec<bool>> {
+        /// For each destination, whether it holds every blob of the latest
+        /// version.
+        fn held(&self) -> Result<Vec<bool>> {
             let catalog = self.catalog()?;
             let version = catalog
                 .latest_version()?
@@ -1142,7 +1148,7 @@ mod tests {
             Ok(catalog
                 .version_seals(version)?
                 .into_iter()
-                .map(|seal| seal.sealed_at.is_some())
+                .map(|seal| seal.held_at.is_some())
                 .collect())
         }
     }
@@ -1192,7 +1198,7 @@ mod tests {
         assert_eq!((report.missing, report.damaged), (1, 1));
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
         assert_eq!(fx.store(0)?.get(&id).await?, whole);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         let report = deep_check(&fx).await?;
         assert_eq!((report.missing, report.damaged), (0, 0));
@@ -1245,7 +1251,7 @@ mod tests {
         flip_a_bit(&fx.store(0)?, &id).await?;
         fx.store(1)?.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.damaged), (2, 1));
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 1));
         assert_ne!(fx.catalog()?.wrapped_content_key(&id)?, old_key);
@@ -1270,15 +1276,14 @@ mod tests {
             fx.store(1)?.remove(&id).await?;
             fs::remove_file(fx.src.join("a.txt"))?;
 
-            let report =
-                verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+            let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
             assert_eq!(report.unrecoverable, vec![id.clone()]);
             assert_eq!((report.missing, report.damaged), (2, 1));
             assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
             assert!(!fx.store(1)?.exists(&id).await?);
             let pending = state("pending", false, false);
             assert_eq!(fx.copies(&id)?, vec![pending.clone(), pending]);
-            assert_eq!(fx.sealed()?, vec![false, false]);
+            assert_eq!(fx.held()?, vec![false, false]);
         }
 
         Ok(())
@@ -1323,8 +1328,7 @@ mod tests {
                 std::os::unix::fs::symlink(&elsewhere, &unrecorded)?;
             }
 
-            let report =
-                verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+            let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
             assert_eq!(report.unrecoverable, Vec::<String>::new());
             assert_eq!(report.troubles, Vec::<String>::new());
@@ -1337,7 +1341,7 @@ mod tests {
             assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
             let uploaded = state("uploaded", true, false);
             assert_eq!(fx.copies(&id)?, vec![uploaded.clone(), uploaded]);
-            assert_eq!(fx.sealed()?, vec![true, true]);
+            assert_eq!(fx.held()?, vec![true, true]);
             assert_eq!(deep_check(&fx).await?.missing, 0);
             if linked {
                 // What the link led to is not written to.
@@ -1365,7 +1369,7 @@ mod tests {
             return Ok(());
         }
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(shard)?;
         let report = repaired?;
         assert!(
@@ -1384,12 +1388,12 @@ mod tests {
                 state("pending", false, false)
             ]
         );
-        assert_eq!(fx.sealed()?, vec![true, false]);
+        assert_eq!(fx.held()?, vec![true, false]);
 
         // Writable again: the copy is written and counts.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (0, 1));
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         Ok(())
     }
@@ -1409,7 +1413,7 @@ mod tests {
             return Ok(());
         }
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&unrecorded)?;
         let report = repaired?;
         assert!(
@@ -1424,10 +1428,10 @@ mod tests {
         let pending = state("pending", false, false);
         assert_eq!(fx.copies(&id)?, vec![pending.clone(), pending]);
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (1, 2));
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(deep_check(&fx).await?.missing, 0);
 
         Ok(())
@@ -1451,7 +1455,7 @@ mod tests {
             return Ok(());
         }
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(shard)?;
         let report = repaired?;
         assert_eq!(report.unrecoverable, Vec::<String>::new());
@@ -1462,9 +1466,9 @@ mod tests {
         );
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (1, 2));
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         // With the source: sealed again where it can be written.
         let (fx, id, _) = only_an_unrecorded_copy_is_good().await?;
@@ -1474,7 +1478,7 @@ mod tests {
             .parent()
             .ok_or_else(|| anyhow!("a blob without a directory"))?;
         deny_access(shard)?;
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(shard)?;
         let report = repaired?;
         assert_eq!(report.repaired_by_reseal, 1);
@@ -1484,7 +1488,7 @@ mod tests {
             report.troubles
         );
         assert_ne!(fx.catalog()?.wrapped_content_key(&id)?, key);
-        assert_eq!(fx.sealed()?, vec![true, false]);
+        assert_eq!(fx.held()?, vec![true, false]);
 
         Ok(())
     }
@@ -1515,7 +1519,7 @@ mod tests {
             return Ok(());
         }
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&recorded)?;
         allow_writes(shard)?;
         let mut troubles = repaired?.troubles;
@@ -1527,7 +1531,7 @@ mod tests {
             ),
             "{troubles:?}"
         );
-        assert_eq!(fx.sealed()?, vec![true, false, false]);
+        assert_eq!(fx.held()?, vec![true, false, false]);
 
         Ok(())
     }
@@ -1551,7 +1555,7 @@ mod tests {
         // The same size and other bytes, with a good copy on record elsewhere.
         lose_second()?;
         flip_a_bit(&fx.store(1)?, &id).await?;
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (0, 1));
         assert_eq!(fx.store(1)?.get(&id).await?, good);
 
@@ -1560,7 +1564,7 @@ mod tests {
         lose_second()?;
         flip_a_bit(&fx.store(1)?, &id).await?;
         fx.store(0)?.remove(&id).await?;
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_reseal), (0, 1));
         assert_ne!(catalog.wrapped_content_key(&id)?, key);
         assert_eq!(deep_check(&fx).await?.missing, 0);
@@ -1591,7 +1595,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let uploaded = vec![state("uploaded", true, false); 2];
         assert_eq!(fx.copies(&id)?, uploaded);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         // A check finds the lost blob and leaves the record as it is.
         fx.store(0)?.remove(&id).await?;
@@ -1600,7 +1604,7 @@ mod tests {
 
         // A repair restores it: that copy was written now, the other one was
         // found in place.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.repaired_by_copy), (1, 1));
         assert_eq!(
             fx.copies(&id)?,
@@ -1609,10 +1613,10 @@ mod tests {
                 state("verified", true, true)
             ]
         );
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         // Nothing to repair: every copy is found in place.
-        verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(fx.copies(&id)?, vec![state("verified", true, true); 2]);
 
         Ok(())
@@ -1632,11 +1636,11 @@ mod tests {
         fx.store(1)?.remove(&id).await?;
         fs::remove_file(fx.src.join("a.txt"))?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.unrecoverable, vec![id.clone()]);
         assert_eq!(fx.copies(&id)?, vec![state("pending", false, false); 2]);
         assert_eq!(fx.copies(&kept)?, vec![state("verified", true, true); 2]);
-        assert_eq!(fx.sealed()?, vec![false, false]);
+        assert_eq!(fx.held()?, vec![false, false]);
 
         // The file comes back with the same content: the next run stores it, and
         // the first version is restorable again.
@@ -1653,12 +1657,13 @@ mod tests {
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),
+            catalog_key: fx.keys.catalog_key.clone(),
             lock: fx.lock()?,
         })
         .await?;
         assert_eq!(fx.copies(&id)?, vec![state("uploaded", true, false); 2]);
         let seals = fx.catalog()?.version_seals(first)?;
-        assert!(seals.iter().all(|seal| seal.sealed_at.is_some()));
+        assert!(seals.iter().all(|seal| seal.held_at.is_some()));
         for i in 0..2 {
             assert_eq!(
                 decrypt_blob(&fx.catalog()?, &fx.store(i)?, &fx.mnemonic, &id).await?,
@@ -1711,7 +1716,7 @@ mod tests {
         }
         let old_key = fx.catalog()?.wrapped_content_key(&id)?;
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&namespace)?;
         assert_eq!(repaired?.troubles.len(), 1);
         // The key was replaced, and only the copy made under the new one counts.
@@ -1723,7 +1728,7 @@ mod tests {
                 state("uploaded", true, false)
             ]
         );
-        assert_eq!(fx.sealed()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![false, true]);
 
         // The disk is back, with the blob under the old key.
         fs::remove_dir_all(dest)?;
@@ -1735,12 +1740,12 @@ mod tests {
                 .is_err()
         );
         assert_eq!(verify(&fx.cfg, "t", None, None).await?.missing, 1);
-        assert_eq!(fx.sealed()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![false, true]);
 
         // A repair stores it anew, from the copy under the current key.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.repaired_by_copy), (1, 1));
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(
             decrypt_blob(&fx.catalog()?, &fx.store(0)?, &fx.mnemonic, &id).await?,
             b"hello world"
@@ -1765,13 +1770,13 @@ mod tests {
         }
         let key = fx.catalog()?.wrapped_content_key(&id)?;
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&namespace)?;
         assert_eq!(repaired?.troubles.len(), 1);
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
         // The copy that is gone no longer counts.
         assert_eq!(fx.copies(&id)?, vec![state("pending", false, false)]);
-        assert_eq!(fx.sealed()?, vec![false]);
+        assert_eq!(fx.held()?, vec![false]);
 
         Ok(())
     }
@@ -1814,7 +1819,7 @@ mod tests {
         }
         let key = fx.catalog()?.wrapped_content_key(&id)?;
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&only_copy)?;
         let troubles = repaired?.troubles;
         assert!(
@@ -1829,15 +1834,15 @@ mod tests {
                 state("pending", false, false)
             ]
         );
-        assert_eq!(fx.sealed()?, vec![true, false]);
+        assert_eq!(fx.held()?, vec![true, false]);
 
         // Readable again: the other destination gets its copy from it.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(
             (report.repaired_by_copy, report.unrecoverable.len()),
             (1, 0)
         );
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(
             decrypt_blob(&fx.catalog()?, &fx.store(1)?, &fx.mnemonic, &id).await?,
             b"hello world"
@@ -1864,7 +1869,7 @@ mod tests {
         let key = fx.catalog()?.wrapped_content_key(&id)?;
 
         let checked = verify(&fx.cfg, "t", None, None).await;
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&shard)?;
         assert_eq!(checked?.troubles.len(), 1);
         let troubles = repaired?.troubles;
@@ -1880,13 +1885,13 @@ mod tests {
                 state("uploaded", true, false)
             ]
         );
-        assert_eq!(fx.sealed()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![false, true]);
         assert!(!fx.store(0)?.exists(&id).await?);
 
         // Visible again: its copy repairs the other destination.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.repaired_by_copy, 1);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         Ok(())
     }
@@ -1907,7 +1912,7 @@ mod tests {
         fx.store(1)?.remove(&id).await?;
         let key = fx.catalog()?.wrapped_content_key(&id)?;
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert!(
             repaired
                 .troubles
@@ -1928,10 +1933,10 @@ mod tests {
 
         fs::remove_dir(&mounted)?;
         fs::rename(&away, &mounted)?;
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.repaired_by_copy, 1);
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         Ok(())
     }
@@ -1981,12 +1986,12 @@ mod tests {
         // The mark of the copy that was found in place, and the seal of the
         // destination that was repaired, are left to the end of the repair.
         assert_eq!(outcome.verified.len(), 1);
-        assert_eq!(fx.sealed()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![false, true]);
 
         // The repair after one that stopped here has nothing to store, and seals.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.repaired_by_copy), (0, 0));
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         Ok(())
     }
@@ -2025,7 +2030,7 @@ mod tests {
             fx.copies(&id)?,
             vec![state("pending", false, false), uploaded]
         );
-        assert_eq!(fx.sealed()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![false, true]);
 
         Ok(())
     }
@@ -2056,7 +2061,7 @@ mod tests {
             return Ok(());
         }
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&unreadable)?;
         let report = report?;
         assert_eq!(
@@ -2161,7 +2166,7 @@ mod tests {
         fx.store(0)?.remove(&id).await?;
         let key = catalog.wrapped_content_key(&id)?;
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         let troubles = repaired?.troubles;
         assert!(
             matches!(troubles.as_slice(), [trouble] if trouble.contains("cannot be read")),
@@ -2193,7 +2198,7 @@ mod tests {
             return Ok(());
         }
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&shard)?;
         assert_eq!(repaired?.troubles.len(), 1);
         assert_eq!(
@@ -2204,7 +2209,7 @@ mod tests {
                 state("pending", false, false),
             ]
         );
-        assert_eq!(fx.sealed()?, vec![true, true, false]);
+        assert_eq!(fx.held()?, vec![true, true, false]);
         assert!(fx.store(1)?.exists(&id).await?);
 
         Ok(())
@@ -2232,7 +2237,7 @@ mod tests {
 
         // The directory is in the way of the first destination's own repair,
         // which is the trouble; the third destination got its copy from the second.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.troubles.len(), report.repaired_by_copy), (1, 1));
         assert_eq!(
             fx.copies(&id)?,
@@ -2242,7 +2247,7 @@ mod tests {
                 state("uploaded", true, false),
             ]
         );
-        assert_eq!(fx.sealed()?, vec![false, true, true]);
+        assert_eq!(fx.held()?, vec![false, true, true]);
         assert_eq!(
             decrypt_blob(&fx.catalog()?, &fx.store(2)?, &fx.mnemonic, &id).await?,
             b"hello world"
@@ -2250,9 +2255,9 @@ mod tests {
 
         // With the directory gone, the first destination is repaired as well.
         fs::remove_dir(&blob)?;
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.repaired_by_copy), (1, 1));
-        assert_eq!(fx.sealed()?, vec![true, true, true]);
+        assert_eq!(fx.held()?, vec![true, true, true]);
 
         Ok(())
     }
@@ -2277,12 +2282,12 @@ mod tests {
         fx.store(1)?
             .put(&id, b"not what the catalog has a key for")
             .await?;
-        assert_eq!(fx.sealed()?, vec![true, false]);
+        assert_eq!(fx.held()?, vec![true, false]);
         assert_eq!(verify(&fx.cfg, "t", None, None).await?.missing, 1);
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.repaired_by_copy), (1, 1));
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(
             decrypt_blob(&fx.catalog()?, &fx.store(1)?, &fx.mnemonic, &id).await?,
             b"hello world"
@@ -2331,6 +2336,7 @@ mod tests {
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),
+            catalog_key: fx.keys.catalog_key.clone(),
             lock: fx.lock()?,
         })
         .await?;
@@ -2339,7 +2345,7 @@ mod tests {
         let store = fx.store(0)?;
         store.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.missing, 1);
         assert_eq!(report.repaired_by_reseal, 1);
@@ -2375,7 +2381,7 @@ mod tests {
         fx.store(0)?.remove(&id).await?;
 
         let other = CatalogLock::try_acquire(&fx.cfg, "other")?;
-        let Err(err) = verify(&fx.cfg, "t", Some(other), Some(fx.naming_key.clone())).await else {
+        let Err(err) = verify(&fx.cfg, "t", Some(other), Some(fx.keys.clone())).await else {
             return Err(anyhow!("a repair ran under the lock of another backup"));
         };
         assert!(err.to_string().contains("not the lock of backup"), "{err}");
@@ -2412,7 +2418,7 @@ mod tests {
             },
             first,
         )?;
-        let repair = || verify(&fx.cfg, "t", fx.lock().ok(), Some(fx.naming_key.clone()));
+        let repair = || verify(&fx.cfg, "t", fx.lock().ok(), Some(fx.keys.clone()));
 
         // In place: looked at, and wanted nowhere else.
         let report = verify(&fx.cfg, "t", None, None).await?;
@@ -2434,7 +2440,7 @@ mod tests {
         assert_eq!(report.unrecoverable, Vec::<String>::new());
         assert_eq!(report.troubles, Vec::<String>::new());
         assert_eq!(fx.copies(&unused)?, vec![state("pending", false, false)]);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
         // Nothing is left to look at.
         let report = repair().await?;
         assert_eq!((report.content_ids, report.unused_missing), (1, 0));
@@ -2449,11 +2455,12 @@ mod tests {
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),
+            catalog_key: fx.keys.catalog_key.clone(),
             lock: fx.lock()?,
         })
         .await?;
         assert_eq!(result.stored_blobs, 1);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
         for dest in 0..2 {
             let plain =
                 decrypt_blob(&fx.catalog()?, &fx.store(dest)?, &fx.mnemonic, &unused).await?;
@@ -2505,7 +2512,7 @@ mod tests {
         assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
         assert_eq!(fx.copies(&unused)?, vec![state("pending", false, false)]);
         assert!(!fx.store(1)?.exists(&unused).await?);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         Ok(())
     }
@@ -2527,12 +2534,10 @@ mod tests {
                 fx.store(2)?.remove(&id).await?;
                 let pending = state("pending", false, false);
 
-                let (cfg, naming_key, lock) = (fx.cfg.clone(), fx.naming_key.clone(), fx.lock()?);
+                let (cfg, keys, lock) = (fx.cfg.clone(), fx.keys.clone(), fx.lock()?);
                 let mut stepper = Stepper::hold().await?;
                 let repair =
-                    tokio::spawn(
-                        async move { verify(&cfg, "t", Some(lock), Some(naming_key)).await },
-                    );
+                    tokio::spawn(async move { verify(&cfg, "t", Some(lock), Some(keys)).await });
                 // The first two destinations were looked at by the time the
                 // loss at the third is on record, and nothing was read yet.
                 while fx.copies(&id)?.get(2) != Some(&pending) {
@@ -2560,7 +2565,7 @@ mod tests {
                 for dest in [0, 2] {
                     assert_eq!(fs::read(blob_path(&fx, dest, &id)?)?, good);
                 }
-                assert_eq!(fx.sealed()?, vec![true, true, true]);
+                assert_eq!(fx.held()?, vec![true, true, true]);
 
                 anyhow::Ok(())
             })?;
@@ -2583,9 +2588,9 @@ mod tests {
 
             // The repair stands still at its first look at a destination.
             let stepper = Stepper::hold().await?;
-            let (cfg, naming_key, lock) = (fx.cfg.clone(), fx.naming_key.clone(), fx.lock()?);
+            let (cfg, keys, lock) = (fx.cfg.clone(), fx.keys.clone(), fx.lock()?);
             let repair =
-                tokio::spawn(async move { verify(&cfg, "t", Some(lock), Some(naming_key)).await });
+                tokio::spawn(async move { verify(&cfg, "t", Some(lock), Some(keys)).await });
             stepper.let_tasks_run().await;
 
             // It is in the middle of its work: nobody else gets the lock, and
@@ -2627,9 +2632,9 @@ mod tests {
             );
 
             let mut stepper = Stepper::hold().await?;
-            let (cfg, naming_key, lock) = (fx.cfg.clone(), fx.naming_key.clone(), fx.lock()?);
+            let (cfg, keys, lock) = (fx.cfg.clone(), fx.keys.clone(), fx.lock()?);
             let repair =
-                tokio::spawn(async move { verify(&cfg, "t", Some(lock), Some(naming_key)).await });
+                tokio::spawn(async move { verify(&cfg, "t", Some(lock), Some(keys)).await });
 
             // One blocking call of the repair at a time: first both copies are
             // found gone, then the second destination gets its copy.
@@ -2655,7 +2660,7 @@ mod tests {
             drop(stepper);
             let report = tokio::time::timeout(Duration::from_secs(30), repair).await???;
             assert_eq!((report.repaired_by_copy, report.troubles.len()), (2, 0));
-            assert_eq!(fx.sealed()?, vec![true, true, true]);
+            assert_eq!(fx.held()?, vec![true, true, true]);
 
             Ok(())
         })
@@ -2678,7 +2683,7 @@ mod tests {
         // record, the version not sealed there yet.
         catalog.record_copy_states(&[(id.clone(), second, CopyState::Lost)])?;
         catalog.record_copy_states(&[(id.clone(), second, CopyState::Uploaded)])?;
-        assert_eq!(fx.sealed()?, vec![true, false, true]);
+        assert_eq!(fx.held()?, vec![true, false, true]);
         // Since then that blob went, and its place cannot be looked at; the
         // third destination lost its blob too.
         fx.store(1)?.remove(&id).await?;
@@ -2691,18 +2696,18 @@ mod tests {
             return Ok(());
         }
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(&shard)?;
         let report = repaired?;
         assert_eq!((report.repaired_by_copy, report.troubles.len()), (1, 1));
         // The third destination is repaired and sealed again; the second is not
         // sealed on the strength of a record nobody could check.
-        assert_eq!(fx.sealed()?, vec![true, false, true]);
+        assert_eq!(fx.held()?, vec![true, false, true]);
 
         // The repair that can look finds the blob gone, stores it, and seals.
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.repaired_by_copy, report.troubles.len()), (1, 0));
-        assert_eq!(fx.sealed()?, vec![true, true, true]);
+        assert_eq!(fx.held()?, vec![true, true, true]);
 
         Ok(())
     }
@@ -2722,7 +2727,7 @@ mod tests {
         fs::write(&shard, b"not a directory")?;
         fx.store(1)?.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(
             (
                 report.missing,
@@ -2738,7 +2743,7 @@ mod tests {
                 state("uploaded", true, false)
             ]
         );
-        assert_eq!(fx.sealed()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![false, true]);
         assert_eq!(
             decrypt_blob(&fx.catalog()?, &fx.store(1)?, &fx.mnemonic, &id).await?,
             b"hello world"
@@ -2755,7 +2760,7 @@ mod tests {
         let healthy = fx.store(1)?;
         broken.remove(&id).await?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.missing, 1);
         assert_eq!(report.repaired_by_copy, 1);
@@ -2782,7 +2787,7 @@ mod tests {
             Blobs::new(dest).remove(&id).await?;
         }
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 1);
@@ -2807,7 +2812,7 @@ mod tests {
         fx.store(0)?.remove(&id).await?;
         fs::remove_file(fx.src.join("a.txt"))?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 0);
@@ -2830,7 +2835,7 @@ mod tests {
         fs::remove_file(fx.src.join("a.txt"))?;
         std::os::unix::fs::symlink(&outside, fx.src.join("a.txt"))?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.repaired_by_reseal, 0);
         assert_eq!(report.unrecoverable, vec![id]);
@@ -2853,7 +2858,7 @@ mod tests {
         fs::remove_dir_all(fx.src.join("sub"))?;
         std::os::unix::fs::symlink(&outside, fx.src.join("sub"))?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.repaired_by_reseal, 0);
         assert_eq!(report.unrecoverable, vec![id]);
@@ -2877,7 +2882,7 @@ mod tests {
             &fx.cfg,
             "t",
             Some(fx.lock()?),
-            Some(fx.naming_key.clone()),
+            Some(fx.keys.clone()),
             Depth::Size,
             Some(&missing),
         )
@@ -2891,7 +2896,7 @@ mod tests {
         );
         assert!(!fx.store(0)?.exists(&id).await?);
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.repaired_by_reseal, 1);
 
         Ok(())
@@ -2921,7 +2926,7 @@ mod tests {
             .ok_or_else(|| anyhow!("no key before"))?;
 
         fx.store(0)?.remove(&id).await?;
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.repaired_by_reseal, 1);
 
         let after = catalog
@@ -2946,7 +2951,7 @@ mod tests {
         fx.store(0)?.remove(&id).await?;
         fs::remove_file(fx.src.join("dup1.txt"))?;
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.content_ids, 1);
         assert_eq!(report.repaired_by_reseal, 1);
         assert_eq!(report.unrecoverable, Vec::<String>::new());
@@ -3033,7 +3038,7 @@ mod tests {
             &fx.cfg,
             "t",
             Some(fx.lock()?),
-            Some(fx.naming_key.clone()),
+            Some(fx.keys.clone()),
             Depth::Bytes,
             None,
         )
@@ -3046,7 +3051,7 @@ mod tests {
         for dest in 0..2 {
             fx.store(dest)?.remove(&id).await?;
         }
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 1));
         let sealed_again = fx.store(0)?.get(&id).await?;
         assert_ne!(sealed_again, whole);
@@ -3056,7 +3061,7 @@ mod tests {
             content
         );
         assert_eq!(deep_check(&fx).await?.missing, 0);
-        assert_eq!(fx.sealed()?, vec![true, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
         assert!(scratch_is_empty()?);
 
         Ok(())
@@ -3114,7 +3119,7 @@ mod tests {
             fs::remove_file(entry?.path())?;
         }
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.repaired_by_reseal, 0);
 
         ids.sort();

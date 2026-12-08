@@ -77,8 +77,14 @@ record may be sealed under a key the catalog never got. `run` stores at each
 destination the blobs of the current snapshot that have no recorded copy there
 (sealed from source, or copied byte for byte from a destination that holds
 them), and a destination that fails does not stop the others. A version is
-restorable from a destination once it is sealed there (`VersionSeals`): every
-blob of the version has a recorded copy. Only `verify --repair` reconciles the
+held at a destination (`HeldVersions`) once every blob of the version has a
+recorded copy there: this catalog restores it from there. It is sealed there
+(`VersionSeals`, a view, the one seal rule) once, besides, the destination has
+the credit of a catalog that has the version and the keys as they are now
+(`acked_gen >= max(needs_gen, rekey_gen)`): it can be recovered from there
+alone. A lost copy takes the versions that need it off what the destination
+holds, and a replaced key (`rekey_gen`) every seal, in the transaction that
+records it. Only `verify --repair` reconciles the
 records with the destinations. The catalog records, with the key of a blob, the
 digest of the sealed blob (`BlobDigest`: length and plain BLAKE3, `blob_len` and
 `blob_hash` in `Files`). A copy is passed on (`run` backfill, repair) only after
@@ -88,9 +94,11 @@ unrecorded one that matches, and writes it again where it is before it counts. A
 place and before the next copy of that blob is written, together with the key
 of a blob that was sealed now (`record_sealed_copy`), so a run that is stopped
 keeps what it stored; the version's file set is recorded at the end
-(`record_scan`), which also seals every version a destination holds in full by
-then. A content key is replaced only when no copy is on record under it, in the
-transaction that records the first copy made under the new one. Content can be
+(`record_scan`), which also records every version a destination holds in full
+by then. A content key is replaced only when no copy is on record under it (at any
+destination, one that cannot be reached included) and no write of its blob is
+intended (`WriteIntents`), in the transaction that records the first copy made
+under the new one. Content can be
 on record without a version that has it (a stopped run): `run` uses such
 copies; `verify` owes that content to no destination, but checks the copies on
 record, because the next run goes by them.

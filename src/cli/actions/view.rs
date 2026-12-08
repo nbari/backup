@@ -111,7 +111,9 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
 
 /// Where a version can be restored from: one line per configured destination,
 /// below a heading. A destination holds a version once every blob of it is
-/// stored there.
+/// stored there; it can be restored from there with this catalog. The version
+/// can be recovered from there alone, without this catalog, once it is sealed
+/// there: a catalog that has it is published there too.
 pub(crate) fn seal_lines(seals: &[DestinationSeal]) -> Vec<String> {
     if seals.is_empty() {
         return vec!["Restorable from: nowhere (no destination configured)".to_string()];
@@ -119,9 +121,17 @@ pub(crate) fn seal_lines(seals: &[DestinationSeal]) -> Vec<String> {
 
     let mut lines = vec!["Restorable from:".to_string()];
     for seal in seals {
-        let state = match seal.sealed_at {
-            Some(sealed_at) => format!("yes{}", format_timestamp(Some(sealed_at))),
-            None => "no (not every blob of this version is stored there)".to_string(),
+        let state = match (seal.held_at, seal.sealed) {
+            (Some(held_at), true) => format!(
+                "yes{}, also from there alone",
+                format_timestamp(Some(held_at))
+            ),
+            (Some(held_at), false) => format!(
+                "yes{}, with this catalog (the one published there does not have this \
+                 version yet)",
+                format_timestamp(Some(held_at))
+            ),
+            (None, _) => "no (not every blob of this version is stored there)".to_string(),
         };
         lines.push(format!("  {}: {state}", seal.target));
     }
@@ -142,17 +152,24 @@ mod tests {
 
     #[test]
     fn each_destination_says_whether_the_version_is_restorable_from_it() {
-        let seal = |target: &str, sealed_at| DestinationSeal {
+        let seal = |target: &str, held_at, sealed| DestinationSeal {
             target: target.to_string(),
-            sealed_at,
+            held_at,
+            sealed,
         };
 
         assert_eq!(
-            seal_lines(&[seal("/mnt/a", Some(0)), seal("s3://bucket/b", None)]),
+            seal_lines(&[
+                seal("/mnt/a", Some(0), true),
+                seal("/mnt/b", Some(0), false),
+                seal("s3://bucket/c", None, false),
+            ]),
             vec![
                 "Restorable from:",
-                "  /mnt/a: yes (1970-01-01 00:00:00 UTC)",
-                "  s3://bucket/b: no (not every blob of this version is stored there)",
+                "  /mnt/a: yes (1970-01-01 00:00:00 UTC), also from there alone",
+                "  /mnt/b: yes (1970-01-01 00:00:00 UTC), with this catalog (the one published \
+                 there does not have this version yet)",
+                "  s3://bucket/c: no (not every blob of this version is stored there)",
             ]
         );
         assert_eq!(

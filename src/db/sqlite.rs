@@ -35,7 +35,9 @@ use x25519_dalek::PublicKey;
 /// phrase: the content ids of such a catalog are not those of its phrase.
 /// Format 6 (the same tables as this one) recorded copies at the top of a
 /// destination's directory, where they are now under the backup's namespace.
-const CATALOG_FORMAT: i64 = 7;
+/// Format 7 sealed a version at a destination once the destination held its
+/// blobs, without the catalog that opens them.
+const CATALOG_FORMAT: i64 = 8;
 
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.
@@ -66,14 +68,18 @@ pub struct Destination {
     pub target: String,
 }
 
-/// Whether one destination holds a version in full.
+/// What one destination holds of a version.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DestinationSeal {
     pub target: String,
     /// When the destination came to hold every blob of the version (Unix
-    /// seconds); `None` while a blob is missing there, so the version cannot be
-    /// restored from it.
-    pub sealed_at: Option<i64>,
+    /// seconds); `None` while a blob is missing there.
+    pub held_at: Option<i64>,
+    /// Whether the version is sealed there: the destination holds every blob
+    /// of it, and a catalog that has the version and the keys of those blobs
+    /// is published there, so the version can be recovered from that
+    /// destination alone.
+    pub sealed: bool,
 }
 
 /// What became of one blob copy, as `verify` found or left it, or as a run
@@ -437,12 +443,16 @@ impl SqliteCatalog {
     /// destination holds (under the key on record; a blob that was sealed now
     /// is recorded by [`Self::record_sealed_copy`]).
     ///
-    /// A version loses its seal at a destination that lost one of its blobs
-    /// here, at once. The seals a destination gains are not worked out here:
-    /// that reads the file names of the versions, so it is done once for many
-    /// copies, by [`Self::seal_complete_versions`] at the end of a repair and
+    /// A destination that lost one of the blobs of a version stops holding
+    /// the version here, at once, and with that the version loses its seal
+    /// there. What a destination comes to hold is not worked out here: that
+    /// reads the file names of the versions, so it is done once for many
+    /// copies, by [`Self::hold_complete_versions`] at the end of a repair and
     /// by [`Self::record_scan`] at the end of a run. Until then a version that
     /// the destination holds in full is merely not shown as such.
+    ///
+    /// A copy written or lost changes what the next published catalog says,
+    /// so it is owed to every destination (`copies_changed_gen`).
     ///
     /// # Errors
     /// Returns an error if a content id is not in the catalog or the update fails.
@@ -456,7 +466,10 @@ impl SqliteCatalog {
             let file_id = get_file_id(&tx, hash)?
                 .ok_or_else(|| anyhow!("No content {hash} in the catalog"))?;
             match state {
-                CopyState::Uploaded => record_uploaded_copy(&tx, file_id, hash, *dest_id)?,
+                CopyState::Uploaded => {
+                    record_uploaded_copy(&tx, file_id, hash, *dest_id)?;
+                    note_copies_changed(&tx)?;
+                }
                 // Only a copy that counts is confirmed: one that is not on
                 // record (any more) becomes a copy by being written.
                 CopyState::Verified => {
@@ -476,7 +489,8 @@ impl SqliteCatalog {
                          SET state = 'pending', uploaded_at = NULL, verified_at = NULL",
                         params![file_id, dest_id],
                     )?;
-                    unseal_versions_with(&tx, file_id, *dest_id)?;
+                    release_versions_with(&tx, file_id, *dest_id)?;
+                    note_copies_changed(&tx)?;
                 }
             }
         }
@@ -486,17 +500,17 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// Seal, at each of these destinations, the completed versions that it
-    /// holds in full and that are not sealed there yet.
+    /// Record, at each of these destinations, the completed versions that it
+    /// holds in full and that are not on record as held there yet.
     ///
     /// # Errors
-    /// Returns an error if the seals cannot be written.
-    pub fn seal_complete_versions(&self, destinations: &[i64]) -> Result<()> {
+    /// Returns an error if the records cannot be written.
+    pub fn hold_complete_versions(&self, destinations: &[i64]) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         for dest_id in destinations {
-            seal_versions(&tx, Some(*dest_id))?;
+            hold_versions(&tx, Some(*dest_id))?;
         }
 
         tx.commit()?;
@@ -518,8 +532,10 @@ impl SqliteCatalog {
     /// is not replaced. The further copies of the same blob are recorded the
     /// same way, with the same key, or with [`Self::record_copy_states`].
     ///
-    /// No version is sealed here: [`Self::record_scan`] and
-    /// [`Self::seal_complete_versions`] do that.
+    /// No version is recorded as held here: [`Self::record_scan`] and
+    /// [`Self::hold_complete_versions`] do that. A key that replaces another
+    /// takes every seal off at once (`rekey_gen`): the catalogs published so
+    /// far hold the old key, which opens no blob sealed under the new one.
     ///
     /// # Errors
     /// Returns an error if a copy made under another key is on record for the
@@ -544,6 +560,7 @@ impl SqliteCatalog {
             None => insert_file(&tx, hash, sealed.wrapped, sealed.eph, Some(&sealed.digest))?,
         };
         record_uploaded_copy(&tx, file_id, hash, stored_at)?;
+        note_copies_changed(&tx)?;
 
         tx.commit()?;
 
@@ -617,8 +634,8 @@ impl SqliteCatalog {
         configured_destinations(&conn)
     }
 
-    /// For each configured destination, whether it holds `version` in full, so
-    /// the version can be restored from it.
+    /// For each configured destination, whether it holds `version` in full,
+    /// and whether the version is sealed there (see [`DestinationSeal`]).
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be queried.
@@ -626,17 +643,24 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let seals = conn
             .prepare(
-                "SELECT Destinations.target, VersionSeals.sealed_at
+                "SELECT Destinations.target, HeldVersions.held_at,
+                        EXISTS (
+                            SELECT 1
+                            FROM VersionSeals
+                            WHERE VersionSeals.version_id = ?1
+                              AND VersionSeals.dest_id = Destinations.dest_id
+                        )
                  FROM Destinations
-                 LEFT JOIN VersionSeals
-                   ON VersionSeals.dest_id = Destinations.dest_id
-                  AND VersionSeals.version_id = ?1
+                 LEFT JOIN HeldVersions
+                   ON HeldVersions.dest_id = Destinations.dest_id
+                  AND HeldVersions.version_id = ?1
                  ORDER BY Destinations.dest_id",
             )?
             .query_map(params![version], |row| {
                 Ok(DestinationSeal {
                     target: row.get(0)?,
-                    sealed_at: row.get(1)?,
+                    held_at: row.get(1)?,
+                    sealed: row.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -646,12 +670,20 @@ impl SqliteCatalog {
 
     /// Create a backup version.
     ///
+    /// The version needs the first catalog that is published after it
+    /// (`needs_gen`, one above the generations allocated so far): an earlier
+    /// one does not have it.
+    ///
     /// # Errors
     /// Returns an error if the version cannot be stored.
     pub fn create_version(&self) -> Result<i64> {
         let conn = self.pool.get()?;
 
-        conn.execute("INSERT INTO Versions (timestamp) VALUES (unixepoch())", [])?;
+        conn.execute(
+            "INSERT INTO Versions (timestamp, needs_gen)
+             SELECT unixepoch(), catalog_gen + 1 FROM Generations",
+            [],
+        )?;
 
         Ok(conn.last_insert_rowid())
     }
@@ -661,10 +693,12 @@ impl SqliteCatalog {
     /// they were written ([`Self::record_sealed_copy`],
     /// [`Self::record_copy_states`]).
     ///
-    /// The version is then sealed at every destination that holds all of its
-    /// blobs, and so is every earlier version that a destination holds in full
-    /// by now and that is not sealed there yet: the copies that complete it may
-    /// be from this run or from one that was stopped before it got here.
+    /// The version is then recorded as held at every destination that holds
+    /// all of its blobs, and so is every earlier version that a destination
+    /// holds in full by now and that is not on record as held there yet: the
+    /// copies that complete it may be from this run or from one that was
+    /// stopped before it got here. A version held at a destination is sealed
+    /// there once a catalog that has it is published there.
     ///
     /// # Errors
     /// Returns an error if the scan cannot be written atomically.
@@ -720,7 +754,7 @@ impl SqliteCatalog {
         // This version, and every earlier one that a destination has caught up
         // with: also where this run wrote nothing, for the copies may be those
         // of a run that was stopped after it had written them.
-        seal_versions(&tx, None)?;
+        hold_versions(&tx, None)?;
 
         tx.commit()?;
 
@@ -905,21 +939,49 @@ impl SqliteCatalog {
     }
 }
 
-/// The tables that say where the blobs are: the destinations, the copy of each
-/// blob that a destination holds, and the versions a destination holds in full.
+/// The tables that say where the blobs and the catalogs are: the
+/// destinations, the copy of each blob that a destination holds, the versions
+/// a destination holds in full and those it has sealed, the catalogs published
+/// at them, and the blob writes that may have left something there.
 const DESTINATION_SCHEMA: &str = "
     -- Where the blobs are stored. `target` is a path or an `s3://` URL.
     -- Credentials are never kept here: `credential_ref` only names where a
     -- backend finds them. created_at is Unix seconds.
+    --
+    -- `ident` is the identity written in the destination's marker when it
+    -- was enrolled. `acked_gen` is the last generation whose catalog and head
+    -- are confirmed there (0: none): the credit a seal needs. `floor_gen` and
+    -- `floor_head` are the newest authenticated head known to be there (the
+    -- digest of its bytes), which the destination may never go below: a
+    -- recovered catalog knows the floor of its source before any credit.
     CREATE TABLE Destinations (
         dest_id INTEGER PRIMARY KEY,
-        kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3')),
+        kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3', 'detached')),
         target TEXT NOT NULL UNIQUE,
         endpoint TEXT,
         region TEXT,
         credential_ref TEXT,
-        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        ident BLOB UNIQUE CHECK (length(ident) = 16),
+        acked_gen INTEGER NOT NULL DEFAULT 0 CHECK (acked_gen >= 0),
+        floor_gen INTEGER NOT NULL DEFAULT 0 CHECK (floor_gen >= 0),
+        floor_head BLOB CHECK (length(floor_head) = 32),
+
+        CHECK ((floor_gen = 0) = (floor_head IS NULL))
     ) STRICT;
+
+    -- The generations of the catalog, in one row. `catalog_gen` is the
+    -- highest generation allocated (0: none). The others say from which
+    -- generation on a catalog is owed to every destination: `rekey_gen` since
+    -- a content key was replaced (a catalog before it holds the old key),
+    -- `copies_changed_gen` since a copy was recorded written or lost.
+    CREATE TABLE Generations (
+        one INTEGER PRIMARY KEY CHECK (one = 1),
+        catalog_gen INTEGER NOT NULL DEFAULT 0 CHECK (catalog_gen >= 0),
+        rekey_gen INTEGER NOT NULL DEFAULT 0 CHECK (rekey_gen >= 0),
+        copies_changed_gen INTEGER NOT NULL DEFAULT 0 CHECK (copies_changed_gen >= 0)
+    ) STRICT;
+    INSERT INTO Generations (one) VALUES (1);
 
     -- Which destination holds the blob of which content. A blob is at a
     -- destination when its row says 'uploaded' or 'verified'; no row, or
@@ -936,23 +998,103 @@ const DESTINATION_SCHEMA: &str = "
         FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
     ) STRICT, WITHOUT ROWID;
 
-    -- A version is sealed at a destination once every blob of the version
-    -- is there: it can be restored from that destination alone.
-    CREATE TABLE VersionSeals (
+    -- A completed version is held at a destination once every blob of the
+    -- version has a copy on record there.
+    CREATE TABLE HeldVersions (
         version_id INTEGER NOT NULL,
         dest_id INTEGER NOT NULL,
-        sealed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        held_at INTEGER NOT NULL DEFAULT (unixepoch()),
 
         PRIMARY KEY (version_id, dest_id),
         FOREIGN KEY (version_id) REFERENCES Versions(version_id),
         FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
     ) STRICT, WITHOUT ROWID;
 
+    -- The one rule of a seal: a version is sealed at a destination when the
+    -- destination holds it and has the credit of a catalog that has it
+    -- (`needs_gen`) and the keys of its blobs as they are now (`rekey_gen`).
+    -- Such a version can be recovered from that destination alone.
+    CREATE VIEW VersionSeals AS
+        SELECT HeldVersions.version_id, HeldVersions.dest_id
+        FROM HeldVersions
+        JOIN Versions ON Versions.version_id = HeldVersions.version_id
+        JOIN Destinations ON Destinations.dest_id = HeldVersions.dest_id
+        JOIN Generations
+        WHERE Destinations.acked_gen >= max(Versions.needs_gen, Generations.rekey_gen);
+
+    -- A catalog sealed to be published: generation `gen` of it, the length
+    -- and the BLAKE3 of the object, and the latest completed version it has.
+    -- 'pending' until every destination it was meant for has it confirmed or
+    -- is no longer configured; 'abandoned' when its object was lost before
+    -- that (its generation is never used again).
+    CREATE TABLE Publications (
+        gen INTEGER PRIMARY KEY CHECK (gen >= 1),
+        catalog_len INTEGER NOT NULL CHECK (catalog_len > 0),
+        catalog_digest BLOB NOT NULL CHECK (length(catalog_digest) = 32),
+        latest_version INTEGER NOT NULL CHECK (latest_version >= 1),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'published', 'abandoned'))
+    ) STRICT;
+
+    -- The head of a publication at one destination (it binds the
+    -- destination's ident): the BLAKE3 of its bytes, recorded before it is
+    -- written; 'acknowledged' once the catalog and the head are confirmed
+    -- there.
+    CREATE TABLE PublicationHeads (
+        gen INTEGER NOT NULL,
+        dest_id INTEGER NOT NULL,
+        head_digest BLOB NOT NULL CHECK (length(head_digest) = 32),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'acknowledged')),
+
+        PRIMARY KEY (gen, dest_id),
+        FOREIGN KEY (gen) REFERENCES Publications(gen),
+        FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+
+    -- A new encoding of a content (its key, wrapped, and the digest of the
+    -- blob sealed under it), recorded before the blob is written anywhere.
+    -- It becomes the content's encoding in `Files` once a copy of it is
+    -- confirmed; until then the encoding in `Files` is left as it is.
+    CREATE TABLE Proposals (
+        file_id INTEGER PRIMARY KEY,
+        encrypted_key BLOB NOT NULL,
+        ephemeral_public_key BLOB NOT NULL CHECK (length(ephemeral_public_key) = 32),
+        blob_len INTEGER NOT NULL CHECK (blob_len >= 0),
+        blob_hash BLOB NOT NULL CHECK (length(blob_hash) = 32),
+        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+
+        FOREIGN KEY (file_id) REFERENCES Files(file_id)
+    ) STRICT;
+
+    -- A blob write that may have left an object at a destination, recorded
+    -- before the write: the digest of the blob it writes (that of the
+    -- content's encoding or of its proposal). 'intended' until the object is
+    -- found to be that blob (a copy), found absent, or found to be another
+    -- ('conflict': it is left as it is). An intended write keeps the key of
+    -- its blob on record.
+    CREATE TABLE WriteIntents (
+        file_id INTEGER NOT NULL,
+        dest_id INTEGER NOT NULL,
+        blob_len INTEGER NOT NULL CHECK (blob_len >= 0),
+        blob_hash BLOB NOT NULL CHECK (length(blob_hash) = 32),
+        state TEXT NOT NULL CHECK (state IN ('intended', 'conflict')),
+        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+
+        PRIMARY KEY (file_id, dest_id),
+        FOREIGN KEY (file_id) REFERENCES Files(file_id),
+        FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+
     CREATE INDEX idx_blobcopies_destination
         ON BlobCopies(dest_id, file_id);
 
-    CREATE INDEX idx_versionseals_destination
-        ON VersionSeals(dest_id, version_id);
+    CREATE INDEX idx_heldversions_destination
+        ON HeldVersions(dest_id, version_id);
+
+    CREATE INDEX idx_publicationheads_destination
+        ON PublicationHeads(dest_id, gen);
+
+    CREATE INDEX idx_writeintents_destination
+        ON WriteIntents(dest_id, file_id);
 ";
 
 /// Create the metadata schema used by backup databases.
@@ -1026,11 +1168,13 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             UNIQUE(path_id, name, first_version)
         ) STRICT;
 
-        -- timestamp and completed_at are Unix seconds.
+        -- timestamp and completed_at are Unix seconds. needs_gen is the
+        -- first generation of the catalog that has the version.
         CREATE TABLE Versions (
             version_id INTEGER PRIMARY KEY,
             timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
-            completed_at INTEGER
+            completed_at INTEGER,
+            needs_gen INTEGER NOT NULL CHECK (needs_gen >= 1)
         ) STRICT;
 
         CREATE TABLE config_directories (
@@ -1404,7 +1548,7 @@ fn add_destination(conn: &Connection, target: &str) -> Result<()> {
         params![DestinationKind::of_target(target).tag(), target],
     )?;
     if added == 1 {
-        seal_versions(conn, Some(conn.last_insert_rowid()))?;
+        hold_versions(conn, Some(conn.last_insert_rowid()))?;
     }
 
     Ok(())
@@ -1486,20 +1630,37 @@ fn stored_len(digest: &BlobDigest) -> Result<i64> {
 }
 
 /// Give a content a new key. No copy made under the recorded key is opened by
-/// the new one, so a key that a recorded copy still needs is not replaced.
+/// the new one, so a key that a recorded copy still needs is not replaced: at
+/// any destination, one that cannot be reached now included. Nor is one that
+/// a write still intended may have left a blob of somewhere.
+///
+/// Every catalog published so far holds the old key, so from now on a catalog
+/// is owed to every destination (`rekey_gen`), and no version is sealed
+/// anywhere until one is published there.
 fn replace_key(conn: &Connection, file_id: i64, hash: &str, sealed: &SealedKey<'_>) -> Result<()> {
-    let held: bool = conn.query_row(
+    let (held, intended): (bool, bool) = conn.query_row(
         "SELECT EXISTS (
-             SELECT 1
-             FROM BlobCopies
-             WHERE file_id = ?1 AND state IN ('uploaded', 'verified')
-         )",
+                    SELECT 1
+                    FROM BlobCopies
+                    WHERE file_id = ?1 AND state IN ('uploaded', 'verified')
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM WriteIntents
+                    WHERE file_id = ?1 AND state = 'intended'
+                )",
         params![file_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if held {
         return Err(anyhow!(
             "Cannot replace the key of {hash}: a copy made under the recorded key is on record"
+        ));
+    }
+    if intended {
+        return Err(anyhow!(
+            "Cannot replace the key of {hash}: a write of a blob sealed under the recorded key \
+             may have left it at a destination"
         ));
     }
     conn.execute(
@@ -1514,6 +1675,16 @@ fn replace_key(conn: &Connection, file_id: i64, hash: &str, sealed: &SealedKey<'
             sealed.digest.hash.as_slice()
         ],
     )?;
+    conn.execute("UPDATE Generations SET rekey_gen = catalog_gen + 1", [])?;
+
+    Ok(())
+}
+
+/// Record that a copy was written or lost: the catalog published next says
+/// so, and it is owed to every destination.
+fn note_copies_changed(conn: &Connection) -> Result<()> {
+    conn.prepare_cached("UPDATE Generations SET copies_changed_gen = catalog_gen + 1")?
+        .execute([])?;
 
     Ok(())
 }
@@ -1543,8 +1714,9 @@ fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i6
     Ok(())
 }
 
-/// Seal the completed versions that a destination holds in full and that are not
-/// sealed there yet: at one destination, or at every one without `dest_id`.
+/// Record the completed versions that a destination holds in full and that are
+/// not on record as held there yet: at one destination, or at every one without
+/// `dest_id`.
 ///
 /// A version is held in full when every file name that is in it has a copy of
 /// its blob at the destination. So each name that lacks its copy rules out the
@@ -1552,8 +1724,8 @@ fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i6
 /// reads the names once for a destination, however many versions wait there: a
 /// destination that was added late keeps old versions it will never hold, and
 /// they are looked at again by every run.
-fn seal_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
-    let mut unsealed: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+fn hold_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
+    let mut unheld: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
             "SELECT Destinations.dest_id, Versions.version_id
@@ -1562,14 +1734,14 @@ fn seal_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
                AND (?1 IS NULL OR Destinations.dest_id = ?1)
                AND NOT EXISTS (
                    SELECT 1
-                   FROM VersionSeals
-                   WHERE VersionSeals.version_id = Versions.version_id
-                     AND VersionSeals.dest_id = Destinations.dest_id
+                   FROM HeldVersions
+                   WHERE HeldVersions.version_id = Versions.version_id
+                     AND HeldVersions.dest_id = Destinations.dest_id
                )",
         )?;
         let mut rows = stmt.query(params![dest_id])?;
         while let Some(row) = rows.next()? {
-            unsealed.entry(row.get(0)?).or_default().insert(row.get(1)?);
+            unheld.entry(row.get(0)?).or_default().insert(row.get(1)?);
         }
     }
 
@@ -1586,10 +1758,10 @@ fn seal_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
                  AND BlobCopies.state IN ('uploaded', 'verified')
            )",
     )?;
-    let mut seal =
-        conn.prepare("INSERT INTO VersionSeals (version_id, dest_id) VALUES (?1, ?2)")?;
+    let mut hold =
+        conn.prepare("INSERT INTO HeldVersions (version_id, dest_id) VALUES (?1, ?2)")?;
 
-    for (dest_id, mut complete) in unsealed {
+    for (dest_id, mut complete) in unheld {
         let (Some(oldest), Some(newest)) = (complete.first().copied(), complete.last().copied())
         else {
             continue;
@@ -1612,27 +1784,28 @@ fn seal_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
             }
         }
         for version in complete {
-            seal.execute(params![version, dest_id])?;
+            hold.execute(params![version, dest_id])?;
         }
     }
 
     Ok(())
 }
 
-/// Take the seal of a destination off every version that has a file with this
-/// content: without the blob the version cannot be restored from there.
+/// Take every version that has a file with this content off what a destination
+/// holds, and with that its seal there: without the blob the version cannot be
+/// restored from there.
 ///
 /// The versions are those of the content's file names, which are read once
 /// (rather than once for each seal). Content that no version has takes no seal
 /// off, and where nothing is sealed nothing is read: a destination that lost
 /// every blob is unsealed by the first few of them.
-fn unseal_versions_with(conn: &Connection, file_id: i64, dest_id: i64) -> Result<()> {
-    let sealed: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM VersionSeals WHERE dest_id = ?1)",
+fn release_versions_with(conn: &Connection, file_id: i64, dest_id: i64) -> Result<()> {
+    let held: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM HeldVersions WHERE dest_id = ?1)",
         params![dest_id],
         |row| row.get(0),
     )?;
-    if !sealed {
+    if !held {
         return Ok(());
     }
 
@@ -1642,16 +1815,16 @@ fn unseal_versions_with(conn: &Connection, file_id: i64, dest_id: i64) -> Result
         .prepare_cached("SELECT first_version, last_version FROM FileNames WHERE file_id = ?1")?
         .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<BTreeSet<(i64, Option<i64>)>>>()?;
-    // Both ends are bounds of one search in the seals of the destination.
-    let mut unseal = conn.prepare_cached(
-        "DELETE FROM VersionSeals
+    // Both ends are bounds of one search in what the destination holds.
+    let mut release = conn.prepare_cached(
+        "DELETE FROM HeldVersions
          WHERE dest_id = ?3
            AND version_id >= ?1
            AND version_id <= ?2",
     )?;
     for (first, last) in versions {
         // A name that is still there is in every version from its first.
-        unseal.execute(params![first, last.unwrap_or(i64::MAX), dest_id])?;
+        release.execute(params![first, last.unwrap_or(i64::MAX), dest_id])?;
     }
 
     Ok(())
@@ -2000,12 +2173,12 @@ mod tests {
         Ok((dir, catalog, *a, *b))
     }
 
-    /// For each destination, whether `version` is sealed there.
-    fn sealed(catalog: &SqliteCatalog, version: i64) -> Result<Vec<bool>> {
+    /// For each destination, whether it holds every blob of `version`.
+    fn held(catalog: &SqliteCatalog, version: i64) -> Result<Vec<bool>> {
         Ok(catalog
             .version_seals(version)?
             .into_iter()
-            .map(|seal| seal.sealed_at.is_some())
+            .map(|seal| seal.held_at.is_some())
             .collect())
     }
 
@@ -2112,13 +2285,13 @@ mod tests {
 
         // Recorded without a blob anywhere: sealed nowhere.
         let v1 = scan(&catalog, files)?;
-        assert_eq!(sealed(&catalog, v1)?, vec![false, false]);
+        assert_eq!(held(&catalog, v1)?, vec![false, false]);
         assert_eq!(holders(&catalog, "h1")?, Vec::<i64>::new());
 
         // One destination gets both blobs, the other only one.
         let v2 = scan_storing(&catalog, files, &[("h1", a), ("h2", a), ("h1", b)])?;
-        assert_eq!(sealed(&catalog, v2)?, vec![true, false]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+        assert_eq!(held(&catalog, v2)?, vec![true, false]);
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
         assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
         assert_eq!(holders(&catalog, "h2")?, vec![a]);
 
@@ -2128,14 +2301,14 @@ mod tests {
             &[(b"/b/x", "h1"), (b"/b/y", "h2"), (b"/b/z", "h3")],
             &[("h3", b), ("h2", b)],
         )?;
-        assert_eq!(sealed(&catalog, v3)?, vec![false, true]);
+        assert_eq!(held(&catalog, v3)?, vec![false, true]);
         // What it brought completed the earlier versions there.
-        assert_eq!(sealed(&catalog, v2)?, vec![true, true]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+        assert_eq!(held(&catalog, v2)?, vec![true, true]);
+        assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
         // A version that was started and never completed is sealed nowhere.
         let unfinished = catalog.create_version()?;
-        assert_eq!(sealed(&catalog, unfinished)?, vec![false, false]);
+        assert_eq!(held(&catalog, unfinished)?, vec![false, false]);
 
         Ok(())
     }
@@ -2160,7 +2333,7 @@ mod tests {
         // under the key the blob was sealed with.
         let v2 = scan(&catalog, &[(b"/b/x", "h1")])?;
         assert_eq!(catalog.wrapped_content_key("h1")?, key);
-        assert_eq!(sealed(&catalog, v2)?, vec![true, false]);
+        assert_eq!(held(&catalog, v2)?, vec![true, false]);
 
         // The other is content that no version has. A run still knows where it
         // is; nobody is owed it, so a check does not look for it.
@@ -2194,17 +2367,17 @@ mod tests {
         let files: &[(&[u8], &str)] = &[(b"/b/x", "h1")];
         let v1 = scan_storing(&catalog, files, &[("h1", a)])?;
         let v2 = scan_storing(&catalog, &[(b"/b/x", "h2")], &[("h2", a), ("h2", b)])?;
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
-        assert_eq!(sealed(&catalog, v2)?, vec![true, true]);
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
+        assert_eq!(held(&catalog, v2)?, vec![true, true]);
 
         // A run copies the missing blob to the other destination and is stopped.
         catalog.create_version()?;
         catalog.record_copy_states(&[("h1".to_string(), b, CopyState::Uploaded)])?;
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
 
         let v4 = scan(&catalog, &[(b"/b/x", "h2")])?;
-        assert_eq!(sealed(&catalog, v4)?, vec![true, true]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+        assert_eq!(held(&catalog, v4)?, vec![true, true]);
+        assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
         Ok(())
     }
@@ -2238,7 +2411,7 @@ mod tests {
         let everywhere = [("h1", a), ("h1", b), ("h2", a), ("h2", b)];
         let v1 = scan_storing(&catalog, &[(b"/b/x", "h1")], &everywhere[..2])?;
         let v2 = scan_storing(&catalog, &[(b"/b/y", "h2")], &everywhere[2..])?;
-        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+        assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
         let change = |hash: &str, dest_id, state| (hash.to_string(), dest_id, state);
         catalog.record_copy_states(&[
@@ -2246,18 +2419,18 @@ mod tests {
             change("h1", b, CopyState::Lost),
         ])?;
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
-        assert_eq!(sealed(&catalog, v2)?, vec![true, true]);
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
+        assert_eq!(held(&catalog, v2)?, vec![true, true]);
 
         // Written again: the copy counts, and the version is complete there
         // again once the seals are worked out.
         catalog.record_copy_states(&[change("h1", b, CopyState::Uploaded)])?;
         assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
-        catalog.seal_complete_versions(&[a])?;
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
-        catalog.seal_complete_versions(&[b])?;
-        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
+        catalog.hold_complete_versions(&[a])?;
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
+        catalog.hold_complete_versions(&[b])?;
+        assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
         // Finding a blob in place does not make a copy of one that stopped
         // counting: that takes writing it.
@@ -2266,11 +2439,11 @@ mod tests {
             change("h2", b, CopyState::Verified),
         ])?;
         assert_eq!(holders(&catalog, "h2")?, vec![a]);
-        catalog.seal_complete_versions(&[b])?;
-        assert_eq!(sealed(&catalog, v2)?, vec![true, false]);
+        catalog.hold_complete_versions(&[b])?;
+        assert_eq!(held(&catalog, v2)?, vec![true, false]);
         catalog.record_copy_states(&[change("h2", b, CopyState::Uploaded)])?;
-        catalog.seal_complete_versions(&[b])?;
-        assert_eq!(sealed(&catalog, v2)?, vec![true, true]);
+        catalog.hold_complete_versions(&[b])?;
+        assert_eq!(held(&catalog, v2)?, vec![true, true]);
 
         // A state for content the catalog does not have changes nothing.
         assert!(
@@ -2281,7 +2454,7 @@ mod tests {
                 ])
                 .is_err()
         );
-        assert_eq!(sealed(&catalog, v2)?, vec![true, true]);
+        assert_eq!(held(&catalog, v2)?, vec![true, true]);
 
         Ok(())
     }
@@ -2297,8 +2470,8 @@ mod tests {
         catalog.save_destinations(&["/mnt/a".to_string()])?;
         catalog.set_destinations(&["/mnt/a".to_string(), "/mnt/b".to_string()])?;
 
-        assert_eq!(sealed(&catalog, empty)?, vec![true, true]);
-        assert_eq!(sealed(&catalog, with_a_file)?, vec![false, false]);
+        assert_eq!(held(&catalog, empty)?, vec![true, true]);
+        assert_eq!(held(&catalog, with_a_file)?, vec![false, false]);
 
         Ok(())
     }
@@ -2334,8 +2507,8 @@ mod tests {
         let new_key = Some((vec![9; 61], [8; 32]));
         assert_eq!(catalog.wrapped_content_key("h1")?, new_key);
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
-        catalog.seal_complete_versions(&[a, b])?;
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+        catalog.hold_complete_versions(&[a, b])?;
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
 
         // The same blob at the other destination comes with the same key. One
         // that differs in either part is another blob.
@@ -2367,7 +2540,7 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    const SEALED: &str = "SELECT version_id, dest_id FROM VersionSeals ORDER BY 1, 2";
+    const HELD: &str = "SELECT version_id, dest_id FROM HeldVersions ORDER BY 1, 2";
 
     /// Fill a catalog at random, the same for the same seed: versions, some of
     /// them begun and never completed; names that are still there and names
@@ -2385,7 +2558,8 @@ mod tests {
         for version in 1..=8 {
             let completed = (pick(5)? != 0).then_some(1);
             conn.execute(
-                "INSERT INTO Versions (version_id, timestamp, completed_at) VALUES (?1, 1, ?2)",
+                "INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
+                 VALUES (?1, 1, ?2, 1)",
                 params![version, completed],
             )?;
         }
@@ -2424,13 +2598,13 @@ mod tests {
         Ok(files)
     }
 
-    /// The versions that get sealed are those the definition gives, whatever
-    /// the catalog looks like: a completed version is sealed at a destination
+    /// The versions that are held are those the definition gives, whatever
+    /// the catalog looks like: a completed version is held at a destination
     /// when every name in it has a copy of its blob there.
     #[test]
-    fn sealing_agrees_with_the_definition() -> Result<()> {
+    fn holding_agrees_with_the_definition() -> Result<()> {
         // The definition in one statement. It looks at every name of a version
-        // for every version, which is why sealing does not run it.
+        // for every version, which is why holding does not run it.
         const DEFINITION: &str = "
             SELECT Versions.version_id, Destinations.dest_id
             FROM Versions, Destinations
@@ -2452,7 +2626,7 @@ mod tests {
                     )
               )
             ORDER BY 1, 2";
-        let (mut sealed, mut left_open) = (0, 0);
+        let (mut held, mut left_open) = (0, 0);
 
         let (_dir, catalog) = catalog()?;
         catalog.save_destinations(&["/a".to_string(), "/b".to_string(), "/c".to_string()])?;
@@ -2465,52 +2639,52 @@ mod tests {
             fill_at_random(&conn, seed, &destinations)?;
 
             let expected = pairs(&conn, DEFINITION, &[])?;
-            seal_versions(&conn, None)?;
-            assert_eq!(pairs(&conn, SEALED, &[])?, expected, "seed {seed}");
-            // What is sealed is not sealed again.
-            seal_versions(&conn, None)?;
-            assert_eq!(pairs(&conn, SEALED, &[])?, expected, "seed {seed}");
+            hold_versions(&conn, None)?;
+            assert_eq!(pairs(&conn, HELD, &[])?, expected, "seed {seed}");
+            // What is held is not recorded again.
+            hold_versions(&conn, None)?;
+            assert_eq!(pairs(&conn, HELD, &[])?, expected, "seed {seed}");
 
             // One destination at a time comes to the same.
-            conn.execute("DELETE FROM VersionSeals", [])?;
+            conn.execute("DELETE FROM HeldVersions", [])?;
             for destination in &destinations {
-                seal_versions(&conn, Some(destination.id))?;
+                hold_versions(&conn, Some(destination.id))?;
             }
-            assert_eq!(pairs(&conn, SEALED, &[])?, expected, "seed {seed}");
+            assert_eq!(pairs(&conn, HELD, &[])?, expected, "seed {seed}");
 
             let completed: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM Versions WHERE completed_at IS NOT NULL",
                 [],
                 |row| row.get(0),
             )?;
-            sealed += expected.len();
+            held += expected.len();
             left_open += usize::try_from(completed)? * 3 - expected.len();
         }
         // The catalogs had both kinds.
-        assert!(sealed > 100 && left_open > 100, "{sealed} / {left_open}");
+        assert!(held > 100 && left_open > 100, "{held} / {left_open}");
 
         Ok(())
     }
 
-    /// A blob that is lost takes the seal of its destination off the versions
-    /// that have its content, and off no other, whatever the catalog looks
-    /// like; content that no version has takes none off.
+    /// A blob that is lost takes the versions that have its content off what
+    /// its destination holds, and no other, whatever the catalog looks like;
+    /// content that no version has takes none off.
     #[test]
-    fn unsealing_agrees_with_the_definition() -> Result<()> {
-        // The seals that stay: at another destination, or of a version that
-        // none of the content's names is in.
+    fn releasing_agrees_with_the_definition() -> Result<()> {
+        // What stays held: at another destination, or a version that none of
+        // the content's names is in.
         const KEPT: &str = "
             SELECT version_id, dest_id
-            FROM VersionSeals
+            FROM HeldVersions
             WHERE dest_id <> ?2
                OR NOT EXISTS (
                    SELECT 1
                    FROM FileNames
                    WHERE FileNames.file_id = ?1
-                     AND FileNames.first_version <= VersionSeals.version_id
+                     AND FileNames.first_version <= HeldVersions.version_id
                      AND (
                          FileNames.last_version IS NULL
-                         OR FileNames.last_version >= VersionSeals.version_id
+                         OR FileNames.last_version >= HeldVersions.version_id
                      )
                )
             ORDER BY 1, 2";
@@ -2524,19 +2698,19 @@ mod tests {
         for seed in 0..60_u64 {
             let conn = conn.transaction()?;
             let files = fill_at_random(&conn, seed, &destinations)?;
-            // Sealed everywhere, so that every seal a loss must take is there.
+            // Held everywhere, so that every record a loss must take is there.
             conn.execute(
-                "INSERT INTO VersionSeals (version_id, dest_id)
+                "INSERT INTO HeldVersions (version_id, dest_id)
                  SELECT version_id, dest_id FROM Versions, Destinations",
                 [],
             )?;
 
             for file in 1..=files {
                 for destination in &destinations {
-                    let before = pairs(&conn, SEALED, &[])?;
+                    let before = pairs(&conn, HELD, &[])?;
                     let expected = pairs(&conn, KEPT, &[file, destination.id])?;
-                    unseal_versions_with(&conn, file, destination.id)?;
-                    assert_eq!(pairs(&conn, SEALED, &[])?, expected, "seed {seed}");
+                    release_versions_with(&conn, file, destination.id)?;
+                    assert_eq!(pairs(&conn, HELD, &[])?, expected, "seed {seed}");
                     taken += before.len() - expected.len();
                     kept += expected.len();
                 }
@@ -2547,21 +2721,247 @@ mod tests {
         Ok(())
     }
 
+    /// For each destination, whether `version` is sealed there.
+    fn sealed(catalog: &SqliteCatalog, version: i64) -> Result<Vec<bool>> {
+        Ok(catalog
+            .version_seals(version)?
+            .into_iter()
+            .map(|seal| seal.sealed)
+            .collect())
+    }
+
+    /// Credit a destination with generation `generation`, as the
+    /// acknowledgement of a publication there does.
+    fn credit(catalog: &SqliteCatalog, dest_id: i64, generation: i64) -> Result<()> {
+        let conn = catalog.pool.get()?;
+        conn.execute(
+            "UPDATE Generations SET catalog_gen = max(catalog_gen, ?1)",
+            params![generation],
+        )?;
+        conn.execute(
+            "UPDATE Destinations SET acked_gen = ?1 WHERE dest_id = ?2",
+            params![generation, dest_id],
+        )?;
+        Ok(())
+    }
+
+    /// `catalog_gen`, `rekey_gen` and `copies_changed_gen`.
+    fn generations(catalog: &SqliteCatalog) -> Result<(i64, i64, i64)> {
+        Ok(catalog.pool.get()?.query_row(
+            "SELECT catalog_gen, rekey_gen, copies_changed_gen FROM Generations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?)
+    }
+
+    /// A version held at a destination is sealed there only once the
+    /// destination has the credit of a catalog that has the version: a catalog
+    /// published before the version was made does not.
+    #[test]
+    fn a_version_is_sealed_with_the_credit_of_a_catalog_that_has_it() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with_destinations()?;
+
+        let v1 = scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a)])?;
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
+        // No credit anywhere: nothing is sealed.
+        assert_eq!(sealed(&catalog, v1)?, vec![false, false]);
+
+        credit(&catalog, a, 1)?;
+        credit(&catalog, b, 1)?;
+        // Credit without the blobs seals nothing either.
+        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+
+        // A version made after generation 1 needs generation 2.
+        let v2 = scan(&catalog, &[(b"/b/x", "h")])?;
+        assert_eq!(held(&catalog, v2)?, vec![true, false]);
+        assert_eq!(sealed(&catalog, v2)?, vec![false, false]);
+        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+        credit(&catalog, a, 2)?;
+        assert_eq!(sealed(&catalog, v2)?, vec![true, false]);
+
+        Ok(())
+    }
+
+    /// A version without files is held at every destination, also one added
+    /// later, and is sealed nowhere without credit.
+    #[test]
+    fn a_version_without_files_is_sealed_with_credit_only() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with_destinations()?;
+
+        let v1 = scan(&catalog, &[])?;
+        assert_eq!(held(&catalog, v1)?, vec![true, true]);
+        assert_eq!(sealed(&catalog, v1)?, vec![false, false]);
+        credit(&catalog, a, 1)?;
+        credit(&catalog, b, 1)?;
+        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+
+        catalog.set_destinations(&[
+            "/mnt/a".to_string(),
+            "s3://bucket/b".to_string(),
+            "/mnt/c".to_string(),
+        ])?;
+        assert_eq!(held(&catalog, v1)?, vec![true, true, true]);
+        assert_eq!(sealed(&catalog, v1)?, vec![true, true, false]);
+
+        Ok(())
+    }
+
+    /// A lost copy takes the seals of the versions that need it at once; a
+    /// key replaced takes every seal everywhere at once, until a catalog with
+    /// the new key is published there. A copy written or lost is owed to every
+    /// destination.
+    #[test]
+    fn a_loss_or_a_new_key_takes_seals_off_at_once() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        catalog.save_destinations(&["/mnt/a".to_string(), "/mnt/c".to_string()])?;
+        let ids: Vec<i64> = catalog.destinations()?.iter().map(|d| d.id).collect();
+        let [a, c] = ids.as_slice() else {
+            return Err(anyhow!("expected two destinations"));
+        };
+        let (a, c) = (*a, *c);
+
+        let v1 = scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a), ("h", c)])?;
+        let v2 = scan_storing(
+            &catalog,
+            &[(b"/b/x", "h"), (b"/b/y", "g")],
+            &[("g", a), ("g", c)],
+        )?;
+        credit(&catalog, a, 2)?;
+        credit(&catalog, c, 2)?;
+        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+        assert_eq!(sealed(&catalog, v2)?, vec![true, true]);
+        assert_eq!(generations(&catalog)?, (2, 0, 1));
+
+        // The loss of g at a: v2 is no longer sealed there, v1 still is.
+        catalog.record_copy_states(&[("g".to_string(), a, CopyState::Lost)])?;
+        assert_eq!(sealed(&catalog, v2)?, vec![false, true]);
+        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+        assert_eq!(generations(&catalog)?, (2, 0, 3));
+
+        // g is held nowhere: sealed again under a new key, which no catalog
+        // published so far holds. Every seal goes, v1's included.
+        catalog.record_copy_states(&[("g".to_string(), c, CopyState::Lost)])?;
+        catalog.record_sealed_copy("g", &sealed_key(&[9], &[3; 32]), a)?;
+        assert_eq!(generations(&catalog)?, (2, 3, 3));
+        catalog.hold_complete_versions(&[a])?;
+        assert_eq!(held(&catalog, v2)?, vec![true, false]);
+        assert_eq!(sealed(&catalog, v1)?, vec![false, false]);
+        assert_eq!(sealed(&catalog, v2)?, vec![false, false]);
+
+        // A catalog with the new key, published at a.
+        credit(&catalog, a, 3)?;
+        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+        assert_eq!(sealed(&catalog, v2)?, vec![true, false]);
+
+        Ok(())
+    }
+
+    /// The key of a content is not replaced while a copy made under it is on
+    /// record anywhere (at a destination that cannot be reached now too), nor
+    /// while a write of its blob is intended somewhere; a write found to have
+    /// left another object does not keep it. Removing a destination drops its
+    /// intents.
+    #[test]
+    fn a_key_stays_while_a_copy_or_an_intended_write_needs_it() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with_destinations()?;
+        let first = sealed_key(&[1], &[2; 32]);
+        let second = sealed_key(&[9], &[3; 32]);
+        let key = |catalog: &SqliteCatalog| catalog.wrapped_content_key("h");
+
+        // The only copy is at b, which this host cannot reach (S3).
+        catalog.record_sealed_copy("h", &first, b)?;
+        let recorded = key(&catalog)?;
+        let Err(err) = catalog.record_sealed_copy("h", &second, a) else {
+            return Err(anyhow!("replaced a key that a copy needs"));
+        };
+        assert!(err.to_string().contains("copy made under"), "{err:#}");
+        assert_eq!(key(&catalog)?, recorded);
+        assert_eq!(generations(&catalog)?.1, 0);
+
+        // The copy is lost, but a write of the blob at b is still intended.
+        catalog.record_copy_states(&[("h".to_string(), b, CopyState::Lost)])?;
+        let intend = |state: &str| -> Result<()> {
+            catalog.pool.get()?.execute(
+                "INSERT INTO WriteIntents (file_id, dest_id, blob_len, blob_hash, state)
+                 SELECT file_id, ?1, blob_len, blob_hash, ?2 FROM Files WHERE hash = 'h'
+                 ON CONFLICT (file_id, dest_id) DO UPDATE SET state = ?2",
+                params![b, state],
+            )?;
+            Ok(())
+        };
+        intend("intended")?;
+        let Err(err) = catalog.record_sealed_copy("h", &second, a) else {
+            return Err(anyhow!("replaced a key that an intended write needs"));
+        };
+        assert!(err.to_string().contains("may have left it"), "{err:#}");
+        assert_eq!(key(&catalog)?, recorded);
+
+        // The object found there is another: it does not need the key.
+        intend("conflict")?;
+        catalog.record_sealed_copy("h", &second, a)?;
+        assert_ne!(key(&catalog)?, recorded);
+        assert_eq!(generations(&catalog)?.1, 1);
+
+        let intents = |catalog: &SqliteCatalog| -> Result<i64> {
+            Ok(catalog
+                .pool
+                .get()?
+                .query_row("SELECT COUNT(*) FROM WriteIntents", [], |row| row.get(0))?)
+        };
+        assert_eq!(intents(&catalog)?, 1);
+        catalog.set_destinations(&["/mnt/a".to_string()])?;
+        assert_eq!(intents(&catalog)?, 0);
+
+        Ok(())
+    }
+
+    /// A destination that a recovered catalog knows only by its floor (the
+    /// newest head known to be there) has no credit: the versions it held are
+    /// held, and sealed nowhere, until a catalog is confirmed there.
+    #[test]
+    fn a_floor_without_credit_seals_nothing() -> Result<()> {
+        let (_dir, catalog, a, _) = catalog_with_destinations()?;
+        let v1 = scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a)])?;
+        {
+            let conn = catalog.pool.get()?;
+            conn.execute("UPDATE Generations SET catalog_gen = 3", [])?;
+            conn.execute(
+                "UPDATE Destinations SET floor_gen = 3, floor_head = ?1 WHERE dest_id = ?2",
+                params![[7_u8; 32].as_slice(), a],
+            )?;
+            // A floor is a generation with the digest of its head, or neither.
+            assert!(
+                conn.execute(
+                    "UPDATE Destinations SET floor_gen = 4, floor_head = NULL WHERE dest_id = ?1",
+                    params![a],
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
+        assert_eq!(sealed(&catalog, v1)?, vec![false, false]);
+
+        credit(&catalog, a, 3)?;
+        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+
+        Ok(())
+    }
+
     /// A destination that is removed takes the record of what it holds with it,
     /// and starts empty when it is added again; the others keep theirs.
     #[test]
     fn a_removed_destination_forgets_what_it_held() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
         let v1 = scan_storing(&catalog, &[(b"/b/x", "h1")], &[("h1", a), ("h1", b)])?;
-        assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
+        assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
         catalog.set_destinations(&["/mnt/a".to_string()])?;
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true]);
+        assert_eq!(held(&catalog, v1)?, vec![true]);
 
         catalog.set_destinations(&["/mnt/a".to_string(), "s3://bucket/b".to_string()])?;
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+        assert_eq!(held(&catalog, v1)?, vec![true, false]);
         assert_eq!(
             catalog.configured_destinations()?,
             vec!["/mnt/a".to_string(), "s3://bucket/b".to_string()]

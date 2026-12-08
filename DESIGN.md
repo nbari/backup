@@ -393,9 +393,17 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   **Implemented for whole-file blobs** (since catalog format 3):
   `Destinations(dest_id, kind, target, endpoint, region, credential_ref,
   created_at)`, `BlobCopies(file_id, dest_id, state, uploaded_at, verified_at)`
-  and `VersionSeals(version_id, dest_id, sealed_at)`. A blob is at a destination
+  and `HeldVersions(version_id, dest_id, held_at)`. A blob is at a destination
   when its `BlobCopies` row says `uploaded` or `verified`; no row, or `pending`,
-  means it is not. Removing a destination removes its rows.
+  means it is not. Removing a destination removes its rows. Since catalog
+  format 8 a destination also has its identity (`ident`, the marker's), its
+  credit (`acked_gen`: the last generation whose catalog is confirmed there)
+  and its rollback floor (`floor_gen`, `floor_head`); `Generations` holds
+  `catalog_gen`, `rekey_gen` and `copies_changed_gen`, `Versions.needs_gen`
+  the first generation that has a version, and `Publications`,
+  `PublicationHeads`, `Proposals` and `WriteIntents` record the catalogs being
+  published and the blob writes that may have left something at a
+  destination. `VersionSeals` is a view: the one seal rule (below).
 - `Paths` / `Versions` otherwise unchanged.
 
 ### 6.7 Snapshot / upload split (#19, #8)
@@ -442,10 +450,21 @@ happen here, **not** at `run`.
   `s3m`'s host config (endpoint/region/bucket/prefix). **Credentials are never
   stored in the catalog** — they come from the environment / `s3m`'s config /
   profile / IAM role.
-- A **version is sealed per destination** — restorable from a destination only
-  once **all its chunks have landed there**. With several destinations, S3 may be
-  sealed while a mount still lags; "can I restore v7 from X?" is answered
+- A **version is sealed per destination** — recoverable from a destination
+  alone only once **all its chunks have landed there** and a catalog that has
+  the version is published there. With several destinations, S3 may be sealed
+  while a mount still lags; "can I restore v7 from X?" is answered
   per-destination, so seal state is tracked per `(version, destination)`.
+  *Today:* a completed version is **held** at a destination
+  (`HeldVersions`) once every blob of it has a recorded copy there; this
+  catalog restores it from there. It is **sealed** there when, besides, the
+  destination has the credit of a catalog that has it and the keys as they are
+  now: `acked_gen(D) >= max(needs_gen(v), rekey_gen)`. That is one SQL view
+  (`VersionSeals`) every query goes through, so a lost copy (which takes the
+  versions that need it off what the destination holds) and a replaced key
+  (which raises `rekey_gen`) take the seals off in the transaction that
+  records them, and a destination known only by its floor (a recovered
+  source) has no credit and no seal.
 
 **Implemented (whole-file blobs, inside `run`):** the catalog, not the
 destination, says what a destination holds. `run` stores, at each destination,
@@ -494,25 +513,28 @@ are on disk. Something of the recorded size there that cannot be read may be
 that copy: it is a trouble, and the content is not sealed again while it is
 there. A destination that cannot be looked at says nothing either way and does
 not hold a re-seal back. A destination that fails is left out
-for the rest of the run and does not stop it; the version is recorded, sealed
+for the rest of the run and does not stop it; the version is recorded, held
 where it is complete, and the command exits non-zero. The transaction that
-records a version seals it at every destination that holds all of its blobs,
-and with it every earlier version that a destination holds in full by now and
-that is not sealed there yet, whichever run wrote the copies: a run that was
-stopped after its last copy left those seals to the next one.
-`verify --repair` records what is lost (`pending`, which removes the seals that
-depended on it) as it finds it and each copy it writes (`uploaded`) before it
-writes the next, so a repair that stops half way leaves the catalog right about
-what it got to. At its end it marks what it found in place (`verified`) and
-seals the versions each destination now holds in full, except at a destination
-where it could not look at, read or write a copy (no new seal from records it
-did not confirm); after a repair that was stopped or had such trouble the seals
-may lag behind the copies until the next one, never the other way round. A recorded copy that cannot be read or looked at now, or that is at
+records a version records it as held at every destination that holds all of
+its blobs, and with it every earlier version that a destination holds in full
+by now and that is not on record as held there yet, whichever run wrote the
+copies: a run that was stopped after its last copy left those to the next one.
+`verify --repair` records what is lost (`pending`, which takes the versions
+that depended on it off what the destination holds) as it finds it and each
+copy it writes (`uploaded`) before it writes the next, so a repair that stops
+half way leaves the catalog right about what it got to. At its end it marks
+what it found in place (`verified`) and records the versions each destination
+now holds in full, except at a destination where it could not look at, read
+or write a copy (nothing more held on the strength of records it did not
+confirm); after a repair that was stopped or had such trouble what is held may
+lag behind the copies until the next one, never the other way round. A recorded copy that cannot be read or looked at now, or that is at
 a destination without a backend, keeps its record, and the content is not
 sealed again while such a copy may still be good. A content key is replaced (a
-re-seal) only when no copy is on record under it, after the new blob is stored,
-in the transaction that records the first copy made under the new key: no copy
-made under the old key is opened by the new one. An object is a regular file:
+re-seal) only when no copy is on record under it and no write of its blob is
+intended, after the new blob is stored, in the transaction that records the
+first copy made under the new key: no copy made under the old key is opened by
+the new one. That transaction raises `rekey_gen`: every catalog published so far
+holds the old key. An object is a regular file:
 a directory, pipe or device at its path is neither counted nor read. A catalog
 commit is synced to disk before it returns (`synchronous = FULL`, with
 `fullfsync` for macOS): a blob is

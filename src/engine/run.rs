@@ -15,6 +15,7 @@ use crate::{
     utils::{
         format::escaped_path,
         hash::{BlobDigest, blake3_keyed, open_plain},
+        tag::CatalogKey,
     },
 };
 use anyhow::{Result, anyhow};
@@ -104,6 +105,9 @@ pub struct RunBackupRequest {
     pub temp_dir: Option<PathBuf>,
     pub progress: Option<ProgressCallback>,
     pub naming_key: NamingKey,
+    /// Authenticates the markers of the destinations (and the catalogs that
+    /// are published there).
+    pub catalog_key: Arc<CatalogKey>,
     /// The backup's lock, taken by the caller before anything else is done for
     /// the run (the command line takes it before it asks for the mnemonic). The
     /// run keeps it until its last write is done.
@@ -136,8 +140,11 @@ pub struct DestinationReport {
     pub target: String,
     /// Blobs written to it this run.
     pub stored: usize,
-    /// Whether it holds the run's version in full, so the version can be
-    /// restored from this destination alone.
+    /// Whether it holds every blob of the run's version.
+    pub held: bool,
+    /// Whether the run's version is sealed there: it holds every blob of the
+    /// version and the catalog published there has the version, so the version
+    /// can be recovered from this destination alone.
     pub sealed: bool,
     pub outcome: DestinationOutcome,
 }
@@ -499,7 +506,7 @@ struct UploadCtx<'a> {
 /// records the version.
 ///
 /// A destination that fails does not stop the run: the others are still
-/// supplied, the version is recorded, and it is sealed where it is complete.
+/// supplied, the version is recorded, and it is held where it is complete.
 async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     let UploadCtx {
         catalog,
@@ -644,9 +651,12 @@ fn destination_reports(
                     .iter()
                     .filter(|(_, dest_id)| *dest_id == destination.id)
                     .count(),
+                held: seals
+                    .iter()
+                    .any(|seal| seal.target == destination.target && seal.held_at.is_some()),
                 sealed: seals
                     .iter()
-                    .any(|seal| seal.target == destination.target && seal.sealed_at.is_some()),
+                    .any(|seal| seal.target == destination.target && seal.sealed),
                 outcome,
             }
         })
@@ -2082,6 +2092,7 @@ mod tests {
             lock: CatalogLock::try_acquire(config_dir, name)?,
             progress: None,
             naming_key: naming_key.clone(),
+            catalog_key: wkey::cached_keys(config_dir, name)?.catalog_key,
         })
         .await?;
         let expected_version = i64::try_from(expected_versions.len() + 1)?;
@@ -2343,12 +2354,20 @@ mod tests {
         let catalog = SqliteCatalog::initialize(&temp_dir.path().join(format!("{name}.db")))?;
         let paths = TestPaths::new(temp_dir.path());
         let (mnemonic, public_key) = recovery_keypair()?;
-        let naming_key: NamingKey = Arc::new(backup_keys(&mnemonic)?.naming_key);
+        let keys = backup_keys(&mnemonic)?;
+        let naming_key: NamingKey = Arc::new(keys.naming_key.clone());
         let mut expected = BTreeMap::new();
         let mut expected_versions = Vec::new();
 
         catalog.save_public_key(&public_key)?;
         catalog.save_directories(&paths.sources())?;
+        wkey::write_keys(
+            temp_dir.path(),
+            name,
+            &public_key,
+            &keys.naming_key,
+            &keys.catalog_key,
+        )?;
 
         record_initial_versions(
             temp_dir.path(),
@@ -2630,6 +2649,7 @@ mod tests {
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key: naming_key.clone(),
+            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
         })
         .await?;
 
@@ -2666,6 +2686,7 @@ mod tests {
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key,
+            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
         })
         .await?;
         assert_eq!(again.stored_blobs, 0);
@@ -2717,6 +2738,7 @@ mod tests {
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key,
+            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
         })
         .await?;
 
@@ -2812,6 +2834,7 @@ mod tests {
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress,
                 naming_key: self.naming_key.clone(),
+                catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
             })
         }
 
@@ -2918,13 +2941,14 @@ mod tests {
             Ok(open_content(&blob, &id, &key).is_ok_and(|plain| plain.as_slice() == contents))
         }
 
-        /// For each configured destination, whether `version` is sealed there.
-        fn sealed(&self, version: i64) -> Result<Vec<bool>> {
+        /// For each configured destination, whether it holds every blob of
+        /// `version`.
+        fn held(&self, version: i64) -> Result<Vec<bool>> {
             Ok(self
                 .catalog()?
                 .version_seals(version)?
                 .into_iter()
-                .map(|seal| seal.sealed_at.is_some())
+                .map(|seal| seal.held_at.is_some())
                 .collect())
         }
 
@@ -3021,6 +3045,7 @@ mod tests {
             temp_dir: None,
             progress: Some(progress),
             naming_key: backup.naming_key.clone(),
+            catalog_key: wkey::cached_keys(&backup.cfg, "t")?.catalog_key,
             lock: lock()?,
         }));
 
@@ -3063,6 +3088,7 @@ mod tests {
             temp_dir: None,
             progress: None,
             naming_key: backup.naming_key.clone(),
+            catalog_key: wkey::cached_keys(&backup.cfg, "t")?.catalog_key,
             lock: CatalogLock::try_acquire(&backup.cfg, "other")?,
         })
         .await;
@@ -3171,7 +3197,8 @@ mod tests {
             vec![DestinationReport {
                 target: backup.dest.to_string_lossy().into_owned(),
                 stored: 2,
-                sealed: true,
+                held: true,
+                sealed: false,
                 outcome: DestinationOutcome::Supplied,
             }]
         );
@@ -3179,13 +3206,13 @@ mod tests {
             assert!(backup.restores_from(&backup.dest, contents).await?);
         }
         // The earlier version has the same files: it is restorable from there too.
-        assert_eq!(backup.sealed(first.version)?, vec![true]);
-        assert_eq!(backup.sealed(second.version)?, vec![true]);
+        assert_eq!(backup.held(first.version)?, vec![true]);
+        assert_eq!(backup.held(second.version)?, vec![true]);
 
         // Nothing is left to store.
         let third = backup.run().await?;
         assert_eq!(third.stored_blobs, 0);
-        assert_eq!(backup.sealed(third.version)?, vec![true]);
+        assert_eq!(backup.held(third.version)?, vec![true]);
 
         Ok(())
     }
@@ -3209,14 +3236,14 @@ mod tests {
 
         backup.set_destinations(&[&backup.dest, &second_dest])?;
         // Nothing is there yet, so nothing is restorable from it.
-        assert_eq!(backup.sealed(v2.version)?, vec![true, false]);
+        assert_eq!(backup.held(v2.version)?, vec![true, false]);
 
         let v3 = backup.run().await?;
         assert_eq!((v3.stored_blobs, v3.destination_count), (2, 2));
         let stored: Vec<(usize, bool)> = v3
             .destinations
             .iter()
-            .map(|destination| (destination.stored, destination.sealed))
+            .map(|destination| (destination.stored, destination.held))
             .collect();
         assert_eq!(stored, vec![(0, true), (2, true)]);
 
@@ -3232,9 +3259,9 @@ mod tests {
 
         // Version 2 has the same files as version 3 and is complete there as
         // well. Version 1 is not: the file it alone has was not copied.
-        assert_eq!(backup.sealed(v3.version)?, vec![true, true]);
-        assert_eq!(backup.sealed(v2.version)?, vec![true, true]);
-        assert_eq!(backup.sealed(v1.version)?, vec![true, false]);
+        assert_eq!(backup.held(v3.version)?, vec![true, true]);
+        assert_eq!(backup.held(v2.version)?, vec![true, true]);
+        assert_eq!(backup.held(v1.version)?, vec![true, false]);
         assert!(
             !backup
                 .restores_from(&second_dest, b"only in version 1")
@@ -3263,7 +3290,7 @@ mod tests {
             let result = backup.run().await?;
             assert_eq!(result.skipped_entries, 0);
             assert_eq!(result.stored_blobs, 3);
-            assert_eq!(backup.sealed(result.version)?, vec![true]);
+            assert_eq!(backup.held(result.version)?, vec![true]);
             let id = backup
                 .catalog()?
                 .restore_entries(result.version)?
@@ -3347,6 +3374,7 @@ mod tests {
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
             naming_key,
+            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
         })
         .await?;
 
@@ -3498,7 +3526,7 @@ mod tests {
         request.temp_dir = Some(temp.clone());
         let result = run(request).await?;
         assert_eq!(result.stored_blobs, 3);
-        assert_eq!(backup.sealed(result.version)?, vec![true]);
+        assert_eq!(backup.held(result.version)?, vec![true]);
         // Nothing is left of what was kept there.
         assert_eq!(fs::read_dir(&temp)?.count(), 0);
 
@@ -3545,12 +3573,12 @@ mod tests {
                 .destinations
                 .get(1)
                 .ok_or_else(|| anyhow!("no second destination"))?;
-            assert_eq!((report.stored, report.sealed), (1, false));
+            assert_eq!((report.stored, report.held), (1, false));
             let DestinationOutcome::Failed(reason) = &report.outcome else {
                 return Err(anyhow!("the destination is said to be complete"));
             };
             assert!(reason.contains("is damaged and was not copied"), "{reason}");
-            assert_eq!(backup.sealed(v2.version)?, vec![true, false]);
+            assert_eq!(backup.held(v2.version)?, vec![true, false]);
         }
 
         Ok(())
@@ -3567,7 +3595,7 @@ mod tests {
         let third_dest = backup.tmp.path().join("dest3");
         backup.set_destinations(&[&backup.dest, &second_dest, &third_dest])?;
         let v1 = backup.run().await?;
-        assert_eq!(backup.sealed(v1.version)?, vec![true, true, true]);
+        assert_eq!(backup.held(v1.version)?, vec![true, true, true]);
         let grown = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
         let gone = blake3_keyed_bytes(b"only by file", &backup.naming_key);
         let (first, second, third) = (
@@ -3595,7 +3623,7 @@ mod tests {
 
         let fourth = Blobs::new(&fourth_dest);
         assert_eq!([fourth.get(&grown).await?, fourth.get(&gone).await?], good);
-        assert_eq!(backup.sealed(v2.version)?, vec![true, true, true, true]);
+        assert_eq!(backup.held(v2.version)?, vec![true, true, true, true]);
         // What is not the blob stays as it was found.
         assert_eq!(first.get(&grown).await?.len(), grown_len);
         assert!(!first.exists(&gone).await?);
@@ -3661,7 +3689,7 @@ mod tests {
             let next = backup.run().await?;
             let written: usize = next.destinations.iter().map(|report| report.stored).sum();
             assert_eq!(written, total - kept.len());
-            assert_eq!(backup.sealed(next.version)?, vec![true, true]);
+            assert_eq!(backup.held(next.version)?, vec![true, true]);
 
             // What was on record was not written again.
             for ((id, destination), file) in kept.iter().zip(files) {
@@ -3712,7 +3740,7 @@ mod tests {
 
             drop(stepper);
             let result = tokio::time::timeout(Duration::from_secs(30), run).await???;
-            assert_eq!(backup.sealed(result.version)?, vec![true, true]);
+            assert_eq!(backup.held(result.version)?, vec![true, true]);
             assert!(backup.opens(&second, &id).await?);
 
             Ok(())
@@ -3745,12 +3773,12 @@ mod tests {
             Blobs::new(&second).put(&id, &blob).await?;
             catalog.record_copy_states(&[(id, added, CopyState::Uploaded)])?;
         }
-        assert_eq!(backup.sealed(v1.version)?, vec![true, false]);
+        assert_eq!(backup.held(v1.version)?, vec![true, false]);
 
         let next = backup.run().await?;
         assert_eq!(next.stored_blobs, 0);
-        assert_eq!(backup.sealed(next.version)?, vec![true, true]);
-        assert_eq!(backup.sealed(v1.version)?, vec![true, true]);
+        assert_eq!(backup.held(next.version)?, vec![true, true]);
+        assert_eq!(backup.held(v1.version)?, vec![true, true]);
 
         Ok(())
     }
@@ -3772,12 +3800,12 @@ mod tests {
             return Err(anyhow!("expected two destinations"));
         };
         assert_eq!(
-            (healthy.stored, healthy.sealed, &healthy.outcome),
+            (healthy.stored, healthy.held, &healthy.outcome),
             (2, true, &DestinationOutcome::Supplied)
         );
-        assert_eq!((failed.stored, failed.sealed), (0, false));
+        assert_eq!((failed.stored, failed.held), (0, false));
         assert!(matches!(failed.outcome, DestinationOutcome::Failed(_)));
-        assert_eq!(backup.sealed(first.version)?, vec![true, false]);
+        assert_eq!(backup.held(first.version)?, vec![true, false]);
         for contents in [&b"in the directory"[..], b"only by file"] {
             assert!(backup.restores_from(&backup.dest, contents).await?);
         }
@@ -3790,7 +3818,7 @@ mod tests {
         let stored: Vec<(usize, bool, &DestinationOutcome)> = second
             .destinations
             .iter()
-            .map(|destination| (destination.stored, destination.sealed, &destination.outcome))
+            .map(|destination| (destination.stored, destination.held, &destination.outcome))
             .collect();
         assert_eq!(
             stored,
@@ -3799,7 +3827,7 @@ mod tests {
                 (2, true, &DestinationOutcome::Supplied)
             ]
         );
-        assert_eq!(backup.sealed(first.version)?, vec![true, true]);
+        assert_eq!(backup.held(first.version)?, vec![true, true]);
         for contents in [&b"in the directory"[..], b"only by file"] {
             assert!(backup.restores_from(&broken, contents).await?);
         }
@@ -3931,7 +3959,7 @@ mod tests {
                 .map(|destination| &destination.outcome),
             Some(DestinationOutcome::Failed(_))
         ));
-        assert_eq!(backup.sealed(first.version)?, vec![false]);
+        assert_eq!(backup.held(first.version)?, vec![false]);
         assert_eq!(backup.catalog()?.latest_version()?, Some(first.version));
 
         // The destination is made again where it was.
@@ -3940,8 +3968,8 @@ mod tests {
         make_namespace(&backup.dest, &backup.catalog()?)?;
         let second = backup.run().await?;
         assert_eq!(second.stored_blobs, 2);
-        assert_eq!(backup.sealed(first.version)?, vec![true]);
-        assert_eq!(backup.sealed(second.version)?, vec![true]);
+        assert_eq!(backup.held(first.version)?, vec![true]);
+        assert_eq!(backup.held(second.version)?, vec![true]);
         for contents in [&b"in the directory"[..], b"only by file"] {
             assert!(backup.restores_from(&backup.dest, contents).await?);
         }
@@ -4004,7 +4032,7 @@ mod tests {
                 .restores_from(&backup.dest, b"the same in both")
                 .await?
         );
-        assert_eq!(backup.sealed(result.version)?, vec![true]);
+        assert_eq!(backup.held(result.version)?, vec![true]);
 
         // The next run has both: the changed file with what it holds now.
         let next = backup.run().await?;
@@ -4043,7 +4071,7 @@ mod tests {
         let stored: Vec<(usize, bool, &DestinationOutcome)> = second
             .destinations
             .iter()
-            .map(|destination| (destination.stored, destination.sealed, &destination.outcome))
+            .map(|destination| (destination.stored, destination.held, &destination.outcome))
             .collect();
         assert_eq!(
             stored,
@@ -4085,8 +4113,8 @@ mod tests {
                 .map(|destination| &destination.outcome),
             Some(&DestinationOutcome::Supplied)
         );
-        assert_eq!(backup.sealed(first.version)?, vec![true]);
-        assert_eq!(backup.sealed(second.version)?, vec![true]);
+        assert_eq!(backup.held(first.version)?, vec![true]);
+        assert_eq!(backup.held(second.version)?, vec![true]);
         for index in [0, 150, 299] {
             let contents = format!("content {index}");
             assert!(
@@ -4117,7 +4145,7 @@ mod tests {
         let [destination] = result.destinations.as_slice() else {
             return Err(anyhow!("expected one destination"));
         };
-        assert_eq!((destination.stored, destination.sealed), (1, false));
+        assert_eq!((destination.stored, destination.held), (1, false));
         let DestinationOutcome::Failed(reason) = &destination.outcome else {
             return Err(anyhow!("the incomplete destination was not reported"));
         };
@@ -4158,7 +4186,7 @@ mod tests {
             return Err(anyhow!("expected two destinations"));
         };
         assert_eq!(first.outcome, DestinationOutcome::Supplied);
-        assert_eq!((second.stored, second.sealed), (21, false));
+        assert_eq!((second.stored, second.held), (21, false));
         let DestinationOutcome::Failed(reason) = &second.outcome else {
             return Err(anyhow!(
                 "the destination that lacks a blob was not reported"

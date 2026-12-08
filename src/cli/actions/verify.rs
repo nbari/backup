@@ -1,6 +1,6 @@
 use crate::{
     cli::{
-        actions::{Action, lock_backup, run::resolve_naming_key},
+        actions::{Action, lock_backup, run::resolve_keys},
         globals::GlobalArgs,
     },
     engine::verify::{Depth, VerifyReport, verify_to},
@@ -38,8 +38,8 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // Re-sealing missing-everywhere blobs reads the source files and needs the
         // naming key to confirm they still match; resolving it may prompt for the
         // mnemonic. An existence-only check needs no secret.
-        let naming_key = if repair {
-            Some(resolve_naming_key(&globals.home, &name)?)
+        let keys = if repair {
+            Some(resolve_keys(&globals.home, &name)?)
         } else {
             None
         };
@@ -47,15 +47,8 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // Comparing the bytes of a copy with the catalog needs no secret either:
         // the hash on record is that of the sealed blob.
         let depth = if deep { Depth::Bytes } else { Depth::Size };
-        let report = verify_to(
-            &globals.home,
-            &name,
-            lock,
-            naming_key,
-            depth,
-            temp_dir.as_deref(),
-        )
-        .await?;
+        let report =
+            verify_to(&globals.home, &name, lock, keys, depth, temp_dir.as_deref()).await?;
 
         if !globals.quiet {
             print_report(&name, repair, deep, &report);

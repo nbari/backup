@@ -237,6 +237,41 @@ pub fn remove_leftover(config_dir: &Path, name: &str) -> Result<()> {
     }
 }
 
+/// The keys of a backup that a command which writes works with, unlocked:
+/// from the cache, or from the recovery phrase.
+#[derive(Clone)]
+pub struct Keys {
+    /// Keys the content ids.
+    pub naming_key: crate::engine::run::NamingKey,
+    /// Authenticates the catalogs, the heads and the markers of the backup.
+    pub catalog_key: std::sync::Arc<CatalogKey>,
+}
+
+impl From<CachedKeys> for Keys {
+    fn from(keys: CachedKeys) -> Self {
+        Self {
+            naming_key: std::sync::Arc::new(keys.naming_key),
+            catalog_key: std::sync::Arc::new(keys.catalog_key),
+        }
+    }
+}
+
+/// The keys in the cache of a test backup, checked against the public key of
+/// its catalog.
+///
+/// # Errors
+/// Returns an error if the catalog or the cache cannot be read, or if there
+/// is no cache.
+#[cfg(test)]
+pub(crate) fn cached_keys(config_dir: &Path, name: &str) -> Result<Keys> {
+    let public_key =
+        crate::db::sqlite::SqliteCatalog::open_to_read(&config_dir.join(format!("{name}.db")))?
+            .public_key()?;
+    load_keys(config_dir, name, &public_key)?
+        .map(Keys::from)
+        .ok_or_else(|| anyhow!("no key cache of {name}"))
+}
+
 /// The naming key in the cache of a test backup, checked against the public key
 /// of its catalog.
 ///

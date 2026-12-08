@@ -1228,11 +1228,14 @@ pub fn existing_part(path: &Path) -> Result<Existing> {
 /// opened is skipped.
 pub fn make_directories_in(existing: Existing, more: &[&std::ffi::OsStr]) -> Result<()> {
     for name in more {
+        // One name, spelled as it is: `link/` or `link/.` would be read as
+        // `link` and followed through it.
         let mut components = Path::new(name).components();
-        if !matches!(
+        let one = matches!(
             (components.next(), components.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        ) {
+            (Some(std::path::Component::Normal(only)), None) if only == *name
+        );
+        if !one {
             return Err(anyhow!(
                 "{} is not the name of a directory",
                 Path::new(name).display()
@@ -1510,6 +1513,15 @@ mod tests {
                 .ok_or_else(|| anyhow!("a name that cannot be synced was counted on"))?;
             assert!(format!("{err:#}").contains("cannot open"), "{err:#}");
             assert!(!unopenable.join("dest").exists());
+        }
+
+        // What is added below is one name, spelled as it is.
+        for name in ["../sibling", "link/", "link/.", ""] {
+            let existing = existing_part(dir.path())?;
+            assert!(
+                make_directories_in(existing, &[std::ffi::OsStr::new(name)]).is_err(),
+                "{name:?}"
+            );
         }
 
         // Nothing is made below a name that is not there by going up from it:
