@@ -233,14 +233,23 @@ that only the phrase gives, and the head names the sealed catalog by its
 length and hash. A catalog that is damaged, cut short, of another backup or of
 another destination is refused, and nothing is installed. The recovered
 catalog is put in place as the backup's, with its key cache, under a name that
-must be free in the configuration directory; nothing is written at the
-destination. `restore` works at once.
+must be free in the configuration directory, and only if no catalog there is of
+the same backup under another name (it would be a second writer); nothing is
+written at the destination. `restore` works at once.
+
+`recover` says which version the destination holds whole. A catalog published
+there can name a version whose blobs did not all get there (a run that could
+not store one, for example): those files are restored from the other
+destinations if they have them, and the files of the version the disk holds
+whole are restored from it alone.
 
 The disk may be mounted somewhere else than before: the destination takes the
-path given with `--from`. If another destination is on record at that path, it
-is **detached** (`detached:<id>`): it keeps its records and is skipped until
-`backup edit mybackup --rm-to detached:<id> --to <path>` points it at its disk
-again.
+path given with `--from` (or keeps the path on record, when that path leads to
+the same directory). A destination on record at that directory, under any
+spelling or through a link, is **detached** (`detached:<id>`): it keeps its
+records and is skipped. Adding its disk where it is now, `backup edit
+mybackup --to <path>`, makes it that destination again (its marker says which
+one it is), with its records; `--rm-to detached:<id>` forgets it.
 
 A backup recovered from an older publication (`--generation`) restores what
 that publication has; runs and repairs leave the destination it came from

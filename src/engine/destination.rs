@@ -350,10 +350,11 @@ fn fence(
                 Ok(())
             } else {
                 Err(anyhow!(
-                    "{target} holds generation {generation} of the catalog, which this catalog \
-                     does not know: another host published there. Recover the backup from it \
-                     (`backup recover`), or remove the destination (`backup edit --rm-to`) and \
-                     add it again"
+                    "{target} holds generation {generation} of the catalog, newer than this \
+                     catalog knows of: a catalog of the backup other than this one published \
+                     there (on another host, or this one before it was recovered from an older \
+                     publication). Recover the backup from it (`backup recover`), or remove the \
+                     destination (`backup edit --rm-to`) and add it again"
                 ))
             }
         }
@@ -589,7 +590,7 @@ mod tests {
             .ok_or_else(|| anyhow!("not enrolled"))?;
 
         fx.put_head(one, 1, fx.head(1, ident)?).await?;
-        refused(fx.admit(one).await, "does not know")?;
+        refused(fx.admit(one).await, "newer than this catalog knows of")?;
 
         fx.put_head(one, 2, fx.head(2, other)?).await?;
         refused(fx.admit(one).await, "at another destination")?;
@@ -873,7 +874,7 @@ mod tests {
         for floor in [None, Some((3, [7; 32]))] {
             refused(
                 fence("/d", floor, Some(&tip(4, 8, 9)?), none),
-                "does not know",
+                "newer than this catalog knows of",
             )?;
             fence("/d", floor, Some(&tip(4, 8, 9)?), |_| {
                 Ok(evidence(Some(8), None))
@@ -885,7 +886,7 @@ mod tests {
                 fence("/d", floor, Some(&tip(4, 8, 9)?), |_| {
                     Ok(evidence(Some(5), Some(6)))
                 }),
-                "does not know",
+                "newer than this catalog knows of",
             )?;
         }
 

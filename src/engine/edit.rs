@@ -140,7 +140,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             .cloned(),
     );
     let original = existing.clone();
-    let destinations = merge_strings(
+    let mut destinations = merge_strings(
         existing,
         request.add_destinations,
         &request.remove_destinations,
@@ -166,7 +166,8 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         )?;
         catalog.set_directories(&directories)?;
         catalog.set_files(&files)?;
-        catalog.set_destinations(&destinations, &idents)?;
+        let reattached = catalog.set_destinations(&destinations, &idents)?;
+        destinations.retain(|target| !reattached.iter().any(|(detached, _)| detached == target));
     }
 
     Ok(EditBackupResult {
@@ -207,9 +208,12 @@ fn enroll_added(
     let namespace = Namespace::of(&catalog.public_key()?);
     let made =
         make_destination_directories(config_dir, added.iter().copied(), original, &namespace)?;
+    // A detached destination is not at a disk: the disk with its marker is
+    // it, at its disk again (see `SqliteCatalog::set_destinations`).
     let active: Vec<(String, [u8; 16])> = catalog
         .destinations()?
         .into_iter()
+        .filter(|kept| kept.kind != DestinationKind::Detached)
         .filter(|kept| destinations.contains(&kept.target))
         .filter_map(|kept| kept.ident.map(|ident| (kept.target, ident)))
         .collect();

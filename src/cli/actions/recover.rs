@@ -38,35 +38,55 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         .await?;
     if !globals.quiet {
         // Told once the backup is recovered; it is recovered all the same.
-        let _ = report(&mut std::io::stdout().lock(), &name, &from, &recovered);
+        let _ = report(&mut std::io::stdout().lock(), &name, &recovered);
     }
     Ok(())
 }
 
-/// What a recovery says once the backup `name` was recovered from `from`.
-fn report(
-    out: &mut impl Write,
-    name: &str,
-    from: &str,
-    recovered: &Recovered,
-) -> std::io::Result<()> {
+/// What a recovery says once the backup `name` was recovered.
+fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::Result<()> {
+    let (at, version) = (&recovered.at, recovered.version);
     writeln!(
         out,
-        "Recovered \"{name}\" from {from}: version {} is its latest, as published there \
+        "Recovered \"{name}\" from {at}: version {version} is its latest, as published there \
          (generation {}).",
-        recovered.version, recovered.generation
+        recovered.generation
     )?;
+    match recovered.rebound.held {
+        Some(held) if held == version => {
+            writeln!(out, "{at} holds every blob of version {version}.")?;
+        }
+        Some(held) => writeln!(
+            out,
+            "{at} holds every blob of version {held}, not of version {version}: what it lacks \
+             is restored from the other destinations, if they have it."
+        )?,
+        None => writeln!(
+            out,
+            "{at} holds no version whole: what it lacks is restored from the other \
+             destinations, if they have it."
+        )?,
+    }
+    if recovered.newest > recovered.generation {
+        writeln!(
+            out,
+            "{at} holds generation {} of the catalog, newer than the one recovered: runs and \
+             repairs of this catalog write nothing there (restores read from it).",
+            recovered.newest
+        )?;
+    }
     if let Some(moved_from) = &recovered.rebound.moved_from {
         writeln!(
             out,
-            "That destination was on record at {moved_from}; it is {from} now."
+            "That destination was on record at {moved_from}; it is {at} now."
         )?;
     }
-    if let Some((was, detached)) = &recovered.rebound.detached {
+    for (was, detached) in &recovered.rebound.detached {
         writeln!(
             out,
-            "The destination on record at {was} was detached, as {detached}: point it at its \
-             disk again with `backup edit {name} --rm-to {detached} --to <path>`."
+            "The destination on record at {was} is detached ({detached}): add its disk where \
+             it is (`backup edit {name} --to <path>`) and it is that destination again, with \
+             its records."
         )?;
     }
     writeln!(out, "Destinations on record:")?;

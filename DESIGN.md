@@ -773,14 +773,21 @@ A faithful restore needs more than bytes:
   It is opened into a staging directory of its own (`new`'s), checked (format,
   the phrase's public key) and adopted in one transaction
   (`adopt_recovered`): its latest version must be the head's; the destination
-  of the head's identity takes the path given (one on record there is detached,
-  kind `detached`, no store); publication `N`, which the catalog it seals could
+  of the head's identity takes the path given, unless the path on record leads
+  to the same directory (device and number, or links followed); every other
+  destination on record at that directory is detached (kind `detached`, target
+  `detached:<identity>`, no store, its records kept; `edit --to` of a disk with
+  its marker takes the row back, records and floor included); publication `N`, which the catalog it seals could
   not hold, is recorded, the head acknowledged at the source and made its
   floor, its credit 0 (the next run or repair publishes there again before a
   version is sealed there), and `catalog_gen` at least `N`. A peer that got the
   same publication is admitted by the fence (the catalog digest of `N` is on
   record). Then it is put in place as `new` puts a catalog in place, and the key
-  cache is written. Nothing is written at the destination. A destination
+  cache is written; what is reported (the destinations, the latest version the
+  source holds whole) is read before. A failure before the rename leaves
+  nothing; one after it says the backup is in place. A catalog in the
+  configuration directory with the same public key refuses the recovery (one
+  writer). Nothing is written at the destination. A destination
   recovered from an older generation still holds the newer heads, a history
   this catalog does not know: runs and repairs refuse it (the fence), restores
   from it work. That is what the fence is for: a catalog older than a

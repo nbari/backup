@@ -89,21 +89,18 @@ fn destination_of(target: &str) -> std::result::Result<String, String> {
         .map_err(|_| "The destination path is not valid UTF-8".to_string())
 }
 
-/// Accept a destination to remove: a detached one (`detached:` and its
-/// identity, as a recovery names it) as it is, or any destination, as
-/// [`destination`] takes it.
+/// Accept a destination to remove: a detached one (`detached:` and the 32 hex
+/// digits of its identity, as a recovery names it) as it is, or any
+/// destination, as [`destination`] takes it.
 #[must_use]
 pub fn removed_destination() -> ValueParser {
     ValueParser::from(move |target: &str| -> std::result::Result<String, String> {
-        if target.starts_with(DETACHED_PREFIX) {
+        if DestinationKind::of_target(target) == DestinationKind::Detached {
             return Ok(target.to_string());
         }
         destination_of(target)
     })
 }
-
-/// How the target of a detached destination begins.
-const DETACHED_PREFIX: &str = "detached:";
 
 /// Accept a path that exists and is a file, and return its canonical form (see
 /// [`Source`]).
@@ -167,8 +164,15 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| anyhow!("no value"))
         };
-        assert_eq!(parse("detached:00ff")?, "detached:00ff");
+        let detached = DestinationKind::detached_target(&[0x0f; 16]);
+        assert_eq!(parse(&detached)?, detached);
         assert_eq!(parse("/mnt//a/")?, "/mnt/a");
+        // Anything else is a path, which may begin as one does.
+        let here = std::env::current_dir()?;
+        assert_eq!(
+            parse("detached:photos")?,
+            here.join("detached:photos").to_string_lossy().into_owned()
+        );
         assert!(parse("").is_err());
         Ok(())
     }

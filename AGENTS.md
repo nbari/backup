@@ -175,8 +175,11 @@ whoever opens a blob keeps the output apart until then.
 in place as the catalog of a backup whose catalog was lost: the marker, the
 head and the sealed catalog are checked with the catalog key before anything is
 opened as a database, the catalog is adopted (`adopt_recovered`: the source
-rebound by identity, its head its floor, no credit) in `new`'s staging, and
-installed as `new` installs one. It writes nothing at the destination.
+rebound by identity, its head its floor, no credit; another destination at its
+directory is detached) in `new`'s staging, and installed as `new` installs one.
+It writes nothing at the destination. A detached destination is taken back, with
+its records, by `edit --to` of the disk with its marker
+(`SqliteCatalog::set_destinations`).
 
 `restore` (`src/engine/restore`) reads: it takes no lock and records nothing. It
 resolves the version and the files before the mnemonic is asked for, and checks

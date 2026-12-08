@@ -544,20 +544,39 @@ pub enum DestinationKind {
     /// An S3-compatible bucket (`s3://bucket/prefix`).
     S3,
     /// A destination whose disk is at no path: a recovery gave its path to
-    /// the disk it recovered from (DESIGN §8). No target names one, and it has
-    /// no store until `edit` points it at a path again.
+    /// the disk it recovered from (DESIGN §8). Its target is
+    /// [`DestinationKind::detached_target`] of its identity, and it has no
+    /// store until `edit` adds its disk where it is again.
     Detached,
 }
 
+/// How the target of a detached destination begins.
+const DETACHED_PREFIX: &str = "detached:";
+
 impl DestinationKind {
-    /// The kind a target names: `s3://…` is a bucket, anything else a path.
+    /// The kind a target names: `s3://…` is a bucket, `detached:` and the 32
+    /// hex digits of an identity a detached destination, anything else a
+    /// path.
     #[must_use]
     pub fn of_target(target: &str) -> Self {
         if target.starts_with("s3://") {
             Self::S3
+        } else if target.strip_prefix(DETACHED_PREFIX).is_some_and(|ident| {
+            ident.len() == 32
+                && ident
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
+            Self::Detached
         } else {
             Self::Filesystem
         }
+    }
+
+    /// The target of the detached destination of identity `ident`.
+    #[must_use]
+    pub fn detached_target(ident: &[u8; 16]) -> String {
+        format!("{DETACHED_PREFIX}{}", hex::encode(ident))
     }
 
     /// The name of the kind as a catalog keeps it.
@@ -864,7 +883,22 @@ mod tests {
             DestinationKind::of_target("s3://bucket/prefix"),
             DestinationKind::S3
         );
-        for path in ["/mnt/a", "relative", "s3:/not-a-url", "/s3://x", "S3://x"] {
+        let detached = DestinationKind::detached_target(&[0xab; 16]);
+        assert_eq!(
+            DestinationKind::of_target(&detached),
+            DestinationKind::Detached
+        );
+        for path in [
+            "/mnt/a",
+            "relative",
+            "s3:/not-a-url",
+            "/s3://x",
+            "S3://x",
+            "detached:photos",
+            "detached:ABABABABABABABABABABABABABABABAB",
+            "detached:abababababababababababababababab0",
+            "/detached:abababababababababababababababab",
+        ] {
             assert_eq!(
                 DestinationKind::of_target(path),
                 DestinationKind::Filesystem,

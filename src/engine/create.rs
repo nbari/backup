@@ -72,13 +72,13 @@ impl Created {
 /// `db_path`, then write its key cache with `keys`, under the backup's lock.
 /// From then on it is a backup that commands take. A command that stops
 /// before leaves only its staging directory, which the next `new` or
-/// `recover` of the name removes.
+/// `recover` of the name removes; one that fails before removes it.
 ///
 /// # Errors
 /// Returns an error if something came to be where the catalog goes, or if a
-/// file cannot be moved. Once the catalog is in place the backup is one: an
-/// error after that leaves only the key cache out, which the phrase gives
-/// again.
+/// file cannot be moved: nothing is in place then. Once the catalog is in
+/// place the backup is one: an error after that says so, and leaves only the
+/// key cache out, which the phrase gives again.
 pub(crate) fn put_in_place(
     staging: &Staging,
     db_path: &Path,
@@ -89,13 +89,20 @@ pub(crate) fn put_in_place(
     // Under the lock, and looked at again: nothing is replaced, and the
     // catalog goes in place only where no file of another is beside it.
     let wkey_path = wkey::wkey_path(config_dir, name);
-    ensure_names_free(db_path, &wkey_path, name)?;
-    std::fs::rename(staging.catalog(), db_path)
-        .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))?;
+    let placed = ensure_names_free(db_path, &wkey_path, name).and_then(|()| {
+        std::fs::rename(staging.catalog(), db_path)
+            .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))
+    });
+    if let Err(err) = placed {
+        return match staging.remove() {
+            Ok(()) => Err(err),
+            Err(left) => Err(err.context(format!("and it was not removed: {left:#}"))),
+        };
+    }
     // The backup is one from here on, whatever fails next.
     let made = |err: anyhow::Error| {
         anyhow!(
-            "The backup '{name}' was made, but {err:#}: a run asks for the recovery phrase \
+            "The backup '{name}' is in place, but {err:#}: a run asks for the recovery phrase \
              if its key cache {} is not there",
             escaped_path(&wkey_path)
         )
@@ -239,6 +246,16 @@ impl Place {
         } else {
             None
         }
+    }
+}
+
+/// Whether the local destinations `a` and `b` lead to one directory: the same
+/// path once their links are followed, or the same directory (device and
+/// number) there. Not when either cannot be looked at.
+pub(crate) fn same_directory(a: &str, b: &str) -> bool {
+    match (Place::of(a), Place::of(b)) {
+        (Ok((a, _)), Ok((b, _))) => a.in_the_way_of(&b) == Some("is the directory of"),
+        _ => false,
     }
 }
 
@@ -765,6 +782,28 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         names.sort();
         Ok(names)
+    }
+
+    /// A catalog that cannot be put in place leaves nothing: its staging
+    /// directory goes, and what was in the way stays as it was.
+    #[test]
+    fn a_catalog_that_cannot_be_put_in_place_leaves_nothing() -> Result<()> {
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        std::fs::create_dir_all(&cfg)?;
+        std::fs::create_dir_all(&src)?;
+        let made = create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![tmp.path().join("dest").to_string_lossy().into_owned()],
+        })?;
+        std::fs::write(cfg.join("t.db"), b"in the way")?;
+        assert!(made.finish().is_err());
+        assert_eq!(entries(&cfg)?, ["t.db", "t.lock"]);
+        assert_eq!(std::fs::read(cfg.join("t.db"))?, b"in the way");
+        Ok(())
     }
 
     /// A backup that `new` made and did not finish (it stopped before the

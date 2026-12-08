@@ -121,6 +121,9 @@ pub struct RecoveredFrom<'a> {
     pub ident: [u8; 16],
     /// Where the destination is now.
     pub target: &'a str,
+    /// The other targets on record that lead to the directory where it is
+    /// now (another spelling of it, a link to it): they are detached too.
+    pub aliases: &'a [String],
     /// The generation of the head.
     pub generation: u64,
     /// The BLAKE3 of the head's bytes.
@@ -137,9 +140,12 @@ pub struct Rebound {
     /// Where the destination recovered from was on record, when it is now
     /// somewhere else.
     pub moved_from: Option<String>,
-    /// The destination that was on record where it is now, detached: its
-    /// target as it was, and as it is now.
-    pub detached: Option<(String, String)>,
+    /// The destinations that were on record where it is now, detached: the
+    /// target of each as it was, and as it is now.
+    pub detached: Vec<(String, String)>,
+    /// The latest version the destination recovered from holds in full (every
+    /// blob of it on record there), if it holds one.
+    pub held: Option<u64>,
 }
 
 /// The publication a destination has the credit of
@@ -789,30 +795,45 @@ impl SqliteCatalog {
             .ok_or_else(|| anyhow!("the catalog has no destination of the head's identity"))?;
 
         let mut rebound = Rebound::default();
+        let mut at_its_place: Vec<&str> = from.aliases.iter().map(String::as_str).collect();
         if target != from.target {
-            let there: Option<(i64, Option<Vec<u8>>)> = tx
+            at_its_place.push(from.target);
+        }
+        for there in at_its_place {
+            let found: Option<(i64, Option<Vec<u8>>)> = tx
                 .query_row(
-                    "SELECT dest_id, ident FROM Destinations WHERE target = ?1",
-                    params![from.target],
+                    "SELECT dest_id, ident FROM Destinations WHERE target = ?1 AND dest_id != ?2",
+                    params![there, dest_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            if let Some((other, ident)) = there {
-                let ident = ident
-                    .ok_or_else(|| anyhow!("{} is on record without an identity", from.target))?;
-                let detached = format!("detached:{}", hex::encode(ident));
-                tx.execute(
-                    "UPDATE Destinations SET kind = 'detached', target = ?2 WHERE dest_id = ?1",
-                    params![other, detached],
-                )?;
-                rebound.detached = Some((from.target.to_string(), detached));
-            }
+            let Some((other, ident)) = found else {
+                continue;
+            };
+            let ident: [u8; 16] = ident
+                .as_deref()
+                .and_then(|ident| ident.try_into().ok())
+                .ok_or_else(|| anyhow!("{there} is on record without an identity"))?;
+            let detached = DestinationKind::detached_target(&ident);
+            tx.execute(
+                "UPDATE Destinations SET kind = 'detached', target = ?2 WHERE dest_id = ?1",
+                params![other, detached],
+            )?;
+            rebound.detached.push((there.to_string(), detached));
+        }
+        if target != from.target {
             tx.execute(
                 "UPDATE Destinations SET kind = 'filesystem', target = ?2 WHERE dest_id = ?1",
                 params![dest_id, from.target],
             )?;
             rebound.moved_from = Some(target);
         }
+        let held: Option<i64> = tx.query_row(
+            "SELECT MAX(version_id) FROM HeldVersions WHERE dest_id = ?1",
+            params![dest_id],
+            |row| row.get(0),
+        )?;
+        rebound.held = held.map(u64::try_from).transpose()?;
 
         tx.execute(
             "INSERT INTO Publications (gen, catalog_len, catalog_digest, latest_version, state)
@@ -1192,25 +1213,59 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// Make the configured destinations the given set.
+    /// Make the configured destinations the given set, and give the detached
+    /// destinations that are pointed at their disks again: for each, its
+    /// target before and its path now.
     ///
     /// A destination that stays keeps its row, and with it the record of the
     /// blobs it holds and the versions sealed there. One that is dropped takes
     /// that record with it: added again later, it starts as an empty destination.
     ///
     /// A local destination that is added comes with the identity that
-    /// enrollment gave it in `idents`.
+    /// enrollment gave it in `idents`. One with the identity of a detached
+    /// destination that stays is that destination, at its disk again: it takes
+    /// its row, with its records and the head it may not go below, and the
+    /// detached target goes.
     ///
     /// # Errors
     /// Returns an error if the destinations cannot be stored, or a local one
     /// that is added has no identity.
-    pub fn set_destinations(&self, destinations: &[String], idents: &Idents) -> Result<()> {
+    pub fn set_destinations(
+        &self,
+        destinations: &[String],
+        idents: &Idents,
+    ) -> Result<Vec<(String, String)>> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
 
-        let mut changed = false;
+        let mut reattached = Vec::new();
+        for detached in configured_destinations(&tx)? {
+            let found = detached.ident.filter(|_| {
+                detached.kind == DestinationKind::Detached
+                    && destinations.contains(&detached.target)
+            });
+            let Some(ident) = found else {
+                continue;
+            };
+            let at = idents
+                .iter()
+                .find(|(target, known)| **known == ident && destinations.contains(target));
+            if let Some((target, _)) = at {
+                tx.execute(
+                    "UPDATE Destinations SET kind = 'filesystem', target = ?2 WHERE dest_id = ?1",
+                    params![detached.id, target],
+                )?;
+                reattached.push((detached.target, target.clone()));
+            }
+        }
+        let destinations: Vec<&String> = destinations
+            .iter()
+            .filter(|target| !reattached.iter().any(|(detached, _)| detached == *target))
+            .collect();
+
+        let mut changed = !reattached.is_empty();
         for destination in configured_destinations(&tx)? {
-            if !destinations.contains(&destination.target) {
+            if !destinations.contains(&&destination.target) {
                 tx.execute(
                     "DELETE FROM Destinations WHERE dest_id = ?1",
                     params![destination.id],
@@ -1230,7 +1285,7 @@ impl SqliteCatalog {
 
         tx.commit()?;
 
-        Ok(())
+        Ok(reattached)
     }
 
     /// What this catalog knows of generation `generation` at the destination
@@ -2768,6 +2823,11 @@ fn add_destination(conn: &Connection, target: &str, ident: Option<&[u8; 16]>) ->
     )?;
     if configured {
         return Ok(false);
+    }
+    if kind == DestinationKind::Detached {
+        return Err(anyhow!(
+            "Cannot add {target}: a destination is detached only by a recovery"
+        ));
     }
     if kind == DestinationKind::Filesystem && ident.is_none() {
         return Err(anyhow!(
