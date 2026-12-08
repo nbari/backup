@@ -6,11 +6,9 @@
 //! [`DestinationKind::of_target`] is the one place that tells what a destination
 //! names.
 //!
-//! The keys of one store are those of one backup: a blob is named by an id that
-//! is keyed for its backup, but [`ObjectKey::Catalog`] and [`ObjectKey::Head`]
-//! are the same names in every backup, so two backups that are given one root
-//! would write over each other's. Nothing writes those two yet; what does has
-//! to give each backup a root or a namespace of its own first.
+//! The objects of one backup are under a [`Namespace`] of their own at a
+//! destination, which its public key gives: two backups can be given one
+//! destination, and a machine that has only the mnemonic finds them there.
 
 pub mod local;
 pub mod s3;
@@ -31,6 +29,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
+use x25519_dalek::PublicKey;
 
 /// The id of a blob: the keyed content id of what is sealed in it, in lowercase
 /// hex.
@@ -73,16 +72,106 @@ impl fmt::Display for BlobId {
     }
 }
 
+/// Where the objects of a backup are at a destination: `b` and 32 hex digits,
+/// derived from the backup's public key. Derived, so that a machine with the
+/// mnemonic alone finds them; hashed, so that the names at a destination do not
+/// give the public key away.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Namespace(String);
+
+impl Namespace {
+    /// What the public key is hashed with. A label never changes.
+    const CONTEXT: &'static str = "backup 2026-12-08 destination namespace v1";
+
+    /// The namespace of the backup whose public key is `public_key`.
+    #[must_use]
+    pub fn of(public_key: &PublicKey) -> Self {
+        let key = blake3::derive_key(Self::CONTEXT, public_key.as_bytes());
+        let half = key.get(..16).unwrap_or_default();
+        Self(format!("b{}", hex::encode(half)))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Namespace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The number of a publication of the sealed catalog: from 1 up to the largest
+/// number a catalog keeps (`i64::MAX`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Generation(u64);
+
+impl Generation {
+    /// The largest generation: what a catalog can keep as an integer.
+    pub const MAX: u64 = i64::MAX.unsigned_abs();
+
+    /// Check `number` and make it a generation.
+    ///
+    /// # Errors
+    /// Returns an error if `number` is 0 or above [`Generation::MAX`].
+    pub fn new(number: u64) -> Result<Self> {
+        if number == 0 || number > Self::MAX {
+            return Err(anyhow!("invalid catalog generation: {number}"));
+        }
+        Ok(Self(number))
+    }
+
+    /// The generation that `name` spells: a positive decimal number, written
+    /// the one way it is written (no sign, no leading zero).
+    ///
+    /// # Errors
+    /// Returns an error if `name` is anything else.
+    pub fn from_name(name: &str) -> Result<Self> {
+        let canonical = !name.is_empty()
+            && name.bytes().all(|byte| byte.is_ascii_digit())
+            && !name.starts_with('0');
+        let number = canonical
+            .then(|| name.parse::<u64>().ok())
+            .flatten()
+            .ok_or_else(|| anyhow!("not the name of a catalog generation: {name:?}"))?;
+        Self::new(number)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for Generation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// What an object of a backup is. A backend maps each key to a path or an
-/// object name of its own.
+/// object name of its own, under the backup's namespace.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ObjectKey {
     /// A sealed blob.
     Blob(BlobId),
-    /// The sealed catalog as it was when the version with this id was recorded.
-    Catalog(i64),
-    /// The pointer to the newest sealed catalog.
-    Head,
+    /// The sealed catalog of a publication.
+    Catalog(Generation),
+    /// The head of a publication: which catalog it is, and its tag.
+    Head(Generation),
+    /// What tells that the destination is the one on record.
+    Marker,
+}
+
+/// The objects of a store that are numbered by generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Numbered {
+    /// The heads.
+    Heads,
+    /// The sealed catalogs.
+    Catalogs,
 }
 
 impl From<BlobId> for ObjectKey {
@@ -183,6 +272,33 @@ pub trait BlobStore: Send + Sync {
     /// whole or it is none.
     fn list_blobs(&self) -> impl Future<Output = Result<Vec<(BlobId, ObjectMeta)>>> + Send;
 
+    /// Store `blob` under `key` only if nothing is there: an object is never
+    /// replaced. An object that is there already with exactly these bytes is
+    /// taken as this one, once it is on disk with its name (it is synced again,
+    /// so a write that stopped before that counts only now). A reader gets the
+    /// whole object or none.
+    ///
+    /// # Errors
+    /// Returns [`AlreadyThere`] if an object with other bytes is under `key`,
+    /// and an error if the object cannot be stored or the one that is there
+    /// cannot be read.
+    fn create_spooled(
+        &self,
+        key: &ObjectKey,
+        blob: &Spooled,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// The highest generation of the objects of `numbered`, or `None` when there
+    /// are none. Every name where they are must be that of a generation.
+    ///
+    /// # Errors
+    /// Returns an error if they cannot all be listed, or if a name there is not
+    /// that of a generation: the answer is about all of them or there is none.
+    fn highest(
+        &self,
+        numbered: Numbered,
+    ) -> impl Future<Output = Result<Option<Generation>>> + Send;
+
     /// Remove the object under `key`. Removing what is not there is not an
     /// error. When this succeeds, `head` finds nothing under `key`.
     ///
@@ -261,6 +377,22 @@ impl fmt::Display for OtherLength {
 }
 
 impl std::error::Error for OtherLength {}
+
+/// The error of [`BlobStore::create_spooled`] when an object with other bytes is
+/// under the key: it is left as it is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlreadyThere {
+    /// The key that was asked for.
+    pub key: ObjectKey,
+}
+
+impl fmt::Display for AlreadyThere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "another object is already at {:?}", self.key)
+    }
+}
+
+impl std::error::Error for AlreadyThere {}
 
 /// What reading the copy of a blob at a destination gave.
 pub enum BlobCopy<B> {
@@ -408,12 +540,12 @@ pub enum Store {
 }
 
 impl Store {
-    /// The store of the destination `target` of kind `kind`, or `None` when
-    /// there is no backend for that kind yet (S3).
+    /// The store of the backup of `namespace` at the destination `target` of
+    /// kind `kind`, or `None` when there is no backend for that kind yet (S3).
     #[must_use]
-    pub fn open(kind: DestinationKind, target: &str) -> Option<Self> {
+    pub fn open(kind: DestinationKind, target: &str, namespace: &Namespace) -> Option<Self> {
         match kind {
-            DestinationKind::Filesystem => Some(Self::Local(LocalStore::new(target))),
+            DestinationKind::Filesystem => Some(Self::Local(LocalStore::at(target, namespace))),
             DestinationKind::S3 => None,
         }
     }
@@ -465,6 +597,18 @@ impl BlobStore for Store {
         }
     }
 
+    async fn create_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
+        match self {
+            Self::Local(store) => store.create_spooled(key, blob).await,
+        }
+    }
+
+    async fn highest(&self, numbered: Numbered) -> Result<Option<Generation>> {
+        match self {
+            Self::Local(store) => store.highest(numbered).await,
+        }
+    }
+
     async fn list_blobs(&self) -> Result<Vec<(BlobId, ObjectMeta)>> {
         match self {
             Self::Local(store) => store.list_blobs().await,
@@ -483,6 +627,7 @@ mod tests {
     use super::*;
     use crate::engine::testing::{Stepper, stepping_runtime};
     use std::{path::PathBuf, sync::Mutex};
+    use x25519_dalek::PublicKey;
 
     /// A copy is the blob only when the whole object has the digest on
     /// record. What has another length or other bytes is damaged, what is not
@@ -678,11 +823,19 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().to_str().ok_or_else(|| anyhow!("not text"))?;
         let seen = Seen::default();
+        let namespace = namespace();
+        // Made when the destination is added.
+        std::fs::create_dir(dir.path().join(namespace.as_str()))?;
         let guard: Arc<dyn Any + Send + Sync> = Arc::new(Watch {
-            path: dir.path().join("ab").join("cd").join("abcd0001"),
+            path: dir
+                .path()
+                .join(namespace.as_str())
+                .join("ab")
+                .join("cd")
+                .join("abcd0001"),
             seen: seen.clone(),
         });
-        let store = Store::open(DestinationKind::Filesystem, root)
+        let store = Store::open(DestinationKind::Filesystem, root, &namespace)
             .ok_or_else(|| anyhow!("no store"))?
             .holding(guard.clone());
 
@@ -700,7 +853,12 @@ mod tests {
             assert_eq!(Arc::strong_count(&guard), 2);
 
             let key = ObjectKey::Blob(BlobId::new("abcd0001")?);
-            let path = dir.path().join("ab").join("cd").join("abcd0001");
+            let path = dir
+                .path()
+                .join(namespace().as_str())
+                .join("ab")
+                .join("cd")
+                .join("abcd0001");
             store.put(&key, b"x").await?;
             assert!(path.is_file());
             assert_eq!(Arc::strong_count(&guard), 2);
@@ -742,7 +900,12 @@ mod tests {
             stepping_runtime()?.block_on(async {
                 let (dir, store, guard, seen) = watched_store()?;
                 let key = ObjectKey::Blob(BlobId::new("abcd0001")?);
-                let path = dir.path().join("ab").join("cd").join("abcd0001");
+                let path = dir
+                    .path()
+                    .join(namespace().as_str())
+                    .join("ab")
+                    .join("cd")
+                    .join("abcd0001");
 
                 let mut stepper = Stepper::hold().await?;
                 let write = tokio::spawn({
@@ -789,7 +952,12 @@ mod tests {
         stepping_runtime()?.block_on(async {
             let (dir, store, guard, seen) = watched_store()?;
             let key = ObjectKey::Blob(BlobId::new("abcd0001")?);
-            let path = dir.path().join("ab").join("cd").join("abcd0001");
+            let path = dir
+                .path()
+                .join(namespace().as_str())
+                .join("ab")
+                .join("cd")
+                .join("abcd0001");
             let scratch = dir.path().join("scratch");
             std::fs::create_dir(&scratch)?;
             let mut spool = Scratch::new(&scratch).keeping_in_memory(0).spool();
@@ -822,7 +990,59 @@ mod tests {
     /// A directory has a store, and what has no backend yet has none.
     #[test]
     fn a_destination_has_a_store_when_its_kind_has_a_backend() {
-        assert!(Store::open(DestinationKind::Filesystem, "/mnt/a").is_some());
-        assert!(Store::open(DestinationKind::S3, "s3://bucket/prefix").is_none());
+        let namespace = namespace();
+        assert!(Store::open(DestinationKind::Filesystem, "/mnt/a", &namespace).is_some());
+        assert!(Store::open(DestinationKind::S3, "s3://bucket/prefix", &namespace).is_none());
+    }
+
+    /// The namespace of the public key of 32 bytes of 7, by the C reference
+    /// implementation of BLAKE3.
+    const NAMESPACE_OF_SEVENS: &str = "b46ff27565d65f3c6ffd6229b600bbbc3";
+
+    fn namespace() -> Namespace {
+        Namespace::of(&PublicKey::from([7_u8; 32]))
+    }
+
+    /// The namespace of a backup is its public key, hashed under its own label:
+    /// one for each key, and the same on every machine. The known answer is
+    /// BLAKE3 in derive-key mode, computed apart from this code.
+    #[test]
+    fn a_namespace_is_the_public_key_hashed() {
+        let one = Namespace::of(&PublicKey::from([7_u8; 32]));
+        let other = Namespace::of(&PublicKey::from([8_u8; 32]));
+        assert_ne!(one, other);
+        assert_eq!(one.as_str().len(), 33);
+        assert!(one.as_str().starts_with('b'));
+        assert_eq!(one.as_str(), NAMESPACE_OF_SEVENS);
+    }
+
+    /// The names of generations: positive decimal numbers written one way, up
+    /// to what a catalog keeps.
+    #[test]
+    fn a_generation_has_one_name() -> Result<()> {
+        assert_eq!(Generation::from_name("1")?.get(), 1);
+        assert_eq!(
+            Generation::from_name("9223372036854775807")?.get(),
+            Generation::MAX
+        );
+        for name in [
+            "",
+            "0",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1.0",
+            "x",
+            "9223372036854775808",
+            "99999999999999999999",
+        ] {
+            assert!(Generation::from_name(name).is_err(), "{name:?}");
+        }
+        assert!(Generation::new(0).is_err());
+        assert!(Generation::new(Generation::MAX + 1).is_err());
+        assert_eq!(Generation::new(12)?.to_string(), "12");
+        Ok(())
     }
 }

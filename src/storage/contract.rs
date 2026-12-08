@@ -2,7 +2,8 @@
 //! its own that holds nothing yet.
 
 use super::{
-    BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength, SinkFailed,
+    AlreadyThere, BlobId, BlobStore, Generation, Numbered, ObjectKey, ObjectMeta, OtherLength,
+    SinkFailed,
     spool::{Scratch, Spooled},
 };
 use anyhow::Result;
@@ -21,7 +22,13 @@ pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
     a_whole_object_goes_to_a_sink(store).await?;
     a_spooled_blob_is_stored_as_its_bytes(store).await?;
     only_blobs_are_listed(store).await?;
-    delete_removes_once(store).await
+    delete_removes_once(store).await?;
+    create_never_replaces(store).await?;
+    the_highest_generation_is_found(store).await
+}
+
+pub(crate) fn generation(number: u64) -> Result<Generation> {
+    Generation::new(number)
 }
 
 fn blob(id: &str) -> Result<ObjectKey> {
@@ -45,9 +52,9 @@ fn keys() -> Result<Vec<ObjectKey>> {
     Ok(vec![
         blob(&"ab".repeat(32))?,
         blob("abcd")?,
-        ObjectKey::Catalog(1),
-        ObjectKey::Catalog(i64::MAX),
-        ObjectKey::Head,
+        ObjectKey::Catalog(generation(1)?),
+        ObjectKey::Catalog(generation(Generation::MAX)?),
+        ObjectKey::Head(generation(1)?),
     ])
 }
 
@@ -124,7 +131,11 @@ async fn ranges_are_read_exactly<S: BlobStore>(store: &S) -> Result<()> {
     let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(1000).collect();
     let size = u64::try_from(bytes.len())?;
 
-    for key in [blob("0123abcd")?, ObjectKey::Catalog(2), ObjectKey::Head] {
+    for key in [
+        blob("0123abcd")?,
+        ObjectKey::Catalog(generation(2)?),
+        ObjectKey::Head(generation(1)?),
+    ] {
         store.put(&key, &bytes).await?;
 
         let within = [
@@ -184,7 +195,11 @@ async fn a_whole_object_is_read_by_its_length<S: BlobStore>(store: &S) -> Result
     let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(1000).collect();
     let size = u64::try_from(bytes.len())?;
 
-    for key in [blob("0123abcd")?, ObjectKey::Catalog(2), ObjectKey::Head] {
+    for key in [
+        blob("0123abcd")?,
+        ObjectKey::Catalog(generation(2)?),
+        ObjectKey::Head(generation(1)?),
+    ] {
         // Nothing is there yet: an error, and not one that says that an
         // object of another length is.
         for len in [0, size] {
@@ -346,9 +361,13 @@ async fn only_blobs_are_listed<S: BlobStore>(store: &S) -> Result<()> {
         expected.push((id.clone(), u64::try_from(bytes.len())?));
     }
     expected.sort();
-    store.put(&ObjectKey::Catalog(1), b"catalog").await?;
-    store.put(&ObjectKey::Catalog(2), b"catalog").await?;
-    store.put(&ObjectKey::Head, b"head").await?;
+    store
+        .put(&ObjectKey::Catalog(generation(1)?), b"catalog")
+        .await?;
+    store
+        .put(&ObjectKey::Catalog(generation(2)?), b"catalog")
+        .await?;
+    store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
 
     assert_eq!(listed(store).await?, expected);
 
@@ -373,9 +392,9 @@ async fn only_blobs_are_listed<S: BlobStore>(store: &S) -> Result<()> {
     assert_eq!(listed(store).await?, Vec::new());
     // The other objects were not blobs to remove.
     for key in [
-        ObjectKey::Catalog(1),
-        ObjectKey::Catalog(2),
-        ObjectKey::Head,
+        ObjectKey::Catalog(generation(1)?),
+        ObjectKey::Catalog(generation(2)?),
+        ObjectKey::Head(generation(1)?),
     ] {
         assert!(store.head(&key).await?.is_some(), "{key:?}");
         store.delete(&key).await?;
@@ -390,22 +409,126 @@ async fn delete_removes_once<S: BlobStore>(store: &S) -> Result<()> {
     let (gone, kept) = (blob("abcd1234")?, blob("abcd1235")?);
     store.put(&gone, b"gone").await?;
     store.put(&kept, b"kept").await?;
-    store.put(&ObjectKey::Catalog(1), b"one").await?;
-    store.put(&ObjectKey::Catalog(2), b"two").await?;
+    store
+        .put(&ObjectKey::Catalog(generation(1)?), b"one")
+        .await?;
+    store
+        .put(&ObjectKey::Catalog(generation(2)?), b"two")
+        .await?;
 
     store.delete(&gone).await?;
-    store.delete(&ObjectKey::Catalog(1)).await?;
-    for key in [&gone, &ObjectKey::Catalog(1)] {
+    store.delete(&ObjectKey::Catalog(generation(1)?)).await?;
+    for key in [&gone, &ObjectKey::Catalog(generation(1)?)] {
         assert_eq!(store.head(key).await?, None, "{key:?}");
         assert!(store.get(key, None).await.is_err(), "{key:?}");
         store.delete(key).await?;
     }
     assert_eq!(store.get(&kept, None).await?, b"kept");
-    assert_eq!(store.get(&ObjectKey::Catalog(2), None).await?, b"two");
+    assert_eq!(
+        store.get(&ObjectKey::Catalog(generation(2)?), None).await?,
+        b"two"
+    );
 
     store.delete(&kept).await?;
-    store.delete(&ObjectKey::Catalog(2)).await?;
+    store.delete(&ObjectKey::Catalog(generation(2)?)).await?;
     assert_eq!(listed(store).await?, Vec::new());
 
+    Ok(())
+}
+
+/// An object that is created is never replaced: the same bytes again are taken
+/// for it, other bytes are [`AlreadyThere`] and leave it as it is, also when
+/// they are as long. A spooled object of any size is created whole.
+async fn create_never_replaces<S: BlobStore>(store: &S) -> Result<()> {
+    let head = ObjectKey::Head(generation(3)?);
+    let bytes = Spooled::of(b"the head".to_vec());
+    store.create_spooled(&head, &bytes).await?;
+    assert_eq!(store.get(&head, None).await?, b"the head");
+    // Again, with the same bytes: taken.
+    store.create_spooled(&head, &bytes).await?;
+
+    for other in [&b"the hexd"[..], b"the head and more", b"the", b""] {
+        let err = store
+            .create_spooled(&head, &Spooled::of(other.to_vec()))
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("{other:?} replaced the head"))?;
+        let there = err
+            .downcast_ref::<AlreadyThere>()
+            .ok_or_else(|| anyhow::anyhow!("not AlreadyThere: {err:#}"))?;
+        assert_eq!(there.key, head);
+        assert_eq!(store.get(&head, None).await?, b"the head");
+    }
+
+    // An object as long as a spool keeps in a file.
+    let scratch = tempfile::tempdir()?;
+    let mut spool = Scratch::new(scratch.path()).keeping_in_memory(8).spool();
+    let big: Vec<u8> = (0..300_000_u32).map(|index| (index % 251) as u8).collect();
+    spool.write_all(&big)?;
+    let spooled = spool.finish();
+    assert!(spooled.in_memory().is_none());
+    let catalog = ObjectKey::Catalog(generation(3)?);
+    store.create_spooled(&catalog, &spooled).await?;
+    store.create_spooled(&catalog, &spooled).await?;
+    assert_eq!(store.get(&catalog, None).await?, big);
+    let mut changed = big.clone();
+    if let Some(last) = changed.last_mut() {
+        *last ^= 1;
+    }
+    assert!(
+        store
+            .create_spooled(&catalog, &Spooled::of(changed))
+            .await
+            .is_err()
+    );
+
+    // The marker is one object like the others.
+    store
+        .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
+        .await?;
+    assert_eq!(store.get(&ObjectKey::Marker, None).await?, b"marker");
+
+    for key in [head, catalog, ObjectKey::Marker] {
+        store.delete(&key).await?;
+    }
+    Ok(())
+}
+
+/// The highest generation of the heads and of the catalogs, each apart: by
+/// number, not by name (10 is above 9), and none when there is none.
+async fn the_highest_generation_is_found<S: BlobStore>(store: &S) -> Result<()> {
+    assert_eq!(store.highest(Numbered::Heads).await?, None);
+    assert_eq!(store.highest(Numbered::Catalogs).await?, None);
+
+    for number in [9, 10, 2] {
+        store
+            .create_spooled(&ObjectKey::Head(generation(number)?), &Spooled::of(vec![1]))
+            .await?;
+    }
+    // A catalog above the newest head: one whose head was never written.
+    store
+        .create_spooled(&ObjectKey::Catalog(generation(11)?), &Spooled::of(vec![2]))
+        .await?;
+    // Blobs and the marker are not numbered.
+    store.put(&blob("abcd0001")?, b"blob").await?;
+    store.put(&ObjectKey::Marker, b"marker").await?;
+
+    assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(10)?));
+    assert_eq!(
+        store.highest(Numbered::Catalogs).await?,
+        Some(generation(11)?)
+    );
+
+    for key in [
+        ObjectKey::Head(generation(9)?),
+        ObjectKey::Head(generation(10)?),
+        ObjectKey::Head(generation(2)?),
+        ObjectKey::Catalog(generation(11)?),
+        blob("abcd0001")?,
+        ObjectKey::Marker,
+    ] {
+        store.delete(&key).await?;
+    }
+    assert_eq!(store.highest(Numbered::Heads).await?, None);
     Ok(())
 }

@@ -66,7 +66,7 @@ use crate::{
         seal::{Sealed, Sealing, Source},
     },
     storage::{
-        BlobCopy, BlobId, BlobStore, ObjectKey, Store, check_blob, read_blob,
+        BlobCopy, BlobId, BlobStore, Namespace, ObjectKey, Store, check_blob, read_blob,
         spool::{Scratch, Spooled},
         store_blob,
     },
@@ -349,8 +349,9 @@ fn contents_to_check(catalog: &SqliteCatalog) -> Result<Vec<(String, Vec<i64>, b
 /// yet). With the lock of a repair, each write holds a share of it.
 fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Result<Vec<Dest>> {
     let mut stores = Vec::new();
+    let namespace = Namespace::of(&catalog.public_key()?);
     for destination in catalog.destinations()? {
-        let Some(store) = Store::open(destination.kind, &destination.target) else {
+        let Some(store) = Store::open(destination.kind, &destination.target, &namespace) else {
             tracing::warn!(
                 "S3 destination not yet supported, skipping: {}",
                 destination.target
@@ -980,7 +981,7 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, create},
             run::{IgnoreRules, RunBackupRequest, run},
-            testing::{Blobs, Stepper, TempRoot, stepping_runtime},
+            testing::{Blobs, Stepper, TempRoot, make_namespace, stepping_runtime},
             wkey,
         },
         utils::{
@@ -1689,8 +1690,9 @@ mod tests {
         Ok(())
     }
 
-    /// The disk of a destination is away, and an empty directory that cannot be
-    /// written to is where it was; the other destination lost the blob. A repair
+    /// The disk of a destination is away, and another disk is where it was,
+    /// with an empty directory of the backup that cannot be written to; the
+    /// other destination lost the blob. A repair
     /// seals the blob again, under a new key, and can store it at the other
     /// destination only. When the disk is back, the blob on it is not what the
     /// catalog has a key for: it must not count as stored.
@@ -1702,14 +1704,15 @@ mod tests {
         let away = dest.with_extension("away");
         fs::rename(dest, &away)?;
         fs::create_dir(dest)?;
+        let namespace = make_namespace(dest, &fx.catalog()?)?;
         fx.store(1)?.remove(&id).await?;
-        if !deny_writes(dest)? {
+        if !deny_writes(&namespace)? {
             return Ok(());
         }
         let old_key = fx.catalog()?.wrapped_content_key(&id)?;
 
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
-        allow_writes(dest)?;
+        allow_writes(&namespace)?;
         assert_eq!(repaired?.troubles.len(), 1);
         // The key was replaced, and only the copy made under the new one counts.
         assert_ne!(fx.catalog()?.wrapped_content_key(&id)?, old_key);
@@ -1723,7 +1726,7 @@ mod tests {
         assert_eq!(fx.sealed()?, vec![false, true]);
 
         // The disk is back, with the blob under the old key.
-        fs::remove_dir(dest)?;
+        fs::remove_dir_all(dest)?;
         fs::rename(&away, dest)?;
         assert!(fx.store(0)?.exists(&id).await?);
         assert!(
@@ -1756,13 +1759,14 @@ mod tests {
         let away = dest.with_extension("away");
         fs::rename(dest, &away)?;
         fs::create_dir(dest)?;
-        if !deny_writes(dest)? {
+        let namespace = make_namespace(dest, &fx.catalog()?)?;
+        if !deny_writes(&namespace)? {
             return Ok(());
         }
         let key = fx.catalog()?.wrapped_content_key(&id)?;
 
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await;
-        allow_writes(dest)?;
+        allow_writes(&namespace)?;
         assert_eq!(repaired?.troubles.len(), 1);
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
         // The copy that is gone no longer counts.
@@ -1786,13 +1790,12 @@ mod tests {
     }
 
     fn blob_path(fx: &Fixture, dest: usize, id: &str) -> Result<PathBuf> {
-        Ok(fx
-            .dests
-            .get(dest)
-            .ok_or_else(|| anyhow!("no destination {dest}"))?
-            .join(id.get(0..2).ok_or_else(|| anyhow!("short id"))?)
-            .join(id.get(2..4).ok_or_else(|| anyhow!("short id"))?)
-            .join(id))
+        crate::engine::testing::blob_path(
+            fx.dests
+                .get(dest)
+                .ok_or_else(|| anyhow!("no destination {dest}"))?,
+            id,
+        )
     }
 
     /// A recorded copy that cannot be read now is not lost: its record stays,
@@ -1883,6 +1886,51 @@ mod tests {
         // Visible again: its copy repairs the other destination.
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
         assert_eq!(report.repaired_by_copy, 1);
+        assert_eq!(fx.sealed()?, vec![true, true]);
+
+        Ok(())
+    }
+
+    /// A destination whose disk is not mounted is one that cannot be looked
+    /// at, not one that lost its blobs: a repair keeps its copies on record and
+    /// the key that opens them, and does not seal the content again while the
+    /// other destination lacks it. Mounted again, it repairs the other one.
+    #[tokio::test]
+    async fn a_destination_that_is_not_mounted_keeps_its_copies() -> Result<()> {
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let mounted = fx.dests.first().ok_or_else(|| anyhow!("no dest0"))?.clone();
+        let away = mounted.with_file_name("away");
+        fs::rename(&mounted, &away)?;
+        // What an unmounted disk leaves: its mount point, empty.
+        fs::create_dir(&mounted)?;
+        fx.store(1)?.remove(&id).await?;
+        let key = fx.catalog()?.wrapped_content_key(&id)?;
+
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        assert!(
+            repaired
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains("is its disk mounted?")),
+            "{:?}",
+            repaired.troubles
+        );
+        assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
+        assert_eq!(
+            fx.copies(&id)?,
+            vec![
+                state("uploaded", true, false),
+                state("pending", false, false)
+            ]
+        );
+        assert_eq!(fs::read_dir(&mounted)?.count(), 0);
+
+        fs::remove_dir(&mounted)?;
+        fs::rename(&away, &mounted)?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.naming_key.clone())).await?;
+        assert_eq!(report.repaired_by_copy, 1);
+        assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
         assert_eq!(fx.sealed()?, vec![true, true]);
 
         Ok(())
@@ -2137,7 +2185,8 @@ mod tests {
         let shard = fx
             .dests
             .get(2)
-            .ok_or_else(|| anyhow!("no destination 2"))?
+            .ok_or_else(|| anyhow!("no destination 2"))
+            .and_then(|dest| crate::engine::testing::namespace_dir(dest))?
             .join(id.get(0..2).ok_or_else(|| anyhow!("short id"))?)
             .join(id.get(2..4).ok_or_else(|| anyhow!("short id"))?);
         if !deny_writes(&shard)? {
@@ -2172,7 +2221,8 @@ mod tests {
         let blob = fx
             .dests
             .first()
-            .ok_or_else(|| anyhow!("no destination 0"))?
+            .ok_or_else(|| anyhow!("no destination 0"))
+            .and_then(|dest| crate::engine::testing::namespace_dir(dest))?
             .join(id.get(0..2).ok_or_else(|| anyhow!("short id"))?)
             .join(id.get(2..4).ok_or_else(|| anyhow!("short id"))?)
             .join(&id);

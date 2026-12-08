@@ -35,7 +35,7 @@ use crate::{
         run::scan_worker_count,
         view::{ViewTarget, open_at_version, parse_target},
     },
-    storage::{BlobId, BlobStore, DestinationKind, ObjectKey, SinkFailed, Store},
+    storage::{BlobId, BlobStore, DestinationKind, Namespace, ObjectKey, SinkFailed, Store},
     utils::{
         crypto::{backup_keys, content_key_aad, unwrap_key},
         format::escaped_path,
@@ -262,7 +262,7 @@ pub async fn restore(
     }
 
     let destinations = catalog.destinations()?;
-    let sources = sources(&destinations);
+    let sources = sources(&destinations, &Namespace::of(&catalog.public_key()?));
     if sources.is_empty() {
         // Each file is told, like one whose content no destination gives; and
         // nothing is made for a restore that restores nothing.
@@ -330,11 +330,11 @@ pub async fn restore(
 }
 
 /// A store for each destination that has a backend, in configured order.
-fn sources(destinations: &[Destination]) -> Vec<Source> {
+fn sources(destinations: &[Destination], namespace: &Namespace) -> Vec<Source> {
     destinations
         .iter()
         .filter_map(|destination| {
-            let store = Store::open(destination.kind, &destination.target)?;
+            let store = Store::open(destination.kind, &destination.target, namespace)?;
             Some(Source {
                 id: destination.id,
                 name: destination.target.clone(),

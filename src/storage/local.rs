@@ -1,9 +1,17 @@
 //! Local filesystem store.
 //!
-//! The objects of a backup under a root directory. A blob is named by its
-//! (keyed) content id and laid out in a sharded tree (`ab/cd/<id>`) to keep
-//! directories small; the sealed catalog of a version is `catalog/<version>`
-//! and the pointer to the newest one is `head`. Writes are atomic (temp file +
+//! The objects of a backup under a root directory, which is the backup's
+//! namespace in the destination's directory (`<destination>/<namespace>`). A
+//! blob is named by its (keyed) content id and laid out in a sharded tree
+//! (`ab/cd/<id>`) to keep directories small; the sealed catalog of a
+//! publication is `catalog/<generation>`, its head `heads/<generation>`, and
+//! the marker of the destination `destination`. The destination's directory is
+//! not made by the store: one that is not there is a disk that is not mounted,
+//! nothing is written in its place, and a look for an object there is an
+//! error, not an answer that it is absent. A write opens the destination's
+//! directory once and makes what is below it relative to that handle. `create_spooled` never replaces an
+//! object; its temporary files are in `.tmp`, out of the way of the numbered
+//! objects. `put` writes are atomic (temp file +
 //! rename), on disk when `put` returns (the file, its name and the directories
 //! that lead to it from the root are synced) and **replace** an object that is
 //! there: the caller (the engine)
@@ -21,8 +29,16 @@
 //! what a link leads to is part of the store; where names are found in any
 //! case, an object is found under a name spelled otherwise.
 
-use super::{BlobId, BlobStore, ObjectKey, ObjectMeta, OtherLength, SinkFailed, spool::Spooled};
+use super::{
+    AlreadyThere, BlobId, BlobStore, Generation, Namespace, Numbered, ObjectKey, ObjectMeta,
+    OtherLength, SinkFailed, spool::Spooled,
+};
 use anyhow::{Result, anyhow};
+use rustix::{
+    fd::OwnedFd,
+    fs::{AtFlags, FileType, Mode, OFlags, fsync, linkat, mkdirat, openat, renameat, unlinkat},
+    io::Errno,
+};
 use std::{
     any::Any,
     collections::{BTreeSet, HashSet},
@@ -43,12 +59,21 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// The directory of the sealed catalogs, under the root.
 const CATALOG_DIR: &str = "catalog";
 
-/// The name of the head pointer, under the root.
-const HEAD_NAME: &str = "head";
+/// The directory of the heads, under the root.
+const HEADS_DIR: &str = "heads";
+
+/// The name of the marker of the destination, under the root.
+const MARKER_NAME: &str = "destination";
+
+/// The directory of the temporary files of `create_spooled`, under the root.
+const TMP_DIR: &str = ".tmp";
 
 #[derive(Clone)]
 pub struct LocalStore {
     root: PathBuf,
+    /// The destination's directory, which has to be there: the store makes
+    /// what is below it and nothing above.
+    base: Option<PathBuf>,
     /// Kept alive until every object this store has begun to publish or to
     /// remove is dealt with (see [`LocalStore::holding`]).
     hold: Option<Arc<dyn Any + Send + Sync>>,
@@ -60,7 +85,11 @@ pub struct LocalStore {
 /// What a store knows of the names of its directories.
 #[derive(Default)]
 struct Names {
-    /// The directories, the root and below, whose names are on disk.
+    /// The directories, the root and below, whose names this store has
+    /// synced (or found it cannot sync, on a filesystem that has no sync for
+    /// a directory). Every write syncs the names on its way again; this says
+    /// which were, and keeps the way to a root made by `new` from being made
+    /// twice.
     synced: Mutex<HashSet<PathBuf>>,
     /// The directories above the root that this store made, or found missing
     /// and was about to make, and whose names are not on disk yet. One stays
@@ -71,10 +100,29 @@ struct Names {
 }
 
 impl LocalStore {
+    /// The store whose objects are under `root`, which is made (with what
+    /// leads to it) when an object is first written: for tests, which look at
+    /// a store's objects without a destination around it. A destination's
+    /// store is [`LocalStore::at`].
+    #[cfg(test)]
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            base: None,
+            hold: None,
+            names: Arc::default(),
+        }
+    }
+
+    /// The store of the backup of `namespace` in the destination directory
+    /// `destination`, which has to be there when an object is written.
+    #[must_use]
+    pub fn at(destination: impl Into<PathBuf>, namespace: &Namespace) -> Self {
+        let base = destination.into();
+        Self {
+            root: base.join(namespace.as_str()),
+            base: Some(base),
             hold: None,
             names: Arc::default(),
         }
@@ -101,14 +149,281 @@ impl LocalStore {
     fn place(&self, key: &ObjectKey) -> (PathBuf, String) {
         match key {
             ObjectKey::Blob(id) => (blob_directory(&self.root, id), id.to_string()),
-            ObjectKey::Catalog(version) => (self.root.join(CATALOG_DIR), version.to_string()),
-            ObjectKey::Head => (self.root.clone(), HEAD_NAME.to_string()),
+            ObjectKey::Catalog(generation) => (self.root.join(CATALOG_DIR), generation.to_string()),
+            ObjectKey::Head(generation) => (self.root.join(HEADS_DIR), generation.to_string()),
+            ObjectKey::Marker => (self.root.clone(), MARKER_NAME.to_string()),
         }
     }
 
     fn object_path(&self, key: &ObjectKey) -> PathBuf {
         let (directory, name) = self.place(key);
         directory.join(name)
+    }
+
+    /// The directories under the root that lead to the object of `key`, and
+    /// its name there.
+    fn components(key: &ObjectKey) -> (Vec<String>, String) {
+        match key {
+            ObjectKey::Blob(id) => {
+                let (first, second) = shards(id.as_str());
+                (vec![first.to_string(), second.to_string()], id.to_string())
+            }
+            ObjectKey::Catalog(generation) => {
+                (vec![CATALOG_DIR.to_string()], generation.to_string())
+            }
+            ObjectKey::Head(generation) => (vec![HEADS_DIR.to_string()], generation.to_string()),
+            ObjectKey::Marker => (Vec::new(), MARKER_NAME.to_string()),
+        }
+    }
+
+    /// The root, held open to look for objects in it, and nothing made.
+    ///
+    /// The destination's directory and the backup's namespace in it have to be
+    /// there: they are made when the destination is added, and where either is
+    /// missing the disk is not mounted (a mount point that is left is an empty
+    /// directory), so nothing can be told of what it holds, which is not an
+    /// answer that an object is not there. Everything that is looked for is
+    /// then looked for relative to this handle, in the directory that was found.
+    ///
+    /// A store made with [`LocalStore::new`] has no such directory: where its
+    /// root is not there, it holds nothing (`None`).
+    fn open_root_to_read(&self) -> Result<Option<OwnedFd>> {
+        if self.base.is_none() {
+            return match open_directory_at(rustix::fs::CWD, &self.root) {
+                Ok(root) => Ok(Some(root)),
+                Err(Errno::NOENT) => Ok(None),
+                Err(err) => Err(anyhow!("cannot open {}: {err}", self.root.display())),
+            };
+        }
+        self.open_namespace().map(Some)
+    }
+
+    /// The destination's directory and the namespace in it, both held open.
+    fn open_namespace(&self) -> Result<OwnedFd> {
+        let (base_fd, base) = self.open_base()?;
+        self.open_namespace_in(&base_fd, base)
+    }
+
+    /// The destination's directory, held open, and its path.
+    fn open_base(&self) -> Result<(OwnedFd, &Path)> {
+        let base = self
+            .base
+            .as_deref()
+            .ok_or_else(|| anyhow!("a store without a destination's directory"))?;
+        let base_fd = open_directory_at(rustix::fs::CWD, base).map_err(|err| {
+            if matches!(err, Errno::NOENT | Errno::NOTDIR) {
+                anyhow!(
+                    "the destination {} is not there: is its disk mounted? A run does not make \
+                     it; it is made when the destination is added",
+                    base.display()
+                )
+            } else {
+                anyhow!("cannot open the destination {}: {err}", base.display())
+            }
+        })?;
+        Ok((base_fd, base))
+    }
+
+    /// The directory under `root` that `components` name, held open, if it is
+    /// there; nothing is made.
+    fn find_directory(&self, root: OwnedFd, components: &[String]) -> Result<Option<OwnedFd>> {
+        let mut directory = root;
+        let mut path = self.root.clone();
+        for component in components {
+            path.push(component);
+            directory = match open_directory_at(&directory, component.as_str()) {
+                Ok(next) => next,
+                Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
+                Err(err) => return Err(anyhow!("cannot open {}: {err}", path.display())),
+            };
+        }
+        Ok(Some(directory))
+    }
+
+    /// The directory of the object of `key`, held open, if it is there.
+    fn find_object_directory(&self, key: &ObjectKey) -> Result<Option<(OwnedFd, String)>> {
+        let (components, name) = Self::components(key);
+        let Some(root) = self.open_root_to_read()? else {
+            return Ok(None);
+        };
+        Ok(self
+            .find_directory(root, &components)?
+            .map(|directory| (directory, name)))
+    }
+
+    /// Open the object of `key` to read it, without waiting for it (a pipe
+    /// is opened at once, for the caller to refuse). An object that is not
+    /// there is an error like any other.
+    fn open_object(&self, key: &ObjectKey) -> Result<std::fs::File> {
+        let path = self.object_path(key);
+        let Some((directory, name)) = self.find_object_directory(key)? else {
+            return Err(anyhow!("cannot open {}: it is not there", path.display()));
+        };
+        let fd = openat(
+            &directory,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| anyhow!("cannot open {}: {err}", path.display()))?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// This store without its share of the guard: what a thread is given to
+    /// work with, while the share it holds is the one it is given apart.
+    fn unheld(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            base: self.base.clone(),
+            hold: None,
+            names: self.names.clone(),
+        }
+    }
+
+    /// [`LocalStore::open_object`], on a thread of its own.
+    async fn open_object_async(&self, key: &ObjectKey) -> Result<fs::File> {
+        let (store, key) = (self.unheld(), key.clone());
+        let file = tokio::task::spawn_blocking(move || store.open_object(&key)).await??;
+        Ok(fs::File::from_std(file))
+    }
+
+    /// The root, held open to write below it: the backup's namespace in the
+    /// destination's directory, which has to be there (see
+    /// [`LocalStore::open_root_to_read`]); nothing above or at the root is
+    /// made. The name of the root is synced.
+    ///
+    /// A store made with [`LocalStore::new`] makes its root with what leads
+    /// to it.
+    fn open_root_to_write(&self, durability: Durability) -> Result<OwnedFd> {
+        if self.base.is_none() {
+            make_root(&self.root, &self.names)?;
+            if durability == Durability::Strict {
+                let parent = parent_of(&self.root);
+                let parent_fd = open_directory_at(rustix::fs::CWD, parent)
+                    .map_err(|err| anyhow!("cannot open {}: {err}", parent.display()))?;
+                sync_directory_fd(&parent_fd, parent, durability)?;
+            }
+            return open_directory_at(rustix::fs::CWD, &self.root)
+                .map_err(|err| anyhow!("cannot open {}: {err}", self.root.display()));
+        }
+        let (base_fd, base) = self.open_base()?;
+        let root = self.open_namespace_in(&base_fd, base)?;
+        // The name of the namespace, like every name on the way.
+        sync_directory_fd(&base_fd, base, durability)?;
+        Ok(root)
+    }
+
+    /// The namespace in the destination's directory held open as `base_fd`.
+    fn open_namespace_in(&self, base_fd: &OwnedFd, base: &Path) -> Result<OwnedFd> {
+        let name = self
+            .root
+            .file_name()
+            .ok_or_else(|| anyhow!("a store root without a name"))?;
+        open_directory_at(base_fd, name).map_err(|err| {
+            if matches!(err, Errno::NOENT | Errno::NOTDIR) {
+                anyhow!(
+                    "the destination {} holds no directory of this backup ({}): is its disk \
+                     mounted? The directory is made when the destination is added; for a new \
+                     disk, remove the destination (`backup edit --rm-to`) and add it again \
+                     (`--to`), which forgets what the old one held",
+                    base.display(),
+                    name.to_string_lossy()
+                )
+            } else {
+                anyhow!("cannot open {}: {err}", self.root.display())
+            }
+        })
+    }
+
+    /// The directory under the root held open as `root` that `components`
+    /// name, held open, made where it is not there, with the name of each
+    /// directory on the way synced, every time: a directory that is found may
+    /// not be the one whose name was synced before.
+    ///
+    /// Everything is done relative to the root that was opened: what is made
+    /// is made in the directory that was found there, also when its path leads
+    /// elsewhere meanwhile (a disk that is taken away).
+    fn make_directory(
+        &self,
+        root: &OwnedFd,
+        components: &[String],
+        durability: Durability,
+    ) -> Result<OwnedFd> {
+        let mut directory = open_directory_at(root, ".")
+            .map_err(|err| anyhow!("cannot open {}: {err}", self.root.display()))?;
+        let mut path = self.root.clone();
+        for component in components {
+            directory = self.child(&directory, &path, component.as_ref(), durability)?;
+            path.push(component);
+        }
+        Ok(directory)
+    }
+
+    /// The directory `name` in the directory `parent` (which is at
+    /// `parent_path`), made if it is not there, its name synced, and held open.
+    fn child(
+        &self,
+        parent: &OwnedFd,
+        parent_path: &Path,
+        name: &std::ffi::OsStr,
+        durability: Durability,
+    ) -> Result<OwnedFd> {
+        let path = parent_path.join(name);
+        match mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(err) => return Err(anyhow!("cannot make {}: {err}", path.display())),
+        }
+        let directory = open_directory_at(parent, name)
+            .map_err(|err| anyhow!("cannot open {}: {err}", path.display()))?;
+        // Every time: a name that was synced once may have been moved away
+        // and back since, or be another directory's now.
+        sync_directory_fd(parent, parent_path, durability)?;
+        locked(&self.names.synced).insert(path);
+        Ok(directory)
+    }
+}
+
+/// How much the sync of a directory is counted on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Durability {
+    /// A filesystem that has no sync for a directory is taken at its word:
+    /// what it keeps of a name is its own business (blobs, which a repair
+    /// can find missing and write again).
+    Lenient,
+    /// It is not: an object that is created counts only once its name is on
+    /// disk (heads, sealed catalogs, markers).
+    Strict,
+}
+
+/// Open the directory `path` in `at`, to make and find things in it.
+fn open_directory_at<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
+    at: Fd,
+    path: P,
+) -> rustix::io::Result<OwnedFd> {
+    openat(
+        at,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Put the entries of the directory held open as `directory` (at `path`) on
+/// disk. Whether that was done: a filesystem that has no such thing for a
+/// directory says so, which is not a failure where `durability` is lenient.
+fn sync_directory_fd(directory: &OwnedFd, path: &Path, durability: Durability) -> Result<bool> {
+    match fsync(directory) {
+        Ok(()) => Ok(true),
+        Err(err)
+            if durability == Durability::Lenient
+                && (err == Errno::INVAL || is_unsupported(err)) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(anyhow!(
+            "cannot sync the directory {}: {err}",
+            path.display()
+        )),
     }
 }
 
@@ -125,14 +440,63 @@ impl BlobStore for LocalStore {
     /// in place: a put whose caller is dropped meanwhile still goes through or
     /// leaves nothing, while the guard is held.
     async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        let (directory, name) = self.place(key);
-        let (root, names, hold) = (self.root.clone(), self.names.clone(), self.hold.clone());
-        let blob = blob.clone();
+        let (components, name) = Self::components(key);
+        let (directory, _) = self.place(key);
+        let (store, blob, hold) = (self.unheld(), blob.clone(), self.hold.clone());
 
         tokio::task::spawn_blocking(move || {
             let _hold = hold;
-            make_directories(&root, &directory, &names)?;
-            write_then_rename(&directory, &name, &blob)
+            let root = store.open_root_to_write(Durability::Lenient)?;
+            let fd = store.make_directory(&root, &components, Durability::Lenient)?;
+            write_then_rename(&fd, &directory, &name, &blob)
+        })
+        .await?
+    }
+
+    /// An object that is there is compared with `blob`, byte for byte, first.
+    /// Otherwise `blob` is written to a temporary file of its own in `.tmp`,
+    /// synced, and given its name with a hard link, which fails when the name
+    /// is taken: nothing is ever replaced. Where there are no hard links (some
+    /// FUSE mounts), a rename that does not replace is used; a filesystem that
+    /// has neither cannot have objects created on it. The names that lead to
+    /// the object are synced, and a filesystem that cannot sync a directory
+    /// cannot either.
+    async fn create_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
+        let (components, name) = Self::components(key);
+        let (directory, _) = self.place(key);
+        let (store, blob, key, hold) =
+            (self.unheld(), blob.clone(), key.clone(), self.hold.clone());
+
+        tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            let root = store.open_root_to_write(Durability::Strict)?;
+            let fd = store.make_directory(&root, &components, Durability::Strict)?;
+            let created = if exists_at(&fd, &name, &directory.join(&name))? {
+                confirm(&fd, &directory, &name, &blob)
+            } else {
+                store
+                    .make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)
+                    .and_then(|tmp| create_by_link(&tmp, &fd, &directory, &name, &blob))
+            };
+            created.map_err(|err| match err.downcast::<Taken>() {
+                Ok(Taken) => AlreadyThere { key }.into(),
+                Err(err) => err,
+            })
+        })
+        .await?
+    }
+
+    async fn highest(&self, numbered: Numbered) -> Result<Option<Generation>> {
+        let name = match numbered {
+            Numbered::Heads => HEADS_DIR,
+            Numbered::Catalogs => CATALOG_DIR,
+        };
+        let store = self.unheld();
+        tokio::task::spawn_blocking(move || {
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(None);
+            };
+            highest_in(&root, &store.root, name)
         })
         .await?
     }
@@ -141,7 +505,7 @@ impl BlobStore for LocalStore {
     /// where one should be is refused, not read.
     async fn get(&self, key: &ObjectKey, range: Option<Range<u64>>) -> Result<Vec<u8>> {
         let path = self.object_path(key);
-        let mut file = open_without_waiting(&path).await?;
+        let mut file = self.open_object_async(key).await?;
         // Asked of the file that was opened, so that it is the one that is read.
         let metadata = file.metadata().await?;
         if !metadata.is_file() {
@@ -189,7 +553,7 @@ impl BlobStore for LocalStore {
         sink: W,
     ) -> Result<W> {
         let path = self.object_path(key);
-        let file = open_without_waiting(&path).await?;
+        let file = self.open_object_async(key).await?;
         let metadata = file.metadata().await?;
         if !metadata.is_file() {
             return Err(anyhow!("not a regular file: {}", path.display()));
@@ -219,19 +583,34 @@ impl BlobStore for LocalStore {
     /// Only a regular file is an object, and there is none below something that
     /// is not a directory.
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
-        match fs::metadata(self.object_path(key)).await {
-            Ok(metadata) if metadata.is_file() => Ok(Some(ObjectMeta {
-                size: metadata.len(),
-            })),
-            Ok(_) => Ok(None),
-            Err(err) if is_absent(&err) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        let (store, key) = (self.unheld(), key.clone());
+        tokio::task::spawn_blocking(move || {
+            let path = store.object_path(&key);
+            let Some((directory, name)) = store.find_object_directory(&key)? else {
+                return Ok(None);
+            };
+            match rustix::fs::statat(&directory, name.as_str(), AtFlags::empty()) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                    Ok(Some(ObjectMeta {
+                        size: u64::try_from(stat.st_size)?,
+                    }))
+                }
+                Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+                Err(err) => Err(anyhow!("cannot look at {}: {err}", path.display())),
+            }
+        })
+        .await?
     }
 
     async fn list_blobs(&self) -> Result<Vec<(BlobId, ObjectMeta)>> {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || blobs_under(&root)).await?
+        let store = self.unheld();
+        tokio::task::spawn_blocking(move || {
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(Vec::new());
+            };
+            blobs_under(&root, &store.root)
+        })
+        .await?
     }
 
     /// Whatever has the name of the object is removed, so that nothing is there
@@ -239,19 +618,19 @@ impl BlobStore for LocalStore {
     /// left where it is, and is an error: it is in the way of the object, and
     /// what is in it is not this store's to remove.
     async fn delete(&self, key: &ObjectKey) -> Result<()> {
-        let path = self.object_path(key);
-        let hold = self.hold.clone();
-        let removed = tokio::task::spawn_blocking(move || {
+        let (store, key, hold) = (self.unheld(), key.clone(), self.hold.clone());
+        tokio::task::spawn_blocking(move || {
             let _hold = hold;
-            std::fs::remove_file(path)
+            let path = store.object_path(&key);
+            let Some((directory, name)) = store.find_object_directory(&key)? else {
+                return Ok(());
+            };
+            match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(anyhow!("cannot remove {}: {err}", path.display())),
+            }
         })
-        .await?;
-
-        match removed {
-            Ok(()) => Ok(()),
-            Err(err) if is_absent(&err) => Ok(()),
-            Err(err) => Err(err.into()),
-        }
+        .await?
     }
 }
 
@@ -305,6 +684,222 @@ fn read_whole<W: Write>(mut file: std::fs::File, len: u64, mut sink: W) -> Resul
     Ok(sink)
 }
 
+/// That the name of an object created only if absent is taken by other bytes.
+#[derive(Debug)]
+struct Taken;
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the name is taken by another object")
+    }
+}
+
+impl std::error::Error for Taken {}
+
+/// Create `name`, which was not there, in the directory held open as
+/// `directory` (at `path`) with the bytes of `blob`, through a temporary file
+/// in `tmp_directory`; see [`BlobStore::create_spooled`]. An object that took
+/// the name meanwhile is confirmed (see [`confirm`]).
+fn create_by_link(
+    tmp_directory: &OwnedFd,
+    directory: &OwnedFd,
+    path: &Path,
+    name: &str,
+    blob: &Spooled,
+) -> Result<()> {
+    let object = path.join(name);
+    let (tmp, mut file) = temporary_file(tmp_directory, path, name)?;
+    let written = blob.write_to(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
+        return Err(anyhow!("cannot write {}: {err}", object.display()));
+    }
+
+    let linked = match linkat(
+        tmp_directory,
+        tmp.as_str(),
+        directory,
+        name,
+        AtFlags::empty(),
+    ) {
+        Err(err) if has_no_links(err) => {
+            rename_without_replacing(tmp_directory, &tmp, directory, name)
+        }
+        linked => linked,
+    };
+    // Its own, under a name nothing else had: linked or not, it goes.
+    let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
+
+    match linked {
+        Ok(()) => sync_directory_fd(directory, path, Durability::Strict).map(|_| ()),
+        Err(Errno::EXIST) => confirm(directory, path, name, blob),
+        Err(err) => Err(anyhow!("cannot create {}: {err}", object.display())),
+    }
+}
+
+/// Whether `err` is a filesystem saying that it has no hard links.
+fn has_no_links(err: Errno) -> bool {
+    matches!(err, Errno::PERM | Errno::NOSYS | Errno::MLINK | Errno::XDEV) || is_unsupported(err)
+}
+
+/// Whether `err` says that the filesystem has no such operation. (`ENOTSUP`
+/// and `EOPNOTSUPP` are one error on some systems and two on others.)
+fn is_unsupported(err: Errno) -> bool {
+    err == Errno::NOTSUP || err == Errno::OPNOTSUPP
+}
+
+/// Give the temporary file `tmp` the name `name`, only if nothing has it, where
+/// a filesystem has no hard links: a rename that does not replace, which the
+/// filesystem has to know. Nothing is written under the name otherwise.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_without_replacing(
+    tmp_directory: &OwnedFd,
+    tmp: &str,
+    directory: &OwnedFd,
+    name: &str,
+) -> rustix::io::Result<()> {
+    rustix::fs::renameat_with(
+        tmp_directory,
+        tmp,
+        directory,
+        name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+}
+
+/// Where there is no rename that does not replace, an object cannot be
+/// created without links.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_without_replacing(
+    _tmp_directory: &OwnedFd,
+    _tmp: &str,
+    _directory: &OwnedFd,
+    _name: &str,
+) -> rustix::io::Result<()> {
+    Err(Errno::NOTSUP)
+}
+
+/// Whether something has the name `name` in `directory` (it is at `path`).
+fn exists_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool> {
+    match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) => Err(anyhow!("cannot look at {}: {err}", path.display())),
+    }
+}
+
+/// Take the object `name` in `directory` (at `path`) as `blob` if it has
+/// exactly its bytes, once it and its name are on disk; [`Taken`] if it has
+/// other bytes or is not a file.
+fn confirm(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Result<()> {
+    let object = path.join(name);
+    let fd = openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| anyhow!("cannot read {}: {err}", object.display()))?;
+    let file = std::fs::File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != blob.digest().len {
+        return Err(Taken.into());
+    }
+    let mut compared = Compared {
+        file,
+        differs: false,
+    };
+    blob.write_to(&mut compared)
+        .map_err(|err| anyhow!("cannot read {}: {err}", object.display()))?;
+    let Compared { mut file, differs } = compared;
+    let mut past = [0_u8; 1];
+    if differs || file.read(&mut past)? != 0 {
+        return Err(Taken.into());
+    }
+    file.sync_all()
+        .map_err(|err| anyhow!("cannot sync {}: {err}", object.display()))?;
+    sync_directory_fd(directory, path, Durability::Strict).map(|_| ())
+}
+
+/// Compares what is written to it with what `file` holds from where it is on.
+struct Compared {
+    file: std::fs::File,
+    differs: bool,
+}
+
+impl Write for Compared {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.differs {
+            let mut held = vec![0_u8; bytes.len()];
+            match self.file.read_exact(&mut held) {
+                Ok(()) => self.differs = held != bytes,
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => self.differs = true,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The highest generation that names an object in `directory`, which holds
+/// nothing else; none when it is not there.
+fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Generation>> {
+    let path = root_path.join(name);
+    let directory = match open_directory_at(root, name) {
+        Ok(directory) => directory,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(anyhow!("cannot list {}: {err}", path.display())),
+    };
+
+    // One entry at a time: only the highest is kept, however many there are.
+    let listing = rustix::fs::Dir::read_from(&directory)
+        .map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+    let mut highest = None;
+    for entry in listing {
+        let entry = entry.map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+        let entry = entry.file_name().to_bytes();
+        if entry == b"." || entry == b".." {
+            continue;
+        }
+        let generation = std::str::from_utf8(entry)
+            .map_err(|_| anyhow!("not the name of a catalog generation in {}", path.display()))
+            .and_then(Generation::from_name)
+            .map_err(|err| anyhow!("{err} (in {})", path.display()))?;
+        let name = generation.to_string();
+        let object = path.join(&name);
+        let stat = rustix::fs::statat(&directory, name.as_str(), AtFlags::empty())
+            .map_err(|err| anyhow!("cannot look at {}: {err}", object.display()))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(anyhow!("{} is not an object", object.display()));
+        }
+        highest = highest.max(Some(generation));
+    }
+
+    Ok(highest)
+}
+
+/// The names of the entries of the directory held open as `directory` (at
+/// `path`), as bytes, but for `.` and `..`: read from the directory that was
+/// opened, wherever its path leads meanwhile.
+fn entries_at(directory: &OwnedFd, path: &Path) -> Result<Vec<Vec<u8>>> {
+    let listing = rustix::fs::Dir::read_from(directory)
+        .map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+    let mut names = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    }
+    Ok(names)
+}
+
 /// The directory of the blob `id` under `root`.
 fn blob_directory(root: &Path, id: &BlobId) -> PathBuf {
     let (first, second) = shards(id.as_str());
@@ -319,12 +914,6 @@ fn shards(id: &str) -> (&str, &str) {
     (first, second)
 }
 
-/// Whether the error of looking at a path says that nothing is there: no such
-/// entry, or something on the way to it that is not a directory.
-fn is_absent(err: &std::io::Error) -> bool {
-    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-}
-
 /// The blobs under `root`: every id that an entry of its shard names and that
 /// `head` finds. What else is in the tree (a temp file, a file in the shard of
 /// another id, a directory) is not a blob, as it is none for `head`.
@@ -337,27 +926,34 @@ fn is_absent(err: &std::io::Error) -> bool {
 ///
 /// A directory on the way to a blob that cannot be read is an error, not an
 /// empty one.
-fn blobs_under(root: &Path) -> Result<Vec<(BlobId, ObjectMeta)>> {
+fn blobs_under(root: &OwnedFd, root_path: &Path) -> Result<Vec<(BlobId, ObjectMeta)>> {
     let mut blobs = Vec::new();
-    for first in shard_names(root)? {
-        let first_path = root.join(&first);
-        for second in shard_names(&first_path)? {
-            let directory = first_path.join(&second);
-            let ids: BTreeSet<BlobId> = names(&directory)?
+    for first in shard_names(root, root_path)? {
+        let first_path = root_path.join(&first);
+        let Some(first_directory) = directory_in(root, &first, &first_path)? else {
+            continue;
+        };
+        for second in shard_names(&first_directory, &first_path)? {
+            let path = first_path.join(&second);
+            let Some(directory) = directory_in(&first_directory, &second, &path)? else {
+                continue;
+            };
+            let ids: BTreeSet<BlobId> = names(&directory, &path)?
                 .into_iter()
                 .filter_map(|name| BlobId::new(name.to_ascii_lowercase()).ok())
                 .filter(|id| shards(id.as_str()) == (first.as_str(), second.as_str()))
                 .collect();
             for id in ids {
-                let path = directory.join(id.as_str());
-                match std::fs::metadata(&path) {
-                    Ok(metadata) if metadata.is_file() => {
-                        let size = metadata.len();
+                let object = path.join(id.as_str());
+                match rustix::fs::statat(&directory, id.as_str(), AtFlags::empty()) {
+                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                        let size = u64::try_from(stat.st_size)?;
                         blobs.push((id, ObjectMeta { size }));
                     }
-                    Ok(_) => {}
-                    Err(err) if is_absent(&err) => {}
-                    Err(err) => return Err(anyhow!("cannot look at {}: {err}", path.display())),
+                    Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => {}
+                    Err(err) => {
+                        return Err(anyhow!("cannot look at {}: {err}", object.display()));
+                    }
                 }
             }
         }
@@ -366,131 +962,90 @@ fn blobs_under(root: &Path) -> Result<Vec<(BlobId, ObjectMeta)>> {
     Ok(blobs)
 }
 
-/// The shard directories that the entries of `path` name, each once and in
-/// lowercase, as an id has them: two characters of a blob id.
-fn shard_names(path: &Path) -> Result<BTreeSet<String>> {
-    Ok(names(path)?
+/// The directory `name` in the directory held open as `parent`, held open
+/// too; none where there is no directory of that name.
+fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<OwnedFd>> {
+    match open_directory_at(parent, name) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(err) => Err(anyhow!("cannot open {}: {err}", path.display())),
+    }
+}
+
+/// The shard directories that the entries of the directory held open as
+/// `directory` name, each once and in lowercase, as an id has them: two
+/// characters of a blob id.
+fn shard_names(directory: &OwnedFd, path: &Path) -> Result<BTreeSet<String>> {
+    Ok(names(directory, path)?
         .into_iter()
         .map(|name| name.to_ascii_lowercase())
         .filter(|name| name.len() == 2 && BlobId::new(format!("{name}{name}")).is_ok())
         .collect())
 }
 
-/// The names of the entries of the directory `path`. There are none where
-/// there is no directory. A name that is not text is left out: it is not that
-/// of a shard or of a blob.
-fn names(path: &Path) -> Result<Vec<String>> {
-    let listing = match std::fs::read_dir(path) {
-        Ok(listing) => listing,
-        Err(err) if is_absent(&err) => return Ok(Vec::new()),
-        Err(err) => return Err(anyhow!("cannot list {}: {err}", path.display())),
-    };
-
-    let mut names = Vec::new();
-    for entry in listing {
-        let entry = entry.map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
-        if let Ok(name) = entry.file_name().into_string() {
-            names.push(name);
-        }
-    }
-
-    Ok(names)
-}
-
-/// Open a file to read it, without waiting for it: a pipe is opened at once (for
-/// the caller to refuse) instead of holding the caller until somebody writes.
-async fn open_without_waiting(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
-    options.open(path).await
+/// The names of the entries of the directory held open as `directory`. A
+/// name that is not text is left out: it is not that of a shard or of a blob.
+fn names(directory: &OwnedFd, path: &Path) -> Result<Vec<String>> {
+    Ok(entries_at(directory, path)?
+        .into_iter()
+        .filter_map(|name| String::from_utf8(name).ok())
+        .collect())
 }
 
 /// How many names a temporary file is tried under before giving up.
 const TMP_TRIES: u32 = 64;
 
-/// Make a temporary file for the object `name` in `directory`, under a name
-/// that nothing had: one that is taken belongs to someone else (another
-/// writer, or one that was stopped), and is neither written to nor removed.
-fn temporary_file(directory: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
+/// Make a temporary file for the object `name` in the directory held open as
+/// `directory` (at `path`), under a name that nothing had: one that is taken
+/// belongs to someone else (another writer, or one that was stopped), and is
+/// neither written to nor removed. Gives its name and the file.
+fn temporary_file(directory: &OwnedFd, path: &Path, name: &str) -> Result<(String, std::fs::File)> {
     for _ in 0..TMP_TRIES {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = directory.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(file) => return Ok((tmp, file)),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.into()),
+        let tmp = format!(".{name}.{}.{seq}.tmp", std::process::id());
+        match openat(
+            directory,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        ) {
+            Ok(fd) => return Ok((tmp, std::fs::File::from(fd))),
+            Err(Errno::EXIST) => {}
+            Err(err) => return Err(anyhow!("cannot make a file in {}: {err}", path.display())),
         }
     }
 
     Err(anyhow!(
         "no name for a temporary file is free in {}",
-        directory.display()
+        path.display()
     ))
 }
 
-/// Write `blob` to a temporary file in `directory`, sync it, then rename it
-/// onto `name` and sync the directory. The temporary file is removed when a
-/// step before the rename fails.
+/// Write `blob` to a temporary file in the directory held open as `directory`
+/// (at `path`), sync it, then rename it onto `name` and sync the directory.
+/// The temporary file is removed when a step before the rename fails.
 ///
 /// The rename is what publishes the object, and the sync of its directory is
 /// what keeps it published through a power failure: a caller records the object
 /// in a catalog whose commits are synced, and a record must not outlast what it
 /// is a record of.
-fn write_then_rename(directory: &Path, name: &str, blob: &Spooled) -> Result<()> {
-    let (tmp, mut file) = temporary_file(directory, name)?;
-    let written = blob
-        .write_to(&mut file)
-        .and_then(|()| file.sync_all())
+fn write_then_rename(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Result<()> {
+    let (tmp, mut file) = temporary_file(directory, path, name)?;
+    let written = blob.write_to(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let renamed = written
+        .map_err(|err| anyhow!("cannot write {}: {err}", path.join(name).display()))
         .and_then(|()| {
-            drop(file);
-            std::fs::rename(&tmp, directory.join(name))
+            renameat(directory, tmp.as_str(), directory, name)
+                .map_err(|err| anyhow!("cannot put {} in place: {err}", path.join(name).display()))
         });
-    if let Err(err) = written {
+    if let Err(err) = renamed {
         // Its own: made by this put, under a name nothing else had.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
+        let _ = unlinkat(directory, tmp.as_str(), AtFlags::empty());
+        return Err(err);
     }
 
-    sync_directory(directory)
-}
-
-/// Make `directory`, which is `root` or below it, and put on disk the names
-/// that lead to it: of each directory from `root` down, and of whatever had to
-/// be made to get to `root`. A name that `names` has as synced is on disk
-/// already, and a directory that is known costs a look.
-///
-/// A directory that was just made is in its parent only once the parent is
-/// synced; the objects in it would go with it otherwise.
-fn make_directories(root: &Path, directory: &Path, names: &Names) -> Result<()> {
-    let synced = |path: &Path| locked(&names.synced).contains(path);
-
-    // From the directory up to the root. Where one is synced, so is everything
-    // above it.
-    let unnamed: Vec<PathBuf> = directory
-        .ancestors()
-        .take_while(|path| path.starts_with(root) && !synced(path))
-        .map(Path::to_path_buf)
-        .collect();
-    if unnamed.last().is_some_and(|top| top == root) {
-        make_root(root, names)?;
-    }
-
-    // Each writer syncs what it found unnamed itself, before it goes on: two
-    // that make the same directory at once both do.
-    if !unnamed.is_empty() {
-        std::fs::create_dir_all(directory)?;
-    }
-    for path in unnamed.into_iter().rev().filter(|path| path != root) {
-        sync_directory(parent_of(&path))?;
-        locked(&names.synced).insert(path);
-    }
-    Ok(())
+    sync_directory_fd(directory, path, Durability::Lenient).map(|_| ())
 }
 
 /// Make `root` and put its name on disk, with the names of whatever had to be
@@ -552,6 +1107,197 @@ fn parent_of(path: &Path) -> &Path {
     }
 }
 
+/// The part of a path that is there, held open, and the rest of it, which is
+/// not.
+#[derive(Debug)]
+pub struct Existing {
+    /// The longest part of the path that is there, as it is spelled.
+    there: PathBuf,
+    /// That directory, held open from the first look: where it leads, which
+    /// directory it is and where the rest is made all come from this one.
+    directory: OwnedFd,
+    /// Where that directory is, its links followed.
+    resolved: PathBuf,
+    /// Which directory it is: its device and number.
+    identity: (u64, u64),
+    /// The names of the directories that are not there, in order.
+    missing: Vec<std::ffi::OsString>,
+}
+
+impl Existing {
+    /// Where the whole path leads: what is not there is made as it is
+    /// spelled, below where the part that is there leads.
+    #[must_use]
+    pub fn resolved_path(&self) -> PathBuf {
+        let mut path = self.resolved.clone();
+        path.extend(&self.missing);
+        path
+    }
+
+    /// Which directory the part that is there is, if it is the whole path.
+    #[must_use]
+    pub fn identity(&self) -> Option<(u64, u64)> {
+        self.missing.is_empty().then_some(self.identity)
+    }
+}
+
+/// Split `path` into the part that is there, opened, and the names that are
+/// not. A relative path starts where the process is.
+///
+/// # Errors
+/// When a part of it cannot be looked at, when the part that is there is a
+/// link that leads nowhere (where it leads cannot be told) or is not a
+/// directory, when a name that is not there is `..` (what it is made under
+/// would not be the place that was looked at), and when the directory that
+/// was opened is not the one at the path it was found to be at (the path was
+/// changed meanwhile).
+pub fn existing_part(path: &Path) -> Result<Existing> {
+    use std::os::unix::fs::MetadataExt;
+    let mut there = PathBuf::new();
+    let mut missing = Vec::new();
+    for component in path.components() {
+        if missing.is_empty() {
+            let next = there.join(component);
+            match std::fs::symlink_metadata(&next) {
+                Ok(_) => {
+                    there = next;
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(anyhow!("cannot look at {}: {err}", next.display())),
+            }
+        }
+        match component {
+            std::path::Component::Normal(name) => missing.push(name.to_os_string()),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(anyhow!(
+                    "{} goes up (`..`) below {}, which is not there",
+                    path.display(),
+                    there.display()
+                ));
+            }
+        }
+    }
+    if there.as_os_str().is_empty() {
+        there = PathBuf::from(".");
+    }
+
+    let directory = open_directory_at(rustix::fs::CWD, &there).map_err(|err| match err {
+        Errno::NOENT => anyhow!("{} is a link to what is not there", there.display()),
+        Errno::NOTDIR => anyhow!("{} is not a directory", there.display()),
+        err => anyhow!("cannot open {}: {err}", there.display()),
+    })?;
+    let file = std::fs::File::from(directory);
+    let held = file.metadata()?;
+    let identity = (held.dev(), held.ino());
+    let resolved = std::fs::canonicalize(&there)
+        .map_err(|err| anyhow!("cannot look at {}: {err}", there.display()))?;
+    let found = std::fs::metadata(&resolved)
+        .map_err(|err| anyhow!("cannot look at {}: {err}", resolved.display()))?;
+    if (found.dev(), found.ino()) != identity {
+        return Err(anyhow!(
+            "{} changed while it was looked at",
+            there.display()
+        ));
+    }
+    Ok(Existing {
+        there,
+        directory: OwnedFd::from(file),
+        resolved,
+        identity,
+        missing,
+    })
+}
+
+/// Make the directories `existing` says are missing, and then `more` (each a
+/// name), each in the one before, starting in the directory that is there,
+/// held open since it was looked at: everything is made below it, wherever
+/// its path leads meanwhile. A directory that is found in the way is used
+/// only if it is one (not a link). The name of each directory on the way is
+/// put on disk, from the top down, also of those that were there already
+/// (an earlier try may have made one and failed to sync its name, and nothing
+/// else says so now), both on the path as it is spelled and on the path it
+/// leads to. Whatever this makes is the directory of a destination that is
+/// added, which a store then never makes.
+///
+/// # Errors
+/// When a name in `more` is not one name, when a directory cannot be made,
+/// opened or synced (a filesystem that has no sync for a directory is taken
+/// at its word). A directory above the part that is there that cannot be
+/// opened is skipped.
+pub fn make_directories_in(existing: Existing, more: &[&std::ffi::OsStr]) -> Result<()> {
+    for name in more {
+        let mut components = Path::new(name).components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Err(anyhow!(
+                "{} is not the name of a directory",
+                Path::new(name).display()
+            ));
+        }
+    }
+
+    // The names that lead to the part that is there, both ways.
+    for way in [&existing.there, &existing.resolved] {
+        let mut above: Vec<&Path> = way
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        above.reverse();
+        for path in above {
+            let parent = parent_of(path);
+            if parent == path {
+                continue;
+            }
+            match std::fs::File::open(parent) {
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
+                _ => sync_directory(parent)?,
+            }
+        }
+    }
+
+    let Existing {
+        there: mut path,
+        mut directory,
+        missing,
+        ..
+    } = existing;
+    let names = missing
+        .iter()
+        .map(std::ffi::OsString::as_os_str)
+        .chain(more.iter().copied());
+    for name in names {
+        let next_path = path.join(name);
+        match mkdirat(&directory, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(err) => return Err(anyhow!("cannot make {}: {err}", next_path.display())),
+        }
+        let next = openat(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| anyhow!("cannot open {} as a directory: {err}", next_path.display()))?;
+        sync_directory_fd(&directory, &path, Durability::Lenient)?;
+        directory = next;
+        path = next_path;
+    }
+    sync_directory_fd(&directory, &path, Durability::Lenient).map(|_| ())
+}
+
+/// Make `directory` with every directory that leads to it, through
+/// [`make_directories_in`].
+///
+/// # Errors
+/// See [`existing_part`] and [`make_directories_in`].
+pub fn make_directory_on_disk(directory: &Path) -> Result<()> {
+    make_directories_in(existing_part(directory)?, &[])
+}
+
 /// Put the entries of `directory` on disk.
 ///
 /// A filesystem that has no such thing for a directory (some network and FUSE
@@ -579,7 +1325,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::testing::{Stepper, stepping_runtime},
-        storage::contract,
+        storage::contract::{self, generation},
     };
 
     fn store() -> Result<(tempfile::TempDir, LocalStore)> {
@@ -637,21 +1383,24 @@ mod tests {
         // Another object in the same place, one at the root, and one written
         // through a copy of the store: nothing new to name.
         store.put(&blob("abcd0002")?, b"two").await?;
-        store.put(&ObjectKey::Head, b"head").await?;
+        store.put(&ObjectKey::Marker, b"marker").await?;
         store.clone().put(&blob("abcd0003")?, b"three").await?;
         assert_eq!(named(&store), (first.clone(), 0));
 
-        store.put(&ObjectKey::Catalog(1), b"catalog").await?;
+        store
+            .put(&ObjectKey::Catalog(generation(1)?), b"catalog")
+            .await?;
         let mut second = first;
         second.push(root.join("catalog"));
         assert_eq!(named(&store), (second, 0));
         Ok(())
     }
 
-    /// An object is stored when its name is on disk: where the directory it is
-    /// in cannot be synced, `put` fails, though the object is in place.
+    /// An object is stored in a directory that is held open, so that its name
+    /// can be synced there: where the directory cannot be opened, `put` fails
+    /// and nothing is written in it.
     #[tokio::test]
-    async fn an_object_whose_name_cannot_be_synced_is_not_stored() -> Result<()> {
+    async fn an_object_whose_directory_cannot_be_opened_is_not_stored() -> Result<()> {
         let (dir, store) = store()?;
         let shard = dir.path().join("ab").join("cd");
         std::fs::create_dir_all(&shard)?;
@@ -662,13 +1411,10 @@ mod tests {
         set_mode(&shard, 0o700)?;
 
         let Err(err) = stored else {
-            return Err(anyhow!("stored without its name on disk"));
+            return Err(anyhow!("stored in a directory that cannot be opened"));
         };
-        assert!(
-            format!("{err:#}").contains("cannot sync the directory"),
-            "{err:#}"
-        );
-        assert_eq!(std::fs::read(shard.join("abcd0001"))?, b"one");
+        assert!(format!("{err:#}").contains("cannot open"), "{err:#}");
+        assert_eq!(std::fs::read_dir(&shard)?.count(), 0);
         Ok(())
     }
 
@@ -698,17 +1444,15 @@ mod tests {
             (vec![root.clone(), root.join("ab"), shard.clone()], 0)
         );
 
-        // Entries can be made in it, and it cannot be opened to sync it.
+        // Entries can be made in it, and it cannot be opened.
         set_mode(&shard, 0o300)?;
         let stored = store.put_spooled(&blob("abcd0002")?, &spooled).await;
         set_mode(&shard, 0o700)?;
         let Err(err) = stored else {
-            return Err(anyhow!("stored without its name on disk"));
+            return Err(anyhow!("stored in a directory that cannot be opened"));
         };
-        assert!(
-            format!("{err:#}").contains("cannot sync the directory"),
-            "{err:#}"
-        );
+        assert!(format!("{err:#}").contains("cannot open"), "{err:#}");
+        assert!(!shard.join("abcd0002").exists());
 
         // What cannot be put in place leaves no temporary file.
         std::fs::create_dir_all(shard.join("abcd0004").join("taken"))?;
@@ -722,7 +1466,7 @@ mod tests {
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
         left.sort();
-        assert_eq!(left, ["abcd0001", "abcd0002", "abcd0004"]);
+        assert_eq!(left, ["abcd0001", "abcd0004"]);
         std::fs::remove_dir_all(shard.join("abcd0004"))?;
 
         // Nothing can be made in it (unless everything can, by this user).
@@ -734,9 +1478,65 @@ mod tests {
                 .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                 .collect();
             left.sort();
-            assert_eq!(left, ["abcd0001", "abcd0002"]);
+            assert_eq!(left, ["abcd0001"]);
         }
 
+        Ok(())
+    }
+
+    /// The directory of a destination is made with every directory that leads
+    /// to it, and is there afterwards; one that is there is left as it is.
+    #[test]
+    fn a_destination_directory_is_made_with_what_leads_to_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let deep = dir.path().join("fresh").join("deep").join("dest");
+        make_directory_on_disk(&deep)?;
+        assert!(deep.is_dir());
+        std::fs::write(deep.join("kept"), b"kept")?;
+        make_directory_on_disk(&deep)?;
+        assert_eq!(std::fs::read(deep.join("kept"))?, b"kept");
+
+        // Nothing is made in a directory that can be written to and not
+        // opened: the name of what is made in it could not be synced.
+        let unopenable = dir.path().join("write-only");
+        std::fs::create_dir(&unopenable)?;
+        set_mode(&unopenable, 0o300)?;
+        let opens = std::fs::File::open(&unopenable).is_ok();
+        let made = make_directory_on_disk(&unopenable.join("dest"));
+        set_mode(&unopenable, 0o700)?;
+        if !opens {
+            let err = made
+                .err()
+                .ok_or_else(|| anyhow!("a name that cannot be synced was counted on"))?;
+            assert!(format!("{err:#}").contains("cannot open"), "{err:#}");
+            assert!(!unopenable.join("dest").exists());
+        }
+
+        // Nothing is made below a name that is not there by going up from it:
+        // it would not be below the place that was looked at.
+        let up = dir.path().join("missing").join("..").join("elsewhere");
+        let err = make_directory_on_disk(&up)
+            .err()
+            .ok_or_else(|| anyhow!("made through `..` below what is not there"))?;
+        assert!(format!("{err:#}").contains("goes up"), "{err:#}");
+        assert!(!dir.path().join("missing").exists());
+
+        // A link to what is not there does not tell where it leads.
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &dangling)?;
+        let err = make_directory_on_disk(&dangling.join("dest"))
+            .err()
+            .ok_or_else(|| anyhow!("made through a link to what is not there"))?;
+        assert!(
+            format!("{err:#}").contains("a link to what is not there"),
+            "{err:#}"
+        );
+        assert!(!dir.path().join("gone").exists());
+
+        // A file on the way is not a directory to make anything in.
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, b"in the way")?;
+        assert!(make_directory_on_disk(&blocked.join("dest")).is_err());
         Ok(())
     }
 
@@ -757,7 +1557,12 @@ mod tests {
         let mut stored = Vec::new();
         for _ in 0..2 {
             stored.push(store.put(&blob("abcd0001")?, b"one").await);
-            stored.push(store.clone().put(&ObjectKey::Head, b"head").await);
+            stored.push(
+                store
+                    .clone()
+                    .put(&ObjectKey::Head(generation(1)?), b"head")
+                    .await,
+            );
         }
         let waiting = named(&store);
         set_mode(&above, 0o700)?;
@@ -889,6 +1694,131 @@ mod tests {
         Ok(())
     }
 
+    /// A store of a backup at a destination writes under the backup's
+    /// namespace, which it makes, and nothing at all when the destination's
+    /// directory is not there: that is a disk that is not mounted, and its
+    /// mount point is left as it is.
+    #[tokio::test]
+    async fn a_destination_that_is_not_there_is_not_made() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let missing = dir.path().join("not-mounted");
+        let store = LocalStore::at(&missing, &namespace);
+
+        let key = blob("abcd0001")?;
+        for result in [
+            store.put(&key, b"blob").await,
+            store
+                .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
+                .await,
+        ] {
+            let err = result
+                .err()
+                .ok_or_else(|| anyhow!("written where there is no destination"))?;
+            assert!(
+                format!("{err:#}").contains("is its disk mounted?"),
+                "{err:#}"
+            );
+        }
+        assert!(!missing.exists());
+        // Nothing can be told of what a disk that is not mounted holds: a
+        // look for an object is an error, not an answer that it is absent.
+        let looked = [
+            store.head(&key).await.map(|_| ()),
+            store.highest(Numbered::Heads).await.map(|_| ()),
+            store.list_blobs().await.map(|_| ()),
+            store.get(&key, None).await.map(|_| ()),
+            store.delete(&key).await,
+        ];
+        for result in looked {
+            let err = result
+                .err()
+                .ok_or_else(|| anyhow!("an answer about a disk that is not mounted"))?;
+            assert!(
+                format!("{err:#}").contains("is its disk mounted?"),
+                "{err:#}"
+            );
+        }
+
+        // A file in the destination's place is not one either.
+        std::fs::write(&missing, b"in the way")?;
+        assert!(store.put(&key, b"blob").await.is_err());
+        std::fs::remove_file(&missing)?;
+
+        // A mount point that is left is an empty directory: the backup's own
+        // is not in it, and nothing is made or told there either.
+        std::fs::create_dir(&missing)?;
+        let err = store
+            .put(&key, b"blob")
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("written to a mount point"))?;
+        assert!(
+            format!("{err:#}").contains("holds no directory of this backup"),
+            "{err:#}"
+        );
+        assert!(store.head(&key).await.is_err());
+        assert_eq!(std::fs::read_dir(&missing)?.count(), 0);
+
+        // Once the disk is there, with the backup's directory, objects are.
+        std::fs::create_dir(missing.join(namespace.as_str()))?;
+        store.put(&key, b"blob").await?;
+        assert!(
+            missing
+                .join(namespace.as_str())
+                .join("ab")
+                .join("cd")
+                .join("abcd0001")
+                .is_file()
+        );
+        Ok(())
+    }
+
+    /// The temporary files of objects that are created are in a directory of
+    /// their own, so that one left by a writer that was stopped is not taken
+    /// for a numbered object; and none is left by one that went through.
+    #[tokio::test]
+    async fn created_objects_leave_their_numbers_alone() -> Result<()> {
+        let (dir, store) = store()?;
+        store
+            .create_spooled(&ObjectKey::Head(generation(4)?), &Spooled::of(vec![4]))
+            .await?;
+        let tmp = dir.path().join(".tmp");
+        assert_eq!(std::fs::read_dir(&tmp)?.count(), 0);
+
+        // What a stopped writer left.
+        std::fs::write(tmp.join(".5.123.0.tmp"), b"half a head")?;
+        assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(4)?));
+
+        // A name among the heads that is not a generation is not passed over:
+        // the answer would not be about all of them.
+        for stray in ["5.tmp", "05", "x"] {
+            let path = dir.path().join("heads").join(stray);
+            std::fs::write(&path, b"stray")?;
+            assert!(store.highest(Numbered::Heads).await.is_err(), "{stray}");
+            std::fs::remove_file(&path)?;
+        }
+        assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(4)?));
+        Ok(())
+    }
+
+    /// A created object that is found with its bytes is taken only once it is
+    /// on disk: a directory in its place, or a file of another kind, is not it.
+    #[tokio::test]
+    async fn what_is_not_a_file_is_not_a_created_object() -> Result<()> {
+        let (dir, store) = store()?;
+        let path = dir.path().join("heads").join("1");
+        std::fs::create_dir_all(&path)?;
+        let err = store
+            .create_spooled(&ObjectKey::Head(generation(1)?), &Spooled::of(vec![1]))
+            .await
+            .err()
+            .ok_or_else(|| anyhow!("a directory was taken for the head"))?;
+        assert!(err.downcast_ref::<AlreadyThere>().is_some(), "{err:#}");
+        assert!(path.is_dir());
+        Ok(())
+    }
+
     /// Each kind of object has its place under the root.
     #[tokio::test]
     async fn each_object_has_its_place() -> Result<()> {
@@ -896,13 +1826,18 @@ mod tests {
         let id = "abcd1234deadbeef";
 
         store.put(&blob(id)?, b"x").await?;
-        store.put(&ObjectKey::Catalog(7), b"catalog").await?;
-        store.put(&ObjectKey::Head, b"head").await?;
+        store
+            .put(&ObjectKey::Catalog(generation(7)?), b"catalog")
+            .await?;
+        store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
+
+        store.put(&ObjectKey::Marker, b"marker").await?;
 
         for expected in [
             dir.path().join("ab").join("cd").join(id),
             dir.path().join("catalog").join("7"),
-            dir.path().join("head"),
+            dir.path().join("heads").join("1"),
+            dir.path().join("destination"),
         ] {
             assert!(expected.is_file(), "expected an object at {expected:?}");
         }
@@ -911,6 +1846,7 @@ mod tests {
             dir.path().to_path_buf(),
             dir.path().join("ab").join("cd"),
             dir.path().join("catalog"),
+            dir.path().join("heads"),
         ] {
             for entry in std::fs::read_dir(directory)? {
                 let name = entry?.file_name();
@@ -931,8 +1867,10 @@ mod tests {
         store.put(&blob("abcd0001")?, b"one").await?;
         store.put(&blob("abcd0002")?, b"second").await?;
         store.put(&blob("0123456789")?, b"").await?;
-        store.put(&ObjectKey::Catalog(3), b"catalog").await?;
-        store.put(&ObjectKey::Head, b"head").await?;
+        store
+            .put(&ObjectKey::Catalog(generation(3)?), b"catalog")
+            .await?;
+        store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
 
         // A temp file that a stopped write left behind.
         std::fs::write(shard.join(".abcd0003.1.1.tmp"), b"part")?;

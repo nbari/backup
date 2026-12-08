@@ -10,9 +10,9 @@ with shared modules exported from `src/lib.rs`.
 - `src/cli/actions`: thin CLI adapters and terminal output.
 - `src/engine`: backup workflows such as create, run, verify, restore, and show.
 - `src/db`: SQLite metadata catalog and schema logic.
-- `src/storage`: the storage backend trait, typed object keys, the spool
-  that keeps a sealed blob while it is on its way, and the filesystem backend
-  (S3 is not wired yet).
+- `src/storage`: the storage backend trait, typed object keys, the namespace
+  of a backup at a destination, the spool that keeps a sealed blob while it is
+  on its way, and the filesystem backend (S3 is not wired yet).
 - `src/utils`: crypto, the blob format (`sealing`), catalog tags (`tag`),
   hashing, formatting, and small helpers.
 
@@ -106,9 +106,17 @@ count it when the whole object has the digest on record
 what is read is `SinkFailed`, which says nothing about the copy). A `put` returns when the
 object is on disk with its name (the filesystem backend syncs the file, its
 directory and the directories that lead to it). A
-backend passes the contract tests in `src/storage/contract.rs`; `head` and
-`list_blobs` fail when they cannot tell, they never answer "absent" or give a
-part.
+backend passes the contract tests in `src/storage/contract.rs`; `head`,
+`highest` and `list_blobs` fail when they cannot tell, they never answer
+"absent" or give a part. A store is opened under the backup's `Namespace`
+(derived from its public key); the filesystem backend never makes the
+destination's own directory or the namespace in it (`new` and `edit` do), and
+a missing one is a disk that is not mounted: an error for a look as for a
+write, never "absent". Heads, sealed catalogs and
+the destination marker are written only with `create_spooled`, which never
+replaces an object (`AlreadyThere`), and their bytes are made and checked only
+in `engine::published` (each tagged with the catalog key, the tag checked
+first).
 
 No workflow holds a file or a blob whole: memory does not grow with the size
 of a file. A blob is sealed and opened as a stream (`utils::sealing`: blob

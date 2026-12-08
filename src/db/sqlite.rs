@@ -33,7 +33,9 @@ use x25519_dalek::PublicKey;
 /// in memory), and format 5 (the same tables as this one) kept a random naming
 /// key, sealed to the public key, where it is now derived from the recovery
 /// phrase: the content ids of such a catalog are not those of its phrase.
-const CATALOG_FORMAT: i64 = 6;
+/// Format 6 (the same tables as this one) recorded copies at the top of a
+/// destination's directory, where they are now under the backup's namespace.
+const CATALOG_FORMAT: i64 = 7;
 
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.

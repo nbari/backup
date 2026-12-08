@@ -438,8 +438,13 @@ mod tests {
         run::handle(run, globals.clone()).await?;
         handle(verify_action(false), &globals).await?;
 
+        // What the backup has at the second destination is gone; the
+        // destination is still there.
         let [_, second] = &dests;
-        fs::remove_dir_all(second)?;
+        // Its disk lost everything of the backup.
+        let namespace = crate::engine::testing::namespace_dir(second)?;
+        fs::remove_dir_all(&namespace)?;
+        fs::create_dir(&namespace)?;
         let Err(err) = handle(verify_action(false), &globals).await else {
             return Err(anyhow!("a check passed over a missing blob"));
         };

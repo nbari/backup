@@ -104,7 +104,7 @@ Three choices define it:
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (currently 6). A database is opened only
+  is a number in `PRAGMA user_version` (currently 7). A database is opened only
   if it carries both, and it is looked at through a read-only connection before
   anything is written, so a refused database is left exactly as it was. There
   are no migrations while no real backups exist; the ordered migration list
@@ -242,8 +242,9 @@ of a single hash.
 
 ### 6.5 Storage trait, backends & packs (#3, #8)
 ```
-enum ObjectKey { Blob(BlobId), Catalog(version), Head }
-trait BlobStore { put(key,bytes); get(key[,range]); head(key); list_blobs(); delete(key); }
+enum ObjectKey { Blob(BlobId), Catalog(generation), Head(generation), Marker }
+trait BlobStore { put(key,bytes); create(key,bytes); get(key[,range]); head(key);
+                  highest(heads|catalogs); list_blobs(); delete(key); }
 ```
 The engine names an object by what it is, a typed key, and each backend maps
 the key to its own path or object name (`src/storage`). A `BlobId` can only be
@@ -267,11 +268,62 @@ contract tests (`storage::contract`).
   blob that is gone (recorded at once) from one that could not be looked at
   (its record is kept). The listing is for prune and for a backend where a
   request for each blob costs.
-- The filesystem backend keeps a blob at `<ab>/<cd>/<id>`, the sealed catalog of
-  a version at `catalog/<version>` and the pointer to the newest one at `head`.
-  The last two are the same names in every backup, and nothing writes them yet:
-  before the sealed catalog is uploaded, a backup needs a root or a namespace
-  of its own at each destination. Two backups can be given the same root today.
+- The objects of a backup are under its **namespace** at a destination: `b` and
+  the first 16 bytes, in hex, of `blake3::derive_key("backup 2026-12-08
+  destination namespace v1", public key)`. Derived, so a machine with the
+  mnemonic alone finds them; hashed, so the names at a destination do not give
+  the public key away. Two backups can share a destination.
+- The filesystem backend keeps, under `<destination>/<namespace>`, a blob at
+  `<ab>/<cd>/<id>`, the sealed catalog of a publication at
+  `catalog/<generation>`, its head at `heads/<generation>` and the marker of
+  the destination at `destination` (#35). It never makes the destination's own
+  directory or the namespace in it (`new` and `edit` do, when a destination is
+  added; a new disk in its place is a destination removed and added again,
+  which forgets its copies): where either is missing the
+  disk is not mounted (an unmounted disk leaves an empty mount point), and
+  nothing is written in its place.
+- `create` (`create_spooled`) stores an object only where none is; one that is
+  there with exactly the same bytes is taken for it, after it and its directory
+  are synced again, and other bytes are the typed `AlreadyThere`. The
+  filesystem backend compares an object that is there first; otherwise it
+  writes to `.tmp/`, syncs and links the file to its name, or, where there are
+  no hard links, renames it with no replacement (`RENAME_NOREPLACE`, Linux and
+  macOS). A filesystem with neither, or one that cannot sync a directory, cannot
+  have objects created on it: a name is never seen before its bytes are whole
+  and on disk. Heads, catalogs and markers are only ever created, never
+  replaced.
+- The filesystem backend opens the namespace once for a write or a look and
+  works relative to that handle (listings too), so a disk that is taken away
+  meanwhile is not made again in its place, and an object that went with it
+  is not taken for one that is gone. A namespace that is not
+  there is an error for a look as well as for a write: nothing can be told of
+  what a disk that is not mounted holds, so a run reports it as failed and a
+  repair leaves its copies on record. Every write syncs every name on its way
+  below the destination's directory, each time (a directory found under a
+  name may not be the one that was synced); an object that is created fails
+  where a directory cannot be synced, a blob does not.
+  `new` and `edit` put the names of every directory on the way to the
+  namespace on disk (a directory above the part of the path that is there and
+  that cannot be opened is skipped). They refuse, before making anything, a
+  destination that is the directory of another (a link to it, another mount
+  of it, also when the other is not there and its place is reached through a
+  link), lies inside it or holds it, or that cannot be told apart from the
+  others (a link to what is not there, `..` below what is not there): it would
+  make the backup's directory under the records of another. A destination
+  whose path, as spelled or as it leads, goes through a directory named like
+  this backup's namespace is refused whatever leads there. What is missing is
+  made relative to the directory that was looked at, held open from the first
+  look and checked by device and number against where its path led, never
+  through a link, so a path changed meanwhile does not lead it elsewhere.
+  Known limits until the marker: two mounts of one directory with missing
+  destinations below each are told apart by path only, and a stray entry made
+  in a destination's `heads/` by such a layout makes the discovery of its tip
+  fail, naming the entry (nothing is lost; the entry is removed by hand). A
+  run has to tell a destination by its marker before it trusts what is
+  recorded of it (part 2 of #35).
+- `highest` gives the highest generation among the heads or the catalogs, by
+  number, and fails when a name there is not a generation (a canonical positive
+  decimal up to `i64::MAX`) or a part cannot be listed.
 
 A backup has one or more **destinations** (§6.7, #19), each one of two backends:
 
@@ -532,7 +584,8 @@ A faithful restore needs more than bytes:
   byte, the one the mnemonic gives, before it installs the catalog or a key
   cache. Tags are keyed BLAKE3 over a transcript in which every
   field is preceded by its length (8 bytes, big-endian) and the first field
-  names the kind (`backup head v1`, `backup catalog v1`); a sealed catalog is
+  names the kind (`backup head v2`, `backup catalog v1`, `backup destination
+  v1`); a sealed catalog is
   tagged as a stream, its length first (`utils::tag`). The tags come with the
   catalog upload and recovery of #35. A tag gives **authenticity** only: an
   older genuine catalog still verifies, so **rollback/truncation** detection

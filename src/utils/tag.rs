@@ -18,9 +18,27 @@ use std::io;
 use zeroize::Zeroizing;
 
 /// What a head is tagged as.
-const HEAD_DOMAIN: &[u8] = b"backup head v1";
+const HEAD_DOMAIN: &[u8] = b"backup head v2";
 /// What a sealed catalog is tagged as.
 const CATALOG_DOMAIN: &[u8] = b"backup catalog v1";
+/// What the marker of a destination is tagged as.
+const MARKER_DOMAIN: &[u8] = b"backup destination v1";
+
+/// What a head says, all of it under its tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeadFields {
+    /// The generation of the publication.
+    pub generation: u64,
+    /// The latest completed version that its catalog holds.
+    pub version: u64,
+    /// The destination it was published at.
+    pub destination: [u8; 16],
+    /// The length of the sealed catalog as it is stored, its tag included.
+    pub catalog_len: u64,
+    /// The plain BLAKE3 of the sealed catalog as it is stored, its tag
+    /// included.
+    pub catalog_digest: [u8; 32],
+}
 
 /// The key that authenticates the catalogs of a backup. It is never printed.
 pub struct CatalogKey(Zeroizing<[u8; 32]>);
@@ -44,13 +62,15 @@ impl CatalogKey {
         hasher
     }
 
-    /// The tag of a head: the number of the catalog it names, and the plain
-    /// BLAKE3 of that sealed catalog as it is stored, its tag included.
+    /// The tag of a head: each of its fields, in their order.
     #[must_use]
-    pub fn head_tag(&self, version: u64, catalog_digest: &blake3::Hash) -> Tag {
+    pub fn head_tag(&self, head: &HeadFields) -> Tag {
         let mut hasher = self.hasher(HEAD_DOMAIN);
-        field(&mut hasher, &version.to_be_bytes());
-        field(&mut hasher, catalog_digest.as_bytes());
+        field(&mut hasher, &head.generation.to_be_bytes());
+        field(&mut hasher, &head.version.to_be_bytes());
+        field(&mut hasher, &head.destination);
+        field(&mut hasher, &head.catalog_len.to_be_bytes());
+        field(&mut hasher, &head.catalog_digest);
         Tag(hasher.finalize())
     }
 
@@ -58,13 +78,25 @@ impl CatalogKey {
     ///
     /// # Errors
     /// Returns an error if the tag was not made with this key for this head.
-    pub fn verify_head(
-        &self,
-        version: u64,
-        catalog_digest: &blake3::Hash,
-        tag: &Tag,
-    ) -> Result<()> {
-        self.head_tag(version, catalog_digest).verify(tag)
+    pub fn verify_head(&self, head: &HeadFields, tag: &Tag) -> Result<()> {
+        self.head_tag(head).verify(tag)
+    }
+
+    /// The tag of the marker of the destination `destination`.
+    #[must_use]
+    pub fn marker_tag(&self, destination: &[u8; 16]) -> Tag {
+        let mut hasher = self.hasher(MARKER_DOMAIN);
+        field(&mut hasher, destination);
+        Tag(hasher.finalize())
+    }
+
+    /// Check the tag of the marker of a destination.
+    ///
+    /// # Errors
+    /// Returns an error if the tag was not made with this key for this
+    /// destination.
+    pub fn verify_marker(&self, destination: &[u8; 16], tag: &Tag) -> Result<()> {
+        self.marker_tag(destination).verify(tag)
     }
 
     /// Start the tag of a sealed catalog of `len` bytes, which are then
@@ -151,8 +183,9 @@ impl CatalogTagger {
     }
 }
 
-/// A tag. Tags are only compared by [`CatalogKey::verify_head`] and
-/// [`CatalogTagger::verify`], in constant time.
+/// A tag. Tags are only compared by [`CatalogKey::verify_head`],
+/// [`CatalogKey::verify_marker`] and [`CatalogTagger::verify`], in constant
+/// time.
 #[derive(Clone, Debug)]
 pub struct Tag(blake3::Hash);
 
@@ -196,26 +229,64 @@ mod tests {
         tagger.finish()
     }
 
+    fn head() -> HeadFields {
+        HeadFields {
+            generation: 7,
+            version: 3,
+            destination: [5; 16],
+            catalog_len: 1234,
+            catalog_digest: *blake3::hash(b"sealed catalog").as_bytes(),
+        }
+    }
+
     #[test]
     fn a_head_tag_holds_for_its_own_fields_and_key_only() -> Result<()> {
-        let digest = blake3::hash(b"sealed catalog");
-        let tag = key(1).head_tag(7, &digest);
-        key(1).verify_head(7, &digest, &tag)?;
+        let tag = key(1).head_tag(&head());
+        key(1).verify_head(&head(), &tag)?;
+        assert!(key(2).verify_head(&head(), &tag).is_err());
 
-        assert!(key(2).verify_head(7, &digest, &tag).is_err());
-        assert!(key(1).verify_head(8, &digest, &tag).is_err());
-        assert!(
-            key(1)
-                .verify_head(7, &blake3::hash(b"another catalog"), &tag)
-                .is_err()
-        );
+        // Any field that is not the same is another head.
+        let others = [
+            HeadFields {
+                generation: 8,
+                ..head()
+            },
+            HeadFields {
+                version: 4,
+                ..head()
+            },
+            HeadFields {
+                destination: [6; 16],
+                ..head()
+            },
+            HeadFields {
+                catalog_len: 1235,
+                ..head()
+            },
+            HeadFields {
+                catalog_digest: *blake3::hash(b"another catalog").as_bytes(),
+                ..head()
+            },
+        ];
+        for other in others {
+            assert!(key(1).verify_head(&other, &tag).is_err(), "{other:?}");
+        }
         let mut bytes = *tag.as_bytes();
         bytes[0] ^= 1;
         assert!(
             key(1)
-                .verify_head(7, &digest, &Tag::from_bytes(bytes))
+                .verify_head(&head(), &Tag::from_bytes(bytes))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_marker_tag_holds_for_its_own_destination_and_key_only() -> Result<()> {
+        let tag = key(1).marker_tag(&[5; 16]);
+        key(1).verify_marker(&[5; 16], &tag)?;
+        assert!(key(2).verify_marker(&[5; 16], &tag).is_err());
+        assert!(key(1).verify_marker(&[6; 16], &tag).is_err());
         Ok(())
     }
 
@@ -269,7 +340,8 @@ mod tests {
         let key = key(1);
         let digest = blake3::hash(b"x");
 
-        // A catalog whose bytes are the fields of a head does not get its tag.
+        // A catalog whose bytes are the fields of a head does not get its tag,
+        // nor a head the tag of a marker.
         let mut head_fields = Vec::new();
         head_fields.extend_from_slice(&8u64.to_be_bytes());
         head_fields.extend_from_slice(&7u64.to_be_bytes());
@@ -277,7 +349,12 @@ mod tests {
         head_fields.extend_from_slice(digest.as_bytes());
         assert!(
             catalog_tag(&key, &head_fields)?
-                .verify(&key.head_tag(7, &digest))
+                .verify(&key.head_tag(&head()))
+                .is_err()
+        );
+        assert!(
+            key.head_tag(&head())
+                .verify(&key.marker_tag(&[5; 16]))
                 .is_err()
         );
 
@@ -293,6 +370,11 @@ mod tests {
         Ok(())
     }
 
+    /// The head tag of [`head`] and the marker tag of `[5; 16]` under the key
+    /// of 32 bytes of 9, by the portable C implementation of BLAKE3.
+    const HEAD_TAG_C: &str = "85a1f14714681bc45fa2bc3e1f65c44a2c681f3fc0f19470a5c8323d7c79d759";
+    const MARKER_TAG_C: &str = "faf0c9e31e58c75be396d78aa4fb80d991c229a619c1bd6b29a2133990eb7482";
+
     /// The transcripts, spelled out byte by byte and computed with the
     /// one-call BLAKE3 keyed hash, so a change of the encoding is seen.
     #[test]
@@ -300,14 +382,32 @@ mod tests {
         let key = key(9);
         let digest = blake3::hash(b"sealed catalog");
 
-        let mut head = Vec::new();
-        for part in [HEAD_DOMAIN, &7u64.to_be_bytes(), digest.as_bytes()] {
-            head.extend_from_slice(&(part.len() as u64).to_be_bytes());
-            head.extend_from_slice(part);
+        let fields = head();
+        let mut transcript = Vec::new();
+        for part in [
+            HEAD_DOMAIN,
+            &7u64.to_be_bytes(),
+            &3u64.to_be_bytes(),
+            &[5; 16],
+            &1234u64.to_be_bytes(),
+            digest.as_bytes(),
+        ] {
+            transcript.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            transcript.extend_from_slice(part);
         }
         assert_eq!(
-            blake3::keyed_hash(key.as_bytes(), &head).as_bytes(),
-            key.head_tag(7, &digest).as_bytes()
+            blake3::keyed_hash(key.as_bytes(), &transcript).as_bytes(),
+            key.head_tag(&fields).as_bytes()
+        );
+
+        let mut marker = Vec::new();
+        for part in [MARKER_DOMAIN, &[5; 16]] {
+            marker.extend_from_slice(&(part.len() as u64).to_be_bytes());
+            marker.extend_from_slice(part);
+        }
+        assert_eq!(
+            blake3::keyed_hash(key.as_bytes(), &marker).as_bytes(),
+            key.marker_tag(&[5; 16]).as_bytes()
         );
 
         let mut catalog = Vec::new();
@@ -322,9 +422,10 @@ mod tests {
 
         // The same tags, computed apart from this crate (the portable C
         // implementation of BLAKE3), so the domains cannot change unseen.
+        assert_eq!(hex::encode(key.head_tag(&fields).as_bytes()), HEAD_TAG_C);
         assert_eq!(
-            hex::encode(key.head_tag(7, &digest).as_bytes()),
-            "30d2434d1cee74bae1514825866e2b5033c0789dc30420db834dfd2bc67346b3"
+            hex::encode(key.marker_tag(&[5; 16]).as_bytes()),
+            MARKER_TAG_C
         );
         assert_eq!(
             hex::encode(catalog_tag(&key, b"sealed catalog")?.as_bytes()),

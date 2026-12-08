@@ -12,9 +12,13 @@
 use crate::{
     db::sqlite::SqliteCatalog,
     engine::{
-        create::{ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents},
+        create::{
+            ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents,
+            make_destination_directories,
+        },
         lock::CatalogLock,
     },
+    storage::Namespace,
     utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
@@ -121,13 +125,24 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             })
             .cloned(),
     );
+    let original = existing.clone();
     let destinations = merge_strings(
         existing,
         request.add_destinations,
         &request.remove_destinations,
     );
+    // Made for what is in the new set and was not in the old one: a
+    // destination that is added and removed at once is not made, and one that
+    // is configured already is not made again. Its copies are on record: a
+    // new disk in its place is a destination that is removed and added again,
+    // which forgets them.
+    let added: Vec<&String> = destinations
+        .iter()
+        .filter(|target| !original.contains(target))
+        .collect();
 
     if changes {
+        make_destination_directories(added, &original, &Namespace::of(&catalog.public_key()?))?;
         catalog.set_directories(&directories)?;
         catalog.set_files(&files)?;
         catalog.set_destinations(&destinations)?;
@@ -204,6 +219,7 @@ fn merge_strings(existing: Vec<String>, add: Vec<String>, remove: &[String]) -> 
 mod tests {
     use super::*;
     use crate::engine::create::{CreateBackupRequest, create};
+    use std::os::unix::fs::PermissionsExt;
 
     fn setup(dirs: &[&str], files: &[&str]) -> Result<(tempfile::TempDir, String)> {
         let temp_dir = tempfile::tempdir()?;
@@ -244,18 +260,241 @@ mod tests {
     fn add_and_remove_destinations() -> Result<()> {
         let (temp_dir, name) = setup(&[], &[])?;
 
+        let disk = temp_dir.path().join("mnt").join("a");
+        let disk_target = disk.to_string_lossy().into_owned();
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
-        req.add_destinations = vec!["/mnt/a".to_string(), "s3://bucket/x".to_string()];
+        req.add_destinations = vec![disk_target.clone(), "s3://bucket/x".to_string()];
         let result = edit(req)?;
         assert_eq!(
             result.destinations,
-            vec!["/mnt/a".to_string(), "s3://bucket/x".to_string()]
+            vec![disk_target.clone(), "s3://bucket/x".to_string()]
         );
+        // The directory of an added destination is made, with the backup's
+        // namespace in it: a run does not make it.
+        let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
+        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        assert!(disk.join(namespace.as_str()).is_dir());
 
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
-        req.remove_destinations = vec!["/mnt/a".to_string()];
+        req.remove_destinations = vec![disk_target];
         let result = edit(req)?;
         assert_eq!(result.destinations, vec!["s3://bucket/x".to_string()]);
+        // Removing it leaves what is there alone.
+        assert!(disk.is_dir());
+
+        Ok(())
+    }
+
+    /// A destination that is configured already is not made again when it is
+    /// added again: its copies are on record, and an empty disk in its place
+    /// must not take them over. Removed and added again, it is a destination
+    /// with nothing on record, and is made.
+    #[test]
+    fn a_configured_destination_is_not_made_again() -> Result<()> {
+        let (temp_dir, name) = setup(&[], &[])?;
+        let disk = temp_dir.path().join("disk");
+        let target = disk.to_string_lossy().into_owned();
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![target.clone()];
+        edit(req)?;
+        std::fs::remove_dir_all(&disk)?;
+        std::fs::create_dir(&disk)?;
+
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![target.clone()];
+        let result = edit(req)?;
+        assert_eq!(result.destinations, vec![target.clone()]);
+        assert_eq!(std::fs::read_dir(&disk)?.count(), 0);
+
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destinations = vec![target.clone()];
+        edit(req)?;
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![target.clone()];
+        let result = edit(req)?;
+        assert_eq!(result.destinations, vec![target]);
+        let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
+        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        assert!(disk.join(namespace.as_str()).is_dir());
+
+        Ok(())
+    }
+
+    /// A link to a configured destination is not another destination: its
+    /// directory is the same, and the backup's directory made through it
+    /// would sit under the records of the configured one (on the empty mount
+    /// point of a disk that is not mounted). It is refused, also when the
+    /// configured one is removed by the same edit, and nothing is made.
+    #[test]
+    fn a_link_to_a_configured_destination_is_refused() -> Result<()> {
+        let (temp_dir, name) = setup(&[], &[])?;
+        let disk = temp_dir.path().join("disk");
+        let target = disk.to_string_lossy().into_owned();
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![target.clone()];
+        edit(req)?;
+        // The disk is not mounted: its mount point is left, empty.
+        std::fs::remove_dir_all(&disk)?;
+        std::fs::create_dir(&disk)?;
+        let alias = temp_dir.path().join("alias");
+        std::os::unix::fs::symlink(&disk, &alias)?;
+        let alias = alias.to_string_lossy().into_owned();
+
+        for remove in [Vec::new(), vec![target.clone()]] {
+            let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+            req.add_destinations = vec![alias.clone()];
+            req.remove_destinations = remove;
+            let err = edit(req)
+                .err()
+                .ok_or_else(|| anyhow!("a link to a destination was added"))?;
+            assert!(
+                format!("{err:#}").contains("is the directory of the destination"),
+                "{err:#}"
+            );
+            assert_eq!(std::fs::read_dir(&disk)?.count(), 0);
+        }
+        let shown = edit(request(temp_dir.path(), &name, &[], &[], &[], &[]))?;
+        assert_eq!(shown.destinations, vec![target]);
+
+        Ok(())
+    }
+
+    /// Add `target` to the backup, and give back the error.
+    fn refused(dir: &std::path::Path, name: &str, target: &std::path::Path) -> Result<String> {
+        let mut req = request(dir, name, &[], &[], &[], &[]);
+        req.add_destinations = vec![target.to_string_lossy().into_owned()];
+        let err = edit(req)
+            .err()
+            .ok_or_else(|| anyhow!("{} was added", target.display()))?;
+        Ok(format!("{err:#}"))
+    }
+
+    /// A destination that is in the way of a configured one is refused, also
+    /// when the configured one is not there at all (no mount point) and the
+    /// new one reaches its place through a link, or lies inside it, and when
+    /// whether it is in the way cannot be told. Nothing is made.
+    #[test]
+    fn a_destination_in_the_way_of_another_is_refused() -> Result<()> {
+        let (temp_dir, name) = setup(&[], &[])?;
+        let mount = temp_dir.path().join("mount");
+        let disk = mount.join("disk");
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![disk.to_string_lossy().into_owned()];
+        edit(req)?;
+        let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
+        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        drop(catalog);
+
+        // The disk and its mount point are gone; `via` leads to `mount`.
+        std::fs::remove_dir_all(&disk)?;
+        let via = temp_dir.path().join("via");
+        std::os::unix::fs::symlink(&mount, &via)?;
+        let err = refused(temp_dir.path(), &name, &via.join("disk"))?;
+        assert!(err.contains("is the directory of the destination"), "{err}");
+
+        // Inside it, by another way: its namespace would be made with it.
+        std::fs::create_dir(&disk)?;
+        let nested = disk.join(namespace.as_str()).join("other");
+        let err = refused(temp_dir.path(), &name, &nested)?;
+        assert!(err.contains("inside a directory of this backup"), "{err}");
+        // Also by another way to it (another mount of the disk is like a link
+        // to it): the backup's directory is told by its name.
+        std::fs::create_dir(disk.join(namespace.as_str()))?;
+        let other_way = temp_dir.path().join("other-way");
+        std::os::unix::fs::symlink(&disk, &other_way)?;
+        let err = refused(
+            temp_dir.path(),
+            &name,
+            &other_way.join(namespace.as_str()).join("heads"),
+        )?;
+        assert!(err.contains("inside a directory of this backup"), "{err}");
+        assert_eq!(std::fs::read_dir(disk.join(namespace.as_str()))?.count(), 0);
+        std::fs::remove_dir(disk.join(namespace.as_str()))?;
+        // Around it.
+        let err = refused(temp_dir.path(), &name, &mount)?;
+        assert!(err.contains("holds the destination"), "{err}");
+        assert_eq!(std::fs::read_dir(&disk)?.count(), 0);
+
+        // What cannot be looked at cannot be told apart.
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o000))?;
+        let looked = std::fs::metadata(&disk).is_ok();
+        let other = refused(temp_dir.path(), &name, &temp_dir.path().join("other"));
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o700))?;
+        if !looked {
+            let err = other?;
+            assert!(err.contains("Cannot look at the destination"), "{err}");
+            assert!(!temp_dir.path().join("other").exists());
+        }
+
+        Ok(())
+    }
+
+    /// Nothing is made inside a configured destination by a path that goes
+    /// up from a name that is not there (its heads stay what they are), nor
+    /// through a configured link whose disk is gone (where it leads cannot be
+    /// told). An edit that adds no destination does not need to tell: a disk
+    /// that cannot be looked at can be removed.
+    #[test]
+    fn a_destination_that_cannot_be_placed_is_refused() -> Result<()> {
+        let (temp_dir, name) = setup(&[], &[])?;
+        let disk = temp_dir.path().join("disk");
+        let link = temp_dir.path().join("link");
+        std::fs::create_dir(&disk)?;
+        std::os::unix::fs::symlink(&disk, &link)?;
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![link.to_string_lossy().into_owned()];
+        edit(req)?;
+        let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
+        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        drop(catalog);
+        let heads = disk.join(namespace.as_str()).join("heads");
+        std::fs::create_dir(&heads)?;
+        std::fs::write(heads.join("1"), b"head")?;
+
+        let up = heads
+            .join("unused")
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("other");
+        let err = refused(temp_dir.path(), &name, &up)?;
+        assert!(err.contains("goes up"), "{err}");
+        let names: Vec<_> = std::fs::read_dir(&heads)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("1")]);
+
+        // The disk is away: the link leads nowhere, and the place it led to
+        // cannot be told apart from a new one.
+        let away = temp_dir.path().join("away");
+        std::fs::rename(&disk, &away)?;
+        let err = refused(temp_dir.path(), &name, &disk)?;
+        assert!(err.contains("a link to what is not there"), "{err}");
+        assert!(!disk.exists());
+
+        // Removed, all the same.
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destinations = vec![link.to_string_lossy().into_owned()];
+        assert_eq!(edit(req)?.destinations, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    /// A destination that is added and removed by one edit is not configured,
+    /// and nothing is made for it.
+    #[test]
+    fn a_destination_added_and_removed_at_once_is_not_made() -> Result<()> {
+        let (temp_dir, name) = setup(&[], &[])?;
+        let disk = temp_dir.path().join("fresh").join("deep").join("dest");
+        let target = disk.to_string_lossy().into_owned();
+
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![target.clone()];
+        req.remove_destinations = vec![target];
+        let result = edit(req)?;
+        assert_eq!(result.destinations, Vec::<String>::new());
+        assert!(!temp_dir.path().join("fresh").exists());
 
         Ok(())
     }

@@ -530,7 +530,11 @@ mod tests {
         };
         assert_eq!(exit::status(&err), exit::BUSY, "{err:#}");
         assert!(!cache.exists());
-        assert!(!dest.exists());
+        let stored = || -> Result<bool> {
+            let namespace = crate::engine::testing::namespace_dir(&dest)?;
+            Ok(fs::read_dir(namespace)?.next().is_some())
+        };
+        assert!(!stored()?);
         let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
         assert_eq!(catalog.latest_version()?, None);
 
@@ -541,7 +545,7 @@ mod tests {
         fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         handle(run_action(false), globals).await?;
         assert_eq!(catalog.latest_version()?, Some(1));
-        assert!(dest.exists());
+        assert!(stored()?);
 
         Ok(())
     }
@@ -559,7 +563,6 @@ mod tests {
         fs::create_dir_all(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"hello")?;
-        fs::write(&broken, "in the way")?;
         create(CreateBackupRequest {
             name: "t".to_string(),
             config_dir: cfg.clone(),
@@ -571,6 +574,9 @@ mod tests {
             ],
         })?;
         let globals = GlobalArgs::new(&cfg, true);
+        // A file is where the destination's directory was made.
+        fs::remove_dir_all(&broken)?;
+        fs::write(&broken, "in the way")?;
 
         let Err(err) = handle(run_action(false), globals.clone()).await else {
             return Err(anyhow!(
@@ -595,6 +601,8 @@ mod tests {
         assert_eq!(sealed(1)?, vec![true, false]);
 
         fs::remove_file(&broken)?;
+        fs::create_dir(&broken)?;
+        crate::engine::testing::make_namespace(&broken, &catalog)?;
         handle(run_action(false), globals).await?;
         assert_eq!(sealed(1)?, vec![true, true]);
         assert_eq!(sealed(2)?, vec![true, true]);

@@ -159,9 +159,27 @@ already there are overwritten, not trusted.
 
 A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
-`run` is started from. The record of what a destination holds is about that
-path: `backup` does not notice when another disk, or none, is mounted there.
-Run `backup verify` after a destination was away.
+`run` is started from. `new` and `edit` make the directory when the destination
+is added, with the backup's own directory in it (see below); a run never does.
+A run that finds either missing takes it for a disk that is not mounted (an
+unmounted disk leaves its empty mount point): it writes nothing there, reports
+the destination as failed and exits with status 1, and `verify` leaves what it
+holds on record. For a new disk in its place, remove the destination and add it
+again (`backup edit mybackup --rm-to <path>`, then `-t <path>`): the record of
+what the old disk held is forgotten, and the next run fills the new one. A
+destination that is the directory of another one (a link to it), lies inside it
+or holds it is refused, like one whose path goes through a link to what is not
+there or goes up (`..`) below what is not there. The names of the directories
+made for a destination are put on disk; nothing is made in a directory that can
+be written to and not read (mode `0300`).
+The record of what a destination holds is about
+that path: `backup` does not notice when another disk with the backup on it is
+mounted there. Run `backup verify` after a destination was away.
+
+Each backup keeps its objects in a directory of its own at a destination, named
+after its public key (`b` and 32 hex digits), so several backups can share one
+destination, and a machine that has only the recovery phrase finds its backup
+there.
 
 A version is marked **complete** only when its metadata is committed (after the
 run has stored what it could), so an **interrupted run is safe**: it leaves an
@@ -504,7 +522,9 @@ a message and left untouched; that includes catalogs made by earlier versions
 There are no migrations yet: remove `~/.backup/<name>.db` and
 `~/.backup/<name>.wkey` and create the backup again with `backup new` (format 6
 derives the naming key from the recovery mnemonic, where earlier formats kept a
-random one). A 0.1.x
+random one; format 7 keeps a backup's objects in a directory of its own at each
+destination, so the objects that earlier formats wrote at its top are not
+read, and can be removed once the backup is made again). A 0.1.x
 binary cannot open a catalog made by this version either.
 
 Files added with `-f/--file` are scanned together with the directories. If one

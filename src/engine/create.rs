@@ -1,7 +1,10 @@
 use crate::{
     db::sqlite::SqliteCatalog,
     engine::{lock::CatalogLock, wkey},
-    storage::DestinationKind,
+    storage::{
+        DestinationKind, Namespace,
+        local::{Existing, existing_part, make_directories_in},
+    },
     utils::{crypto::backup_keys, format::escaped_path},
 };
 use anyhow::{Result, anyhow};
@@ -60,6 +63,115 @@ pub(crate) fn ensure_absolute_destinations<'a>(
         Some(target) => Err(anyhow!("Destination path must be absolute: {target}")),
         None => Ok(()),
     }
+}
+
+/// Where a local destination leads: the path it resolves to (the deepest part
+/// of it that is there with its links followed, and the rest as it is
+/// spelled), and which directory (device and number) is there, if one is.
+struct Place {
+    path: PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
+impl Place {
+    /// Where `target` leads.
+    ///
+    /// # Errors
+    /// When a part of it cannot be looked at, or leads through a link to what
+    /// is not there: whether it is another destination cannot be told then.
+    fn of(target: &str) -> Result<(Self, Existing)> {
+        let existing = existing_part(Path::new(target))
+            .map_err(|err| anyhow!("Cannot look at the destination {target}: {err:#}"))?;
+        let place = Self {
+            path: existing.resolved_path(),
+            identity: existing.identity(),
+        };
+        Ok((place, existing))
+    }
+
+    /// How this place is in the way of `other`, if it is: the same directory,
+    /// one inside the other.
+    fn in_the_way_of(&self, other: &Self) -> Option<&'static str> {
+        if self.path == other.path || (self.identity.is_some() && self.identity == other.identity) {
+            Some("is the directory of")
+        } else if self.path.starts_with(&other.path) {
+            Some("is inside")
+        } else if other.path.starts_with(&self.path) {
+            Some("holds")
+        } else {
+            None
+        }
+    }
+}
+
+/// Make the directories of the destinations in `destinations` that are paths,
+/// with what leads to them, and the backup's `namespace` in each: a destination
+/// is made when it is added, never by a run, which takes a missing one for a
+/// disk that is not mounted. The name of each directory that is made is put on
+/// disk before the destination is recorded.
+///
+/// A destination is refused, before anything is made, when it leads to the
+/// directory of one in `configured` or of another one that is added (a link
+/// to it, another mount of it), or inside it, or holds it: what the catalog
+/// records of the one would be taken for what the other holds, and the
+/// backup's directory made for it could be the one of a disk that is not
+/// mounted, on its empty mount point, under the records of the disk. One that
+/// cannot be told apart from the others (a part of a path cannot be looked
+/// at) is refused too.
+///
+/// What is missing is made relative to the directory that was looked at (see
+/// [`make_directories_in`]), so a path that is changed meanwhile does not lead
+/// it elsewhere.
+///
+/// # Errors
+/// Returns an error naming the first destination that is in the way of
+/// another or cannot be looked at, or the first directory that cannot be made.
+pub(crate) fn make_destination_directories<'a>(
+    destinations: impl IntoIterator<Item = &'a String>,
+    configured: &[String],
+    namespace: &Namespace,
+) -> Result<()> {
+    let local =
+        |target: &&String| DestinationKind::of_target(target) == DestinationKind::Filesystem;
+    let added: Vec<&String> = destinations.into_iter().filter(local).collect();
+    // Nothing is made: nothing has to be told apart (and a configured disk
+    // that cannot be looked at can still be removed).
+    if added.is_empty() {
+        return Ok(());
+    }
+    let mut seen: Vec<(Place, &String)> = Vec::new();
+    for target in configured.iter().filter(local) {
+        seen.push((Place::of(target)?.0, target));
+    }
+    let name = std::ffi::OsStr::new(namespace.as_str());
+    let mut to_make = Vec::new();
+    for target in added {
+        let (place, existing) = Place::of(target)?;
+        // Whatever leads there (another mount of a destination, a link), a
+        // destination is never inside the directory of this backup.
+        let inside = |path: &Path| path.iter().any(|component| component == name);
+        if inside(Path::new(target)) || inside(&place.path) {
+            return Err(anyhow!(
+                "Cannot add the destination {target}: it is inside a directory of this backup \
+                 ({namespace})"
+            ));
+        }
+        for (other_place, other) in &seen {
+            if let Some(how) = place.in_the_way_of(other_place) {
+                return Err(anyhow!(
+                    "Cannot add the destination {target}: it {how} the destination {other}"
+                ));
+            }
+        }
+        seen.push((place, target));
+        to_make.push((target, existing));
+    }
+
+    for (target, existing) in to_make {
+        make_directories_in(existing, &[name])
+            .map_err(|err| anyhow!("Cannot make the destination directory {target}: {err:#}"))?;
+    }
+    Ok(())
 }
 
 /// Create a backup definition and initialize its metadata catalog.
@@ -142,6 +254,7 @@ fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
     let backup_dirs = get_unique_dir_parents(request.directories);
     catalog.save_directories(&backup_dirs)?;
     catalog.save_files(&request.files)?;
+    make_destination_directories(&request.destinations, &[], &Namespace::of(&keys.public_key))?;
     catalog.save_destinations(&request.destinations)?;
 
     Ok(mnemonic.to_string())

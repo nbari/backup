@@ -74,13 +74,77 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     )?)
 }
 
+/// Make the namespace of the backup of `catalog` at `destination`, as adding
+/// the destination does: what a disk that is mounted there has.
+///
+/// # Errors
+/// Returns an error if it cannot be made.
+pub(crate) fn make_namespace(
+    destination: &Path,
+    catalog: &crate::db::sqlite::SqliteCatalog,
+) -> Result<PathBuf> {
+    let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+    let directory = destination.join(namespace.as_str());
+    std::fs::create_dir(&directory)?;
+    Ok(directory)
+}
+
+/// The directory of the one backup whose namespace is in the destination
+/// directory `destination`: where its objects are. A test has one backup at a
+/// destination, and its namespace is made when the destination is added.
+///
+/// # Errors
+/// Returns an error if there is not exactly one namespace there.
+pub(crate) fn namespace_dir(destination: &Path) -> Result<PathBuf> {
+    let is_namespace = |name: &str| {
+        name.len() == 33
+            && name.starts_with('b')
+            && name
+                .bytes()
+                .skip(1)
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(destination)? {
+        let name = entry?.file_name();
+        if name.to_str().is_some_and(is_namespace) {
+            found.push(destination.join(name));
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        _ => Err(anyhow::anyhow!(
+            "{} has {} namespaces, not one",
+            destination.display(),
+            found.len()
+        )),
+    }
+}
+
+/// The path of the blob of `id` in the destination directory `destination`.
+///
+/// # Errors
+/// Returns an error if the destination has no single namespace, or `id` is
+/// too short.
+pub(crate) fn blob_path(destination: &Path, id: &str) -> Result<PathBuf> {
+    let shard = |range| id.get(range).ok_or_else(|| anyhow::anyhow!("short id"));
+    Ok(namespace_dir(destination)?
+        .join(shard(0..2)?)
+        .join(shard(2..4)?)
+        .join(id))
+}
+
 /// The blobs of a destination directory, by the content id the catalog has for
 /// each: what a test puts there, takes away, and looks for.
-pub(crate) struct Blobs(LocalStore);
+pub(crate) struct Blobs(PathBuf);
 
 impl Blobs {
-    pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
-        Self(LocalStore::new(root))
+    pub(crate) fn new(destination: impl Into<PathBuf>) -> Self {
+        Self(destination.into())
+    }
+
+    fn store(&self) -> Result<LocalStore> {
+        Ok(LocalStore::new(namespace_dir(&self.0)?))
     }
 
     fn key(id: &str) -> Result<ObjectKey> {
@@ -88,19 +152,19 @@ impl Blobs {
     }
 
     pub(crate) async fn put(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        self.0.put(&Self::key(id)?, bytes).await
+        self.store()?.put(&Self::key(id)?, bytes).await
     }
 
     pub(crate) async fn get(&self, id: &str) -> Result<Vec<u8>> {
-        self.0.get(&Self::key(id)?, None).await
+        self.store()?.get(&Self::key(id)?, None).await
     }
 
     pub(crate) async fn exists(&self, id: &str) -> Result<bool> {
-        Ok(self.0.head(&Self::key(id)?).await?.is_some())
+        Ok(self.store()?.head(&Self::key(id)?).await?.is_some())
     }
 
     pub(crate) async fn remove(&self, id: &str) -> Result<()> {
-        self.0.delete(&Self::key(id)?).await
+        self.store()?.delete(&Self::key(id)?).await
     }
 }
 
