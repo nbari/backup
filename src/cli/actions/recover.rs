@@ -67,12 +67,11 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
              destinations, if they have it."
         )?,
     }
-    if recovered.newest > recovered.generation {
+    if let Some(newer) = recovered.newer {
         writeln!(
             out,
-            "{at} holds generation {} of the catalog, newer than the one recovered: runs and \
-             repairs of this catalog write nothing there (restores read from it).",
-            recovered.newest
+            "{at} holds generation {newer} of the catalog, newer than the one recovered: runs \
+             and repairs of this catalog write nothing there (restores read from it)."
         )?;
     }
     if let Some(moved_from) = &recovered.rebound.moved_from {

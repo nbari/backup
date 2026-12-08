@@ -787,7 +787,15 @@ A faithful restore needs more than bytes:
   source holds whole) is read before. A failure before the rename leaves
   nothing; one after it says the backup is in place. A catalog in the
   configuration directory with the same public key refuses the recovery (one
-  writer). Nothing is written at the destination. A destination
+  writer), as does one that cannot be opened; this is looked at, and the
+  catalog put in place, under an exclusive lock of the configuration directory
+  that only recoveries take. Which destinations on record are the disk read is
+  told by the identity (device and number) of the directory the store holds,
+  not by where a path leads by then. With `--generation`, a newer head there is
+  reported only when it authenticates as one of the destination's; heads that
+  cannot be listed or read do not stop the recovery (the fence of a later run
+  refuses the destination all the same). Nothing is written at the
+  destination. A destination
   recovered from an older generation still holds the newer heads, a history
   this catalog does not know: runs and repairs refuse it (the fence), restores
   from it work. That is what the fence is for: a catalog older than a

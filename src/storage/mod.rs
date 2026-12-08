@@ -651,6 +651,17 @@ impl Store {
         }
     }
 
+    /// Which directory (device and number) the destination's directory that
+    /// this store holds is, if it holds one (see [`LocalStore::held_identity`]).
+    ///
+    /// # Errors
+    /// Returns an error if the directory it holds cannot be looked at.
+    pub fn held_identity(&self) -> Result<Option<(u64, u64)>> {
+        match self {
+            Self::Local(store) => store.held_identity(),
+        }
+    }
+
     /// Tie `guard` to what this store writes: a share of it lives until each
     /// object the store has begun to put in place or to remove is dealt with
     /// (see [`LocalStore::holding`]).

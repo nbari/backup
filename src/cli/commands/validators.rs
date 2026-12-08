@@ -63,10 +63,20 @@ impl TypedValueParser for Source {
 /// Accept a destination: an `s3://` target as it is, or a directory path, which
 /// is made absolute so it names the same place wherever `run` is started from.
 /// The directory need not exist yet. A destination is text, so a path that is
-/// not valid UTF-8 once it is absolute is refused.
+/// not valid UTF-8 once it is absolute is refused, and so is the target of a
+/// detached destination (`detached:` and 32 hex digits), which names no
+/// directory: one of that name is `./detached:…`.
 #[must_use]
 pub fn destination() -> ValueParser {
-    ValueParser::from(destination_of)
+    ValueParser::from(|target: &str| -> std::result::Result<String, String> {
+        if DestinationKind::of_target(target) == DestinationKind::Detached {
+            return Err(format!(
+                "{target} is the name of a detached destination, not a directory (a \
+                 directory of that name is ./{target})"
+            ));
+        }
+        destination_of(target)
+    })
 }
 
 /// A destination as [`destination`] takes it.
@@ -147,6 +157,14 @@ mod tests {
         assert_eq!(parse("/mnt//a/")?, "/mnt/a");
         assert_eq!(parse("s3://bucket/prefix")?, "s3://bucket/prefix");
         assert!(parse("").is_err());
+        // A detached destination is not one to add: a directory of its name is
+        // given as a path.
+        let detached = DestinationKind::detached_target(&[0x0f; 16]);
+        assert!(parse(&detached).is_err());
+        assert_eq!(
+            parse(&format!("./{detached}"))?,
+            here.join(&detached).to_string_lossy().into_owned()
+        );
 
         Ok(())
     }

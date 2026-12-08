@@ -179,6 +179,23 @@ impl LocalStore {
         Ok(store)
     }
 
+    /// Which directory (device and number) the destination's directory that
+    /// this store holds is, if it holds one ([`LocalStore::pinned`]).
+    ///
+    /// # Errors
+    /// Returns an error if the directory it holds cannot be looked at.
+    pub fn held_identity(&self) -> Result<Option<(u64, u64)>> {
+        let Some(pinned) = &self.pinned else {
+            return Ok(None);
+        };
+        // As `Existing` takes it: one identity on every platform.
+        let held = std::fs::File::from(pinned.base.try_clone()?).metadata()?;
+        Ok(Some((
+            std::os::unix::fs::MetadataExt::dev(&held),
+            std::os::unix::fs::MetadataExt::ino(&held),
+        )))
+    }
+
     /// Tie `guard` to this store's writes: a share of it lives until each object
     /// that `put` has begun to move into place is there, and until each one that
     /// `delete` has begun to remove is gone.

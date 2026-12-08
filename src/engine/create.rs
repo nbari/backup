@@ -99,7 +99,9 @@ pub(crate) fn put_in_place(
             Err(left) => Err(err.context(format!("and it was not removed: {left:#}"))),
         };
     }
-    // The backup is one from here on, whatever fails next.
+    // The backup is one from here on, whatever fails next; its staging
+    // directory is let go at once.
+    let _ = staging.remove();
     let made = |err: anyhow::Error| {
         anyhow!(
             "The backup '{name}' is in place, but {err:#}: a run asks for the recovery phrase \
@@ -108,7 +110,6 @@ pub(crate) fn put_in_place(
         )
     };
     sync_directory(config_dir).map_err(made)?;
-    let _ = staging.remove();
     // The catalog keeps the public key only. The naming key and the
     // catalog key are cached in {name}.wkey so cron runs stay unattended;
     // the phrase gives them again.
@@ -256,14 +257,10 @@ impl Place {
     }
 }
 
-/// Whether the local destinations `a` and `b` lead to one directory: the same
-/// path once their links are followed, or the same directory (device and
-/// number) there. Not when either cannot be looked at.
-pub(crate) fn same_directory(a: &str, b: &str) -> bool {
-    match (Place::of(a), Place::of(b)) {
-        (Ok((a, _)), Ok((b, _))) => a.in_the_way_of(&b) == Some("is the directory of"),
-        _ => false,
-    }
+/// Which directory (device and number) the local destination `target` leads
+/// to now, if it leads to one that is there and can be looked at.
+pub(crate) fn directory_of(target: &str) -> Option<(u64, u64)> {
+    Place::of(target).ok().and_then(|(place, _)| place.identity)
 }
 
 /// Make the directories of the destinations in `destinations` that are paths,

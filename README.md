@@ -249,7 +249,8 @@ the same directory). A destination on record at that directory, under any
 spelling or through a link, is **detached** (`detached:<id>`): it keeps its
 records and is skipped. Adding its disk where it is now, `backup edit
 mybackup --to <path>`, makes it that destination again (its marker says which
-one it is), with its records; `--rm-to detached:<id>` forgets it.
+one it is), with its records; `--rm-to detached:<id>` forgets it. (A directory
+whose name looks like that is given as a path: `./detached:<id>`.)
 
 A backup recovered from an older publication (`--generation`) restores what
 that publication has; runs and repairs leave the destination it came from

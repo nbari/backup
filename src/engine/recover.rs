@@ -26,7 +26,7 @@
 use crate::{
     db::sqlite::{Destination, Rebound, RecoveredFrom, SqliteCatalog},
     engine::{
-        create::{Staging, check_name, ensure_names_free, put_in_place, same_directory},
+        create::{Staging, check_name, directory_of, ensure_names_free, put_in_place},
         lock::CatalogLock,
         published::{HEAD_LEN, Head, MARKER_LEN, open_catalog, read_marker},
         wkey,
@@ -37,6 +37,7 @@ use crate::{
     },
     utils::{
         crypto::{BackupKeys, backup_keys},
+        format::escaped_path,
         hash::BlobDigest,
     },
 };
@@ -64,9 +65,10 @@ pub struct Recovered {
     pub generation: u64,
     /// The latest version it holds.
     pub version: u64,
-    /// The generation of the newest head at the destination recovered from:
-    /// above `generation` when an older publication was asked for.
-    pub newest: u64,
+    /// The generation of the newest head at the destination recovered from,
+    /// when an older publication was asked for and that head is one of the
+    /// destination's.
+    pub newer: Option<u64>,
     /// Where the destination recovered from is on record now: where it was
     /// when that is the directory it was recovered from, however that was
     /// spelled.
@@ -133,6 +135,9 @@ impl Recovery {
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
             .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
         let keys = backup_keys(&mnemonic)?;
+        // Held until the catalog is in place: no other recovery here looks
+        // for the catalogs of the backup, under any name, meanwhile.
+        let _recovering = lock_directory(&self.config_dir)?;
         if let Some(other) = catalog_of(&self.config_dir, &keys)? {
             return Err(anyhow!(
                 "The backup \"{other}\" in this configuration directory is this backup: it \
@@ -159,7 +164,7 @@ impl Recovery {
             db_path,
             generation: found.head.generation.get(),
             version: found.head.version,
-            newest: found.newest,
+            newer: found.newer,
             at: staged.at,
             rebound: staged.rebound,
             destinations: staged.destinations,
@@ -167,8 +172,31 @@ impl Recovery {
     }
 }
 
+/// Lock `config_dir` for a recovery: the lock holds as long as the file that
+/// is given does. Only recoveries take it.
+///
+/// # Errors
+/// Returns an error if another recovery holds it, or it cannot be taken.
+fn lock_directory(config_dir: &Path) -> Result<std::fs::File> {
+    let directory = std::fs::File::open(config_dir)?;
+    match directory.try_lock() {
+        Ok(()) => Ok(directory),
+        Err(std::fs::TryLockError::WouldBlock) => Err(anyhow!(
+            "Another recovery is at work in this configuration directory; nothing was changed. \
+             Try again when it has finished"
+        )),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(anyhow!("Cannot lock {}: {err}", escaped_path(config_dir)))
+        }
+    }
+}
+
 /// The name of a backup in `config_dir` whose catalog has the public key of
-/// `keys`, if one has it. A file that does not open as a catalog is none.
+/// `keys`, if one has it.
+///
+/// # Errors
+/// Returns an error if the directory cannot be read, or a catalog in it cannot
+/// be opened: whether it is of the backup cannot be told then.
 fn catalog_of(config_dir: &Path, keys: &BackupKeys) -> Result<Option<String>> {
     for entry in std::fs::read_dir(config_dir)? {
         let path = entry?.path();
@@ -178,14 +206,46 @@ fn catalog_of(config_dir: &Path, keys: &BackupKeys) -> Result<Option<String>> {
         ) else {
             continue;
         };
-        let same = SqliteCatalog::open_to_read(&path)
+        let key = SqliteCatalog::open_to_read(&path)
             .and_then(|catalog| catalog.public_key())
-            .is_ok_and(|key| key.as_bytes() == keys.public_key.as_bytes());
-        if same {
+            .map_err(|err| {
+                anyhow!(
+                    "Cannot tell whether the backup \"{name}\" in this configuration directory \
+                     is this one: {err:#}"
+                )
+            })?;
+        if key.as_bytes() == keys.public_key.as_bytes() {
             return Ok(Some(name.to_string()));
         }
     }
     Ok(None)
+}
+
+/// The generation of the newest head at the destination of `store`, when it
+/// is above `asked` and is a head of this destination (`ident`) that the
+/// catalog key of `keys` authenticates. What cannot be listed or read is
+/// none: the head asked for is all a recovery needs, and a run refuses the
+/// destination by what it holds all the same.
+async fn newer_head(
+    store: &Store,
+    keys: &BackupKeys,
+    ident: [u8; 16],
+    asked: Generation,
+) -> Option<u64> {
+    let newest = store
+        .highest(Numbered::Heads)
+        .await
+        .ok()
+        .flatten()
+        .filter(|newest| *newest > asked)?;
+    let bytes = store
+        .get_whole(&ObjectKey::Head(newest), u64::try_from(HEAD_LEN).ok()?)
+        .await
+        .ok()?;
+    Head::decode(&keys.catalog_key, &bytes, newest)
+        .ok()
+        .filter(|head| head.destination == ident)
+        .map(|_| newest.get())
 }
 
 /// A recovered catalog in its staging directory, adopted.
@@ -199,8 +259,12 @@ struct Staged {
 /// head it recovers by, and the sealed catalog that head names.
 struct Found {
     ident: [u8; 16],
-    /// The generation of the newest head there.
-    newest: u64,
+    /// Which directory (device and number) the destination read is.
+    directory: (u64, u64),
+    /// The generation of a head there newer than the one recovered by, when
+    /// an older one was asked for and the newest there is a head of this
+    /// destination.
+    newer: Option<u64>,
     head: Head,
     head_digest: [u8; 32],
     sealed: crate::storage::spool::Spooled,
@@ -235,13 +299,21 @@ impl Found {
         let ident =
             read_marker(&keys.catalog_key, &marker).map_err(|err| anyhow!("{from}: {err:#}"))?;
 
-        let newest = store
-            .highest(Numbered::Heads)
-            .await?
-            .ok_or_else(|| anyhow!("{from}: no catalog of the backup was published there"))?;
-        let generation = match generation {
-            Some(generation) => Generation::new(generation)?,
-            None => newest,
+        let directory = store
+            .held_identity()?
+            .ok_or_else(|| anyhow!("{from}: the destination is not held"))?;
+
+        let (generation, newer) = match generation {
+            None => {
+                let newest = store.highest(Numbered::Heads).await?.ok_or_else(|| {
+                    anyhow!("{from}: no catalog of the backup was published there")
+                })?;
+                (newest, None)
+            }
+            Some(asked) => {
+                let asked = Generation::new(asked)?;
+                (asked, newer_head(&store, keys, ident, asked).await)
+            }
         };
         let bytes = store
             .get_whole(&ObjectKey::Head(generation), u64::try_from(HEAD_LEN)?)
@@ -282,7 +354,8 @@ impl Found {
             };
         Ok(Self {
             ident,
-            newest: newest.get(),
+            directory,
+            newer,
             head,
             head_digest: *blake3::hash(&bytes).as_bytes(),
             sealed,
@@ -316,21 +389,31 @@ impl Found {
                 "the recovered catalog is not of this recovery phrase"
             ));
         }
-        // The destination stays where it is on record when that is where it
-        // was recovered from, however it was spelled; any other on record
-        // there (a link to it, another spelling) is detached.
+        // Told by the directory that was read, which the store holds, not by
+        // where a path leads now: the destination stays where it is on
+        // record when that leads to it, and any other on record that leads
+        // to it (a link to it, another spelling) is detached. A path that
+        // leads elsewhere now is not taken.
+        let read = |target: &str| directory_of(target) == Some(self.directory);
         let on_record = catalog.destinations()?;
-        let at = on_record
+        let at = match on_record
             .iter()
-            .find(|dest| dest.ident == Some(self.ident))
-            .map(|dest| dest.target.clone())
-            .filter(|target| target == from || same_directory(target, from))
-            .unwrap_or_else(|| from.to_string());
+            .find(|dest| dest.ident == Some(self.ident) && dest.kind == DestinationKind::Filesystem)
+        {
+            Some(source) if read(&source.target) => source.target.clone(),
+            _ if read(from) => from.to_string(),
+            _ => {
+                return Err(anyhow!(
+                    "{from} leads to another directory than the one recovered from: it changed \
+                     meanwhile"
+                ));
+            }
+        };
         let aliases: Vec<String> = on_record
             .iter()
             .filter(|dest| dest.kind == DestinationKind::Filesystem)
             .filter(|dest| dest.ident != Some(self.ident) && dest.target != at)
-            .filter(|dest| same_directory(&dest.target, &at))
+            .filter(|dest| read(&dest.target))
             .map(|dest| dest.target.clone())
             .collect();
         let rebound = catalog.adopt_recovered(&RecoveredFrom {
@@ -784,6 +867,25 @@ mod tests {
         );
         assert!(!fx.cfg.join("alias.db").exists());
         assert!(!wkey::wkey_path(&fx.cfg, "alias").exists());
+
+        // A catalog that cannot be opened might be of the backup: nothing is
+        // recovered beside it, and one recovery at a time looks.
+        let cfg = fx.other_host("new-host")?;
+        fs::write(cfg.join("other.db"), b"not a catalog")?;
+        let refused = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await;
+        assert!(
+            refused.is_err_and(|err| err.to_string().contains("Cannot tell whether")),
+            "recovered beside a catalog that could not be told"
+        );
+        fs::remove_file(cfg.join("other.db"))?;
+        let held = lock_directory(&cfg)?;
+        let refused = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await;
+        assert!(
+            refused.is_err_and(|err| err.to_string().contains("Another recovery")),
+            "two recoveries at once"
+        );
+        drop(held);
+        fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
         Ok(())
     }
 
@@ -830,15 +932,29 @@ mod tests {
         run_in(&fx.cfg).await?;
         let from = fx.dest(0)?;
         let latest = namespace_dir(from)?.join("heads").join("2");
-        assert!(latest.is_file());
+        let genuine = fs::read(&latest)?;
         overwrite(&latest, &[0; HEAD_LEN])?;
 
         let cfg = fx.other_host("new-host")?;
         assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
         nothing_in(&cfg)?;
+        // A newer head that is not one, or not an object, does not keep the
+        // one asked for from being recovered, and is not told of.
         let recovered = fx.recover(&cfg, from, Some(1), &fx.phrase).await?;
         assert_eq!((recovered.version, recovered.generation), (1, 1));
-        assert_eq!(recovered.newest, 2);
+        assert_eq!(recovered.newer, None);
+        let aside = fx.tmp.path().join("aside");
+        fs::rename(&latest, &aside)?;
+        std::os::unix::fs::symlink(&aside, &latest)?;
+        let cfg_link = fx.other_host("link-host")?;
+        let recovered = fx.recover(&cfg_link, from, Some(1), &fx.phrase).await?;
+        assert_eq!(recovered.newer, None);
+        fs::remove_file(&latest)?;
+        overwrite(&latest, &genuine)?;
+        let cfg_newer = fx.other_host("newer-host")?;
+        let recovered = fx.recover(&cfg_newer, from, Some(1), &fx.phrase).await?;
+        assert_eq!(recovered.newer, Some(2));
+        overwrite(&latest, &[0; HEAD_LEN])?;
         let out = fx.tmp.path().join("out");
         assert_eq!(fx.restored(&cfg, &out, None).await?.0, first);
         // The destination holds catalogs newer than the recovered one: a run
