@@ -56,7 +56,9 @@
 //! published at the destinations are looked at once every content was
 //! checked, as they are credited then, and whether the latest version can be
 //! recovered from there alone is told as the catalog is then: a version that
-//! a run completed meanwhile is the latest one by then.
+//! a run completed meanwhile is the latest one by then. A check during which
+//! a version was completed cannot tell whether that version is whole, and
+//! fails, saying so.
 //!
 //! The content that every destination is to hold is that of the versions, old
 //! ones included. Content that is on record and that no version has (a run
@@ -384,6 +386,8 @@ pub async fn verify_to(
             naming_key: &keys.naming_key,
             scratch: &scratch,
         });
+    // What was backed up last when a check begins to go through the contents.
+    let latest = catalog.latest_version()?;
     let failure = check_contents(
         &catalog,
         depth,
@@ -399,9 +403,9 @@ pub async fn verify_to(
         // version by then. A repair tells what it could not put right.
         published_last(
             &catalog,
-            &stores,
-            stores.iter().chain(&identified),
+            (&stores, stores.iter().chain(&identified)),
             depth,
+            latest,
             &mut report,
         )
         .await?;
@@ -586,7 +590,12 @@ async fn check_again(
     };
     let mut outcomes = Vec::with_capacity(lacking.len());
     for (content, outcome) in lacking {
-        match page.iter().find(|now| now.file_id == content.file_id) {
+        // The page is in the order of the file ids.
+        let found = page
+            .binary_search_by_key(&content.file_id, |now| now.file_id)
+            .ok()
+            .and_then(|at| page.get(at));
+        match found {
             Some(now)
                 if (now.digest, &now.holders, now.owed)
                     != (content.digest, &content.holders, content.owed) =>
@@ -778,21 +787,25 @@ async fn check_published<'a>(
 /// change while it looks.
 const PUBLISHED_TRIES: usize = 3;
 
-/// What a check tells of the published catalogs, into `report`: those of
-/// `looked_at` that are lost, and the destinations of `admitted` where the
-/// latest version cannot be recovered from there alone.
+/// What a check tells at its end, into `report`: the published catalogs of
+/// the destinations `(admitted, looked_at)` that are lost, and the admitted
+/// ones where the latest version cannot be recovered from there alone.
 ///
 /// A check takes no lock, so a run can publish while it looks: what it finds
 /// counts only when the credits it looked at are still the credits once it
 /// has applied the seal rule, the catalog as it was at one time. Otherwise it
 /// looks again; when the credits keep changing, it cannot tell, and says so.
+/// And a version that a run completed after the check began to go through
+/// the contents (`latest` was the latest then) may have content the check
+/// did not get to: nothing it says stands for that version, and it says so.
 async fn published_last<'a>(
     catalog: &SqliteCatalog,
-    admitted: &[Dest],
-    looked_at: impl Iterator<Item = &'a Dest> + Clone,
+    (admitted, looked_at): (&[Dest], impl Iterator<Item = &'a Dest> + Clone),
     depth: Depth,
+    latest: Option<i64>,
     report: &mut VerifyReport,
 ) -> Result<()> {
+    let mut settled = false;
     for _ in 0..PUBLISHED_TRIES {
         let found = check_published(catalog, None, looked_at.clone(), depth).await?;
         let credited = found.credited;
@@ -800,14 +813,25 @@ async fn published_last<'a>(
         if credits(catalog)? == credited {
             report.troubles.extend(found.troubles);
             report.lost_catalogs = lacking;
-            return Ok(());
+            settled = true;
+            break;
         }
     }
-    report.troubles.push(
-        "the catalogs published at the destinations changed while they were looked at: \
-         check again once no run is publishing"
-            .to_string(),
-    );
+    if !settled {
+        report.troubles.push(
+            "the catalogs published at the destinations changed while they were looked at: \
+             check again once no run is publishing"
+                .to_string(),
+        );
+    }
+    if let Some(now) = catalog.latest_version()?
+        && latest != Some(now)
+    {
+        report.troubles.push(format!(
+            "version {now} was completed while the check went through the contents: check \
+             again once no run is going on"
+        ));
+    }
     Ok(())
 }
 
@@ -3706,6 +3730,40 @@ mod tests {
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
         assert_eq!(fx.held()?, vec![true, true]);
 
+        Ok(())
+    }
+
+    /// A check that began to go through the contents before the latest
+    /// version was completed does not stand for that version: it tells so,
+    /// and fails. One that went through them all with it tells nothing.
+    #[tokio::test]
+    async fn a_version_completed_during_a_check_is_not_vouched_for() -> Result<()> {
+        let fx = setup(1).await?;
+        let catalog = fx.catalog()?;
+        let stores = usable_stores(&catalog, None)?;
+        let latest = catalog.latest_version()?;
+        let told = |began: Option<i64>| {
+            let (catalog, stores) = (&catalog, &stores);
+            async move {
+                let mut report = VerifyReport::of(1, 0);
+                published_last(
+                    catalog,
+                    (stores, stores.iter()),
+                    Depth::Size,
+                    began,
+                    &mut report,
+                )
+                .await?;
+                anyhow::Ok((report.troubles, report.lost_catalogs))
+            }
+        };
+        assert_eq!(told(latest).await?, (Sample::default(), Vec::new()));
+        let (troubles, lost) = told(None).await?;
+        assert!(
+            matches!(troubles.as_slice(), [said] if said.contains("was completed while the check")),
+            "{troubles:?}"
+        );
+        assert_eq!(lost, Vec::<String>::new());
         Ok(())
     }
 
