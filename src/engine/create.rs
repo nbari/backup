@@ -193,21 +193,28 @@ pub(crate) fn ensure_absolute_sources<'a>(
 /// Refuse a relative destination path: it would name a different directory in
 /// every working directory `run` is started from, and the catalog's record of
 /// what the destination holds would be about none of them. An `s3://` target is
-/// not a path.
+/// not a path. A detached target is refused too: only a recovery makes one.
 ///
 /// # Errors
-/// Returns an error naming the first relative path.
+/// Returns an error naming the first relative path or detached target.
 pub(crate) fn ensure_absolute_destinations<'a>(
     destinations: impl IntoIterator<Item = &'a String>,
 ) -> Result<()> {
-    let relative = destinations.into_iter().find(|target| {
-        DestinationKind::of_target(target) == DestinationKind::Filesystem
-            && !Path::new(target).is_absolute()
-    });
-    match relative {
-        Some(target) => Err(anyhow!("Destination path must be absolute: {target}")),
-        None => Ok(()),
+    for target in destinations {
+        match DestinationKind::of_target(target) {
+            DestinationKind::Filesystem if !Path::new(target).is_absolute() => {
+                return Err(anyhow!("Destination path must be absolute: {target}"));
+            }
+            // Only a recovery detaches a destination: none is added so.
+            DestinationKind::Detached => {
+                return Err(anyhow!(
+                    "Cannot add {target}: a destination is detached only by a recovery"
+                ));
+            }
+            DestinationKind::Filesystem | DestinationKind::S3 => {}
+        }
     }
+    Ok(())
 }
 
 /// Where a local destination leads: the path it resolves to (the deepest part

@@ -760,6 +760,17 @@ mod tests {
             .ok_or_else(|| anyhow!("a relative destination was accepted"))?;
         assert!(error.to_string().contains("must be absolute"), "{error}");
 
+        // Only a recovery detaches a destination, with nothing else changed.
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![DestinationKind::detached_target(&[1; 16])];
+        req.add_directories = vec![PathBuf::from("/data/b")];
+        let error = edit(req)
+            .err()
+            .ok_or_else(|| anyhow!("a detached destination was added"))?;
+        assert!(error.to_string().contains("detached only by"), "{error}");
+        let req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        assert_eq!(edit(req)?.directories, vec![PathBuf::from("/data/a")]);
+
         // A bucket is not a path.
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
         req.add_destinations = vec!["s3://bucket/prefix".to_string()];
