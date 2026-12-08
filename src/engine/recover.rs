@@ -90,7 +90,14 @@ impl Recovery {
     /// backup of that name is there.
     pub fn begin(config_dir: &Path, name: &str) -> Result<Self> {
         check_name(name).map_err(|err| anyhow!("{err}"))?;
-        let config_dir = std::path::absolute(config_dir)?;
+        // Where it really is, once: a link on the way to it that leads
+        // elsewhere later does not take the recovery with it.
+        let config_dir = std::fs::canonicalize(config_dir).map_err(|err| {
+            anyhow!(
+                "Cannot open the configuration directory {}: {err}",
+                escaped_path(config_dir)
+            )
+        })?;
         let lock = CatalogLock::try_acquire(&config_dir, name)?;
         Staging::remove_left(&config_dir, name)?;
         ensure_names_free(
@@ -149,7 +156,10 @@ impl Recovery {
 
         let found = Found::at(from, generation, &keys, &self.config_dir).await?;
         let staging = Staging::make(&self.config_dir, &self.name)?;
-        let staged = match found.stage(&staging, &keys, from) {
+        let staged = found
+            .stage(&staging, &keys, from)
+            .and_then(|staged| found.unchanged(&staged).map(|()| staged));
+        let staged = match staged {
             Ok(staged) => staged,
             Err(err) => {
                 return match staging.remove() {
@@ -253,6 +263,10 @@ struct Staged {
     at: String,
     rebound: Rebound,
     destinations: Vec<Destination>,
+    /// The other local destinations on record, as they were, and those of
+    /// them that led to the directory read.
+    others: Vec<String>,
+    aliases: Vec<String>,
 }
 
 /// What a recovery found at the destination, authenticated: its identity, the
@@ -409,12 +423,16 @@ impl Found {
                 ));
             }
         };
-        let aliases: Vec<String> = on_record
+        let others: Vec<String> = on_record
             .iter()
             .filter(|dest| dest.kind == DestinationKind::Filesystem)
             .filter(|dest| dest.ident != Some(self.ident) && dest.target != at)
-            .filter(|dest| read(&dest.target))
             .map(|dest| dest.target.clone())
+            .collect();
+        let aliases: Vec<String> = others
+            .iter()
+            .filter(|target| read(target))
+            .cloned()
             .collect();
         let rebound = catalog.adopt_recovered(&RecoveredFrom {
             ident: self.ident,
@@ -432,7 +450,31 @@ impl Found {
             at,
             rebound,
             destinations,
+            others,
+            aliases,
         })
+    }
+
+    /// Whether the paths on record lead where they led when `staged` was
+    /// adopted: the destination's to the directory read, and no other one
+    /// there but those that were detached. Looked at again just before the
+    /// catalog is put in place; a path that changes after that is told by the
+    /// next run, which refuses a destination whose marker is not its own.
+    ///
+    /// # Errors
+    /// Returns an error if one of them leads elsewhere now.
+    fn unchanged(&self, staged: &Staged) -> Result<()> {
+        let read = |target: &str| directory_of(target) == Some(self.directory);
+        let aliases: Vec<&String> = staged.others.iter().filter(|target| read(target)).collect();
+        if read(&staged.at) && aliases.iter().copied().eq(staged.aliases.iter()) {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "The destinations changed while the backup was recovered from {}: a path on \
+                 record leads to another directory than it did. Recover it again",
+                staged.at
+            ))
+        }
     }
 }
 
@@ -961,6 +1003,27 @@ mod tests {
         // writes nothing there.
         let _ = run_in(&cfg).await;
         assert!(!namespace_dir(from)?.join("heads").join("3").exists());
+        Ok(())
+    }
+
+    /// A recovery stays in the configuration directory it began in, also
+    /// when a link to it leads elsewhere meanwhile.
+    #[tokio::test]
+    async fn a_recovery_stays_in_the_directory_it_began_in() -> Result<()> {
+        let fx = fixture().await?;
+        let (first, second) = (fx.other_host("first")?, fx.other_host("second")?);
+        let link = fx.tmp.path().join("config");
+        std::os::unix::fs::symlink(&first, &link)?;
+        let recovery = Recovery::begin(&link, "t")?;
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(&second, &link)?;
+        let phrase = Zeroizing::new(fx.phrase.clone());
+        let recovered = recovery
+            .recover(&fx.dest(0)?.to_string_lossy(), None, move || Ok(phrase))
+            .await?;
+        assert_eq!(recovered.db_path, fs::canonicalize(&first)?.join("t.db"));
+        assert!(first.join("t.db").is_file() && wkey::wkey_path(&first, "t").is_file());
+        assert_eq!(fs::read_dir(&second)?.count(), 0);
         Ok(())
     }
 

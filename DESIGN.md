@@ -791,7 +791,10 @@ A faithful restore needs more than bytes:
   catalog put in place, under an exclusive lock of the configuration directory
   that only recoveries take. Which destinations on record are the disk read is
   told by the identity (device and number) of the directory the store holds,
-  not by where a path leads by then. With `--generation`, a newer head there is
+  not by where a path leads by then, and looked at again just before the
+  catalog is put in place (a path changed after that is told by the next run,
+  which refuses a destination whose marker is not its own). The configuration
+  directory is resolved to where it really is once, when the recovery begins. With `--generation`, a newer head there is
   reported only when it authenticates as one of the destination's; heads that
   cannot be listed or read do not stop the recovery (the fence of a later run
   refuses the destination all the same). Nothing is written at the
