@@ -89,14 +89,21 @@ fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Optio
 /// repair has dealt with both, except for the content it could not recover.
 fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Option<String> {
     if repair {
-        if report.unrecoverable.is_empty() {
-            return None;
+        let mut lacks = Vec::new();
+        if !report.unrecoverable.is_empty() {
+            lacks.push(format!(
+                "{} content object(s) could not be recovered: they are gone from every \
+                 destination and the source files are missing or changed.",
+                report.unrecoverable.len()
+            ));
         }
-        return Some(format!(
-            "{} content object(s) could not be recovered: they are gone from every destination \
-             and the source files are missing or changed.",
-            report.unrecoverable.len()
-        ));
+        if !report.lost_catalogs.is_empty() {
+            lacks.push(format!(
+                "The catalog could not be published again at {} destination(s).",
+                report.lost_catalogs.len()
+            ));
+        }
+        return (!lacks.is_empty()).then(|| lacks.join("\n"));
     }
 
     let mut lacks = Vec::new();
@@ -105,7 +112,7 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
     }
     if !report.lost_catalogs.is_empty() {
         lacks.push(format!(
-            "the published catalog is gone or damaged at {} destination(s)",
+            "the catalog as it is now is not published at {} destination(s)",
             report.lost_catalogs.len()
         ));
     }
@@ -187,21 +194,31 @@ fn trouble_summary(troubles: &[String], repair: bool) -> Option<String> {
 }
 
 /// The destinations where the published catalog that seals the versions is
-/// gone or damaged, and what was done about it.
+/// gone, damaged or out of date, and what a repair did about it.
 fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
+    if !report.republished.is_empty() {
+        println!(
+            "The published catalog was gone or damaged at {} destination(s); it was published \
+             there again:",
+            report.republished.len()
+        );
+        for republished in &report.republished {
+            println!("  {republished}");
+        }
+    }
     if report.lost_catalogs.is_empty() {
         return;
     }
     if repair {
         println!(
-            "The published catalog was gone or damaged at {} destination(s); it was published \
-             there again:",
+            "The published catalog is gone or damaged at {} destination(s), and could not be \
+             published there again:",
             report.lost_catalogs.len()
         );
     } else {
         println!(
-            "The published catalog is gone or damaged at {} destination(s): their versions \
-             cannot be recovered from there alone. Run `{}` to publish it again:",
+            "The catalog as it is now is not published at {} destination(s): what was backed \
+             up last cannot be recovered from there alone. Run `{}` to publish it:",
             report.lost_catalogs.len(),
             repair_command(name, deep)
         );
@@ -245,6 +262,7 @@ fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
         if report.troubles.is_empty()
             && report.unused_missing == 0
             && report.lost_catalogs.is_empty()
+            && report.republished.is_empty()
         {
             if deep {
                 println!("All blobs present, with the bytes that were stored. Nothing to repair.");
@@ -357,6 +375,7 @@ mod tests {
             repaired_by_reseal: 0,
             unrecoverable: Vec::new(),
             lost_catalogs: Vec::new(),
+            republished: Vec::new(),
             troubles: Vec::new(),
         }
     }

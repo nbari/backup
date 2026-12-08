@@ -692,9 +692,10 @@ A faithful restore needs more than bytes:
   kept catalog goes once nothing waits for it (a command that stopped before
   it let one go leaves it to the next). A dry run publishes nothing. `verify`
   looks at the catalog and the head that each destination has the credit
-  of, by size or with `--deep` by bytes: one that is gone or damaged fails a
-  check, and a repair takes the credit off (the floor stays) and publishes
-  there again.
+  of, by size or with `--deep` by bytes, also where a repair refused the
+  destination: one that is gone or damaged, or a destination owed the
+  catalog as it is now, fails a check, and a repair takes the credit off (the
+  floor stays) and publishes there again.
 - **Store layout:** well-known keys so a fresh client can bootstrap — the sealed
   catalog object, the latest manifest, and a `packs/` prefix. DR = fetch manifest
   + sealed catalog → decrypt with the mnemonic → restore.

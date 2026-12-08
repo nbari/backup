@@ -114,10 +114,15 @@ pub struct VerifyReport {
     /// Content ids missing everywhere with no usable source to re-seal from.
     pub unrecoverable: Vec<String>,
     /// The destinations where the catalog published there that seals their
-    /// versions (or its head) is gone or damaged, in words: the versions
-    /// cannot be recovered from there alone. A repair takes the seals off
-    /// and publishes the catalog there again.
+    /// versions (or its head) is gone or damaged, or (for a check) where the
+    /// catalog as it is now is not published, in words: what was backed up
+    /// last cannot be recovered from there alone. A repair takes the seals
+    /// off and publishes the catalog there again; what is in here after a
+    /// repair is what it could not publish again.
     pub lost_catalogs: Vec<String>,
+    /// The destinations where a repair found the published catalog gone or
+    /// damaged and published it again, in words.
+    pub republished: Vec<String>,
     /// What could not be looked at, read or written at a destination, in words.
     /// The copies concerned are on record as they were; everything else was
     /// checked (and repaired) all the same. A command that has any has failed.
@@ -138,6 +143,7 @@ impl VerifyReport {
             repaired_by_reseal: 0,
             unrecoverable: Vec::new(),
             lost_catalogs: Vec::new(),
+            republished: Vec::new(),
             troubles: Vec::new(),
         }
     }
@@ -210,15 +216,25 @@ pub async fn verify_to(
 
     let stores = usable_stores(&catalog, lock.as_ref())?;
     let (stores, refused) = admit_for(repair, keys.as_ref(), &catalog, stores).await?;
+    let recorder = lock
+        .as_ref()
+        .map(|lock| Recorder::new(catalog.clone(), lock.clone()));
+    // Their published catalogs are looked at all the same: a head or a
+    // catalog that is gone there is no credit of theirs any more.
+    let lost = check_published(
+        &catalog,
+        recorder.as_ref(),
+        stores.iter().chain(refused.iter().map(|(dest, _)| dest)),
+        depth,
+    )
+    .await?;
+    let refused: Vec<String> = refused.into_iter().map(|(_, why)| why).collect();
 
     let public_key = catalog.public_key()?;
     let scratch = scratch_for(repair, temp_dir.unwrap_or(&config_dir))?;
     // What a run or a repair that was stopped left of its writes is told
     // first: a blob that it put in place whole counts (and keeps its key).
     // So are the publications that were left pending.
-    let recorder = lock
-        .as_ref()
-        .map(|lock| Recorder::new(catalog.clone(), lock.clone()));
     let publisher = recorder
         .as_ref()
         .zip(keys.as_ref())
@@ -245,70 +261,44 @@ pub async fn verify_to(
         .transpose()?
         .unwrap_or_default();
 
-    // Each content id is independent, so check (and repair) them concurrently with
-    // a bounded pool — the same bound the upload phase uses. The work is dominated
-    // by `exists()` stat calls (one per destination per blob), which are I/O-bound;
-    // overlapping them is an order of magnitude faster than awaiting one at a time,
-    // especially on networked destinations. Repairs touch only their own blob file
-    // and catalog rows, so distinct ids never race.
-    //
-    // A destination that cannot be looked at, read or written to for one blob
-    // is noted (`troubles`) and stops nothing: the other blobs are checked and
-    // repaired all the same. A check fails when the catalog cannot be written.
-    // Every check that was started is waited for, also after one has failed: a
-    // check that is dropped half way leaves its last write to finish on its own,
-    // after the lock is gone. Once one has failed, no further check is started.
     let mut report = VerifyReport::of(stores.len() + refused.len(), contents.len());
     report.troubles.extend(refused);
-    let mut verified = Vec::new();
     let mut unresolved = HashSet::new();
     for (dest_id, trouble) in reconciled {
         report.troubles.push(trouble);
         unresolved.insert(dest_id);
     }
-    check_published(&catalog, recorder.as_ref(), &stores, depth, &mut report).await?;
-    let mut failure = None;
-    let mut ids = contents.iter();
-    let mut checks = FuturesUnordered::new();
-    let worker_count = scan_worker_count();
-    loop {
-        while failure.is_none() && checks.len() < worker_count {
-            let Some((id, holders, owed)) = ids.next() else {
-                break;
-            };
-            checks.push(check_content(
-                Content {
-                    id,
-                    holders,
-                    owed: *owed,
-                    digest: digests.get(id).copied(),
-                    depth,
-                    sources: source_by_id.get(id).map_or(&[][..], Vec::as_slice),
-                },
-                &stores,
-                keys.as_ref()
-                    .zip(recorder.as_ref())
-                    .map(|(keys, recorder)| Repair {
-                        catalog: &catalog,
-                        recorder,
-                        public_key,
-                        naming_key: &keys.naming_key,
-                        scratch: &scratch,
-                    }),
-            ));
-        }
-        let Some(mut outcome) = checks.next().await else {
-            break;
-        };
-        report.add(&mut outcome);
-        verified.extend(outcome.verified);
-        unresolved.extend(outcome.unresolved);
-        // The first failure is the one reported.
-        if let Some(err) = outcome.failure {
-            failure.get_or_insert(err);
-        }
-    }
-    drop(checks);
+    report.troubles.extend(lost.troubles);
+    // A check tells what is lacking now; a repair, what it could not put right.
+    let lost = if publisher.is_none() {
+        report.lost_catalogs = unpublished(&catalog, &stores, lost.lost)?;
+        Vec::new()
+    } else {
+        lost.lost
+    };
+    let repairing = keys
+        .as_ref()
+        .zip(recorder.as_ref())
+        .map(|(keys, recorder)| Repair {
+            catalog: &catalog,
+            recorder,
+            public_key,
+            naming_key: &keys.naming_key,
+            scratch: &scratch,
+        });
+    let (verified, failure) = check_contents(
+        Checks {
+            contents: &contents,
+            digests: &digests,
+            sources: &source_by_id,
+            depth,
+        },
+        &stores,
+        repairing,
+        &mut report,
+        &mut unresolved,
+    )
+    .await;
 
     if let Some(lock) = lock {
         let checked: Vec<i64> = stores
@@ -322,13 +312,83 @@ pub async fn verify_to(
         return Err(err);
     }
     if let Some(publisher) = &publisher {
-        publish_repair(publisher, &stores, resumed, &mut report).await?;
+        publish_repair(publisher, &stores, resumed, lost, &mut report).await?;
     }
     // The checks complete out of order; sort so the report is deterministic.
     report.troubles.sort();
     report.unrecoverable.sort();
 
     Ok(report)
+}
+
+/// What [`check_contents`] goes through.
+struct Checks<'a> {
+    contents: &'a [(String, Vec<i64>, bool)],
+    digests: &'a HashMap<String, BlobDigest>,
+    sources: &'a HashMap<String, Vec<PathBuf>>,
+    depth: Depth,
+}
+
+/// Check (and, with `repair`, repair) every content of `checks` at `stores`,
+/// into `report`; the destinations where an answer was not got for every blob
+/// go into `unresolved`. Gives the copies found in place, and the first
+/// failure.
+///
+/// Each content id is independent, so they are checked concurrently with a
+/// bounded pool, the same bound the upload phase uses. The work is dominated
+/// by looks at the destinations (one per destination per blob), which are
+/// I/O-bound; overlapping them is an order of magnitude faster than awaiting
+/// one at a time, especially on networked destinations. Repairs touch only
+/// their own blob file and catalog rows, so distinct ids never race.
+///
+/// A destination that cannot be looked at, read or written to for one blob
+/// is noted (`troubles`) and stops nothing: the other blobs are checked and
+/// repaired all the same. A check fails when the catalog cannot be written.
+/// Every check that was started is waited for, also after one has failed: a
+/// check that is dropped half way leaves its last write to finish on its own,
+/// after the lock is gone. Once one has failed, no further check is started.
+async fn check_contents(
+    checks: Checks<'_>,
+    stores: &[Dest],
+    repair: Option<Repair<'_>>,
+    report: &mut VerifyReport,
+    unresolved: &mut HashSet<i64>,
+) -> (Vec<(String, i64, CopyState)>, Option<anyhow::Error>) {
+    let mut verified = Vec::new();
+    let mut failure = None;
+    let mut ids = checks.contents.iter();
+    let mut running = FuturesUnordered::new();
+    let worker_count = scan_worker_count();
+    loop {
+        while failure.is_none() && running.len() < worker_count {
+            let Some((id, holders, owed)) = ids.next() else {
+                break;
+            };
+            running.push(check_content(
+                Content {
+                    id,
+                    holders,
+                    owed: *owed,
+                    digest: checks.digests.get(id).copied(),
+                    depth: checks.depth,
+                    sources: checks.sources.get(id).map_or(&[][..], Vec::as_slice),
+                },
+                stores,
+                repair,
+            ));
+        }
+        let Some(mut outcome) = running.next().await else {
+            break;
+        };
+        report.add(&mut outcome);
+        verified.extend(outcome.verified);
+        unresolved.extend(outcome.unresolved);
+        // The first failure is the one reported.
+        if let Some(err) = outcome.failure {
+            failure.get_or_insert(err);
+        }
+    }
+    (verified, failure)
 }
 
 /// Where a repair keeps the blobs it passes on while they are too long for
@@ -425,7 +485,7 @@ async fn admit_for(
     keys: Option<&Keys>,
     catalog: &SqliteCatalog,
     stores: Vec<Dest>,
-) -> Result<(Vec<Dest>, Vec<String>)> {
+) -> Result<(Vec<Dest>, Vec<(Dest, String)>)> {
     match (repair, keys) {
         (false, _) => Ok((stores, Vec::new())),
         (true, Some(keys)) => admit_stores(catalog, stores, &keys.catalog_key).await,
@@ -433,22 +493,37 @@ async fn admit_for(
     }
 }
 
+/// What [`check_published`] found.
+struct Published {
+    /// The destinations whose published catalog or head is gone or damaged:
+    /// id, and in words.
+    lost: Vec<(i64, String)>,
+    /// What could not be looked at.
+    troubles: Vec<String>,
+}
+
 /// Look at the catalog and the head, at each of `stores`, of the publication
 /// the destination has the credit of, as far as `depth` says: one that is
-/// gone or damaged is told in the report (`lost_catalogs`), and a repair (with
-/// its `recorder`) takes the credit off, so that the versions are not sealed
-/// there and the destination is owed a new publication. What cannot be
-/// looked at is a trouble, and the credit stays.
-async fn check_published(
+/// gone or damaged is lost, and a repair (with its `recorder`) takes the
+/// credit off, so that the versions are not sealed there and the destination
+/// is owed a new publication. What cannot be looked at is a trouble, and the
+/// credit stays. Only a look is taken, so a destination that a repair
+/// refused is looked at too; what cannot be looked at there is told by its
+/// refusal.
+async fn check_published<'a>(
     catalog: &SqliteCatalog,
     recorder: Option<&Recorder>,
-    stores: &[Dest],
+    stores: impl Iterator<Item = &'a Dest>,
     depth: Depth,
-    report: &mut VerifyReport,
-) -> Result<()> {
+) -> Result<Published> {
     let head_len = u64::try_from(crate::engine::published::HEAD_LEN)?;
-    for credited in catalog.credited_publications()? {
-        let Some(dest) = stores.iter().find(|dest| dest.id == credited.dest_id) else {
+    let credited = catalog.credited_publications()?;
+    let mut found = Published {
+        lost: Vec::new(),
+        troubles: Vec::new(),
+    };
+    for dest in stores {
+        let Some(credited) = credited.iter().find(|credited| credited.dest_id == dest.id) else {
             continue;
         };
         let generation = Generation::new(credited.generation)?;
@@ -471,7 +546,7 @@ async fn check_published(
                 BlobCopy::Damaged => {
                     lost = lost.or(Some(format!("{what} {generation} is damaged")));
                 }
-                BlobCopy::Unread(err) => report.troubles.push(format!(
+                BlobCopy::Unread(err) => found.troubles.push(format!(
                     "{}: cannot look at the published {what} {generation}: {err:#}",
                     dest.name
                 )),
@@ -486,9 +561,37 @@ async fn check_published(
                 .call(move |records| records.withdraw_credit(dest_id, generation))
                 .await?;
         }
-        report.lost_catalogs.push(format!("{}: {lost}", dest.name));
+        found.lost.push((dest.id, format!("{}: {lost}", dest.name)));
     }
-    Ok(())
+    Ok(found)
+}
+
+/// What a check found lacking of the published catalogs at `stores`: the
+/// catalogs and heads that are `lost`, and the destinations that are owed
+/// the catalog as it is now (a publication there did not go through, or one
+/// that was lost was not replaced).
+fn unpublished(
+    catalog: &SqliteCatalog,
+    stores: &[Dest],
+    lost: Vec<(i64, String)>,
+) -> Result<Vec<String>> {
+    let ids: Vec<i64> = stores.iter().map(|dest| dest.id).collect();
+    let owed = catalog.owed_publication(&ids)?;
+    let mut lacking: Vec<String> = stores
+        .iter()
+        .filter(|dest| {
+            owed.contains(&dest.id) && !lost.iter().any(|(dest_id, _)| *dest_id == dest.id)
+        })
+        .map(|dest| {
+            format!(
+                "{}: the catalog as it is now is not published there",
+                dest.name
+            )
+        })
+        .collect();
+    lacking.extend(lost.into_iter().map(|(_, lost)| lost));
+    lacking.sort();
+    Ok(lacking)
 }
 
 /// What the object `key` at `store` is, against `digest`, as far as `depth`
@@ -513,14 +616,24 @@ async fn look_at(
 /// Publish what a repair changed at the admitted `stores`, and what one of
 /// them is owed of earlier work; what could not be published is a trouble,
 /// and so is what was left pending of an earlier publication (`resumed`) and
-/// could not be taken up, where this one did not take its place.
+/// could not be taken up, where this one did not take its place. A catalog
+/// that was `lost` at a destination is republished there if this
+/// publication reached it, and still lost otherwise.
 async fn publish_repair(
     publisher: &Publisher<'_>,
     stores: &[Dest],
     resumed: Troubles,
+    lost: Vec<(i64, String)>,
     report: &mut VerifyReport,
 ) -> Result<()> {
     let outcome = publish(publisher, &outlets(stores)).await?;
+    for (dest_id, lost) in lost {
+        if outcome.reached.contains(&dest_id) {
+            report.republished.push(lost);
+        } else {
+            report.lost_catalogs.push(lost);
+        }
+    }
     let outstanding = outcome.outstanding(resumed);
     report.troubles.extend(
         outstanding
@@ -614,7 +727,7 @@ async fn admit_stores(
     catalog: &SqliteCatalog,
     stores: Vec<Dest>,
     key: &CatalogKey,
-) -> Result<(Vec<Dest>, Vec<String>)> {
+) -> Result<(Vec<Dest>, Vec<(Dest, String)>)> {
     let destinations = catalog.destinations()?;
     let (mut admitted, mut refused) = (Vec::new(), Vec::new());
     for dest in stores {
@@ -627,7 +740,10 @@ async fn admit_stores(
                 seen: admission.seen,
                 ..dest
             }),
-            Err(err) => refused.push(format!("{err:#}; nothing there was checked or repaired")),
+            Err(err) => {
+                let why = format!("{err:#}; nothing there was checked or repaired");
+                refused.push((dest, why));
+            }
         }
     }
     Ok((admitted, refused))
@@ -2627,7 +2743,8 @@ mod tests {
         assert_eq!(sealed(&fx)?, vec![true, true], "a check records nothing");
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!(report.lost_catalogs.len(), 1);
+        assert_eq!(report.republished.len(), 1);
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
         assert_eq!(report.troubles, Vec::<String>::new());
         assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
         assert_eq!(generations_at(&fx, 1, "catalog")?, vec![2]);
@@ -2637,6 +2754,110 @@ mod tests {
         let report = deep_check(&fx).await?;
         assert_eq!(report.lost_catalogs, Vec::<String>::new());
         assert_eq!(report.troubles, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    /// A catalog that a repair could not publish again where the one there
+    /// was lost is still lacking: the repair says so, and so does every check
+    /// after it, until a publication reaches the destination.
+    #[tokio::test]
+    async fn a_catalog_that_could_not_be_published_again_is_still_lacking() -> Result<()> {
+        let fx = setup(2).await?;
+        let namespace = crate::engine::testing::namespace_dir(
+            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+        )?;
+        fs::remove_file(namespace.join("catalog/1"))?;
+        let catalogs = namespace.join("catalog");
+        if !deny_writes(&catalogs)? {
+            return Ok(());
+        }
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
+        let checked = verify(&fx.cfg, "t", None, None).await;
+        allow_writes(&catalogs)?;
+        let repaired = repaired?;
+        assert_eq!(repaired.republished, Vec::<String>::new());
+        assert_eq!(repaired.lost_catalogs.len(), 1);
+        assert!(
+            repaired
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains("cannot publish generation 2")),
+            "{:?}",
+            repaired.troubles
+        );
+        assert_eq!(acked(&fx)?, vec![2, 0]);
+        assert_eq!(sealed(&fx)?, vec![true, false]);
+        let checked = checked?;
+        assert_eq!(
+            checked.lost_catalogs.len(),
+            1,
+            "{:?}",
+            checked.lost_catalogs
+        );
+        assert!(
+            checked
+                .lost_catalogs
+                .iter()
+                .all(|lost| lost.contains("the catalog as it is now is not published there")),
+            "{:?}",
+            checked.lost_catalogs
+        );
+
+        // The publication that did not go through there is taken up.
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(acked(&fx)?, vec![2, 2]);
+        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        let checked = verify(&fx.cfg, "t", None, None).await?;
+        assert_eq!(checked.lost_catalogs, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    /// A destination whose head is gone, or damaged, is refused by a repair;
+    /// the catalog it published there is looked at all the same, and the
+    /// credit that rested on it is taken off: the versions are not sealed
+    /// there any more.
+    #[tokio::test]
+    async fn a_refused_destination_whose_head_is_lost_loses_its_seals() -> Result<()> {
+        for damage in [false, true] {
+            let fx = setup(2).await?;
+            let head = crate::engine::testing::namespace_dir(
+                fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+            )?
+            .join("heads/1");
+            if damage {
+                let mut bytes = fs::read(&head)?;
+                if let Some(byte) = bytes.first_mut() {
+                    *byte ^= 1;
+                }
+                fs::remove_file(&head)?;
+                fs::write(&head, bytes)?;
+            } else {
+                fs::remove_file(&head)?;
+            }
+            let report = verify_to(
+                &fx.cfg,
+                "t",
+                Some(fx.lock()?),
+                Some(fx.keys.clone()),
+                Depth::Bytes,
+                None,
+            )
+            .await?;
+            assert!(
+                report
+                    .troubles
+                    .iter()
+                    .any(|trouble| trouble.contains("nothing there was checked or repaired")),
+                "{:?}",
+                report.troubles
+            );
+            assert_eq!(report.lost_catalogs.len(), 1, "{:?}", report.lost_catalogs);
+            assert_eq!(acked(&fx)?, vec![1, 0]);
+            assert_eq!(sealed(&fx)?, vec![true, false]);
+        }
 
         Ok(())
     }

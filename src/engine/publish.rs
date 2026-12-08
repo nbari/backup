@@ -136,8 +136,9 @@ pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) ->
         };
         let opened = match &directory {
             Some(opened) => opened,
-            None => match publisher.directory() {
-                Ok(opened) => directory.insert(opened),
+            None => match publisher.directory(true) {
+                Ok(Some(opened)) => directory.insert(opened),
+                Ok(None) => continue,
                 Err(err) => {
                     troubles.extend(not_taken_up(&format!("{err:#}")));
                     continue;
@@ -147,11 +148,15 @@ pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) ->
         let catalog = match opened.kept(&publication, publisher.scratch).await {
             Kept::Found(catalog) => catalog,
             Kept::Lost => {
+                let directory = opened.clone();
                 publisher
                     .recorder
-                    .call(move |catalog| catalog.abandon_publication(generation))
+                    .call(move |catalog| {
+                        catalog.abandon_publication(generation)?;
+                        directory.remove(generation);
+                        Ok(())
+                    })
                     .await?;
-                opened.remove(generation).await;
                 continue;
             }
             Kept::Unread(err) => {
@@ -227,8 +232,9 @@ pub(crate) async fn publish(
     let Some(generation) = allocated else {
         return Ok(not_published("no generation of the catalog is left"));
     };
-    let directory = match publisher.directory() {
-        Ok(directory) => directory,
+    let directory = match publisher.directory(true) {
+        Ok(Some(directory)) => directory,
+        Ok(None) => return Ok(not_published("no publication directory")),
         Err(err) => return Ok(not_published(&format!("{err:#}"))),
     };
     let sealed = match publisher.seal(&directory, generation).await {
@@ -250,18 +256,20 @@ pub(crate) async fn publish(
         .map(|(outlet, bytes)| (outlet.dest_id, *blake3::hash(bytes).as_bytes()))
         .collect();
     let catalog = pending.catalog;
-    publisher
-        .recorder
-        .call(move |records| {
-            records.record_publication(generation, catalog, latest_version, &digests)
-        })
-        .await?;
     // On record before it is kept: a kept catalog is always one that is on
     // record. One that cannot be kept is published all the same; what is
     // left pending of it is given up by the next command.
-    if let Err(err) = directory.keep(generation, &sealed).await {
-        warn!("{err:#}");
-    }
+    let (keeping, kept) = (directory.clone(), sealed.clone());
+    publisher
+        .recorder
+        .call(move |records| {
+            records.record_publication(generation, catalog, latest_version, &digests)?;
+            if let Err(err) = keeping.keep(generation, &kept) {
+                warn!("{err:#}");
+            }
+            Ok(())
+        })
+        .await?;
 
     let mut outcome = Published::default();
     for (outlet, bytes) in heads {
@@ -275,8 +283,10 @@ pub(crate) async fn publish(
 }
 
 impl Publisher<'_> {
-    fn directory(&self) -> Result<PublicationDir> {
-        PublicationDir::open(self.config_dir, self.name)
+    /// The publication directory: made if it is not there when `make`, and
+    /// none when it is not there otherwise.
+    fn directory(&self, make: bool) -> Result<Option<PublicationDir>> {
+        PublicationDir::open(self.config_dir, self.name, make)
     }
 
     /// The head of `publication` at `outlet`, as it is stored.
@@ -292,25 +302,33 @@ impl Publisher<'_> {
     }
 
     /// Settle the publications that nothing waits for any more, and let go
-    /// of every kept catalog in `directory` (when it was opened) that is not
-    /// one of a pending publication: those settled now, and those that a
-    /// command stopped before it let them go.
+    /// of every kept catalog in the publication directory (`directory`, when
+    /// it was opened, or the one there is) that is not one of a pending
+    /// publication: those settled now, and those that a command stopped
+    /// before it let them go. A directory that cannot be used is left to a
+    /// later command.
     async fn settle(&self, directory: Option<&PublicationDir>) -> Result<()> {
-        self.recorder
-            .call(SqliteCatalog::settle_publications)
-            .await?;
-        let Some(directory) = directory else {
-            return Ok(());
+        let directory = match directory {
+            Some(directory) => Some(directory.clone()),
+            None => self.directory(false).unwrap_or_else(|err| {
+                warn!("{err:#}");
+                None
+            }),
         };
-        let pending: HashSet<u64> = self
-            .recorder
-            .call(SqliteCatalog::pending_publications)
-            .await?
-            .iter()
-            .map(|publication| publication.generation)
-            .collect();
-        directory.sweep(pending).await;
-        Ok(())
+        self.recorder
+            .call(move |catalog| {
+                catalog.settle_publications()?;
+                if let Some(directory) = directory {
+                    let pending: HashSet<u64> = catalog
+                        .pending_publications()?
+                        .iter()
+                        .map(|publication| publication.generation)
+                        .collect();
+                    directory.sweep(&pending);
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Seal the catalog as it is now as generation `generation`: a copy of it
@@ -411,24 +429,32 @@ struct PublicationDir {
 }
 
 impl PublicationDir {
-    /// The publication directory of the backup `name`, made if it is not
-    /// there: a directory of its own, not a link, that only this user has.
-    fn open(config_dir: &Path, name: &str) -> Result<Self> {
+    /// The publication directory of the backup `name`: a directory of its
+    /// own, not a link, that only this user has. It is made if it is not
+    /// there when `make`; otherwise there is none.
+    fn open(config_dir: &Path, name: &str, make: bool) -> Result<Option<Self>> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
         let path = publication_dir(config_dir, name);
-        match fs::DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => sync_directory(config_dir)?,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(anyhow!(
-                    "Cannot make the publication directory {}: {err}",
-                    escaped_path(&path)
-                ));
+        if make {
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => sync_directory(config_dir)?,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(anyhow!(
+                        "Cannot make the publication directory {}: {err}",
+                        escaped_path(&path)
+                    ));
+                }
             }
         }
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|err| anyhow!("Cannot look at {}: {err}", escaped_path(&path)))?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) if !make && err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(anyhow!("Cannot look at {}: {err}", escaped_path(&path)));
+            }
+        };
         if !metadata.is_dir()
             || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.permissions().mode() & 0o077 != 0
@@ -439,7 +465,7 @@ impl PublicationDir {
                 escaped_path(&path)
             ));
         }
-        Ok(Self { path })
+        Ok(Some(Self { path }))
     }
 
     fn file(&self, generation: u64) -> PathBuf {
@@ -447,33 +473,30 @@ impl PublicationDir {
     }
 
     /// Keep the sealed catalog `sealed` of the publication `generation`, on
-    /// disk with its name.
-    async fn keep(&self, generation: u64, sealed: &Spooled) -> Result<()> {
+    /// disk with its name. Like every change of the directory, it is made
+    /// under the backup's lock (through [`Recorder::call`]).
+    fn keep(&self, generation: u64, sealed: &Spooled) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let (directory, sealed) = (self.clone(), sealed.clone());
-        tokio::task::spawn_blocking(move || {
-            let path = directory.file(generation);
-            let kept = (|| -> io::Result<()> {
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&path)?;
-                sealed.write_to(&mut file)?;
-                file.flush()?;
-                file.sync_all()
-            })();
-            kept.map_err(|err| {
-                anyhow!(
-                    "Cannot keep the sealed catalog {}: {err}",
-                    escaped_path(&path)
-                )
-            })?;
-            sync_directory(&directory.path)
-        })
-        .await?
+        let path = self.file(generation);
+        let kept = (|| -> io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+            sealed.write_to(&mut file)?;
+            file.flush()?;
+            file.sync_all()
+        })();
+        kept.map_err(|err| {
+            anyhow!(
+                "Cannot keep the sealed catalog {}: {err}",
+                escaped_path(&path)
+            )
+        })?;
+        sync_directory(&self.path)
     }
 
     /// What is kept of `publication`.
@@ -529,34 +552,25 @@ impl PublicationDir {
     }
 
     /// Let the kept catalog of `generation` go, if it is there. What cannot
-    /// be removed is left to a later command.
-    async fn remove(&self, generation: u64) {
-        let directory = self.clone();
-        let removed = tokio::task::spawn_blocking(move || {
-            remove_file(&directory.file(generation))?;
-            sync_directory(&directory.path)
-        })
-        .await;
-        match removed {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!("{err:#}"),
-            Err(err) => warn!("{err:#}"),
+    /// be removed is left to a later command. Made under the backup's lock.
+    fn remove(&self, generation: u64) {
+        let removed = remove_file(&self.file(generation)).and_then(|()| sync_directory(&self.path));
+        if let Err(err) = removed {
+            warn!("{err:#}");
         }
     }
 
     /// Let go of every kept catalog that is not of a publication in
     /// `pending`. Anything else in the directory is left as it is. What
-    /// cannot be removed is left to a later command.
-    async fn sweep(&self, pending: HashSet<u64>) {
-        let directory = self.clone();
-        let swept = tokio::task::spawn_blocking(move || -> Result<()> {
+    /// cannot be removed is left to a later command. Made under the backup's
+    /// lock.
+    fn sweep(&self, pending: &HashSet<u64>) {
+        let swept = (|| -> Result<()> {
             let mut removed = false;
-            let entries = fs::read_dir(&directory.path)
-                .map_err(|err| anyhow!("Cannot list {}: {err}", escaped_path(&directory.path)))?;
-            for entry in entries {
-                let entry = entry.map_err(|err| {
-                    anyhow!("Cannot list {}: {err}", escaped_path(&directory.path))
-                })?;
+            let cannot_list =
+                |err: io::Error| anyhow!("Cannot list {}: {err}", escaped_path(&self.path));
+            for entry in fs::read_dir(&self.path).map_err(cannot_list)? {
+                let entry = entry.map_err(cannot_list)?;
                 let Some(generation) = entry
                     .file_name()
                     .to_str()
@@ -565,22 +579,19 @@ impl PublicationDir {
                 else {
                     continue;
                 };
-                if pending.contains(&generation) || entry.path() != directory.file(generation) {
+                if pending.contains(&generation) || entry.path() != self.file(generation) {
                     continue;
                 }
                 remove_file(&entry.path())?;
                 removed = true;
             }
             if removed {
-                sync_directory(&directory.path)?;
+                sync_directory(&self.path)?;
             }
             Ok(())
-        })
-        .await;
-        match swept {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!("{err:#}"),
-            Err(err) => warn!("{err:#}"),
+        })();
+        if let Err(err) = swept {
+            warn!("{err:#}");
         }
     }
 }
