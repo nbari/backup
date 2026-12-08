@@ -203,11 +203,7 @@ pub(crate) async fn reconcile(
         };
         let id = BlobId::new(&intent.hash)?;
         let found = if intent.conflict {
-            match place.store.head(&ObjectKey::Blob(id.clone())).await {
-                Ok(None) => Some(IntentFound::Absent),
-                // Still there, or not known: it stays a conflict.
-                Ok(Some(_)) | Err(_) => None,
-            }
+            look_again(recorder, place, &id, scratch).await?
         } else {
             match read_blob(place.store, &id, intent.digest, scratch).await? {
                 BlobCopy::Blob(blob) => {
@@ -218,7 +214,10 @@ pub(crate) async fn reconcile(
                     }
                     None
                 }
-                BlobCopy::Damaged => Some(IntentFound::Foreign),
+                BlobCopy::Damaged => {
+                    troubles.push((place.dest_id, left_as_it_is(&id, place)));
+                    Some(IntentFound::Foreign)
+                }
                 BlobCopy::Gone => Some(IntentFound::Absent),
                 BlobCopy::Unread(err) => {
                     troubles.push((
@@ -239,6 +238,47 @@ pub(crate) async fn reconcile(
         }
     }
     Ok(troubles)
+}
+
+/// Look again at the object of a conflict at `place`: it is given up (as if
+/// nothing were there) when the object is gone, or when it is the blob of the
+/// content that is on record now (a destination added again, a key that came
+/// back): the next write of that blob takes it where it is. Anything else, or
+/// what cannot be told, stays a conflict.
+async fn look_again(
+    recorder: &Recorder,
+    place: &Place<'_>,
+    id: &BlobId,
+    scratch: &Scratch,
+) -> Result<Option<IntentFound>> {
+    let Ok(meta) = place.store.head(&ObjectKey::Blob(id.clone())).await else {
+        return Ok(None);
+    };
+    let Some(meta) = meta else {
+        return Ok(Some(IntentFound::Absent));
+    };
+    let hash = id.to_string();
+    let active = recorder
+        .call(move |catalog| catalog.blob_digest(&hash))
+        .await?;
+    let Some(active) = active.filter(|active| active.len == meta.size) else {
+        return Ok(None);
+    };
+    Ok(match read_blob(place.store, id, active, scratch).await? {
+        BlobCopy::Blob(_) => Some(IntentFound::Absent),
+        BlobCopy::Damaged | BlobCopy::Gone | BlobCopy::Unread(_) => None,
+    })
+}
+
+/// Why the blob of `id` is not written at `place`: another object is at its
+/// name.
+fn left_as_it_is(id: &BlobId, place: &Place<'_>) -> String {
+    format!(
+        "another object is at the name of {id} at {}, and is left as it is (it is not the \
+         blob on record: damaged, or not one this backup stored). Move it away for {id} to be \
+         stored there",
+        place.name
+    )
 }
 
 /// The blob of `intent` is at `place`, whole: put it on disk again (taken
@@ -270,7 +310,7 @@ async fn confirm(
             recorder
                 .call(move |catalog| catalog.resolve_intent(&intent, IntentFound::Foreign))
                 .await?;
-            Ok(None)
+            Ok(Some(left_as_it_is(id, place)))
         }
         Err(err) => Ok(Some(format!(
             "cannot put on disk the blob of {id} that a write left at {}: {err:#}",

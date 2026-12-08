@@ -1085,7 +1085,8 @@ impl Supplier {
             copies: Vec::new(),
             skipped: Vec::new(),
         };
-        let hash = supplied.hash.as_str();
+        let hash = supplied.hash.clone();
+        let hash = hash.as_str();
 
         // Nothing is read or sealed for destinations that are out of the run.
         let to: Vec<usize> = to
@@ -1110,25 +1111,26 @@ impl Supplier {
                     return Ok(supplied);
                 }
             },
-            Supply::Seal | Supply::Reseal => {
-                let (sealed, skipped) = self.seal_source(hash, &paths).await?;
-                supplied.skipped = skipped;
-                let Some(sealed) = sealed else {
-                    return Ok(supplied);
-                };
-                let key = FreshKey {
-                    wrapped: sealed.key.wrapped,
-                    eph: sealed.key.ephemeral_public_key,
-                    digest: sealed.blob.digest(),
-                };
-                if let Err(reason) = propose(&self.recorder, hash, key).await? {
+            // A blob on record that no copy is counted of may be where it was
+            // left (a destination added again, a write that was not
+            // recorded): sealing the content again would part it from its key.
+            Supply::Reseal => match self.find_in_place(&id, &to).await? {
+                Ok(Some(blob)) => blob,
+                Ok(None) => match self.seal_and_propose(&mut supplied, &paths, &to).await? {
+                    Some(blob) => blob,
+                    None => return Ok(supplied),
+                },
+                Err(reason) => {
                     for index in to {
                         note_incomplete(&self.failures, index, &reason);
                     }
                     return Ok(supplied);
                 }
-                sealed.blob
-            }
+            },
+            Supply::Seal => match self.seal_and_propose(&mut supplied, &paths, &to).await? {
+                Some(blob) => blob,
+                None => return Ok(supplied),
+            },
         };
 
         for index in to {
@@ -1159,6 +1161,68 @@ impl Supplier {
         }
 
         Ok(supplied)
+    }
+
+    /// Seal the content of `supplied` from the first of `paths` that has it,
+    /// and propose its key: the blob, or `None` when there is nothing to store
+    /// (no source has the content, or the key on record is still needed, which
+    /// is noted for the destinations in `to`).
+    async fn seal_and_propose(
+        &self,
+        supplied: &mut Supplied,
+        paths: &[PathBuf],
+        to: &[usize],
+    ) -> Result<Option<Spooled>> {
+        let (sealed, skipped) = self.seal_source(&supplied.hash, paths).await?;
+        supplied.skipped = skipped;
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let key = FreshKey {
+            wrapped: sealed.key.wrapped,
+            eph: sealed.key.ephemeral_public_key,
+            digest: sealed.blob.digest(),
+        };
+        if let Err(reason) = propose(&self.recorder, &supplied.hash, key).await? {
+            for index in to {
+                note_incomplete(&self.failures, *index, &reason);
+            }
+            return Ok(None);
+        }
+        Ok(Some(sealed.blob))
+    }
+
+    /// Look, at the destinations in `to`, for the blob on record of `id`,
+    /// which no copy is counted of: found whole at one, it is the blob to
+    /// store (taken where it is, and written where it is not). `Ok(None)` when
+    /// none has it, or nothing is on record to tell it by; `Err(reason)` when
+    /// one of them cannot be read, since what is there may be the blob.
+    async fn find_in_place(
+        &self,
+        id: &BlobId,
+        to: &[usize],
+    ) -> Result<std::result::Result<Option<Spooled>, String>> {
+        let Some(digest) = self.digest_of(id).await? else {
+            return Ok(Ok(None));
+        };
+        let mut unread = None;
+        for index in to {
+            let target = target_at(&self.targets, *index)?;
+            match read_blob(&target.store, id, digest, &self.sealing.scratch).await? {
+                BlobCopy::Blob(blob) => return Ok(Ok(Some(blob))),
+                BlobCopy::Damaged | BlobCopy::Gone => {}
+                BlobCopy::Unread(err) => {
+                    unread.get_or_insert_with(|| {
+                        format!(
+                            "cannot read what is at the name of {id} at {}: {err:#}. It may \
+                             be the blob on record, so {id} is not sealed again",
+                            target.name
+                        )
+                    });
+                }
+            }
+        }
+        Ok(unread.map_or(Ok(None), Err))
     }
 
     /// Read the blob from the first of the destinations holding it that still

@@ -934,6 +934,7 @@ fn confirm(
         Err(_) if !regular_file_at(directory, name, &object)? => return Err(Taken.into()),
         Err(err) => return Err(anyhow!("cannot read {}: {err}", object.display())),
     };
+    let opened = rustix::fs::fstat(&fd)?;
     let file = std::fs::File::from(fd);
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() != blob.digest().len {
@@ -952,7 +953,18 @@ fn confirm(
     }
     file.sync_all()
         .map_err(|err| anyhow!("cannot sync {}: {err}", object.display()))?;
-    sync_directory_fd(directory, path, durability).map(|_| ())
+    sync_directory_fd(directory, path, durability)?;
+    // What was compared and synced is what has the name, still: an object
+    // put in its place meanwhile is not taken for it (nor said to be another
+    // one, which it was not seen to be).
+    match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(named) if (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino) => Ok(()),
+        Ok(_) | Err(Errno::NOENT) => Err(anyhow!(
+            "{} was replaced while it was compared",
+            object.display()
+        )),
+        Err(err) => Err(anyhow!("cannot look at {}: {err}", object.display())),
+    }
 }
 
 /// Compares what is written to it with what `file` holds from where it is on.

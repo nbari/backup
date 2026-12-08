@@ -1964,7 +1964,8 @@ mod tests {
             let [conflict] = <[WriteIntent; 1]>::try_from(fx.catalog()?.write_intents(&[first])?)
                 .map_err(|_| anyhow!("not one conflict at the first"))?;
             assert!(conflict.conflict);
-            assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
+            // Found by the reconciliation, and again by the repair of the content.
+            assert!(left_as_it_is(&report, 2), "{:?}", report.troubles);
             assert_eq!(report.repaired_by_reseal, 1);
             assert_eq!(fx.held()?, vec![false, true]);
 
@@ -1975,6 +1976,102 @@ mod tests {
             assert_eq!(fx.catalog()?.write_intents(&dests)?, Vec::new());
             assert_eq!(fx.held()?, vec![true, true]);
             assert_eq!(deep_check(&fx).await?.missing, 0);
+        }
+
+        Ok(())
+    }
+
+    /// Every destination of the backup in `fx` is removed and added again, the
+    /// first with the blobs it had, the others emptied: nothing is counted
+    /// anywhere.
+    async fn add_every_destination_again(fx: &Fixture, id: &str) -> Result<()> {
+        let dests: Vec<&Path> = fx.dests.iter().map(PathBuf::as_path).collect();
+        for index in 1..dests.len() {
+            fx.store(index)?.remove(id).await?;
+        }
+        crate::engine::testing::set_destinations(&fx.cfg, "t", &[])?;
+        crate::engine::testing::set_destinations(&fx.cfg, "t", &dests)?;
+        assert_eq!(fx.held()?, vec![false; dests.len()]);
+        Ok(())
+    }
+
+    /// A destination added again with the blob on record still there is not
+    /// sealed for again, by a run or a repair: the blob is taken where it is,
+    /// under the key on record, and copied from there to a destination that
+    /// lacks it. Sealing the content again would part the blob from its key.
+    #[tokio::test]
+    async fn a_destination_added_again_keeps_its_blobs() -> Result<()> {
+        for by_run in [true, false] {
+            let fx = setup(2).await?;
+            let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+            let key = fx.catalog()?.wrapped_content_key(&id)?;
+            let blob = fx.store(0)?.get(&id).await?;
+            add_every_destination_again(&fx, &id).await?;
+
+            if by_run {
+                run_again(&fx).await?;
+            } else {
+                let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+                assert_eq!(report.troubles, Vec::<String>::new());
+                assert_eq!(report.repaired_by_reseal, 0);
+            }
+            assert_eq!(
+                fx.catalog()?.wrapped_content_key(&id)?,
+                key,
+                "by run: {by_run}"
+            );
+            assert_eq!(fx.store(0)?.get(&id).await?, blob);
+            assert_eq!(fx.store(1)?.get(&id).await?, blob);
+            assert_eq!(fx.held()?, vec![true, true], "by run: {by_run}");
+            assert_eq!(deep_check(&fx).await?.missing, 0);
+        }
+
+        Ok(())
+    }
+
+    /// A conflict on record whose object is the blob on record now (here, a
+    /// proposal whose write found the old blob in place) is given up when it
+    /// is looked at again: the blob is taken where it is, under its key.
+    #[tokio::test]
+    async fn a_conflict_with_the_blob_on_record_is_given_up() -> Result<()> {
+        for by_run in [true, false] {
+            let fx = setup(1).await?;
+            let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+            let key = fx.catalog()?.wrapped_content_key(&id)?;
+            add_every_destination_again(&fx, &id).await?;
+            let catalog = fx.catalog()?;
+            let first = catalog
+                .destinations()?
+                .first()
+                .map(|destination| destination.id)
+                .ok_or_else(|| anyhow!("no destination"))?;
+            let other = seal_content(b"hello world", &catalog.public_key()?, &id)?;
+            let digest = BlobDigest::of(&other.blob);
+            catalog.propose(
+                &id,
+                &SealedKey {
+                    wrapped: &other.wrapped_key,
+                    eph: &other.ephemeral_public_key,
+                    digest,
+                },
+            )?;
+            catalog.intend_write(&id, first, digest)?;
+            let [intent] = <[WriteIntent; 1]>::try_from(catalog.write_intents(&[first])?)
+                .map_err(|_| anyhow!("not one write"))?;
+            catalog.resolve_intent(&intent, crate::db::sqlite::IntentFound::Foreign)?;
+
+            if by_run {
+                run_again(&fx).await?;
+            } else {
+                verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+            }
+            assert_eq!(fx.catalog()?.write_intents(&[first])?, Vec::new());
+            assert_eq!(
+                fx.catalog()?.wrapped_content_key(&id)?,
+                key,
+                "by run: {by_run}"
+            );
+            assert_eq!(fx.held()?, vec![true], "by run: {by_run}");
         }
 
         Ok(())

@@ -39,7 +39,8 @@ use x25519_dalek::PublicKey;
 /// blobs, without the catalog that opens them. Format 8 (never released) had
 /// no bound on a generation and let credit go above the floor, and format 9
 /// (never released either) could hold a backup that `new` had not finished.
-/// Format 10 (never released) had no attempt number for an intended write.
+/// Format 10 (never released) had no attempt number for an intended write,
+/// nor an index of file names by content.
 pub(crate) const CATALOG_FORMAT: i64 = 11;
 
 /// The highest generation a catalog allocates. A threshold one above it
@@ -1672,7 +1673,12 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             WHERE last_version IS NULL;
 
         CREATE INDEX idx_filenames_path_history
-            ON FileNames(path_id, name, first_version, last_version);",
+            ON FileNames(path_id, name, first_version, last_version);
+
+        -- Whether a content is in any version, asked when its first blob is
+        -- recorded.
+        CREATE INDEX idx_filenames_file
+            ON FileNames(file_id);",
     )?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;

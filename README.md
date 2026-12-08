@@ -303,8 +303,9 @@ backup verify mybackup --deep
 `verify` **exits with status 1 when a copy is missing or damaged**, also with
 `-q`, so a scheduled check can be relied on to say so. `verify --repair` exits with status
 1 only for what it could not put right: content that is gone from every
-destination and from the source, or a destination that could not be read or
-written.
+destination and from the source, a destination that could not be read or
+written, or a destination where another file is at the name of a blob (it is
+left as it is; move it away for the blob to be stored there).
 
 A destination holds a blob when the catalog records the copy **and** the file is
 in place as a regular file of the recorded size (a directory, a pipe or a
@@ -313,8 +314,11 @@ record (left by a run that was stopped between writing it and recording it, or
 by a destination that was removed and added again) does not count for a check
 or a run. A repair looks at it when it has no recorded copy to work from: if
 its bytes are those of the blob on record, it is the copy the repair works from.
-It is written again where it is, like every copy, and counts from then on (a
-file that was only found is not known to be safely on disk).
+It is put on disk again where it is (compared, and synced with its directory),
+and counts from then on (a file that was only found is not known to be safely
+on disk). A run does the same for content that no destination has a counted
+copy of, before it seals the content again: a destination that was removed
+and added again keeps the blobs it had.
 
 Every destination is expected to hold the blobs of the versions, old ones
 included. A blob that an interrupted run stored for a file that no version has
@@ -324,8 +328,9 @@ same, because the next run that finds the file goes by that record: if the copy
 is gone or damaged, `verify` says so and `--repair` drops the record, so that
 run stores the content again.
 
-Repair missing and damaged blobs with `--repair` (with `--deep` to find the
-damaged ones by their bytes first):
+Repair missing blobs with `--repair` (with `--deep` to find the damaged ones by
+their bytes first; a damaged file is reported and left where it is, and the
+blob is stored there once it is moved away):
 
 ```bash
 backup verify mybackup --repair
@@ -336,9 +341,11 @@ For each blob that a destination lacks, repair restores it the cheapest safe way
 - **copy from a healthy destination** when another destination still has the blob
   (the content key is unchanged, so all copies stay byte-identical). The copy
   is read and compared with the catalog before it is written anywhere, with or
-  without `--deep`: a damaged copy is never passed on. It stops counting and
-  is written again like one that is gone. `run` checks a copy the same way
-  before it brings it to a destination that was added.
+  without `--deep`: a damaged copy is never passed on. It stops counting, and
+  it is not written over: the damaged file is left where it is, and reported,
+  until it is moved away; then the blob is written there like one that is
+  gone. `run` checks a copy the same way before it brings it to a destination
+  that was added.
 - **work from a copy that has no record** when no recorded copy is good and a
   destination has the blob all the same, with the bytes on record. Something of
   the blob's size there that cannot be read is reported, and the blob is not
@@ -379,7 +386,9 @@ exits with status 1. Run it again once the destination can be read and written.
 that its bytes are intact: only `verify --deep` reads every blob. A repair
 without `--deep` reads only the copies it tries to work from, so it never
 passes a damaged copy on, but a copy with other bytes of the same size goes
-unnoticed where the repair never reads it. After `verify --deep` found damage, repair with `--repair --deep`.
+unnoticed where the repair never reads it. After `verify --deep` found damage,
+repair with `--repair --deep`, move the damaged files it reports away, and
+repair again.
 
 Show configured backups:
 

@@ -84,8 +84,11 @@ the credit of a catalog that has the version and the keys as they are now
 (`acked_gen >= max(needs_gen, rekey_gen)`): it can be recovered from there
 alone. A lost copy takes the versions that need it off what the destination
 holds, and a replaced key (`rekey_gen`) every seal, in the transaction that
-records it. Only `verify --repair` reconciles the
-records with the destinations. The catalog records, with the key of a blob, the
+records it. Only `verify --repair` reconciles the records of counted copies with
+the destinations (it records a copy that is gone or damaged as lost); `run` and
+a repair both reconcile the writes on record (`WriteIntents`) before they write,
+and `run` takes the blob on record where it finds it in place before it seals a
+content again. The catalog records, with the key of a blob, the
 digest of the sealed blob (`BlobDigest`: length and plain BLAKE3, `blob_len` and
 `blob_hash` in `Files`). A copy is passed on (`run` backfill, repair) only after
 its bytes are compared with that digest; `verify` compares the size, `verify

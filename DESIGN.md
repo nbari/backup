@@ -557,7 +557,12 @@ never written over: what is at its name and is not the blob on record (damaged,
 another catalog's, anything) is left as it is and reported, and the
 destination lacks the blob until it is moved away. The digest recorded with
 the key (`blob_len`, `blob_hash`) is how a blob found in place is told to be the
-one the catalog's key opens. A stopped run also
+one the catalog's key opens. For the same reason a run that finds no copy of a
+content counted anywhere (a destination added again) looks for the blob on
+record at the destinations before it seals the content again, and takes it
+where it is; and a conflict whose object turns out to be the blob on record (a
+key that came back with its disk) is given up, so that the blob is taken. A
+stopped run also
 leaves the content it stored on record without a version that has it; if the
 file is gone by the next run, that content stays, unused, until `prune` (#44).
 `verify` owes it to no destination (it is neither missing where it is lacking
@@ -610,8 +615,10 @@ on record before the blob is put, and it counts only by the commit that
 records it. The store syncs a blob's file before the rename
 that puts it in place, and then the directory it is in, and once the name of
 each directory that leads to it from the root (and of what had to be made above
-the root): a copy is recorded only after `put` returns, so a record does not
-outlast its blob in a power failure. A filesystem that has no sync for a
+the root): a copy is recorded only after the store returns, so a record does
+not outlast its blob in a power failure. A blob found in place is taken only
+after its bytes are compared and it and its directory are synced, and only if
+the name still leads to the file that was compared. A filesystem that has no sync for a
 directory is taken at its word. `verified` means found in place with the recorded size; `verify --deep`
 reads every recorded copy and compares its bytes with the digest. A filesystem destination is its absolute path; nothing
 ties the record to the disk mounted there (a store identifier would). `run` backfills the current snapshot only; a file that only
@@ -685,9 +692,9 @@ A faithful restore needs more than bytes:
   `.wkey` of a backup can tag catalogs for it (it can already add anything a run
   adds), but cannot decrypt any content.
 - **Append-only / immutability (ransomware defense).** The data model is
-  append-only *by intent* (content-addressed blobs are added; today a retry
-  or a repair can still write a blob again over one that is not on record or is
-  damaged, §6.7, until destinations are write-once, #39). Enforce it at the storage layer so a *compromised*
+  append-only *by intent* (content-addressed blobs are added; a run or a
+  repair creates a blob only where nothing is at its name, and never writes
+  over an object there, §6.7). Enforce it at the storage layer so a *compromised*
   client can't erase history, not just a well-behaved one: the routine backup
   credential is **write-but-not-delete** (e.g. S3 `PutObject` allowed,
   `DeleteObject` denied), ideally with **Object Lock (WORM) + versioning** so
