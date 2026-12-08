@@ -2,8 +2,8 @@ use crate::{
     db::sqlite::SqliteCatalog,
     engine::{destination, lock::CatalogLock, wkey},
     storage::{
-        DestinationKind, Namespace,
-        local::{Existing, existing_part, make_directories_in},
+        DestinationKind, Namespace, Store,
+        local::{Existing, LocalStore, existing_part},
     },
     utils::{crypto::backup_keys, format::escaped_path},
 };
@@ -120,8 +120,10 @@ impl Place {
 /// at) is refused too.
 ///
 /// What is missing is made relative to the directory that was looked at (see
-/// [`make_directories_in`]), so a path that is changed meanwhile does not lead
-/// it elsewhere.
+/// [`LocalStore::made_at`]), so a path that is changed meanwhile does not lead
+/// it elsewhere. Gives the store of each destination that was made, held to
+/// the directories that were made: enrollment writes the marker in them, not
+/// wherever the path leads by then.
 ///
 /// # Errors
 /// Returns an error naming the first destination that is in the way of
@@ -130,14 +132,14 @@ pub(crate) fn make_destination_directories<'a>(
     destinations: impl IntoIterator<Item = &'a String>,
     configured: &[String],
     namespace: &Namespace,
-) -> Result<()> {
+) -> Result<Vec<(String, Store)>> {
     let local =
         |target: &&String| DestinationKind::of_target(target) == DestinationKind::Filesystem;
     let added: Vec<&String> = destinations.into_iter().filter(local).collect();
     // Nothing is made: nothing has to be told apart (and a configured disk
     // that cannot be looked at can still be removed).
     if added.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut seen: Vec<(Place, &String)> = Vec::new();
     for target in configured.iter().filter(local) {
@@ -167,11 +169,13 @@ pub(crate) fn make_destination_directories<'a>(
         to_make.push((target, existing));
     }
 
+    let mut made = Vec::new();
     for (target, existing) in to_make {
-        make_directories_in(existing, &[name])
+        let store = LocalStore::made_at(target.as_str(), namespace, existing)
             .map_err(|err| anyhow!("Cannot make the destination directory {target}: {err:#}"))?;
+        made.push((target.clone(), Store::Local(store)));
     }
-    Ok(())
+    Ok(made)
 }
 
 /// Create a backup definition and initialize its metadata catalog.
@@ -230,19 +234,27 @@ pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
     }
 }
 
-/// Make the catalog and the key cache of a new backup; the recovery phrase.
+/// Make the destinations, the key cache and the catalog of a new backup; the
+/// recovery phrase.
+///
+/// The catalog is made last, with its whole definition in one transaction: a
+/// `new` that is stopped before leaves no catalog that a `run` could take for
+/// a backup (markers at destinations, under a namespace whose phrase was
+/// never given, and maybe a key cache, which the next `new` names), and one
+/// that is stopped after leaves the backup whole.
 fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
-    let catalog = SqliteCatalog::initialize(db_path)?;
-
     let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
     let keys = backup_keys(&mnemonic)?;
 
     debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
 
+    let namespace = Namespace::of(&keys.public_key);
+    let made = make_destination_directories(&request.destinations, &[], &namespace)?;
+    let idents = destination::enroll(made, &keys.catalog_key, &[])?;
+
     // The catalog keeps the public key only. The naming key and the catalog
     // key are cached in {name}.wkey so cron runs stay unattended; the phrase
     // gives them again.
-    catalog.save_public_key(&keys.public_key)?;
     wkey::write_keys(
         &request.config_dir,
         &request.name,
@@ -252,13 +264,13 @@ fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
     )?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);
-    catalog.save_directories(&backup_dirs)?;
-    catalog.save_files(&request.files)?;
-    let namespace = Namespace::of(&keys.public_key);
-    make_destination_directories(&request.destinations, &[], &namespace)?;
-    let targets: Vec<&String> = request.destinations.iter().collect();
-    let idents = destination::enroll(&targets, &namespace, &keys.catalog_key, &[])?;
-    catalog.save_destinations(&request.destinations, &idents)?;
+    SqliteCatalog::initialize(db_path)?.save_definition(
+        &keys.public_key,
+        &backup_dirs,
+        &request.files,
+        &request.destinations,
+        &idents,
+    )?;
 
     Ok(mnemonic.to_string())
 }

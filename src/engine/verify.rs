@@ -1364,39 +1364,45 @@ mod tests {
     /// not write the damaged bytes over it. It works from the good copy, since
     /// its bytes are those on record: the damaged one is written again from
     /// it, and so is the good one where it is, which is what puts it on record.
-    /// A blob that was a link to a file elsewhere is a file of its own then.
     #[tokio::test]
     async fn a_good_copy_without_a_record_is_the_one_to_work_from() -> Result<()> {
-        for linked in [false, true] {
-            let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
-            let key = fx.catalog()?.wrapped_content_key(&id)?;
-            let unrecorded = blob_path(&fx, 1, &id)?;
-            let elsewhere = fx.cfg.join("elsewhere");
-            if linked {
-                fs::rename(&unrecorded, &elsewhere)?;
-                std::os::unix::fs::symlink(&elsewhere, &unrecorded)?;
-            }
+        let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
+        let key = fx.catalog()?.wrapped_content_key(&id)?;
 
-            let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
-            assert_eq!(report.unrecoverable, Vec::<String>::new());
-            assert_eq!(report.troubles, Vec::<String>::new());
-            assert_eq!((report.missing, report.damaged), (2, 1));
-            assert_eq!(report.from_unrecorded, 1);
-            assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (2, 0));
-            assert_eq!(fx.store(1)?.get(&id).await?, good);
-            assert_eq!(fx.store(0)?.get(&id).await?, good);
-            assert!(fs::symlink_metadata(&unrecorded)?.is_file());
-            assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
-            let uploaded = state("uploaded", true, false);
-            assert_eq!(fx.copies(&id)?, vec![uploaded.clone(), uploaded]);
-            assert_eq!(fx.held()?, vec![true, true]);
-            assert_eq!(deep_check(&fx).await?.missing, 0);
-            if linked {
-                // What the link led to is not written to.
-                assert_eq!(fs::read(&elsewhere)?, good);
-            }
-        }
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!((report.missing, report.damaged), (2, 1));
+        assert_eq!(report.from_unrecorded, 1);
+        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (2, 0));
+        assert_eq!(fx.store(1)?.get(&id).await?, good);
+        assert_eq!(fx.store(0)?.get(&id).await?, good);
+        assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
+        let uploaded = state("uploaded", true, false);
+        assert_eq!(fx.copies(&id)?, vec![uploaded.clone(), uploaded]);
+        assert_eq!(fx.held()?, vec![true, true]);
+        assert_eq!(deep_check(&fx).await?.missing, 0);
+
+        Ok(())
+    }
+
+    /// A blob that is a link, here to a good copy elsewhere, is not a copy: it
+    /// may lead to another disk. A repair does not work from it, and leaves
+    /// what it leads to as it is.
+    #[tokio::test]
+    async fn a_blob_that_is_a_link_is_not_worked_from() -> Result<()> {
+        let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
+        let unrecorded = blob_path(&fx, 1, &id)?;
+        let elsewhere = fx.cfg.join("elsewhere");
+        fs::rename(&unrecorded, &elsewhere)?;
+        std::os::unix::fs::symlink(&elsewhere, &unrecorded)?;
+
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+
+        assert_eq!(report.unrecoverable, vec![id.clone()]);
+        assert_eq!(report.from_unrecorded, 0);
+        assert_eq!(fs::read(&elsewhere)?, good);
 
         Ok(())
     }

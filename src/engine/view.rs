@@ -533,6 +533,7 @@ mod tests {
                     scanned("/srv/b/z.txt", "h3"),
                 ],
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;
@@ -562,6 +563,7 @@ mod tests {
                 version,
                 scanned_files: &[scanned("/srv/a/x.txt", "h1")],
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;
@@ -590,6 +592,7 @@ mod tests {
                 version: v1,
                 scanned_files: &[scanned("/srv/a/x.txt", "h1")],
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;
@@ -608,6 +611,7 @@ mod tests {
                 version: v2,
                 scanned_files: &[],
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;
@@ -636,6 +640,7 @@ mod tests {
                 version: v1,
                 scanned_files: &[scanned("/srv/a/x.txt", "h1")],
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;

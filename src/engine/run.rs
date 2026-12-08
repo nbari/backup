@@ -529,6 +529,14 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     let failures = Failures::default();
     let mut targets = usable_targets(&destinations, &namespace, lock);
     admit_targets(catalog, &destinations, &mut targets, catalog_key, &failures).await;
+    // Taken now: a destination that fails later in the run was admitted, and
+    // what is recorded of it is what was stored there.
+    let admitted: Vec<i64> = targets
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !has_failed(&failures, *index))
+        .map(|(_, target)| target.id)
+        .collect();
     let targets = Arc::new(targets);
 
     // Upload phase; metadata-only if no destination can be written to.
@@ -565,6 +573,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         let lock = lock.clone();
         let storable = upload.storable;
         tokio::task::spawn_blocking(move || {
+            let admitted = admitted;
             // The transaction goes through on this thread even when the run is no
             // longer there to wait for it.
             let _lock = lock;
@@ -579,6 +588,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
                     version,
                     scanned_files: &storable,
                     close_missing_files: close_missing,
+                    admitted: Some(&admitted),
                 },
                 progress_callback.as_deref(),
             )
@@ -2470,6 +2480,7 @@ mod tests {
                 version,
                 scanned_files: &scanned_files,
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )
@@ -3805,6 +3816,47 @@ mod tests {
         Ok(())
     }
 
+    /// A destination that is not admitted comes to hold nothing more by a
+    /// run, whatever its records say: they may be of a disk that was rolled
+    /// back or replaced. Here its copies are on record but the version is not
+    /// held there (a repair stopped before it got to that), and its marker is
+    /// gone: the other destination is supplied and holds the version, and
+    /// this one holds nothing until it is admitted again.
+    #[tokio::test]
+    async fn a_destination_that_is_refused_holds_nothing_more() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let other = backup.tmp.path().join("other");
+        backup.set_destinations(&[&backup.dest, &other])?;
+        let first = backup.run().await?;
+        assert_eq!(backup.held(first.version)?, vec![true, true]);
+
+        rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
+            "DELETE FROM HeldVersions
+             WHERE dest_id = (SELECT dest_id FROM Destinations WHERE target = ?1)",
+            [backup.dest.to_string_lossy()],
+        )?;
+        let marker = crate::engine::testing::namespace_dir(&backup.dest)?.join("destination");
+        let kept = backup.tmp.path().join("marker");
+        fs::rename(&marker, &kept)?;
+
+        let second = backup.run().await?;
+        let [refused, healthy] = second.destinations.as_slice() else {
+            return Err(anyhow!("expected two destinations"));
+        };
+        assert!(matches!(refused.outcome, DestinationOutcome::Failed(_)));
+        assert_eq!(healthy.outcome, DestinationOutcome::Supplied);
+        assert_eq!(backup.held(first.version)?, vec![false, true]);
+        assert_eq!(backup.held(second.version)?, vec![false, true]);
+
+        // Admitted again, it holds what its records say it does.
+        fs::rename(&kept, &marker)?;
+        let third = backup.run().await?;
+        assert_eq!(backup.held(first.version)?, vec![true, true]);
+        assert_eq!(backup.held(third.version)?, vec![true, true]);
+
+        Ok(())
+    }
+
     /// A destination that cannot be written to does not stop the run: the other
     /// one is supplied and holds the version, the failed one is reported and does
     /// not. Once it works again, the next run brings it up to date.
@@ -4979,6 +5031,7 @@ mod tests {
                     hash: "hash-a".to_string(),
                 }],
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;

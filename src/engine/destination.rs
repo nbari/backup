@@ -16,22 +16,24 @@
 //! mounted), its marker is this backup's and names the identity on record, and
 //! the heads there do not go below what this catalog knows of them (the fence:
 //! a destination that was rolled back, or that another host published to, is
-//! not taken for the one on record). The store is then held to the namespace
-//! that was admitted ([`Store::pinned`]): the command does all its work there.
+//! not taken for the one on record). A head above the floor that is taken
+//! raises the floor. The store is then held to the namespace that was
+//! admitted ([`Store::pinned`]): the command does all its work there.
 
 use crate::{
     db::sqlite::{Destination, GENERATION_MAX, Idents, SqliteCatalog},
     engine::published::{HEAD_LEN, Head, MARKER_LEN, marker, read_marker},
-    storage::{BlobStore, DestinationKind, Namespace, Numbered, ObjectKey, Store, spool::Spooled},
+    storage::{BlobStore, Numbered, ObjectKey, Store, spool::Spooled},
     utils::tag::CatalogKey,
 };
 use anyhow::{Result, anyhow};
 use rand::Rng;
 
-/// Enroll the local destinations among `targets`, whose directories and
-/// namespace are made: write a marker with a new identity at each, or adopt
-/// the marker that is there. `active` are the targets and identities of the
-/// destinations that stay configured. Returns the identity of each, by target.
+/// Enroll the local destinations `made`, each with the store that making its
+/// directories gave (held to the namespace that was made): write a marker
+/// with a new identity at each, or adopt the marker that is there. `active`
+/// are the targets and identities of the destinations that stay configured.
+/// Returns the identity of each, by target.
 ///
 /// The work is done on a thread of its own, with a runtime of its own, so a
 /// caller that is itself on a runtime can wait for it.
@@ -43,17 +45,11 @@ use rand::Rng;
 /// another one's that is added), or where the marker cannot be read or
 /// written.
 pub(crate) fn enroll(
-    targets: &[&String],
-    namespace: &Namespace,
+    made: Vec<(String, Store)>,
     key: &CatalogKey,
     active: &[(String, [u8; 16])],
 ) -> Result<Idents> {
-    let local: Vec<&String> = targets
-        .iter()
-        .copied()
-        .filter(|target| DestinationKind::of_target(target) == DestinationKind::Filesystem)
-        .collect();
-    if local.is_empty() {
+    if made.is_empty() {
         return Ok(Idents::new());
     }
     std::thread::scope(|scope| {
@@ -62,7 +58,7 @@ pub(crate) fn enroll(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(enroll_all(&local, namespace, key, active))
+                    .block_on(enroll_all(made, key, active))
             })
             .join()
             .map_err(|_| anyhow!("The enrollment of the destinations stopped"))?
@@ -70,15 +66,14 @@ pub(crate) fn enroll(
 }
 
 async fn enroll_all(
-    targets: &[&String],
-    namespace: &Namespace,
+    made: Vec<(String, Store)>,
     key: &CatalogKey,
     active: &[(String, [u8; 16])],
 ) -> Result<Idents> {
     let mut known: Vec<(String, [u8; 16])> = active.to_vec();
     let mut idents = Idents::new();
-    for target in targets {
-        let ident = enroll_one(target, namespace, key)
+    for (target, store) in &made {
+        let ident = enroll_one(store, key)
             .await
             .map_err(|err| anyhow!("Cannot add the destination {target}: {err:#}"))?;
         if let Some((other, _)) = known.iter().find(|(_, known)| *known == ident) {
@@ -87,22 +82,17 @@ async fn enroll_all(
                  backup (its marker says so), or a copy of it"
             ));
         }
-        known.push(((*target).clone(), ident));
-        idents.insert((*target).clone(), ident);
+        known.push((target.clone(), ident));
+        idents.insert(target.clone(), ident);
     }
     Ok(idents)
 }
 
-/// The identity of the destination `target`: the one in its marker, which is
-/// confirmed on disk, or a new one in a marker that is written now.
-async fn enroll_one(target: &str, namespace: &Namespace, key: &CatalogKey) -> Result<[u8; 16]> {
-    let store = Store::open(DestinationKind::Filesystem, target, namespace)
-        .ok_or_else(|| anyhow!("no backend for it"))?
-        .pinned()
-        .await?;
-
+/// The identity of the destination of `store`: the one in its marker, which
+/// is confirmed on disk, or a new one in a marker that is written now.
+async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<[u8; 16]> {
     if store.head(&ObjectKey::Marker).await?.is_some() {
-        let bytes = read_marker_bytes(&store).await?;
+        let bytes = read_marker_bytes(store).await?;
         let ident = read_marker(key, &bytes)
             .map_err(|err| anyhow!("{err:#}: it holds the marker of another backup"))?;
         // On disk with its name before the catalog records it: a marker
@@ -196,6 +186,16 @@ pub(crate) async fn admit(
     }
 
     let floor = destination.heads.floor;
+    // A catalog with no head yet (a publication that stopped in between)
+    // takes a generation too: none past the last one.
+    if let Some(generation) = store.highest(Numbered::Catalogs).await?
+        && generation.get() > GENERATION_MAX.unsigned_abs()
+    {
+        return Err(anyhow!(
+            "{target} holds catalog {generation}, past every generation this backup \
+             publishes: it is not a catalog of this backup"
+        ));
+    }
     let tip = match store.highest(Numbered::Heads).await? {
         None => None,
         Some(generation) => {
@@ -231,6 +231,14 @@ pub(crate) async fn admit(
     fence(target, floor, tip.as_ref(), |generation| {
         catalog.head_evidence(destination.id, generation)
     })?;
+    // A head above the floor that was taken is the floor from now on, before
+    // anything recorded of the destination is trusted: the destination may
+    // not go below it again.
+    if let Some(tip) = &tip
+        && floor.is_none_or(|(floor, _)| tip.head.generation.get() > floor)
+    {
+        catalog.raise_floor(destination.id, tip.head.generation.get(), &tip.digest)?;
+    }
 
     Ok(Admitted { store, tip })
 }
@@ -301,7 +309,7 @@ mod tests {
             testing::{TempRoot, make_namespace, namespace_dir, set_destinations},
             wkey,
         },
-        storage::Generation,
+        storage::{DestinationKind, Generation, Namespace},
     };
     use std::{
         fs,
@@ -380,7 +388,7 @@ mod tests {
         /// Admit the destination at `path` as `run` does.
         async fn admit(&self, path: &Path) -> Result<Admitted> {
             admit(
-                &self.catalog()?,
+                &SqliteCatalog::open(&self.cfg.join("t.db"))?,
                 &self.record(path)?,
                 &self.store(path)?,
                 &*self.key()?,
@@ -529,6 +537,44 @@ mod tests {
         Ok(())
     }
 
+    /// A head of a publication of this catalog is taken, also of one that was
+    /// abandoned here, and it is the floor of the destination from then on:
+    /// a destination that loses it is refused. A catalog past every
+    /// generation is refused like such a head.
+    #[tokio::test]
+    async fn a_head_that_is_taken_is_the_floor_from_then_on() -> Result<()> {
+        let fx = Fixture::new()?;
+        let one = fx.dest(0)?;
+        let ident = fx
+            .record(one)?
+            .ident
+            .ok_or_else(|| anyhow!("not enrolled"))?;
+        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute(
+            "INSERT INTO Publications (gen, catalog_len, catalog_digest, latest_version, state)
+             VALUES (1, 4096, ?1, 1, 'abandoned')",
+            [[5_u8; 32].as_slice()],
+        )?;
+        let head = fx.head(1, ident)?;
+        let digest = *blake3::hash(&head).as_bytes();
+        fx.put_head(one, 1, head).await?;
+
+        let admitted = fx.admit(one).await?;
+        assert_eq!(admitted.tip.map(|tip| tip.digest), Some(digest));
+        assert_eq!(fx.record(one)?.heads.floor, Some((1, digest)));
+        assert_eq!(fx.record(one)?.heads.acked_gen, 0);
+
+        fs::remove_file(namespace_dir(one)?.join("heads").join("1"))?;
+        refused(fx.admit(one).await, "holds no head")?;
+
+        let past = Generation::new(GENERATION_MAX.unsigned_abs() + 1)?;
+        fx.store(fx.dest(1)?)?
+            .create_spooled(&ObjectKey::Catalog(past), &Spooled::of(vec![1]))
+            .await?;
+        refused(fx.admit(fx.dest(1)?).await, "past every generation")?;
+
+        Ok(())
+    }
+
     /// A destination that is added again is enrolled with the marker it has,
     /// also one that an enrollment that was stopped before the catalog
     /// recorded it left: the identity is the one in the marker.
@@ -543,16 +589,37 @@ mod tests {
 
         // An enrollment that wrote its marker and stopped.
         let three = fx.tmp.path().join("three");
-        fs::create_dir_all(three.join(Namespace::of(&fx.catalog()?.public_key()?).as_str()))?;
         let target = three.to_string_lossy().into_owned();
-        let written = enroll(
-            &[&target],
-            &Namespace::of(&fx.catalog()?.public_key()?),
-            &*fx.key()?,
+        let made = crate::engine::create::make_destination_directories(
+            [&target],
             &[],
+            &Namespace::of(&fx.catalog()?.public_key()?),
         )?;
+        let written = enroll(made, &*fx.key()?, &[])?;
         set_destinations(&fx.cfg, "t", &[two, one, &three])?;
         assert_eq!(fx.record(&three)?.ident, written.get(&target).copied());
+
+        Ok(())
+    }
+
+    /// The marker is written in the namespace that was made, not wherever the
+    /// destination's path leads by the time it is written: here another
+    /// directory is put in its place in between.
+    #[test]
+    fn the_marker_goes_where_the_namespace_was_made() -> Result<()> {
+        let fx = Fixture::new()?;
+        let namespace = Namespace::of(&fx.catalog()?.public_key()?);
+        let three = fx.tmp.path().join("three");
+        let target = three.to_string_lossy().into_owned();
+        let made = crate::engine::create::make_destination_directories([&target], &[], &namespace)?;
+
+        let away = fx.tmp.path().join("away");
+        fs::rename(&three, &away)?;
+        fs::create_dir_all(three.join(namespace.as_str()))?;
+        enroll(made, &*fx.key()?, &[])?;
+
+        assert!(away.join(namespace.as_str()).join("destination").exists());
+        assert!(!three.join(namespace.as_str()).join("destination").exists());
 
         Ok(())
     }

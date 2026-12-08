@@ -131,8 +131,9 @@ blobs of the current files that it does not hold yet:
 - A destination that cannot be written to (a disk that is full, a mount that is
   gone) does not stop the run. The other destinations are supplied, the version
   is recorded, and the run then **exits with status 1** and names the destination
-  that failed. The next run stores there what is missing. The same goes for a
-  destination that did not get a blob because no copy of it could be read.
+  that failed. Once it can be used again, the next run stores there what is
+  missing. The same goes for a destination that did not get a blob because no
+  copy of it could be read.
 - A file that could not be read stays in the version as it was backed up last,
   and its blob is copied to a destination that lacks it like any other. If no
   destination holds that blob (it was recorded while the backup had none), there

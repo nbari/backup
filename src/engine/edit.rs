@@ -205,14 +205,14 @@ fn enroll_added(
         )),
     })?;
     let namespace = Namespace::of(&catalog.public_key()?);
-    make_destination_directories(added.iter().copied(), original, &namespace)?;
+    let made = make_destination_directories(added.iter().copied(), original, &namespace)?;
     let active: Vec<(String, [u8; 16])> = catalog
         .destinations()?
         .into_iter()
         .filter(|kept| destinations.contains(&kept.target))
         .filter_map(|kept| kept.ident.map(|ident| (kept.target, ident)))
         .collect();
-    destination::enroll(added, &namespace, &keys.catalog_key, &active)
+    destination::enroll(made, &keys.catalog_key, &active)
 }
 
 /// Resolve the paths to remove against what the backup holds (or is about to).

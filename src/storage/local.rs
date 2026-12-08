@@ -140,6 +140,27 @@ impl LocalStore {
         }
     }
 
+    /// The store of the backup of `namespace` at the destination `destination`,
+    /// whose directory is `existing` (with what is missing of it): the
+    /// destination's directory and the namespace are made in the directory
+    /// that was looked at, and the store is held to the ones that were made
+    /// (see [`LocalStore::pinned`]), never to what their paths lead to later.
+    ///
+    /// # Errors
+    /// See [`make_directories_in`].
+    pub fn made_at(
+        destination: impl Into<PathBuf>,
+        namespace: &Namespace,
+        existing: Existing,
+    ) -> Result<Self> {
+        let mut store = Self::at(destination, namespace);
+        let (base, root) =
+            make_directories_held(existing, &[std::ffi::OsStr::new(namespace.as_str())])?;
+        let base = base.ok_or_else(|| anyhow!("no namespace was made"))?;
+        store.pinned = Some(Arc::new(Pinned { base, root }));
+        Ok(store)
+    }
+
     /// This store, with the destination's directory and the namespace in it
     /// opened now and held: every object is then looked for, read and made in
     /// the directories that were opened, also when a path leads elsewhere
@@ -268,9 +289,9 @@ impl LocalStore {
         let mut path = self.root.clone();
         for component in components {
             path.push(component);
-            directory = match open_directory_at(&directory, component.as_str()) {
+            directory = match open_directory_below(&directory, component.as_str()) {
                 Ok(next) => next,
-                Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
+                Err(err) if not_a_directory(err) => return Ok(None),
                 Err(err) => return Err(anyhow!("cannot open {}: {err}", path.display())),
             };
         }
@@ -299,7 +320,7 @@ impl LocalStore {
         let fd = openat(
             &directory,
             name.as_str(),
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|err| anyhow!("cannot open {}: {err}", path.display()))?;
@@ -374,7 +395,7 @@ impl LocalStore {
             .root
             .file_name()
             .ok_or_else(|| anyhow!("a store root without a name"))?;
-        open_directory_at(base_fd, name).map_err(|err| {
+        open_directory_below(base_fd, name).map_err(|err| {
             if matches!(err, Errno::NOENT | Errno::NOTDIR) {
                 anyhow!(
                     "the destination {} holds no directory of this backup ({}): is its disk \
@@ -404,7 +425,7 @@ impl LocalStore {
         components: &[String],
         durability: Durability,
     ) -> Result<OwnedFd> {
-        let mut directory = open_directory_at(root, ".")
+        let mut directory = open_directory_below(root, ".")
             .map_err(|err| anyhow!("cannot open {}: {err}", self.root.display()))?;
         let mut path = self.root.clone();
         for component in components {
@@ -428,7 +449,7 @@ impl LocalStore {
             Ok(()) | Err(Errno::EXIST) => {}
             Err(err) => return Err(anyhow!("cannot make {}: {err}", path.display())),
         }
-        let directory = open_directory_at(parent, name)
+        let directory = open_directory_below(parent, name)
             .map_err(|err| anyhow!("cannot open {}: {err}", path.display()))?;
         // Every time: a name that was synced once may have been moved away
         // and back since, or be another directory's now.
@@ -450,7 +471,9 @@ enum Durability {
     Strict,
 }
 
-/// Open the directory `path` in `at`, to make and find things in it.
+/// Open the directory `path` in `at`, to make and find things in it,
+/// following a link: only for a path that is given (a destination's
+/// directory, the root of a store made with [`LocalStore::new`]).
 fn open_directory_at<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
     at: Fd,
     path: P,
@@ -459,6 +482,32 @@ fn open_directory_at<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
         at,
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Whether opening a directory with [`open_directory_below`] failed because
+/// there is none of that name: nothing, something else, or a link (`ELOOP`,
+/// and `EMLINK` on FreeBSD, where Linux says `ENOTDIR`).
+fn not_a_directory(err: Errno) -> bool {
+    matches!(
+        err,
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::MLINK
+    )
+}
+
+/// Open the directory `name` in the directory held open as `at`, which is
+/// in a destination: never through a link. A link found under a name of the
+/// store (the namespace, a shard, `heads`) does not lead it to what may be
+/// another disk.
+fn open_directory_below<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
+    at: Fd,
+    name: P,
+) -> rustix::io::Result<OwnedFd> {
+    openat(
+        at,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
 }
@@ -644,7 +693,7 @@ impl BlobStore for LocalStore {
             let Some((directory, name)) = store.find_object_directory(&key)? else {
                 return Ok(None);
             };
-            match rustix::fs::statat(&directory, name.as_str(), AtFlags::empty()) {
+            match rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
                     Ok(Some(ObjectMeta {
                         size: u64::try_from(stat.st_size)?,
@@ -844,18 +893,30 @@ fn exists_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool> {
     }
 }
 
+/// Whether what has the name `name` in `directory` (at `path`) is a file, and
+/// not a link; an error where nothing has it.
+fn regular_file_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool> {
+    let stat = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|err| anyhow!("cannot look at {}: {err}", path.display()))?;
+    Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+}
+
 /// Take the object `name` in `directory` (at `path`) as `blob` if it has
 /// exactly its bytes, once it and its name are on disk; [`Taken`] if it has
 /// other bytes or is not a file.
 fn confirm(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Result<()> {
     let object = path.join(name);
-    let fd = openat(
+    // A link is not the object, whatever it leads to.
+    let fd = match openat(
         directory,
         name,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .map_err(|err| anyhow!("cannot read {}: {err}", object.display()))?;
+    ) {
+        Ok(fd) => fd,
+        Err(_) if !regular_file_at(directory, name, &object)? => return Err(Taken.into()),
+        Err(err) => return Err(anyhow!("cannot read {}: {err}", object.display())),
+    };
     let file = std::fs::File::from(fd);
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() != blob.digest().len {
@@ -905,7 +966,7 @@ impl Write for Compared {
 /// nothing else; none when it is not there.
 fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Generation>> {
     let path = root_path.join(name);
-    let directory = match open_directory_at(root, name) {
+    let directory = match open_directory_below(root, name) {
         Ok(directory) => directory,
         Err(Errno::NOENT) => return Ok(None),
         Err(err) => return Err(anyhow!("cannot list {}: {err}", path.display())),
@@ -927,7 +988,7 @@ fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Gen
             .map_err(|err| anyhow!("{err} (in {})", path.display()))?;
         let name = generation.to_string();
         let object = path.join(&name);
-        let stat = rustix::fs::statat(&directory, name.as_str(), AtFlags::empty())
+        let stat = rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|err| anyhow!("cannot look at {}: {err}", object.display()))?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return Err(anyhow!("{} is not an object", object.display()));
@@ -1000,7 +1061,7 @@ fn blobs_under(root: &OwnedFd, root_path: &Path) -> Result<Vec<(BlobId, ObjectMe
                 .collect();
             for id in ids {
                 let object = path.join(id.as_str());
-                match rustix::fs::statat(&directory, id.as_str(), AtFlags::empty()) {
+                match rustix::fs::statat(&directory, id.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
                         let size = u64::try_from(stat.st_size)?;
                         blobs.push((id, ObjectMeta { size }));
@@ -1020,9 +1081,9 @@ fn blobs_under(root: &OwnedFd, root_path: &Path) -> Result<Vec<(BlobId, ObjectMe
 /// The directory `name` in the directory held open as `parent`, held open
 /// too; none where there is no directory of that name.
 fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<OwnedFd>> {
-    match open_directory_at(parent, name) {
+    match open_directory_below(parent, name) {
         Ok(directory) => Ok(Some(directory)),
-        Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(err) if not_a_directory(err) => Ok(None),
         Err(err) => Err(anyhow!("cannot open {}: {err}", path.display())),
     }
 }
@@ -1282,6 +1343,16 @@ pub fn existing_part(path: &Path) -> Result<Existing> {
 /// at its word). A directory above the part that is there that cannot be
 /// opened is skipped.
 pub fn make_directories_in(existing: Existing, more: &[&std::ffi::OsStr]) -> Result<()> {
+    make_directories_held(existing, more).map(|_| ())
+}
+
+/// [`make_directories_in`], which gives the last directory that it made or
+/// found, held open, and the one it is in (the directory that is there, when
+/// nothing was made).
+fn make_directories_held(
+    existing: Existing,
+    more: &[&std::ffi::OsStr],
+) -> Result<(Option<OwnedFd>, OwnedFd)> {
     for name in more {
         // One name, spelled as it is: `link/` or `link/.` would be read as
         // `link` and followed through it.
@@ -1327,6 +1398,7 @@ pub fn make_directories_in(existing: Existing, more: &[&std::ffi::OsStr]) -> Res
         .iter()
         .map(std::ffi::OsString::as_os_str)
         .chain(more.iter().copied());
+    let mut parent = None;
     for name in names {
         let next_path = path.join(name);
         match mkdirat(&directory, name, Mode::from_raw_mode(0o777)) {
@@ -1341,10 +1413,11 @@ pub fn make_directories_in(existing: Existing, more: &[&std::ffi::OsStr]) -> Res
         )
         .map_err(|err| anyhow!("cannot open {} as a directory: {err}", next_path.display()))?;
         sync_directory_fd(&directory, &path, Durability::Lenient)?;
-        directory = next;
+        parent = Some(std::mem::replace(&mut directory, next));
         path = next_path;
     }
-    sync_directory_fd(&directory, &path, Durability::Lenient).map(|_| ())
+    sync_directory_fd(&directory, &path, Durability::Lenient)?;
+    Ok((parent, directory))
 }
 
 /// Make `directory` with every directory that leads to it, through
@@ -1761,6 +1834,72 @@ mod tests {
         Ok(())
     }
 
+    /// Below a destination's directory nothing is reached through a link: not
+    /// the namespace, not a shard or `heads`, not an object. A link there may
+    /// lead to another disk, which is not the destination that was admitted.
+    #[tokio::test]
+    async fn a_link_below_a_destination_leads_nowhere() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let (dest, other) = (dir.path().join("dest"), dir.path().join("other"));
+        for disk in [&dest, &other] {
+            std::fs::create_dir_all(disk.join(namespace.as_str()))?;
+        }
+        let root = dest.join(namespace.as_str());
+        let elsewhere = other.join(namespace.as_str());
+        let store = LocalStore::at(&dest, &namespace).pinned()?;
+
+        // A shard that is a link to the other disk.
+        let key = blob("abcd0001")?;
+        std::fs::create_dir_all(elsewhere.join("ab").join("cd"))?;
+        std::fs::write(elsewhere.join("ab").join("cd").join("abcd0001"), b"theirs")?;
+        symlink(elsewhere.join("ab"), root.join("ab"))?;
+        assert_eq!(store.head(&key).await?, None);
+        assert!(store.get(&key, None).await.is_err());
+        assert_eq!(store.list_blobs().await?, Vec::new());
+        assert!(store.put(&key, b"ours").await.is_err());
+        assert_eq!(
+            std::fs::read(elsewhere.join("ab").join("cd").join("abcd0001"))?,
+            b"theirs"
+        );
+        std::fs::remove_file(root.join("ab"))?;
+
+        // An object that is a link: not one, and not taken for the bytes.
+        std::fs::write(elsewhere.join("destination"), b"marker")?;
+        symlink(elsewhere.join("destination"), root.join("destination"))?;
+        assert!(store.head(&ObjectKey::Marker).await?.is_none());
+        assert!(store.get(&ObjectKey::Marker, None).await.is_err());
+        let Err(err) = store
+            .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
+            .await
+        else {
+            return Err(anyhow!("a link was taken for the marker"));
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<AlreadyThere>(),
+                Some(AlreadyThere { .. })
+            ),
+            "{err:#}"
+        );
+
+        // `heads` that is a link.
+        std::fs::create_dir_all(elsewhere.join("heads"))?;
+        std::fs::write(elsewhere.join("heads").join("4"), [4])?;
+        symlink(elsewhere.join("heads"), root.join("heads"))?;
+        assert!(store.highest(Numbered::Heads).await.is_err());
+
+        // A namespace that is a link is not one, pinned or not.
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&linked)?;
+        symlink(&elsewhere, linked.join(namespace.as_str()))?;
+        assert!(LocalStore::at(&linked, &namespace).pinned().is_err());
+
+        Ok(())
+    }
+
     /// A store of a backup at a destination writes under the backup's
     /// namespace, which it makes, and nothing at all when the destination's
     /// directory is not there: that is a disk that is not mounted, and its
@@ -1953,7 +2092,7 @@ mod tests {
         std::fs::write(dir.path().join("ab").join("ee"), b"not a directory")?;
         std::fs::create_dir_all(dir.path().join("abc").join("cd"))?;
         std::fs::write(dir.path().join("abc").join("cd").join("abcd0009"), b"x")?;
-        // A link to a regular file is a blob (a store may be laid out with links).
+        // A link to a regular file is not a blob: it may lead to another disk.
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join("abcd000a"))?;
         // Names in another case. Where the filesystem takes a name in any case
@@ -1992,17 +2131,12 @@ mod tests {
         assert_eq!(listing, found);
 
         // Whatever the filesystem makes of the case of a name.
-        for expected in [
-            ("0123456789", 0),
-            ("abcd0001", 3),
-            ("abcd0002", 6),
-            ("abcd000a", 7),
-        ] {
+        for expected in [("0123456789", 0), ("abcd0001", 3), ("abcd0002", 6)] {
             let (id, size) = expected;
             assert!(listing.contains(&(id.to_string(), size)), "{id}");
         }
         for id in [
-            "abcd0003", "abcd0006", "abcd0007", "abcd0008", "abcd0009", "ef010004",
+            "abcd0003", "abcd0006", "abcd0007", "abcd0008", "abcd0009", "abcd000a", "ef010004",
         ] {
             assert!(listing.iter().all(|(listed, _)| listed != id), "{id}");
         }
@@ -2362,7 +2496,7 @@ mod tests {
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join(linked))?;
 
-        for id in [directory, pipe, device] {
+        for id in [directory, pipe, device, linked] {
             let key = blob(id)?;
             assert_eq!(store.head(&key).await?, None, "{id}");
             // Refused at once: nobody ever writes to the pipe.
@@ -2379,13 +2513,8 @@ mod tests {
                 assert!(read?.is_err(), "{id}");
             }
         }
-        // A link to a regular file is one (a store may be laid out with links).
-        assert_eq!(
-            store.head(&blob(linked)?).await?,
-            Some(ObjectMeta { size: 7 })
-        );
-        assert_eq!(store.get(&blob(linked)?, None).await?, b"payload");
-        assert_eq!(store.get(&blob(linked)?, Some(3..7)).await?, b"load");
+        // A link to a regular file is not one either: it may lead to another
+        // disk.
 
         // Where a file is in the place of a shard directory, there is no object
         // (and none can be put there, and there is none to remove).

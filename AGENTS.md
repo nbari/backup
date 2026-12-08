@@ -124,8 +124,10 @@ write, never "absent". A local destination is enrolled when it is added
 (`engine::destination::enroll`: its marker names a random identity, which
 the catalog records) and admitted before a run or a repair trusts its records
 or writes there (`admit`: the namespace held open for the command, the marker
-the one on record, the highest head fenced against the floor); one that is
-refused is a failed destination, never "absent". Heads, sealed catalogs and
+the one on record, the highest head fenced against the floor and raising
+it); one that is refused is a failed destination, never "absent", and gains
+no holding. Below a destination's own directory nothing is opened through a
+link: a link there is not an object. Heads, sealed catalogs and
 the destination marker are written only with `create_spooled`, which never
 replaces an object (`AlreadyThere`), and their bytes are made and checked only
 in `engine::published` (each tagged with the catalog key, the tag checked

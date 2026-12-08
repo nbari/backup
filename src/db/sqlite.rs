@@ -36,8 +36,9 @@ use x25519_dalek::PublicKey;
 /// Format 6 (the same tables as this one) recorded copies at the top of a
 /// destination's directory, where they are now under the backup's namespace.
 /// Format 7 sealed a version at a destination once the destination held its
-/// blobs, without the catalog that opens them.
-const CATALOG_FORMAT: i64 = 8;
+/// blobs, without the catalog that opens them. Format 8 (never released) had
+/// no bound on a generation and let credit go above the floor.
+const CATALOG_FORMAT: i64 = 9;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -156,6 +157,11 @@ pub struct ScanRecord<'a> {
     /// Close the files that the scan did not find. Only a scan that read
     /// everything can tell that a file is gone.
     pub close_missing_files: bool,
+    /// The destinations whose records the run took as they are (admitted):
+    /// only there does a version come to be held. A destination that was
+    /// refused keeps what it held, and no more, until it is admitted again.
+    /// `None`: every destination (a catalog that is tested alone).
+    pub admitted: Option<&'a [i64]>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -257,14 +263,32 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the key cannot be stored.
     pub fn save_public_key(&self, public_key: &PublicKey) -> Result<()> {
-        let conn = self.pool.get()?;
+        save_public_key_in(&*self.pool.get()?, public_key)
+    }
 
-        let public_key_b64 = general_purpose::STANDARD.encode(public_key.as_bytes());
-        conn.execute(
-            "INSERT INTO Config (name, value) VALUES ('public_key', ?1)",
-            params![public_key_b64],
-        )?;
-
+    /// Save the definition of a new backup in one transaction: its public
+    /// key, directories, files and destinations (see [`Self::save_files`] and
+    /// [`Self::save_destinations`]). A catalog has all of it or none.
+    ///
+    /// # Errors
+    /// Returns an error if the definition cannot be written.
+    pub fn save_definition(
+        &self,
+        public_key: &PublicKey,
+        directories: &[PathBuf],
+        files: &[PathBuf],
+        destinations: &[String],
+        idents: &Idents,
+    ) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        save_public_key_in(&tx, public_key)?;
+        save_directories_in(&tx, directories)?;
+        save_files_in(&tx, files)?;
+        for target in destinations {
+            add_destination(&tx, target, idents.get(target))?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -275,14 +299,7 @@ impl SqliteCatalog {
     pub fn save_directories(&self, dirs: &[PathBuf]) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-
-        let mut stmt = tx.prepare("INSERT OR IGNORE INTO config_directories (path) VALUES (?1)")?;
-
-        for dir in dirs {
-            stmt.execute(params![path_bytes(dir)])?;
-        }
-
-        drop(stmt);
+        save_directories_in(&tx, dirs)?;
         tx.commit()?;
 
         Ok(())
@@ -295,19 +312,7 @@ impl SqliteCatalog {
     pub fn save_files(&self, files: &[PathBuf]) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-
-        let directories = configured_directories(&tx)?;
-        let mut stmt = tx.prepare("INSERT OR IGNORE INTO config_files (path) VALUES (?1)")?;
-
-        for file in files {
-            let is_child = directories.iter().any(|dir| file.starts_with(dir));
-
-            if !is_child {
-                stmt.execute(params![path_bytes(file)])?;
-            }
-        }
-
-        drop(stmt);
+        save_files_in(&tx, files)?;
         tx.commit()?;
 
         Ok(())
@@ -681,10 +686,11 @@ impl SqliteCatalog {
                 |row| row.get(0),
             )
             .optional()?;
+        // An abandoned publication is this catalog's too: its sealed catalog
+        // is gone from here, not what it was.
         let catalog: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT catalog_digest FROM Publications
-                 WHERE gen = ?1 AND state IN ('pending', 'published')",
+                "SELECT catalog_digest FROM Publications WHERE gen = ?1",
                 params![generation],
                 |row| row.get(0),
             )
@@ -694,6 +700,24 @@ impl SqliteCatalog {
             ours: ours.map(digest_of).transpose()?,
             catalog: catalog.map(digest_of).transpose()?,
         })
+    }
+
+    /// Raise the floor of the destination `dest_id` to the head `generation`,
+    /// whose bytes have the BLAKE3 `head`: a head that was authenticated
+    /// there and taken as this catalog's. The floor never goes down, and
+    /// credit is not touched: it needs the catalog confirmed there as well.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be written, or the generation is
+    /// past [`GENERATION_MAX`].
+    pub fn raise_floor(&self, dest_id: i64, generation: u64, head: &[u8; 32]) -> Result<()> {
+        let generation = i64::try_from(generation)?;
+        self.pool.get()?.execute(
+            "UPDATE Destinations SET floor_gen = ?1, floor_head = ?2
+             WHERE dest_id = ?3 AND floor_gen < ?1",
+            params![generation, head.as_slice(), dest_id],
+        )?;
+        Ok(())
     }
 
     /// Return the targets of the configured backup destinations.
@@ -795,6 +819,7 @@ impl SqliteCatalog {
             version,
             scanned_files,
             close_missing_files,
+            admitted,
         } = *record;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -837,7 +862,14 @@ impl SqliteCatalog {
         // This version, and every earlier one that a destination has caught up
         // with: also where this run wrote nothing, for the copies may be those
         // of a run that was stopped after it had written them.
-        hold_versions(&tx, None)?;
+        match admitted {
+            None => hold_versions(&tx, None)?,
+            Some(admitted) => {
+                for dest_id in admitted {
+                    hold_versions(&tx, Some(*dest_id))?;
+                }
+            }
+        }
 
         tx.commit()?;
 
@@ -1686,6 +1718,35 @@ fn digest_of(bytes: Vec<u8>) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("A digest in the catalog is damaged"))
 }
 
+fn save_public_key_in(conn: &Connection, public_key: &PublicKey) -> Result<()> {
+    let public_key_b64 = general_purpose::STANDARD.encode(public_key.as_bytes());
+    conn.execute(
+        "INSERT INTO Config (name, value) VALUES ('public_key', ?1)",
+        params![public_key_b64],
+    )?;
+    Ok(())
+}
+
+fn save_directories_in(conn: &Connection, dirs: &[PathBuf]) -> Result<()> {
+    let mut stmt = conn.prepare("INSERT OR IGNORE INTO config_directories (path) VALUES (?1)")?;
+    for dir in dirs {
+        stmt.execute(params![path_bytes(dir)])?;
+    }
+    Ok(())
+}
+
+/// Save the files that no configured directory has.
+fn save_files_in(conn: &Connection, files: &[PathBuf]) -> Result<()> {
+    let directories = configured_directories(conn)?;
+    let mut stmt = conn.prepare("INSERT OR IGNORE INTO config_files (path) VALUES (?1)")?;
+    for file in files {
+        if !directories.iter().any(|dir| file.starts_with(dir)) {
+            stmt.execute(params![path_bytes(file)])?;
+        }
+    }
+    Ok(())
+}
+
 /// Add a destination, unless one with this target is configured already: a
 /// local one with the identity that enrollment gave it. Whether it was added.
 ///
@@ -2335,6 +2396,7 @@ mod tests {
                 version,
                 scanned_files: &scanned,
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;
@@ -3076,6 +3138,40 @@ mod tests {
         let kept = ["/mnt/b".to_string()];
         catalog.set_destinations(&kept, &Idents::new())?;
         assert_eq!(generations(&catalog)?, (2, 0, 3));
+
+        Ok(())
+    }
+
+    /// The definition of a new backup is saved whole or not at all: a local
+    /// destination without an identity takes the rest with it.
+    #[test]
+    fn a_definition_is_saved_whole_or_not_at_all() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let public_key = PublicKey::from([7_u8; 32]);
+        let directories = [PathBuf::from("/src")];
+        let targets = ["/mnt/a".to_string(), "/mnt/b".to_string()];
+        let mut idents = idents_of(&targets);
+        idents.remove("/mnt/b");
+
+        assert!(
+            catalog
+                .save_definition(&public_key, &directories, &[], &targets, &idents)
+                .is_err()
+        );
+        assert!(catalog.public_key().is_err());
+        assert_eq!(catalog.configured_directories()?, Vec::<PathBuf>::new());
+        assert_eq!(catalog.configured_destinations()?, Vec::<String>::new());
+
+        catalog.save_definition(
+            &public_key,
+            &directories,
+            &[],
+            &targets,
+            &idents_of(&targets),
+        )?;
+        assert_eq!(catalog.public_key()?.as_bytes(), public_key.as_bytes());
+        assert_eq!(catalog.configured_directories()?, directories);
+        assert_eq!(catalog.configured_destinations()?, targets);
 
         Ok(())
     }

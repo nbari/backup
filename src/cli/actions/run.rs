@@ -243,7 +243,8 @@ fn destination_failures(version: i64, destinations: &[DestinationReport]) -> Opt
 
     Some(format!(
         "Version {version} was recorded, but {} destination(s) could not be supplied:\n{}\n\
-         The next run stores there what is missing.",
+         Once a destination can be used again (the reason says what that takes), the next run \
+         stores there what is missing.",
         failed.len(),
         failed.join("\n")
     ))
@@ -626,7 +627,8 @@ mod tests {
             Some(
                 "Version 7 was recorded, but 1 destination(s) could not be supplied:\n  \
                  /mnt/b: cannot store abc: disk full\n\
-                 The next run stores there what is missing."
+                 Once a destination can be used again (the reason says what that takes), the \
+                 next run stores there what is missing."
             )
         );
         assert_eq!(destination_failures(7, &destinations[..1]), None);

@@ -1158,6 +1158,7 @@ mod tests {
                 version: first,
                 scanned_files: &[scanned("/src/x", "h1"), scanned("/src/y", "h2")],
                 close_missing_files: true,
+                admitted: None,
             },
             None,
         )?;
@@ -1170,6 +1171,7 @@ mod tests {
                 version: second,
                 scanned_files: &[scanned("/src/x/child", "h3")],
                 close_missing_files: false,
+                admitted: None,
             },
             None,
         )?;

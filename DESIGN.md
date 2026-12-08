@@ -338,10 +338,24 @@ contract tests (`storage::contract`).
   floor the same bytes, above it a head this catalog made or one of a catalog
   it published, and never past `GENERATION_MAX` (2^62, the last generation a
   catalog allocates; a threshold one above it is never reached by credit).
-  Credit is never above the floor (`acked_gen <= floor_gen`, a check), and a
-  floor needs an identity. A destination that is refused is reported and not
-  looked at further: a run supplies the others and fails, a repair leaves its
-  copies and their keys on record and fails.
+  A head above the floor that is taken (one this catalog made, or one of a
+  catalog it published, abandoned ones included) becomes the floor at once,
+  before anything recorded of the destination is trusted; credit waits for
+  the catalog to be confirmed there too. A catalog object past
+  `GENERATION_MAX` is refused like such a head. Credit is never above the
+  floor (`acked_gen <= floor_gen`, a check), and a floor needs an identity.
+  A destination that is refused is reported and not looked at further: a run
+  supplies the others, records no new holding there, and fails; a repair
+  leaves its copies and their keys on record and fails.
+- Below a destination's own directory (which may be reached through a link)
+  nothing is reached through a link: the namespace, a shard, `heads/`,
+  `catalog/`, `.tmp/` and every object are opened without following one. A
+  link there is not an object and leads nowhere, for it may lead to another
+  disk. `new` and `edit` make the namespace and write the marker in the
+  directories they looked at and made, held open between the two.
+- `new` makes and enrolls its destinations and writes the key cache before it
+  makes the catalog, and saves the whole definition in one transaction: a
+  `new` that is stopped leaves no catalog that a run could take for a backup.
 - `highest` gives the highest generation among the heads or the catalogs, by
   number, and fails when a name there is not a generation (a canonical positive
   decimal up to `i64::MAX`) or a part cannot be listed.
@@ -417,7 +431,7 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   and `HeldVersions(version_id, dest_id, held_at)`. A blob is at a destination
   when its `BlobCopies` row says `uploaded` or `verified`; no row, or `pending`,
   means it is not. Removing a destination removes its rows. Since catalog
-  format 8 a destination also has its identity (`ident`, the marker's), its
+  format 9 a destination also has its identity (`ident`, the marker's), its
   credit (`acked_gen`: the last generation whose catalog is confirmed there)
   and its rollback floor (`floor_gen`, `floor_head`); `Generations` holds
   `catalog_gen`, `rekey_gen` and `copies_changed_gen`, `Versions.needs_gen`
