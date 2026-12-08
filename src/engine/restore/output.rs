@@ -642,6 +642,40 @@ fn may_be_one_name(a: &OsStr, b: &OsStr) -> bool {
     }
 }
 
+/// Whether `name` may take the place of `kept`, a name kept free in the same
+/// directory. When `kept` is not ASCII, the rules a volume compares names by
+/// differ from one filesystem to another, beyond what [`as_one_name`] knows,
+/// so every name that ends as the ASCII part at its end does (`.db-wal`) is
+/// taken for it; a name of ASCII alone is one only with what
+/// [`may_be_one_name`] says it is (no letter of another script folds into
+/// one of ASCII but those it knows).
+fn may_take(kept: &OsStr, name: &OsStr) -> bool {
+    if may_be_one_name(kept, name) {
+        return true;
+    }
+    let kept = kept.as_bytes();
+    if kept.is_ascii() {
+        return false;
+    }
+    let tail = kept
+        .iter()
+        .rposition(|byte| !byte.is_ascii())
+        .and_then(|at| kept.get(at + 1..))
+        .unwrap_or_default();
+    if tail.is_empty() {
+        return false;
+    }
+    let name = name.as_bytes();
+    match (std::str::from_utf8(tail), std::str::from_utf8(name)) {
+        (Ok(tail), Ok(name)) => as_one_name(name).ends_with(&as_one_name(tail)),
+        _ => name
+            .len()
+            .checked_sub(tail.len())
+            .and_then(|at| name.get(at..))
+            .is_some_and(|end| end.eq_ignore_ascii_case(tail)),
+    }
+}
+
 /// `name` as a volume that ignores case, Unicode normalization, or
 /// characters that are not seen (APFS, HFS+, a casefolded ext4) may take
 /// it: decomposed (NFD), without the default ignorable code points, and with
@@ -698,7 +732,7 @@ fn may_have_name(kept_free: &[(Inode, OsString)], directory: &OwnedFd, name: &Os
     let here = inode_of(&fstat(directory)?);
     let taken = kept_free
         .iter()
-        .any(|(there, kept)| *there == here && may_be_one_name(kept, name));
+        .any(|(there, kept)| *there == here && may_take(kept, name));
     if taken {
         return Err(anyhow!(
             "its name may be, to the volume, one the catalog of the backup needs next to it"
@@ -1447,6 +1481,29 @@ mod tests {
         let raw = |bytes: &[u8]| OsStr::from_bytes(bytes).to_os_string();
         assert!(may_be_one_name(&raw(b"a\xff"), &raw(b"a\xff")));
         assert!(!may_be_one_name(&raw(b"A\xff"), &raw(b"a\xff")));
+    }
+
+    /// A name kept free that is not ASCII keeps every name that ends as its
+    /// ASCII end does free, for the rules of volumes beyond those known; one
+    /// of ASCII alone only the names that may be it.
+    #[test]
+    fn a_name_that_is_not_ascii_keeps_its_ending_free() {
+        let take = |kept: &str, name: &str| may_take(OsStr::new(kept), OsStr::new(name));
+        // A casefolded ext4 and HFS+ take these for one, beyond `as_one_name`.
+        assert!(take("a\u{345}\u{301}.db-wal", "a\u{3B9}\u{301}.db-wal"));
+        assert!(take("\u{10A0}.db-wal", "\u{10D0}.db-wal"));
+        assert!(take("caf\u{E9}.db-wal", "other.DB-WAL"));
+        assert!(take("caf\u{E9}.db-wal", "other.db-wal\u{200C}"));
+        assert!(!take("caf\u{E9}.db-wal", "other.db-wal.txt"));
+        assert!(!take("caf\u{E9}.db-wal", "other.db"));
+        let raw = |bytes: &[u8]| OsStr::from_bytes(bytes).to_os_string();
+        assert!(may_take(
+            OsStr::new("caf\u{E9}.db-wal"),
+            &raw(b"\xff.DB-wal")
+        ));
+        // ASCII alone: only what may be the name.
+        assert!(take("t.db-wal", "T.DB-WAL"));
+        assert!(!take("t.db-wal", "other.db-wal"));
     }
 
     /// A name kept free is not given to a directory either: not to one a

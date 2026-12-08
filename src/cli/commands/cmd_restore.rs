@@ -43,6 +43,15 @@ pub fn command() -> Command {
                 .value_parser(value_parser!(PathBuf)),
         )
         .arg(
+            Arg::new("literal")
+                .long("literal")
+                .help(
+                    "Take the path as its bytes alone, never as a listing spells one \
+                     (\\xNN, \\\\)",
+                )
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("overwrite")
                 .long("overwrite")
                 .help("Replace files that exist where a file is restored")

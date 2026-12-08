@@ -3,7 +3,10 @@ use crate::{
         actions::{Action, view::seal_lines},
         globals::GlobalArgs,
     },
-    engine::restore::{RestoreOptions, RestoreReport, restore, select},
+    engine::{
+        restore::{RestoreOptions, RestoreReport, restore, select_as},
+        view::Reading,
+    },
     utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
@@ -26,6 +29,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     let Action::Restore {
         name,
         target,
+        literal,
         version,
         into,
         overwrite,
@@ -36,7 +40,9 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
     // Before the mnemonic is asked for: a restore that cannot begin asks for
     // nothing.
-    let Some(selection) = select(&globals.home, &name, target.as_deref(), version)? else {
+    let reading = Reading::from_literal(literal);
+    let Some(selection) = select_as(&globals.home, &name, target.as_deref(), version, reading)?
+    else {
         return Err(anyhow!(
             "No completed version for \"{name}\" yet. Run `backup run {name}` first."
         ));

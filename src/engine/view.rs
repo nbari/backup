@@ -78,6 +78,28 @@ pub fn parse_target(raw: &OsStr) -> Result<ViewTarget> {
     ))
 }
 
+/// How a path typed for `view` or `restore` is read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Reading {
+    /// As typed, or as a listing spells it (see [`path_named`]).
+    #[default]
+    AsListed,
+    /// As its bytes alone (`--literal`).
+    Literal,
+}
+
+impl Reading {
+    /// `Literal` when `literal`, `AsListed` otherwise.
+    #[must_use]
+    pub fn from_literal(literal: bool) -> Self {
+        if literal {
+            Self::Literal
+        } else {
+            Self::AsListed
+        }
+    }
+}
+
 /// The path of the backup that the path `typed` names. A path is taken as
 /// typed, bytes and all; one with a backslash may also be the spelling that
 /// [`escaped_path`] gives (`\xE9`, `\\`), which a listing or a message
@@ -88,8 +110,16 @@ pub fn parse_target(raw: &OsStr) -> Result<ViewTarget> {
 /// # Errors
 /// Returns an error if both have something (two entries answer, and neither is
 /// guessed: both are shown), if `typed` has nothing and its escapes are
-/// malformed (what is wrong is told), or if `has` fails.
-pub fn path_named(typed: &Path, has: impl Fn(&Path) -> Result<bool>) -> Result<PathBuf> {
+/// malformed (what is wrong is told), or if `has` fails. Read
+/// [`Reading::Literal`], `typed` is the path, as its bytes have it.
+pub fn path_named(
+    typed: &Path,
+    reading: Reading,
+    has: impl Fn(&Path) -> Result<bool>,
+) -> Result<PathBuf> {
+    if reading == Reading::Literal {
+        return Ok(typed.to_path_buf());
+    }
     let spelled = match unescaped_path(typed.as_os_str()) {
         Ok(None) => return Ok(typed.to_path_buf()),
         Ok(Some(spelled)) if spelled == typed => return Ok(spelled),
@@ -111,8 +141,8 @@ pub fn path_named(typed: &Path, has: impl Fn(&Path) -> Result<bool>) -> Result<P
             "Two entries answer to the path given: {}, whose name has the characters as \
              they were typed, and {}, which they spell as a listing does. Nothing was \
              chosen. Give the first as it is listed here (a backslash of its name \
-             doubled); give the second by its raw bytes, as $'…' in bash or zsh, or, for \
-             a file, by its id",
+             doubled), the second by its raw bytes, as $'…' in bash or zsh, or, for a \
+             file, by its id; with --literal, the path is its bytes alone",
             escaped_path(typed),
             escaped_path(&spelled)
         )),
@@ -132,15 +162,15 @@ pub fn load_snapshot(
     config_dir: &Path,
     name: &str,
     version: Option<i64>,
-    root: Option<&Path>,
+    root: Option<(&Path, Reading)>,
 ) -> Result<Option<Snapshot>> {
     let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
         return Ok(None);
     };
 
     let root = root
-        .map(|typed| {
-            path_named(typed, |path| {
+        .map(|(typed, reading)| {
+            path_named(typed, reading, |path| {
                 Ok(!catalog.view_entries(version, Some(path))?.is_empty())
             })
         })
@@ -406,23 +436,33 @@ mod tests {
         let at = |there: Vec<PathBuf>| move |path: &Path| Ok(there.iter().any(|p| p == path));
 
         // Without a backslash, as typed, whether or not something is there.
-        assert_eq!(path_named(&raw(b"/a/b"), at(vec![]))?, raw(b"/a/b"));
+        assert_eq!(
+            path_named(&raw(b"/a/b"), Reading::AsListed, at(vec![]))?,
+            raw(b"/a/b")
+        );
         // As listed, when that is what is there.
         let listed = raw(b"/caf\\xE9");
         assert_eq!(
-            path_named(&listed, at(vec![raw(b"/caf\xe9")]))?,
+            path_named(&listed, Reading::AsListed, at(vec![raw(b"/caf\xe9")]))?,
             raw(b"/caf\xe9")
         );
         assert_eq!(
-            path_named(&raw(b"/a\\\\b"), at(vec![raw(b"/a\\b")]))?,
+            path_named(&raw(b"/a\\\\b"), Reading::AsListed, at(vec![raw(b"/a\\b")]))?,
             raw(b"/a\\b")
         );
         // As typed, when that is there.
-        assert_eq!(path_named(&listed, at(vec![listed.clone()]))?, listed);
+        assert_eq!(
+            path_named(&listed, Reading::AsListed, at(vec![listed.clone()]))?,
+            listed
+        );
         // As typed, when nothing is there either way: the caller says so.
-        assert_eq!(path_named(&listed, at(vec![]))?, listed);
+        assert_eq!(path_named(&listed, Reading::AsListed, at(vec![]))?, listed);
         // Both there: nothing is chosen, and both are shown.
-        let Err(err) = path_named(&listed, at(vec![listed.clone(), raw(b"/caf\xe9")])) else {
+        let Err(err) = path_named(
+            &listed,
+            Reading::AsListed,
+            at(vec![listed.clone(), raw(b"/caf\xe9")]),
+        ) else {
             return Err(anyhow!("one of two entries was chosen"));
         };
         let told = err.to_string();
@@ -433,13 +473,25 @@ mod tests {
         // A malformed escape, with something there as typed or not.
         let malformed = raw(b"/a\\b");
         assert_eq!(
-            path_named(&malformed, at(vec![malformed.clone()]))?,
+            path_named(&malformed, Reading::AsListed, at(vec![malformed.clone()]))?,
             malformed
         );
-        let Err(err) = path_named(&malformed, at(vec![])) else {
+        let Err(err) = path_named(&malformed, Reading::AsListed, at(vec![])) else {
             return Err(anyhow!("a malformed escape named something"));
         };
         assert!(err.to_string().contains("followed by `b`"), "{err:#}");
+        // Literal, the bytes alone, whatever is there.
+        for there in [
+            vec![],
+            vec![listed.clone(), raw(b"/caf\xe9")],
+            vec![raw(b"/caf\xe9")],
+        ] {
+            assert_eq!(path_named(&listed, Reading::Literal, at(there))?, listed);
+        }
+        assert_eq!(
+            path_named(&malformed, Reading::Literal, at(vec![]))?,
+            malformed
+        );
         Ok(())
     }
 

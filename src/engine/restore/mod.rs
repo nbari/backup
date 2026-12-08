@@ -33,7 +33,7 @@ use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, SqliteCatalog},
     engine::{
         run::scan_worker_count,
-        view::{ViewTarget, open_at_version, parse_target, path_named},
+        view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
     },
     storage::{BlobId, BlobStore, DestinationKind, Namespace, ObjectKey, SinkFailed, Store},
     utils::{
@@ -106,6 +106,20 @@ pub fn select(
     target: Option<&OsStr>,
     version: Option<i64>,
 ) -> Result<Option<Selection>> {
+    select_as(config_dir, name, target, version, Reading::AsListed)
+}
+
+/// [`select`], with the path of `target` read as `reading` says.
+///
+/// # Errors
+/// As [`select`].
+pub fn select_as(
+    config_dir: &Path,
+    name: &str,
+    target: Option<&OsStr>,
+    version: Option<i64>,
+    reading: Reading,
+) -> Result<Option<Selection>> {
     let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
         return Ok(None);
     };
@@ -117,7 +131,7 @@ pub fn select(
                 anyhow!("Backup \"{name}\" has no file with id {id} in version {version}.")
             })?,
             // As typed, or as a listing spells it (see `path_named`).
-            ViewTarget::Path(path) => path_named(&path, |path| {
+            ViewTarget::Path(path) => path_named(&path, reading, |path| {
                 Ok(files
                     .iter()
                     .any(|file| file.path == path || file.path.starts_with(path)))
@@ -1210,6 +1224,42 @@ mod tests {
         assert_eq!(selected(&printed(&typed))?, vec![bytes(&typed)]);
         let spelled = fx.src.join("xA");
         assert_eq!(selected(spelled.as_os_str())?, vec![bytes(&spelled)]);
+
+        // Three directories that two spellings each answer for: `t` and a tab,
+        // `t\x09` and `t\\x09` as typed. The middle one is reached by its
+        // bytes, read literally; each reading is the one asked for.
+        for name in ["t\t", "t\\x09", "t\\\\x09"] {
+            fs::create_dir(fx.src.join(name))?;
+            fs::write(fx.src.join(name).join("in"), name)?;
+        }
+        fx.run().await?;
+        let middle = fx.src.join("t\\x09");
+        for spelling in [middle.clone(), PathBuf::from(printed(&middle))] {
+            let Err(err) = select(&fx.cfg, "t", Some(spelling.as_os_str()), None) else {
+                return Err(anyhow!("one of two entries was chosen"));
+            };
+            assert!(err.to_string().contains("--literal"), "{err:#}");
+        }
+        let literally = |target: &Path| -> Result<Vec<Vec<u8>>> {
+            let selection = select_as(
+                &fx.cfg,
+                "t",
+                Some(target.as_os_str()),
+                None,
+                Reading::Literal,
+            )?
+            .ok_or_else(|| anyhow!("no completed version"))?;
+            Ok(selection
+                .files
+                .iter()
+                .map(|file| file.path.as_os_str().as_bytes().to_vec())
+                .collect())
+        };
+        assert_eq!(literally(&middle)?, vec![bytes(&middle.join("in"))]);
+        let tab = fx.src.join("t\t");
+        assert_eq!(literally(&tab)?, vec![bytes(&tab.join("in"))]);
+        // Literal, a printed spelling is only its characters.
+        assert!(literally(&fx.src.join("t\\x09\\x09")).is_err());
 
         // An escaped `/` is no `/`: it does not reach below a directory.
         let Err(err) = select(

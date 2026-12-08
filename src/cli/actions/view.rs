@@ -2,7 +2,7 @@ use crate::{
     cli::{actions::Action, globals::GlobalArgs},
     db::sqlite::DestinationSeal,
     engine::view::{
-        ViewTarget, build_tree, load_snapshot, parse_target, render_lines, resolve_file,
+        Reading, ViewTarget, build_tree, load_snapshot, parse_target, render_lines, resolve_file,
         version_seals,
     },
     utils::format::escaped_path,
@@ -20,12 +20,14 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         depth,
         version,
         target,
+        literal,
     } = action
     {
+        let reading = Reading::from_literal(literal);
         match target.as_deref().map(parse_target).transpose()? {
             Some(ViewTarget::Id(id)) => show_file(globals, &name, version, id)?,
             Some(ViewTarget::Path(root)) => {
-                list_tree(globals, &name, version, depth, Some(&root))?;
+                list_tree(globals, &name, version, depth, Some((&root, reading)))?;
             }
             None => list_tree(globals, &name, version, depth, None)?,
         }
@@ -39,7 +41,7 @@ fn list_tree(
     name: &str,
     version: Option<i64>,
     depth: usize,
-    root: Option<&Path>,
+    root: Option<(&Path, Reading)>,
 ) -> Result<()> {
     let Some(snapshot) = load_snapshot(&globals.home, name, version, root)? else {
         println!(

@@ -10,6 +10,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Name required"))?,
         target: matches.get_one("target").cloned(),
+        literal: matches.get_flag("literal"),
         version: matches.get_one("version").copied(),
         into: matches
             .get_one::<PathBuf>("into")

@@ -1,5 +1,5 @@
 use super::validators;
-use clap::{Arg, Command, value_parser};
+use clap::{Arg, ArgAction, Command, value_parser};
 use std::ffi::OsString;
 
 pub fn command() -> Command {
@@ -17,6 +17,15 @@ pub fn command() -> Command {
                 .help("A file id (e.g. 7 or #7) to resolve, or an absolute path to drill into")
                 // A path is taken as typed: a name need not be valid UTF-8.
                 .value_parser(value_parser!(OsString)),
+        )
+        .arg(
+            Arg::new("literal")
+                .long("literal")
+                .help(
+                    "Take the path as its bytes alone, never as a listing spells one \
+                     (\\xNN, \\\\)",
+                )
+                .action(ArgAction::SetTrue),
         )
         .arg(
             Arg::new("depth")
@@ -52,6 +61,8 @@ mod tests {
         );
         assert_eq!(matches.get_one::<usize>("depth").copied(), Some(2));
         assert_eq!(matches.get_one::<i64>("version").copied(), None);
+        assert!(!matches.get_flag("literal"));
+        assert!(matches_for(&["view", "test", "/a", "--literal"])?.get_flag("literal"));
         Ok(())
     }
 

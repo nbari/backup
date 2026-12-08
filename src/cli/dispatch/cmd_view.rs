@@ -11,5 +11,6 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         depth: matches.get_one("depth").copied().unwrap_or(2),
         version: matches.get_one("version").copied(),
         target: matches.get_one("target").cloned(),
+        literal: matches.get_flag("literal"),
     })
 }

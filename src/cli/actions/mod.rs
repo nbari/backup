@@ -68,6 +68,8 @@ pub enum Action {
         depth: usize,
         version: Option<i64>,
         target: Option<OsString>,
+        /// The path of `target` as its bytes alone.
+        literal: bool,
     },
     Edit {
         name: String,
@@ -81,6 +83,8 @@ pub enum Action {
     Restore {
         name: String,
         target: Option<OsString>,
+        /// The path of `target` as its bytes alone.
+        literal: bool,
         version: Option<i64>,
         into: PathBuf,
         overwrite: bool,

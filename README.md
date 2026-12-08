@@ -557,8 +557,11 @@ What is in the way stays, unless you say otherwise:
   a volume may take for the same name: one that differs in case, in Unicode
   normalization (`é` composed or as `e` and an accent), or by characters a
   volume does not see (such as a zero-width joiner), as APFS, HFS+ and a
-  casefolded ext4 may. A restored file or directory with such a name is
-  reported, not written. Two things are not recognized: a part of
+  casefolded ext4 may. When the catalog's own file name is not ASCII (a
+  catalog reached through a link), those rules go beyond what can be told, and
+  every name in that directory that ends as the side file does (`.db-wal`) is
+  kept free. A restored file or directory with such a name is reported, not
+  written. Two things are not recognized: a part of
   such a directory that is mounted a second time somewhere else, and what a
   link *inside* a destination leads to. Do not restore over those.
 - Two files whose names are the same to the filesystem restored into (`A` and
@@ -693,9 +696,15 @@ is an error that says what is wrong. When both readings find something (a name
 with the characters `\xE9` in it, and one with that byte), nothing is chosen:
 both are shown, as a listing spells them. The first is then given as it is
 listed (its backslash doubled), the second by its raw bytes, or, for a file, by
-its id. Typing the raw bytes, for example `$'/data/caf\xe9'` in bash or zsh,
-always works, and is the way to give such a path to `-d`, `-f`, `--rm-dir` or
-`--rm-file`.
+its id. `--literal` takes the path as its bytes alone, never as a listing
+spells one, and always reaches the entry those bytes name:
+
+```bash
+backup restore mybackup --literal $'/data/caf\xe9.txt' --into /tmp/restored
+```
+
+Raw bytes, as `$'…'` in bash or zsh, are also the way to give such a path to
+`-d`, `-f`, `--rm-dir` or `--rm-file`.
 Destinations (`-t`) are text: the path of a local destination has to be valid
 UTF-8.
 
