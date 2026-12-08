@@ -160,8 +160,10 @@ versions have are not copied to a destination that was added later, so those
 versions stay restorable only from the destinations that had them.
 
 Removing a destination (`backup edit mybackup --rm-to <path>`) forgets what it holds.
-Added again, it counts as empty and the next run fills it again; the files
-already there are overwritten, not trusted.
+Added again, it counts as empty and the next run fills it again. The files
+already there are not trusted: one that is exactly what the catalog has on
+record is taken, and anything else is left as it is and reported (move it away
+for the next run to store the file's content there).
 
 A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever

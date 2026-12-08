@@ -557,6 +557,10 @@ impl BlobStore for LocalStore {
         .await?
     }
 
+    /// A blob is synced like one that [`BlobStore::put_spooled`] writes
+    /// ([`Durability::Lenient`]); the other objects count only once their
+    /// names are on disk ([`Durability::Strict`]).
+    ///
     /// An object that is there is compared with `blob`, byte for byte, first.
     /// Otherwise `blob` is written to a temporary file of its own in `.tmp`,
     /// synced, and given its name with a hard link, which fails when the name
@@ -570,17 +574,24 @@ impl BlobStore for LocalStore {
         let (directory, _) = self.place(key);
         let (store, blob, key, hold) =
             (self.unheld(), blob.clone(), key.clone(), self.hold.clone());
+        let durability = if matches!(key, ObjectKey::Blob(_)) {
+            Durability::Lenient
+        } else {
+            Durability::Strict
+        };
 
         tokio::task::spawn_blocking(move || {
             let _hold = hold;
-            let root = store.open_root_to_write(Durability::Strict)?;
-            let fd = store.make_directory(&root, &components, Durability::Strict)?;
+            let root = store.open_root_to_write(durability)?;
+            let fd = store.make_directory(&root, &components, durability)?;
             let created = if exists_at(&fd, &name, &directory.join(&name))? {
-                confirm(&fd, &directory, &name, &blob)
+                confirm(&fd, &directory, &name, &blob, durability)
             } else {
                 store
                     .make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)
-                    .and_then(|tmp| create_by_link(&tmp, &fd, &directory, &name, &blob))
+                    .and_then(|tmp| {
+                        create_by_link(&tmp, &fd, (&directory, &name), &blob, durability)
+                    })
             };
             created.map_err(|err| match err.downcast::<Taken>() {
                 Ok(Taken) => AlreadyThere { key }.into(),
@@ -807,9 +818,9 @@ impl std::error::Error for Taken {}
 fn create_by_link(
     tmp_directory: &OwnedFd,
     directory: &OwnedFd,
-    path: &Path,
-    name: &str,
+    (path, name): (&Path, &str),
     blob: &Spooled,
+    durability: Durability,
 ) -> Result<()> {
     let object = path.join(name);
     let (tmp, mut file) = temporary_file(tmp_directory, path, name)?;
@@ -836,8 +847,8 @@ fn create_by_link(
     let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
 
     match linked {
-        Ok(()) => sync_directory_fd(directory, path, Durability::Strict).map(|_| ()),
-        Err(Errno::EXIST) => confirm(directory, path, name, blob),
+        Ok(()) => sync_directory_fd(directory, path, durability).map(|_| ()),
+        Err(Errno::EXIST) => confirm(directory, path, name, blob, durability),
         Err(err) => Err(anyhow!("cannot create {}: {err}", object.display())),
     }
 }
@@ -904,7 +915,13 @@ fn regular_file_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool>
 /// Take the object `name` in `directory` (at `path`) as `blob` if it has
 /// exactly its bytes, once it and its name are on disk; [`Taken`] if it has
 /// other bytes or is not a file.
-fn confirm(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Result<()> {
+fn confirm(
+    directory: &OwnedFd,
+    path: &Path,
+    name: &str,
+    blob: &Spooled,
+    durability: Durability,
+) -> Result<()> {
     let object = path.join(name);
     // A link is not the object, whatever it leads to.
     let fd = match openat(
@@ -935,7 +952,7 @@ fn confirm(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Resu
     }
     file.sync_all()
         .map_err(|err| anyhow!("cannot sync {}: {err}", object.display()))?;
-    sync_directory_fd(directory, path, Durability::Strict).map(|_| ())
+    sync_directory_fd(directory, path, durability).map(|_| ())
 }
 
 /// Compares what is written to it with what `file` holds from where it is on.

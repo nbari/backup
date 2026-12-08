@@ -12,3 +12,4 @@ pub(crate) mod testing;
 pub mod verify;
 pub mod view;
 pub mod wkey;
+pub(crate) mod write;

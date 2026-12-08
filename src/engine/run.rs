@@ -1,17 +1,15 @@
 use crate::{
-    db::sqlite::{
-        CopyState, Destination, DestinationSeal, ScanRecord, ScannedFile, SealedKey, SqliteCatalog,
-    },
+    db::sqlite::{Destination, DestinationSeal, ScanRecord, ScannedFile, SqliteCatalog},
     engine::{
         destination,
         lock::CatalogLock,
         seal::{Sealed, Sealing, Source},
         wkey,
+        write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
     },
     storage::{
         BlobCopy, BlobId, Namespace, Store, read_blob,
         spool::{Scratch, Spooled},
-        store_blob,
     },
     utils::{
         format::escaped_path,
@@ -270,16 +268,6 @@ type UploadTasks = Tasks<Result<Supplied>>;
 /// their work give it up.
 type Stop = Arc<AtomicBool>;
 
-/// What is recorded with the first copy of a blob that was sealed now: the
-/// wrapped content key, the ephemeral public key it was wrapped with, and the
-/// digest of the blob.
-#[derive(Clone)]
-struct FreshKey {
-    wrapped: Vec<u8>,
-    eph: [u8; 32],
-    digest: BlobDigest,
-}
-
 /// Wait for every task of a phase that failed, so none of them is still reading
 /// sources or writing to a destination or the skipped-files log once the run has
 /// returned. A task that is dropped instead keeps running, and keeps its share of
@@ -515,6 +503,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         catalog,
         public_key,
         catalog_key,
+        scratch,
         files,
         version,
         scan_skipped,
@@ -537,6 +526,8 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         .filter(|(index, _)| !has_failed(&failures, *index))
         .map(|(_, target)| target.id)
         .collect();
+    let recorder = Recorder::new(catalog.clone(), lock.clone());
+    reconcile_targets(&recorder, &targets, &admitted, scratch, &failures).await?;
     let targets = Arc::new(targets);
 
     // Upload phase; metadata-only if no destination can be written to.
@@ -865,6 +856,34 @@ fn fail(failures: &Failures, index: usize, reason: &str) {
 }
 
 /// Record the first blob that a working target did not get.
+/// Reconcile what a run or a repair that was stopped left of its writes at the
+/// `admitted` targets, before anything is planned: a blob that it put in place
+/// whole counts (and keeps its key), so nothing is planned to go where it is.
+/// A write that cannot be told leaves its destination incomplete.
+async fn reconcile_targets(
+    recorder: &Recorder,
+    targets: &[Target],
+    admitted: &[i64],
+    scratch: &Scratch,
+    failures: &Failures,
+) -> Result<()> {
+    let places: Vec<Place<'_>> = targets
+        .iter()
+        .filter(|target| admitted.contains(&target.id))
+        .map(|target| Place {
+            dest_id: target.id,
+            name: &target.name,
+            store: &target.store,
+        })
+        .collect();
+    for (dest_id, trouble) in reconcile(recorder, &places, scratch).await? {
+        if let Some(index) = targets.iter().position(|target| target.id == dest_id) {
+            note_incomplete(failures, index, &trouble);
+        }
+    }
+    Ok(())
+}
+
 fn note_incomplete(failures: &Failures, index: usize, reason: &str) {
     failures
         .lock()
@@ -979,7 +998,7 @@ async fn run_uploads(
     let worker_count = scan_worker_count();
     let semaphore = Arc::new(Semaphore::new(worker_count));
     let available_workers = new_worker_pool(worker_count);
-    let recording = Recording::default();
+    let recorder = Recorder::new(catalog.clone(), lock.clone());
 
     for upload in uploads {
         let semaphore = semaphore.clone();
@@ -988,9 +1007,7 @@ async fn run_uploads(
         let stop = stop.clone();
         let lock = lock.clone();
         let supplier = Supplier {
-            catalog: catalog.clone(),
-            lock: lock.clone(),
-            recording: recording.clone(),
+            recorder: recorder.clone(),
             targets: targets.clone(),
             sealing: Sealing {
                 public_key,
@@ -1037,18 +1054,10 @@ async fn run_uploads(
     Ok(supplied)
 }
 
-/// The turn to write to the catalog, among the upload tasks of a run. The
-/// catalog has one writer at a time; the others would wait for it inside SQLite,
-/// where a wait that is too long is an error.
-type Recording = Arc<Mutex<()>>;
-
 /// What an upload task needs to bring one blob to its destinations.
 struct Supplier {
-    catalog: SqliteCatalog,
-    /// For the thread that records a copy: it writes also when the run is no
-    /// longer there to wait for it.
-    lock: LockShare,
-    recording: Recording,
+    /// Records the copies, and the keys of the blobs that are sealed now.
+    recorder: Recorder,
     targets: Arc<Vec<Target>>,
     sealing: Sealing,
     skipped_files_log: PathBuf,
@@ -1088,11 +1097,12 @@ impl Supplier {
         }
         let id = BlobId::new(hash)?;
 
-        // The key comes with a blob that is sealed now. A blob that is copied
-        // is opened by the key on record.
-        let (blob, key) = match supply {
+        // The key comes with a blob that is sealed now, and is proposed for
+        // the content before the blob is written anywhere. A blob that is
+        // copied is opened by the key on record.
+        let blob = match supply {
             Supply::Copy(holders) => match self.read_copy(&id, &holders).await? {
-                Ok(blob) => (blob, None),
+                Ok(blob) => blob,
                 Err(reason) => {
                     for index in to {
                         note_incomplete(&self.failures, index, &reason);
@@ -1111,7 +1121,13 @@ impl Supplier {
                     eph: sealed.key.ephemeral_public_key,
                     digest: sealed.blob.digest(),
                 };
-                (sealed.blob, Some(key))
+                if let Err(reason) = propose(&self.recorder, hash, key).await? {
+                    for index in to {
+                        note_incomplete(&self.failures, index, &reason);
+                    }
+                    return Ok(supplied);
+                }
+                sealed.blob
             }
         };
 
@@ -1120,15 +1136,21 @@ impl Supplier {
                 continue;
             }
             let target = target_at(&self.targets, index)?;
-            match store_blob(&target.store, &id, &blob).await {
-                // Until the copy is on record nothing says that the destination
-                // holds this blob, so a run that ends in between leaves a blob
-                // that is not trusted: the next run writes it again.
-                Ok(()) => {
-                    self.record_copy(hash, key.clone(), target.id).await?;
-                    supplied.copies.push(target.id);
-                }
-                Err(err) => fail(
+            match write_blob(&self.recorder, &target.store, target.id, &id, &blob).await? {
+                Wrote::Copy => supplied.copies.push(target.id),
+                Wrote::Refused(reason) => note_incomplete(&self.failures, index, &reason),
+                Wrote::Foreign => note_incomplete(
+                    &self.failures,
+                    index,
+                    &format!(
+                        "another object is at the name of {hash}, and is left as it is: it is \
+                         not a blob this backup stored there. Move it away for the next run to \
+                         store {hash} there"
+                    ),
+                ),
+                // The write stays on record: the next run or repair reconciles
+                // it with what is there.
+                Wrote::Failed(err) => fail(
                     &self.failures,
                     index,
                     &format!("cannot store {hash}: {err}"),
@@ -1137,36 +1159,6 @@ impl Supplier {
         }
 
         Ok(supplied)
-    }
-
-    /// Record that a destination has the blob now: with the key the blob was
-    /// sealed under if it was sealed in this run, which makes the key the one
-    /// on record for the content, and otherwise under the key on record.
-    async fn record_copy(&self, hash: &str, key: Option<FreshKey>, dest_id: i64) -> Result<()> {
-        let catalog = self.catalog.clone();
-        let lock = self.lock.clone();
-        let recording = self.recording.clone();
-        let hash = hash.to_string();
-
-        tokio::task::spawn_blocking(move || {
-            // The commit goes through on this thread even when the run is no
-            // longer there to wait for it.
-            let _lock = lock;
-            let _turn = recording.lock().unwrap_or_else(PoisonError::into_inner);
-            match key {
-                Some(key) => catalog.record_sealed_copy(
-                    &hash,
-                    &SealedKey {
-                        wrapped: &key.wrapped,
-                        eph: &key.eph,
-                        digest: key.digest,
-                    },
-                    dest_id,
-                ),
-                None => catalog.record_copy_states(&[(hash, dest_id, CopyState::Uploaded)]),
-            }
-        })
-        .await?
     }
 
     /// Read the blob from the first of the destinations holding it that still
@@ -1216,10 +1208,10 @@ impl Supplier {
 
     /// The digest on record for the blob of a content id.
     async fn digest_of(&self, id: &BlobId) -> Result<Option<BlobDigest>> {
-        let catalog = self.catalog.clone();
         let hash = id.as_str().to_string();
-
-        tokio::task::spawn_blocking(move || catalog.blob_digest(&hash)).await?
+        self.recorder
+            .call(move |catalog| catalog.blob_digest(&hash))
+            .await
     }
 
     /// Seal the content from the first of its source files that still has it:
@@ -1962,7 +1954,7 @@ async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        db::sqlite::{RestoreEntry, SqliteCatalog},
+        db::sqlite::{CopyState, RestoreEntry, SqliteCatalog},
         engine::testing::{Blobs, TempRoot},
         utils::{
             crypto::{backup_keys, content_key_aad, content_keypair, decrypt, generate_file_key},
@@ -2736,8 +2728,13 @@ mod tests {
         Ok(())
     }
 
+    /// An object at the name of a blob that this catalog did not write there
+    /// (another catalog's, bytes from elsewhere) is left as it is: it is not
+    /// written over, the destination does not hold the content, and the
+    /// version is not held there. Once it is moved away, the next run stores
+    /// the blob.
     #[tokio::test]
-    async fn run_overwrites_orphan_blob_from_interrupted_run() -> Result<()> {
+    async fn run_leaves_an_object_it_did_not_write() -> Result<()> {
         use crate::{
             engine::{
                 create::{CreateBackupRequest, created as create},
@@ -2764,29 +2761,45 @@ mod tests {
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let naming_key: NamingKey =
             Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
-
-        // Simulate an interrupted run: an orphan blob exists at the content id
-        // (bytes from a lost key), but there is no Files row for it.
         let id = blake3_keyed_bytes(b"hello world", &naming_key);
         let store = Blobs::new(&dest);
-        store.put(&id, b"garbage from a cancelled run").await?;
+        store.put(&id, b"not a blob of this catalog").await?;
+        let run_once = || async {
+            run(RunBackupRequest {
+                name: "t".to_string(),
+                config_dir: cfg.clone(),
+                ignore_rules: IgnoreRules::backupignore_only(),
+                dry_run: false,
+                temp_dir: None,
+                lock: CatalogLock::try_acquire(&cfg, "t")?,
+                progress: None,
+                naming_key: naming_key.clone(),
+                catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
+            })
+            .await
+        };
 
-        run(RunBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            temp_dir: None,
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-            progress: None,
-            naming_key,
-            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
-        })
-        .await?;
-
-        // The run must overwrite the orphan so the stored blob matches the key
-        // it recorded — i.e. it decrypts to the real content.
+        let result = run_once().await?;
+        assert_eq!(store.get(&id).await?, b"not a blob of this catalog");
+        let [report] = result.destinations.as_slice() else {
+            return Err(anyhow!("one destination"));
+        };
+        assert!(!report.held);
+        let DestinationOutcome::Failed(reason) = &report.outcome else {
+            return Err(anyhow!("the destination was said to be supplied"));
+        };
+        assert!(reason.contains("left as it is"), "{reason}");
         let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        assert_eq!(catalog.recorded_copies()?.get(&id), Some(&Vec::new()));
+
+        // Still there at the next run: still left.
+        run_once().await?;
+        assert_eq!(store.get(&id).await?, b"not a blob of this catalog");
+
+        // Moved away: the blob is stored, under the key on record.
+        store.remove(&id).await?;
+        let result = run_once().await?;
+        assert!(result.destinations.iter().all(|report| report.held));
         let (wrapped, eph) = catalog
             .wrapped_content_key(&id)?
             .ok_or_else(|| anyhow!("no wrapped key"))?;
@@ -2795,8 +2808,7 @@ mod tests {
             .as_slice()
             .try_into()
             .map_err(|_| anyhow!("bad key length"))?;
-        let blob = store.get(&id).await?;
-        let plaintext = open_content(&blob, &id, &key)?;
+        let plaintext = open_content(&store.get(&id).await?, &id, &key)?;
         assert_eq!(plaintext.as_slice(), b"hello world");
 
         Ok(())

@@ -90,22 +90,37 @@ digest of the sealed blob (`BlobDigest`: length and plain BLAKE3, `blob_len` and
 `blob_hash` in `Files`). A copy is passed on (`run` backfill, repair) only after
 its bytes are compared with that digest; `verify` compares the size, `verify
 --deep` the bytes; a repair without a recorded copy to work from works from an
-unrecorded one that matches, and writes it again where it is before it counts. A copy is recorded as soon as its blob is in
-place and before the next copy of that blob is written, together with the key
-of a blob that was sealed now (`record_sealed_copy`), so a run that is stopped
-keeps what it stored; the version's file set is recorded at the end
-(`record_scan`), which also records every version a destination holds in full
-by then. A content key is replaced only when no copy is on record under it (at any
-destination, one that cannot be reached included) and no write of its blob is
-intended (`WriteIntents`), in the transaction that records the first copy made
-under the new one. Content can be
+unrecorded one that matches, and puts it on disk again where it is before it
+counts. Both writers write a blob only through `engine::write::write_blob`: a
+blob sealed now is proposed first (`propose`, `Proposals`), the write is on
+record before it begins (`intend_write`, `WriteIntents`, with an attempt number
+that whatever is found of it is checked against), the blob is created where
+nothing is at its name or taken where exactly its bytes are (`store_blob`), and
+the copy counts by `record_written_copy`, which makes a proposed encoding the
+content's with its first copy (and raises `rekey_gen` when a catalog published
+before may hold another key, or none, for it). An object at a blob's name that
+is not the blob on record is never written over, by a run or a repair: it is a
+conflict on record, and the destination lacks the blob until it is moved away.
+A write intended and not recorded (a stopped command, a store that failed) is
+reconciled before anything else is written at its destination
+(`write::reconcile`): its blob there whole counts, nothing there gives it up,
+another object is a conflict, and one that cannot be told stays on record and
+keeps its key. So a run that is stopped keeps what it stored; the version's
+file set is recorded at the end (`record_scan`), which also records every
+version a destination holds in full by then. A content key is replaced only
+when no copy is on record under it (at any destination, one that cannot be
+reached included) and no write of its blob is intended, in the transaction
+that records the first copy made under the new one; a proposal that no write
+intends any more does nothing, and gives way to the next one or to a write of
+the blob on record. Content can be
 on record without a version that has it (a stopped run): `run` uses such
 copies; `verify` owes that content to no destination, but checks the copies on
 record, because the next run goes by them.
 The engine reaches a destination only through the `BlobStore` trait and typed
 `ObjectKey`s (`src/storage/mod.rs`); it never builds a path or an object name,
 and a destination string is classified in one place
-(`DestinationKind::of_target`). A blob is written only through `store_blob`,
+(`DestinationKind::of_target`). A blob is written only through `store_blob`
+(create or confirm, never replace; called from `engine::write`),
 and a copy is read to be passed on or counted as the blob only through
 `read_blob` (the blob, spooled) and `check_blob` (the answer alone), which
 count it when the whole object has the digest on record
@@ -178,8 +193,9 @@ scans a `.wkey` of the configuration directory. Catalog tags (`utils::tag`) are
 keyed BLAKE3 over length-prefixed fields and are compared only through their
 own `verify`.
 
-Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): a repair
-overwrites a blob only after the loss of its copy is committed.
+Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): the
+write of a blob is on record before the blob is put, and a copy counts only by
+the commit that records it.
 
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are

@@ -1,0 +1,292 @@
+//! How a blob is written at a destination, by `run` and by `verify --repair`
+//! alike, and how the writes that a command which was stopped left behind are
+//! reconciled.
+//!
+//! A write is on record before it begins ([`SqliteCatalog::intend_write`]):
+//! whatever it leaves at the destination is then known for this catalog's
+//! own, and the key that opens it stays on record until the write is
+//! reconciled. The blob is created only where nothing is at its name, or taken
+//! where exactly its bytes are ([`store_blob`]); another object there is never
+//! written over, and is recorded as a conflict. The copy counts once it is in
+//! place ([`SqliteCatalog::record_written_copy`]), which makes a proposed
+//! encoding the one of the content with its first copy.
+//!
+//! A write that was intended and not recorded (the command was stopped, or
+//! the store failed after the blob may have been put in place) is reconciled
+//! before anything else is written at its destination: the blob of the intent
+//! in place is a copy, nothing there gives the write up, and another object
+//! is a conflict. One whose destination cannot be read stays as it is.
+
+use crate::{
+    db::sqlite::{IntentFound, Refused, SealedKey, SqliteCatalog, WriteIntent},
+    engine::lock::CatalogLock,
+    storage::{
+        AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, Store, read_blob,
+        spool::{Scratch, Spooled},
+        store_blob,
+    },
+    utils::hash::BlobDigest,
+};
+use anyhow::Result;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Writes to the catalog for the tasks of a command, one at a time and off
+/// the threads that wait for I/O: the catalog has one writer at a time, and
+/// the others would wait for it inside SQLite, where a wait that is too long
+/// is an error. Each write holds a share of the backup's lock, so it goes
+/// through also when the command is no longer there to wait for it.
+#[derive(Clone)]
+pub(crate) struct Recorder {
+    catalog: SqliteCatalog,
+    lock: Arc<CatalogLock>,
+    turn: Arc<Mutex<()>>,
+}
+
+impl Recorder {
+    pub(crate) fn new(catalog: SqliteCatalog, lock: Arc<CatalogLock>) -> Self {
+        Self {
+            catalog,
+            lock,
+            turn: Arc::default(),
+        }
+    }
+
+    /// Run `op` on the catalog, in its turn.
+    ///
+    /// # Errors
+    /// Returns the error of `op`, or one if it could not be run.
+    pub(crate) async fn call<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&SqliteCatalog) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (catalog, lock, turn) = (self.catalog.clone(), self.lock.clone(), self.turn.clone());
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+            op(&catalog)
+        })
+        .await?
+    }
+}
+
+/// A key that a blob was sealed under now, to be proposed for its content.
+#[derive(Clone)]
+pub(crate) struct FreshKey {
+    pub(crate) wrapped: Vec<u8>,
+    pub(crate) eph: [u8; 32],
+    pub(crate) digest: BlobDigest,
+}
+
+/// Propose `key` as the new encoding of `hash` ([`SqliteCatalog::propose`]):
+/// `Ok(Err(reason))` when the encoding on record is still needed, and the
+/// content cannot be sealed again now.
+///
+/// # Errors
+/// Returns an error if the catalog cannot be written.
+pub(crate) async fn propose(
+    recorder: &Recorder,
+    hash: &str,
+    key: FreshKey,
+) -> Result<std::result::Result<(), String>> {
+    let hash = hash.to_string();
+    refused(
+        recorder
+            .call(move |catalog| {
+                catalog.propose(
+                    &hash,
+                    &SealedKey {
+                        wrapped: &key.wrapped,
+                        eph: &key.eph,
+                        digest: key.digest,
+                    },
+                )
+            })
+            .await,
+    )
+}
+
+/// What became of the write of a blob at a destination.
+pub(crate) enum Wrote {
+    /// The blob is in place there, and its copy is on record.
+    Copy,
+    /// The catalog does not allow the write now: why. Nothing was written.
+    Refused(String),
+    /// Another object is at the blob's name: it is left as it is, and the
+    /// conflict is on record.
+    Foreign,
+    /// The store did not take the blob. The write stays on record, to be
+    /// reconciled: the blob may be in place all the same.
+    Failed(anyhow::Error),
+}
+
+/// Write `blob`, the blob of `id`, at the destination `dest_id` (whose store
+/// is `store`), and record the copy: intended first, then created or taken
+/// where exactly it is, then counted.
+///
+/// # Errors
+/// Returns an error if the catalog cannot be written. What the store does is
+/// the answer, not an error.
+pub(crate) async fn write_blob(
+    recorder: &Recorder,
+    store: &Store,
+    dest_id: i64,
+    id: &BlobId,
+    blob: &Spooled,
+) -> Result<Wrote> {
+    let (hash, digest) = (id.to_string(), blob.digest());
+    let intended = recorder
+        .call(move |catalog| catalog.intend_write(&hash, dest_id, digest))
+        .await;
+    let attempt = match refused(intended)? {
+        Ok(attempt) => attempt,
+        Err(reason) => return Ok(Wrote::Refused(reason)),
+    };
+    let intent = WriteIntent {
+        hash: id.to_string(),
+        dest_id,
+        digest,
+        attempt,
+        conflict: false,
+    };
+
+    match store_blob(store, id, blob).await {
+        Ok(()) => {
+            recorder
+                .call(move |catalog| {
+                    catalog.record_written_copy(&intent.hash, dest_id, intent.digest, attempt)
+                })
+                .await?;
+            Ok(Wrote::Copy)
+        }
+        Err(err) if err.downcast_ref::<AlreadyThere>().is_some() => {
+            recorder
+                .call(move |catalog| catalog.resolve_intent(&intent, IntentFound::Foreign))
+                .await?;
+            Ok(Wrote::Foreign)
+        }
+        Err(err) => Ok(Wrote::Failed(err)),
+    }
+}
+
+/// A destination whose writes are reconciled: admitted, and held to the
+/// place it was admitted at.
+pub(crate) struct Place<'a> {
+    pub(crate) dest_id: i64,
+    pub(crate) name: &'a str,
+    pub(crate) store: &'a Store,
+}
+
+/// Reconcile the writes on record at `places` that were not, and look again
+/// at the conflicts there: of every content, also one that no version has.
+/// The blob of a write that is in place whole is a copy (put on disk again,
+/// then counted), nothing at its name gives the write up, and another object
+/// there is a conflict, left as it is; a conflict whose object is gone is
+/// given up too. Gives, for each write that could not be told, its
+/// destination and why: it stays on record, and keeps its key.
+///
+/// # Errors
+/// Returns an error if the catalog cannot be read or written, or a blob that
+/// is read cannot be spooled.
+pub(crate) async fn reconcile(
+    recorder: &Recorder,
+    places: &[Place<'_>],
+    scratch: &Scratch,
+) -> Result<Vec<(i64, String)>> {
+    let at: Vec<i64> = places.iter().map(|place| place.dest_id).collect();
+    let intents = recorder
+        .call(move |catalog| catalog.write_intents(&at))
+        .await?;
+    let mut troubles = Vec::new();
+    for intent in intents {
+        let Some(place) = places.iter().find(|place| place.dest_id == intent.dest_id) else {
+            continue;
+        };
+        let id = BlobId::new(&intent.hash)?;
+        let found = if intent.conflict {
+            match place.store.head(&ObjectKey::Blob(id.clone())).await {
+                Ok(None) => Some(IntentFound::Absent),
+                // Still there, or not known: it stays a conflict.
+                Ok(Some(_)) | Err(_) => None,
+            }
+        } else {
+            match read_blob(place.store, &id, intent.digest, scratch).await? {
+                BlobCopy::Blob(blob) => {
+                    if let Some(trouble) =
+                        confirm(recorder, place, &id, &blob, intent.clone()).await?
+                    {
+                        troubles.push((place.dest_id, trouble));
+                    }
+                    None
+                }
+                BlobCopy::Damaged => Some(IntentFound::Foreign),
+                BlobCopy::Gone => Some(IntentFound::Absent),
+                BlobCopy::Unread(err) => {
+                    troubles.push((
+                        place.dest_id,
+                        format!(
+                            "cannot tell what a write of {id} left at {}: {err:#}",
+                            place.name
+                        ),
+                    ));
+                    None
+                }
+            }
+        };
+        if let Some(found) = found {
+            recorder
+                .call(move |catalog| catalog.resolve_intent(&intent, found))
+                .await?;
+        }
+    }
+    Ok(troubles)
+}
+
+/// The blob of `intent` is at `place`, whole: put it on disk again (taken
+/// where it is, byte for byte) and count it. Gives why when it could not be.
+async fn confirm(
+    recorder: &Recorder,
+    place: &Place<'_>,
+    id: &BlobId,
+    blob: &Spooled,
+    intent: WriteIntent,
+) -> Result<Option<String>> {
+    match store_blob(place.store, id, blob).await {
+        Ok(()) => {
+            let dest_id = place.dest_id;
+            recorder
+                .call(move |catalog| {
+                    catalog.record_written_copy(
+                        &intent.hash,
+                        dest_id,
+                        intent.digest,
+                        intent.attempt,
+                    )
+                })
+                .await?;
+            Ok(None)
+        }
+        // Replaced since it was read.
+        Err(err) if err.downcast_ref::<AlreadyThere>().is_some() => {
+            recorder
+                .call(move |catalog| catalog.resolve_intent(&intent, IntentFound::Foreign))
+                .await?;
+            Ok(None)
+        }
+        Err(err) => Ok(Some(format!(
+            "cannot put on disk the blob of {id} that a write left at {}: {err:#}",
+            place.name
+        ))),
+    }
+}
+
+/// The answer of a catalog call whose guards may refuse it ([`Refused`]):
+/// `Ok(Err(reason))` for a refusal, the error for any other failure.
+fn refused<T>(result: Result<T>) -> Result<std::result::Result<T, String>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(err) => match err.downcast::<Refused>() {
+            Ok(Refused(reason)) => Ok(Err(reason)),
+            Err(err) => Err(err),
+        },
+    }
+}

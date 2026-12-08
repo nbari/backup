@@ -327,20 +327,23 @@ impl Write for Gathered {
     }
 }
 
-/// Put the blob of `id` in place at `store`. When this succeeds, `sealed` is
-/// what the store holds under the id: it is the one way a run and a repair
-/// write a blob, and what they record a copy on.
+/// Put the blob of `id` in place at `store`, where nothing is at its name,
+/// or take the object that is there when it has exactly these bytes (it is
+/// put on disk again, so a write that stopped before that counts now). When
+/// this succeeds, `sealed` is what the store holds under the id: it is the
+/// one way a run and a repair write a blob, and what they record a copy on.
 ///
-/// The blob takes the place of one that is there. A blob that is found in
-/// place may be sealed under a key the catalog never got, and nothing tells so
-/// far whether it is: keeping it is for when the catalog records what the
-/// sealed bytes are.
+/// An object that is there with other bytes is never written over: it may be
+/// a blob sealed under a key that the catalog does not have (another
+/// encoding of the content, from another catalog), and that is
+/// [`AlreadyThere`].
 ///
 /// # Errors
-/// Returns an error if the blob cannot be stored.
+/// Returns [`AlreadyThere`] for another object at the name, and an error if
+/// the blob cannot be stored or what is there cannot be read.
 pub async fn store_blob<S: BlobStore>(store: &S, id: &BlobId, sealed: &Spooled) -> Result<()> {
     store
-        .put_spooled(&ObjectKey::Blob(id.clone()), sealed)
+        .create_spooled(&ObjectKey::Blob(id.clone()), sealed)
         .await
 }
 

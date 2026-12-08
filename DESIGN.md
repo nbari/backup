@@ -257,10 +257,11 @@ spelled otherwise.) `run` and `verify` use nothing but the trait, through
 place that tells an `s3://` target from a path. Every backend passes the same
 contract tests (`storage::contract`).
 
-- `put` replaces an object that is there (§6.7 says why a blob found in place
-  is written again). `run` and `verify --repair` write a blob only through
-  `store_blob`, which is where a blob can be created only if absent (#39) now
-  that the catalog records what the sealed bytes are (`blob_len`, `blob_hash`).
+- `put` replaces an object that is there; no workflow writes a blob with it.
+  `run` and `verify --repair` write a blob only through `store_blob`, which
+  creates it only where nothing is at its name and takes one that is there with
+  exactly its bytes (`create_spooled`, #39): the catalog records what the
+  sealed bytes are (`blob_len`, `blob_hash`).
 - `get` with a range gives exactly those bytes or fails; `head` tells "absent"
   from "could not tell", which is an error.
 - `list_blobs` gives every blob or fails. `verify` does not use it: it asks
@@ -542,14 +543,21 @@ Each copy is recorded as soon as its blob is in place, with the key the blob was
 sealed under, before the next copy of that blob is begun; the version's file set
 is recorded at the end, in one transaction. A run that is stopped therefore
 keeps what it stored: the next run finds those copies on record, stores what is
-lacking and records the version. What a stopped run can leave behind is a blob
-that was put in place and not yet recorded (at most one for each upload under
-way): it is not trusted, and the next run writes over it, with a copy of the
-blob from a destination that has it on record, or, when none has, with the
-content sealed again. So a blob can still be overwritten on a retry; never one
-that is on record. Putting a blob only where none is (write-once destinations, #39) needs
-a way to tell that a blob found in place is the one the catalog's key opens:
-the digest recorded with the key (`blob_len`, `blob_hash`) is that way. A stopped run also
+lacking and records the version. A write is on record before it begins
+(`WriteIntents`), and a blob sealed now has its key on record before that, as
+a proposal (`Proposals`) that becomes the content's encoding with its first
+copy. What a stopped run can leave behind is a blob that was put in place and
+not yet recorded (at most one for each upload under way): its write is on
+record, and the next command reconciles it before it writes anything else
+there. The blob whole where it was intended is put on disk again and counts;
+nothing there gives the write up; another object there is a conflict; and a
+write whose destination cannot be looked at stays on record and keeps the key
+its blob needs, so the content is not sealed again under another one. A blob is
+never written over: what is at its name and is not the blob on record (damaged,
+another catalog's, anything) is left as it is and reported, and the
+destination lacks the blob until it is moved away. The digest recorded with
+the key (`blob_len`, `blob_hash`) is how a blob found in place is told to be the
+one the catalog's key opens. A stopped run also
 leaves the content it stored on record without a version that has it; if the
 file is gone by the next run, that content stays, unused, until `prune` (#44).
 `verify` owes it to no destination (it is neither missing where it is lacking
@@ -561,14 +569,14 @@ A copy is passed on only when its bytes are those on record: `run` (backfill)
 and `verify --repair` read the copy they work from and compare it with the
 digest before they write it anywhere. One that differs is damaged: `run` leaves
 it and its record alone and the destination incomplete; a repair records it as
-lost and writes it again. A blob found at a destination without a record is
+lost and leaves it as it is (it is not written over), and the destination gets
+the blob once it is moved away. A blob found at a destination without a record is
 not trusted by a check or a run: it may be sealed under a key the catalog never
 got. A repair that has no recorded copy to work from compares it with the
 digest: when it is the blob on record, the recorded key opens it, and it is the
-copy to work from instead of being written over by a re-seal. Its destination
-gets the blob like the others: written again from those bytes (`put`), and then
-recorded, because only a `put` that returned says that the file and its name
-are on disk. Something of the recorded size there that cannot be read may be
+copy to work from instead of a re-seal. Where it is, it is put on disk again
+(compared, and its file and directory synced) and then recorded: only a store
+that returned says that the file and its name are on disk. Something of the recorded size there that cannot be read may be
 that copy: it is a trouble, and the content is not sealed again while it is
 there. A destination that cannot be looked at says nothing either way and does
 not hold a re-seal back. A destination that fails is left out
@@ -593,12 +601,13 @@ re-seal) only when no copy is on record under it and no write of its blob is
 intended, after the new blob is stored, in the transaction that records the
 first copy made under the new key: no copy made under the old key is opened by
 the new one. That transaction raises `rekey_gen`: every catalog published so far
-holds the old key. An object is a regular file:
+holds the old key, or none, for a content that a recorded version has and that
+was stored nowhere. An object is a regular file:
 a directory, pipe or device at its path is neither counted nor read. A catalog
 commit is synced to disk before it returns (`synchronous = FULL`, with
-`fullfsync` for macOS): a blob is
-overwritten only after the loss of its copy is committed, and counts only by
-the commit that records it. The store syncs a blob's file before the rename
+`fullfsync` for macOS): the write of a blob is
+on record before the blob is put, and it counts only by the commit that
+records it. The store syncs a blob's file before the rename
 that puts it in place, and then the directory it is in, and once the name of
 each directory that leads to it from the root (and of what had to be made above
 the root): a copy is recorded only after `put` returns, so a record does not
