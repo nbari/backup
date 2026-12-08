@@ -31,9 +31,10 @@
 //! copy that is gone stops counting before anything is tried about it (which
 //! takes the versions that need it off what the destination holds, and their
 //! seals there), and each copy that is written counts from then on, before the
-//! next one is written. At its end a repair marks the copies it found in place
-//! as verified and records the versions that each destination now holds in
-//! full; a repair that was stopped leaves that to the next one. A destination
+//! next one is written. A repair goes through the contents a page at a time;
+//! as each page is done it marks the copies it found in place there as
+//! verified, and at its end it records the versions that each destination now
+//! holds in full; a repair that was stopped leaves that to the next one. A destination
 //! comes to hold more versions only by a repair that got an answer there for
 //! every blob.
 //!
@@ -47,6 +48,13 @@
 //! again while such a copy may still be good, and the report names the trouble
 //! (`VerifyReport::troubles`), which makes the command fail. Neither that nor a
 //! destination that does not take a blob stops the check of the other blobs.
+//!
+//! A check takes no lock, so a run can go on while it does. Each page of
+//! contents is the catalog as it was when the page was read, and what a check
+//! says about the catalogs published at the destinations (whether the latest
+//! version can be recovered from there alone) is as the catalog is once every
+//! content was checked: a version that a run completed meanwhile is the latest
+//! one by then.
 //!
 //! The content that every destination is to hold is that of the versions, old
 //! ones included. Content that is on record and that no version has (a run
@@ -353,12 +361,13 @@ pub async fn verify_to(
         unresolved.insert(dest_id);
     }
     report.troubles.extend(lost.troubles);
-    // A check tells what is lacking now; a repair, what it could not put right.
-    let lost = if publisher.is_none() {
-        report.lost_catalogs = unpublished(&catalog, &stores, lost.lost)?;
-        Vec::new()
+    // A check tells what is lacking once it has gone through the contents
+    // (a version that a run completed meanwhile is the latest by then); a
+    // repair, what it could not put right.
+    let (lost, unchecked) = if publisher.is_none() {
+        (Vec::new(), lost.lost)
     } else {
-        lost.lost
+        (lost.lost, Vec::new())
     };
     let repairing = keys
         .as_ref()
@@ -379,6 +388,9 @@ pub async fn verify_to(
         &mut unresolved,
     )
     .await?;
+    if publisher.is_none() {
+        report.lost_catalogs = unpublished(&catalog, &stores, unchecked)?;
+    }
 
     if let Some(lock) = lock {
         let checked: Vec<i64> = stores

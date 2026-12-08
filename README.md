@@ -376,7 +376,8 @@ For each blob that a destination lacks, repair restores it the cheapest safe way
   mnemonic.
 
 A blob that is gone from every destination **and** whose source file is missing or
-has changed cannot be recovered; `verify --repair` lists those content ids.
+has changed cannot be recovered; `verify --repair` tells how many there are and
+lists the first hundred of those content ids.
 
 A repair also brings the catalog in line with what it found: a copy that is in
 place is marked verified, one that it wrote is marked uploaded, and one that is
