@@ -365,10 +365,11 @@ contract tests (`storage::contract`).
   under the lock: nothing is replaced), removes the staging directory and
   writes the key cache. A `new` that stops leaves only its staging directory, and
   nothing is ever stored under keys whose phrase was never surely given. The
-  next `new` of the same name removes the staging directories that name it,
-  and in them only what a `new` makes there; what is where a backup is kept
+  next `new` of the same name removes the staging directories that name it
+  (a regular file `backup` with exactly the name, opened without following a
+  link or waiting on a pipe), and in them only what a `new` makes there; what is where a backup is kept
   is never removed (a key cache or journal file without its catalog is an
-  error that names it).
+  error that names it), and no destination is made at one of those names.
 - `highest` gives the highest generation among the heads or the catalogs, by
   number, and fails when a name there is not a generation (a canonical positive
   decimal up to `i64::MAX`) or a part cannot be listed.

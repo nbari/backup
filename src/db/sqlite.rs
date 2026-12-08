@@ -719,7 +719,11 @@ impl SqliteCatalog {
         };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            let conn = Connection::open(db_path)?;
+            // Never made here: only a catalog that is there is folded.
+            let conn = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
             conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
             let mode: String =
                 conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;

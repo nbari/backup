@@ -66,18 +66,25 @@ impl Created {
         let db_path = &self.result.db_path;
         let config_dir = db_path.parent().unwrap_or_else(|| Path::new("/"));
         let name = &self.staging.name;
-        // Under the lock, and looked at again: nothing is replaced.
-        if !is_absent(db_path)? {
-            return Err(anyhow!("A backup with the name '{name}' already exists"));
-        }
+        // Under the lock, and looked at again: nothing is replaced, and the
+        // catalog goes in place only where no file of another is beside it.
+        let wkey_path = wkey::wkey_path(config_dir, name);
+        ensure_names_free(db_path, &wkey_path, name)?;
         std::fs::rename(self.staging.catalog(), db_path)
             .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))?;
-        sync_directory(config_dir)?;
+        // The backup is one from here on, whatever fails next.
+        let made = |err: anyhow::Error| {
+            anyhow!(
+                "The backup '{name}' was made, but {err:#}: a run asks for the recovery phrase \
+                 if its key cache {} is not there",
+                escaped_path(&wkey_path)
+            )
+        };
+        sync_directory(config_dir).map_err(made)?;
         let _ = self.staging.remove();
         // The catalog keeps the public key only. The naming key and the
         // catalog key are cached in {name}.wkey so cron runs stay unattended;
         // the phrase gives them again.
-        let wkey_path = wkey::wkey_path(config_dir, name);
         let installed = if is_absent(&wkey_path)? {
             wkey::write_keys(
                 config_dir,
@@ -89,13 +96,9 @@ impl Created {
         } else {
             Err(anyhow!("something is there already"))
         };
-        installed.map_err(|err| {
-            anyhow!(
-                "The backup '{name}' was made, but its key cache {} could not be put in place \
-                 ({err:#}): a run asks for the recovery phrase",
-                escaped_path(&wkey_path)
-            )
-        })?;
+        installed
+            .map_err(|err| err.context("its key cache could not be written"))
+            .map_err(made)?;
         Ok(self.result)
     }
 }
@@ -291,21 +294,17 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
 
     // Whatever is there under a name this backup would use (a link to a
     // catalog included) is not this `new`'s: it is not taken over.
-    if !is_absent(&db_path)? {
+    ensure_names_free(&db_path, &wkey_path, &request.name)?;
+    // Nor is a destination made where the backup keeps its own files.
+    let own = made_paths(&db_path, &wkey_path);
+    if let Some(target) = request.destinations.iter().find(|target| {
+        DestinationKind::of_target(target) == DestinationKind::Filesystem
+            && own.iter().any(|path| Path::new(target).starts_with(path))
+    }) {
         return Err(anyhow!(
-            "A backup with the name '{}' already exists",
+            "Destination {target} is where the backup '{}' keeps its own files: choose another",
             request.name
         ));
-    }
-    for left in made_paths(&db_path, &wkey_path) {
-        if !is_absent(&left)? {
-            return Err(anyhow!(
-                "{} is left from a backup named '{}' that is not there any more: remove \
-                 it to create the backup again",
-                escaped_path(&left),
-                request.name
-            ));
-        }
     }
 
     // A backup that could not be made whole is not left half made: a `new`
@@ -427,7 +426,7 @@ impl Staging {
                 continue;
             }
             let dir = entry.path();
-            if std::fs::read(dir.join("backup")).is_ok_and(|named| named == name.as_bytes()) {
+            if names(&dir.join("backup"), name) {
                 Self {
                     dir,
                     name: name.to_string(),
@@ -439,6 +438,7 @@ impl Staging {
     }
 
     /// The catalog in the staging directory.
+    #[must_use]
     fn catalog(&self) -> PathBuf {
         self.dir.join("catalog")
     }
@@ -471,11 +471,54 @@ impl Staging {
     }
 }
 
+/// Whether the file `named` is a regular file (not a link, nor anything that
+/// could hold the reader up) that holds exactly `name`.
+fn names(named: &Path, name: &str) -> bool {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(named)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let Ok(limit) = u64::try_from(name.len() + 1) else {
+        return false;
+    };
+    file.take(limit).read_to_end(&mut bytes).is_ok() && bytes == name.as_bytes()
+}
+
 /// Put the entries of `directory` on disk.
 fn sync_directory(directory: &Path) -> Result<()> {
     std::fs::File::open(directory)
         .and_then(|directory| directory.sync_all())
         .map_err(|err| anyhow!("Cannot sync {}: {err}", escaped_path(directory)))
+}
+
+/// Refuse to make the backup `name` where anything is under one of the names
+/// it keeps its files at (see [`made_paths`]): none of it is taken over.
+///
+/// # Errors
+/// Returns an error that names what is there, or says that it cannot be told.
+fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) -> Result<()> {
+    if !is_absent(db_path)? {
+        return Err(anyhow!("A backup with the name '{name}' already exists"));
+    }
+    for left in made_paths(db_path, wkey_path) {
+        if !is_absent(&left)? {
+            return Err(anyhow!(
+                "{} is left from a backup named '{name}' that is not there any more: remove \
+                 it to create the backup again",
+                escaped_path(&left)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether nothing at all is at `path`, not even a link.
@@ -644,9 +687,7 @@ mod tests {
                 .into_iter()
                 .filter(|entry| entry.starts_with(".new-"))
                 .map(|entry| cfg.join(entry))
-                .filter(|dir| {
-                    std::fs::read(dir.join("backup")).is_ok_and(|named| named == name.as_bytes())
-                })
+                .filter(|dir| names(&dir.join("backup"), name))
                 .collect())
         };
         let [of_t] = staging_of("t")?
@@ -658,8 +699,24 @@ mod tests {
         std::fs::create_dir(&other)?;
         std::fs::write(other.join("notes"), b"mine")?;
 
+        // Staging directories whose name file is a link to a file that
+        // names `t`, or a pipe that nobody writes to: neither names it.
+        let outside = tmp.path().join("..").join("outside-name");
+        std::fs::write(&outside, b"t")?;
+        let linked = cfg.join(".new-00000000000000aa");
+        std::fs::create_dir(&linked)?;
+        std::os::unix::fs::symlink(&outside, linked.join("backup"))?;
+        std::fs::write(linked.join("catalog"), b"mine")?;
+        let piped = cfg.join(".new-00000000000000bb");
+        std::fs::create_dir(&piped)?;
+        mkfifo(&piped.join("backup"))?;
+        std::fs::write(piped.join("catalog"), b"mine")?;
+
         created(request("t"))?;
         assert_eq!(entries(&of_t)?, ["notes"]);
+        assert_eq!(entries(&linked)?, ["backup", "catalog"]);
+        assert_eq!(entries(&piped)?, ["backup", "catalog"]);
+        std::fs::remove_file(&outside)?;
         assert_eq!(staging_of("u")?.len(), 1);
         assert_eq!(entries(&other)?, ["notes"]);
 
@@ -672,6 +729,30 @@ mod tests {
         assert!(err.to_string().contains("is left from a backup"), "{err:#}");
         assert_eq!(std::fs::read(cfg.join("v.wkey"))?, b"left");
 
+        // Nor is a destination made where a backup keeps its own files.
+        for own in ["w.db", "w.db-journal", "w.db-wal", "w.db-shm", "w.wkey"] {
+            let Err(err) = created(CreateBackupRequest {
+                destinations: vec![cfg.join(own).join("disk").to_string_lossy().into_owned()],
+                ..request("w")
+            }) else {
+                return Err(anyhow!("a destination at {own} was made"));
+            };
+            assert!(
+                err.to_string().contains("keeps its own files"),
+                "{own}: {err:#}"
+            );
+            assert!(!cfg.join(own).exists(), "{own}");
+        }
+
+        Ok(())
+    }
+
+    /// Make a named pipe at `path`.
+    fn mkfifo(path: &Path) -> Result<()> {
+        let status = std::process::Command::new("mkfifo").arg(path).status()?;
+        if !status.success() {
+            return Err(anyhow!("mkfifo failed: {status}"));
+        }
         Ok(())
     }
 
