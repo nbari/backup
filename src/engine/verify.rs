@@ -49,12 +49,14 @@
 //! (`VerifyReport::troubles`), which makes the command fail. Neither that nor a
 //! destination that does not take a blob stops the check of the other blobs.
 //!
-//! A check takes no lock, so a run can go on while it does. Each page of
-//! contents is the catalog as it was when the page was read, and what a check
-//! says about the catalogs published at the destinations (whether the latest
-//! version can be recovered from there alone) is as the catalog is once every
-//! content was checked: a version that a run completed meanwhile is the latest
-//! one by then.
+//! A check takes no lock, so a run or a repair can go on while it does. Each
+//! page of contents is the catalog as it was when the page was read; a
+//! content that is found lacking is read again, and checked once more when
+//! its record changed meanwhile (stored again, under a new key). The catalogs
+//! published at the destinations are looked at once every content was
+//! checked, as they are credited then, and whether the latest version can be
+//! recovered from there alone is told as the catalog is then: a version that
+//! a run completed meanwhile is the latest one by then.
 //!
 //! The content that every destination is to hold is that of the versions, old
 //! ones included. Content that is on record and that no version has (a run
@@ -73,7 +75,7 @@
 //! backup's lock like `run` does; a check alone only reads and needs no lock.
 
 use crate::{
-    db::sqlite::{CopyState, SqliteCatalog},
+    db::sqlite::{ContentToCheck, CopyState, SqliteCatalog},
     engine::{
         destination,
         lock::CatalogLock,
@@ -320,18 +322,28 @@ pub async fn verify_to(
     // The published catalogs of the destinations that were refused for what
     // they hold (their marker is their own) are looked at all the same: a
     // head or a catalog that is gone there is no credit of theirs any more.
-    let lost = check_published(
-        &catalog,
-        recorder.as_ref(),
-        stores.iter().chain(
-            refused
-                .iter()
-                .filter_map(|refusal| refusal.identified.as_ref()),
-        ),
-        depth,
-    )
-    .await?;
-    let refused: Vec<String> = refused.into_iter().map(|refusal| refusal.why).collect();
+    let mut identified = Vec::new();
+    let refused: Vec<String> = refused
+        .into_iter()
+        .map(|refusal| {
+            identified.extend(refusal.identified);
+            refusal.why
+        })
+        .collect();
+    // A repair looks at them first, so that it publishes again where one is
+    // lost; nothing else writes meanwhile. A check looks at them last, with
+    // the catalog as it is then (see the module doc).
+    let lost = if repair {
+        check_published(
+            &catalog,
+            recorder.as_ref(),
+            stores.iter().chain(&identified),
+            depth,
+        )
+        .await?
+    } else {
+        Published::default()
+    };
 
     let public_key = catalog.public_key()?;
     // What a run or a repair that was stopped left of its writes is told
@@ -361,14 +373,7 @@ pub async fn verify_to(
         unresolved.insert(dest_id);
     }
     report.troubles.extend(lost.troubles);
-    // A check tells what is lacking once it has gone through the contents
-    // (a version that a run completed meanwhile is the latest by then); a
-    // repair, what it could not put right.
-    let (lost, unchecked) = if publisher.is_none() {
-        (Vec::new(), lost.lost)
-    } else {
-        (lost.lost, Vec::new())
-    };
+    let lost = lost.lost;
     let repairing = keys
         .as_ref()
         .zip(recorder.as_ref())
@@ -388,8 +393,14 @@ pub async fn verify_to(
         &mut unresolved,
     )
     .await?;
-    if publisher.is_none() {
-        report.lost_catalogs = unpublished(&catalog, &stores, unchecked)?;
+    if !repair {
+        // What a check tells is lacking: the published catalogs as they are
+        // credited once it has gone through the contents, and the latest
+        // version by then. A repair tells what it could not put right.
+        let found =
+            check_published(&catalog, None, stores.iter().chain(&identified), depth).await?;
+        report.troubles.extend(found.troubles);
+        report.lost_catalogs = unpublished(&catalog, &stores, found.lost)?;
     }
 
     if let Some(lock) = lock {
@@ -474,18 +485,7 @@ async fn check_contents(
                 let Some(content) = contents.next() else {
                     break;
                 };
-                running.push(check_content(
-                    Content {
-                        id: &content.id,
-                        holders: &content.holders,
-                        owed: content.owed,
-                        digest: content.digest,
-                        depth,
-                        sources: &content.sources,
-                    },
-                    stores,
-                    repair,
-                ));
+                running.push(check_paged(catalog, content, depth, stores, repair));
             }
             let Some(mut outcome) = running.next().await else {
                 break;
@@ -510,6 +510,51 @@ async fn check_contents(
             Some(last) if failure.is_none() => after = last,
             _ => return Ok(failure),
         }
+    }
+}
+
+/// Check (and, with `repair`, repair) `content`, of a page, at `stores`.
+///
+/// A check takes no lock: a repair or a run may store the content again
+/// while it is checked, under a new key once no copy of it was on record. So
+/// a content that a check finds lacking is read from the catalog again, and
+/// when its record changed meanwhile it is checked once more, as it is on
+/// record now: a copy of the new blob is not taken for a damaged copy of the
+/// old one. A repair works under the lock, and nothing changes its record but
+/// itself.
+async fn check_paged(
+    catalog: &SqliteCatalog,
+    content: &ContentToCheck,
+    depth: Depth,
+    stores: &[Dest],
+    repair: Option<Repair<'_>>,
+) -> ContentOutcome {
+    fn as_checked(content: &ContentToCheck, depth: Depth) -> Content<'_> {
+        Content {
+            id: &content.id,
+            holders: &content.holders,
+            owed: content.owed,
+            digest: content.digest,
+            depth,
+            sources: &content.sources,
+        }
+    }
+    let outcome = check_content(as_checked(content, depth), stores, repair).await;
+    if repair.is_some() || outcome.missing + outcome.unused_missing + outcome.damaged == 0 {
+        return outcome;
+    }
+    match catalog.content_to_check(content.file_id) {
+        Ok(Some(now))
+            if (now.digest, &now.holders, now.owed)
+                != (content.digest, &content.holders, content.owed) =>
+        {
+            check_content(as_checked(&now, depth), stores, None).await
+        }
+        // Nothing is to be checked of it any more.
+        Ok(None) => ContentOutcome::default(),
+        // As it was when its page was read; a catalog that cannot be read now
+        // changes nothing of what was found.
+        Ok(Some(_)) | Err(_) => outcome,
     }
 }
 
@@ -595,6 +640,7 @@ struct Lost {
 }
 
 /// What [`check_published`] found.
+#[derive(Default)]
 struct Published {
     /// The destinations whose published catalog or head is gone or damaged.
     lost: Vec<Lost>,
@@ -3560,6 +3606,46 @@ mod tests {
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
         assert_eq!(fx.held()?, vec![true, true]);
 
+        Ok(())
+    }
+
+    /// A content whose record changed after its page was read (a repair or a
+    /// run stored it again meanwhile) is checked once more by a check, as it
+    /// is on record now: a copy of the new blob is not damaged, and one that
+    /// is lacking still is.
+    #[tokio::test]
+    async fn a_check_goes_by_a_record_that_changed_since_its_page() -> Result<()> {
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let catalog = fx.catalog()?;
+        let stores = usable_stores(&catalog, None)?;
+        let (page, _) = catalog.contents_page(i64::MIN, 10, None)?;
+        let now = page
+            .into_iter()
+            .find(|content| content.id == id)
+            .ok_or_else(|| anyhow!("the content is not checked"))?;
+        let digest = now.digest.ok_or_else(|| anyhow!("no digest"))?;
+        // As the page had it: another blob of the content, of another size.
+        let stale = ContentToCheck {
+            digest: Some(BlobDigest {
+                len: digest.len + 1,
+                hash: [9; 32],
+            }),
+            ..now.clone()
+        };
+        for depth in [Depth::Size, Depth::Bytes] {
+            let outcome = check_paged(&catalog, &stale, depth, &stores, None).await;
+            assert_eq!((outcome.missing, outcome.damaged), (0, 0));
+            assert!(outcome.troubles.is_empty(), "{:?}", outcome.troubles);
+        }
+
+        // A copy that is gone is missing all the same.
+        fx.store(0)?.remove(&id).await?;
+        let outcome = check_paged(&catalog, &stale, Depth::Size, &stores, None).await;
+        assert_eq!((outcome.missing, outcome.damaged), (1, 0));
+        // And one that is found lacking as the page has it is not checked again.
+        let outcome = check_paged(&catalog, &now, Depth::Size, &stores, None).await;
+        assert_eq!((outcome.missing, outcome.damaged), (1, 0));
         Ok(())
     }
 

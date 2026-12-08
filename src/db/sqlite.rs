@@ -599,6 +599,20 @@ impl SqliteCatalog {
         ))
     }
 
+    /// The content of `file_id` as a check goes through it, as it is on record
+    /// now (see [`Self::contents_page`]): none when nothing of it is to be
+    /// checked.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn content_to_check(&self, file_id: i64) -> Result<Option<ContentToCheck>> {
+        let Some(after) = file_id.checked_sub(1) else {
+            return Ok(None);
+        };
+        let (page, _) = self.contents_page(after, 1, None)?;
+        Ok(page.into_iter().find(|content| content.file_id == file_id))
+    }
+
     /// The digest of the blob on record for one content id, if it has one.
     ///
     /// # Errors
