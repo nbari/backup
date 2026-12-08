@@ -2688,7 +2688,10 @@ mod tests {
         Ok((temp_dir, catalog))
     }
 
+    /// Record a scan of `files` as `version`, which is begun here: the
+    /// next version, as a run begins one.
     fn scan_files(catalog: &SqliteCatalog, version: i64, files: &[(&str, &str)]) -> Result<()> {
+        assert_eq!(catalog.create_version()?, version);
         let scanned_files = files
             .iter()
             .map(|(name, hash)| ScannedFile {

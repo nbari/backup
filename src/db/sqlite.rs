@@ -1888,6 +1888,29 @@ impl SqliteCatalog {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // Only a version that was begun and not completed, after the latest
+        // completed one: the names no version has ended are then those of
+        // the latest completed version, which `view` reads them as.
+        let open: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM Versions
+                 WHERE version_id = ?1
+                   AND completed_at IS NULL
+                   AND version_id > (
+                       SELECT COALESCE(MAX(version_id), 0) FROM Versions
+                       WHERE completed_at IS NOT NULL
+                   )
+             )",
+            params![version],
+            |row| row.get(0),
+        )?;
+        if !open {
+            return Err(anyhow!(
+                "Version {version} cannot be recorded: it was not begun, is complete, or is \
+                 older than the latest complete version"
+            ));
+        }
+
         tx.execute(
             "CREATE TEMP TABLE IF NOT EXISTS seen_files (
                 path_id INTEGER NOT NULL,
@@ -5047,6 +5070,74 @@ mod tests {
         Ok(())
     }
 
+    /// A scan is recorded only as a version that was begun and is not
+    /// complete, after the latest complete one; anything else is refused with
+    /// nothing changed, and the latest version is listed as it was.
+    #[test]
+    fn a_scan_is_recorded_only_as_the_newest_open_version() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let stopped = catalog.create_version()?;
+        let v = scan(&catalog, &[(b"/b/old", "h1")])?;
+        assert!(v > stopped);
+        let record = |version: i64| {
+            let scanned = [ScannedFile {
+                path: raw(b"/b/new"),
+                hash: "h2".to_string(),
+            }];
+            catalog.record_scan(
+                &ScanRecord {
+                    public_key: public_key(),
+                    version,
+                    scanned_files: &scanned,
+                    close_missing_files: true,
+                    admitted: None,
+                },
+                None,
+            )
+        };
+        // Never begun, complete, and begun before the latest complete one.
+        for version in [v + 1, v, stopped] {
+            let refused = record(version);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|err| err.to_string().contains("cannot be recorded")),
+                "{version}: {refused:?}"
+            );
+            assert_eq!(restored(&catalog, v)?, expected(&[(b"/b/old", "h1")]));
+            let listed: Vec<PathBuf> = catalog
+                .view_entries(v, None)?
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect();
+            assert_eq!(listed, vec![raw(b"/b/old")]);
+        }
+        Ok(())
+    }
+
+    /// `view` of the latest version reads through the index of the names no
+    /// version has ended, and of an older one does not: without the index,
+    /// the one cannot be listed and the other can.
+    #[test]
+    fn view_reads_the_latest_version_through_its_index() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let older = scan(&catalog, &[(b"/b/a", "h1")])?;
+        let latest = scan(&catalog, &[(b"/b/a", "h2")])?;
+        catalog
+            .pool
+            .get()?
+            .execute_batch("DROP INDEX idx_filenames_one_active")?;
+        assert_eq!(catalog.view_entries(older, None)?.len(), 1);
+        let refused = catalog.view_entries(latest, None);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|err| format!("{err:#}").contains("no such index")),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
     /// The latest version is viewed through the index of the names no version
     /// has ended, not through the history of every name.
     #[test]
@@ -5138,29 +5229,43 @@ mod tests {
         tx.commit()?;
         let rows: i64 = conn.query_row("SELECT COUNT(*) FROM FileNames", [], |row| row.get(0))?;
 
-        let time = |what: &str, list: &dyn Fn() -> Result<usize>| -> Result<()> {
+        drop(conn);
+        let conn = catalog.pool.get()?;
+        let time = |list: &dyn Fn() -> Result<usize>| -> Result<std::time::Duration> {
             let started = Instant::now();
-            let listed = list()?;
-            println!("{what}: {listed} entries in {:?}", started.elapsed());
-            Ok(())
+            assert_eq!(list()?, usize::try_from(FILES)?);
+            Ok(started.elapsed())
         };
         println!("{rows} names on record, {FILES} in the latest of {VERSIONS} versions");
-        for _ in 0..2 {
-            time("restore", &|| Ok(restore_entries(&conn, VERSIONS)?.len()))?;
-            time("view, active names", &|| {
-                Ok(view_listing(&conn, NamesOf::Latest, None)?.len())
-            })?;
-            time("view, spanned versions", &|| {
-                Ok(view_listing(&conn, NamesOf::At(VERSIONS), None)?.len())
-            })?;
-            let root = raw(b"/data/0042");
-            time("view of a directory, active names", &|| {
-                Ok(view_listing(&conn, NamesOf::Latest, Some(&root))?.len())
-            })?;
-            time("view of a directory, spanned versions", &|| {
-                Ok(view_listing(&conn, NamesOf::At(VERSIONS), Some(&root))?.len())
-            })?;
+        // The whole of what `view` does for the latest version, against the
+        // query over the versions that span it, in turns, each first in turn.
+        let (mut active, mut spanned) = (Vec::new(), Vec::new());
+        for round in 0..6 {
+            let new = || Ok(catalog.view_entries(VERSIONS, None)?.len());
+            let old = || Ok(view_listing(&conn, NamesOf::At(VERSIONS), None)?.len());
+            if round % 2 == 0 {
+                active.push(time(&new)?);
+                spanned.push(time(&old)?);
+            } else {
+                spanned.push(time(&old)?);
+                active.push(time(&new)?);
+            }
         }
+        active.sort();
+        spanned.sort();
+        println!("view, through the active names: {active:?}");
+        println!("view, through the spanned versions: {spanned:?}");
+        let restore: Vec<_> = (0..3)
+            .map(|_| time(&|| Ok(catalog.restore_entries(VERSIONS)?.len())))
+            .collect::<Result<_>>()?;
+        println!("restore: {restore:?}");
+        let root = raw(b"/data/0042");
+        let started = Instant::now();
+        let below = catalog.view_entries(VERSIONS, Some(&root))?.len();
+        println!(
+            "view of a directory: {below} entries in {:?}",
+            started.elapsed()
+        );
         Ok(())
     }
 
