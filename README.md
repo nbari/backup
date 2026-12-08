@@ -59,8 +59,9 @@ store it offline: it is the only secret that can recover the backup, and it is
 never written to disk: the keys of the backup are derived from it. Creation
 also writes a `<name>.wkey` cache of the two keys that routine runs need (see
 [Security model](#security-model)). The backup counts only once the mnemonic is
-printed: if `new` stops before that (or cannot print it), no command uses the
-backup, and running `backup new` with the same name again makes it anew.
+printed and `new` has finished: if `new` stops before that (or cannot print it),
+no command uses the backup, and running `backup new` with the same name again
+makes it anew. Only the mnemonic that the `new` which finished printed applies.
 
 Change what a backup covers later with `edit` — add or remove directories and
 files without recreating it:

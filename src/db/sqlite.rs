@@ -50,6 +50,12 @@ pub const GENERATION_MAX: i64 = 1 << 62;
 /// ("bckp"). The format number alone says nothing about whose database it is.
 const APPLICATION_ID: i64 = 0x6263_6B70;
 
+/// What marks the catalog of a backup that `new` has not finished ("bckn"):
+/// a reader that does not know it takes the database for no catalog at all,
+/// so not even an older version of the program stores anything under keys
+/// whose phrase was never given.
+const UNFINISHED_ID: i64 = 0x6263_6B6E;
+
 /// How a database is opened to look at it without changing it.
 const READ_ONLY: OpenFlags =
     OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
@@ -194,8 +200,9 @@ impl SqliteCatalog {
     }
 
     /// Initialize the catalog of a backup that `new` makes: marked unfinished
-    /// in the transaction that makes it, so that no command but `new` takes it
-    /// for a backup (see [`check_catalog_format`]) until [`Self::finish`].
+    /// (its application id) in the transaction that makes it, so that no
+    /// command takes it for a backup (see [`check_catalog_format`]) until
+    /// [`Self::finish`].
     ///
     /// # Errors
     /// Returns an error if something is at `db_path` already, or the database
@@ -217,7 +224,7 @@ impl SqliteCatalog {
     pub fn finish(&self) -> Result<()> {
         self.pool
             .get()?
-            .execute("DELETE FROM Config WHERE name = 'unfinished'", [])?;
+            .pragma_update(None, "application_id", APPLICATION_ID)?;
         Ok(())
     }
 
@@ -1372,13 +1379,15 @@ fn create_schema(db_path: &Path, unfinished: bool) -> Result<()> {
             ON FileNames(path_id, name, first_version, last_version);",
     )?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
-    if unfinished {
-        tx.execute(
-            "INSERT INTO Config (name, value) VALUES ('unfinished', 'new')",
-            [],
-        )?;
-    }
-    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(
+        None,
+        "application_id",
+        if unfinished {
+            UNFINISHED_ID
+        } else {
+            APPLICATION_ID
+        },
+    )?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     tx.commit()?;
 
@@ -1410,16 +1419,18 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
-/// The catalog of a backup that `new` did not finish: it stopped before the
-/// recovery phrase was given, so nothing may be stored under its keys.
+/// The catalog of a backup that `new` did not finish: it stopped before it
+/// was done (before the recovery phrase was surely given), so nothing may be
+/// stored under its keys.
 #[derive(Debug)]
 pub struct Unfinished;
 
 impl std::fmt::Display for Unfinished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "This backup was not finished: `backup new` stopped before it gave the recovery \
-             phrase. Run `backup new` with the same name again to make it anew",
+            "This backup was not finished: `backup new` stopped before it was done, and a \
+             recovery phrase it may have shown does not apply. Run `backup new` with the same \
+             name again to make it anew: only the phrase that it shows then applies",
         )
     }
 }
@@ -1434,14 +1445,10 @@ impl std::error::Error for Unfinished {}
 fn check_catalog_format(conn: &Connection) -> Result<()> {
     let format = format_number(conn)?;
 
-    if application_id(conn)? == APPLICATION_ID {
+    let id = application_id(conn)?;
+    if id == APPLICATION_ID || id == UNFINISHED_ID {
         if format == CATALOG_FORMAT {
-            let unfinished: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM Config WHERE name = 'unfinished')",
-                [],
-                |row| row.get(0),
-            )?;
-            return if unfinished {
+            return if id == UNFINISHED_ID {
                 Err(Unfinished.into())
             } else {
                 Ok(())
@@ -2033,6 +2040,9 @@ fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i6
 /// destination that was added late keeps old versions it will never hold, and
 /// they are looked at again by every run.
 fn hold_versions(conn: &Connection, at: Option<&[i64]>) -> Result<()> {
+    if at.is_some_and(<[i64]>::is_empty) {
+        return Ok(());
+    }
     conn.execute(
         "CREATE TEMP TABLE IF NOT EXISTS holding_at (dest_id INTEGER PRIMARY KEY) STRICT",
         [],

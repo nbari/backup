@@ -353,14 +353,17 @@ contract tests (`storage::contract`).
   link there is not an object and leads nowhere, for it may lead to another
   disk. `new` and `edit` make the namespace and write the marker in the
   directories they looked at and made, held open between the two.
-- `new` makes the catalog marked unfinished (`Config` row `unfinished`, in
-  the transaction that makes the schema), then the destinations and their
-  markers and the key cache, then saves the whole definition in one
-  transaction; the mark is removed, under the lock, only once the recovery
-  phrase was written and flushed. Every command refuses an unfinished catalog
-  (the format check), so nothing is ever stored under keys whose phrase was
-  never given; a `new` of the same name takes an unfinished catalog file (not
-  a link) as what a `new` that stopped left, and makes the backup anew.
+- `new` first writes and syncs a record (`<name>.creating`), then makes the
+  catalog marked unfinished (application id "bckn" instead of "bckp", in the
+  transaction that makes the schema, so that no reader, not even an earlier
+  version, takes it for a catalog), then the destinations and their markers
+  and the key cache, then saves the whole definition in one transaction. Once
+  the recovery phrase was written and flushed it switches the id, under the
+  lock, and removes the record. Every command refuses an unfinished catalog,
+  so nothing is ever stored under keys whose phrase was never surely given.
+  A `new` of the same name that finds the record removes what the one before
+  made (the record last), wherever it stopped, unless that one finished; a
+  catalog without a record is never removed.
 - `highest` gives the highest generation among the heads or the catalogs, by
   number, and fails when a name there is not a generation (a canonical positive
   decimal up to `i64::MAX`) or a part cannot be listed.

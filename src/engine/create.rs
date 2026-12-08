@@ -35,6 +35,7 @@ pub struct CreateBackupResult {
 pub struct Created {
     result: CreateBackupResult,
     catalog: SqliteCatalog,
+    record: PathBuf,
     _lock: CatalogLock,
 }
 
@@ -53,6 +54,10 @@ impl Created {
     /// Returns an error if the catalog cannot be written.
     pub fn finish(self) -> Result<CreateBackupResult> {
         self.catalog.finish()?;
+        // The backup is whole now; a record that is left (this could not
+        // remove it) is removed by the next `new` of the name, which finds the
+        // backup finished.
+        let _ = remove_record(&self.record);
         Ok(self.result)
     }
 }
@@ -242,26 +247,41 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
     let made = made_paths(&db_path, &wkey_path);
 
-    // Whatever is there under a name this backup would use (a link to a
-    // catalog included) is not this `new`'s: it is not taken over, and so a
-    // `new` that fails removes only what it made. But for what a `new` of
-    // this name made and did not finish: a catalog file that is marked so
-    // (no other `new` is at work, under the lock), and what it made with it.
-    if !is_absent(&db_path)? {
-        let left_unfinished = std::fs::symlink_metadata(&db_path)?.is_file()
-            && SqliteCatalog::is_unfinished(&db_path).unwrap_or(false);
-        if !left_unfinished {
+    // A `new` of this name that stopped left its record (no other is at
+    // work, under the lock): what it made is removed, the record last, unless
+    // it got to finish the backup.
+    let record = request
+        .config_dir
+        .join(format!("{}.creating", request.name));
+    if !is_absent(&record)? {
+        if !std::fs::symlink_metadata(&record)?.is_file() {
             return Err(anyhow!(
-                "A backup with the name '{}' already exists",
+                "{} is in the way of the backup named '{}': remove it",
+                escaped_path(&record),
                 request.name
             ));
         }
-        discard(&made).map_err(|left| {
-            anyhow!(
-                "The unfinished backup '{}' cannot be removed to make it anew: {left}",
-                request.name
-            )
-        })?;
+        let finished = std::fs::symlink_metadata(&db_path).is_ok_and(|meta| meta.is_file())
+            && matches!(SqliteCatalog::is_unfinished(&db_path), Ok(false));
+        if !finished {
+            discard(&made).map_err(|left| {
+                anyhow!(
+                    "The unfinished backup '{}' cannot be removed to make it anew: {left}",
+                    request.name
+                )
+            })?;
+        }
+        remove_record(&record)?;
+    }
+
+    // Whatever else is there under a name this backup would use (a link to a
+    // catalog included) is not this `new`'s: it is not taken over, and so a
+    // `new` that fails removes only what it made.
+    if !is_absent(&db_path)? {
+        return Err(anyhow!(
+            "A backup with the name '{}' already exists",
+            request.name
+        ));
     }
     for left in &made {
         if !is_absent(left)? {
@@ -273,6 +293,9 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
             ));
         }
     }
+    // On disk before anything else is made, so that whatever this `new` makes
+    // is known for its own by the next one, wherever this one stops.
+    write_record(&record)?;
 
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
@@ -283,9 +306,10 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
                 db_path,
             },
             catalog,
+            record,
             _lock: lock,
         }),
-        Err(err) => match discard(&made) {
+        Err(err) => match discard(&made).and_then(|()| remove_record(&record)) {
             Ok(()) => Err(err),
             Err(left) => Err(err.context(format!("and it was not removed: {left}"))),
         },
@@ -346,6 +370,36 @@ fn is_absent(path: &Path) -> Result<bool> {
     }
 }
 
+/// Write the record of a `new` that is at work, `record`, and put it on disk
+/// with its name.
+fn write_record(record: &Path) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(record)
+        .map_err(|err| anyhow!("Cannot make {}: {err}", escaped_path(record)))?;
+    file.sync_all()?;
+    sync_parent(record)
+}
+
+/// Remove the record of a `new`, and put that on disk.
+fn remove_record(record: &Path) -> Result<()> {
+    match std::fs::remove_file(record) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(anyhow!("Cannot remove {}: {err}", escaped_path(record)));
+        }
+        _ => {}
+    }
+    sync_parent(record)
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|err| anyhow!("Cannot sync {}: {err}", escaped_path(parent)))
+}
+
 /// What a `new` makes: the catalog, its journal files and the key cache.
 /// None of them is there when it starts.
 fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
@@ -396,10 +450,11 @@ mod tests {
     use super::*;
 
     /// A backup that `new` made and did not finish (it stopped before the
-    /// phrase was given) is no backup to any command: it is not opened, to
-    /// read or to write, nor run. A `new` of the same name makes it anew,
-    /// also where it stopped right after the catalog was made. A finished
-    /// backup is never made anew.
+    /// phrase was surely given) is no backup to any command: it is not opened,
+    /// to read or to write, nor run. A `new` of the same name makes it anew,
+    /// wherever the one before stopped: the record it wrote first says what
+    /// is its own. A finished backup is never made anew, nor a catalog that
+    /// no record says is a `new`'s.
     #[tokio::test]
     async fn an_unfinished_backup_is_made_anew() -> Result<()> {
         use crate::engine::run::{RunBackupRequest, run};
@@ -465,25 +520,83 @@ mod tests {
                     .contains(&&*entry.file_name().to_string_lossy()))
         );
 
+        // The mark is one that an earlier version of the program does not
+        // take for a catalog at all.
+        let id = |db: &Path| -> Result<i64> {
+            Ok(rusqlite::Connection::open(db)?
+                .query_row("PRAGMA application_id", [], |row| row.get(0))?)
+        };
+        assert_ne!(id(&db_path)?, 0x6263_6B70);
+
         let made = created(request())?;
         assert_ne!(made.recovery_phrase, first);
         SqliteCatalog::open(&db_path)?;
+        assert_eq!(id(&db_path)?, 0x6263_6B70);
+        assert!(!cfg.join("t.creating").exists());
 
-        // A `new` that stopped right after it made the catalog.
-        let (other, other_db) = ("u", cfg.join("u.db"));
-        drop(SqliteCatalog::initialize_unfinished(&other_db)?);
-        assert!(SqliteCatalog::is_unfinished(&other_db)?);
-        created(CreateBackupRequest {
-            name: other.to_string(),
-            destinations: Vec::new(),
-            ..request()
-        })?;
-        SqliteCatalog::open(&other_db)?;
-
+        // A `new` that stopped once it had finished: its backup stays.
+        std::fs::write(cfg.join("t.creating"), b"")?;
         let Err(err) = created(request()) else {
             return Err(anyhow!("a finished backup was made anew"));
         };
         assert!(err.to_string().contains("already exists"), "{err:#}");
+        assert!(!cfg.join("t.creating").exists());
+        assert_eq!(
+            SqliteCatalog::open(&db_path)?.public_key()?.as_bytes(),
+            backup_keys(&Mnemonic::parse_in_normalized(
+                Language::English,
+                &made.recovery_phrase
+            )?)?
+            .public_key
+            .as_bytes()
+        );
+
+        // Without a record, an unfinished catalog is not taken for one that a
+        // `new` left: it is left as it is.
+        drop(SqliteCatalog::initialize_unfinished(&cfg.join("x.db"))?);
+        let Err(err) = created(CreateBackupRequest {
+            name: "x".to_string(),
+            destinations: Vec::new(),
+            ..request()
+        }) else {
+            return Err(anyhow!("a catalog without a record was made anew"));
+        };
+        assert!(err.to_string().contains("already exists"), "{err:#}");
+        assert!(SqliteCatalog::is_unfinished(&cfg.join("x.db"))?);
+
+        Ok(())
+    }
+
+    /// What a `new` that stopped leaves is made anew by the next one,
+    /// wherever it stopped: an empty catalog file, a catalog made and nothing
+    /// more, or what was left when the removal of all it made was stopped.
+    #[test]
+    fn a_new_that_stopped_is_made_anew_wherever_it_stopped() -> Result<()> {
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        std::fs::create_dir_all(&cfg)?;
+        std::fs::create_dir_all(&src)?;
+        let other = |name: &str| CreateBackupRequest {
+            name: name.to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        };
+        std::fs::write(cfg.join("u.creating"), b"")?;
+        std::fs::write(cfg.join("u.db"), b"")?;
+        created(other("u"))?;
+        std::fs::write(cfg.join("v.creating"), b"")?;
+        drop(SqliteCatalog::initialize_unfinished(&cfg.join("v.db"))?);
+        created(other("v"))?;
+        std::fs::write(cfg.join("w.creating"), b"")?;
+        std::fs::write(cfg.join("w.db-wal"), b"left")?;
+        std::fs::write(cfg.join("w.wkey"), b"left")?;
+        created(other("w"))?;
+        for name in ["u", "v", "w"] {
+            SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
+            assert!(!cfg.join(format!("{name}.creating")).exists());
+        }
 
         Ok(())
     }
