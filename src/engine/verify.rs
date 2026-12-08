@@ -397,10 +397,14 @@ pub async fn verify_to(
         // What a check tells is lacking: the published catalogs as they are
         // credited once it has gone through the contents, and the latest
         // version by then. A repair tells what it could not put right.
-        let found =
-            check_published(&catalog, None, stores.iter().chain(&identified), depth).await?;
-        report.troubles.extend(found.troubles);
-        report.lost_catalogs = unpublished(&catalog, &stores, found.lost)?;
+        published_last(
+            &catalog,
+            &stores,
+            stores.iter().chain(&identified),
+            depth,
+            &mut report,
+        )
+        .await?;
     }
 
     if let Some(lock) = lock {
@@ -477,27 +481,41 @@ async fn check_contents(
     loop {
         let (page, next) = catalog.contents_page(after, CONTENTS_PAGE, sources_at)?;
         report.content_ids += page.len();
-        let mut verified = Vec::new();
+        let mut taken = Taken {
+            report: &mut *report,
+            verified: Vec::new(),
+            unresolved: &mut *unresolved,
+            failure: &mut failure,
+        };
+        // What a check found lacking, until the page is read again.
+        let mut lacking = Vec::new();
         let mut contents = page.iter();
         let mut running = FuturesUnordered::new();
         loop {
-            while failure.is_none() && running.len() < worker_count {
+            while taken.failure.is_none() && running.len() < worker_count {
                 let Some(content) = contents.next() else {
                     break;
                 };
-                running.push(check_paged(catalog, content, depth, stores, repair));
+                running.push(async move {
+                    let outcome = check_content(as_checked(content, depth), stores, repair).await;
+                    (content, outcome)
+                });
             }
-            let Some(mut outcome) = running.next().await else {
+            let Some((content, outcome)) = running.next().await else {
                 break;
             };
-            report.add(&mut outcome);
-            verified.extend(outcome.verified);
-            unresolved.extend(outcome.unresolved);
-            // The first failure is the one reported.
-            if let Some(err) = outcome.failure {
-                failure.get_or_insert(err);
+            if repair.is_none() && outcome.lacks() {
+                lacking.push((content, outcome));
+            } else {
+                taken.take(outcome);
             }
         }
+        if !lacking.is_empty() {
+            for outcome in check_again(catalog, after, lacking, depth, stores).await {
+                taken.take(outcome);
+            }
+        }
+        let verified = taken.verified;
         if let Some(repair) = repair
             && !verified.is_empty()
         {
@@ -513,49 +531,73 @@ async fn check_contents(
     }
 }
 
-/// Check (and, with `repair`, repair) `content`, of a page, at `stores`.
+/// Where the outcomes of the contents of a page go.
+struct Taken<'a> {
+    report: &'a mut VerifyReport,
+    /// The copies a repair found in place, to be recorded with the page.
+    verified: Vec<(String, i64, CopyState)>,
+    unresolved: &'a mut HashSet<i64>,
+    /// The first failure, the one reported.
+    failure: &'a mut Option<anyhow::Error>,
+}
+
+impl Taken<'_> {
+    fn take(&mut self, mut outcome: ContentOutcome) {
+        self.report.add(&mut outcome);
+        self.verified.extend(outcome.verified);
+        self.unresolved.extend(outcome.unresolved);
+        if let Some(err) = outcome.failure {
+            self.failure.get_or_insert(err);
+        }
+    }
+}
+
+/// A content of a page as it is checked.
+fn as_checked(content: &ContentToCheck, depth: Depth) -> Content<'_> {
+    Content {
+        id: &content.id,
+        holders: &content.holders,
+        owed: content.owed,
+        digest: content.digest,
+        depth,
+        sources: &content.sources,
+    }
+}
+
+/// The outcomes of the contents of the page after `after` that a check
+/// found lacking (`lacking`), once the page is read again.
 ///
-/// A check takes no lock: a repair or a run may store the content again
-/// while it is checked, under a new key once no copy of it was on record. So
-/// a content that a check finds lacking is read from the catalog again, and
-/// when its record changed meanwhile it is checked once more, as it is on
-/// record now: a copy of the new blob is not taken for a damaged copy of the
-/// old one. A repair works under the lock, and nothing changes its record but
-/// itself.
-async fn check_paged(
+/// A check takes no lock: a repair or a run may store a content again while
+/// it is checked, under a new key once no copy of it was on record. So the
+/// page is read again (once, however many it found lacking), and a content
+/// whose record changed meanwhile is checked once more, as it is on record
+/// now: a copy of the new blob is not taken for a damaged copy of the old
+/// one. One that is not to be checked any more has nothing to tell. When the
+/// page cannot be read again, what was found stands.
+async fn check_again(
     catalog: &SqliteCatalog,
-    content: &ContentToCheck,
+    after: i64,
+    lacking: Vec<(&ContentToCheck, ContentOutcome)>,
     depth: Depth,
     stores: &[Dest],
-    repair: Option<Repair<'_>>,
-) -> ContentOutcome {
-    fn as_checked(content: &ContentToCheck, depth: Depth) -> Content<'_> {
-        Content {
-            id: &content.id,
-            holders: &content.holders,
-            owed: content.owed,
-            digest: content.digest,
-            depth,
-            sources: &content.sources,
+) -> Vec<ContentOutcome> {
+    let Ok((page, _)) = catalog.contents_page(after, CONTENTS_PAGE, None) else {
+        return lacking.into_iter().map(|(_, outcome)| outcome).collect();
+    };
+    let mut outcomes = Vec::with_capacity(lacking.len());
+    for (content, outcome) in lacking {
+        match page.iter().find(|now| now.file_id == content.file_id) {
+            Some(now)
+                if (now.digest, &now.holders, now.owed)
+                    != (content.digest, &content.holders, content.owed) =>
+            {
+                outcomes.push(check_content(as_checked(now, depth), stores, None).await);
+            }
+            Some(_) => outcomes.push(outcome),
+            None => {}
         }
     }
-    let outcome = check_content(as_checked(content, depth), stores, repair).await;
-    if repair.is_some() || outcome.missing + outcome.unused_missing + outcome.damaged == 0 {
-        return outcome;
-    }
-    match catalog.content_to_check(content.file_id) {
-        Ok(Some(now))
-            if (now.digest, &now.holders, now.owed)
-                != (content.digest, &content.holders, content.owed) =>
-        {
-            check_content(as_checked(&now, depth), stores, None).await
-        }
-        // Nothing is to be checked of it any more.
-        Ok(None) => ContentOutcome::default(),
-        // As it was when its page was read; a catalog that cannot be read now
-        // changes nothing of what was found.
-        Ok(Some(_)) | Err(_) => outcome,
-    }
+    outcomes
 }
 
 /// Where a repair keeps the blobs it passes on while they are too long for
@@ -646,6 +688,19 @@ struct Published {
     lost: Vec<Lost>,
     /// What could not be looked at.
     troubles: Vec<String>,
+    /// The credits that were looked at: each destination with the generation
+    /// it had the credit of.
+    credited: Vec<(i64, u64)>,
+}
+
+/// Each destination with the generation of the publication it has the
+/// credit of.
+fn credits(catalog: &SqliteCatalog) -> Result<Vec<(i64, u64)>> {
+    Ok(catalog
+        .credited_publications()?
+        .into_iter()
+        .map(|credited| (credited.dest_id, credited.generation))
+        .collect())
 }
 
 /// Look at the catalog and the head, at each of `stores`, of the publication
@@ -665,8 +720,11 @@ async fn check_published<'a>(
     let head_len = u64::try_from(crate::engine::published::HEAD_LEN)?;
     let credited = catalog.credited_publications()?;
     let mut found = Published {
-        lost: Vec::new(),
-        troubles: Vec::new(),
+        credited: credited
+            .iter()
+            .map(|credited| (credited.dest_id, credited.generation))
+            .collect(),
+        ..Published::default()
     };
     for dest in stores {
         let Some(credited) = credited.iter().find(|credited| credited.dest_id == dest.id) else {
@@ -714,6 +772,43 @@ async fn check_published<'a>(
         });
     }
     Ok(found)
+}
+
+/// How many times a check looks at the published catalogs when the credits
+/// change while it looks.
+const PUBLISHED_TRIES: usize = 3;
+
+/// What a check tells of the published catalogs, into `report`: those of
+/// `looked_at` that are lost, and the destinations of `admitted` where the
+/// latest version cannot be recovered from there alone.
+///
+/// A check takes no lock, so a run can publish while it looks: what it finds
+/// counts only when the credits it looked at are still the credits once it
+/// has applied the seal rule, the catalog as it was at one time. Otherwise it
+/// looks again; when the credits keep changing, it cannot tell, and says so.
+async fn published_last<'a>(
+    catalog: &SqliteCatalog,
+    admitted: &[Dest],
+    looked_at: impl Iterator<Item = &'a Dest> + Clone,
+    depth: Depth,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    for _ in 0..PUBLISHED_TRIES {
+        let found = check_published(catalog, None, looked_at.clone(), depth).await?;
+        let credited = found.credited;
+        let lacking = unpublished(catalog, admitted, found.lost)?;
+        if credits(catalog)? == credited {
+            report.troubles.extend(found.troubles);
+            report.lost_catalogs = lacking;
+            return Ok(());
+        }
+    }
+    report.troubles.push(
+        "the catalogs published at the destinations changed while they were looked at: \
+         check again once no run is publishing"
+            .to_string(),
+    );
+    Ok(())
 }
 
 /// What a check found lacking of the published catalogs at `stores`: the
@@ -983,6 +1078,11 @@ struct ContentOutcome {
 }
 
 impl ContentOutcome {
+    /// Whether a copy was found lacking: gone or damaged.
+    fn lacks(&self) -> bool {
+        self.missing + self.unused_missing + self.damaged > 0
+    }
+
     /// Note what could not be looked at, read or written at a destination.
     fn trouble(&mut self, dest: &Dest, trouble: String) {
         self.troubles.push(trouble);
@@ -3609,6 +3709,25 @@ mod tests {
         Ok(())
     }
 
+    /// What a check tells of `content` as its page had it: how many copies
+    /// are missing and damaged.
+    async fn told(
+        catalog: &SqliteCatalog,
+        content: &ContentToCheck,
+        depth: Depth,
+        stores: &[Dest],
+    ) -> (usize, usize) {
+        let outcome = check_content(as_checked(content, depth), stores, None).await;
+        let outcomes = if outcome.lacks() {
+            check_again(catalog, i64::MIN, vec![(content, outcome)], depth, stores).await
+        } else {
+            vec![outcome]
+        };
+        outcomes.iter().fold((0, 0), |(missing, damaged), outcome| {
+            (missing + outcome.missing, damaged + outcome.damaged)
+        })
+    }
+
     /// A content whose record changed after its page was read (a repair or a
     /// run stored it again meanwhile) is checked once more by a check, as it
     /// is on record now: a copy of the new blob is not damaged, and one that
@@ -3634,18 +3753,14 @@ mod tests {
             ..now.clone()
         };
         for depth in [Depth::Size, Depth::Bytes] {
-            let outcome = check_paged(&catalog, &stale, depth, &stores, None).await;
-            assert_eq!((outcome.missing, outcome.damaged), (0, 0));
-            assert!(outcome.troubles.is_empty(), "{:?}", outcome.troubles);
+            assert_eq!(told(&catalog, &stale, depth, &stores).await, (0, 0));
         }
 
-        // A copy that is gone is missing all the same.
+        // A copy that is gone is missing all the same, by the record as the
+        // page has it or as it is now.
         fx.store(0)?.remove(&id).await?;
-        let outcome = check_paged(&catalog, &stale, Depth::Size, &stores, None).await;
-        assert_eq!((outcome.missing, outcome.damaged), (1, 0));
-        // And one that is found lacking as the page has it is not checked again.
-        let outcome = check_paged(&catalog, &now, Depth::Size, &stores, None).await;
-        assert_eq!((outcome.missing, outcome.damaged), (1, 0));
+        assert_eq!(told(&catalog, &stale, Depth::Size, &stores).await, (1, 0));
+        assert_eq!(told(&catalog, &now, Depth::Size, &stores).await, (1, 0));
         Ok(())
     }
 
