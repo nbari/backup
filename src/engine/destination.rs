@@ -591,6 +591,7 @@ mod tests {
         let three = fx.tmp.path().join("three");
         let target = three.to_string_lossy().into_owned();
         let made = crate::engine::create::make_destination_directories(
+            &fx.cfg,
             [&target],
             &[],
             &Namespace::of(&fx.catalog()?.public_key()?),
@@ -611,7 +612,12 @@ mod tests {
         let namespace = Namespace::of(&fx.catalog()?.public_key()?);
         let three = fx.tmp.path().join("three");
         let target = three.to_string_lossy().into_owned();
-        let made = crate::engine::create::make_destination_directories([&target], &[], &namespace)?;
+        let made = crate::engine::create::make_destination_directories(
+            &fx.cfg,
+            [&target],
+            &[],
+            &namespace,
+        )?;
 
         let away = fx.tmp.path().join("away");
         fs::rename(&three, &away)?;

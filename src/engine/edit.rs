@@ -205,7 +205,8 @@ fn enroll_added(
         )),
     })?;
     let namespace = Namespace::of(&catalog.public_key()?);
-    let made = make_destination_directories(added.iter().copied(), original, &namespace)?;
+    let made =
+        make_destination_directories(config_dir, added.iter().copied(), original, &namespace)?;
     let active: Vec<(String, [u8; 16])> = catalog
         .destinations()?
         .into_iter()
@@ -342,6 +343,33 @@ mod tests {
         // Removing it leaves what is there alone.
         assert!(disk.is_dir());
 
+        Ok(())
+    }
+
+    /// No destination is added where the configuration directory keeps the
+    /// files of a backup (this one or another), however it leads there.
+    #[test]
+    fn a_destination_at_the_files_of_a_backup_is_refused() -> Result<()> {
+        let (temp_dir, name) = setup(&[], &[])?;
+        let cfg = temp_dir.path();
+        let before: Vec<_> = fs::read_dir(cfg)?.collect::<Result<_, _>>()?;
+        for target in [
+            cfg.join("demo-skipped_files.log"),
+            cfg.join("..")
+                .join(cfg.file_name().unwrap_or_default())
+                .join("other.db"),
+        ] {
+            let mut req = request(cfg, &name, &[], &[], &[], &[]);
+            req.add_destinations = vec![target.to_string_lossy().into_owned()];
+            let Err(err) = edit(req) else {
+                return Err(anyhow!("a destination at the files of a backup was added"));
+            };
+            assert!(
+                err.to_string().contains("keeps the files of a backup"),
+                "{err:#}"
+            );
+        }
+        assert_eq!(fs::read_dir(cfg)?.count(), before.len());
         Ok(())
     }
 

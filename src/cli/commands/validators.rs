@@ -12,24 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Accept a backup name of ASCII alphanumerics and underscores (but not a lone
-/// underscore, nor nothing): every command names its files in the
-/// configuration directory after it, and such a name cannot lead out of it.
+/// Accept a backup name (see [`crate::engine::create::check_name`]).
 #[must_use]
 pub fn is_alphanumeric() -> ValueParser {
     ValueParser::from(move |s: &str| -> std::result::Result<String, String> {
-        if s.is_empty() {
-            return Err("The name cannot be empty".to_string());
-        }
-        if s == "_" {
-            return Err("The name cannot be just an underscore".to_string());
-        }
-
-        if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Ok(s.to_string());
-        }
-
-        Err("Only alphanumeric characters and underscore are allowed".to_string())
+        crate::engine::create::check_name(s).map(|()| s.to_string())
     })
 }
 

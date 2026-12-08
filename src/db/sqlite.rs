@@ -719,19 +719,33 @@ impl SqliteCatalog {
         };
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            // Never made here: only a catalog that is there is folded.
-            let conn = Connection::open_with_flags(
-                db_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
-            let mode: String =
-                conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
-            drop(conn);
-            let folded = mode.eq_ignore_ascii_case("delete")
-                && ["-wal", "-shm", "-journal"]
-                    .iter()
-                    .all(|suffix| !beside(suffix).exists());
+            // Never made here: only a catalog that is there is folded. A
+            // connection that is still closing holds it: that is waited for.
+            let fold = || -> rusqlite::Result<String> {
+                let conn = Connection::open_with_flags(
+                    db_path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
+                conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            };
+            let folded = match fold() {
+                Ok(mode) => {
+                    mode.eq_ignore_ascii_case("delete")
+                        && ["-wal", "-shm", "-journal"]
+                            .iter()
+                            .all(|suffix| !beside(suffix).exists())
+                }
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    false
+                }
+                Err(err) => return Err(err.into()),
+            };
             if folded {
                 return Ok(());
             }
@@ -3199,6 +3213,43 @@ mod tests {
         catalog.set_destinations(&kept, &Idents::new())?;
         assert_eq!(generations(&catalog)?, (2, 0, 3));
 
+        Ok(())
+    }
+
+    /// A catalog is folded into one file once a connection that still holds
+    /// it lets it go, with what was committed in its log; one that is not
+    /// there is not made.
+    #[test]
+    fn a_catalog_is_folded_once_it_is_let_go() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("catalog");
+        let catalog = SqliteCatalog::initialize(&db_path)?;
+        catalog.save_definition(&PublicKey::from([7; 32]), &[], &[], &[], &Idents::new())?;
+        drop(catalog);
+
+        let holder = Connection::open(&db_path)?;
+        holder.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")?;
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = holder.execute_batch("COMMIT;");
+            drop(holder);
+        });
+        SqliteCatalog::fold_into_file(&db_path)?;
+        held.join().map_err(|_| anyhow!("the holder failed"))?;
+
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        names.sort();
+        assert_eq!(names, ["catalog"]);
+        assert_eq!(
+            SqliteCatalog::open_to_read(&db_path)?.public_key()?,
+            PublicKey::from([7; 32])
+        );
+
+        let missing = dir.path().join("missing");
+        assert!(SqliteCatalog::fold_into_file(&missing).is_err());
+        assert!(!missing.exists());
         Ok(())
     }
 

@@ -85,17 +85,19 @@ impl Created {
         // The catalog keeps the public key only. The naming key and the
         // catalog key are cached in {name}.wkey so cron runs stay unattended;
         // the phrase gives them again.
-        let installed = if is_absent(&wkey_path)? {
-            wkey::write_keys(
-                config_dir,
-                name,
-                &self.keys.public_key,
-                &self.keys.naming_key,
-                &self.keys.catalog_key,
-            )
-        } else {
-            Err(anyhow!("something is there already"))
-        };
+        let installed = is_absent(&wkey_path).and_then(|absent| {
+            if absent {
+                wkey::write_keys(
+                    config_dir,
+                    name,
+                    &self.keys.public_key,
+                    &self.keys.naming_key,
+                    &self.keys.catalog_key,
+                )
+            } else {
+                Err(anyhow!("something is there already"))
+            }
+        });
         installed
             .map_err(|err| err.context("its key cache could not be written"))
             .map_err(made)?;
@@ -111,6 +113,38 @@ impl Created {
 #[cfg(test)]
 pub(crate) fn created(request: CreateBackupRequest) -> Result<CreateBackupResult> {
     create(request)?.finish()
+}
+
+/// The longest name of a backup: the longest file it names after itself,
+/// `{name}-skipped_files.log`, fits in the 255 bytes of a file name.
+pub const NAME_MAX_LEN: usize = 255 - "-skipped_files.log".len();
+
+/// Accept a backup name of ASCII alphanumerics and underscores (but not a lone
+/// underscore, nor nothing), of at most [`NAME_MAX_LEN`] bytes: every command
+/// names its files in the configuration directory after it, and such a name
+/// cannot lead out of it.
+///
+/// # Errors
+/// Returns what is wrong with the name.
+pub fn check_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("The name cannot be empty".to_string());
+    }
+    if name == "_" {
+        return Err("The name cannot be just an underscore".to_string());
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err("Only alphanumeric characters and underscore are allowed".to_string());
+    }
+    if name.len() > NAME_MAX_LEN {
+        return Err(format!(
+            "The name cannot be longer than {NAME_MAX_LEN} characters"
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a relative source: it would name a different file or directory in every
@@ -195,7 +229,9 @@ impl Place {
 /// disk that is not mounted. The name of each directory that is made is put on
 /// disk before the destination is recorded.
 ///
-/// A destination is refused, before anything is made, when it leads to the
+/// A destination is refused, before anything is made, when it is at or below
+/// a name that `config_dir` keeps a backup's files at (however it leads
+/// there, see [`is_kept_by_a_backup`]), or when it leads to the
 /// directory of one in `configured` or of another one that is added (a link
 /// to it, another mount of it), or inside it, or holds it: what the catalog
 /// records of the one would be taken for what the other holds, and the
@@ -214,6 +250,7 @@ impl Place {
 /// Returns an error naming the first destination that is in the way of
 /// another or cannot be looked at, or the first directory that cannot be made.
 pub(crate) fn make_destination_directories<'a>(
+    config_dir: &Path,
     destinations: impl IntoIterator<Item = &'a String>,
     configured: &[String],
     namespace: &Namespace,
@@ -226,6 +263,11 @@ pub(crate) fn make_destination_directories<'a>(
     if added.is_empty() {
         return Ok(Vec::new());
     }
+    // The configuration directory holds the catalogs, the key caches and what
+    // goes with them: no destination is made at one of their names, however
+    // it is reached.
+    let config = std::fs::canonicalize(config_dir)
+        .map_err(|err| anyhow!("Cannot look at {}: {err}", escaped_path(config_dir)))?;
     let mut seen: Vec<(Place, &String)> = Vec::new();
     for target in configured.iter().filter(local) {
         seen.push((Place::of(target)?.0, target));
@@ -241,6 +283,15 @@ pub(crate) fn make_destination_directories<'a>(
             return Err(anyhow!(
                 "Cannot add the destination {target}: it is inside a directory of this backup \
                  ({namespace})"
+            ));
+        }
+        if is_kept_by_a_backup(Path::new(target), config_dir)
+            || is_kept_by_a_backup(&place.path, &config)
+        {
+            return Err(anyhow!(
+                "Cannot add the destination {target}: it is where the configuration directory \
+                 {} keeps the files of a backup",
+                escaped_path(config_dir)
             ));
         }
         for (other_place, other) in &seen {
@@ -263,6 +314,30 @@ pub(crate) fn make_destination_directories<'a>(
     Ok(made)
 }
 
+/// Whether `path` is at or below a name in `config_dir` that the files of a
+/// backup have: its catalog and journal files, its key cache and the one
+/// being written, its lock, its list of skipped files, or a staging directory.
+fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
+    path.strip_prefix(config_dir)
+        .ok()
+        .and_then(|below| below.iter().next())
+        .and_then(|first| first.to_str())
+        .is_some_and(|first| {
+            first.starts_with(STAGING_PREFIX)
+                || [
+                    ".db",
+                    ".db-journal",
+                    ".db-wal",
+                    ".db-shm",
+                    ".wkey",
+                    ".lock",
+                    "-skipped_files.log",
+                ]
+                .iter()
+                .any(|suffix| first.ends_with(suffix))
+        })
+}
+
 /// Create a backup definition and initialize its metadata catalog, in a
 /// staging directory until the caller has given the recovery phrase (see
 /// [`Created`]). What a `new` of the same name that stopped left in its
@@ -273,6 +348,7 @@ pub(crate) fn make_destination_directories<'a>(
 /// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
 /// or if the backup database cannot be created or initialized.
 pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
+    check_name(&request.name).map_err(|err| anyhow!("{err}"))?;
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
     ensure_absolute_destinations(&request.destinations)?;
     // Resolved once: the lock, the catalog and the key cache are in one directory,
@@ -295,17 +371,6 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     // Whatever is there under a name this backup would use (a link to a
     // catalog included) is not this `new`'s: it is not taken over.
     ensure_names_free(&db_path, &wkey_path, &request.name)?;
-    // Nor is a destination made where the backup keeps its own files.
-    let own = made_paths(&db_path, &wkey_path);
-    if let Some(target) = request.destinations.iter().find(|target| {
-        DestinationKind::of_target(target) == DestinationKind::Filesystem
-            && own.iter().any(|path| Path::new(target).starts_with(path))
-    }) {
-        return Err(anyhow!(
-            "Destination {target} is where the backup '{}' keeps its own files: choose another",
-            request.name
-        ));
-    }
 
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
@@ -342,7 +407,8 @@ fn initialize(
     let db_path = staging.catalog();
     let catalog = SqliteCatalog::initialize(&db_path)?;
     let namespace = Namespace::of(&keys.public_key);
-    let made = make_destination_directories(&request.destinations, &[], &namespace)?;
+    let made =
+        make_destination_directories(&request.config_dir, &request.destinations, &[], &namespace)?;
     let idents = destination::enroll(made, &keys.catalog_key, &[])?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);
@@ -403,94 +469,166 @@ impl Staging {
     }
 
     /// Remove the staging directories of the backup `name` in `config_dir`
-    /// that a `new` left: directories (not links) with a staging name whose
-    /// file `backup` names it.
+    /// that a `new` left: directories (not links) of this user with a staging
+    /// name whose file `backup` names it. Each is held open from when it is
+    /// looked at, so what is removed is in it, wherever a path leads by then.
     fn remove_left(config_dir: &Path, name: &str) -> Result<()> {
-        let entries = match std::fs::read_dir(config_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        let config = match open_directory(rustix::fs::CWD, config_dir, false) {
+            Ok(Some(config)) => config,
+            Ok(None) => return Ok(()),
             Err(err) => {
-                return Err(anyhow!("Cannot list {}: {err}", escaped_path(config_dir)));
+                return Err(anyhow!("Cannot open {}: {err}", escaped_path(config_dir)));
             }
         };
+        let entries = std::fs::read_dir(config_dir)
+            .map_err(|err| anyhow!("Cannot list {}: {err}", escaped_path(config_dir)))?;
         for entry in entries {
-            let entry = entry?;
-            let is_staging = entry
-                .file_name()
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(anyhow!("Cannot list {}: {err}", escaped_path(config_dir)));
+                }
+            };
+            let file_name = entry.file_name();
+            let is_staging = file_name
                 .to_str()
                 .and_then(|file_name| file_name.strip_prefix(STAGING_PREFIX))
                 .is_some_and(|digits| {
                     digits.len() == 16 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
                 });
-            if !is_staging || !entry.file_type()?.is_dir() {
+            if !is_staging {
                 continue;
             }
-            let dir = entry.path();
-            if names(&dir.join("backup"), name) {
-                Self {
-                    dir,
-                    name: name.to_string(),
-                }
-                .remove()?;
+            let path = entry.path();
+            let cannot =
+                |err: rustix::io::Errno| anyhow!("Cannot open {}: {err}", escaped_path(&path));
+            let Some(dir) = open_directory(&config, &file_name, true).map_err(cannot)? else {
+                continue;
+            };
+            let owner = rustix::fs::fstat(&dir).map_err(cannot)?.st_uid;
+            if owner != rustix::process::geteuid().as_raw() || !names_in(&dir, name) {
+                continue;
             }
+            remove_staged(&dir, &path)?;
+            let _ = rustix::fs::unlinkat(&config, &file_name, rustix::fs::AtFlags::REMOVEDIR);
         }
         Ok(())
     }
 
     /// The catalog in the staging directory.
-    #[must_use]
     fn catalog(&self) -> PathBuf {
-        self.dir.join("catalog")
+        self.dir.join(STAGED_CATALOG)
     }
 
     /// Remove what a `new` makes in the staging directory, then the directory.
     /// A directory that holds anything else is left.
     fn remove(&self) -> Result<()> {
-        let catalog = self.catalog();
-        let beside = |suffix: &str| {
-            let mut path = catalog.as_os_str().to_owned();
-            path.push(suffix);
-            PathBuf::from(path)
+        let cannot =
+            |err: rustix::io::Errno| anyhow!("Cannot open {}: {err}", escaped_path(&self.dir));
+        let Some(dir) = open_directory(rustix::fs::CWD, &self.dir, true).map_err(cannot)? else {
+            return Ok(());
         };
-        for path in [
-            catalog.clone(),
-            beside("-journal"),
-            beside("-wal"),
-            beside("-shm"),
-            self.dir.join("backup"),
-        ] {
-            match std::fs::remove_file(&path) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(anyhow!("Cannot remove {}: {err}", escaped_path(&path)));
-                }
-                _ => {}
-            }
-        }
+        remove_staged(&dir, &self.dir)?;
         let _ = std::fs::remove_dir(&self.dir);
         Ok(())
     }
 }
 
+/// The name of the catalog in a staging directory: no backup's name.
+const STAGED_CATALOG: &str = "catalog";
+
+/// Open the directory `path` in `at`; `None` where there is none of that name
+/// (nothing, something else, or, with `no_link`, a link).
+fn open_directory<Fd: rustix::fd::AsFd>(
+    at: Fd,
+    path: impl rustix::path::Arg,
+    no_link: bool,
+) -> rustix::io::Result<Option<rustix::fd::OwnedFd>> {
+    use rustix::{
+        fs::{Mode, OFlags},
+        io::Errno,
+    };
+
+    let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    if no_link {
+        flags |= OFlags::NOFOLLOW;
+    }
+    match rustix::fs::openat(at, path, flags, Mode::empty()) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Remove, in the staging directory held open as `dir` (at `path`), what a
+/// `new` makes there: its catalog and journal files, and its file `backup`,
+/// last.
+fn remove_staged(dir: &rustix::fd::OwnedFd, path: &Path) -> Result<()> {
+    for file in [
+        "catalog",
+        "catalog-journal",
+        "catalog-wal",
+        "catalog-shm",
+        "backup",
+    ] {
+        match rustix::fs::unlinkat(dir, file, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(err) => {
+                return Err(anyhow!(
+                    "Cannot remove {}: {err}",
+                    escaped_path(&path.join(file))
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the file `backup` in the directory held open as `dir` names the
+/// backup `name` (see [`names`]).
+fn names_in(dir: &rustix::fd::OwnedFd, name: &str) -> bool {
+    use rustix::fs::{Mode, OFlags};
+
+    rustix::fs::openat(
+        dir,
+        "backup",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .is_ok_and(|file| holds_name(std::fs::File::from(file), name))
+}
+
 /// Whether the file `named` is a regular file (not a link, nor anything that
 /// could hold the reader up) that holds exactly `name`.
+#[cfg(test)]
 fn names(named: &Path, name: &str) -> bool {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let Ok(file) = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(named)
-    else {
-        return false;
-    };
+        .is_ok_and(|file| holds_name(file, name))
+}
+
+/// Whether `file`, opened without following a link or waiting, is a regular
+/// file that holds exactly `name`.
+fn holds_name(file: std::fs::File, name: &str) -> bool {
+    use std::io::Read;
+
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
         return false;
     }
     let mut bytes = Vec::new();
-    let Ok(limit) = u64::try_from(name.len() + 1) else {
-        return false;
-    };
-    file.take(limit).read_to_end(&mut bytes).is_ok() && bytes == name.as_bytes()
+    file.take(
+        u64::try_from(name.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1),
+    )
+    .read_to_end(&mut bytes)
+    .is_ok()
+        && bytes == name.as_bytes()
 }
 
 /// Put the entries of `directory` on disk.
@@ -729,21 +867,70 @@ mod tests {
         assert!(err.to_string().contains("is left from a backup"), "{err:#}");
         assert_eq!(std::fs::read(cfg.join("v.wkey"))?, b"left");
 
-        // Nor is a destination made where a backup keeps its own files.
-        for own in ["w.db", "w.db-journal", "w.db-wal", "w.db-shm", "w.wkey"] {
+        // Nor is a destination made in the configuration directory, however
+        // it leads there: through `..`, or through a link.
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&cfg, &linked)?;
+        let cfg_name = cfg.file_name().unwrap_or_default().to_owned();
+        for target in [
+            cfg.join("w.db"),
+            cfg.join("w.db-wal").join("disk"),
+            cfg.join(".w.tmp.wkey"),
+            cfg.join("w-skipped_files.log"),
+            cfg.join("..").join(&cfg_name).join("w.db"),
+            linked.join("w.db-journal"),
+        ] {
             let Err(err) = created(CreateBackupRequest {
-                destinations: vec![cfg.join(own).join("disk").to_string_lossy().into_owned()],
+                destinations: vec![target.to_string_lossy().into_owned()],
                 ..request("w")
             }) else {
-                return Err(anyhow!("a destination at {own} was made"));
+                return Err(anyhow!(
+                    "a destination at {} was made",
+                    escaped_path(&target)
+                ));
             };
             assert!(
-                err.to_string().contains("keeps its own files"),
-                "{own}: {err:#}"
+                err.to_string().contains("keeps the files of a backup"),
+                "{}: {err:#}",
+                escaped_path(&target)
             );
-            assert!(!cfg.join(own).exists(), "{own}");
         }
+        let left: Vec<String> = entries(&cfg)?
+            .into_iter()
+            .filter(|entry| entry.starts_with('w') || entry.starts_with(".w"))
+            .collect();
+        assert_eq!(left, ["w.lock"]);
 
+        Ok(())
+    }
+
+    /// A name is what a backup can name its files after: not empty, of
+    /// alphanumerics and underscores, and short enough for its longest file.
+    #[test]
+    fn a_backup_name_is_one_its_files_can_be_named_after() -> Result<()> {
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let request = |name: String| CreateBackupRequest {
+            name,
+            config_dir: tmp.path().to_path_buf(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            destinations: Vec::new(),
+        };
+        for name in [
+            String::new(),
+            "_".to_string(),
+            "../t".to_string(),
+            "a.b".to_string(),
+            "n".repeat(NAME_MAX_LEN + 1),
+        ] {
+            assert!(check_name(&name).is_err(), "{name}");
+            assert!(create(request(name.clone())).is_err(), "{name}");
+        }
+        assert_eq!(entries(tmp.path())?, Vec::<String>::new());
+
+        let longest = "n".repeat(NAME_MAX_LEN);
+        created(request(longest.clone()))?;
+        std::fs::write(tmp.path().join(format!("{longest}-skipped_files.log")), b"")?;
         Ok(())
     }
 
