@@ -299,6 +299,18 @@ pub trait BlobStore: Send + Sync {
         numbered: Numbered,
     ) -> impl Future<Output = Result<Option<Generation>>> + Send;
 
+    /// Remove what a write that was stopped left of itself where the store
+    /// stages what it creates: the temporary files there that nothing wrote
+    /// to for longer than `idle` (a write that goes on writes to its file).
+    /// Nothing else is touched. Gives how many were removed.
+    ///
+    /// # Errors
+    /// Returns an error if the staging place cannot be looked at.
+    fn sweep_staging(
+        &self,
+        idle: std::time::Duration,
+    ) -> impl Future<Output = Result<usize>> + Send;
+
     /// Remove the object under `key`. Removing what is not there is not an
     /// error. When this succeeds, `head` finds nothing under `key`.
     ///
@@ -649,6 +661,12 @@ impl BlobStore for Store {
     async fn highest(&self, numbered: Numbered) -> Result<Option<Generation>> {
         match self {
             Self::Local(store) => store.highest(numbered).await,
+        }
+    }
+
+    async fn sweep_staging(&self, idle: std::time::Duration) -> Result<usize> {
+        match self {
+            Self::Local(store) => store.sweep_staging(idle).await,
         }
     }
 

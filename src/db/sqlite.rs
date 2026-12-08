@@ -236,6 +236,23 @@ pub struct ScanRecord<'a> {
     pub admitted: Option<&'a [i64]>,
 }
 
+/// A content as a check goes through it ([`SqliteCatalog::contents_page`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentToCheck {
+    pub file_id: i64,
+    /// Its content id.
+    pub id: String,
+    /// The destinations recorded as holding its blob.
+    pub holders: Vec<i64>,
+    /// Whether a version has it, so that every destination is to hold its
+    /// blob.
+    pub owed: bool,
+    /// The digest of the blob on record, if one was stored.
+    pub digest: Option<BlobDigest>,
+    /// The paths of its files in the version the sources were asked for.
+    pub sources: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RestoreEntry {
     pub path: PathBuf,
@@ -486,26 +503,91 @@ impl SqliteCatalog {
         }
     }
 
-    /// The digest of the blob on record for each content id that has one: what
-    /// a copy of the blob is checked against. Content whose key was never used
-    /// (it was stored nowhere) has none.
+    /// A page of the contents a check goes through, in the order of their
+    /// file ids: of at most `limit` contents with a file id above `after`,
+    /// those that a version has or that have a copy on record. With
+    /// `sources_at`, each comes with the paths of its files in that version.
+    /// Gives the page, and the file id to go on after (none at the end).
+    ///
+    /// A check goes through a backup of any size in pages, so what it holds
+    /// does not grow with the number of contents.
     ///
     /// # Errors
-    /// Returns an error if the catalog cannot be queried or a digest is malformed.
-    pub fn blob_digests(&self) -> Result<HashMap<String, BlobDigest>> {
+    /// Returns an error if the catalog cannot be read.
+    pub fn contents_page(
+        &self,
+        after: i64,
+        limit: usize,
+        sources_at: Option<i64>,
+    ) -> Result<(Vec<ContentToCheck>, Option<i64>)> {
         let conn = self.pool.get()?;
-        let mut stmt = conn
-            .prepare("SELECT hash, blob_len, blob_hash FROM Files WHERE blob_hash IS NOT NULL")?;
-        let mut rows = stmt.query([])?;
-
-        let mut digests = HashMap::new();
-        while let Some(row) = rows.next()? {
-            if let Some(digest) = blob_digest_of(row.get(1)?, row.get(2)?)? {
-                digests.insert(row.get(0)?, digest);
+        let mut page: BTreeMap<i64, ContentToCheck> = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT file_id, hash, blob_len, blob_hash,
+                        EXISTS (SELECT 1 FROM FileNames WHERE FileNames.file_id = Files.file_id)
+                 FROM Files
+                 WHERE file_id > ?1
+                 ORDER BY file_id
+                 LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(params![after, i64::try_from(limit)?])?;
+            while let Some(row) = rows.next()? {
+                let file_id: i64 = row.get(0)?;
+                page.insert(
+                    file_id,
+                    ContentToCheck {
+                        file_id,
+                        id: row.get(1)?,
+                        holders: Vec::new(),
+                        owed: row.get(4)?,
+                        digest: blob_digest_of(row.get(2)?, row.get(3)?)?,
+                        sources: Vec::new(),
+                    },
+                );
             }
         }
-
-        Ok(digests)
+        let (Some(&first), Some(&last)) = (page.keys().next(), page.keys().next_back()) else {
+            return Ok((Vec::new(), None));
+        };
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT file_id, dest_id
+                 FROM BlobCopies
+                 WHERE file_id BETWEEN ?1 AND ?2
+                   AND state IN ('uploaded', 'verified')
+                 ORDER BY file_id, dest_id",
+            )?;
+            let mut rows = stmt.query(params![first, last])?;
+            while let Some(row) = rows.next()? {
+                if let Some(content) = page.get_mut(&row.get(0)?) {
+                    content.holders.push(row.get(1)?);
+                }
+            }
+        }
+        if let Some(version) = sources_at {
+            let mut stmt = conn.prepare_cached(
+                "SELECT FileNames.file_id, Paths.path, FileNames.name
+                 FROM FileNames
+                 JOIN Paths ON Paths.path_id = FileNames.path_id
+                 WHERE FileNames.file_id BETWEEN ?1 AND ?2
+                   AND FileNames.first_version <= ?3
+                   AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?3)",
+            )?;
+            let mut rows = stmt.query(params![first, last, version])?;
+            while let Some(row) = rows.next()? {
+                if let Some(content) = page.get_mut(&row.get(0)?) {
+                    content.sources.push(joined_path(row.get(1)?, row.get(2)?));
+                }
+            }
+        }
+        let next = (page.len() == limit).then_some(last);
+        Ok((
+            page.into_values()
+                .filter(|content| content.owed || !content.holders.is_empty())
+                .collect(),
+            next,
+        ))
     }
 
     /// The digest of the blob on record for one content id, if it has one.
@@ -2772,49 +2854,35 @@ fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i6
 
 /// Record the completed versions that a destination holds in full and that are
 /// not on record as held there yet: at the destinations `at`, or at every one
-/// without it. The candidates are read in one pass, whichever they are.
+/// without it. One destination at a time: what is held meanwhile is the
+/// versions that wait at one destination.
 ///
 /// A version is held in full when every file name that is in it has a copy of
 /// its blob at the destination. So each name that lacks its copy rules out the
-/// versions it is in, and what is left of the unsealed versions is sealed. That
+/// versions it is in, and what is left of the unheld versions is held. That
 /// reads the names once for a destination, however many versions wait there: a
 /// destination that was added late keeps old versions it will never hold, and
 /// they are looked at again by every run.
 fn hold_versions(conn: &Connection, at: Option<&[i64]>) -> Result<()> {
-    if at.is_some_and(<[i64]>::is_empty) {
-        return Ok(());
-    }
-    conn.execute(
-        "CREATE TEMP TABLE IF NOT EXISTS holding_at (dest_id INTEGER PRIMARY KEY) STRICT",
-        [],
+    let destinations: Vec<i64> = match at {
+        Some(at) => at.to_vec(),
+        None => conn
+            .prepare("SELECT dest_id FROM Destinations")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    let mut unheld = conn.prepare(
+        "SELECT Versions.version_id
+         FROM Versions
+         WHERE Versions.completed_at IS NOT NULL
+           AND EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1)
+           AND NOT EXISTS (
+               SELECT 1
+               FROM HeldVersions
+               WHERE HeldVersions.version_id = Versions.version_id
+                 AND HeldVersions.dest_id = ?1
+           )",
     )?;
-    conn.execute("DELETE FROM temp.holding_at", [])?;
-    if let Some(at) = at {
-        let mut add = conn.prepare_cached("INSERT OR IGNORE INTO temp.holding_at VALUES (?1)")?;
-        for dest_id in at {
-            add.execute(params![dest_id])?;
-        }
-    }
-    let mut unheld: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT Destinations.dest_id, Versions.version_id
-             FROM Versions, Destinations
-             WHERE Versions.completed_at IS NOT NULL
-               AND (?1 OR Destinations.dest_id IN (SELECT dest_id FROM temp.holding_at))
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM HeldVersions
-                   WHERE HeldVersions.version_id = Versions.version_id
-                     AND HeldVersions.dest_id = Destinations.dest_id
-               )",
-        )?;
-        let mut rows = stmt.query(params![at.is_none()])?;
-        while let Some(row) = rows.next()? {
-            unheld.entry(row.get(0)?).or_default().insert(row.get(1)?);
-        }
-    }
-
     let mut lacking = conn.prepare(
         "SELECT FileNames.first_version, FileNames.last_version
          FROM FileNames
@@ -2831,7 +2899,10 @@ fn hold_versions(conn: &Connection, at: Option<&[i64]>) -> Result<()> {
     let mut hold =
         conn.prepare("INSERT INTO HeldVersions (version_id, dest_id) VALUES (?1, ?2)")?;
 
-    for (dest_id, mut complete) in unheld {
+    for dest_id in destinations {
+        let mut complete: BTreeSet<i64> = unheld
+            .query_map(params![dest_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         let (Some(oldest), Some(newest)) = (complete.first().copied(), complete.last().copied())
         else {
             continue;
@@ -2853,6 +2924,7 @@ fn hold_versions(conn: &Connection, at: Option<&[i64]>) -> Result<()> {
                 complete.remove(&version);
             }
         }
+        drop(rows);
         for version in complete {
             hold.execute(params![version, dest_id])?;
         }
@@ -3274,6 +3346,29 @@ mod tests {
     }
 
     /// The destinations recorded as holding the blob of `hash`, sorted.
+    /// Every content a check goes through, taken a page of one at a time.
+    fn contents(catalog: &SqliteCatalog, sources_at: Option<i64>) -> Result<Vec<ContentToCheck>> {
+        let mut all = Vec::new();
+        let mut after = i64::MIN;
+        loop {
+            let (page, next) = catalog.contents_page(after, 1, sources_at)?;
+            all.extend(page);
+            match next {
+                Some(last) => after = last,
+                None => return Ok(all),
+            }
+        }
+    }
+
+    /// Of every content a check goes through: whether a version has it, and
+    /// the destinations recorded as holding its blob.
+    fn owed(catalog: &SqliteCatalog) -> Result<Vec<(String, bool, Vec<i64>)>> {
+        Ok(contents(catalog, None)?
+            .into_iter()
+            .map(|content| (content.id, content.owed, content.holders))
+            .collect())
+    }
+
     fn holders(catalog: &SqliteCatalog, hash: &str) -> Result<Vec<i64>> {
         let mut holders = catalog
             .recorded_copies()?
@@ -3295,7 +3390,11 @@ mod tests {
         // Recorded without a blob anywhere: a key, and nothing sealed under it.
         scan(&catalog, &[(b"/b/x", "h1")])?;
         assert_eq!(catalog.blob_digest("h1")?, None);
-        assert!(catalog.blob_digests()?.is_empty());
+        assert!(
+            contents(&catalog, None)?
+                .iter()
+                .all(|content| content.digest.is_none())
+        );
         let error = catalog
             .record_copy_states(&[uploaded(a)])
             .err()
@@ -3319,10 +3418,11 @@ mod tests {
         let second = sealed_key(&[6; 61], &[4; 32]);
         catalog.record_sealed_copy("h1", &second, b)?;
         assert_ne!(first.digest, second.digest);
-        assert_eq!(
-            catalog.blob_digests()?,
-            HashMap::from([("h1".to_string(), second.digest)])
-        );
+        let digests: Vec<(String, Option<BlobDigest>)> = contents(&catalog, None)?
+            .into_iter()
+            .map(|content| (content.id, content.digest))
+            .collect();
+        assert_eq!(digests, vec![("h1".to_string(), Some(second.digest))]);
         assert_eq!(catalog.blob_digest("unknown")?, None);
 
         Ok(())
@@ -3419,19 +3519,49 @@ mod tests {
         assert_eq!(held(&catalog, v2)?, vec![true, false]);
 
         // The other is content that no version has. A run still knows where it
-        // is; nobody is owed it, so a check does not look for it.
+        // is; nobody is owed it, so a check looks only at its copy.
         assert_eq!(catalog.recorded_copies()?.get("gone"), Some(&vec![a]));
-        let owed = catalog.recorded_copies_of_versions()?;
-        assert_eq!(owed.get("h1"), Some(&vec![a]));
-        assert_eq!(owed.get("gone"), None);
-        assert_eq!(owed.len(), 1);
+        assert_eq!(
+            owed(&catalog)?,
+            vec![
+                ("h1".to_string(), true, vec![a]),
+                ("gone".to_string(), false, vec![a])
+            ]
+        );
 
-        // Content of an earlier version only is still owed.
-        scan(&catalog, &[(b"/b/y", "h2")])?;
-        let owed = catalog.recorded_copies_of_versions()?;
-        assert_eq!(owed.get("h1"), Some(&vec![a]));
-        assert_eq!(owed.get("h2"), Some(&Vec::new()));
-        assert_eq!(owed.len(), 2);
+        // Content of an earlier version only is still owed, and its files
+        // are those of that version.
+        let v3 = scan(&catalog, &[(b"/b/y", "h2")])?;
+        assert_eq!(
+            owed(&catalog)?,
+            vec![
+                ("h1".to_string(), true, vec![a]),
+                ("gone".to_string(), false, vec![a]),
+                ("h2".to_string(), true, Vec::new())
+            ]
+        );
+        let sources = |version| -> Result<Vec<(String, Vec<PathBuf>)>> {
+            Ok(contents(&catalog, Some(version))?
+                .into_iter()
+                .map(|content| (content.id, content.sources))
+                .collect())
+        };
+        assert_eq!(
+            sources(v2)?,
+            vec![
+                ("h1".to_string(), vec![PathBuf::from("/b/x")]),
+                ("gone".to_string(), Vec::new()),
+                ("h2".to_string(), Vec::new())
+            ]
+        );
+        assert_eq!(
+            sources(v3)?,
+            vec![
+                ("h1".to_string(), Vec::new()),
+                ("gone".to_string(), Vec::new()),
+                ("h2".to_string(), vec![PathBuf::from("/b/y")])
+            ]
+        );
 
         // A further copy of the same blob comes with the same key.
         catalog.record_sealed_copy("h1", &sealed_key(&[5; 61], &[4; 32]), b)?;

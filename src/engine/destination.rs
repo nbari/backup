@@ -150,6 +150,10 @@ pub(crate) struct Tip {
     pub digest: [u8; 32],
 }
 
+/// How long a temporary file in the staging place of a destination is to be
+/// left alone before admission takes it for what a stopped write left.
+const STAGING_IDLE: std::time::Duration = std::time::Duration::from_hours(1);
+
 /// Admit `destination`, whose store is `store`, for a command: see the module
 /// documentation. The store that is given back is held to the namespace that
 /// was admitted.
@@ -194,6 +198,15 @@ pub(crate) async fn admit(
         Ok(tip) => tip,
         Err(error) => return Err(anyhow::Error::new(Identified { error, store })),
     };
+
+    // Admitted under the backup's lock, which no other writer of it holds:
+    // what a write that was stopped left in staging there goes. A file that
+    // something still writes to is left (it is written to now and then).
+    match store.sweep_staging(STAGING_IDLE).await {
+        Ok(0) => {}
+        Ok(removed) => tracing::debug!("{target}: removed {removed} file(s) left in staging"),
+        Err(err) => tracing::warn!("{target}: {err:#}"),
+    }
 
     // Only a head that was taken counts: the name of a catalog is no
     // evidence of anything (an object there that is not the catalog of a
@@ -584,6 +597,28 @@ mod tests {
         // The other destination is not held up by it.
         fx.admit(two).await?;
 
+        Ok(())
+    }
+
+    /// Heads that cannot all be listed are not taken for none: the
+    /// destination is refused until they can be.
+    #[tokio::test]
+    async fn heads_that_cannot_be_listed_refuse_the_destination() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = Fixture::new()?;
+        let one = fx.dest(0)?;
+        let heads = namespace_dir(one)?.join("heads");
+        fs::create_dir_all(&heads)?;
+        fs::set_permissions(&heads, fs::Permissions::from_mode(0o000))?;
+        // Whoever may read every directory (root) is not kept out by its mode.
+        let kept_out = fs::read_dir(&heads).is_err();
+        let admitted = fx.admit(one).await;
+        fs::set_permissions(&heads, fs::Permissions::from_mode(0o755))?;
+        if kept_out {
+            assert!(admitted.is_err(), "admitted without its heads");
+        }
+        fx.admit(one).await?;
         Ok(())
     }
 

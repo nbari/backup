@@ -85,7 +85,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -258,17 +258,7 @@ pub async fn verify_to(
         None => (Vec::new(), Vec::new()),
     };
 
-    let contents = contents_to_check(&catalog)?;
-    let digests = catalog.blob_digests()?;
-
-    // A repair seals a lost blob again from its source file; a check needs
-    // none (the map is read from the catalog only for a repair).
-    let source_by_id = repair
-        .then(|| latest_source_paths(&catalog))
-        .transpose()?
-        .unwrap_or_default();
-
-    let mut report = VerifyReport::of(stores.len() + refused.len(), contents.len());
+    let mut report = VerifyReport::of(stores.len() + refused.len(), 0);
     report.troubles.extend(refused);
     let mut unresolved = HashSet::new();
     for (dest_id, trouble) in reconciled {
@@ -293,19 +283,15 @@ pub async fn verify_to(
             naming_key: &keys.naming_key,
             scratch: &scratch,
         });
-    let (verified, failure) = check_contents(
-        Checks {
-            contents: &contents,
-            digests: &digests,
-            sources: &source_by_id,
-            depth,
-        },
+    let failure = check_contents(
+        &catalog,
+        depth,
         &stores,
         repairing,
         &mut report,
         &mut unresolved,
     )
-    .await;
+    .await?;
 
     if let Some(lock) = lock {
         let checked: Vec<i64> = stores
@@ -313,7 +299,7 @@ pub async fn verify_to(
             .map(|dest| dest.id)
             .filter(|dest_id| failure.is_none() && !unresolved.contains(dest_id))
             .collect();
-        record_found(lock, catalog, verified, checked).await?;
+        hold_checked(lock, catalog, checked).await?;
     }
     if let Some(err) = failure {
         return Err(err);
@@ -328,25 +314,31 @@ pub async fn verify_to(
     Ok(report)
 }
 
-/// What [`check_contents`] goes through.
-struct Checks<'a> {
-    contents: &'a [(String, Vec<i64>, bool)],
-    digests: &'a HashMap<String, BlobDigest>,
-    sources: &'a HashMap<String, Vec<PathBuf>>,
-    depth: Depth,
-}
+/// How many contents a check takes from the catalog at a time. The tests
+/// take two, so that every check goes through several pages.
+#[cfg(not(test))]
+const CONTENTS_PAGE: usize = 4096;
+#[cfg(test)]
+const CONTENTS_PAGE: usize = 2;
 
-/// Check (and, with `repair`, repair) every content of `checks` at `stores`,
-/// into `report`; the destinations where an answer was not got for every blob
-/// go into `unresolved`. Gives the copies found in place, and the first
-/// failure.
+/// Check (and, with `repair`, repair) every content that `catalog` has at
+/// `stores`, as far as `depth` says, into `report`; the destinations where an
+/// answer was not got for every blob go into `unresolved`. Gives the first
+/// failure of a check.
 ///
-/// Each content id is independent, so they are checked concurrently with a
-/// bounded pool, the same bound the upload phase uses. The work is dominated
-/// by looks at the destinations (one per destination per blob), which are
-/// I/O-bound; overlapping them is an order of magnitude faster than awaiting
-/// one at a time, especially on networked destinations. Repairs touch only
-/// their own blob file and catalog rows, so distinct ids never race.
+/// The contents are taken from the catalog a page at a time
+/// ([`SqliteCatalog::contents_page`]), so what is held does not grow with the
+/// size of the backup; a repair records the copies of a page that it found in
+/// place (in one transaction) once the page is done, also when a check of it
+/// failed.
+///
+/// The contents of a page are independent, so they are checked concurrently
+/// with a bounded pool, the same bound the upload phase uses. The work is
+/// dominated by looks at the destinations (one per destination per blob),
+/// which are I/O-bound; overlapping them is an order of magnitude faster than
+/// awaiting one at a time, especially on networked destinations. Repairs
+/// touch only their own blob file and catalog rows, so distinct ids never
+/// race.
 ///
 /// A destination that cannot be looked at, read or written to for one blob
 /// is noted (`troubles`) and stops nothing: the other blobs are checked and
@@ -354,48 +346,75 @@ struct Checks<'a> {
 /// Every check that was started is waited for, also after one has failed: a
 /// check that is dropped half way leaves its last write to finish on its own,
 /// after the lock is gone. Once one has failed, no further check is started.
+///
+/// # Errors
+/// Returns an error if the catalog cannot be read, or the copies found in
+/// place cannot be recorded.
 async fn check_contents(
-    checks: Checks<'_>,
+    catalog: &SqliteCatalog,
+    depth: Depth,
     stores: &[Dest],
     repair: Option<Repair<'_>>,
     report: &mut VerifyReport,
     unresolved: &mut HashSet<i64>,
-) -> (Vec<(String, i64, CopyState)>, Option<anyhow::Error>) {
-    let mut verified = Vec::new();
-    let mut failure = None;
-    let mut ids = checks.contents.iter();
-    let mut running = FuturesUnordered::new();
+) -> Result<Option<anyhow::Error>> {
+    // A repair seals a lost blob again from its source files: those of the
+    // latest version. A check needs none.
+    let sources_at = match repair {
+        Some(_) => catalog.latest_version()?,
+        None => None,
+    };
     let worker_count = scan_worker_count();
+    let mut failure = None;
+    let mut after = i64::MIN;
     loop {
-        while failure.is_none() && running.len() < worker_count {
-            let Some((id, holders, owed)) = ids.next() else {
+        let (page, next) = catalog.contents_page(after, CONTENTS_PAGE, sources_at)?;
+        report.content_ids += page.len();
+        let mut verified = Vec::new();
+        let mut contents = page.iter();
+        let mut running = FuturesUnordered::new();
+        loop {
+            while failure.is_none() && running.len() < worker_count {
+                let Some(content) = contents.next() else {
+                    break;
+                };
+                running.push(check_content(
+                    Content {
+                        id: &content.id,
+                        holders: &content.holders,
+                        owed: content.owed,
+                        digest: content.digest,
+                        depth,
+                        sources: &content.sources,
+                    },
+                    stores,
+                    repair,
+                ));
+            }
+            let Some(mut outcome) = running.next().await else {
                 break;
             };
-            running.push(check_content(
-                Content {
-                    id,
-                    holders,
-                    owed: *owed,
-                    digest: checks.digests.get(id).copied(),
-                    depth: checks.depth,
-                    sources: checks.sources.get(id).map_or(&[][..], Vec::as_slice),
-                },
-                stores,
-                repair,
-            ));
+            report.add(&mut outcome);
+            verified.extend(outcome.verified);
+            unresolved.extend(outcome.unresolved);
+            // The first failure is the one reported.
+            if let Some(err) = outcome.failure {
+                failure.get_or_insert(err);
+            }
         }
-        let Some(mut outcome) = running.next().await else {
-            break;
-        };
-        report.add(&mut outcome);
-        verified.extend(outcome.verified);
-        unresolved.extend(outcome.unresolved);
-        // The first failure is the one reported.
-        if let Some(err) = outcome.failure {
-            failure.get_or_insert(err);
+        if let Some(repair) = repair
+            && !verified.is_empty()
+        {
+            repair
+                .recorder
+                .call(move |records| records.record_copy_states(&verified))
+                .await?;
+        }
+        match next {
+            Some(last) if failure.is_none() => after = last,
+            _ => return Ok(failure),
         }
     }
-    (verified, failure)
 }
 
 /// Where a repair keeps the blobs it passes on while they are too long for
@@ -409,55 +428,25 @@ fn scratch_for(repair: bool, temp_dir: &Path) -> Result<Scratch> {
     })
 }
 
-/// Record what a repair found once every check is done (what was lost and
-/// what was written is recorded by now): the copies that were found in place
-/// (`verified`) are marked in one go, also when a check failed.
-///
-/// So are the versions that a destination now holds in full (also the ones an
-/// earlier repair completed and did not get to record), but only at the
-/// destinations in `checked`, where this repair got an answer for every blob:
-/// a destination where a copy could not be looked at, read or written holds no
-/// more versions on the strength of records that were not confirmed, and
-/// after a check that failed nothing was confirmed for the blobs that were not
-/// checked.
-async fn record_found(
+/// Record, once every check of a repair is done, the versions that a
+/// destination now holds in full (also the ones an earlier repair completed
+/// and did not get to record), but only at the destinations in `checked`,
+/// where this repair got an answer for every blob: a destination where a copy
+/// could not be looked at, read or written holds no more versions on the
+/// strength of records that were not confirmed, and after a check that failed
+/// nothing was confirmed for the blobs that were not checked.
+async fn hold_checked(
     lock: Arc<CatalogLock>,
     catalog: SqliteCatalog,
-    verified: Vec<(String, i64, CopyState)>,
     checked: Vec<i64>,
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
-        // The transactions go through on this thread even when the caller no
+        // The transaction goes through on this thread even when the caller no
         // longer waits for the report.
         let _lock = lock;
-        catalog.record_copy_states(&verified)?;
         catalog.hold_complete_versions(&checked)
     })
     .await?
-}
-
-/// One entry per distinct content blob: its id, the destinations recorded as
-/// holding it, and whether a version has it.
-///
-/// The content of the versions is what every destination is to hold. Then
-/// there is the content that no version has (a run stored it and was stopped
-/// before it recorded its version). No restore needs it, so nothing is owed
-/// where it is lacking; but the run that finds the content again goes by the
-/// copies on record, so those are looked at.
-fn contents_to_check(catalog: &SqliteCatalog) -> Result<Vec<(String, Vec<i64>, bool)>> {
-    let owed = catalog.recorded_copies_of_versions()?;
-    let unused: Vec<(String, Vec<i64>, bool)> = catalog
-        .recorded_copies()?
-        .into_iter()
-        .filter(|(id, holders)| !holders.is_empty() && !owed.contains_key(id))
-        .map(|(id, holders)| (id, holders, false))
-        .collect();
-
-    Ok(owed
-        .into_iter()
-        .map(|(id, holders)| (id, holders, true))
-        .chain(unused)
-        .collect())
 }
 
 /// A store for each destination that has a backend (a path; S3 is not wired
@@ -1337,22 +1326,6 @@ fn store_at(stores: &[Dest], idx: usize) -> Result<&Dest> {
     stores
         .get(idx)
         .ok_or_else(|| anyhow!("store index {idx} out of range"))
-}
-
-/// Map each content id to the source paths of the latest completed snapshot.
-///
-/// A single content id can have several paths (deduplicated identical files), so
-/// values are vectors: if one path was deleted, [`seal_from_source`] can still
-/// regenerate the blob from a surviving duplicate. Only the latest *completed*
-/// version is considered — that is the state a fresh `run` would reproduce.
-fn latest_source_paths(catalog: &SqliteCatalog) -> Result<HashMap<String, Vec<PathBuf>>> {
-    let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    if let Some(version) = catalog.latest_version()? {
-        for entry in catalog.restore_entries(version)? {
-            map.entry(entry.hash).or_default().push(entry.path);
-        }
-    }
-    Ok(map)
 }
 
 /// Seal a content id again from one of its source files, under a fresh key,
@@ -3016,6 +2989,33 @@ mod tests {
         assert!(repaired.is_err());
         assert_eq!(acked(&fx)?, vec![1, 1]);
 
+        Ok(())
+    }
+
+    /// What a write that was stopped left in a destination's staging place
+    /// goes when a run or a repair admits the destination; a file that is
+    /// still written to stays.
+    #[tokio::test]
+    async fn what_a_stopped_write_left_in_staging_goes() -> Result<()> {
+        for by_run in [true, false] {
+            let fx = setup(1).await?;
+            let tmp = crate::engine::testing::namespace_dir(
+                fx.dests.first().ok_or_else(|| anyhow!("no destination"))?,
+            )?
+            .join(".tmp");
+            let left = tmp.join(".1.123.0.tmp");
+            std::fs::File::create(&left)?
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(2))?;
+            let fresh = tmp.join(".1.123.1.tmp");
+            fs::write(&fresh, b"still written")?;
+            if by_run {
+                run_again(&fx).await?;
+            } else {
+                verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+            }
+            assert!(!left.exists());
+            assert!(fresh.exists());
+        }
         Ok(())
     }
 

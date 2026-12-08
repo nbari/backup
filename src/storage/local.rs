@@ -623,6 +623,20 @@ impl BlobStore for LocalStore {
         .await?
     }
 
+    /// The staging place is `.tmp` in the root: only the temporary files of
+    /// [`temporary_file`] are removed there, and only regular files.
+    async fn sweep_staging(&self, idle: std::time::Duration) -> Result<usize> {
+        let (store, hold) = (self.unheld(), self.hold.clone());
+        tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(0);
+            };
+            sweep_in(&root, &store.root.join(TMP_DIR), idle)
+        })
+        .await?
+    }
+
     /// Only a regular file is an object: a directory, a pipe or a device that is
     /// where one should be is refused, not read.
     async fn get(&self, key: &ObjectKey, range: Option<Range<u64>>) -> Result<Vec<u8>> {
@@ -1093,6 +1107,57 @@ fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Gen
     Ok(highest)
 }
 
+/// Remove the temporary files in the staging directory `.tmp` below `root`
+/// (at `path`) that were last written more than `idle` ago; see
+/// [`BlobStore::sweep_staging`]. Gives how many were removed.
+fn sweep_in(root: &OwnedFd, path: &Path, idle: std::time::Duration) -> Result<usize> {
+    let directory = match open_directory_below(root, TMP_DIR) {
+        Ok(directory) => directory,
+        Err(Errno::NOENT) => return Ok(0),
+        Err(err) => return Err(anyhow!("cannot open {}: {err}", path.display())),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| i128::from(since.as_secs()));
+    let idle = i128::from(idle.as_secs());
+    let mut removed = 0;
+    for name in entries_at(&directory, path)? {
+        // Only what `temporary_file` names: `.{name}.{pid}.{seq}.tmp`.
+        if !(name.starts_with(b".") && name.ends_with(b".tmp")) {
+            continue;
+        }
+        let Ok(name) = String::from_utf8(name) else {
+            continue;
+        };
+        let stat = match rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(err) => {
+                return Err(anyhow!(
+                    "cannot look at {}: {err}",
+                    path.join(&name).display()
+                ));
+            }
+        };
+        // The type of the time differs from one system to the other.
+        let written = i128::from(stat.st_mtime);
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || now - written <= idle {
+            continue;
+        }
+        match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
+            Ok(()) => removed += 1,
+            Err(Errno::NOENT) => {}
+            Err(err) => {
+                return Err(anyhow!(
+                    "cannot remove {}: {err}",
+                    path.join(&name).display()
+                ));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// The names of the entries of the directory held open as `directory` (at
 /// `path`), as bytes, but for `.` and `..`: read from the directory that was
 /// opened, wherever its path leads meanwhile.
@@ -1552,6 +1617,7 @@ mod tests {
         engine::testing::{Stepper, stepping_runtime},
         storage::contract::{self, generation},
     };
+    use std::time::Duration;
 
     fn store() -> Result<(tempfile::TempDir, LocalStore)> {
         let dir = tempfile::tempdir()?;
@@ -2099,6 +2165,42 @@ mod tests {
             std::fs::remove_file(&path)?;
         }
         assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(4)?));
+        Ok(())
+    }
+
+    /// A sweep of the staging place removes the temporary files that were
+    /// not written to for longer than it is told, and nothing else: not a
+    /// file written to since, not one of another name, not a directory or a
+    /// link, not what a link leads to.
+    #[tokio::test]
+    async fn a_sweep_removes_only_what_stopped_writes_left() -> Result<()> {
+        let (dir, store) = store()?;
+        assert_eq!(store.sweep_staging(Duration::from_hours(1)).await?, 0);
+        store
+            .create_spooled(&ObjectKey::Head(generation(1)?), &Spooled::of(vec![1]))
+            .await?;
+        let tmp = dir.path().join(".tmp");
+        let outside = dir.path().join("outside.tmp");
+        std::fs::write(&outside, b"not in staging")?;
+        let aged = |name: &str| -> Result<std::path::PathBuf> {
+            let path = tmp.join(name);
+            let file = std::fs::File::create(&path)?;
+            file.set_modified(std::time::SystemTime::now() - Duration::from_hours(2))?;
+            Ok(path)
+        };
+        let left = aged(".1.123.0.tmp")?;
+        let other = aged("other")?;
+        let fresh = tmp.join(".1.123.1.tmp");
+        std::fs::write(&fresh, b"still written")?;
+        std::fs::create_dir(tmp.join(".dir.1.2.tmp"))?;
+        std::os::unix::fs::symlink(&outside, tmp.join(".link.1.2.tmp"))?;
+
+        assert_eq!(store.sweep_staging(Duration::from_hours(1)).await?, 1);
+        assert!(!left.exists());
+        for kept in [&other, &fresh, &tmp.join(".dir.1.2.tmp"), &outside] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        assert!(tmp.join(".link.1.2.tmp").symlink_metadata().is_ok());
         Ok(())
     }
 

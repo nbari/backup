@@ -143,7 +143,8 @@ write, never "absent". A local destination is enrolled when it is added
 the catalog records) and admitted before a run or a repair trusts its records
 or writes there (`admit`: the namespace held open for the command, the marker
 the one on record, the highest head fenced against the floor and raising
-it); one that is refused is a failed destination, never "absent", and gains
+it, and the temporary files that stopped writes left in its `.tmp` swept,
+`sweep_staging`); one that is refused is a failed destination, never "absent", and gains
 no holding. Below a destination's own directory nothing is opened through a
 link: a link there is not an object. Heads, sealed catalogs and
 the destination marker are written only with `create_spooled`, which never
@@ -152,7 +153,8 @@ in `engine::published` (each tagged with the catalog key, the tag checked
 first).
 
 No workflow holds a file or a blob whole: memory does not grow with the size
-of a file. A blob is sealed and opened as a stream (`utils::sealing`: blob
+of a file, and `verify` goes through the catalog a page at a time
+(`contents_page`). A blob is sealed and opened as a stream (`utils::sealing`: blob
 version 2 is one zstd frame cut into 64 KiB frames, each sealed with
 ChaCha20-Poly1305 under the single-use content key, its number and whether it
 is the last one in the nonce; the header of the zstd frame is checked before

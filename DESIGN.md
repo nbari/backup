@@ -292,7 +292,11 @@ contract tests (`storage::contract`).
   macOS). A filesystem with neither, or one that cannot sync a directory, cannot
   have objects created on it: a name is never seen before its bytes are whole
   and on disk. Heads, catalogs and markers are only ever created, never
-  replaced.
+  replaced. A write that is stopped leaves its file in `.tmp/`; admission for a
+  run or a repair, under the backup's lock, removes the temporary files there
+  that were not written to for an hour (`sweep_staging`): regular files with a
+  temporary name only, never through a link. A warning is all a sweep that
+  fails costs.
 - The filesystem backend opens the namespace once for a write or a look and
   works relative to that handle (listings too), so a disk that is taken away
   meanwhile is not made again in its place, and an object that went with it
@@ -421,7 +425,12 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   written from the spool (`put_spooled`), a copy is read into one or into a
   digest (`get_whole_into`), and a restore opens a blob straight into the
   temporary file of its file. So the memory of `run`, `verify`, a repair and
-  `restore` is bounded by the number of workers, not by the files. The spool
+  `restore` is bounded by the number of workers, not by the files. `verify`
+  takes the contents from the catalog a page at a time (`contents_page`: each
+  content with its digest, its copies on record and, for a repair, its files in
+  the latest version), and a repair records the copies of a page it found in
+  place when the page is done; the versions a destination holds are worked out
+  one destination at a time. The spool
   holds ciphertext only. Writing the blob of a single filesystem destination
   without a spool is still to come.
 

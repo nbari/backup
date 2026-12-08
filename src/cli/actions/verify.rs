@@ -513,6 +513,65 @@ mod tests {
         handle(verify_action(false), &globals).await
     }
 
+    /// Two backups at one destination keep apart: each runs, publishes its
+    /// catalog in its own namespace, and checks whole; a repair of one
+    /// touches nothing of the other.
+    #[tokio::test]
+    async fn two_backups_share_a_destination() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let (cfg, dest) = (tmp.path().join("cfg"), tmp.path().join("dest"));
+        fs::create_dir_all(&cfg)?;
+        let globals = GlobalArgs::new(&cfg, true);
+        let mut namespaces = Vec::new();
+        for name in ["t", "u"] {
+            let src = tmp.path().join(format!("src-{name}"));
+            fs::create_dir_all(&src)?;
+            fs::write(src.join("a.txt"), format!("only in {name}"))?;
+            create(CreateBackupRequest {
+                name: name.to_string(),
+                config_dir: cfg.clone(),
+                directories: vec![src],
+                files: Vec::new(),
+                destinations: vec![dest.to_string_lossy().into_owned()],
+            })?;
+            let run = Action::Run {
+                name: name.to_string(),
+                gitignore: false,
+                no_ignore: false,
+                dry_run: false,
+                temp_dir: None,
+                wait: false,
+            };
+            run::handle(run, globals.clone()).await?;
+        }
+        for entry in fs::read_dir(&dest)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                namespaces.push(path);
+            }
+        }
+        assert_eq!(namespaces.len(), 2, "{namespaces:?}");
+        for namespace in &namespaces {
+            assert!(namespace.join("heads").join("1").is_file());
+            assert!(namespace.join("catalog").join("1").is_file());
+        }
+        let check = |name: &str, repair| Action::Verify {
+            name: name.to_string(),
+            repair,
+            temp_dir: None,
+            deep: true,
+            wait: false,
+        };
+        for name in ["t", "u"] {
+            handle(check(name, false), &globals).await?;
+        }
+        // A repair of one with nothing to do leaves the other as it was.
+        let before = crate::engine::testing::tree(&dest)?;
+        handle(check("t", true), &globals).await?;
+        assert_eq!(crate::engine::testing::tree(&dest)?, before);
+        handle(check("u", false), &globals).await
+    }
+
     fn verify_action(repair: bool) -> Action {
         Action::Verify {
             name: "t".to_string(),
