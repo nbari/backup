@@ -3196,6 +3196,73 @@ fn release_versions_with(conn: &Connection, file_id: i64, dest_id: i64) -> Resul
     Ok(())
 }
 
+/// How `view` tells the names of `version` among all the names on record, as
+/// a condition on `FileNames`: the names that no version has ended, which the
+/// partial index `idx_filenames_one_active` holds, when it is the latest
+/// completed version (a version's names are recorded in the transaction that
+/// completes it, so these are its names), else the names whose versions span
+/// it, bound as `?1`.
+///
+/// To be asked in the read that lists them, so that both see one catalog.
+fn names_of(conn: &Connection, version: i64) -> Result<NamesOf> {
+    let latest: Option<i64> = conn.query_row(
+        "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(if latest == Some(version) {
+        NamesOf::Latest
+    } else {
+        NamesOf::At(version)
+    })
+}
+
+/// Which names a listing takes (see [`names_of`]).
+#[derive(Clone, Copy)]
+enum NamesOf {
+    /// Those no version has ended: the names of the latest completed version.
+    Latest,
+    /// Those of an older version, whose versions span it.
+    At(i64),
+}
+
+impl NamesOf {
+    /// The condition on `FileNames`; [`NamesOf::At`] binds its version as `?1`.
+    const fn condition(self) -> &'static str {
+        match self {
+            Self::Latest => "FileNames.last_version IS NULL",
+            Self::At(_) => {
+                "FileNames.first_version <= ?1
+                 AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?1)"
+            }
+        }
+    }
+
+    /// The table to read names from: for the latest version through the index
+    /// of the names no version has ended, which the condition implies; a
+    /// planner without statistics would take the index of every name's
+    /// history for a directory, which reads all of it.
+    const fn table(self) -> &'static str {
+        match self {
+            Self::Latest => "FileNames INDEXED BY idx_filenames_one_active",
+            Self::At(_) => "FileNames",
+        }
+    }
+
+    /// The version to bind as `?1`, if the condition has it.
+    const fn version(self) -> Option<i64> {
+        match self {
+            Self::Latest => None,
+            Self::At(version) => Some(version),
+        }
+    }
+}
+
+/// The files of `version`, sorted, with their content ids. Through the
+/// versions that span it, for the latest one too: the names no version has
+/// ended are held by an index in path order, and reading the content of each
+/// through it costs more than reading the history in the order it was written
+/// (measured with `listing_a_long_history`).
 fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>> {
     let mut stmt = conn.prepare(
         "SELECT Paths.path, FileNames.name, Files.hash
@@ -3225,25 +3292,38 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
 }
 
 fn view_entries(conn: &Connection, version: i64, root: Option<&Path>) -> Result<Vec<ViewEntry>> {
+    let read = conn.unchecked_transaction()?;
+    let names = names_of(&read, version)?;
+    let entries = view_listing(&read, names, root)?;
+    read.finish()?;
+    Ok(entries)
+}
+
+/// The query of [`view_listing`], below a directory (bound as `?2` to `?4`)
+/// when `scoped`.
+fn view_sql(names: NamesOf, scoped: bool) -> String {
     // Optional subtree scope: the directory itself, and a range over Paths.path
     // (served by its unique index) for everything below it.
-    let scope_sql = if root.is_some() {
+    let scope_sql = if scoped {
         "AND (Paths.path = ?2 OR (Paths.path >= ?3 AND Paths.path < ?4))"
     } else {
         ""
     };
-
-    let sql = format!(
+    format!(
         "SELECT FileNames.name_id, Paths.path, FileNames.name
-         FROM FileNames
+         FROM {}
          JOIN Paths ON Paths.path_id = FileNames.path_id
-         WHERE FileNames.first_version <= ?1
-           AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?1)
+         WHERE {}
            {scope_sql}
-         ORDER BY Paths.path, FileNames.name"
-    );
+         ORDER BY Paths.path, FileNames.name",
+        names.table(),
+        names.condition()
+    )
+}
 
-    let mut stmt = conn.prepare(&sql)?;
+/// The files of `names`, below `root` if one is given, sorted, with their ids.
+fn view_listing(conn: &Connection, names: NamesOf, root: Option<&Path>) -> Result<Vec<ViewEntry>> {
+    let mut stmt = conn.prepare(&view_sql(names, root.is_some()))?;
 
     let map_row = |row: &rusqlite::Row| {
         Ok(ViewEntry {
@@ -3252,14 +3332,19 @@ fn view_entries(conn: &Connection, version: i64, root: Option<&Path>) -> Result<
         })
     };
 
-    let mut entries = match root {
-        Some(root) => {
+    // `?1` is bound when the condition has it: the scope's parameters keep
+    // their numbers either way (a statement takes as many as its highest).
+    let mut entries = match (root, names.version()) {
+        (Some(root), version) => {
             let (directory, first, end) = subtree_bounds(root);
             stmt.query_map(params![version, directory, first, end], map_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
-        None => stmt
+        (None, Some(version)) => stmt
             .query_map(params![version], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        (None, None) => stmt
+            .query_map([], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
     };
 
@@ -4907,6 +4992,175 @@ mod tests {
             vec!["/mnt/a".to_string(), "s3://bucket/b".to_string()]
         );
 
+        Ok(())
+    }
+
+    /// The latest completed version is viewed through the names no version
+    /// has ended, and that is the same listing as through the versions that
+    /// span it: after changes, deletions, a content that comes back, and a
+    /// run that was stopped before it recorded its version.
+    #[test]
+    fn the_latest_version_is_listed_by_its_active_names() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let v1 = scan(
+            &catalog,
+            &[(b"/b/a", "h1"), (b"/b/b", "h2"), (b"/b/c", "h3")],
+        )?;
+        let v2 = scan(
+            &catalog,
+            &[(b"/b/a", "h1"), (b"/b/b", "h4"), (b"/b/d/e", "h5")],
+        )?;
+        let v3 = scan(
+            &catalog,
+            &[(b"/b/a", "h1"), (b"/b/b", "h2"), (b"/b/c", "h3")],
+        )?;
+        // A run that stopped: a version that is not complete, nothing recorded.
+        let stopped = catalog.create_version()?;
+        assert!(stopped > v3);
+
+        let conn = catalog.pool.get()?;
+        let both = |version: i64| -> Result<()> {
+            let names = names_of(&conn, version)?;
+            assert_eq!(matches!(names, NamesOf::Latest), version == v3);
+            let spanned = NamesOf::At(version);
+            for root in [None, Some(raw(b"/b")), Some(raw(b"/b/d"))] {
+                assert_eq!(
+                    view_listing(&conn, names, root.as_deref())?,
+                    view_listing(&conn, spanned, root.as_deref())?
+                );
+            }
+            Ok(())
+        };
+        for version in [v1, v2, v3] {
+            both(version)?;
+        }
+        assert_eq!(
+            restored(&catalog, v3)?,
+            expected(&[(b"/b/a", "h1"), (b"/b/b", "h2"), (b"/b/c", "h3")])
+        );
+        assert_eq!(
+            restored(&catalog, v2)?,
+            expected(&[(b"/b/a", "h1"), (b"/b/b", "h4"), (b"/b/d/e", "h5")])
+        );
+        // The version that was stopped is not the latest: it has no names.
+        assert!(matches!(names_of(&conn, stopped)?, NamesOf::At(_)));
+        Ok(())
+    }
+
+    /// The latest version is viewed through the index of the names no version
+    /// has ended, not through the history of every name.
+    #[test]
+    fn the_latest_version_is_read_through_the_active_index() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        scan(&catalog, &[(b"/b/a", "h1")])?;
+        let conn = catalog.pool.get()?;
+        let plan = |sql: &str| -> Result<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let unbound = vec![None::<i64>; stmt.parameter_count()];
+            let details = stmt
+                .query_map(rusqlite::params_from_iter(unbound), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(details.join("\n"))
+        };
+        for sql in [
+            view_sql(NamesOf::Latest, false),
+            view_sql(NamesOf::Latest, true),
+        ] {
+            let plan = plan(&sql)?;
+            assert!(plan.contains("idx_filenames_one_active"), "{plan}");
+        }
+        Ok(())
+    }
+
+    /// How long listing the latest version takes for `view` through its
+    /// active names and through the versions that span it, and for `restore`,
+    /// on a long history: run with
+    /// `cargo test --release -- --ignored --nocapture listing_a_long_history`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn listing_a_long_history() -> Result<()> {
+        use std::time::Instant;
+
+        const FILES: i64 = 200_000;
+        const VERSIONS: i64 = 500;
+        const CHANGED: i64 = FILES / 100;
+
+        let (_dir, catalog) = catalog()?;
+        let mut conn = catalog.pool.get()?;
+        let tx = conn.transaction()?;
+        {
+            let mut version = tx.prepare(
+                "INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (?1, 1, 1)",
+            )?;
+            let mut path = tx.prepare("INSERT INTO Paths (path_id, path) VALUES (?1, ?2)")?;
+            let mut file = tx.prepare(
+                "INSERT INTO Files (file_id, hash, encrypted_key, ephemeral_public_key)
+                 VALUES (?1, ?2, x'00', x'00')",
+            )?;
+            let mut name = tx.prepare(
+                "INSERT INTO FileNames (path_id, name, file_id, first_version)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut end = tx.prepare(
+                "UPDATE FileNames SET last_version = ?3
+                 WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
+            )?;
+            for directory in 0..1000_i64 {
+                path.execute(params![
+                    directory,
+                    format!("/data/{directory:04}").into_bytes()
+                ])?;
+            }
+            let mut contents = 0_i64;
+            let mut put = |slot: i64, first: i64| -> Result<()> {
+                contents += 1;
+                file.execute(params![contents, format!("h{contents}")])?;
+                let leaf = format!("f{slot}").into_bytes();
+                if first > 1 {
+                    end.execute(params![slot % 1000, leaf, first - 1])?;
+                }
+                name.execute(params![slot % 1000, leaf, contents, first])?;
+                Ok(())
+            };
+            version.execute(params![1])?;
+            for slot in 0..FILES {
+                put(slot, 1)?;
+            }
+            for v in 2..=VERSIONS {
+                version.execute(params![v])?;
+                for k in 0..CHANGED {
+                    put((v * 7919 + k * 104_729) % FILES, v)?;
+                }
+            }
+        }
+        tx.commit()?;
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM FileNames", [], |row| row.get(0))?;
+
+        let time = |what: &str, list: &dyn Fn() -> Result<usize>| -> Result<()> {
+            let started = Instant::now();
+            let listed = list()?;
+            println!("{what}: {listed} entries in {:?}", started.elapsed());
+            Ok(())
+        };
+        println!("{rows} names on record, {FILES} in the latest of {VERSIONS} versions");
+        for _ in 0..2 {
+            time("restore", &|| Ok(restore_entries(&conn, VERSIONS)?.len()))?;
+            time("view, active names", &|| {
+                Ok(view_listing(&conn, NamesOf::Latest, None)?.len())
+            })?;
+            time("view, spanned versions", &|| {
+                Ok(view_listing(&conn, NamesOf::At(VERSIONS), None)?.len())
+            })?;
+            let root = raw(b"/data/0042");
+            time("view of a directory, active names", &|| {
+                Ok(view_listing(&conn, NamesOf::Latest, Some(&root))?.len())
+            })?;
+            time("view of a directory, spanned versions", &|| {
+                Ok(view_listing(&conn, NamesOf::At(VERSIONS), Some(&root))?.len())
+            })?;
+        }
         Ok(())
     }
 
