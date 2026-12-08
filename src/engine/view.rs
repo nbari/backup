@@ -140,9 +140,9 @@ pub fn path_named(
         (true, true) => Err(anyhow!(
             "Two entries answer to the path given: {}, whose name has the characters as \
              they were typed, and {}, which they spell as a listing does. Nothing was \
-             chosen. Give the first as it is listed here (a backslash of its name \
-             doubled), the second by its raw bytes, as $'…' in bash or zsh, or, for a \
-             file, by its id; with --literal, the path is its bytes alone",
+             chosen: give the path of the one meant with --literal, as its raw bytes \
+             ($'…' in bash or zsh), which takes it as those bytes alone, or, for a file, \
+             give its id",
             escaped_path(typed),
             escaped_path(&spelled)
         )),

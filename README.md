@@ -694,10 +694,10 @@ read as a listing spells it (`\xNN` a byte, `\\` a backslash), and a malformed
 escape there (`\x4`, a backslash at the end, `\x2F`, which is never a name's)
 is an error that says what is wrong. When both readings find something (a name
 with the characters `\xE9` in it, and one with that byte), nothing is chosen:
-both are shown, as a listing spells them. The first is then given as it is
-listed (its backslash doubled), the second by its raw bytes, or, for a file, by
-its id. `--literal` takes the path as its bytes alone, never as a listing
-spells one, and always reaches the entry those bytes name:
+both are shown, as a listing spells them. Give the one meant with `--literal`
+and its raw bytes, or, for a file, by its id: `--literal` takes the path as its
+bytes alone, never as a listing spells one, and always reaches the entry those
+bytes name:
 
 ```bash
 backup restore mybackup --literal $'/data/caf\xe9.txt' --into /tmp/restored
