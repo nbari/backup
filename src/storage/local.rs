@@ -987,10 +987,14 @@ fn confirm(
         Err(_) if !regular_file_at(directory, name, &object)? => return Err(Taken.into()),
         Err(err) => return Err(anyhow!("cannot read {}: {err}", object.display())),
     };
-    let opened = fingerprint(&rustix::fs::fstat(&fd)?);
+    // What it is, and how long, are told by the one look that the
+    // comparison is checked against: nothing changes between them.
+    let stat = rustix::fs::fstat(&fd)?;
+    let opened = fingerprint(&stat);
     let file = std::fs::File::from(fd);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != blob.digest().len {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || u64::try_from(stat.st_size).ok() != Some(blob.digest().len)
+    {
         return Err(Taken.into());
     }
     let mut compared = Compared {

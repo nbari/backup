@@ -618,7 +618,14 @@ each directory that leads to it from the root (and of what had to be made above
 the root): a copy is recorded only after the store returns, so a record does
 not outlast its blob in a power failure. A blob found in place is taken only
 after its bytes are compared and it and its directory are synced, and only if
-the name still leads to the file that was compared. A filesystem that has no sync for a
+the name still leads to the file that was compared, as it was (found again
+from the backup's directory at the destination; same file, size and times). A
+file that changed while it was compared is neither taken nor said to be
+another object: its write stays to be reconciled. This holds against what
+the backup itself does; another program that writes under the backup's
+directory at a destination meanwhile can change a blob after it was looked at
+for the last time, as it can at any time after a copy is recorded, and only
+`verify --deep` tells. A filesystem that has no sync for a
 directory is taken at its word. `verified` means found in place with the recorded size; `verify --deep`
 reads every recorded copy and compares its bytes with the digest. A filesystem destination is its absolute path; nothing
 ties the record to the disk mounted there (a store identifier would). `run` backfills the current snapshot only; a file that only
