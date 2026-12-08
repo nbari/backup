@@ -69,6 +69,7 @@ use crate::{
     engine::{
         destination,
         lock::CatalogLock,
+        publish::{Outlet, Publisher, Troubles, publish, resume},
         run::{NamingKey, is_plain_source_file, scan_worker_count},
         seal::{Sealed, Sealing, Source},
         wkey::Keys,
@@ -201,33 +202,30 @@ pub async fn verify_to(
     let repair = lock.is_some();
 
     let stores = usable_stores(&catalog, lock.as_ref())?;
-    // A repair admits each destination before it trusts what is on record of
-    // it, let alone writes there; one that is refused is not looked at, its
-    // copies stay on record as they are, and the repair fails.
-    let (stores, refused) = match (repair, keys.as_ref()) {
-        (false, _) => (stores, Vec::new()),
-        (true, Some(keys)) => admit_stores(&catalog, stores, &keys.catalog_key).await?,
-        (true, None) => return Err(anyhow!("A repair needs the keys of the backup")),
-    };
+    let (stores, refused) = admit_for(repair, keys.as_ref(), &catalog, stores).await?;
 
     let public_key = catalog.public_key()?;
-    // A repair keeps the blobs it passes on in the temporary directory while
-    // they are too long for memory; one that cannot be used is told before
-    // anything is repaired. A check keeps none.
-    let temp_dir = temp_dir.unwrap_or(&config_dir);
-    let scratch = if repair {
-        Scratch::ready(std::path::absolute(temp_dir)?)?
-    } else {
-        Scratch::new(temp_dir)
-    };
+    let scratch = scratch_for(repair, temp_dir.unwrap_or(&config_dir))?;
     // What a run or a repair that was stopped left of its writes is told
     // first: a blob that it put in place whole counts (and keeps its key).
+    // So are the publications that were left pending.
     let recorder = lock
         .as_ref()
         .map(|lock| Recorder::new(catalog.clone(), lock.clone()));
-    let reconciled = match &recorder {
-        Some(recorder) => reconcile_stores(recorder, &stores, &scratch).await?,
-        None => Vec::new(),
+    let publisher = recorder
+        .as_ref()
+        .zip(keys.as_ref())
+        .map(|(recorder, keys)| Publisher {
+            recorder,
+            config_dir: &config_dir,
+            name,
+            key: &keys.catalog_key,
+            public_key,
+            scratch: &scratch,
+        });
+    let (reconciled, resumed) = match &publisher {
+        Some(publisher) => ready_stores(publisher, &stores).await?,
+        None => (Vec::new(), Vec::new()),
     };
 
     let contents = contents_to_check(&catalog)?;
@@ -306,38 +304,63 @@ pub async fn verify_to(
     }
     drop(checks);
 
-    // What was lost and what was written is recorded by now. The copies that
-    // were found in place are marked in one go, also when a check failed.
-    //
-    // So are the versions that a destination now holds in full (also the ones
-    // an earlier repair completed and did not get to record), but only where
-    // this repair got an answer for every blob: a destination where a copy
-    // could not be looked at, read or written holds no more versions on the
-    // strength of records that were not confirmed, and after a check that
-    // failed nothing was confirmed for the blobs that were not checked.
     if let Some(lock) = lock {
         let checked: Vec<i64> = stores
             .iter()
             .map(|dest| dest.id)
             .filter(|dest_id| failure.is_none() && !unresolved.contains(dest_id))
             .collect();
-        tokio::task::spawn_blocking(move || {
-            // The transactions go through on this thread even when the caller no
-            // longer waits for the report.
-            let _lock = lock;
-            catalog.record_copy_states(&verified)?;
-            catalog.hold_complete_versions(&checked)
-        })
-        .await??;
+        record_found(lock, catalog, verified, checked).await?;
     }
     if let Some(err) = failure {
         return Err(err);
+    }
+    if let Some(publisher) = &publisher {
+        publish_repair(publisher, &stores, resumed, &mut report).await?;
     }
     // The checks complete out of order; sort so the report is deterministic.
     report.troubles.sort();
     report.unrecoverable.sort();
 
     Ok(report)
+}
+
+/// Where a repair keeps the blobs it passes on while they are too long for
+/// memory: `temp_dir`, which is told before anything is repaired when it
+/// cannot be used. A check keeps none.
+fn scratch_for(repair: bool, temp_dir: &Path) -> Result<Scratch> {
+    Ok(if repair {
+        Scratch::ready(std::path::absolute(temp_dir)?)?
+    } else {
+        Scratch::new(temp_dir)
+    })
+}
+
+/// Record what a repair found once every check is done (what was lost and
+/// what was written is recorded by now): the copies that were found in place
+/// (`verified`) are marked in one go, also when a check failed.
+///
+/// So are the versions that a destination now holds in full (also the ones an
+/// earlier repair completed and did not get to record), but only at the
+/// destinations in `checked`, where this repair got an answer for every blob:
+/// a destination where a copy could not be looked at, read or written holds no
+/// more versions on the strength of records that were not confirmed, and
+/// after a check that failed nothing was confirmed for the blobs that were not
+/// checked.
+async fn record_found(
+    lock: Arc<CatalogLock>,
+    catalog: SqliteCatalog,
+    verified: Vec<(String, i64, CopyState)>,
+    checked: Vec<i64>,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        // The transactions go through on this thread even when the caller no
+        // longer waits for the report.
+        let _lock = lock;
+        catalog.record_copy_states(&verified)?;
+        catalog.hold_complete_versions(&checked)
+    })
+    .await?
 }
 
 /// One entry per distinct content blob: its id, the destinations recorded as
@@ -387,6 +410,70 @@ fn open_catalog(
     Ok((SqliteCatalog::open(&db_file)?, Some(Arc::new(lock))))
 }
 
+/// The stores a command works with, and why the others were refused: a repair
+/// admits each destination before it trusts what is on record of it, let
+/// alone writes there; one that is refused is not looked at, its copies stay
+/// on record as they are, and the repair fails. A check admits none.
+async fn admit_for(
+    repair: bool,
+    keys: Option<&Keys>,
+    catalog: &SqliteCatalog,
+    stores: Vec<Dest>,
+) -> Result<(Vec<Dest>, Vec<String>)> {
+    match (repair, keys) {
+        (false, _) => Ok((stores, Vec::new())),
+        (true, Some(keys)) => admit_stores(catalog, stores, &keys.catalog_key).await,
+        (true, None) => Err(anyhow!("A repair needs the keys of the backup")),
+    }
+}
+
+/// Publish what a repair changed at the admitted `stores`, and what one of
+/// them is owed of earlier work; what could not be published is a trouble,
+/// and so is what was left pending of an earlier publication (`resumed`) and
+/// could not be taken up, where this one did not take its place.
+async fn publish_repair(
+    publisher: &Publisher<'_>,
+    stores: &[Dest],
+    resumed: Troubles,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    let outcome = publish(publisher, &outlets(stores)).await?;
+    let outstanding = outcome.outstanding(resumed);
+    report.troubles.extend(
+        outstanding
+            .into_iter()
+            .chain(outcome.troubles)
+            .map(|(_, trouble)| trouble),
+    );
+    Ok(())
+}
+
+/// Make the admitted `stores` ready for a repair: what a run or a repair that
+/// was stopped left of its writes is reconciled there, and the publications
+/// pending there are taken up. Gives, by destination, which writes could not
+/// be told, and why a pending publication could not be taken up.
+async fn ready_stores(publisher: &Publisher<'_>, stores: &[Dest]) -> Result<(Troubles, Troubles)> {
+    let reconciled = reconcile_stores(publisher.recorder, stores, publisher.scratch).await?;
+    let resumed = resume(publisher, &outlets(stores)).await?;
+    Ok((reconciled, resumed))
+}
+
+/// The admitted `stores`, as a publication reaches them.
+fn outlets(stores: &[Dest]) -> Vec<Outlet<'_>> {
+    stores
+        .iter()
+        .filter_map(|dest| {
+            Some(Outlet {
+                dest_id: dest.id,
+                name: &dest.name,
+                store: &dest.store,
+                ident: dest.ident?,
+                seen: dest.seen,
+            })
+        })
+        .collect()
+}
+
 /// Reconcile, at the admitted `stores`, what a run or a repair that was
 /// stopped left of its writes ([`reconcile`]): what could not be told there.
 async fn reconcile_stores(
@@ -423,6 +510,8 @@ fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Re
                 Some(lock) => store.holding(lock.clone()),
                 None => store,
             },
+            ident: destination.ident,
+            seen: 0,
         });
     }
     if stores.is_empty() {
@@ -452,6 +541,7 @@ async fn admit_stores(
         match destination::admit(catalog, destination, &dest.store, key).await {
             Ok(admission) => admitted.push(Dest {
                 store: admission.store,
+                seen: admission.seen,
                 ..dest
             }),
             Err(err) => refused.push(format!("{err:#}; nothing there was checked or repaired")),
@@ -465,6 +555,10 @@ struct Dest {
     id: i64,
     name: String,
     store: Store,
+    /// The identity in its marker.
+    ident: Option<[u8; 16]>,
+    /// The highest generation found there when it was admitted.
+    seen: u64,
 }
 
 /// One content id to check.
@@ -2073,6 +2167,341 @@ mod tests {
             );
             assert_eq!(fx.held()?, vec![true], "by run: {by_run}");
         }
+
+        Ok(())
+    }
+
+    /// The generations named in `dir` (`heads` or `catalog`) of the backup's
+    /// namespace at destination `dest`, in order.
+    fn generations_at(fx: &Fixture, dest: usize, dir: &str) -> Result<Vec<u64>> {
+        let path = crate::engine::testing::namespace_dir(
+            fx.dests
+                .get(dest)
+                .ok_or_else(|| anyhow!("no destination {dest}"))?,
+        )?
+        .join(dir);
+        let mut generations = match fs::read_dir(&path) {
+            Ok(entries) => entries
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().parse::<u64>()?))
+                .collect::<Result<Vec<_>>>()?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err.into()),
+        };
+        generations.sort_unstable();
+        Ok(generations)
+    }
+
+    /// The credit of each destination, in the order they were added.
+    fn acked(fx: &Fixture) -> Result<Vec<i64>> {
+        Ok(fx
+            .catalog()?
+            .destinations()?
+            .iter()
+            .map(|destination| destination.heads.acked_gen)
+            .collect())
+    }
+
+    /// What the publication directory keeps.
+    fn kept(fx: &Fixture) -> Result<Vec<String>> {
+        let directory = crate::engine::publish::publication_dir(&fx.cfg, "t");
+        let mut names = fs::read_dir(directory)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// Whether the latest version is sealed at each destination.
+    fn sealed(fx: &Fixture) -> Result<Vec<bool>> {
+        let catalog = fx.catalog()?;
+        let latest = catalog
+            .latest_version()?
+            .ok_or_else(|| anyhow!("no version"))?;
+        Ok(catalog
+            .version_seals(latest)?
+            .iter()
+            .map(|seal| seal.sealed)
+            .collect())
+    }
+
+    /// Put `bytes` at destination `dest` as the object `name` of the backup's
+    /// namespace (`catalog/7`), as another host could have.
+    fn put_object(fx: &Fixture, dest: usize, name: &str, bytes: &[u8]) -> Result<()> {
+        let path = crate::engine::testing::namespace_dir(
+            fx.dests
+                .get(dest)
+                .ok_or_else(|| anyhow!("no destination {dest}"))?,
+        )?
+        .join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    /// Every run publishes the catalog at each destination: a generation of
+    /// its own, whose head names the destination and the sealed catalog,
+    /// which opens with the mnemonic to the catalog that has the version. The
+    /// destinations are then credited with it, and the version is sealed
+    /// there; nothing stays kept. A dry run publishes nothing.
+    #[tokio::test]
+    async fn a_run_publishes_the_catalog_at_every_destination() -> Result<()> {
+        use crate::{
+            engine::published::{Head, open_catalog},
+            storage::Generation,
+        };
+
+        let fx = setup(2).await?;
+        let catalog = fx.catalog()?;
+        let latest = catalog
+            .latest_version()?
+            .ok_or_else(|| anyhow!("no version"))?;
+        for dest in 0..2 {
+            assert_eq!(generations_at(&fx, dest, "heads")?, vec![1]);
+            assert_eq!(generations_at(&fx, dest, "catalog")?, vec![1]);
+        }
+        assert_eq!(acked(&fx)?, vec![1, 1]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
+        assert_eq!(kept(&fx)?, Vec::<String>::new());
+
+        let namespace = crate::engine::testing::namespace_dir(
+            fx.dests.first().ok_or_else(|| anyhow!("no destination"))?,
+        )?;
+        let key = &*fx.keys.catalog_key;
+        let head = Head::decode(
+            key,
+            &fs::read(namespace.join("heads/1"))?,
+            Generation::new(1)?,
+        )?;
+        let sealed_catalog = fs::read(namespace.join("catalog/1"))?;
+        assert_eq!(head.version, u64::try_from(latest)?);
+        let ident = catalog
+            .destinations()?
+            .first()
+            .and_then(|destination| destination.ident)
+            .ok_or_else(|| anyhow!("no identity"))?;
+        assert_eq!(head.destination, ident);
+        assert_eq!(
+            BlobDigest::of(&sealed_catalog),
+            BlobDigest {
+                len: head.catalog_len,
+                hash: head.catalog_digest
+            }
+        );
+        let private_key = crate::utils::crypto::backup_keys(&fx.mnemonic)?.private_key;
+        let opened = open_catalog(
+            &Spooled::of(sealed_catalog),
+            &private_key,
+            key,
+            Generation::new(1)?,
+            Vec::new(),
+        )?;
+        let file = fx.cfg.join("opened.db");
+        fs::write(&file, opened)?;
+        assert_eq!(
+            SqliteCatalog::open_to_read(&file)?.latest_version()?,
+            Some(latest)
+        );
+
+        run_again(&fx).await?;
+        for dest in 0..2 {
+            assert_eq!(generations_at(&fx, dest, "heads")?, vec![1, 2]);
+        }
+        assert_eq!(acked(&fx)?, vec![2, 2]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
+
+        run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: fx.cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: true,
+            temp_dir: None,
+            progress: None,
+            naming_key: fx.naming_key.clone(),
+            catalog_key: fx.keys.catalog_key.clone(),
+            lock: fx.lock()?,
+        })
+        .await?;
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
+
+        Ok(())
+    }
+
+    /// A publication that one destination did not get (its head could not be
+    /// written there) is kept, and taken up by the next command: a repair
+    /// that changes nothing else confirms it there, credits the destination,
+    /// lets the kept catalog go, and makes no new generation.
+    #[tokio::test]
+    async fn a_publication_that_did_not_reach_a_destination_is_taken_up() -> Result<()> {
+        let fx = setup(2).await?;
+        let heads = crate::engine::testing::namespace_dir(
+            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+        )?
+        .join("heads");
+        if !deny_writes(&heads)? {
+            return Ok(());
+        }
+        let ran = run_again(&fx).await;
+        allow_writes(&heads)?;
+        let result = ran?;
+        let outcomes: Vec<bool> = result
+            .destinations
+            .iter()
+            .map(|report| {
+                matches!(
+                    &report.outcome,
+                    crate::engine::run::DestinationOutcome::Failed(reason)
+                        if reason.contains("cannot publish generation 2")
+                )
+            })
+            .collect();
+        assert_eq!(outcomes, vec![false, true]);
+        assert_eq!(acked(&fx)?, vec![2, 1]);
+        assert_eq!(sealed(&fx)?, vec![true, false]);
+        assert_eq!(kept(&fx)?, vec!["2.catalog".to_string()]);
+
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(acked(&fx)?, vec![2, 2]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
+        assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 2]);
+        assert_eq!(kept(&fx)?, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    /// A pending publication whose kept catalog is lost is given up, its
+    /// generation with it: the destinations that did not confirm it get a new
+    /// one, under the next generation.
+    #[tokio::test]
+    async fn a_lost_kept_catalog_gives_its_publication_up() -> Result<()> {
+        let fx = setup(2).await?;
+        let heads = crate::engine::testing::namespace_dir(
+            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+        )?
+        .join("heads");
+        if !deny_writes(&heads)? {
+            return Ok(());
+        }
+        let ran = run_again(&fx).await;
+        allow_writes(&heads)?;
+        ran?;
+        fs::remove_file(crate::engine::publish::publication_dir(&fx.cfg, "t").join("2.catalog"))?;
+
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2, 3]);
+        assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 3]);
+        assert_eq!(acked(&fx)?, vec![3, 3]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
+        assert_eq!(kept(&fx)?, Vec::<String>::new());
+
+        Ok(())
+    }
+
+    /// A pending publication that cannot be taken up at a destination (another
+    /// object has the name of its catalog there) is told only until a newer
+    /// one reaches the destination: then nothing of it is owed, it is settled,
+    /// and its kept catalog goes.
+    #[tokio::test]
+    async fn a_newer_publication_takes_the_place_of_one_left_pending() -> Result<()> {
+        let fx = setup(2).await?;
+        let heads = crate::engine::testing::namespace_dir(
+            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+        )?
+        .join("heads");
+        if !deny_writes(&heads)? {
+            return Ok(());
+        }
+        let ran = run_again(&fx).await;
+        allow_writes(&heads)?;
+        ran?;
+        assert_eq!(kept(&fx)?, vec!["2.catalog".to_string()]);
+        let catalog = crate::engine::testing::namespace_dir(
+            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
+        )?
+        .join("catalog/2");
+        fs::remove_file(&catalog)?;
+        put_object(&fx, 1, "catalog/2", b"not the catalog of generation 2")?;
+
+        let result = run_again(&fx).await?;
+        let outcomes: Vec<bool> = result
+            .destinations
+            .iter()
+            .map(|report| report.outcome == crate::engine::run::DestinationOutcome::Supplied)
+            .collect();
+        assert_eq!(outcomes, vec![true, true]);
+        assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 3]);
+        assert_eq!(acked(&fx)?, vec![3, 3]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
+        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert_eq!(
+            fs::read(&catalog)?,
+            b"not the catalog of generation 2",
+            "an object that was not written is left as it is"
+        );
+
+        Ok(())
+    }
+
+    /// A publication takes a generation above every one found at the
+    /// destinations it goes to (here a sealed catalog without a head, as a
+    /// host that was lost could have left). A destination that holds the last
+    /// generation there is is left out of it, and does not hold the others
+    /// back.
+    #[tokio::test]
+    async fn a_publication_takes_a_generation_above_any_found() -> Result<()> {
+        let fx = setup(2).await?;
+        put_object(&fx, 0, "catalog/7", b"left by another host")?;
+        run_again(&fx).await?;
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 8]);
+        assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 8]);
+        assert_eq!(acked(&fx)?, vec![8, 8]);
+
+        let last = crate::db::sqlite::GENERATION_MAX;
+        put_object(&fx, 1, &format!("catalog/{last}"), b"the last one")?;
+        let result = run_again(&fx).await?;
+        let outcomes: Vec<bool> = result
+            .destinations
+            .iter()
+            .map(|report| {
+                matches!(
+                    &report.outcome,
+                    crate::engine::run::DestinationOutcome::Failed(reason)
+                        if reason.contains("the last one there is")
+                )
+            })
+            .collect();
+        assert_eq!(outcomes, vec![false, true]);
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 8, 9]);
+        assert_eq!(acked(&fx)?, vec![9, 8]);
+
+        Ok(())
+    }
+
+    /// A repair that seals a content again replaces its key, which takes off
+    /// every seal (the catalogs published so far hold the old key); the
+    /// catalog it publishes puts them back. A repair that changes nothing
+    /// publishes nothing.
+    #[tokio::test]
+    async fn a_key_replaced_by_a_repair_is_published() -> Result<()> {
+        let fx = setup(2).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1]);
+
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        for dest in 0..2 {
+            fx.store(dest)?.remove(&id).await?;
+        }
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.repaired_by_reseal, 1);
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
+        assert_eq!(acked(&fx)?, vec![2, 2]);
+        assert_eq!(sealed(&fx)?, vec![true, true]);
 
         Ok(())
     }

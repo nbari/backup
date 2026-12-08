@@ -200,6 +200,22 @@ Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): the
 write of a blob is on record before the blob is put, and a copy counts only by
 the commit that records it.
 
+The catalog is published (`engine::publish`) at the end of a run, and of a
+repair, when an admitted destination is owed one (`owed_publication`: its
+credit is below the generation of a replaced key, of a change of copies, or
+of a completed version). A publication takes a generation above the
+catalog's and above every one seen at the destinations it goes to
+(`Admitted::seen`; one at `GENERATION_MAX` is left out, the others go on), and
+is on record (`record_publication`: the sealed catalog's digest and each
+head's) before the sealed catalog is kept in `.{name}.publish/{g}.catalog` of
+the configuration directory, then created at each destination, catalog
+first, then the head, and acknowledged (`acknowledge`: the floor raised, the
+credit given). What is pending is taken up from the kept catalog (`resume`)
+after the reconcile and before anything else is written; a kept catalog
+that is gone, or not the one on record, gives its publication up, and its
+generation is never used again. A run never scans that directory, and `new`
+refuses a name that has one.
+
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`

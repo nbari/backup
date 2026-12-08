@@ -666,6 +666,28 @@ A faithful restore needs more than bytes:
   every run** (it holds every chunk id and can grow large): ship the delta
   (changed SQLite pages / WAL), or split a small **per-run manifest** (pushed
   every run) from the large **chunk index** (synced incrementally).
+- **Publication (implemented, #35).** At the end of a run, and of a repair, the
+  catalog is published at every admitted destination when one of them is
+  owed it: its credit (`acked_gen`) is below the generation of a replaced
+  key (`rekey_gen`), of a change of its copies, or of a completed version.
+  The publication takes a new generation `g`, above the catalog's and above
+  every generation seen at those destinations when they were admitted (a
+  destination already at the last generation, `2^62`, is left out and told
+  to be added again; it holds no other back). The whole catalog is copied
+  with SQLite's backup API, sealed, and put on record with `g`, its digest
+  and the digest of the head made for each destination (heads are
+  deterministic: the same bytes are made again on resume). Only then is the
+  sealed catalog kept in `.<name>.publish/<g>.catalog`, and at each
+  destination `catalog/<g>` is created, then `heads/<g>`, both create-only
+  (the same bytes there are confirmed, other bytes are a conflict, left as
+  they are). Once both returned, one transaction raises the destination's
+  floor to `g` and its credit to `g`, which seals there the versions it
+  holds. The next command takes up what is pending from the kept catalog
+  before it writes anything; a kept catalog that is gone, or not the one on
+  record, abandons the publication (its `g` is never reused) and the
+  destinations that did not confirm it are owed a new one. A pending head
+  that a newer publication replaced at its destination is settled, and the
+  kept catalog goes once nothing waits for it. A dry run publishes nothing.
 - **Store layout:** well-known keys so a fresh client can bootstrap — the sealed
   catalog object, the latest manifest, and a `packs/` prefix. DR = fetch manifest
   + sealed catalog → decrypt with the mnemonic → restore.

@@ -344,6 +344,7 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
         .map(str::to_ascii_lowercase)
         .is_some_and(|first| {
             first.starts_with(STAGING_PREFIX)
+                || (first.starts_with('.') && first.ends_with(".publish"))
                 || [
                     ".db",
                     ".db-journal",
@@ -671,7 +672,14 @@ fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) -> Result<()>
     if !is_absent(db_path)? {
         return Err(anyhow!("A backup with the name '{name}' already exists"));
     }
-    for left in made_paths(db_path, wkey_path) {
+    // What a backup of the name published from is not this one's either.
+    let publication = db_path
+        .parent()
+        .map(|config_dir| crate::engine::publish::publication_dir(config_dir, name));
+    for left in made_paths(db_path, wkey_path)
+        .into_iter()
+        .chain(publication)
+    {
         if !is_absent(&left)? {
             return Err(anyhow!(
                 "{} is left from a backup named '{name}' that is not there any more: remove \

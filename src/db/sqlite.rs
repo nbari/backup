@@ -111,6 +111,20 @@ pub struct HeadEvidence {
     pub catalog: Option<[u8; 32]>,
 }
 
+/// A publication of the catalog that is not confirmed everywhere it was
+/// meant for yet: what it is, and where it is still to be confirmed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingPublication {
+    pub generation: u64,
+    /// The length and the BLAKE3 of the sealed catalog, as it is stored.
+    pub catalog: BlobDigest,
+    /// The latest completed version that it has.
+    pub latest_version: u64,
+    /// The destinations it is still to be confirmed at, and the BLAKE3 of the
+    /// head made for each.
+    pub heads: Vec<(i64, [u8; 32])>,
+}
+
 /// What one destination holds of a version.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DestinationSeal {
@@ -1073,6 +1087,297 @@ impl SqliteCatalog {
              WHERE dest_id = ?3 AND floor_gen < ?1",
             params![generation, head.as_slice(), dest_id],
         )?;
+        Ok(())
+    }
+
+    /// Settle the publications that nothing is waiting for any more: a head
+    /// still to be confirmed at a destination where a newer publication was
+    /// made is given up (that one is confirmed instead), and a publication
+    /// with no head left to confirm is done. Gives the generations of the
+    /// publications that are done now, whose kept catalogs can go.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be written.
+    pub fn settle_publications(&self) -> Result<Vec<u64>> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM PublicationHeads
+             WHERE state = 'pending'
+               AND EXISTS (
+                   SELECT 1 FROM PublicationHeads AS newer
+                   WHERE newer.dest_id = PublicationHeads.dest_id
+                     AND newer.gen > PublicationHeads.gen
+               )",
+            [],
+        )?;
+        let done = tx
+            .prepare(
+                "UPDATE Publications SET state = 'published'
+                 WHERE state = 'pending'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM PublicationHeads
+                       WHERE PublicationHeads.gen = Publications.gen
+                         AND PublicationHeads.state = 'pending'
+                   )
+                 RETURNING gen",
+            )?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .map(|generation| Ok(u64::try_from(generation?)?))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// The publications that are pending, oldest first, each with the heads it
+    /// is still to be confirmed with.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn pending_publications(&self) -> Result<Vec<PendingPublication>> {
+        let conn = self.pool.get()?;
+        let mut publications = conn
+            .prepare(
+                "SELECT gen, catalog_len, catalog_digest, latest_version
+                 FROM Publications WHERE state = 'pending' ORDER BY gen",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (generation, len, digest, latest_version) = row?;
+                let catalog = blob_digest_of(Some(len), Some(digest))?
+                    .ok_or_else(|| anyhow!("A publication on record has no digest"))?;
+                Ok(PendingPublication {
+                    generation: u64::try_from(generation)?,
+                    catalog,
+                    latest_version: u64::try_from(latest_version)?,
+                    heads: Vec::new(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut heads = conn.prepare(
+            "SELECT dest_id, head_digest FROM PublicationHeads
+             WHERE gen = ?1 AND state = 'pending' ORDER BY dest_id",
+        )?;
+        for publication in &mut publications {
+            publication.heads = heads
+                .query_map(params![i64::try_from(publication.generation)?], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .map(|row| {
+                    let (dest_id, digest) = row?;
+                    Ok((dest_id, digest_of(digest)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+        }
+        Ok(publications)
+    }
+
+    /// Give up the pending publication `generation`, whose sealed catalog is
+    /// lost before it was confirmed everywhere: its heads still to be
+    /// confirmed go, and its generation is never used again. The destinations
+    /// that did not confirm it are owed a new one.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be written.
+    pub fn abandon_publication(&self, generation: u64) -> Result<()> {
+        let generation = i64::try_from(generation)?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM PublicationHeads WHERE gen = ?1 AND state = 'pending'",
+            params![generation],
+        )?;
+        tx.execute(
+            "UPDATE Publications SET state = 'abandoned' WHERE gen = ?1 AND state = 'pending'",
+            params![generation],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record that the catalog and the head of the publication `generation`
+    /// are confirmed at the destination `dest_id`, the head being the one
+    /// made for it (whose bytes have the BLAKE3 `head`): the head is the floor
+    /// of the destination if it is the newest there, and the destination has
+    /// the credit of the generation, which seals there what it holds of the
+    /// versions the catalog has.
+    ///
+    /// # Errors
+    /// Returns an error if no such head is pending, the destination is known
+    /// to have another head of that generation, or the catalog cannot be
+    /// written.
+    pub fn acknowledge(&self, generation: u64, dest_id: i64, head: &[u8; 32]) -> Result<()> {
+        let generation = i64::try_from(generation)?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let confirmed = tx.execute(
+            "UPDATE PublicationHeads SET state = 'acknowledged'
+             WHERE gen = ?1 AND dest_id = ?2 AND state = 'pending' AND head_digest = ?3",
+            params![generation, dest_id, head.as_slice()],
+        )?;
+        if confirmed != 1 {
+            return Err(anyhow!(
+                "Cannot confirm generation {generation} of the catalog at a destination it was \
+                 not to be published at"
+            ));
+        }
+        tx.execute(
+            "UPDATE Destinations SET floor_gen = ?1, floor_head = ?2
+             WHERE dest_id = ?3 AND floor_gen < ?1",
+            params![generation, head.as_slice(), dest_id],
+        )?;
+        let other: bool = tx.query_row(
+            "SELECT floor_gen = ?1 AND floor_head != ?2 FROM Destinations WHERE dest_id = ?3",
+            params![generation, head.as_slice(), dest_id],
+            |row| row.get(0),
+        )?;
+        if other {
+            return Err(anyhow!(
+                "Cannot confirm generation {generation} of the catalog at a destination: \
+                 another head of that generation is on record there"
+            ));
+        }
+        tx.execute(
+            "UPDATE Destinations SET acked_gen = max(acked_gen, ?1) WHERE dest_id = ?2",
+            params![generation, dest_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Which of the destinations `dest_ids` are owed a catalog: one that has
+    /// a completed version this catalog has, and whose credit is below what a
+    /// catalog published now would give them (a version they have no catalog
+    /// of, a key replaced, or a copy recorded written or lost since).
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn owed_publication(&self, dest_ids: &[i64]) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let owed: Option<i64> = conn
+            .query_row(
+                "SELECT max(
+                 rekey_gen,
+                 copies_changed_gen,
+                 (SELECT max(needs_gen) FROM Versions WHERE completed_at IS NOT NULL)
+             )
+             FROM Generations
+             WHERE EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(owed) = owed else {
+            return Ok(Vec::new());
+        };
+        Ok(configured_destinations(&conn)?
+            .into_iter()
+            .filter(|destination| {
+                dest_ids.contains(&destination.id) && destination.heads.acked_gen < owed
+            })
+            .map(|destination| destination.id)
+            .collect())
+    }
+
+    /// The generation a new publication takes: above every one this catalog
+    /// allocated, and above `seen`, the highest one found at the destinations
+    /// it goes to. `None` when that is past [`GENERATION_MAX`].
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn next_generation(&self, seen: u64) -> Result<Option<u64>> {
+        let conn = self.pool.get()?;
+        let allocated: i64 =
+            conn.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
+        let next = u64::try_from(allocated)?.max(seen).saturating_add(1);
+        Ok((next <= GENERATION_MAX.unsigned_abs()).then_some(next))
+    }
+
+    /// Copy the catalog, as it is now and whole, into a new SQLite file at
+    /// `path`, in one file (no log beside it): what a publication seals.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be made, or the catalog read.
+    pub fn snapshot_into(&self, path: &Path) -> Result<()> {
+        let conn = self.pool.get()?;
+        let mut snapshot = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        {
+            let backup = rusqlite::backup::Backup::new(&conn, &mut snapshot)?;
+            backup.run_to_completion(1024, std::time::Duration::ZERO, None)?;
+        }
+        snapshot.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
+        let mode: String =
+            snapshot.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(anyhow!("The copy of the catalog cannot be made one file"));
+        }
+        snapshot
+            .close()
+            .map_err(|(_, err)| anyhow!("The copy of the catalog cannot be closed: {err}"))?;
+        Ok(())
+    }
+
+    /// Record the publication `generation` of the sealed catalog `catalog`,
+    /// which has the versions up to `latest_version`, before anything of it
+    /// is written anywhere: pending, with the BLAKE3 of the head made for
+    /// each destination in `heads`. The generation is allocated with it, and
+    /// is never used again.
+    ///
+    /// # Errors
+    /// Returns an error if the generation is not above every one allocated,
+    /// or the catalog cannot be written.
+    pub fn record_publication(
+        &self,
+        generation: u64,
+        catalog: BlobDigest,
+        latest_version: u64,
+        heads: &[(i64, [u8; 32])],
+    ) -> Result<()> {
+        let generation = i64::try_from(generation)?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let allocated: i64 =
+            tx.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
+        if generation <= allocated {
+            return Err(anyhow!(
+                "Generation {generation} of the catalog was allocated already"
+            ));
+        }
+        tx.execute(
+            "INSERT INTO Publications (gen, catalog_len, catalog_digest, latest_version, state)
+             VALUES (?1, ?2, ?3, ?4, 'pending')",
+            params![
+                generation,
+                stored_len(&catalog)?,
+                catalog.hash.as_slice(),
+                i64::try_from(latest_version)?
+            ],
+        )?;
+        for (dest_id, head) in heads {
+            tx.execute(
+                "INSERT INTO PublicationHeads (gen, dest_id, head_digest, state)
+                 VALUES (?1, ?2, ?3, 'pending')",
+                params![generation, dest_id, head.as_slice()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE Generations SET catalog_gen = ?1",
+            params![generation],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

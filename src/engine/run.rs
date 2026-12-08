@@ -3,6 +3,7 @@ use crate::{
     engine::{
         destination,
         lock::CatalogLock,
+        publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
         wkey,
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
@@ -166,6 +167,10 @@ struct Target {
     id: i64,
     name: String,
     store: Store,
+    /// The identity in its marker.
+    ident: Option<[u8; 16]>,
+    /// The highest generation found there when it was admitted.
+    seen: u64,
 }
 
 /// How the blob of one content id gets to the destinations that lack it.
@@ -245,6 +250,7 @@ struct UploadOutcome {
 }
 
 /// What [`store_and_record`] did.
+#[derive(Default)]
 struct Recorded {
     stored_blobs: usize,
     destination_count: usize,
@@ -393,16 +399,13 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     let mut skipped_entries = scan_results.skipped_entries;
     let scanned_file_count = scan_results.files.len();
 
-    let mut recorded = Recorded {
-        stored_blobs: 0,
-        destination_count: 0,
-        upload_skipped: 0,
-        destinations: Vec::new(),
-    };
+    let mut recorded = Recorded::default();
 
     if !request.dry_run {
         recorded = store_and_record(UploadCtx {
             catalog: &catalog,
+            config_dir: &request.config_dir,
+            name: &request.name,
             public_key,
             naming_key: &request.naming_key,
             catalog_key: &request.catalog_key,
@@ -476,9 +479,11 @@ async fn scan_sources(tasks: &mut ScanTasks, ctx: ScanCtx<'_>) -> Result<(ScanRe
 /// Inputs to [`store_and_record`].
 struct UploadCtx<'a> {
     catalog: &'a SqliteCatalog,
+    config_dir: &'a Path,
+    name: &'a str,
     public_key: PublicKey,
     naming_key: &'a NamingKey,
-    catalog_key: &'a CatalogKey,
+    catalog_key: &'a Arc<CatalogKey>,
     scratch: &'a Scratch,
     files: &'a [ScannedFile],
     version: i64,
@@ -501,6 +506,8 @@ struct UploadCtx<'a> {
 async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     let UploadCtx {
         catalog,
+        config_dir,
+        name,
         public_key,
         catalog_key,
         scratch,
@@ -514,20 +521,18 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     } = ctx;
 
     let destinations = catalog.destinations()?;
-    let namespace = Namespace::of(&public_key);
     let failures = Failures::default();
-    let mut targets = usable_targets(&destinations, &namespace, lock);
-    admit_targets(catalog, &destinations, &mut targets, catalog_key, &failures).await;
-    // Taken now: a destination that fails later in the run was admitted, and
-    // what is recorded of it is what was stored there.
-    let admitted: Vec<i64> = targets
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !has_failed(&failures, *index))
-        .map(|(_, target)| target.id)
-        .collect();
     let recorder = Recorder::new(catalog.clone(), lock.clone());
-    reconcile_targets(&recorder, &targets, &admitted, scratch, &failures).await?;
+    let publisher = Publisher {
+        recorder: &recorder,
+        config_dir,
+        name,
+        key: catalog_key,
+        public_key,
+        scratch,
+    };
+    let (targets, admitted, resumed) =
+        ready_targets(&ctx, &destinations, &publisher, &failures).await?;
     let targets = Arc::new(targets);
 
     // Upload phase; metadata-only if no destination can be written to.
@@ -557,35 +562,28 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         progress(RunProgress::MetadataWriteStarted(upload.storable.len()));
     }
 
-    let close_missing = scan_skipped == 0 && upload_skipped == 0;
     let copies = upload.copies;
-    {
-        let catalog = catalog.clone();
-        let lock = lock.clone();
-        let storable = upload.storable;
-        tokio::task::spawn_blocking(move || {
-            let admitted = admitted;
-            // The transaction goes through on this thread even when the run is no
-            // longer there to wait for it.
-            let _lock = lock;
-            let progress_callback = progress.as_ref().map(|progress| -> Box<dyn Fn(usize)> {
-                let progress = progress.clone();
-                Box::new(move |written| progress(RunProgress::MetadataFilesWritten(written)))
-            });
+    record_version(
+        catalog,
+        lock,
+        progress,
+        ScanRecordOwned {
+            public_key,
+            version,
+            scanned_files: upload.storable,
+            close_missing_files: scan_skipped == 0 && upload_skipped == 0,
+            admitted: admitted.clone(),
+        },
+    )
+    .await?;
 
-            catalog.record_scan(
-                &ScanRecord {
-                    public_key,
-                    version,
-                    scanned_files: &storable,
-                    close_missing_files: close_missing,
-                    admitted: Some(&admitted),
-                },
-                progress_callback.as_deref(),
-            )
-        })
-        .await??;
-    }
+    // The version is on record: the catalog that has it is published at the
+    // destinations, and seals there what they hold of it.
+    // What was left pending of an earlier one and could not be taken up is
+    // told only where this one did not take its place.
+    let outcome = publish(&publisher, &outlets(&targets, &admitted)).await?;
+    note_troubles(&targets, &failures, outcome.outstanding(resumed));
+    note_troubles(&targets, &failures, outcome.troubles);
 
     let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
     let reports = destination_reports(
@@ -604,6 +602,114 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     })
 }
 
+/// Make the targets of the run ready before anything is planned: each one
+/// that has a backend is admitted, what a command that was stopped left of
+/// its writes there is reconciled, and the publications pending there are
+/// taken up. Gives the targets, those that were admitted (by id), and why a
+/// pending publication could not be taken up at one of them.
+async fn ready_targets(
+    ctx: &UploadCtx<'_>,
+    destinations: &[Destination],
+    publisher: &Publisher<'_>,
+    failures: &Failures,
+) -> Result<(Vec<Target>, Vec<i64>, Troubles)> {
+    let namespace = Namespace::of(&ctx.public_key);
+    let mut targets = usable_targets(destinations, &namespace, ctx.lock);
+    admit_targets(
+        ctx.catalog,
+        destinations,
+        &mut targets,
+        ctx.catalog_key,
+        failures,
+    )
+    .await;
+    // Taken now: a destination that fails later in the run was admitted, and
+    // what is recorded of it is what was stored there.
+    let admitted: Vec<i64> = targets
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !has_failed(failures, *index))
+        .map(|(_, target)| target.id)
+        .collect();
+    reconcile_targets(
+        publisher.recorder,
+        &targets,
+        &admitted,
+        ctx.scratch,
+        failures,
+    )
+    .await?;
+    let resumed = resume(publisher, &outlets(&targets, &admitted)).await?;
+    Ok((targets, admitted, resumed))
+}
+
+/// The admitted targets, as a publication reaches them.
+fn outlets<'a>(targets: &'a [Target], admitted: &[i64]) -> Vec<Outlet<'a>> {
+    targets
+        .iter()
+        .filter(|target| admitted.contains(&target.id))
+        .filter_map(|target| {
+            Some(Outlet {
+                dest_id: target.id,
+                name: &target.name,
+                store: &target.store,
+                ident: target.ident?,
+                seen: target.seen,
+            })
+        })
+        .collect()
+}
+
+/// Note at each target why it did not get what it was owed, of `troubles`.
+fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
+    for (dest_id, trouble) in troubles {
+        if let Some(index) = targets.iter().position(|target| target.id == dest_id) {
+            note_incomplete(failures, index, &trouble);
+        }
+    }
+}
+
+/// What [`record_version`] records: a [`ScanRecord`] that owns what it has.
+struct ScanRecordOwned {
+    public_key: PublicKey,
+    version: i64,
+    scanned_files: Vec<ScannedFile>,
+    close_missing_files: bool,
+    admitted: Vec<i64>,
+}
+
+/// Record the scan as a version ([`SqliteCatalog::record_scan`]), on a thread
+/// that holds a share of the lock: the transaction goes through even when the
+/// run is no longer there to wait for it.
+async fn record_version(
+    catalog: &SqliteCatalog,
+    lock: &LockShare,
+    progress: Option<ProgressCallback>,
+    record: ScanRecordOwned,
+) -> Result<()> {
+    let catalog = catalog.clone();
+    let lock = lock.clone();
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        let progress_callback = progress.as_ref().map(|progress| -> Box<dyn Fn(usize)> {
+            let progress = progress.clone();
+            Box::new(move |written| progress(RunProgress::MetadataFilesWritten(written)))
+        });
+
+        catalog.record_scan(
+            &ScanRecord {
+                public_key: record.public_key,
+                version: record.version,
+                scanned_files: &record.scanned_files,
+                close_missing_files: record.close_missing_files,
+                admitted: Some(&record.admitted),
+            },
+            progress_callback.as_deref(),
+        )
+    })
+    .await?
+}
+
 /// A store for each destination that has a backend: a path. S3 is not wired yet.
 fn usable_targets(
     destinations: &[Destination],
@@ -617,6 +723,8 @@ fn usable_targets(
                 id: destination.id,
                 name: destination.target.clone(),
                 store: store.holding(lock.clone()),
+                ident: destination.ident,
+                seen: 0,
             });
         } else {
             warn!(
@@ -839,7 +947,10 @@ async fn admit_targets(
             continue;
         };
         match destination::admit(catalog, destination, &target.store, key).await {
-            Ok(admitted) => target.store = admitted.store,
+            Ok(admitted) => {
+                target.store = admitted.store;
+                target.seen = admitted.seen;
+            }
             Err(err) => fail(failures, index, &format!("{err:#}")),
         }
     }
@@ -1400,6 +1511,9 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                     if key_caches.holds(&file_path, &metadata) {
                         log_key_cache(skipped_files_log, &file_path).await?;
                         queued.reported_entries += 1;
+                    } else if key_caches.in_publication_directory(&file_path) {
+                        log_publication_file(skipped_files_log, &file_path).await?;
+                        queued.reported_entries += 1;
                     } else if metadata.is_ok() {
                         queued.queued_files += 1;
                         tasks.push(spawner.spawn(file_path));
@@ -1522,6 +1636,21 @@ impl KeyCaches {
             || self.is_one(metadata.as_ref().ok())
     }
 
+    /// Whether `path` is in the publication directory of a backup of the
+    /// configuration directory: a catalog that is being sealed, or a sealed
+    /// one that is kept until it is published.
+    fn in_publication_directory(&self, path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+
+        path.parent().is_some_and(|parent| {
+            parent.parent() == Some(self.directory.as_path())
+                && parent.file_name().is_some_and(|name| {
+                    let name = name.as_bytes();
+                    name.starts_with(b".") && name.ends_with(b".publish")
+                })
+        })
+    }
+
     /// Whether a configured file, which was just found to be a regular file,
     /// is a key cache, whichever way it is named. What cannot be told (its
     /// directory or the file cannot be looked at, or the file is not there any
@@ -1586,6 +1715,11 @@ async fn leave_out_configured(
             Ok(true)
         }
     }
+}
+
+async fn log_publication_file(skipped_files_log: &Path, path: &Path) -> Result<()> {
+    let message = format!("Catalog being published left out: {}", escaped_path(path));
+    log_skipped_entry(skipped_files_log, &message).await
 }
 
 async fn log_key_cache(skipped_files_log: &Path, path: &Path) -> Result<()> {
@@ -3307,7 +3441,7 @@ mod tests {
                 target: backup.dest.to_string_lossy().into_owned(),
                 stored: 2,
                 held: true,
-                sealed: false,
+                sealed: true,
                 outcome: DestinationOutcome::Supplied,
             }]
         );

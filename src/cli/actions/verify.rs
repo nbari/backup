@@ -434,11 +434,12 @@ mod tests {
         // What the backup has at the second destination is gone; the
         // destination is still there.
         let [_, second] = &dests;
-        // Its disk lost every blob of the backup.
+        // Its disk lost every blob of the backup (the directories of their
+        // shards), and kept the catalog that was published there.
         let namespace = crate::engine::testing::namespace_dir(second)?;
         for entry in fs::read_dir(&namespace)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
+            if entry.file_type()?.is_dir() && entry.file_name().len() == 2 {
                 fs::remove_dir_all(entry.path())?;
             }
         }

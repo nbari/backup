@@ -151,9 +151,23 @@ version is then sealed there). `run` prints this for each destination, and
 
 ```text
 Stored 2 object(s).
-  /mnt/disk-a: 2 stored, holds version 3 in full, not yet recoverable from here alone
-  /mnt/disk-b: 0 stored, holds version 3 in full, not yet recoverable from here alone
+  /mnt/disk-a: 2 stored, version 3 can be recovered from here alone
+  /mnt/disk-b: 0 stored, version 3 can be recovered from here alone
 ```
+
+Every run publishes the catalog at each destination it could use, once the
+version is recorded: the catalog is sealed to the backup's public key and
+stored in the backup's directory there (`catalog/<n>`), with a small signed
+head that names it (`heads/<n>`); `<n>` grows with each publication. A
+`verify --repair` that changed something publishes too. Nothing that is
+there is written over. A publication that did not reach a destination (a disk
+that filled up or went away half way) is kept, sealed, in `.<name>.publish/`
+in the configuration directory, and the next `run` or `verify --repair`
+finishes it there before it does anything else; that destination is reported
+as failed until then. Leave that directory alone: a kept catalog that is gone
+is given up, and the next command publishes a new one in its place. A run
+never stores what is in it (the skipped-files log says "Catalog being
+published left out").
 
 A run fills a destination with what is backed up *now*. Files that only earlier
 versions have are not copied to a destination that was added later, so those

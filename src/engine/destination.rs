@@ -136,6 +136,9 @@ pub(crate) struct Admitted {
     /// there yet).
     #[allow(dead_code)]
     pub tip: Option<Tip>,
+    /// The highest generation there of a head or of a sealed catalog (0:
+    /// none): a publication there takes one above it.
+    pub seen: u64,
 }
 
 /// The highest head at a destination.
@@ -188,12 +191,14 @@ pub(crate) async fn admit(
     let floor = destination.heads.floor;
     // A catalog with no head yet (a publication that stopped in between)
     // takes a generation too: none past the last one.
-    if let Some(generation) = store.highest(Numbered::Catalogs).await?
-        && generation.get() > GENERATION_MAX.unsigned_abs()
-    {
+    let catalogs = store
+        .highest(Numbered::Catalogs)
+        .await?
+        .map_or(0, crate::storage::Generation::get);
+    if catalogs > GENERATION_MAX.unsigned_abs() {
         return Err(anyhow!(
-            "{target} holds catalog {generation}, past every generation this backup \
-             publishes: it is not a catalog of this backup"
+            "{target} holds catalog {catalogs}, past every generation this backup publishes: \
+             it is not a catalog of this backup"
         ));
     }
     let tip = match store.highest(Numbered::Heads).await? {
@@ -240,7 +245,11 @@ pub(crate) async fn admit(
         catalog.raise_floor(destination.id, tip.head.generation.get(), &tip.digest)?;
     }
 
-    Ok(Admitted { store, tip })
+    let seen = tip
+        .as_ref()
+        .map_or(0, |tip| tip.head.generation.get())
+        .max(catalogs);
+    Ok(Admitted { store, tip, seen })
 }
 
 /// Whether the tip of a destination may be taken as the one on record, given
