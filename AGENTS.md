@@ -219,8 +219,10 @@ next command that opens the directory. What cannot be done locally (the
 directory, the seal) is a failure of the destinations, not of the command.
 `verify` looks at the catalog and the head each destination has the credit
 of (`credited_publications`), by size or, with `--deep`, by bytes, also at a
-destination a repair refused: one that is gone or damaged, or a destination
-owed the catalog as it is now, fails a check, and a repair takes the credit
+destination a repair refused for what it holds (its marker is its own,
+`destination::is_identified`): one that is gone or damaged, or a destination
+without a catalog that seals the latest version (`without_latest_catalog`,
+the seal rule), fails a check, and a repair takes the credit
 off (`withdraw_credit`, the floor stays) and publishes again. Every change of
 the publication directory is made through `Recorder::call`, under a share of
 the lock. A run never scans

@@ -112,7 +112,7 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
     }
     if !report.lost_catalogs.is_empty() {
         lacks.push(format!(
-            "the catalog as it is now is not published at {} destination(s)",
+            "what was backed up last cannot be recovered from {} destination(s) alone",
             report.lost_catalogs.len()
         ));
     }
@@ -217,8 +217,8 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
         );
     } else {
         println!(
-            "The catalog as it is now is not published at {} destination(s): what was backed \
-             up last cannot be recovered from there alone. Run `{}` to publish it:",
+            "What was backed up last cannot be recovered from {} destination(s) alone: the \
+             catalog published there is gone, damaged or older. Run `{}` to publish it:",
             report.lost_catalogs.len(),
             repair_command(name, deep)
         );

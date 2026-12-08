@@ -1321,6 +1321,42 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    /// Which of the destinations `dest_ids` have the credit of no catalog
+    /// that seals the latest completed version there (one that has it, with
+    /// the keys as they are now): the seal rule of [`Self::version_seals`],
+    /// without what the destination holds. A copy recorded or lost since the
+    /// catalog was published there does not count: what it seals is still
+    /// recoverable from it.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn without_latest_catalog(&self, dest_ids: &[i64]) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let needed: Option<i64> = conn
+            .query_row(
+                "SELECT max(
+                 rekey_gen,
+                 (SELECT max(needs_gen) FROM Versions WHERE completed_at IS NOT NULL)
+             )
+             FROM Generations
+             WHERE EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(needed) = needed else {
+            return Ok(Vec::new());
+        };
+        Ok(configured_destinations(&conn)?
+            .into_iter()
+            .filter(|destination| {
+                dest_ids.contains(&destination.id) && destination.heads.acked_gen < needed
+            })
+            .map(|destination| destination.id)
+            .collect())
+    }
+
     /// Which of the destinations `dest_ids` are owed a catalog: one that has
     /// a completed version this catalog has, and whose credit is below what a
     /// catalog published now would give them (a version they have no catalog

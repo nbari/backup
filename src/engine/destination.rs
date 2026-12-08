@@ -188,6 +188,49 @@ pub(crate) async fn admit(
         ));
     }
 
+    // It is the destination on record from here on: what is refused now is
+    // what it holds.
+    let tip = take_tip(catalog, destination, &store, key, ident)
+        .await
+        .map_err(|err| anyhow::Error::new(Identified(err)))?;
+
+    // Only a head that was taken counts: the name of a catalog is no
+    // evidence of anything (an object there that is not the catalog of a
+    // publication is a conflict when that publication is written).
+    let seen = tip.as_ref().map_or(0, |tip| tip.head.generation.get());
+    Ok(Admitted { store, tip, seen })
+}
+
+/// A refusal of a destination that holds its own marker: it is the
+/// destination on record, and what is refused is what it holds (its heads).
+#[derive(Debug)]
+pub(crate) struct Identified(anyhow::Error);
+
+impl std::fmt::Display for Identified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Identified {}
+
+/// Whether `err`, a refusal of [`admit`], is of a destination that holds its
+/// own marker.
+pub(crate) fn is_identified(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Identified>().is_some()
+}
+
+/// The head of `store` (the destination `destination`, identified as
+/// `ident`) that is taken, fenced against the floor on record, which it
+/// raises.
+async fn take_tip(
+    catalog: &SqliteCatalog,
+    destination: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+    ident: [u8; 16],
+) -> Result<Option<Tip>> {
+    let target = &destination.target;
     let floor = destination.heads.floor;
     let tip = match store.highest(Numbered::Heads).await? {
         None => None,
@@ -233,11 +276,7 @@ pub(crate) async fn admit(
         catalog.raise_floor(destination.id, tip.head.generation.get(), &tip.digest)?;
     }
 
-    // Only a head that was taken counts: the name of a catalog is no
-    // evidence of anything (an object there that is not the catalog of a
-    // publication is a conflict when that publication is written).
-    let seen = tip.as_ref().map_or(0, |tip| tip.head.generation.get());
-    Ok(Admitted { store, tip, seen })
+    Ok(tip)
 }
 
 /// Whether the tip of a destination may be taken as the one on record, given
