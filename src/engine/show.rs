@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn backups_are_listed_where_nothing_can_be_written() -> Result<()> {
         let dir = tempdir()?;
-        crate::engine::create::create(crate::engine::create::CreateBackupRequest {
+        crate::engine::create::created(crate::engine::create::CreateBackupRequest {
             name: "demo".to_string(),
             config_dir: dir.path().to_path_buf(),
             directories: vec![PathBuf::from("/srv/data")],

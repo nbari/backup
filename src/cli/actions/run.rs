@@ -363,7 +363,7 @@ mod tests {
         cli::exit,
         db::sqlite::SqliteCatalog,
         engine::{
-            create::{CreateBackupRequest, create},
+            create::{CreateBackupRequest, created as create},
             lock::CatalogLock,
             testing::TempRoot,
         },

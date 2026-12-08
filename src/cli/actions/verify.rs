@@ -268,7 +268,7 @@ mod tests {
     use crate::{
         cli::{actions::run, exit},
         engine::{
-            create::{CreateBackupRequest, create},
+            create::{CreateBackupRequest, created as create},
             lock::CatalogLock,
             testing::TempRoot,
             wkey,

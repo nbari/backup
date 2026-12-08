@@ -2652,7 +2652,7 @@ mod tests {
     async fn run_stores_blobs_that_decrypt_and_dedup() -> Result<()> {
         use crate::{
             engine::{
-                create::{CreateBackupRequest, create},
+                create::{CreateBackupRequest, created as create},
                 wkey,
             },
             utils::crypto::open_content,
@@ -2740,7 +2740,7 @@ mod tests {
     async fn run_overwrites_orphan_blob_from_interrupted_run() -> Result<()> {
         use crate::{
             engine::{
-                create::{CreateBackupRequest, create},
+                create::{CreateBackupRequest, created as create},
                 wkey,
             },
             utils::crypto::open_content,
@@ -2817,7 +2817,7 @@ mod tests {
     impl FileBackup {
         fn new() -> Result<Self> {
             use crate::engine::{
-                create::{CreateBackupRequest, create},
+                create::{CreateBackupRequest, created as create},
                 wkey,
             };
 
@@ -3366,7 +3366,7 @@ mod tests {
     /// What else is there is backed up as usual.
     #[tokio::test]
     async fn the_key_caches_are_left_out_of_the_sources() -> Result<()> {
-        use crate::engine::create::{CreateBackupRequest, create};
+        use crate::engine::create::{CreateBackupRequest, created as create};
 
         let tmp = TempRoot::new()?;
         let src = std::fs::canonicalize(tmp.path())?.join("src");

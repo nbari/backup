@@ -304,7 +304,7 @@ mod tests {
     use crate::{
         db::sqlite::HeadEvidence,
         engine::{
-            create::{CreateBackupRequest, create},
+            create::{CreateBackupRequest, created as create},
             edit::{AskPhrase, EditBackupRequest, edit},
             testing::{TempRoot, make_namespace, namespace_dir, set_destinations},
             wkey,

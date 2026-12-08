@@ -28,6 +28,45 @@ pub struct CreateBackupResult {
     pub db_path: PathBuf,
 }
 
+/// A backup that `new` made and has not finished: whole, with its
+/// destinations and key cache, but no command takes it for a backup until
+/// [`Created::finish`], which the caller calls once it has given the
+/// recovery phrase. It holds the backup's lock until then.
+pub struct Created {
+    result: CreateBackupResult,
+    catalog: SqliteCatalog,
+    _lock: CatalogLock,
+}
+
+impl Created {
+    /// The recovery phrase, to be given before the backup is finished.
+    #[must_use]
+    pub fn recovery_phrase(&self) -> &str {
+        &self.result.recovery_phrase
+    }
+
+    /// Finish the backup: from now on it is one that commands take. A `new`
+    /// that stops before leaves it unfinished, and a `new` of the same name
+    /// makes it anew.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be written.
+    pub fn finish(self) -> Result<CreateBackupResult> {
+        self.catalog.finish()?;
+        Ok(self.result)
+    }
+}
+
+/// [`create`] and [`Created::finish`] at once, for a test that has no phrase
+/// to give.
+///
+/// # Errors
+/// See [`create`].
+#[cfg(test)]
+pub(crate) fn created(request: CreateBackupRequest) -> Result<CreateBackupResult> {
+    create(request)?.finish()
+}
+
 /// Refuse a relative source: it would name a different file or directory in every
 /// working directory `run` is started from.
 ///
@@ -178,13 +217,16 @@ pub(crate) fn make_destination_directories<'a>(
     Ok(made)
 }
 
-/// Create a backup definition and initialize its metadata catalog.
+/// Create a backup definition and initialize its metadata catalog, which is
+/// unfinished until the caller has given the recovery phrase (see
+/// [`Created`]). An unfinished catalog of the same name, which a `new` that
+/// stopped left, is made anew.
 ///
 /// # Errors
 /// Returns an error if a source or destination path is relative, if another command is at work
 /// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
 /// or if the backup database cannot be created or initialized.
-pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
+pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
     ensure_absolute_destinations(&request.destinations)?;
     // Resolved once: the lock, the catalog and the key cache are in one directory,
@@ -194,21 +236,33 @@ pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
     // Held from before the name is looked up until the definition is complete, so
     // a `run` cannot find a catalog that has no sources or destinations yet, and
     // two `new` of the same name cannot both go ahead.
-    let _lock = CatalogLock::try_acquire(&request.config_dir, &request.name)?;
+    let lock = CatalogLock::try_acquire(&request.config_dir, &request.name)?;
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
     let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
+    let made = made_paths(&db_path, &wkey_path);
 
     // Whatever is there under a name this backup would use (a link to a
     // catalog included) is not this `new`'s: it is not taken over, and so a
-    // `new` that fails removes only what it made.
+    // `new` that fails removes only what it made. But for what a `new` of
+    // this name made and did not finish: a catalog file that is marked so
+    // (no other `new` is at work, under the lock), and what it made with it.
     if !is_absent(&db_path)? {
-        return Err(anyhow!(
-            "A backup with the name '{}' already exists",
-            request.name
-        ));
+        let left_unfinished = std::fs::symlink_metadata(&db_path)?.is_file()
+            && SqliteCatalog::is_unfinished(&db_path).unwrap_or(false);
+        if !left_unfinished {
+            return Err(anyhow!(
+                "A backup with the name '{}' already exists",
+                request.name
+            ));
+        }
+        discard(&made).map_err(|left| {
+            anyhow!(
+                "The unfinished backup '{}' cannot be removed to make it anew: {left}",
+                request.name
+            )
+        })?;
     }
-    let made = made_paths(&db_path, &wkey_path);
     for left in &made {
         if !is_absent(left)? {
             return Err(anyhow!(
@@ -223,9 +277,13 @@ pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
     match initialize(&db_path, request) {
-        Ok(recovery_phrase) => Ok(CreateBackupResult {
-            recovery_phrase,
-            db_path,
+        Ok((recovery_phrase, catalog)) => Ok(Created {
+            result: CreateBackupResult {
+                recovery_phrase,
+                db_path,
+            },
+            catalog,
+            _lock: lock,
         }),
         Err(err) => match discard(&made) {
             Ok(()) => Err(err),
@@ -234,20 +292,21 @@ pub fn create(mut request: CreateBackupRequest) -> Result<CreateBackupResult> {
     }
 }
 
-/// Make the destinations, the key cache and the catalog of a new backup; the
-/// recovery phrase.
+/// Make the catalog, the destinations and the key cache of a new backup; the
+/// recovery phrase and the catalog, unfinished.
 ///
-/// The catalog is made last, with its whole definition in one transaction: a
-/// `new` that is stopped before leaves no catalog that a `run` could take for
-/// a backup (markers at destinations, under a namespace whose phrase was
-/// never given, and maybe a key cache, which the next `new` names), and one
-/// that is stopped after leaves the backup whole.
-fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
+/// The catalog is made first, marked unfinished in the transaction that makes
+/// it, and its whole definition is saved in one transaction at the end: a
+/// `new` that is stopped at any point leaves a catalog that no command but
+/// `new` takes for a backup, and no `run` stores anything under keys whose
+/// phrase was never given.
+fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<(String, SqliteCatalog)> {
     let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
     let keys = backup_keys(&mnemonic)?;
 
     debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
 
+    let catalog = SqliteCatalog::initialize_unfinished(db_path)?;
     let namespace = Namespace::of(&keys.public_key);
     let made = make_destination_directories(&request.destinations, &[], &namespace)?;
     let idents = destination::enroll(made, &keys.catalog_key, &[])?;
@@ -264,7 +323,7 @@ fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
     )?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);
-    SqliteCatalog::initialize(db_path)?.save_definition(
+    catalog.save_definition(
         &keys.public_key,
         &backup_dirs,
         &request.files,
@@ -272,7 +331,7 @@ fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
         &idents,
     )?;
 
-    Ok(mnemonic.to_string())
+    Ok((mnemonic.to_string(), catalog))
 }
 
 /// Whether nothing at all is at `path`, not even a link.
@@ -336,12 +395,105 @@ pub(crate) fn get_unique_dir_parents(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// A backup that `new` made and did not finish (it stopped before the
+    /// phrase was given) is no backup to any command: it is not opened, to
+    /// read or to write, nor run. A `new` of the same name makes it anew,
+    /// also where it stopped right after the catalog was made. A finished
+    /// backup is never made anew.
+    #[tokio::test]
+    async fn an_unfinished_backup_is_made_anew() -> Result<()> {
+        use crate::engine::run::{RunBackupRequest, run};
+
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let (cfg, src, dest) = (
+            tmp.path().join("cfg"),
+            tmp.path().join("src"),
+            tmp.path().join("dest"),
+        );
+        std::fs::create_dir_all(&cfg)?;
+        std::fs::create_dir_all(&src)?;
+        std::fs::write(src.join("a.txt"), b"hello")?;
+        let request = || CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: vec![dest.to_string_lossy().into_owned()],
+        };
+        let db_path = cfg.join("t.db");
+
+        let stopped = create(request())?;
+        let first = stopped.recovery_phrase().to_string();
+        drop(stopped);
+        for opened in [
+            SqliteCatalog::open(&db_path).map(|_| ()),
+            SqliteCatalog::open_to_read(&db_path).map(|_| ()),
+            crate::db::sqlite::get_public_key(&db_path).map(|_| ()),
+        ] {
+            let err = opened
+                .err()
+                .ok_or_else(|| anyhow!("an unfinished backup was opened"))?;
+            assert!(err.to_string().contains("was not finished"), "{err:#}");
+        }
+        // Not even with the keys of its phrase, which was never given.
+        let Err(err) = wkey::unlock(&cfg, "t", || Ok(zeroize::Zeroizing::new(first.clone())))
+        else {
+            return Err(anyhow!("the keys of an unfinished backup were given"));
+        };
+        assert!(err.to_string().contains("was not finished"), "{err:#}");
+        let keys = backup_keys(&Mnemonic::parse_in_normalized(Language::English, &first)?)?;
+        let Err(err) = run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: crate::engine::run::IgnoreRules::backupignore_only(),
+            dry_run: false,
+            temp_dir: None,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+            progress: None,
+            naming_key: std::sync::Arc::new(keys.naming_key),
+            catalog_key: std::sync::Arc::new(keys.catalog_key),
+        })
+        .await
+        else {
+            return Err(anyhow!("an unfinished backup was run"));
+        };
+        assert!(err.to_string().contains("was not finished"), "{err:#}");
+        assert!(
+            std::fs::read_dir(crate::engine::testing::namespace_dir(&dest)?)?
+                .filter_map(Result::ok)
+                .all(|entry| [".tmp", "destination"]
+                    .contains(&&*entry.file_name().to_string_lossy()))
+        );
+
+        let made = created(request())?;
+        assert_ne!(made.recovery_phrase, first);
+        SqliteCatalog::open(&db_path)?;
+
+        // A `new` that stopped right after it made the catalog.
+        let (other, other_db) = ("u", cfg.join("u.db"));
+        drop(SqliteCatalog::initialize_unfinished(&other_db)?);
+        assert!(SqliteCatalog::is_unfinished(&other_db)?);
+        created(CreateBackupRequest {
+            name: other.to_string(),
+            destinations: Vec::new(),
+            ..request()
+        })?;
+        SqliteCatalog::open(&other_db)?;
+
+        let Err(err) = created(request()) else {
+            return Err(anyhow!("a finished backup was made anew"));
+        };
+        assert!(err.to_string().contains("already exists"), "{err:#}");
+
+        Ok(())
+    }
+
     #[test]
     fn create_writes_wkey_and_naming_key_recovers_from_mnemonic() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let name = "demo";
 
-        let result = create(CreateBackupRequest {
+        let result = created(CreateBackupRequest {
             name: name.to_string(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: Vec::new(),

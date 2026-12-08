@@ -193,6 +193,50 @@ impl SqliteCatalog {
         Self::open(db_path)
     }
 
+    /// Initialize the catalog of a backup that `new` makes: marked unfinished
+    /// in the transaction that makes it, so that no command but `new` takes it
+    /// for a backup (see [`check_catalog_format`]) until [`Self::finish`].
+    ///
+    /// # Errors
+    /// Returns an error if something is at `db_path` already, or the database
+    /// cannot be initialized.
+    pub fn initialize_unfinished(db_path: &Path) -> Result<Self> {
+        let db_path = &catalog_file(db_path)?;
+        create_schema(db_path, true)?;
+        Ok(Self {
+            db_path: db_path.clone(),
+            pool: create_connection_pool(db_path)?,
+        })
+    }
+
+    /// Mark the catalog finished: the backup is one from now on. Called by
+    /// `new` once the recovery phrase was given.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be written.
+    pub fn finish(&self) -> Result<()> {
+        self.pool
+            .get()?
+            .execute("DELETE FROM Config WHERE name = 'unfinished'", [])?;
+        Ok(())
+    }
+
+    /// Whether the catalog at `db_path` is one that `new` made and did not
+    /// finish (it stopped before the recovery phrase was given).
+    ///
+    /// # Errors
+    /// Returns an error if it is not a catalog in this format, or cannot be
+    /// read.
+    pub fn is_unfinished(db_path: &Path) -> Result<bool> {
+        let db_path = &catalog_file(db_path)?;
+        let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+        match check_catalog_format(&conn) {
+            Ok(()) => Ok(false),
+            Err(err) if err.downcast_ref::<Unfinished>().is_some() => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Open an existing metadata catalog database.
     ///
     /// # Errors
@@ -553,9 +597,7 @@ impl SqliteCatalog {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        for dest_id in destinations {
-            hold_versions(&tx, Some(*dest_id))?;
-        }
+        hold_versions(&tx, Some(destinations))?;
 
         tx.commit()?;
 
@@ -862,14 +904,7 @@ impl SqliteCatalog {
         // This version, and every earlier one that a destination has caught up
         // with: also where this run wrote nothing, for the copies may be those
         // of a run that was stopped after it had written them.
-        match admitted {
-            None => hold_versions(&tx, None)?,
-            Some(admitted) => {
-                for dest_id in admitted {
-                    hold_versions(&tx, Some(*dest_id))?;
-                }
-            }
-        }
+        hold_versions(&tx, admitted)?;
 
         tx.commit()?;
 
@@ -1236,11 +1271,20 @@ const DESTINATION_SCHEMA: &str = "
 /// Returns an error if the database cannot be opened, already holds something
 /// else than a catalog in the current format, or a schema statement fails.
 pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
-    let db_path = &catalog_file(db_path)?;
+    create_schema(&catalog_file(db_path)?, false)
+}
+
+/// [`create_metadata_schema`]; `unfinished` marks the catalog as one that
+/// `new` has not finished, in the same transaction. Only a database with
+/// nothing in it is made unfinished: anything else is an error then.
+fn create_schema(db_path: &Path, unfinished: bool) -> Result<()> {
     // A file with something in it is only looked at: it must already be a
     // catalog in this format, and a writable connection would change it (it
     // checkpoints a write-ahead log, for one).
     if std::fs::metadata(db_path).is_ok_and(|metadata| metadata.len() > 0) {
+        if unfinished {
+            return Err(anyhow!("{} is there already", escaped_path(db_path)));
+        }
         let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
         return check_catalog_format(&conn);
     }
@@ -1251,6 +1295,9 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let objects: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))?;
     if objects != 0 || format_number(&tx)? != 0 || application_id(&tx)? != 0 {
+        if unfinished {
+            return Err(anyhow!("{} is there already", escaped_path(db_path)));
+        }
         return check_catalog_format(&tx);
     }
 
@@ -1325,6 +1372,12 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             ON FileNames(path_id, name, first_version, last_version);",
     )?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
+    if unfinished {
+        tx.execute(
+            "INSERT INTO Config (name, value) VALUES ('unfinished', 'new')",
+            [],
+        )?;
+    }
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     tx.commit()?;
@@ -1357,8 +1410,24 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
+/// The catalog of a backup that `new` did not finish: it stopped before the
+/// recovery phrase was given, so nothing may be stored under its keys.
+#[derive(Debug)]
+pub struct Unfinished;
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "This backup was not finished: `backup new` stopped before it gave the recovery \
+             phrase. Run `backup new` with the same name again to make it anew",
+        )
+    }
+}
+
+impl std::error::Error for Unfinished {}
+
 /// Refuse a database that is not a catalog in the format this version supports:
-/// it must carry the catalog mark and this format number.
+/// it must carry the catalog mark and this format number, and be finished.
 ///
 /// # Errors
 /// Returns an error that says what the database is instead; it is not modified.
@@ -1367,7 +1436,16 @@ fn check_catalog_format(conn: &Connection) -> Result<()> {
 
     if application_id(conn)? == APPLICATION_ID {
         if format == CATALOG_FORMAT {
-            return Ok(());
+            let unfinished: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM Config WHERE name = 'unfinished')",
+                [],
+                |row| row.get(0),
+            )?;
+            return if unfinished {
+                Err(Unfinished.into())
+            } else {
+                Ok(())
+            };
         }
         return Err(anyhow!(
             "Catalog format {format} is not supported by this version of backup, which \
@@ -1771,7 +1849,7 @@ fn add_destination(conn: &Connection, target: &str, ident: Option<&[u8; 16]>) ->
         "INSERT INTO Destinations (kind, target, ident) VALUES (?1, ?2, ?3)",
         params![kind.tag(), target, ident.map(<[u8; 16]>::as_slice)],
     )?;
-    hold_versions(conn, Some(conn.last_insert_rowid()))?;
+    hold_versions(conn, Some(&[conn.last_insert_rowid()]))?;
 
     Ok(added == 1)
 }
@@ -1945,8 +2023,8 @@ fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i6
 }
 
 /// Record the completed versions that a destination holds in full and that are
-/// not on record as held there yet: at one destination, or at every one without
-/// `dest_id`.
+/// not on record as held there yet: at the destinations `at`, or at every one
+/// without it. The candidates are read in one pass, whichever they are.
 ///
 /// A version is held in full when every file name that is in it has a copy of
 /// its blob at the destination. So each name that lacks its copy rules out the
@@ -1954,14 +2032,25 @@ fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i6
 /// reads the names once for a destination, however many versions wait there: a
 /// destination that was added late keeps old versions it will never hold, and
 /// they are looked at again by every run.
-fn hold_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
+fn hold_versions(conn: &Connection, at: Option<&[i64]>) -> Result<()> {
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS holding_at (dest_id INTEGER PRIMARY KEY) STRICT",
+        [],
+    )?;
+    conn.execute("DELETE FROM temp.holding_at", [])?;
+    if let Some(at) = at {
+        let mut add = conn.prepare_cached("INSERT OR IGNORE INTO temp.holding_at VALUES (?1)")?;
+        for dest_id in at {
+            add.execute(params![dest_id])?;
+        }
+    }
     let mut unheld: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
             "SELECT Destinations.dest_id, Versions.version_id
              FROM Versions, Destinations
              WHERE Versions.completed_at IS NOT NULL
-               AND (?1 IS NULL OR Destinations.dest_id = ?1)
+               AND (?1 OR Destinations.dest_id IN (SELECT dest_id FROM temp.holding_at))
                AND NOT EXISTS (
                    SELECT 1
                    FROM HeldVersions
@@ -1969,7 +2058,7 @@ fn hold_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
                      AND HeldVersions.dest_id = Destinations.dest_id
                )",
         )?;
-        let mut rows = stmt.query(params![dest_id])?;
+        let mut rows = stmt.query(params![at.is_none()])?;
         while let Some(row) = rows.next()? {
             unheld.entry(row.get(0)?).or_default().insert(row.get(1)?);
         }
@@ -2906,12 +2995,22 @@ mod tests {
             hold_versions(&conn, None)?;
             assert_eq!(pairs(&conn, HELD, &[])?, expected, "seed {seed}");
 
-            // One destination at a time comes to the same.
+            // One destination at a time comes to the same, and so do all of
+            // them named.
             conn.execute("DELETE FROM HeldVersions", [])?;
             for destination in &destinations {
-                hold_versions(&conn, Some(destination.id))?;
+                hold_versions(&conn, Some(&[destination.id]))?;
             }
             assert_eq!(pairs(&conn, HELD, &[])?, expected, "seed {seed}");
+            conn.execute("DELETE FROM HeldVersions", [])?;
+            let ids: Vec<i64> = destinations.iter().map(|d| d.id).collect();
+            hold_versions(&conn, Some(&ids))?;
+            assert_eq!(pairs(&conn, HELD, &[])?, expected, "seed {seed}");
+            // None named, none held.
+            conn.execute("DELETE FROM HeldVersions", [])?;
+            hold_versions(&conn, Some(&[]))?;
+            assert_eq!(pairs(&conn, HELD, &[])?, Vec::new(), "seed {seed}");
+            hold_versions(&conn, None)?;
 
             let completed: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM Versions WHERE completed_at IS NOT NULL",

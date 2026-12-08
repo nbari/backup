@@ -277,7 +277,7 @@ fn merge_strings(existing: Vec<String>, add: Vec<String>, remove: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::create::{CreateBackupRequest, create};
+    use crate::engine::create::{CreateBackupRequest, created as create};
     use std::os::unix::fs::PermissionsExt;
 
     fn setup(dirs: &[&str], files: &[&str]) -> Result<(tempfile::TempDir, String)> {

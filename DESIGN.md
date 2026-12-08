@@ -353,9 +353,14 @@ contract tests (`storage::contract`).
   link there is not an object and leads nowhere, for it may lead to another
   disk. `new` and `edit` make the namespace and write the marker in the
   directories they looked at and made, held open between the two.
-- `new` makes and enrolls its destinations and writes the key cache before it
-  makes the catalog, and saves the whole definition in one transaction: a
-  `new` that is stopped leaves no catalog that a run could take for a backup.
+- `new` makes the catalog marked unfinished (`Config` row `unfinished`, in
+  the transaction that makes the schema), then the destinations and their
+  markers and the key cache, then saves the whole definition in one
+  transaction; the mark is removed, under the lock, only once the recovery
+  phrase was written and flushed. Every command refuses an unfinished catalog
+  (the format check), so nothing is ever stored under keys whose phrase was
+  never given; a `new` of the same name takes an unfinished catalog file (not
+  a link) as what a `new` that stopped left, and makes the backup anew.
 - `highest` gives the highest generation among the heads or the catalogs, by
   number, and fails when a name there is not a generation (a canonical positive
   decimal up to `i64::MAX`) or a part cannot be listed.

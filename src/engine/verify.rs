@@ -1022,7 +1022,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::{
-            create::{CreateBackupRequest, create},
+            create::{CreateBackupRequest, created as create},
             run::{IgnoreRules, RunBackupRequest, run},
             testing::{Blobs, Stepper, TempRoot, make_namespace, stepping_runtime},
             wkey,

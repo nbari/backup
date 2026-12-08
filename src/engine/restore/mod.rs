@@ -847,7 +847,7 @@ mod tests {
     use crate::{
         db::sqlite::CopyState,
         engine::{
-            create::{CreateBackupRequest, create},
+            create::{CreateBackupRequest, created as create},
             lock::CatalogLock,
             run::{IgnoreRules, NamingKey, RunBackupRequest, run},
             testing::{Blobs, TempRoot},
