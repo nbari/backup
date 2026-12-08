@@ -148,6 +148,32 @@ pub struct SealedKey<'a> {
     pub digest: BlobDigest,
 }
 
+/// A write of a blob that may have left an object at a destination (see
+/// [`SqliteCatalog::intend_write`]), as reconciliation finds it on record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WriteIntent {
+    /// The content id.
+    pub hash: String,
+    /// Where the blob was to be written.
+    pub dest_id: i64,
+    /// The digest of the blob that was to be written.
+    pub digest: BlobDigest,
+    /// The object found there was another blob: it is left as it is, and
+    /// nothing is written there in its place.
+    pub conflict: bool,
+}
+
+/// What reconciliation found where a write was intended, when it was not
+/// the blob of the intent (that is recorded as a copy, with
+/// [`SqliteCatalog::record_written_copy`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntentFound {
+    /// No object at the name of the blob.
+    Absent,
+    /// Another object at its name: another length, or other bytes.
+    Foreign,
+}
+
 /// One scan to record as a version (see [`SqliteCatalog::record_scan`]).
 pub struct ScanRecord<'a> {
     /// Wraps the key that is made up for content that was stored nowhere: its
@@ -604,6 +630,261 @@ impl SqliteCatalog {
         };
         record_uploaded_copy(&tx, file_id, hash, stored_at)?;
         note_copies_changed(&tx)?;
+
+        tx.commit()?;
+
+        Ok(())
+    }
+
+    /// Propose a new encoding of a content: the key a blob of it was sealed
+    /// under now, wrapped, and the digest of that blob, recorded before the
+    /// blob is written anywhere. The encoding on record is left as it is until
+    /// a copy of the proposed blob is recorded
+    /// ([`Self::record_written_copy`]), which makes the proposal the
+    /// encoding of the content. Content new to the catalog gets its row.
+    ///
+    /// A content keeps the encoding that a copy, or a write that may have left
+    /// one, needs: a proposal is refused while a copy is on record at any
+    /// destination (one that cannot be reached included), or a write of the
+    /// content is intended that was not reconciled. An earlier proposal that
+    /// no write intends any more gives way to this one.
+    ///
+    /// # Errors
+    /// Returns an error if the encoding on record is still needed, or the
+    /// update fails.
+    pub fn propose(&self, hash: &str, sealed: &SealedKey<'_>) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let file_id = match get_file_id(&tx, hash)? {
+            Some(file_id) => file_id,
+            None => insert_file(&tx, hash, sealed.wrapped, sealed.eph, None)?,
+        };
+        ensure_encoding_free(&tx, file_id, hash, None)?;
+        tx.execute("DELETE FROM Proposals WHERE file_id = ?1", params![file_id])?;
+        tx.execute(
+            "INSERT INTO Proposals
+                 (file_id, encrypted_key, ephemeral_public_key, blob_len, blob_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                file_id,
+                sealed.wrapped,
+                sealed.eph.as_slice(),
+                stored_len(&sealed.digest)?,
+                sealed.digest.hash.as_slice()
+            ],
+        )?;
+
+        tx.commit()?;
+
+        Ok(())
+    }
+
+    /// Record that the blob of `hash` with `digest`, of the encoding on record
+    /// or of its proposal, is about to be written at `dest_id`: committed
+    /// before the write, so that whatever the write leaves there is known for
+    /// this catalog's own, and the key that opens it stays on record until the
+    /// write is reconciled.
+    ///
+    /// While an encoding is proposed, only its blob is written.
+    ///
+    /// # Errors
+    /// Returns an error, and records nothing, if the blob is not the one on
+    /// record (or, while there is one, the proposed one), if a copy of the content is on record there already,
+    /// if another write there was not reconciled, or if another blob was found
+    /// at its name there (that is never written over).
+    pub fn intend_write(&self, hash: &str, dest_id: i64, digest: BlobDigest) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let file_id =
+            get_file_id(&tx, hash)?.ok_or_else(|| anyhow!("No content {hash} in the catalog"))?;
+        // While an encoding is proposed, only its blob is written: the one on
+        // record is on its way out.
+        let writable = match proposed_digest(&tx, file_id)? {
+            Some(proposed) => proposed,
+            None => active_digest(&tx, file_id)?.ok_or_else(|| {
+                anyhow!("Cannot write {hash}: no blob of it is on record or proposed")
+            })?,
+        };
+        if writable != digest {
+            return Err(anyhow!(
+                "Cannot write {hash}: the blob is not the one on record or proposed"
+            ));
+        }
+        let counted: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM BlobCopies
+                 WHERE file_id = ?1 AND dest_id = ?2 AND state IN ('uploaded', 'verified')
+             )",
+            params![file_id, dest_id],
+            |row| row.get(0),
+        )?;
+        if counted {
+            return Err(anyhow!(
+                "Cannot write {hash}: a copy of it is on record there already"
+            ));
+        }
+        match intent_at(&tx, file_id, dest_id)? {
+            Some((intended, false)) if intended == digest => {}
+            Some((_, true)) => {
+                return Err(anyhow!(
+                    "Cannot write {hash}: another blob is at its name there, and is left as it is"
+                ));
+            }
+            Some(_) => {
+                return Err(anyhow!(
+                    "Cannot write {hash}: an earlier write of it there was not reconciled"
+                ));
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO WriteIntents (file_id, dest_id, blob_len, blob_hash, state)
+                     VALUES (?1, ?2, ?3, ?4, 'intended')",
+                    params![
+                        file_id,
+                        dest_id,
+                        stored_len(&digest)?,
+                        digest.hash.as_slice()
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+
+        Ok(())
+    }
+
+    /// Record the copy at `dest_id` of the blob of `hash` with `digest`, which
+    /// was intended there ([`Self::intend_write`]) and is now in place there,
+    /// whole and on disk. The intent is consumed by it.
+    ///
+    /// A copy of the proposed encoding makes the proposal the encoding of the
+    /// content, in the same transaction: its key takes the place of the one on
+    /// record (which no copy and no unreconciled write may need any more:
+    /// that is checked again here), and if a blob was on record under the old
+    /// one, every seal goes (`rekey_gen`), as the catalogs published so far
+    /// hold the old key. The writes of the proposed blob intended at other
+    /// destinations stay, and need the new key from then on.
+    ///
+    /// No version is recorded as held here: [`Self::record_scan`] and
+    /// [`Self::hold_complete_versions`] do that.
+    ///
+    /// # Errors
+    /// Returns an error, and records nothing, if that write was not intended
+    /// there, if the digest is that of no encoding of the content, if the
+    /// encoding on record is still needed, or if the update fails.
+    pub fn record_written_copy(&self, hash: &str, dest_id: i64, digest: BlobDigest) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let file_id =
+            get_file_id(&tx, hash)?.ok_or_else(|| anyhow!("No content {hash} in the catalog"))?;
+        if intent_at(&tx, file_id, dest_id)? != Some((digest, false)) {
+            return Err(anyhow!(
+                "Cannot record a copy of {hash}: no write of that blob was intended there"
+            ));
+        }
+        if active_digest(&tx, file_id)? != Some(digest) {
+            if proposed_digest(&tx, file_id)? != Some(digest) {
+                return Err(anyhow!(
+                    "Cannot record a copy of {hash}: no encoding of it on record has the digest \
+                     of that blob"
+                ));
+            }
+            promote(&tx, file_id, hash, digest)?;
+        }
+        record_uploaded_copy(&tx, file_id, hash, dest_id)?;
+        tx.execute(
+            "DELETE FROM WriteIntents WHERE file_id = ?1 AND dest_id = ?2",
+            params![file_id, dest_id],
+        )?;
+        note_copies_changed(&tx)?;
+
+        tx.commit()?;
+
+        Ok(())
+    }
+
+    /// The writes on record at the destinations `at` that are not reconciled
+    /// yet, and the conflicts found there: of every content, also one that no
+    /// version has.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn write_intents(&self, at: &[i64]) -> Result<Vec<WriteIntent>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT Files.hash, WriteIntents.blob_len, WriteIntents.blob_hash,
+                    WriteIntents.state = 'conflict'
+             FROM WriteIntents
+             JOIN Files ON Files.file_id = WriteIntents.file_id
+             WHERE WriteIntents.dest_id = ?1
+             ORDER BY Files.hash",
+        )?;
+        let mut intents = Vec::new();
+        for dest_id in at {
+            let rows = stmt.query_map(params![dest_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            for row in rows {
+                let (hash, len, blob_hash, conflict): (String, i64, Vec<u8>, bool) = row?;
+                let digest = blob_digest_of(Some(len), Some(blob_hash))?
+                    .ok_or_else(|| anyhow!("A write of {hash} has no digest"))?;
+                intents.push(WriteIntent {
+                    hash,
+                    dest_id: *dest_id,
+                    digest,
+                    conflict,
+                });
+            }
+        }
+        Ok(intents)
+    }
+
+    /// Record what was found where the write `intent` was intended, when it
+    /// was not its blob: nothing (the write is given up), or another blob (a
+    /// conflict: it is left as it is). A proposal that no write intends any
+    /// more is dropped with it: its blob is nowhere.
+    ///
+    /// # Errors
+    /// Returns an error if the intent is not on record as it was given, or
+    /// the update fails.
+    pub fn resolve_intent(&self, intent: &WriteIntent, found: IntentFound) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let hash = &intent.hash;
+        let file_id =
+            get_file_id(&tx, hash)?.ok_or_else(|| anyhow!("No content {hash} in the catalog"))?;
+        if intent_at(&tx, file_id, intent.dest_id)? != Some((intent.digest, intent.conflict)) {
+            return Err(anyhow!(
+                "The write of {hash} is not on record as it was found"
+            ));
+        }
+        match found {
+            IntentFound::Absent => tx.execute(
+                "DELETE FROM WriteIntents WHERE file_id = ?1 AND dest_id = ?2",
+                params![file_id, intent.dest_id],
+            )?,
+            IntentFound::Foreign => tx.execute(
+                "UPDATE WriteIntents SET state = 'conflict' WHERE file_id = ?1 AND dest_id = ?2",
+                params![file_id, intent.dest_id],
+            )?,
+        };
+        tx.execute(
+            "DELETE FROM Proposals
+             WHERE file_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM WriteIntents
+                   WHERE WriteIntents.file_id = Proposals.file_id
+                     AND WriteIntents.state = 'intended'
+                     AND WriteIntents.blob_len = Proposals.blob_len
+                     AND WriteIntents.blob_hash = Proposals.blob_hash
+               )",
+            params![file_id],
+        )?;
 
         tx.commit()?;
 
@@ -1880,6 +2161,118 @@ fn has_key(conn: &Connection, file_id: i64, sealed: &SealedKey<'_>) -> Result<bo
     }
 
     Ok(true)
+}
+
+/// The digest of the encoding on record of a content, if a blob was stored
+/// under its key.
+fn active_digest(conn: &Connection, file_id: i64) -> Result<Option<BlobDigest>> {
+    let (len, hash) = conn.query_row(
+        "SELECT blob_len, blob_hash FROM Files WHERE file_id = ?1",
+        params![file_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    blob_digest_of(len, hash)
+}
+
+/// The digest of the proposed encoding of a content, if there is one.
+fn proposed_digest(conn: &Connection, file_id: i64) -> Result<Option<BlobDigest>> {
+    let recorded: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT blob_len, blob_hash FROM Proposals WHERE file_id = ?1",
+            params![file_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    recorded.map_or(Ok(None), |(len, hash)| {
+        blob_digest_of(Some(len), Some(hash))
+    })
+}
+
+/// The write of a content on record at a destination: the digest of its
+/// blob, and whether another blob was found there (a conflict).
+fn intent_at(conn: &Connection, file_id: i64, dest_id: i64) -> Result<Option<(BlobDigest, bool)>> {
+    let recorded: Option<(i64, Vec<u8>, bool)> = conn
+        .query_row(
+            "SELECT blob_len, blob_hash, state = 'conflict'
+             FROM WriteIntents WHERE file_id = ?1 AND dest_id = ?2",
+            params![file_id, dest_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((len, hash, conflict)) = recorded else {
+        return Ok(None);
+    };
+    let digest = blob_digest_of(Some(len), Some(hash))?
+        .ok_or_else(|| anyhow!("A write on record has no digest"))?;
+    Ok(Some((digest, conflict)))
+}
+
+/// Refuse to give a content another encoding while the one on record is
+/// needed: by a copy on record at any destination (one that cannot be
+/// reached included), or by a write that may have left a blob of it and was
+/// not reconciled (other than one of the blob of `incoming`, which needs the
+/// new encoding).
+fn ensure_encoding_free(
+    conn: &Connection,
+    file_id: i64,
+    hash: &str,
+    incoming: Option<BlobDigest>,
+) -> Result<()> {
+    let (held, intended): (bool, bool) = conn.query_row(
+        "SELECT EXISTS (
+                    SELECT 1
+                    FROM BlobCopies
+                    WHERE file_id = ?1 AND state IN ('uploaded', 'verified')
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM WriteIntents
+                    WHERE file_id = ?1 AND state = 'intended'
+                      AND NOT (blob_len IS ?2 AND blob_hash IS ?3)
+                )",
+        params![
+            file_id,
+            incoming.as_ref().map(stored_len).transpose()?,
+            incoming.as_ref().map(|digest| digest.hash.to_vec())
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if held {
+        return Err(anyhow!(
+            "Cannot seal {hash} again: a copy made under the recorded key is on record"
+        ));
+    }
+    if intended {
+        return Err(anyhow!(
+            "Cannot seal {hash} again: a write of a blob sealed under the recorded key may have \
+             left it at a destination"
+        ));
+    }
+    Ok(())
+}
+
+/// Make the proposed encoding of a content, whose blob has `digest`, the
+/// encoding on record (see [`SqliteCatalog::record_written_copy`]).
+fn promote(conn: &Connection, file_id: i64, hash: &str, digest: BlobDigest) -> Result<()> {
+    ensure_encoding_free(conn, file_id, hash, Some(digest))?;
+    let replaced = active_digest(conn, file_id)?.is_some();
+    conn.execute(
+        "UPDATE Files
+         SET (encrypted_key, ephemeral_public_key, blob_len, blob_hash) = (
+             SELECT encrypted_key, ephemeral_public_key, blob_len, blob_hash
+             FROM Proposals WHERE file_id = ?1
+         )
+         WHERE file_id = ?1",
+        params![file_id],
+    )?;
+    conn.execute("DELETE FROM Proposals WHERE file_id = ?1", params![file_id])?;
+    // The catalogs published so far hold the old key, which opens no blob
+    // sealed under the new one. A content that had no blob had no key that
+    // anything needs.
+    if replaced {
+        conn.execute("UPDATE Generations SET rekey_gen = catalog_gen + 1", [])?;
+    }
+    Ok(())
 }
 
 /// The digest in a `Files` row, if a blob was stored under the row's key.
@@ -3190,6 +3583,257 @@ mod tests {
         };
         assert!(err.to_string().contains("may have left it"), "{err:#}");
         assert_eq!(key(&catalog)?, recorded);
+
+        Ok(())
+    }
+
+    /// The digest of the encoding on record of `hash`, and of its proposal.
+    fn encodings(
+        catalog: &SqliteCatalog,
+        hash: &str,
+    ) -> Result<(Option<BlobDigest>, Option<BlobDigest>)> {
+        let conn = catalog.pool.get()?;
+        let Some(file_id) = get_file_id(&conn, hash)? else {
+            return Ok((None, None));
+        };
+        Ok((
+            active_digest(&conn, file_id)?,
+            proposed_digest(&conn, file_id)?,
+        ))
+    }
+
+    /// Write the blob of `sealed` at `dest_id` as a writer does: intended
+    /// first, recorded once it is in place.
+    fn write(catalog: &SqliteCatalog, dest_id: i64, sealed: &SealedKey<'_>) -> Result<()> {
+        catalog.intend_write("h", dest_id, sealed.digest)?;
+        catalog.record_written_copy("h", dest_id, sealed.digest)
+    }
+
+    /// A catalog with three local destinations.
+    fn catalog_with_three() -> Result<(tempfile::TempDir, SqliteCatalog, [i64; 3])> {
+        let (dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let all = ["/mnt/a", "/mnt/b", "/mnt/c"].map(str::to_string);
+        catalog.set_destinations(&all, &idents_of(&all))?;
+        let c = catalog
+            .destinations()?
+            .iter()
+            .map(|destination| destination.id)
+            .find(|id| ![a, b].contains(id))
+            .ok_or_else(|| anyhow!("no third destination"))?;
+        Ok((dir, catalog, [a, b, c]))
+    }
+
+    /// The blob of a new content is proposed before it is written, and its
+    /// encoding becomes the one on record with its first copy, in one
+    /// transaction. A write at another destination whose end is not known
+    /// keeps the key, also once the first copy is lost (review 95: the bytes
+    /// it may have left must not become a foreign blob).
+    #[test]
+    fn a_proposal_becomes_the_encoding_with_its_first_copy() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let first = sealed_key(&[1], &[1; 32]);
+        let second = sealed_key(&[2], &[2; 32]);
+
+        catalog.propose("h", &first)?;
+        assert_eq!(encodings(&catalog, "h")?, (None, Some(first.digest)));
+        catalog.intend_write("h", a, first.digest)?;
+        catalog.intend_write("h", b, first.digest)?;
+        // Stopped after the write at a and before its record: nothing changed
+        // but what is intended.
+        assert_eq!(encodings(&catalog, "h")?, (None, Some(first.digest)));
+        assert_eq!(holders(&catalog, "h")?, Vec::<i64>::new());
+
+        catalog.record_written_copy("h", a, first.digest)?;
+        assert_eq!(encodings(&catalog, "h")?, (Some(first.digest), None));
+        assert_eq!(holders(&catalog, "h")?, vec![a]);
+        // No blob was on record before: no seal depended on a key.
+        assert_eq!(generations(&catalog)?.1, 0);
+        let left = catalog.write_intents(&[a, b])?;
+        assert_eq!(
+            left,
+            vec![WriteIntent {
+                hash: "h".to_string(),
+                dest_id: b,
+                digest: first.digest,
+                conflict: false,
+            }]
+        );
+
+        // The write at b ended in an error after the blob may have been put in
+        // place, and the copy at a is lost: b's write still needs the key.
+        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
+        let Err(err) = catalog.propose("h", &second) else {
+            return Err(anyhow!("proposed while a write may have left the blob"));
+        };
+        assert!(err.to_string().contains("may have left it"), "{err:#}");
+        assert_eq!(encodings(&catalog, "h")?, (Some(first.digest), None));
+
+        // Reconciled: the blob is at b, whole. It counts there.
+        catalog.record_written_copy("h", b, first.digest)?;
+        assert_eq!(holders(&catalog, "h")?, vec![b]);
+        assert_eq!(catalog.write_intents(&[a, b])?, Vec::new());
+
+        Ok(())
+    }
+
+    /// A content that no copy and no write needs any more is sealed again: the
+    /// new encoding is proposed, the old one stays on record until a copy of
+    /// the new blob is, and then every seal goes with the old key.
+    #[test]
+    fn a_proposal_replaces_an_encoding_that_nothing_needs() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let old = sealed_key(&[1], &[1; 32]);
+        let new = sealed_key(&[2], &[2; 32]);
+
+        catalog.propose("h", &old)?;
+        write(&catalog, a, &old)?;
+        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
+
+        catalog.propose("h", &new)?;
+        assert_eq!(
+            encodings(&catalog, "h")?,
+            (Some(old.digest), Some(new.digest))
+        );
+        // While it is proposed, only the new blob is written.
+        let Err(err) = catalog.intend_write("h", b, old.digest) else {
+            return Err(anyhow!("intended a write of the outgoing blob"));
+        };
+        assert!(err.to_string().contains("not the one"), "{err:#}");
+        catalog.intend_write("h", b, new.digest)?;
+        assert_eq!(generations(&catalog)?.1, 0);
+
+        catalog.record_written_copy("h", b, new.digest)?;
+        assert_eq!(encodings(&catalog, "h")?, (Some(new.digest), None));
+        assert_eq!(catalog.wrapped_content_key("h")?, Some((vec![2], [2; 32])));
+        assert_eq!(generations(&catalog)?.1, 1);
+        assert_eq!(holders(&catalog, "h")?, vec![b]);
+
+        Ok(())
+    }
+
+    /// An encoding that a copy (at any destination) or a write that was not
+    /// reconciled may need is not replaced; one that nothing needs any more
+    /// is. A proposal that no write intends any more is dropped.
+    #[test]
+    fn an_encoding_is_kept_while_anything_may_need_it() -> Result<()> {
+        let (_dir, catalog, [a, b, c]) = catalog_with_three()?;
+        let old = sealed_key(&[1], &[1; 32]);
+        let new = sealed_key(&[2], &[2; 32]);
+
+        catalog.propose("h", &old)?;
+        write(&catalog, b, &old)?;
+        // A copy at b, which may be out of reach: the key stays.
+        let Err(err) = catalog.propose("h", &new) else {
+            return Err(anyhow!("proposed while a copy needs the key"));
+        };
+        assert!(err.to_string().contains("copy made under"), "{err:#}");
+
+        // The copy is lost, and a write of the old blob at a was begun.
+        catalog.record_copy_states(&[("h".to_string(), b, CopyState::Lost)])?;
+        catalog.intend_write("h", a, old.digest)?;
+        let Err(err) = catalog.propose("h", &new) else {
+            return Err(anyhow!("proposed while a write may have left the old blob"));
+        };
+        assert!(err.to_string().contains("may have left it"), "{err:#}");
+
+        // Nothing is at a: the write is given up, and the key is free.
+        let [intent] = <[WriteIntent; 1]>::try_from(catalog.write_intents(&[a])?)
+            .map_err(|_| anyhow!("one write at a"))?;
+        catalog.resolve_intent(&intent, IntentFound::Absent)?;
+        catalog.propose("h", &new)?;
+        catalog.intend_write("h", c, new.digest)?;
+
+        // Nothing is at c either: the proposal is dropped with its last write,
+        // and the encoding on record is the old one, as it was.
+        let [intent] = <[WriteIntent; 1]>::try_from(catalog.write_intents(&[c])?)
+            .map_err(|_| anyhow!("one write at c"))?;
+        catalog.resolve_intent(&intent, IntentFound::Absent)?;
+        assert_eq!(encodings(&catalog, "h")?, (Some(old.digest), None));
+        assert_eq!(generations(&catalog)?.1, 0);
+
+        // A proposal that was never written gives way to the next one.
+        catalog.propose("h", &new)?;
+        catalog.propose("h", &sealed_key(&[3], &[3; 32]))?;
+        assert_eq!(
+            encodings(&catalog, "h")?.1,
+            Some(sealed_key(&[3], &[3; 32]).digest)
+        );
+
+        Ok(())
+    }
+
+    /// Another blob found where a write was intended is left as it is: a
+    /// conflict there, which no write passes and which needs no key. Once it is
+    /// gone, the destination can be written again.
+    #[test]
+    fn a_foreign_object_is_never_written_over() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let first = sealed_key(&[1], &[1; 32]);
+        let second = sealed_key(&[2], &[2; 32]);
+
+        catalog.propose("h", &first)?;
+        catalog.intend_write("h", a, first.digest)?;
+        let [intent] = <[WriteIntent; 1]>::try_from(catalog.write_intents(&[a])?)
+            .map_err(|_| anyhow!("one write at a"))?;
+        catalog.resolve_intent(&intent, IntentFound::Foreign)?;
+        assert_eq!(encodings(&catalog, "h")?, (None, None));
+        let [conflict] = <[WriteIntent; 1]>::try_from(catalog.write_intents(&[a])?)
+            .map_err(|_| anyhow!("one conflict at a"))?;
+        assert!(conflict.conflict);
+
+        // The conflict needs no key, and keeps every write away from a.
+        catalog.propose("h", &second)?;
+        let Err(err) = catalog.intend_write("h", a, second.digest) else {
+            return Err(anyhow!("intended a write over another blob"));
+        };
+        assert!(err.to_string().contains("left as it is"), "{err:#}");
+        write(&catalog, b, &second)?;
+        assert_eq!(encodings(&catalog, "h")?, (Some(second.digest), None));
+
+        // The other blob is gone from a: a can be written.
+        catalog.resolve_intent(&conflict, IntentFound::Absent)?;
+        write(&catalog, a, &second)?;
+        assert_eq!(holders(&catalog, "h")?, vec![a, b]);
+
+        Ok(())
+    }
+
+    /// A copy is recorded only as it was intended, and only once; what is not
+    /// on record as it was found is not resolved; a destination given up takes
+    /// its writes with it.
+    #[test]
+    fn a_copy_is_recorded_only_as_it_was_intended() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let first = sealed_key(&[1], &[1; 32]);
+
+        catalog.propose("h", &first)?;
+        let Err(err) = catalog.record_written_copy("h", a, first.digest) else {
+            return Err(anyhow!("recorded a copy that was not intended"));
+        };
+        assert!(err.to_string().contains("no write of that blob"), "{err:#}");
+        assert_eq!(encodings(&catalog, "h")?, (None, Some(first.digest)));
+
+        write(&catalog, a, &first)?;
+        let Err(err) = catalog.intend_write("h", a, first.digest) else {
+            return Err(anyhow!("intended a write over a counted copy"));
+        };
+        assert!(
+            err.to_string().contains("on record there already"),
+            "{err:#}"
+        );
+
+        catalog.intend_write("h", b, first.digest)?;
+        let stale = WriteIntent {
+            hash: "h".to_string(),
+            dest_id: b,
+            digest: sealed_key(&[9], &[9; 32]).digest,
+            conflict: false,
+        };
+        assert!(catalog.resolve_intent(&stale, IntentFound::Absent).is_err());
+        assert_eq!(catalog.write_intents(&[b])?.len(), 1);
+
+        catalog.set_destinations(&["/mnt/a".to_string()], &idents_of(&["/mnt/a".to_string()]))?;
+        assert_eq!(catalog.write_intents(&[b])?, Vec::new());
 
         Ok(())
     }
