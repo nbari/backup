@@ -2017,7 +2017,8 @@ mod tests {
         let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
         for destination in [&there, &gone] {
             conn.execute(
-                "INSERT INTO Destinations (kind, target) VALUES ('filesystem', ?1)",
+                "INSERT INTO Destinations (kind, target, ident)
+                 VALUES ('filesystem', ?1, randomblob(16))",
                 [destination.to_string_lossy()],
             )?;
         }
@@ -2055,7 +2056,8 @@ mod tests {
         let gone = fx.tmp.path().join("not-mounted");
         let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
         conn.execute(
-            "INSERT INTO Destinations (kind, target) VALUES ('filesystem', ?1)",
+            "INSERT INTO Destinations (kind, target, ident)
+                 VALUES ('filesystem', ?1, randomblob(16))",
             [gone.to_string_lossy()],
         )?;
         drop(conn);
@@ -2096,7 +2098,8 @@ mod tests {
         let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
         for destination in [&link, &dangling] {
             conn.execute(
-                "INSERT INTO Destinations (kind, target) VALUES ('filesystem', ?1)",
+                "INSERT INTO Destinations (kind, target, ident)
+                 VALUES ('filesystem', ?1, randomblob(16))",
                 [destination.to_string_lossy()],
             )?;
         }

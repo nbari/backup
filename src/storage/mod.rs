@@ -550,6 +550,24 @@ impl Store {
         }
     }
 
+    /// This store, held to the place it is now: what is admitted as the
+    /// destination on record is what the command goes on working with (see
+    /// [`LocalStore::pinned`]).
+    ///
+    /// # Errors
+    /// Returns an error if the place is not there (a disk that is not mounted)
+    /// or cannot be opened.
+    pub async fn pinned(&self) -> Result<Self> {
+        match self {
+            Self::Local(store) => {
+                let store = store.clone();
+                Ok(Self::Local(
+                    tokio::task::spawn_blocking(move || store.pinned()).await??,
+                ))
+            }
+        }
+    }
+
     /// Tie `guard` to what this store writes: a share of it lives until each
     /// object the store has begun to put in place or to remove is dealt with
     /// (see [`LocalStore::holding`]).

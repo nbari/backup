@@ -1,0 +1,695 @@
+//! The identity of a destination, and what a command may take it for.
+//!
+//! **Enrollment** (`new`, and `edit` for a destination that is added) gives a
+//! local destination its identity: a marker (`destination` in the backup's
+//! namespace, see [`published`](crate::engine::published)) that names a random
+//! 16-byte identity, tagged with the catalog key. A marker that is there
+//! already and is this backup's is adopted, with its identity (a disk that was
+//! removed and is added again); one that is not this backup's is refused, and
+//! so is a namespace that holds catalogs of the backup without a marker. The
+//! marker is on disk with its name before the catalog records the identity, so
+//! an enrollment that is stopped in between is done again by the same edit.
+//!
+//! **Admission** (`run`, `verify --repair`) comes before anything that is
+//! recorded of a destination is trusted or anything is written there: its
+//! directory and the backup's namespace in it are there (a disk that is
+//! mounted), its marker is this backup's and names the identity on record, and
+//! the heads there do not go below what this catalog knows of them (the fence:
+//! a destination that was rolled back, or that another host published to, is
+//! not taken for the one on record). The store is then held to the namespace
+//! that was admitted ([`Store::pinned`]): the command does all its work there.
+
+use crate::{
+    db::sqlite::{Destination, GENERATION_MAX, Idents, SqliteCatalog},
+    engine::published::{HEAD_LEN, Head, MARKER_LEN, marker, read_marker},
+    storage::{BlobStore, DestinationKind, Namespace, Numbered, ObjectKey, Store, spool::Spooled},
+    utils::tag::CatalogKey,
+};
+use anyhow::{Result, anyhow};
+use rand::Rng;
+
+/// Enroll the local destinations among `targets`, whose directories and
+/// namespace are made: write a marker with a new identity at each, or adopt
+/// the marker that is there. `active` are the targets and identities of the
+/// destinations that stay configured. Returns the identity of each, by target.
+///
+/// The work is done on a thread of its own, with a runtime of its own, so a
+/// caller that is itself on a runtime can wait for it.
+///
+/// # Errors
+/// Returns an error naming the first destination that holds a marker that is
+/// not this backup's, holds catalogs of the backup without a marker, is
+/// another destination of the backup (its identity is one of `active`, or
+/// another one's that is added), or where the marker cannot be read or
+/// written.
+pub(crate) fn enroll(
+    targets: &[&String],
+    namespace: &Namespace,
+    key: &CatalogKey,
+    active: &[(String, [u8; 16])],
+) -> Result<Idents> {
+    let local: Vec<&String> = targets
+        .iter()
+        .copied()
+        .filter(|target| DestinationKind::of_target(target) == DestinationKind::Filesystem)
+        .collect();
+    if local.is_empty() {
+        return Ok(Idents::new());
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(enroll_all(&local, namespace, key, active))
+            })
+            .join()
+            .map_err(|_| anyhow!("The enrollment of the destinations stopped"))?
+    })
+}
+
+async fn enroll_all(
+    targets: &[&String],
+    namespace: &Namespace,
+    key: &CatalogKey,
+    active: &[(String, [u8; 16])],
+) -> Result<Idents> {
+    let mut known: Vec<(String, [u8; 16])> = active.to_vec();
+    let mut idents = Idents::new();
+    for target in targets {
+        let ident = enroll_one(target, namespace, key)
+            .await
+            .map_err(|err| anyhow!("Cannot add the destination {target}: {err:#}"))?;
+        if let Some((other, _)) = known.iter().find(|(_, known)| *known == ident) {
+            return Err(anyhow!(
+                "Cannot add the destination {target}: it is the destination {other} of this \
+                 backup (its marker says so), or a copy of it"
+            ));
+        }
+        known.push(((*target).clone(), ident));
+        idents.insert((*target).clone(), ident);
+    }
+    Ok(idents)
+}
+
+/// The identity of the destination `target`: the one in its marker, which is
+/// confirmed on disk, or a new one in a marker that is written now.
+async fn enroll_one(target: &str, namespace: &Namespace, key: &CatalogKey) -> Result<[u8; 16]> {
+    let store = Store::open(DestinationKind::Filesystem, target, namespace)
+        .ok_or_else(|| anyhow!("no backend for it"))?
+        .pinned()
+        .await?;
+
+    if store.head(&ObjectKey::Marker).await?.is_some() {
+        let bytes = read_marker_bytes(&store).await?;
+        let ident = read_marker(key, &bytes)
+            .map_err(|err| anyhow!("{err:#}: it holds the marker of another backup"))?;
+        // On disk with its name before the catalog records it: a marker
+        // whose write stopped before that counts only now.
+        store
+            .create_spooled(&ObjectKey::Marker, &Spooled::of(bytes))
+            .await?;
+        return Ok(ident);
+    }
+
+    for (numbered, what) in [(Numbered::Heads, "heads"), (Numbered::Catalogs, "catalogs")] {
+        if store.highest(numbered).await?.is_some() {
+            return Err(anyhow!(
+                "it holds {what} of this backup but no marker: it is not a destination this \
+                 backup can take as a new one"
+            ));
+        }
+    }
+    let mut ident = [0_u8; 16];
+    rand::rng().fill_bytes(&mut ident);
+    store
+        .create_spooled(&ObjectKey::Marker, &Spooled::of(marker(key, &ident)))
+        .await?;
+    Ok(ident)
+}
+
+/// The bytes of the marker of `store`, which is there: of the length of a
+/// marker, or an error.
+async fn read_marker_bytes(store: &Store) -> Result<Vec<u8>> {
+    store
+        .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+        .await
+        .map_err(|err| anyhow!("its marker cannot be read as a marker: {err:#}"))
+}
+
+/// A destination admitted for a command: its store, held to the namespace
+/// that was admitted.
+pub(crate) struct Admitted {
+    pub store: Store,
+    /// The highest head there, as it was admitted (none: no publication
+    /// there yet).
+    #[allow(dead_code)]
+    pub tip: Option<Tip>,
+}
+
+/// The highest head at a destination.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct Tip {
+    pub head: Head,
+    /// The BLAKE3 of the head's bytes.
+    pub digest: [u8; 32],
+}
+
+/// Admit `destination`, whose store is `store`, for a command: see the module
+/// documentation. The store that is given back is held to the namespace that
+/// was admitted.
+///
+/// # Errors
+/// Returns an error, which says why, if the destination is not mounted, is
+/// not enrolled, holds no marker or one that is not its own, or holds heads
+/// that this catalog does not know or that go below what it knows.
+pub(crate) async fn admit(
+    catalog: &SqliteCatalog,
+    destination: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+) -> Result<Admitted> {
+    let target = &destination.target;
+    let ident = destination.ident.ok_or_else(|| {
+        anyhow!("{target} was not enrolled: remove it (`backup edit --rm-to`) and add it again")
+    })?;
+    let store = store.pinned().await?;
+
+    if store.head(&ObjectKey::Marker).await?.is_none() {
+        return Err(anyhow!(
+            "{target} holds no marker of this backup: it is not the destination on record (is \
+             another disk mounted there?). For a new disk in its place, remove the destination \
+             (`backup edit --rm-to`) and add it again (`--to`)"
+        ));
+    }
+    let bytes = read_marker_bytes(&store)
+        .await
+        .map_err(|err| anyhow!("{target}: {err:#}"))?;
+    let found = read_marker(key, &bytes).map_err(|err| anyhow!("{target}: {err:#}"))?;
+    if found != ident {
+        return Err(anyhow!(
+            "{target} is not the destination on record: its marker is that of another \
+             destination of this backup (are two disks swapped?)"
+        ));
+    }
+
+    let floor = destination.heads.floor;
+    let tip = match store.highest(Numbered::Heads).await? {
+        None => None,
+        Some(generation) => {
+            if let Some((floor, _)) = floor
+                && generation.get() < floor
+            {
+                return Err(rolled_back(target, &format!("head {generation}"), floor));
+            }
+            if generation.get() > GENERATION_MAX.unsigned_abs() {
+                return Err(anyhow!(
+                    "{target} holds head {generation}, past every generation this backup \
+                     publishes: it is not a head of this catalog"
+                ));
+            }
+            let bytes = store
+                .get_whole(&ObjectKey::Head(generation), u64::try_from(HEAD_LEN)?)
+                .await
+                .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
+            let head = Head::decode(key, &bytes, generation)
+                .map_err(|err| anyhow!("{target}: {err:#}"))?;
+            if head.destination != ident {
+                return Err(anyhow!(
+                    "{target}: head {generation} was published at another destination of this \
+                     backup"
+                ));
+            }
+            Some(Tip {
+                head,
+                digest: *blake3::hash(&bytes).as_bytes(),
+            })
+        }
+    };
+    fence(target, floor, tip.as_ref(), |generation| {
+        catalog.head_evidence(destination.id, generation)
+    })?;
+
+    Ok(Admitted { store, tip })
+}
+
+/// Whether the tip of a destination may be taken as the one on record, given
+/// the `floor` that this catalog knows of it: at the floor it is the head on
+/// record, above it a head this catalog made or one of a catalog it
+/// published (`evidence`), never below it, and never none once there was one.
+fn fence(
+    target: &str,
+    floor: Option<(u64, [u8; 32])>,
+    tip: Option<&Tip>,
+    evidence: impl FnOnce(u64) -> Result<crate::db::sqlite::HeadEvidence>,
+) -> Result<()> {
+    let Some(tip) = tip else {
+        return match floor {
+            None => Ok(()),
+            Some((floor, _)) => Err(rolled_back(target, "no head", floor)),
+        };
+    };
+    let generation = tip.head.generation.get();
+    match floor {
+        Some((floor, _)) if generation < floor => {
+            Err(rolled_back(target, &format!("head {generation}"), floor))
+        }
+        Some((floor, digest)) if generation == floor => {
+            if tip.digest == digest {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "{target}: head {generation} is not the one on record: another host \
+                     published there, or it was replaced"
+                ))
+            }
+        }
+        _ => {
+            let known = evidence(generation)?;
+            if known.ours == Some(tip.digest) || known.catalog == Some(tip.head.catalog_digest) {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "{target} holds generation {generation} of the catalog, which this catalog \
+                     does not know: another host published there. Recover the backup from it \
+                     (`backup recover`), or remove the destination (`backup edit --rm-to`) and \
+                     add it again"
+                ))
+            }
+        }
+    }
+}
+
+fn rolled_back(target: &str, found: &str, floor: u64) -> anyhow::Error {
+    anyhow!(
+        "{target} holds {found}, below generation {floor} of the catalog that was there: it \
+         was rolled back or replaced. Remove the destination (`backup edit --rm-to`) and add it \
+         again (`--to`) to take it as it is"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        db::sqlite::HeadEvidence,
+        engine::{
+            create::{CreateBackupRequest, create},
+            edit::{AskPhrase, EditBackupRequest, edit},
+            testing::{TempRoot, make_namespace, namespace_dir, set_destinations},
+            wkey,
+        },
+        storage::Generation,
+    };
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+    use zeroize::Zeroizing;
+
+    /// A backup `t` with two local destinations, `one` and `two`.
+    struct Fixture {
+        tmp: TempRoot,
+        cfg: PathBuf,
+        phrase: String,
+        dests: [PathBuf; 2],
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let tmp = TempRoot::new()?;
+            let cfg = tmp.path().join("cfg");
+            let src = tmp.path().join("src");
+            fs::create_dir_all(&cfg)?;
+            fs::create_dir_all(&src)?;
+            let dests = [tmp.path().join("one"), tmp.path().join("two")];
+            let created = create(CreateBackupRequest {
+                name: "t".to_string(),
+                config_dir: cfg.clone(),
+                directories: vec![src],
+                files: Vec::new(),
+                destinations: dests
+                    .iter()
+                    .map(|dest| dest.to_string_lossy().into_owned())
+                    .collect(),
+            })?;
+            Ok(Self {
+                tmp,
+                cfg,
+                phrase: created.recovery_phrase,
+                dests,
+            })
+        }
+
+        fn catalog(&self) -> Result<SqliteCatalog> {
+            SqliteCatalog::open_to_read(&self.cfg.join("t.db"))
+        }
+
+        fn key(&self) -> Result<std::sync::Arc<CatalogKey>> {
+            Ok(wkey::cached_keys(&self.cfg, "t")?.catalog_key)
+        }
+
+        fn dest(&self, index: usize) -> Result<&PathBuf> {
+            self.dests
+                .get(index)
+                .ok_or_else(|| anyhow!("no destination {index}"))
+        }
+
+        /// The record of the destination at `path`.
+        fn record(&self, path: &Path) -> Result<Destination> {
+            let target = path.to_string_lossy();
+            self.catalog()?
+                .destinations()?
+                .into_iter()
+                .find(|destination| destination.target == target)
+                .ok_or_else(|| anyhow!("{target} is not configured"))
+        }
+
+        fn store(&self, path: &Path) -> Result<Store> {
+            let namespace = Namespace::of(&self.catalog()?.public_key()?);
+            Store::open(
+                DestinationKind::Filesystem,
+                &path.to_string_lossy(),
+                &namespace,
+            )
+            .ok_or_else(|| anyhow!("no store"))
+        }
+
+        /// Admit the destination at `path` as `run` does.
+        async fn admit(&self, path: &Path) -> Result<Admitted> {
+            admit(
+                &self.catalog()?,
+                &self.record(path)?,
+                &self.store(path)?,
+                &*self.key()?,
+            )
+            .await
+        }
+
+        /// Put `bytes` at the destination at `path` as head `generation`.
+        async fn put_head(&self, path: &Path, generation: u64, bytes: Vec<u8>) -> Result<()> {
+            self.store(path)?
+                .create_spooled(
+                    &ObjectKey::Head(Generation::new(generation)?),
+                    &Spooled::of(bytes),
+                )
+                .await
+        }
+
+        fn head(&self, generation: u64, destination: [u8; 16]) -> Result<Vec<u8>> {
+            Head {
+                generation: Generation::new(generation)?,
+                version: 1,
+                destination,
+                catalog_len: 4096,
+                catalog_digest: [5; 32],
+            }
+            .encode(&*self.key()?)
+        }
+
+        fn edit(&self, add: &[&Path], ask: Option<AskPhrase>) -> Result<()> {
+            edit(EditBackupRequest {
+                name: "t".to_string(),
+                config_dir: self.cfg.clone(),
+                add_directories: Vec::new(),
+                add_files: Vec::new(),
+                add_destinations: add
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+                remove_directories: Vec::new(),
+                remove_files: Vec::new(),
+                remove_destinations: Vec::new(),
+                ask_phrase: ask,
+            })?;
+            Ok(())
+        }
+    }
+
+    /// The names in `directory`, sorted.
+    fn names(directory: &Path) -> Result<Vec<String>> {
+        let mut names = fs::read_dir(directory)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    fn refused<T>(result: Result<T>, why: &str) -> Result<()> {
+        match result {
+            Ok(_) => Err(anyhow!("admitted, expected: {why}")),
+            Err(err) if format!("{err:#}").contains(why) => Ok(()),
+            Err(err) => Err(anyhow!("{err:#}, expected: {why}")),
+        }
+    }
+
+    /// A destination is admitted only as it was enrolled: its disk mounted,
+    /// with the namespace of the backup and the marker on record in it.
+    /// Nothing is made or written where it is refused.
+    #[tokio::test]
+    async fn a_destination_is_admitted_only_as_it_was_enrolled() -> Result<()> {
+        let fx = Fixture::new()?;
+        let (one, two) = (fx.dest(0)?, fx.dest(1)?);
+        assert!(fx.admit(one).await?.tip.is_none());
+        fx.admit(two).await?;
+
+        // The disk is taken away: nothing is there, and nothing is made.
+        let away = fx.tmp.path().join("away");
+        fs::rename(one, &away)?;
+        assert!(fx.admit(one).await.is_err());
+        assert!(!one.exists());
+
+        // An empty mount point.
+        fs::create_dir(one)?;
+        assert!(fx.admit(one).await.is_err());
+        assert_eq!(names(one)?, Vec::<String>::new());
+
+        // Another disk, with a namespace of the backup and no marker.
+        let namespace = make_namespace(one, &fx.catalog()?)?;
+        refused(fx.admit(one).await, "holds no marker")?;
+        assert_eq!(names(&namespace)?, Vec::<String>::new());
+
+        // The marker of the other destination: the disks are swapped.
+        let marker =
+            |dest: &Path| -> Result<PathBuf> { Ok(namespace_dir(dest)?.join("destination")) };
+        fs::copy(marker(two)?, namespace.join("destination"))?;
+        refused(fx.admit(one).await, "swapped")?;
+        assert_eq!(names(&namespace)?, ["destination"]);
+
+        // A marker that is not one, or not of this backup.
+        fs::write(namespace.join("destination"), [7; MARKER_LEN])?;
+        assert!(fx.admit(one).await.is_err());
+        fs::write(namespace.join("destination"), [7; 3])?;
+        refused(fx.admit(one).await, "cannot be read as a marker")?;
+        assert_eq!(names(&namespace)?, ["destination"]);
+
+        // The disk is back.
+        fs::remove_dir_all(one)?;
+        fs::rename(&away, one)?;
+        fx.admit(one).await?;
+
+        Ok(())
+    }
+
+    /// The heads at a destination are checked against what the catalog knows
+    /// before it is admitted: one this catalog did not publish there, one
+    /// published at another destination, one that is not a head, and one past
+    /// every generation are refused.
+    #[tokio::test]
+    async fn heads_that_the_catalog_does_not_know_are_refused() -> Result<()> {
+        let fx = Fixture::new()?;
+        let (one, two) = (fx.dest(0)?, fx.dest(1)?);
+        let ident = fx
+            .record(one)?
+            .ident
+            .ok_or_else(|| anyhow!("not enrolled"))?;
+        let other = fx
+            .record(two)?
+            .ident
+            .ok_or_else(|| anyhow!("not enrolled"))?;
+
+        fx.put_head(one, 1, fx.head(1, ident)?).await?;
+        refused(fx.admit(one).await, "does not know")?;
+
+        fx.put_head(one, 2, fx.head(2, other)?).await?;
+        refused(fx.admit(one).await, "at another destination")?;
+
+        fx.put_head(one, 3, vec![0; HEAD_LEN]).await?;
+        assert!(fx.admit(one).await.is_err());
+
+        let past = GENERATION_MAX.unsigned_abs() + 1;
+        fx.put_head(one, past, fx.head(past, ident)?).await?;
+        refused(fx.admit(one).await, "past every generation")?;
+
+        // The other destination is not held up by it.
+        fx.admit(two).await?;
+
+        Ok(())
+    }
+
+    /// A destination that is added again is enrolled with the marker it has,
+    /// also one that an enrollment that was stopped before the catalog
+    /// recorded it left: the identity is the one in the marker.
+    #[test]
+    fn a_marker_that_is_there_is_adopted() -> Result<()> {
+        let fx = Fixture::new()?;
+        let (one, two) = (fx.dest(0)?, fx.dest(1)?);
+        let ident = fx.record(one)?.ident;
+        set_destinations(&fx.cfg, "t", &[two])?;
+        set_destinations(&fx.cfg, "t", &[two, one])?;
+        assert_eq!(fx.record(one)?.ident, ident);
+
+        // An enrollment that wrote its marker and stopped.
+        let three = fx.tmp.path().join("three");
+        fs::create_dir_all(three.join(Namespace::of(&fx.catalog()?.public_key()?).as_str()))?;
+        let target = three.to_string_lossy().into_owned();
+        let written = enroll(
+            &[&target],
+            &Namespace::of(&fx.catalog()?.public_key()?),
+            &*fx.key()?,
+            &[],
+        )?;
+        set_destinations(&fx.cfg, "t", &[two, one, &three])?;
+        assert_eq!(fx.record(&three)?.ident, written.get(&target).copied());
+
+        Ok(())
+    }
+
+    /// A disk that holds the marker of a destination of the backup is that
+    /// destination, or a copy of it: it is not added as another one. Nor is
+    /// a namespace with heads of the backup but no marker.
+    #[test]
+    fn a_copy_of_a_destination_is_not_added_as_another() -> Result<()> {
+        let fx = Fixture::new()?;
+        let one = fx.dest(0)?;
+        let namespace = Namespace::of(&fx.catalog()?.public_key()?);
+        let copy = fx.tmp.path().join("copy");
+        fs::create_dir_all(copy.join(namespace.as_str()))?;
+        fs::copy(
+            namespace_dir(one)?.join("destination"),
+            copy.join(namespace.as_str()).join("destination"),
+        )?;
+        let before = fx.catalog()?.configured_destinations()?;
+        refused(fx.edit(&[&copy], None), "or a copy of it")?;
+        assert_eq!(fx.catalog()?.configured_destinations()?, before);
+
+        let headed = fx.tmp.path().join("headed");
+        fs::create_dir_all(headed.join(namespace.as_str()))?;
+        let ident = fx
+            .record(one)?
+            .ident
+            .ok_or_else(|| anyhow!("not enrolled"))?;
+        let bytes = fx.head(1, ident)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        runtime.block_on(fx.put_head(&headed, 1, bytes))?;
+        refused(fx.edit(&[&headed], None), "but no marker")?;
+        assert!(!headed.join(namespace.as_str()).join("destination").exists());
+        assert_eq!(fx.catalog()?.configured_destinations()?, before);
+
+        Ok(())
+    }
+
+    /// Adding a local destination needs the catalog key: from the key cache,
+    /// without asking, or from the phrase when the cache is not there. Where
+    /// nothing can be asked, a missing cache is an error before anything is
+    /// made. A bucket needs no key.
+    #[test]
+    fn adding_a_local_destination_needs_the_key() -> Result<()> {
+        let fx = Fixture::new()?;
+        let three = fx.tmp.path().join("three");
+        fx.edit(&[&three], None)?;
+        assert!(fx.record(&three)?.ident.is_some());
+
+        fs::remove_file(wkey::wkey_path(&fx.cfg, "t"))?;
+        fx.edit(&[Path::new("s3://bucket/t")], None)?;
+        let four = fx.tmp.path().join("four");
+        refused(fx.edit(&[&four], None), "cannot be asked for here")?;
+        assert!(!four.exists());
+
+        let wrong = Zeroizing::new(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+             abandon about"
+                .to_string(),
+        );
+        refused(
+            fx.edit(&[&four], Some(Box::new(move || Ok(wrong)))),
+            "Incorrect mnemonic",
+        )?;
+        assert!(!four.exists());
+
+        let phrase = Zeroizing::new(fx.phrase.clone());
+        fx.edit(&[&four], Some(Box::new(move || Ok(phrase))))?;
+        assert!(fx.record(&four)?.ident.is_some());
+        assert!(wkey::wkey_path(&fx.cfg, "t").exists());
+
+        Ok(())
+    }
+
+    fn tip(generation: u64, digest: u8, catalog: u8) -> Result<Tip> {
+        Ok(Tip {
+            head: Head {
+                generation: Generation::new(generation)?,
+                version: 1,
+                destination: [1; 16],
+                catalog_len: 1000,
+                catalog_digest: [catalog; 32],
+            },
+            digest: [digest; 32],
+        })
+    }
+
+    fn evidence(ours: Option<u8>, catalog: Option<u8>) -> HeadEvidence {
+        HeadEvidence {
+            ours: ours.map(|byte| [byte; 32]),
+            catalog: catalog.map(|byte| [byte; 32]),
+        }
+    }
+
+    /// The fence takes a destination with no history, the head on record at
+    /// the floor, and above it a head of its own or of a catalog it
+    /// published; it refuses a tip below the floor, none once there was one,
+    /// another head at the floor, and a head above it that it does not know.
+    #[test]
+    fn the_fence_takes_only_what_the_catalog_knows() -> Result<()> {
+        let none = |_| Ok(HeadEvidence::default());
+        let refused = |result: Result<()>, why: &str| match result {
+            Ok(()) => Err(anyhow!("admitted, expected: {why}")),
+            Err(err) if err.to_string().contains(why) => Ok(()),
+            Err(err) => Err(anyhow!("{err:#}, expected: {why}")),
+        };
+
+        fence("/d", None, None, none)?;
+        refused(fence("/d", Some((3, [7; 32])), None, none), "holds no head")?;
+        refused(
+            fence("/d", Some((3, [7; 32])), Some(&tip(2, 7, 0)?), none),
+            "below generation 3",
+        )?;
+        fence("/d", Some((3, [7; 32])), Some(&tip(3, 7, 0)?), none)?;
+        refused(
+            fence("/d", Some((3, [7; 32])), Some(&tip(3, 8, 0)?), none),
+            "not the one on record",
+        )?;
+        for floor in [None, Some((3, [7; 32]))] {
+            refused(
+                fence("/d", floor, Some(&tip(4, 8, 9)?), none),
+                "does not know",
+            )?;
+            fence("/d", floor, Some(&tip(4, 8, 9)?), |_| {
+                Ok(evidence(Some(8), None))
+            })?;
+            fence("/d", floor, Some(&tip(4, 8, 9)?), |_| {
+                Ok(evidence(None, Some(9)))
+            })?;
+            refused(
+                fence("/d", floor, Some(&tip(4, 8, 9)?), |_| {
+                    Ok(evidence(Some(5), Some(6)))
+                }),
+                "does not know",
+            )?;
+        }
+
+        Ok(())
+    }
+}

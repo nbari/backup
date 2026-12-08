@@ -1,6 +1,6 @@
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::{lock::CatalogLock, wkey},
+    engine::{destination, lock::CatalogLock, wkey},
     storage::{
         DestinationKind, Namespace,
         local::{Existing, existing_part, make_directories_in},
@@ -254,8 +254,11 @@ fn initialize(db_path: &Path, request: CreateBackupRequest) -> Result<String> {
     let backup_dirs = get_unique_dir_parents(request.directories);
     catalog.save_directories(&backup_dirs)?;
     catalog.save_files(&request.files)?;
-    make_destination_directories(&request.destinations, &[], &Namespace::of(&keys.public_key))?;
-    catalog.save_destinations(&request.destinations)?;
+    let namespace = Namespace::of(&keys.public_key);
+    make_destination_directories(&request.destinations, &[], &namespace)?;
+    let targets: Vec<&String> = request.destinations.iter().collect();
+    let idents = destination::enroll(&targets, &namespace, &keys.catalog_key, &[])?;
+    catalog.save_destinations(&request.destinations, &idents)?;
 
     Ok(mnemonic.to_string())
 }

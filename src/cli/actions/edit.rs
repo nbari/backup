@@ -1,5 +1,8 @@
 use crate::{
-    cli::{actions::Action, globals::GlobalArgs},
+    cli::{
+        actions::{Action, run::ask_phrase},
+        globals::GlobalArgs,
+    },
     engine::edit::{EditBackupRequest, EditBackupResult, edit},
     utils::format::escaped_path,
 };
@@ -29,6 +32,7 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             remove_directories,
             remove_files,
             remove_destinations,
+            ask_phrase: Some(Box::new(ask_phrase(&globals.home, &name))),
         })?;
 
         if !globals.quiet {

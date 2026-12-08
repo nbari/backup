@@ -3,12 +3,13 @@ use crate::{
         CopyState, Destination, DestinationSeal, ScanRecord, ScannedFile, SealedKey, SqliteCatalog,
     },
     engine::{
+        destination,
         lock::CatalogLock,
         seal::{Sealed, Sealing, Source},
         wkey,
     },
     storage::{
-        BlobCopy, BlobId, BlobStore, Namespace, ObjectKey, Store, read_blob,
+        BlobCopy, BlobId, Namespace, Store, read_blob,
         spool::{Scratch, Spooled},
         store_blob,
     },
@@ -416,6 +417,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
             catalog: &catalog,
             public_key,
             naming_key: &request.naming_key,
+            catalog_key: &request.catalog_key,
             scratch: &scratch,
             files: &scan_results.files,
             version: backup_version,
@@ -488,6 +490,7 @@ struct UploadCtx<'a> {
     catalog: &'a SqliteCatalog,
     public_key: PublicKey,
     naming_key: &'a NamingKey,
+    catalog_key: &'a CatalogKey,
     scratch: &'a Scratch,
     files: &'a [ScannedFile],
     version: i64,
@@ -511,6 +514,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     let UploadCtx {
         catalog,
         public_key,
+        catalog_key,
         files,
         version,
         scan_skipped,
@@ -522,8 +526,10 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
 
     let destinations = catalog.destinations()?;
     let namespace = Namespace::of(&public_key);
-    let targets = Arc::new(usable_targets(&destinations, &namespace, lock));
     let failures = Failures::default();
+    let mut targets = usable_targets(&destinations, &namespace, lock);
+    admit_targets(catalog, &destinations, &mut targets, catalog_key, &failures).await;
+    let targets = Arc::new(targets);
 
     // Upload phase; metadata-only if no destination can be written to.
     let upload = if targets.is_empty() {
@@ -665,12 +671,24 @@ fn destination_reports(
 
 /// Which targets (by index) lack the blob of a content id, and which hold it,
 /// given the destinations (by id) recorded as holding it.
-fn lacking_and_holding(targets: &[Target], holders: &[i64]) -> (Vec<usize>, Vec<usize>) {
-    (0..targets.len()).partition(|index| {
+///
+/// A target that is out of the run is never one that holds: nothing is read
+/// from it.
+fn lacking_and_holding(
+    targets: &[Target],
+    holders: &[i64],
+    failures: &Failures,
+) -> (Vec<usize>, Vec<usize>) {
+    let (lacking, holding): (Vec<usize>, Vec<usize>) = (0..targets.len()).partition(|index| {
         targets
             .get(*index)
             .is_some_and(|target| !holders.contains(&target.id))
-    })
+    });
+    let holding = holding
+        .into_iter()
+        .filter(|index| !has_failed(failures, *index))
+        .collect();
+    (lacking, holding)
 }
 
 /// Decide, for each distinct content id of the scan, which destinations lack
@@ -701,7 +719,7 @@ fn plan_uploads(
         let (supply, to) = match recorded.get(&file.hash) {
             None => (Supply::Seal, (0..targets.len()).collect()),
             Some(holders) => {
-                let (lacking, holding) = lacking_and_holding(targets, holders);
+                let (lacking, holding) = lacking_and_holding(targets, holders, failures);
                 match (holding.is_empty(), holders.is_empty()) {
                     (false, _) => (Supply::Copy(holding), lacking),
                     (true, true) => (Supply::Reseal, lacking),
@@ -771,7 +789,7 @@ fn plan_kept_uploads(
         let Some(holders) = recorded.get(&entry.hash) else {
             continue;
         };
-        let (lacking, holding) = lacking_and_holding(targets, holders);
+        let (lacking, holding) = lacking_and_holding(targets, holders, failures);
         if lacking.is_empty() {
             continue;
         }
@@ -800,13 +818,28 @@ fn plan_kept_uploads(
     Ok(uploads)
 }
 
-/// Take out of the run each destination that cannot be reached (a disk that is
-/// not mounted): what it holds cannot be told, so it is neither written to nor
-/// counted on, and the run reports it as failed even when it lacks nothing.
-async fn reach(targets: &[Target], failures: &Failures) {
-    for (index, target) in targets.iter().enumerate() {
-        if let Err(err) = target.store.head(&ObjectKey::Marker).await {
-            fail(failures, index, &format!("{err:#}"));
+/// Admit each destination before anything recorded of it is trusted (see
+/// [`destination::admit`]): one that is not mounted, is not the destination on
+/// record, or holds heads that this catalog does not know is out of the run.
+/// What it holds cannot be told, so it is neither written to nor read from,
+/// its copies stay on record (and keep their keys), and the run reports it as
+/// failed even when it lacks nothing. Each one that is admitted is worked
+/// with in the namespace that was admitted.
+async fn admit_targets(
+    catalog: &SqliteCatalog,
+    destinations: &[Destination],
+    targets: &mut [Target],
+    key: &CatalogKey,
+    failures: &Failures,
+) {
+    for (index, target) in targets.iter_mut().enumerate() {
+        let Some(destination) = destinations.iter().find(|d| d.id == target.id) else {
+            fail(failures, index, "it is not configured any more");
+            continue;
+        };
+        match destination::admit(catalog, destination, &target.store, key).await {
+            Ok(admitted) => target.store = admitted.store,
+            Err(err) => fail(failures, index, &format!("{err:#}")),
         }
     }
 }
@@ -865,8 +898,6 @@ async fn supply_destinations(
         progress,
         ..
     } = *ctx;
-
-    reach(targets, failures).await;
 
     // One query for what is stored where, rather than a blocking catalog hit per
     // scanned file (which would stall the async runtime on large backups).
@@ -1922,7 +1953,7 @@ mod tests {
     use super::*;
     use crate::{
         db::sqlite::{RestoreEntry, SqliteCatalog},
-        engine::testing::{Blobs, TempRoot, make_namespace},
+        engine::testing::{Blobs, TempRoot},
         utils::{
             crypto::{backup_keys, content_key_aad, content_keypair, decrypt, generate_file_key},
             hash::blake3_keyed_bytes,
@@ -2900,22 +2931,7 @@ mod tests {
         /// Make the backup's destinations these directories, made as `edit`
         /// makes them (what is there already is left as it is).
         fn set_destinations(&self, destinations: &[&Path]) -> Result<()> {
-            let targets: Vec<String> = destinations
-                .iter()
-                .map(|destination| destination.to_string_lossy().into_owned())
-                .collect();
-            let catalog = self.catalog()?;
-            let new: Vec<String> = targets
-                .iter()
-                .filter(|target| !Path::new(target).exists())
-                .cloned()
-                .collect();
-            crate::engine::create::make_destination_directories(
-                &new,
-                &[],
-                &crate::storage::Namespace::of(&catalog.public_key()?),
-            )?;
-            catalog.set_destinations(&targets)
+            crate::engine::testing::set_destinations(&self.cfg, "t", destinations)
         }
 
         /// Whether `destination` holds the blob of `contents` and the key the
@@ -3186,8 +3202,14 @@ mod tests {
         let first = backup.run().await?;
         assert_eq!((first.stored_blobs, first.destination_count), (0, 0));
         assert_eq!(first.destinations, Vec::new());
+        // Nothing but what enrollment made: the marker and the directory its
+        // temporary file was in.
         let namespace = crate::engine::testing::namespace_dir(&backup.dest)?;
-        assert!(fs::read_dir(namespace)?.next().is_none());
+        let mut names = fs::read_dir(namespace)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        assert_eq!(names, [".tmp", "destination"]);
 
         backup.set_destinations(&[&backup.dest])?;
         let second = backup.run().await?;
@@ -3790,9 +3812,11 @@ mod tests {
     async fn a_destination_that_fails_leaves_the_other_sealed() -> Result<()> {
         let backup = FileBackup::new()?;
         let broken = backup.tmp.path().join("broken");
-        // A file is where the destination's directory has to be.
-        fs::write(&broken, "in the way")?;
         backup.set_destinations(&[&backup.dest, &broken])?;
+        // The disk is taken away, and a file is where its directory has to be.
+        let away = backup.tmp.path().join("away");
+        fs::rename(&broken, &away)?;
+        fs::write(&broken, "in the way")?;
 
         let first = backup.run().await?;
         assert_eq!((first.stored_blobs, first.destination_count), (2, 2));
@@ -3810,10 +3834,9 @@ mod tests {
             assert!(backup.restores_from(&backup.dest, contents).await?);
         }
 
-        // The destination is made where the file was.
+        // The disk is back where the file was.
         fs::remove_file(&broken)?;
-        fs::create_dir(&broken)?;
-        make_namespace(&broken, &backup.catalog()?)?;
+        fs::rename(&away, &broken)?;
         let second = backup.run().await?;
         let stored: Vec<(usize, bool, &DestinationOutcome)> = second
             .destinations
@@ -3947,7 +3970,9 @@ mod tests {
     #[tokio::test]
     async fn content_that_reached_no_destination_is_stored_by_the_next_run() -> Result<()> {
         let backup = FileBackup::new()?;
-        fs::remove_dir_all(&backup.dest)?;
+        // The disk is taken away, and a file is where its directory was.
+        let away = backup.tmp.path().join("away");
+        fs::rename(&backup.dest, &away)?;
         fs::write(&backup.dest, "in the way")?;
 
         let first = backup.run().await?;
@@ -3962,10 +3987,9 @@ mod tests {
         assert_eq!(backup.held(first.version)?, vec![false]);
         assert_eq!(backup.catalog()?.latest_version()?, Some(first.version));
 
-        // The destination is made again where it was.
+        // The disk is back.
         fs::remove_file(&backup.dest)?;
-        fs::create_dir(&backup.dest)?;
-        make_namespace(&backup.dest, &backup.catalog()?)?;
+        fs::rename(&away, &backup.dest)?;
         let second = backup.run().await?;
         assert_eq!(second.stored_blobs, 2);
         assert_eq!(backup.held(first.version)?, vec![true]);

@@ -127,8 +127,7 @@ pub(crate) fn seal_lines(seals: &[DestinationSeal]) -> Vec<String> {
                 format_timestamp(Some(held_at))
             ),
             (Some(held_at), false) => format!(
-                "yes{}, with this catalog (the one published there does not have this \
-                 version yet)",
+                "yes{}, with this catalog; not yet recoverable from there alone",
                 format_timestamp(Some(held_at))
             ),
             (None, _) => "no (not every blob of this version is stored there)".to_string(),
@@ -167,8 +166,8 @@ mod tests {
             vec![
                 "Restorable from:",
                 "  /mnt/a: yes (1970-01-01 00:00:00 UTC), also from there alone",
-                "  /mnt/b: yes (1970-01-01 00:00:00 UTC), with this catalog (the one published \
-                 there does not have this version yet)",
+                "  /mnt/b: yes (1970-01-01 00:00:00 UTC), with this catalog; not yet \
+                 recoverable from there alone",
                 "  s3://bucket/c: no (not every blob of this version is stored there)",
             ]
         );

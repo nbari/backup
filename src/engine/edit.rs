@@ -10,19 +10,28 @@
 //! An edit with nothing to add or remove only reads, and takes no lock.
 
 use crate::{
-    db::sqlite::SqliteCatalog,
+    db::sqlite::{Idents, SqliteCatalog},
     engine::{
         create::{
             ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents,
             make_destination_directories,
         },
+        destination,
         lock::CatalogLock,
+        wkey,
     },
-    storage::Namespace,
+    storage::{DestinationKind, Namespace},
     utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+/// Asks for the recovery phrase of a backup.
+pub type AskPhrase = Box<dyn FnOnce() -> Result<Zeroizing<String>>>;
 
 pub struct EditBackupRequest {
     pub name: String,
@@ -35,6 +44,10 @@ pub struct EditBackupRequest {
     pub remove_directories: Vec<PathBuf>,
     pub remove_files: Vec<PathBuf>,
     pub remove_destinations: Vec<String>,
+    /// Asks for the recovery phrase when a destination is added whose marker
+    /// needs the catalog key and the key cache is not there. `None` where
+    /// nothing can be asked: the cache is needed then.
+    pub ask_phrase: Option<AskPhrase>,
 }
 
 pub struct EditBackupResult {
@@ -58,6 +71,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     // Resolved once: the lock and the catalog are in one directory, wherever the
     // working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
+    let ask_phrase = request.ask_phrase.take();
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
@@ -142,10 +156,17 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         .collect();
 
     if changes {
-        make_destination_directories(added, &original, &Namespace::of(&catalog.public_key()?))?;
+        let idents = enroll_added(
+            (&request.config_dir, &request.name),
+            ask_phrase,
+            &catalog,
+            &added,
+            &original,
+            &destinations,
+        )?;
         catalog.set_directories(&directories)?;
         catalog.set_files(&files)?;
-        catalog.set_destinations(&destinations)?;
+        catalog.set_destinations(&destinations, &idents)?;
     }
 
     Ok(EditBackupResult {
@@ -154,6 +175,44 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         destinations,
         unmatched_removals,
     })
+}
+
+/// Make and enroll the local destinations among `added` (see
+/// [`destination::enroll`]), which go with `original` into `destinations`:
+/// their identities.
+///
+/// Only a local destination that is added is enrolled, with the catalog key;
+/// for anything else no secret is needed. The key is had before anything is
+/// made: from the key cache, or from the phrase that `ask_phrase` asks for.
+fn enroll_added(
+    (config_dir, name): (&Path, &str),
+    ask_phrase: Option<AskPhrase>,
+    catalog: &SqliteCatalog,
+    added: &[&String],
+    original: &[String],
+    destinations: &[String],
+) -> Result<Idents> {
+    let local =
+        |target: &&String| DestinationKind::of_target(target) == DestinationKind::Filesystem;
+    if !added.iter().any(local) {
+        return Ok(Idents::new());
+    }
+    let keys = wkey::unlock(config_dir, name, || match ask_phrase {
+        Some(ask) => ask(),
+        None => Err(anyhow!(
+            "The key cache {} is missing, and the recovery phrase cannot be asked for here",
+            escaped_path(&wkey::wkey_path(config_dir, name))
+        )),
+    })?;
+    let namespace = Namespace::of(&catalog.public_key()?);
+    make_destination_directories(added.iter().copied(), original, &namespace)?;
+    let active: Vec<(String, [u8; 16])> = catalog
+        .destinations()?
+        .into_iter()
+        .filter(|kept| destinations.contains(&kept.target))
+        .filter_map(|kept| kept.ident.map(|ident| (kept.target, ident)))
+        .collect();
+    destination::enroll(added, &namespace, &keys.catalog_key, &active)
 }
 
 /// Resolve the paths to remove against what the backup holds (or is about to).
@@ -253,6 +312,7 @@ mod tests {
             remove_directories: rm_dirs.iter().map(PathBuf::from).collect(),
             remove_files: rm_files.iter().map(PathBuf::from).collect(),
             remove_destinations: Vec::new(),
+            ask_phrase: None,
         }
     }
 

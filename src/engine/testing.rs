@@ -89,6 +89,42 @@ pub(crate) fn make_namespace(
     Ok(directory)
 }
 
+/// Make the local destinations of the backup `name` the targets `targets`,
+/// as `backup edit` does: those that are added are made and enrolled (with
+/// the key cache), those that are left out are removed.
+///
+/// # Errors
+/// Returns an error if the edit fails.
+pub(crate) fn set_destinations(config_dir: &Path, name: &str, targets: &[&Path]) -> Result<()> {
+    let targets: Vec<String> = targets
+        .iter()
+        .map(|target| target.to_string_lossy().into_owned())
+        .collect();
+    let configured =
+        crate::db::sqlite::SqliteCatalog::open_to_read(&config_dir.join(format!("{name}.db")))?
+            .configured_destinations()?;
+    crate::engine::edit::edit(crate::engine::edit::EditBackupRequest {
+        name: name.to_string(),
+        config_dir: config_dir.to_path_buf(),
+        add_directories: Vec::new(),
+        add_files: Vec::new(),
+        add_destinations: targets
+            .iter()
+            .filter(|target| !configured.contains(target))
+            .cloned()
+            .collect(),
+        remove_directories: Vec::new(),
+        remove_files: Vec::new(),
+        remove_destinations: configured
+            .iter()
+            .filter(|target| !targets.contains(target))
+            .cloned()
+            .collect(),
+        ask_phrase: None,
+    })?;
+    Ok(())
+}
+
 /// The directory of the one backup whose namespace is in the destination
 /// directory `destination`: where its objects are. A test has one backup at a
 /// destination, and its namespace is made when the destination is added.

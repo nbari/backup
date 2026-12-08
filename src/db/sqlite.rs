@@ -39,6 +39,12 @@ use x25519_dalek::PublicKey;
 /// blobs, without the catalog that opens them.
 const CATALOG_FORMAT: i64 = 8;
 
+/// The highest generation a catalog allocates. A threshold one above it
+/// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
+/// credit, and is still a number SQLite keeps as an integer. A destination
+/// whose heads go past it is not one this catalog published to.
+pub const GENERATION_MAX: i64 = 1 << 62;
+
 /// What marks a database as a backup catalog, kept in `PRAGMA application_id`
 /// ("bckp"). The format number alone says nothing about whose database it is.
 const APPLICATION_ID: i64 = 0x6263_6B70;
@@ -66,6 +72,39 @@ pub struct Destination {
     pub id: i64,
     pub kind: DestinationKind,
     pub target: String,
+    /// The identity in the marker it was enrolled with; every local
+    /// destination has one.
+    pub ident: Option<[u8; 16]>,
+    /// What is on record of the heads there.
+    pub heads: KnownHeads,
+}
+
+/// What a catalog knows of the heads at a destination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KnownHeads {
+    /// The last generation whose catalog and head are confirmed there (0:
+    /// none): the credit of the destination.
+    pub acked_gen: i64,
+    /// The newest authenticated head known to be there, and the BLAKE3 of its
+    /// bytes: what the destination may never go below. A confirmation raises
+    /// it with the credit; a recovered catalog knows it of its source before
+    /// any credit.
+    pub floor: Option<(u64, [u8; 32])>,
+}
+
+/// The identities of destinations that are added, by target: those that
+/// enrollment gave them.
+pub type Idents = BTreeMap<String, [u8; 16]>;
+
+/// What a catalog knows of one generation that a destination may hold.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HeadEvidence {
+    /// The BLAKE3 of the head this catalog made for the destination, if it
+    /// made one.
+    pub ours: Option<[u8; 32]>,
+    /// The BLAKE3 of the sealed catalog of the generation, if this catalog
+    /// published it.
+    pub catalog: Option<[u8; 32]>,
 }
 
 /// What one destination holds of a version.
@@ -567,16 +606,18 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// Save backup destinations (filesystem paths and/or S3 targets).
+    /// Save backup destinations (filesystem paths and/or S3 targets), each
+    /// local one with the identity that enrollment gave it in `idents`.
     ///
     /// # Errors
-    /// Returns an error if any destination cannot be stored.
-    pub fn save_destinations(&self, destinations: &[String]) -> Result<()> {
+    /// Returns an error if any destination cannot be stored, or a local one
+    /// that is added has no identity.
+    pub fn save_destinations(&self, destinations: &[String], idents: &Idents) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
 
         for target in destinations {
-            add_destination(&tx, target)?;
+            add_destination(&tx, target, idents.get(target))?;
         }
 
         tx.commit()?;
@@ -590,27 +631,69 @@ impl SqliteCatalog {
     /// blobs it holds and the versions sealed there. One that is dropped takes
     /// that record with it: added again later, it starts as an empty destination.
     ///
+    /// A local destination that is added comes with the identity that
+    /// enrollment gave it in `idents`.
+    ///
     /// # Errors
-    /// Returns an error if the destinations cannot be stored.
-    pub fn set_destinations(&self, destinations: &[String]) -> Result<()> {
+    /// Returns an error if the destinations cannot be stored, or a local one
+    /// that is added has no identity.
+    pub fn set_destinations(&self, destinations: &[String], idents: &Idents) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
 
+        let mut changed = false;
         for destination in configured_destinations(&tx)? {
             if !destinations.contains(&destination.target) {
                 tx.execute(
                     "DELETE FROM Destinations WHERE dest_id = ?1",
                     params![destination.id],
                 )?;
+                changed = true;
             }
         }
         for target in destinations {
-            add_destination(&tx, target)?;
+            changed |= add_destination(&tx, target, idents.get(target))?;
+        }
+        // The next catalog says which destinations there are and what each
+        // holds: a destination given up is owed to the others like a copy
+        // that is lost.
+        if changed {
+            note_copies_changed(&tx)?;
         }
 
         tx.commit()?;
 
         Ok(())
+    }
+
+    /// What this catalog knows of generation `generation` at the destination
+    /// `dest_id`.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn head_evidence(&self, dest_id: i64, generation: u64) -> Result<HeadEvidence> {
+        let conn = self.pool.get()?;
+        let generation = i64::try_from(generation)?;
+        let ours: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT head_digest FROM PublicationHeads WHERE gen = ?1 AND dest_id = ?2",
+                params![generation, dest_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let catalog: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT catalog_digest FROM Publications
+                 WHERE gen = ?1 AND state IN ('pending', 'published')",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok(HeadEvidence {
+            ours: ours.map(digest_of).transpose()?,
+            catalog: catalog.map(digest_of).transpose()?,
+        })
     }
 
     /// Return the targets of the configured backup destinations.
@@ -953,7 +1036,8 @@ const DESTINATION_SCHEMA: &str = "
     -- are confirmed there (0: none): the credit a seal needs. `floor_gen` and
     -- `floor_head` are the newest authenticated head known to be there (the
     -- digest of its bytes), which the destination may never go below: a
-    -- recovered catalog knows the floor of its source before any credit.
+    -- confirmation raises both, and a recovered catalog knows the floor of
+    -- its source before any credit. Generations go up to GENERATION_MAX.
     CREATE TABLE Destinations (
         dest_id INTEGER PRIMARY KEY,
         kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3', 'detached')),
@@ -963,11 +1047,18 @@ const DESTINATION_SCHEMA: &str = "
         credential_ref TEXT,
         created_at INTEGER NOT NULL DEFAULT (unixepoch()),
         ident BLOB UNIQUE CHECK (length(ident) = 16),
-        acked_gen INTEGER NOT NULL DEFAULT 0 CHECK (acked_gen >= 0),
-        floor_gen INTEGER NOT NULL DEFAULT 0 CHECK (floor_gen >= 0),
+        acked_gen INTEGER NOT NULL DEFAULT 0
+            CHECK (acked_gen BETWEEN 0 AND 4611686018427387904),
+        floor_gen INTEGER NOT NULL DEFAULT 0
+            CHECK (floor_gen BETWEEN 0 AND 4611686018427387904),
         floor_head BLOB CHECK (length(floor_head) = 32),
 
-        CHECK ((floor_gen = 0) = (floor_head IS NULL))
+        CHECK ((floor_gen = 0) = (floor_head IS NULL)),
+        -- Credit is had only where a head was confirmed: never above the floor.
+        CHECK (acked_gen <= floor_gen),
+        CHECK (floor_gen = 0 OR ident IS NOT NULL),
+        -- Only a bucket, which is not enrolled yet, is without one.
+        CHECK (kind = 's3' OR ident IS NOT NULL)
     ) STRICT;
 
     -- The generations of the catalog, in one row. `catalog_gen` is the
@@ -977,9 +1068,12 @@ const DESTINATION_SCHEMA: &str = "
     -- `copies_changed_gen` since a copy was recorded written or lost.
     CREATE TABLE Generations (
         one INTEGER PRIMARY KEY CHECK (one = 1),
-        catalog_gen INTEGER NOT NULL DEFAULT 0 CHECK (catalog_gen >= 0),
-        rekey_gen INTEGER NOT NULL DEFAULT 0 CHECK (rekey_gen >= 0),
-        copies_changed_gen INTEGER NOT NULL DEFAULT 0 CHECK (copies_changed_gen >= 0)
+        catalog_gen INTEGER NOT NULL DEFAULT 0
+            CHECK (catalog_gen BETWEEN 0 AND 4611686018427387904),
+        rekey_gen INTEGER NOT NULL DEFAULT 0
+            CHECK (rekey_gen BETWEEN 0 AND 4611686018427387905),
+        copies_changed_gen INTEGER NOT NULL DEFAULT 0
+            CHECK (copies_changed_gen BETWEEN 0 AND 4611686018427387905)
     ) STRICT;
     INSERT INTO Generations (one) VALUES (1);
 
@@ -1028,7 +1122,7 @@ const DESTINATION_SCHEMA: &str = "
     -- is no longer configured; 'abandoned' when its object was lost before
     -- that (its generation is never used again).
     CREATE TABLE Publications (
-        gen INTEGER PRIMARY KEY CHECK (gen >= 1),
+        gen INTEGER PRIMARY KEY CHECK (gen BETWEEN 1 AND 4611686018427387904),
         catalog_len INTEGER NOT NULL CHECK (catalog_len > 0),
         catalog_digest BLOB NOT NULL CHECK (length(catalog_digest) = 32),
         latest_version INTEGER NOT NULL CHECK (latest_version >= 1),
@@ -1174,7 +1268,8 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             version_id INTEGER PRIMARY KEY,
             timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
             completed_at INTEGER,
-            needs_gen INTEGER NOT NULL CHECK (needs_gen >= 1)
+            needs_gen INTEGER NOT NULL
+                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905)
         ) STRICT;
 
         CREATE TABLE config_directories (
@@ -1520,38 +1615,104 @@ fn configured_files(conn: &Connection) -> Result<Vec<PathBuf>> {
     Ok(files.into_iter().map(path_from_bytes).collect())
 }
 
+/// A row of `Destinations`, as it is read.
+struct DestinationRow {
+    id: i64,
+    kind: String,
+    target: String,
+    ident: Option<Vec<u8>>,
+    acked_gen: i64,
+    floor_gen: i64,
+    floor_head: Option<Vec<u8>>,
+}
+
 fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
-    let rows: Vec<(i64, String, String)> = conn
-        .prepare("SELECT dest_id, kind, target FROM Destinations ORDER BY dest_id")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+    let rows: Vec<DestinationRow> = conn
+        .prepare(
+            "SELECT dest_id, kind, target, ident, acked_gen, floor_gen, floor_head
+             FROM Destinations
+             ORDER BY dest_id",
+        )?
+        .query_map([], |row| {
+            Ok(DestinationRow {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                target: row.get(2)?,
+                ident: row.get(3)?,
+                acked_gen: row.get(4)?,
+                floor_gen: row.get(5)?,
+                floor_head: row.get(6)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?;
 
     rows.into_iter()
-        .map(|(id, kind, target)| {
+        .map(|row| {
+            let ident = row
+                .ident
+                .map(|ident| {
+                    <[u8; 16]>::try_from(ident.as_slice())
+                        .map_err(|_| anyhow!("A destination identity in the catalog is damaged"))
+                })
+                .transpose()?;
             Ok(Destination {
-                id,
-                kind: DestinationKind::from_tag(&kind)
-                    .ok_or_else(|| anyhow!("Unknown destination kind in the catalog: {kind}"))?,
-                target,
+                id: row.id,
+                kind: DestinationKind::from_tag(&row.kind).ok_or_else(|| {
+                    anyhow!("Unknown destination kind in the catalog: {}", row.kind)
+                })?,
+                target: row.target,
+                ident,
+                heads: KnownHeads {
+                    acked_gen: row.acked_gen,
+                    floor: match (row.floor_gen, row.floor_head) {
+                        (0, None) => None,
+                        (generation, Some(head)) => {
+                            Some((u64::try_from(generation)?, digest_of(head)?))
+                        }
+                        (_, None) => {
+                            return Err(anyhow!("A destination floor in the catalog is damaged"));
+                        }
+                    },
+                },
             })
         })
         .collect()
 }
 
-/// Add a destination, unless one with this target is configured already.
+/// A BLAKE3 digest as the catalog keeps it.
+fn digest_of(bytes: Vec<u8>) -> Result<[u8; 32]> {
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("A digest in the catalog is damaged"))
+}
+
+/// Add a destination, unless one with this target is configured already: a
+/// local one with the identity that enrollment gave it. Whether it was added.
 ///
 /// A new destination holds nothing, which is all that a version without files
-/// needs: those versions are sealed there at once.
-fn add_destination(conn: &Connection, target: &str) -> Result<()> {
-    let added = conn.execute(
-        "INSERT OR IGNORE INTO Destinations (kind, target) VALUES (?1, ?2)",
-        params![DestinationKind::of_target(target).tag(), target],
+/// needs: those versions are held there at once.
+fn add_destination(conn: &Connection, target: &str, ident: Option<&[u8; 16]>) -> Result<bool> {
+    let kind = DestinationKind::of_target(target);
+    let configured: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM Destinations WHERE target = ?1)",
+        params![target],
+        |row| row.get(0),
     )?;
-    if added == 1 {
-        hold_versions(conn, Some(conn.last_insert_rowid()))?;
+    if configured {
+        return Ok(false);
     }
+    if kind == DestinationKind::Filesystem && ident.is_none() {
+        return Err(anyhow!(
+            "Cannot add the destination {target}: it was not enrolled (it has no marker)"
+        ));
+    }
+    let added = conn.execute(
+        "INSERT INTO Destinations (kind, target, ident) VALUES (?1, ?2, ?3)",
+        params![kind.tag(), target, ident.map(<[u8; 16]>::as_slice)],
+    )?;
+    hold_versions(conn, Some(conn.last_insert_rowid()))?;
 
-    Ok(())
+    Ok(added == 1)
 }
 
 /// For every content id (only those that a version has, with `in_versions`),
@@ -1632,12 +1793,15 @@ fn stored_len(digest: &BlobDigest) -> Result<i64> {
 /// Give a content a new key. No copy made under the recorded key is opened by
 /// the new one, so a key that a recorded copy still needs is not replaced: at
 /// any destination, one that cannot be reached now included. Nor is one that
-/// a write still intended may have left a blob of somewhere.
+/// a write still intended may have left a blob of somewhere: a write of any
+/// blob but the one sealed under the new key, which is that key's.
 ///
 /// Every catalog published so far holds the old key, so from now on a catalog
 /// is owed to every destination (`rekey_gen`), and no version is sealed
 /// anywhere until one is published there.
 fn replace_key(conn: &Connection, file_id: i64, hash: &str, sealed: &SealedKey<'_>) -> Result<()> {
+    // An intended write of the blob that is sealed now is one of this key:
+    // it stays, and refers to it from now on.
     let (held, intended): (bool, bool) = conn.query_row(
         "SELECT EXISTS (
                     SELECT 1
@@ -1648,8 +1812,13 @@ fn replace_key(conn: &Connection, file_id: i64, hash: &str, sealed: &SealedKey<'
                     SELECT 1
                     FROM WriteIntents
                     WHERE file_id = ?1 AND state = 'intended'
+                      AND NOT (blob_len = ?2 AND blob_hash = ?3)
                 )",
-        params![file_id],
+        params![
+            file_id,
+            stored_len(&sealed.digest)?,
+            sealed.digest.hash.as_slice()
+        ],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if held {
@@ -1796,9 +1965,9 @@ fn hold_versions(conn: &Connection, dest_id: Option<i64>) -> Result<()> {
 /// restored from there.
 ///
 /// The versions are those of the content's file names, which are read once
-/// (rather than once for each seal). Content that no version has takes no seal
-/// off, and where nothing is sealed nothing is read: a destination that lost
-/// every blob is unsealed by the first few of them.
+/// (rather than once for each version). Content that no version has takes
+/// nothing off, and where nothing is held nothing is read: a destination that
+/// lost every blob holds nothing after the first few of them.
 fn release_versions_with(conn: &Connection, file_id: i64, dest_id: i64) -> Result<()> {
     let held: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM HeldVersions WHERE dest_id = ?1)",
@@ -2096,6 +2265,20 @@ mod tests {
         PublicKey::from(&StaticSecret::from([7u8; 32]))
     }
 
+    /// An identity for each local destination among `targets`, as enrollment
+    /// gives them: one of its own for each target.
+    fn idents_of(targets: &[String]) -> Idents {
+        targets
+            .iter()
+            .filter(|target| DestinationKind::of_target(target) == DestinationKind::Filesystem)
+            .map(|target| {
+                let hash = blake3::hash(target.as_bytes());
+                let ident = hash.as_bytes().first_chunk::<16>().copied();
+                (target.clone(), ident.unwrap_or_default())
+            })
+            .collect()
+    }
+
     fn catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
         let dir = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
@@ -2160,8 +2343,14 @@ mod tests {
 
     /// A catalog with two destinations, and their ids.
     fn catalog_with_destinations() -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
+        catalog_with(&["/mnt/a", "s3://bucket/b"])
+    }
+
+    /// A catalog with these two destinations, enrolled where they are local.
+    fn catalog_with(targets: &[&str; 2]) -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
         let (dir, catalog) = catalog()?;
-        catalog.save_destinations(&["/mnt/a".to_string(), "s3://bucket/b".to_string()])?;
+        let targets = targets.map(str::to_string);
+        catalog.save_destinations(&targets, &idents_of(&targets))?;
         let ids: Vec<i64> = catalog
             .destinations()?
             .iter()
@@ -2260,26 +2449,30 @@ mod tests {
                     id: a,
                     kind: DestinationKind::Filesystem,
                     target: "/mnt/a".to_string(),
+                    ident: idents_of(&["/mnt/a".to_string()]).get("/mnt/a").copied(),
+                    heads: KnownHeads::default(),
                 },
                 Destination {
                     id: b,
                     kind: DestinationKind::S3,
                     target: "s3://bucket/b".to_string(),
+                    ident: None,
+                    heads: KnownHeads::default(),
                 },
             ]
         );
         // Saving one again changes nothing.
-        catalog.save_destinations(&["/mnt/a".to_string()])?;
+        catalog.save_destinations(&["/mnt/a".to_string()], &idents_of(&["/mnt/a".to_string()]))?;
         assert_eq!(catalog.destinations()?.len(), 2);
 
         Ok(())
     }
 
-    /// A version is sealed at a destination once all its blobs are there, and
-    /// not before; blobs that arrive later seal the earlier versions they
-    /// complete.
+    /// A version is held at a destination once all its blobs are there, and
+    /// not before; blobs that arrive later complete the earlier versions they
+    /// are missing from.
     #[test]
-    fn a_version_is_sealed_where_all_its_blobs_are() -> Result<()> {
+    fn a_version_is_held_where_all_its_blobs_are() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
         let files: &[(&[u8], &str)] = &[(b"/b/x", "h1"), (b"/b/y", "h2")];
 
@@ -2403,10 +2596,10 @@ mod tests {
         Ok(())
     }
 
-    /// Verification marks copies, and a lost one takes the seal off exactly the
-    /// versions that have the content, at the destination that lost it.
+    /// Verification marks copies, and a lost one takes exactly the versions
+    /// that have the content off what the destination that lost it holds.
     #[test]
-    fn copy_states_move_the_seals() -> Result<()> {
+    fn copy_states_move_what_is_held() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
         let everywhere = [("h1", a), ("h1", b), ("h2", a), ("h2", b)];
         let v1 = scan_storing(&catalog, &[(b"/b/x", "h1")], &everywhere[..2])?;
@@ -2467,8 +2660,11 @@ mod tests {
         let empty = scan(&catalog, &[])?;
         let with_a_file = scan(&catalog, &[(b"/b/x", "h1")])?;
 
-        catalog.save_destinations(&["/mnt/a".to_string()])?;
-        catalog.set_destinations(&["/mnt/a".to_string(), "/mnt/b".to_string()])?;
+        catalog.save_destinations(&["/mnt/a".to_string()], &idents_of(&["/mnt/a".to_string()]))?;
+        catalog.set_destinations(
+            &["/mnt/a".to_string(), "/mnt/b".to_string()],
+            &idents_of(&["/mnt/a".to_string(), "/mnt/b".to_string()]),
+        )?;
 
         assert_eq!(held(&catalog, empty)?, vec![true, true]);
         assert_eq!(held(&catalog, with_a_file)?, vec![false, false]);
@@ -2629,7 +2825,10 @@ mod tests {
         let (mut held, mut left_open) = (0, 0);
 
         let (_dir, catalog) = catalog()?;
-        catalog.save_destinations(&["/a".to_string(), "/b".to_string(), "/c".to_string()])?;
+        catalog.save_destinations(
+            &["/a".to_string(), "/b".to_string(), "/c".to_string()],
+            &idents_of(&["/a".to_string(), "/b".to_string(), "/c".to_string()]),
+        )?;
         let destinations = catalog.destinations()?;
         let mut conn = catalog.pool.get()?;
 
@@ -2691,7 +2890,10 @@ mod tests {
         let (mut taken, mut kept) = (0, 0);
 
         let (_dir, catalog) = catalog()?;
-        catalog.save_destinations(&["/a".to_string(), "/b".to_string()])?;
+        catalog.save_destinations(
+            &["/a".to_string(), "/b".to_string()],
+            &idents_of(&["/a".to_string(), "/b".to_string()]),
+        )?;
         let destinations = catalog.destinations()?;
         let mut conn = catalog.pool.get()?;
 
@@ -2731,7 +2933,8 @@ mod tests {
     }
 
     /// Credit a destination with generation `generation`, as the
-    /// acknowledgement of a publication there does.
+    /// confirmation of a publication there does: with its head as the floor.
+    /// Credit for a destination that is not enrolled is refused.
     fn credit(catalog: &SqliteCatalog, dest_id: i64, generation: i64) -> Result<()> {
         let conn = catalog.pool.get()?;
         conn.execute(
@@ -2739,7 +2942,9 @@ mod tests {
             params![generation],
         )?;
         conn.execute(
-            "UPDATE Destinations SET acked_gen = ?1 WHERE dest_id = ?2",
+            "UPDATE Destinations
+             SET floor_gen = ?1, floor_head = randomblob(32), acked_gen = ?1
+             WHERE dest_id = ?2",
             params![generation, dest_id],
         )?;
         Ok(())
@@ -2759,7 +2964,7 @@ mod tests {
     /// published before the version was made does not.
     #[test]
     fn a_version_is_sealed_with_the_credit_of_a_catalog_that_has_it() -> Result<()> {
-        let (_dir, catalog, a, b) = catalog_with_destinations()?;
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
 
         let v1 = scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a)])?;
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
@@ -2783,7 +2988,8 @@ mod tests {
     }
 
     /// A version without files is held at every destination, also one added
-    /// later, and is sealed nowhere without credit.
+    /// later, and is sealed nowhere without credit. A bucket, which is not
+    /// enrolled, cannot have credit.
     #[test]
     fn a_version_without_files_is_sealed_with_credit_only() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
@@ -2792,16 +2998,125 @@ mod tests {
         assert_eq!(held(&catalog, v1)?, vec![true, true]);
         assert_eq!(sealed(&catalog, v1)?, vec![false, false]);
         credit(&catalog, a, 1)?;
-        credit(&catalog, b, 1)?;
+        assert!(credit(&catalog, b, 1).is_err());
+        assert_eq!(sealed(&catalog, v1)?, vec![true, false]);
+
+        catalog.set_destinations(
+            &[
+                "/mnt/a".to_string(),
+                "s3://bucket/b".to_string(),
+                "/mnt/c".to_string(),
+            ],
+            &idents_of(&[
+                "/mnt/a".to_string(),
+                "s3://bucket/b".to_string(),
+                "/mnt/c".to_string(),
+            ]),
+        )?;
+        assert_eq!(held(&catalog, v1)?, vec![true, true, true]);
+        assert_eq!(sealed(&catalog, v1)?, vec![true, false, false]);
+
+        Ok(())
+    }
+
+    /// A write intended of the blob that is sealed now is a write under the
+    /// new key: it does not keep the old one, and it keeps the new one from
+    /// then on.
+    #[test]
+    fn an_intended_write_of_the_new_blob_goes_with_the_new_key() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let first = sealed_key(&[1], &[2; 32]);
+        let second = sealed_key(&[9], &[3; 32]);
+        let third = sealed_key(&[7], &[4; 32]);
+        let key = |catalog: &SqliteCatalog| catalog.wrapped_content_key("h");
+
+        catalog.record_sealed_copy("h", &first, a)?;
+        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
+        // A write of the blob sealed under the second key is intended at b.
+        catalog.pool.get()?.execute(
+            "INSERT INTO WriteIntents (file_id, dest_id, blob_len, blob_hash, state)
+             SELECT file_id, ?1, ?2, ?3, 'intended' FROM Files WHERE hash = 'h'",
+            params![
+                b,
+                stored_len(&second.digest)?,
+                second.digest.hash.as_slice()
+            ],
+        )?;
+
+        catalog.record_sealed_copy("h", &second, a)?;
+        let recorded = key(&catalog)?;
+        assert_eq!(recorded, Some((vec![9], [3; 32])));
+
+        // The copy at a is lost again: the intended write still needs the key.
+        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
+        let Err(err) = catalog.record_sealed_copy("h", &third, a) else {
+            return Err(anyhow!("replaced a key that an intended write needs"));
+        };
+        assert!(err.to_string().contains("may have left it"), "{err:#}");
+        assert_eq!(key(&catalog)?, recorded);
+
+        Ok(())
+    }
+
+    /// A destination given up is owed to the others, like a copy that is lost:
+    /// the next catalog says it is gone. An edit that changes nothing owes
+    /// nothing.
+    #[test]
+    fn a_destination_given_up_is_owed_to_the_others() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a), ("h", b)])?;
+        credit(&catalog, a, 2)?;
+        credit(&catalog, b, 2)?;
+        assert_eq!(generations(&catalog)?, (2, 0, 1));
+
+        let both = ["/mnt/a".to_string(), "/mnt/b".to_string()];
+        catalog.set_destinations(&both, &Idents::new())?;
+        assert_eq!(generations(&catalog)?, (2, 0, 1));
+
+        let kept = ["/mnt/b".to_string()];
+        catalog.set_destinations(&kept, &Idents::new())?;
+        assert_eq!(generations(&catalog)?, (2, 0, 3));
+
+        Ok(())
+    }
+
+    /// At the last generation a catalog allocates, a loss is still recorded,
+    /// and takes the seal off at once: what it owes is one above every
+    /// generation, which no credit reaches. A higher one is not taken.
+    #[test]
+    fn a_loss_is_recorded_at_the_last_generation() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let v1 = scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a), ("h", b)])?;
+        credit(&catalog, a, GENERATION_MAX)?;
+        credit(&catalog, b, GENERATION_MAX)?;
         assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
 
-        catalog.set_destinations(&[
-            "/mnt/a".to_string(),
-            "s3://bucket/b".to_string(),
-            "/mnt/c".to_string(),
-        ])?;
-        assert_eq!(held(&catalog, v1)?, vec![true, true, true]);
-        assert_eq!(sealed(&catalog, v1)?, vec![true, true, false]);
+        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
+        assert_eq!(held(&catalog, v1)?, vec![false, true]);
+        assert_eq!(sealed(&catalog, v1)?, vec![false, true]);
+        assert_eq!(
+            generations(&catalog)?,
+            (GENERATION_MAX, 0, GENERATION_MAX + 1)
+        );
+
+        // A version made now needs a generation no destination can have.
+        let v2 = scan(&catalog, &[(b"/b/x", "h")])?;
+        assert_eq!(held(&catalog, v2)?, vec![false, true]);
+        assert_eq!(sealed(&catalog, v2)?, vec![false, false]);
+
+        // Nothing goes past the last generation.
+        let conn = catalog.pool.get()?;
+        assert!(
+            conn.execute("UPDATE Generations SET catalog_gen = catalog_gen + 1", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE Destinations SET floor_gen = floor_gen + 1 WHERE dest_id = ?1",
+                params![b],
+            )
+            .is_err()
+        );
 
         Ok(())
     }
@@ -2813,7 +3128,10 @@ mod tests {
     #[test]
     fn a_loss_or_a_new_key_takes_seals_off_at_once() -> Result<()> {
         let (_dir, catalog) = catalog()?;
-        catalog.save_destinations(&["/mnt/a".to_string(), "/mnt/c".to_string()])?;
+        catalog.save_destinations(
+            &["/mnt/a".to_string(), "/mnt/c".to_string()],
+            &idents_of(&["/mnt/a".to_string(), "/mnt/c".to_string()]),
+        )?;
         let ids: Vec<i64> = catalog.destinations()?.iter().map(|d| d.id).collect();
         let [a, c] = ids.as_slice() else {
             return Err(anyhow!("expected two destinations"));
@@ -2909,7 +3227,7 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM WriteIntents", [], |row| row.get(0))?)
         };
         assert_eq!(intents(&catalog)?, 1);
-        catalog.set_destinations(&["/mnt/a".to_string()])?;
+        catalog.set_destinations(&["/mnt/a".to_string()], &idents_of(&["/mnt/a".to_string()]))?;
         assert_eq!(intents(&catalog)?, 0);
 
         Ok(())
@@ -2955,11 +3273,14 @@ mod tests {
         let v1 = scan_storing(&catalog, &[(b"/b/x", "h1")], &[("h1", a), ("h1", b)])?;
         assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
-        catalog.set_destinations(&["/mnt/a".to_string()])?;
+        catalog.set_destinations(&["/mnt/a".to_string()], &idents_of(&["/mnt/a".to_string()]))?;
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
         assert_eq!(held(&catalog, v1)?, vec![true]);
 
-        catalog.set_destinations(&["/mnt/a".to_string(), "s3://bucket/b".to_string()])?;
+        catalog.set_destinations(
+            &["/mnt/a".to_string(), "s3://bucket/b".to_string()],
+            &idents_of(&["/mnt/a".to_string(), "s3://bucket/b".to_string()]),
+        )?;
         assert_eq!(holders(&catalog, "h1")?, vec![a]);
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
         assert_eq!(

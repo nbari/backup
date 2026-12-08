@@ -147,8 +147,8 @@ version is then sealed there). `run` prints this for each destination, and
 
 ```text
 Stored 2 object(s).
-  /mnt/disk-a: 2 stored, holds version 3 in full, not yet a catalog that has it
-  /mnt/disk-b: 0 stored, holds version 3 in full, not yet a catalog that has it
+  /mnt/disk-a: 2 stored, holds version 3 in full, not yet recoverable from here alone
+  /mnt/disk-b: 0 stored, holds version 3 in full, not yet recoverable from here alone
 ```
 
 A run fills a destination with what is backed up *now*. Files that only earlier
@@ -163,20 +163,29 @@ A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
 `run` is started from. `new` and `edit` make the directory when the destination
 is added, with the backup's own directory in it (see below); a run never does.
-A run that finds either missing takes it for a disk that is not mounted (an
-unmounted disk leaves its empty mount point): it writes nothing there, reports
-the destination as failed and exits with status 1, and `verify` leaves what it
-holds on record. For a new disk in its place, remove the destination and add it
-again (`backup edit mybackup --rm-to <path>`, then `-t <path>`): the record of
-what the old disk held is forgotten, and the next run fills the new one. A
+They also write a small marker there that names the destination, signed with a
+key of the backup: `edit` takes it from the key cache, or asks for the recovery
+phrase when the cache is not there (and fails where it cannot ask). A disk that
+holds the marker of a destination of the backup (a copy of one) is not added as
+another destination; a disk that was a destination before and is added again
+keeps its marker.
+
+A run, and `verify --repair`, checks each destination before it uses it: its
+directory and the backup's directory in it are there, and the marker is the
+one on record. A run that finds either directory missing takes it for a disk
+that is not mounted (an unmounted disk leaves its empty mount point); one that
+finds no marker, or another one, takes it for another disk (or two disks
+swapped). Either way it writes nothing there, reports the destination as
+failed and exits with status 1, and `verify` leaves what it holds on record.
+For a new disk in its place, remove the destination and add it again (`backup
+edit mybackup --rm-to <path>`, then `-t <path>`): the record of what the old
+disk held is forgotten, and the next run fills the new one. A
 destination that is the directory of another one (a link to it), lies inside it
 or holds it is refused, like one whose path goes through a link to what is not
 there or goes up (`..`) below what is not there. The names of the directories
 made for a destination are put on disk; nothing is made in a directory that can
 be written to and not read (mode `0300`).
-The record of what a destination holds is about
-that path: `backup` does not notice when another disk with the backup on it is
-mounted there. Run `backup verify` after a destination was away.
+Run `backup verify` after a destination was away.
 
 Each backup keeps its objects in a directory of its own at a destination, named
 after its public key (`b` and 32 hex digits), so several backups can share one

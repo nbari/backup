@@ -315,12 +315,33 @@ contract tests (`storage::contract`).
   made relative to the directory that was looked at, held open from the first
   look and checked by device and number against where its path led, never
   through a link, so a path changed meanwhile does not lead it elsewhere.
-  Known limits until the marker: two mounts of one directory with missing
-  destinations below each are told apart by path only, and a stray entry made
-  in a destination's `heads/` by such a layout makes the discovery of its tip
-  fail, naming the entry (nothing is lost; the entry is removed by hand). A
-  run has to tell a destination by its marker before it trusts what is
-  recorded of it (part 2 of #35).
+  A stray entry in a destination's `heads/` makes the discovery of its tip
+  fail, naming the entry (nothing is lost; the entry is removed by hand).
+- **Enrollment** (`new`, and `edit` for a local destination that is added)
+  gives a destination its identity: the marker `destination`, 16 random bytes
+  tagged with the catalog key (so `edit` needs the key cache, or asks for the
+  phrase, to add one). A marker that is there and is this backup's is
+  adopted with its identity, after it is created again with the same bytes (a
+  disk added again, or an enrollment stopped before the catalog recorded it);
+  one of another backup, one whose identity is that of a destination that
+  stays configured or of another one added with it (a copy of a disk), and a
+  namespace with heads or catalogs but no marker are refused. The catalog
+  records the identity (`Destinations.ident`, unique; a local destination
+  cannot be recorded without one).
+- **Admission** (`run`, `verify --repair`) comes before anything that is
+  recorded of a destination is trusted or anything is written there: the
+  destination's directory and the namespace are opened and held for the whole
+  command (`Store::pinned`), the marker is read whole (57 bytes), its tag
+  checked and its identity compared with the one on record (another disk, or
+  two disks swapped, is refused), and the highest head is fenced against what
+  the catalog knows: never below the floor (`floor_gen`, `floor_head`), at the
+  floor the same bytes, above it a head this catalog made or one of a catalog
+  it published, and never past `GENERATION_MAX` (2^62, the last generation a
+  catalog allocates; a threshold one above it is never reached by credit).
+  Credit is never above the floor (`acked_gen <= floor_gen`, a check), and a
+  floor needs an identity. A destination that is refused is reported and not
+  looked at further: a run supplies the others and fails, a repair leaves its
+  copies and their keys on record and fails.
 - `highest` gives the highest generation among the heads or the catalogs, by
   number, and fails when a name there is not a generation (a canonical positive
   decimal up to `i64::MAX`) or a part cannot be listed.

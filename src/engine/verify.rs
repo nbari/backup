@@ -29,12 +29,18 @@
 //! A repair records what it finds and does as it goes, so that a repair that is
 //! stopped half way leaves the catalog right about what it got to: a recorded
 //! copy that is gone stops counting before anything is tried about it (which
-//! takes the destination's seal off the versions that need it), and each copy
-//! that is written counts from then on, before the next one is written. At its
-//! end a repair marks the copies it found in place as verified and seals the
-//! versions that each destination now holds in full; a repair that was stopped
-//! leaves that to the next one. A destination gets new seals only from a repair
-//! that got an answer there for every blob.
+//! takes the versions that need it off what the destination holds, and their
+//! seals there), and each copy that is written counts from then on, before the
+//! next one is written. At its end a repair marks the copies it found in place
+//! as verified and records the versions that each destination now holds in
+//! full; a repair that was stopped leaves that to the next one. A destination
+//! comes to hold more versions only by a repair that got an answer there for
+//! every blob.
+//!
+//! A repair admits each destination first (its disk mounted, its marker the
+//! one on record, its heads not behind what the catalog knows): one that is
+//! refused is not looked at or written to, its copies stay on record with
+//! their keys, and the repair fails.
 //!
 //! A recorded copy that cannot be looked at or read now (a permission, an I/O
 //! error) is not known to be gone: its record stays, the blob is not sealed
@@ -61,6 +67,7 @@
 use crate::{
     db::sqlite::{CopyState, SealedKey, SqliteCatalog},
     engine::{
+        destination,
         lock::CatalogLock,
         run::{NamingKey, is_plain_source_file, scan_worker_count},
         seal::{Sealed, Sealing, Source},
@@ -71,7 +78,7 @@ use crate::{
         spool::{Scratch, Spooled},
         store_blob,
     },
-    utils::hash::BlobDigest,
+    utils::{hash::BlobDigest, tag::CatalogKey},
 };
 use anyhow::{Result, anyhow};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -210,6 +217,14 @@ pub async fn verify_to(
     };
 
     let stores = usable_stores(&catalog, lock.as_ref())?;
+    // A repair admits each destination before it trusts what is on record of
+    // it, let alone writes there; one that is refused is not looked at, its
+    // copies stay on record as they are, and the repair fails.
+    let (stores, refused) = match (repair, keys.as_ref()) {
+        (false, _) => (stores, Vec::new()),
+        (true, Some(keys)) => admit_stores(&catalog, stores, &keys.catalog_key).await?,
+        (true, None) => return Err(anyhow!("A repair needs the keys of the backup")),
+    };
 
     let public_key = catalog.public_key()?;
     // A repair keeps the blobs it passes on in the temporary directory while
@@ -246,7 +261,8 @@ pub async fn verify_to(
     // Every check that was started is waited for, also after one has failed: a
     // check that is dropped half way leaves its last write to finish on its own,
     // after the lock is gone. Once one has failed, no further check is started.
-    let mut report = VerifyReport::of(stores.len(), contents.len());
+    let mut report = VerifyReport::of(stores.len() + refused.len(), contents.len());
+    report.troubles.extend(refused);
     let mut verified = Vec::new();
     let mut unresolved = HashSet::new();
     let mut failure = None;
@@ -268,10 +284,10 @@ pub async fn verify_to(
                     sources: source_by_id.get(id).map_or(&[][..], Vec::as_slice),
                 },
                 &stores,
-                repair.then_some(Repair {
+                keys.as_ref().filter(|_| repair).map(|keys| Repair {
                     catalog: &catalog,
                     public_key,
-                    naming_key: keys.as_ref().map(|keys| &keys.naming_key),
+                    naming_key: &keys.naming_key,
                     scratch: &scratch,
                 }),
             ));
@@ -376,6 +392,34 @@ fn usable_stores(catalog: &SqliteCatalog, lock: Option<&Arc<CatalogLock>>) -> Re
     Ok(stores)
 }
 
+/// The stores of the destinations that are admitted (see
+/// [`destination::admit`]), each held to the namespace that was admitted, and
+/// why each of the others was refused.
+///
+/// # Errors
+/// Returns an error if the destinations cannot be read from the catalog.
+async fn admit_stores(
+    catalog: &SqliteCatalog,
+    stores: Vec<Dest>,
+    key: &CatalogKey,
+) -> Result<(Vec<Dest>, Vec<String>)> {
+    let destinations = catalog.destinations()?;
+    let (mut admitted, mut refused) = (Vec::new(), Vec::new());
+    for dest in stores {
+        let Some(destination) = destinations.iter().find(|known| known.id == dest.id) else {
+            continue;
+        };
+        match destination::admit(catalog, destination, &dest.store, key).await {
+            Ok(admission) => admitted.push(Dest {
+                store: admission.store,
+                ..dest
+            }),
+            Err(err) => refused.push(format!("{err:#}; nothing there was checked or repaired")),
+        }
+    }
+    Ok((admitted, refused))
+}
+
 /// A destination that can be checked.
 struct Dest {
     id: i64,
@@ -405,7 +449,7 @@ struct Content<'a> {
 struct Repair<'a> {
     catalog: &'a SqliteCatalog,
     public_key: PublicKey,
-    naming_key: Option<&'a NamingKey>,
+    naming_key: &'a NamingKey,
     /// Where a blob that is passed on is kept meanwhile.
     scratch: &'a Scratch,
 }
@@ -942,20 +986,17 @@ fn latest_source_paths(catalog: &SqliteCatalog) -> Result<HashMap<String, Vec<Pa
 /// as the file is read. Nothing is recorded: the caller stores the blob and
 /// then records the key and the digest together with the copies it made.
 ///
-/// Returns `Ok(None)` when there is no naming key, no source path, or none of
-/// the candidate paths still reads back with matching content — i.e. the blob
-/// is genuinely unrecoverable.
+/// Returns `Ok(None)` when there is no source path, or none of the candidate
+/// paths still reads back with matching content — i.e. the blob is genuinely
+/// unrecoverable.
 async fn seal_from_source(
     repair: Repair<'_>,
     id: &str,
     sources: &[PathBuf],
 ) -> Result<Option<Sealed>> {
-    let Some(naming_key) = repair.naming_key else {
-        return Ok(None);
-    };
     let sealing = Sealing {
         public_key: repair.public_key,
-        naming_key: naming_key.clone(),
+        naming_key: repair.naming_key.clone(),
         scratch: repair.scratch.clone(),
     };
 
@@ -1194,7 +1235,7 @@ mod tests {
         // A check records nothing.
         assert_eq!(fx.copies(&id)?, vec![uploaded.clone(), uploaded]);
 
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), None).await?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.damaged), (1, 1));
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
         assert_eq!(fx.store(0)?.get(&id).await?, whole);
@@ -1225,7 +1266,15 @@ mod tests {
         assert_eq!(fx.copies(&id)?, vec![uploaded.clone(), uploaded]);
         assert_ne!(fx.store(0)?.get(&id).await?, whole);
 
-        let report = verify_to(&fx.cfg, "t", Some(fx.lock()?), None, Depth::Bytes, None).await?;
+        let report = verify_to(
+            &fx.cfg,
+            "t",
+            Some(fx.lock()?),
+            Some(fx.keys.clone()),
+            Depth::Bytes,
+            None,
+        )
+        .await?;
         assert_eq!((report.missing, report.damaged), (1, 1));
         assert_eq!(report.repaired_by_copy, 1);
         assert_eq!(fx.store(0)?.get(&id).await?, whole);
@@ -1583,7 +1632,11 @@ mod tests {
         assert_eq!((report.content_ids, report.missing), (1, 0));
 
         // The same check is all a repair does here, and it has to write.
-        assert!(verify(&fx.cfg, "t", Some(fx.lock()?), None).await.is_err());
+        assert!(
+            verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone()))
+                .await
+                .is_err()
+        );
         drop(unwritable);
         Ok(())
     }
@@ -1696,13 +1749,13 @@ mod tests {
     }
 
     /// The disk of a destination is away, and another disk is where it was,
-    /// with an empty directory of the backup that cannot be written to; the
-    /// other destination lost the blob. A repair
-    /// seals the blob again, under a new key, and can store it at the other
-    /// destination only. When the disk is back, the blob on it is not what the
-    /// catalog has a key for: it must not count as stored.
+    /// with an empty directory of the backup; the other destination lost the
+    /// blob. A repair does not take that disk for the destination on record:
+    /// nothing there is looked at or written, its copy stays on record and keeps
+    /// its key, and the blob is not sealed again under a new one. When the disk
+    /// is back, the blob is copied from it.
     #[tokio::test]
-    async fn a_blob_under_an_earlier_key_does_not_count() -> Result<()> {
+    async fn a_destination_that_is_not_admitted_keeps_its_copy_and_its_key() -> Result<()> {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let dest = fx.dests.first().ok_or_else(|| anyhow!("no destination"))?;
@@ -1711,45 +1764,41 @@ mod tests {
         fs::create_dir(dest)?;
         let namespace = make_namespace(dest, &fx.catalog()?)?;
         fx.store(1)?.remove(&id).await?;
-        if !deny_writes(&namespace)? {
-            return Ok(());
-        }
-        let old_key = fx.catalog()?.wrapped_content_key(&id)?;
+        let key = fx.catalog()?.wrapped_content_key(&id)?;
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
-        allow_writes(&namespace)?;
-        assert_eq!(repaired?.troubles.len(), 1);
-        // The key was replaced, and only the copy made under the new one counts.
-        assert_ne!(fx.catalog()?.wrapped_content_key(&id)?, old_key);
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains("holds no marker")),
+            "{:?}",
+            report.troubles
+        );
+        assert_eq!(report.repaired_by_reseal, 0);
+        assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
         assert_eq!(
             fx.copies(&id)?,
             vec![
-                state("pending", false, false),
-                state("uploaded", true, false)
+                state("uploaded", true, false),
+                state("pending", false, false)
             ]
         );
-        assert_eq!(fx.held()?, vec![false, true]);
+        assert!(fs::read_dir(&namespace)?.next().is_none());
 
-        // The disk is back, with the blob under the old key.
+        // The disk is back: the blob is copied from it, under the same key.
         fs::remove_dir_all(dest)?;
         fs::rename(&away, dest)?;
-        assert!(fx.store(0)?.exists(&id).await?);
-        assert!(
-            decrypt_blob(&fx.catalog()?, &fx.store(0)?, &fx.mnemonic, &id)
-                .await
-                .is_err()
-        );
-        assert_eq!(verify(&fx.cfg, "t", None, None).await?.missing, 1);
-        assert_eq!(fx.held()?, vec![false, true]);
-
-        // A repair stores it anew, from the copy under the current key.
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.repaired_by_copy), (1, 1));
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!(fx.held()?, vec![true, true]);
-        assert_eq!(
-            decrypt_blob(&fx.catalog()?, &fx.store(0)?, &fx.mnemonic, &id).await?,
-            b"hello world"
-        );
+        for store in [fx.store(0)?, fx.store(1)?] {
+            assert_eq!(
+                decrypt_blob(&fx.catalog()?, &store, &fx.mnemonic, &id).await?,
+                b"hello world"
+            );
+        }
 
         Ok(())
     }
@@ -1760,18 +1809,16 @@ mod tests {
     async fn a_reseal_that_is_stored_nowhere_keeps_the_key() -> Result<()> {
         let fx = setup(1).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
-        let dest = fx.dests.first().ok_or_else(|| anyhow!("no destination"))?;
-        let away = dest.with_extension("away");
-        fs::rename(dest, &away)?;
-        fs::create_dir(dest)?;
-        let namespace = make_namespace(dest, &fx.catalog()?)?;
-        if !deny_writes(&namespace)? {
+        let blob = blob_path(&fx, 0, &id)?;
+        fs::remove_file(&blob)?;
+        let shard = blob.parent().ok_or_else(|| anyhow!("no shard"))?;
+        if !deny_writes(shard)? {
             return Ok(());
         }
         let key = fx.catalog()?.wrapped_content_key(&id)?;
 
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
-        allow_writes(&namespace)?;
+        allow_writes(shard)?;
         assert_eq!(repaired?.troubles.len(), 1);
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, key);
         // The copy that is gone no longer counts.
@@ -1968,7 +2015,7 @@ mod tests {
             Some(Repair {
                 catalog: &catalog,
                 public_key: catalog.public_key()?,
-                naming_key: Some(&fx.naming_key),
+                naming_key: &fx.naming_key,
                 scratch: &Scratch::new(&fx.cfg),
             }),
         )
@@ -2022,7 +2069,7 @@ mod tests {
         let repair = Repair {
             catalog: &catalog,
             public_key: catalog.public_key()?,
-            naming_key: Some(&fx.naming_key),
+            naming_key: &fx.naming_key,
             scratch: &Scratch::new(&fx.cfg),
         };
         assert!(matches!(look(Some(repair)).at(first).await?, Found::Gone));
@@ -2093,7 +2140,7 @@ mod tests {
         let repair = Repair {
             catalog: &catalog,
             public_key: catalog.public_key()?,
-            naming_key: Some(&fx.naming_key),
+            naming_key: &fx.naming_key,
             scratch: &Scratch::new(&fx.cfg),
         };
         let dest = |index: usize| stores.get(index).ok_or_else(|| anyhow!("no destination"));
@@ -2269,14 +2316,10 @@ mod tests {
     async fn a_blob_without_a_record_is_not_counted() -> Result<()> {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
-        let targets: Vec<String> = fx
-            .dests
-            .iter()
-            .map(|dest| dest.to_string_lossy().into_owned())
-            .collect();
-        let first = targets.first().cloned().ok_or_else(|| anyhow!("no dest"))?;
-        fx.catalog()?.set_destinations(&[first])?;
-        fx.catalog()?.set_destinations(&targets)?;
+        let dests: Vec<&Path> = fx.dests.iter().map(PathBuf::as_path).collect();
+        let first = dests.first().copied().ok_or_else(|| anyhow!("no dest"))?;
+        crate::engine::testing::set_destinations(&fx.cfg, "t", &[first])?;
+        crate::engine::testing::set_destinations(&fx.cfg, "t", &dests)?;
 
         // What is at the second destination now could be anything.
         fx.store(1)?
@@ -2507,7 +2550,15 @@ mod tests {
         assert_eq!(report.damaged, 1);
         assert_eq!(fx.copies(&unused)?, vec![uploaded]);
 
-        let report = verify_to(&fx.cfg, "t", Some(fx.lock()?), None, Depth::Bytes, None).await?;
+        let report = verify_to(
+            &fx.cfg,
+            "t",
+            Some(fx.lock()?),
+            Some(fx.keys.clone()),
+            Depth::Bytes,
+            None,
+        )
+        .await?;
         assert_eq!((report.missing, report.unused_missing), (0, 1));
         assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
         assert_eq!(fx.copies(&unused)?, vec![state("pending", false, false)]);
@@ -2983,22 +3034,6 @@ mod tests {
             "only the filesystem dest is checked"
         );
         assert_eq!(report.missing, 0);
-        Ok(())
-    }
-
-    /// Without a naming key, re-seal cannot verify a source against its content id,
-    /// so a blob missing everywhere is reported unrecoverable rather than risk
-    /// writing unverified bytes. (The CLI only omits the key for `verify` without
-    /// `--repair`; this guards the engine contract directly.)
-    #[tokio::test]
-    async fn repair_without_naming_key_cannot_reseal() -> Result<()> {
-        let fx = setup(1).await?;
-        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
-        fx.store(0)?.remove(&id).await?;
-
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), None).await?;
-        assert_eq!(report.repaired_by_reseal, 0);
-        assert_eq!(report.unrecoverable, vec![id]);
         Ok(())
     }
 

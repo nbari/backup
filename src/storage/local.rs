@@ -80,6 +80,16 @@ pub struct LocalStore {
     /// The directories whose names this store has synced to disk, so that it
     /// is done once for each and not for every object.
     names: Arc<Names>,
+    /// The destination's directory and the namespace in it, opened once
+    /// ([`LocalStore::pinned`]): everything is then done in them, wherever
+    /// their paths lead meanwhile.
+    pinned: Option<Arc<Pinned>>,
+}
+
+/// The directories a pinned store works in, held open.
+struct Pinned {
+    base: OwnedFd,
+    root: OwnedFd,
 }
 
 /// What a store knows of the names of its directories.
@@ -112,6 +122,7 @@ impl LocalStore {
             base: None,
             hold: None,
             names: Arc::default(),
+            pinned: None,
         }
     }
 
@@ -125,7 +136,26 @@ impl LocalStore {
             base: Some(base),
             hold: None,
             names: Arc::default(),
+            pinned: None,
         }
+    }
+
+    /// This store, with the destination's directory and the namespace in it
+    /// opened now and held: every object is then looked for, read and made in
+    /// the directories that were opened, also when a path leads elsewhere
+    /// meanwhile (a disk that is taken away and another one mounted in its
+    /// place). What is admitted as the destination on record stays the one a
+    /// command works with.
+    ///
+    /// # Errors
+    /// Returns an error if either directory is not there (a disk that is not
+    /// mounted) or cannot be opened.
+    pub fn pinned(&self) -> Result<Self> {
+        let (base, path) = self.open_base()?;
+        let root = self.open_namespace_in(&base, path)?;
+        let mut store = self.clone();
+        store.pinned = Some(Arc::new(Pinned { base, root }));
+        Ok(store)
     }
 
     /// Tie `guard` to this store's writes: a share of it lives until each object
@@ -198,8 +228,15 @@ impl LocalStore {
         self.open_namespace().map(Some)
     }
 
-    /// The destination's directory and the namespace in it, both held open.
+    /// The namespace in the destination's directory, held open: the one that
+    /// was pinned, or the one there is now.
     fn open_namespace(&self) -> Result<OwnedFd> {
+        if let Some(pinned) = &self.pinned {
+            return pinned
+                .root
+                .try_clone()
+                .map_err(|err| anyhow!("cannot open {}: {err}", self.root.display()));
+        }
         let (base_fd, base) = self.open_base()?;
         self.open_namespace_in(&base_fd, base)
     }
@@ -277,6 +314,7 @@ impl LocalStore {
             base: self.base.clone(),
             hold: None,
             names: self.names.clone(),
+            pinned: self.pinned.clone(),
         }
     }
 
@@ -306,8 +344,25 @@ impl LocalStore {
             return open_directory_at(rustix::fs::CWD, &self.root)
                 .map_err(|err| anyhow!("cannot open {}: {err}", self.root.display()));
         }
-        let (base_fd, base) = self.open_base()?;
-        let root = self.open_namespace_in(&base_fd, base)?;
+        let (base_fd, base, root) = if let Some(pinned) = &self.pinned {
+            let base = self
+                .base
+                .as_deref()
+                .ok_or_else(|| anyhow!("a store without a destination's directory"))?;
+            let cloned = |fd: &OwnedFd, path: &Path| {
+                fd.try_clone()
+                    .map_err(|err| anyhow!("cannot open {}: {err}", path.display()))
+            };
+            (
+                cloned(&pinned.base, base)?,
+                base,
+                cloned(&pinned.root, &self.root)?,
+            )
+        } else {
+            let (base_fd, base) = self.open_base()?;
+            let root = self.open_namespace_in(&base_fd, base)?;
+            (base_fd, base, root)
+        };
         // The name of the namespace, like every name on the way.
         sync_directory_fd(&base_fd, base, durability)?;
         Ok(root)

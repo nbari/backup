@@ -434,10 +434,14 @@ mod tests {
         // What the backup has at the second destination is gone; the
         // destination is still there.
         let [_, second] = &dests;
-        // Its disk lost everything of the backup.
+        // Its disk lost every blob of the backup.
         let namespace = crate::engine::testing::namespace_dir(second)?;
-        fs::remove_dir_all(&namespace)?;
-        fs::create_dir(&namespace)?;
+        for entry in fs::read_dir(&namespace)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
         let Err(err) = handle(verify_action(false), &globals).await else {
             return Err(anyhow!("a check passed over a missing blob"));
         };

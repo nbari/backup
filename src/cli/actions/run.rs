@@ -3,7 +3,6 @@ use crate::{
         actions::{Action, lock_backup},
         globals::GlobalArgs,
     },
-    db::sqlite::SqliteCatalog,
     engine::{
         run::{
             DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback, RunBackupRequest,
@@ -11,13 +10,9 @@ use crate::{
         },
         wkey::{self, Keys},
     },
-    utils::{
-        crypto::backup_keys,
-        format::{escaped_path, format_duration},
-    },
+    utils::format::{escaped_path, format_duration},
 };
 use anyhow::{Result, anyhow};
-use bip39::{Language, Mnemonic};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{path::Path, sync::Arc, time::Duration};
 use tracing::instrument;
@@ -174,7 +169,16 @@ fn progress_renderer(quiet: bool) -> Result<Option<RunProgressRenderer>> {
 /// self-test that the mnemonic is the one of the backup. Called under the
 /// backup's lock.
 pub(crate) fn resolve_keys(config_dir: &Path, name: &str) -> Result<Keys> {
-    resolve_keys_with(config_dir, name, || {
+    wkey::unlock(config_dir, name, ask_phrase(config_dir, name))
+}
+
+/// Ask for the recovery phrase of the backup `name` at the terminal.
+pub(crate) fn ask_phrase(
+    config_dir: &Path,
+    name: &str,
+) -> impl FnOnce() -> Result<Zeroizing<String>> + 'static {
+    let (cache, name) = (wkey::wkey_path(config_dir, name), name.to_string());
+    move || {
         rpassword::prompt_password(format!(
             "Enter the recovery mnemonic for \"{name}\" to unlock: "
         ))
@@ -183,57 +187,10 @@ pub(crate) fn resolve_keys(config_dir: &Path, name: &str) -> Result<Keys> {
             anyhow!(
                 "The key cache {} is missing and the recovery mnemonic could not be asked \
                  for ({err}): run the command once from a terminal to write the cache again.",
-                escaped_path(&wkey::wkey_path(config_dir, name))
+                escaped_path(&cache)
             )
         })
-    })
-}
-
-/// [`resolve_keys`], with the mnemonic asked of `ask`.
-fn resolve_keys_with(
-    config_dir: &Path,
-    name: &str,
-    ask: impl FnOnce() -> Result<Zeroizing<String>>,
-) -> Result<Keys> {
-    let db_file = config_dir.join(format!("{name}.db"));
-    if !db_file.exists() {
-        return Err(anyhow!(
-            "No backup named \"{name}\" found. Create a new backup first."
-        ));
     }
-    // The catalog is opened first: one of another format is told as such,
-    // whatever the cache holds.
-    let public_key = SqliteCatalog::open_to_read(&db_file)?.public_key()?;
-
-    wkey::remove_leftover(config_dir, name)?;
-    if let Some(keys) = wkey::load_keys(config_dir, name, &public_key)? {
-        return Ok(Keys::from(keys));
-    }
-
-    let phrase = ask()?;
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
-        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
-    let keys = backup_keys(&mnemonic)?;
-    // The bytes are compared: two encodings of one point compare equal as
-    // keys, and a key is wrapped to the bytes on record.
-    if keys.public_key.as_bytes() != public_key.as_bytes() {
-        return Err(anyhow!(
-            "Incorrect mnemonic: could not unlock backup \"{name}\""
-        ));
-    }
-
-    wkey::write_keys(
-        config_dir,
-        name,
-        &public_key,
-        &keys.naming_key,
-        &keys.catalog_key,
-    )?;
-
-    Ok(Keys {
-        naming_key: Arc::new(keys.naming_key),
-        catalog_key: Arc::new(keys.catalog_key),
-    })
 }
 
 /// One line per configured destination: what the run stored there, and whether
@@ -253,19 +210,15 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
                 DestinationOutcome::Supplied if *sealed => {
                     format!("{stored} stored, version {version} can be recovered from here alone")
                 }
-                DestinationOutcome::Supplied if *held => {
-                    format!(
-                        "{stored} stored, holds version {version} in full, not yet a catalog \
-                         that has it"
-                    )
-                }
+                DestinationOutcome::Supplied if *held => format!(
+                    "{stored} stored, holds version {version} in full, not yet recoverable from \
+                     here alone"
+                ),
                 DestinationOutcome::Supplied => {
                     format!("{stored} stored, version {version} is not complete here")
                 }
                 DestinationOutcome::Unsupported => "not supported yet, nothing stored".to_string(),
-                DestinationOutcome::Failed(_) => {
-                    format!("FAILED after {stored} stored, version {version} is not complete here")
-                }
+                DestinationOutcome::Failed(_) => format!("FAILED after {stored} stored"),
             };
             format!("  {target}: {state}")
         })
@@ -407,6 +360,7 @@ mod tests {
     use super::*;
     use crate::{
         cli::exit,
+        db::sqlite::SqliteCatalog,
         engine::{
             create::{CreateBackupRequest, create},
             lock::CatalogLock,
@@ -443,7 +397,7 @@ mod tests {
         // What a write of the cache that was stopped left is removed.
         let leftover = cfg.join(".t.tmp.wkey");
         fs::write(&leftover, b"keys")?;
-        let cached = resolve_keys_with(&cfg, "t", not_asked)?.naming_key;
+        let cached = wkey::unlock(&cfg, "t", not_asked)?.naming_key;
         assert!(!leftover.exists());
         let cache = wkey::wkey_path(&cfg, "t");
         let cached_bytes = fs::read(&cache)?;
@@ -453,24 +407,21 @@ mod tests {
             (theirs.as_str(), "Incorrect mnemonic"),
             ("not a phrase", "Invalid recovery mnemonic"),
         ] {
-            let Err(err) = resolve_keys_with(&cfg, "t", given(phrase)) else {
+            let Err(err) = wkey::unlock(&cfg, "t", given(phrase)) else {
                 return Err(anyhow!("took {phrase}"));
             };
             assert!(err.to_string().contains(refusal), "{err:#}");
             assert!(!cache.exists());
         }
-        let unlocked = resolve_keys_with(&cfg, "t", given(&ours))?.naming_key;
+        let unlocked = wkey::unlock(&cfg, "t", given(&ours))?.naming_key;
         assert_eq!(**unlocked, **cached);
         // Written again with the same keys, and used from then on.
         assert_eq!(fs::read(&cache)?, cached_bytes);
-        assert_eq!(
-            **resolve_keys_with(&cfg, "t", not_asked)?.naming_key,
-            **cached
-        );
+        assert_eq!(**wkey::unlock(&cfg, "t", not_asked)?.naming_key, **cached);
 
         // The cache of another backup in its place is refused, and left there.
         fs::copy(wkey::wkey_path(&cfg, "other"), &cache)?;
-        let Err(err) = resolve_keys_with(&cfg, "t", given(&ours)) else {
+        let Err(err) = wkey::unlock(&cfg, "t", given(&ours)) else {
             return Err(anyhow!("took the cache of another backup"));
         };
         assert!(err.to_string().contains("Remove it"), "{err:#}");
@@ -492,7 +443,7 @@ mod tests {
                 other_encoding,
             )],
         )?;
-        let Err(err) = resolve_keys_with(&cfg, "t", given(&ours)) else {
+        let Err(err) = wkey::unlock(&cfg, "t", given(&ours)) else {
             return Err(anyhow!("took a public key of other bytes"));
         };
         assert!(err.to_string().contains("Incorrect mnemonic"), "{err:#}");
@@ -544,9 +495,17 @@ mod tests {
         };
         assert_eq!(exit::status(&err), exit::BUSY, "{err:#}");
         assert!(!cache.exists());
+        // Nothing but what enrollment made: the marker and the directory its
+        // temporary file was in.
         let stored = || -> Result<bool> {
             let namespace = crate::engine::testing::namespace_dir(&dest)?;
-            Ok(fs::read_dir(namespace)?.next().is_some())
+            for entry in fs::read_dir(namespace)? {
+                if !["destination", ".tmp"].contains(&entry?.file_name().to_string_lossy().as_ref())
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
         assert!(!stored()?);
         let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
@@ -588,8 +547,9 @@ mod tests {
             ],
         })?;
         let globals = GlobalArgs::new(&cfg, true);
-        // A file is where the destination's directory was made.
-        fs::remove_dir_all(&broken)?;
+        // The disk is taken away, and a file is where its directory was made.
+        let away = tmp.path().join("away");
+        fs::rename(&broken, &away)?;
         fs::write(&broken, "in the way")?;
 
         let Err(err) = handle(run_action(false), globals.clone()).await else {
@@ -614,9 +574,9 @@ mod tests {
         assert_eq!(catalog.latest_version()?, Some(1));
         assert_eq!(held(1)?, vec![true, false]);
 
+        // The disk is back.
         fs::remove_file(&broken)?;
-        fs::create_dir(&broken)?;
-        crate::engine::testing::make_namespace(&broken, &catalog)?;
+        fs::rename(&away, &broken)?;
         handle(run_action(false), globals).await?;
         assert_eq!(held(1)?, vec![true, true]);
         assert_eq!(held(2)?, vec![true, true]);
@@ -655,10 +615,10 @@ mod tests {
             destination_lines(7, &destinations),
             vec![
                 "  /mnt/a: 2 stored, version 7 can be recovered from here alone",
-                "  /mnt/b: FAILED after 1 stored, version 7 is not complete here",
+                "  /mnt/b: FAILED after 1 stored",
                 "  s3://bucket/c: not supported yet, nothing stored",
                 "  /mnt/d: 0 stored, version 7 is not complete here",
-                "  /mnt/e: 0 stored, holds version 7 in full, not yet a catalog that has it",
+                "  /mnt/e: 0 stored, holds version 7 in full, not yet recoverable from here alone",
             ]
         );
         assert_eq!(

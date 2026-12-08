@@ -120,7 +120,12 @@ backend passes the contract tests in `src/storage/contract.rs`; `head`,
 (derived from its public key); the filesystem backend never makes the
 destination's own directory or the namespace in it (`new` and `edit` do), and
 a missing one is a disk that is not mounted: an error for a look as for a
-write, never "absent". Heads, sealed catalogs and
+write, never "absent". A local destination is enrolled when it is added
+(`engine::destination::enroll`: its marker names a random identity, which
+the catalog records) and admitted before a run or a repair trusts its records
+or writes there (`admit`: the namespace held open for the command, the marker
+the one on record, the highest head fenced against the floor); one that is
+refused is a failed destination, never "absent". Heads, sealed catalogs and
 the destination marker are written only with `create_spooled`, which never
 replaces an object (`AlreadyThere`), and their bytes are made and checked only
 in `engine::published` (each tagged with the catalog key, the tag checked

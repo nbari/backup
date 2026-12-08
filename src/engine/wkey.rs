@@ -18,9 +18,10 @@
 //!
 //! [`backup_keys`]: crate::utils::crypto::backup_keys
 
-use crate::utils::{format::escaped_path, hash::open_plain, tag::CatalogKey};
+use crate::utils::{crypto::backup_keys, format::escaped_path, hash::open_plain, tag::CatalogKey};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
+use bip39::{Language, Mnemonic};
 use std::{
     ffi::OsStr,
     io::{ErrorKind, Read, Write},
@@ -254,6 +255,62 @@ impl From<CachedKeys> for Keys {
             catalog_key: std::sync::Arc::new(keys.catalog_key),
         }
     }
+}
+
+/// The keys of the backup `name`, from its cache, or from the recovery phrase
+/// that `ask` gives when there is no cache: the phrase is taken only if the
+/// public key it gives is the catalog's, and then the keys it gives are cached.
+/// A cache that is damaged, of another backup, or that others can read is an
+/// error, not a miss. Called under the backup's lock.
+///
+/// # Errors
+/// Returns an error if there is no such backup, if its catalog or the cache
+/// cannot be read or is refused, if `ask` fails, if the phrase is not a phrase
+/// or not the backup's, or if the cache cannot be written.
+pub fn unlock(
+    config_dir: &Path,
+    name: &str,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<Keys> {
+    let db_file = config_dir.join(format!("{name}.db"));
+    if !db_file.exists() {
+        return Err(anyhow!(
+            "No backup named \"{name}\" found. Create a new backup first."
+        ));
+    }
+    // The catalog is opened first: one of another format is told as such,
+    // whatever the cache holds.
+    let public_key = crate::db::sqlite::SqliteCatalog::open_to_read(&db_file)?.public_key()?;
+
+    remove_leftover(config_dir, name)?;
+    if let Some(keys) = load_keys(config_dir, name, &public_key)? {
+        return Ok(Keys::from(keys));
+    }
+
+    let phrase = ask()?;
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
+        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+    let keys = backup_keys(&mnemonic)?;
+    // The bytes are compared: two encodings of one point compare equal as
+    // keys, and a key is wrapped to the bytes on record.
+    if keys.public_key.as_bytes() != public_key.as_bytes() {
+        return Err(anyhow!(
+            "Incorrect mnemonic: could not unlock backup \"{name}\""
+        ));
+    }
+
+    write_keys(
+        config_dir,
+        name,
+        &public_key,
+        &keys.naming_key,
+        &keys.catalog_key,
+    )?;
+
+    Ok(Keys {
+        naming_key: std::sync::Arc::new(keys.naming_key),
+        catalog_key: std::sync::Arc::new(keys.catalog_key),
+    })
 }
 
 /// The keys in the cache of a test backup, checked against the public key of
