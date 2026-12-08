@@ -55,7 +55,7 @@ fn list_tree(
             snapshot.version,
             format_timestamp(snapshot.timestamp)
         );
-        if let Some(root) = root {
+        if let Some(root) = &snapshot.root {
             println!("Path: {}", escaped_path(root));
         }
         for line in seal_lines(&snapshot.seals) {
@@ -65,7 +65,7 @@ fn list_tree(
     }
 
     if snapshot.entries.is_empty() {
-        match root {
+        match &snapshot.root {
             Some(root) => println!(
                 "(no files under {} in version {})",
                 escaped_path(root),

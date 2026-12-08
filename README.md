@@ -670,8 +670,26 @@ two names that differ only in such bytes stay two files. Where a name is printed
 (`view`, `show`, `edit`, the skipped log, error messages), each byte that is not
 valid UTF-8 and each control character, such as a line break, is written as
 `\xNN`, and a literal backslash as `\\`: every name takes one line and no two
-names look the same. To give such a path to `view`, `-d`, `-f`, `--rm-dir` or
-`--rm-file`, type its raw bytes, for example `$'/data/caf\xe9'` in bash or zsh.
+names look the same.
+
+`view` and `restore` take a path of the backup back as it was printed: what
+`view` listed or a message showed can be copied and given as it is.
+
+```bash
+backup view mybackup                                   # lists /data/caf\xE9.txt
+backup restore mybackup '/data/caf\xE9.txt' --into /tmp/restored
+backup restore mybackup '/data/a\\b' --into /tmp/restored    # a name with a backslash
+```
+
+A path is looked up as it is typed first, so one typed with a single backslash
+of a name (`/data/a\b`) still finds it. When nothing is there as typed, it is
+read as a listing spells it (`\xNN` a byte, `\\` a backslash), and a malformed
+escape there (`\x4`, a backslash at the end) is an error that says what is
+wrong. When both readings find something (a name with the characters `\xE9`
+in it, and one with that byte), nothing is chosen: both are shown, as a listing
+spells them, and the one meant is given that way, or by its file id. Typing the
+raw bytes, for example `$'/data/caf\xe9'` in bash or zsh, works too, and is the
+way to give such a path to `-d`, `-f`, `--rm-dir` or `--rm-file`.
 Destinations (`-t`) are text: the path of a local destination has to be valid
 UTF-8.
 

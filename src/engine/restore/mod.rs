@@ -33,7 +33,7 @@ use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, SqliteCatalog},
     engine::{
         run::scan_worker_count,
-        view::{ViewTarget, open_at_version, parse_target},
+        view::{ViewTarget, open_at_version, parse_target, path_named},
     },
     storage::{BlobId, BlobStore, DestinationKind, Namespace, ObjectKey, SinkFailed, Store},
     utils::{
@@ -116,7 +116,12 @@ pub fn select(
             ViewTarget::Id(id) => catalog.file_path_at_version(id, version)?.ok_or_else(|| {
                 anyhow!("Backup \"{name}\" has no file with id {id} in version {version}.")
             })?,
-            ViewTarget::Path(path) => path,
+            // As typed, or as a listing spells it (see `path_named`).
+            ViewTarget::Path(path) => path_named(&path, |path| {
+                Ok(files
+                    .iter()
+                    .any(|file| file.path == path || file.path.starts_with(path)))
+            })?,
         };
         if files.iter().any(|file| file.path == wanted) {
             // The file that has the path, and it alone: a version can have a
@@ -1135,6 +1140,79 @@ mod tests {
             assert_eq!(restored, vec![content.to_vec()]);
         }
 
+        Ok(())
+    }
+
+    /// A path that a listing printed is given back as it was printed: a name
+    /// that is no text with its bytes as `\xNN`, a backslash of a name
+    /// doubled. A path typed with a backslash of a name still selects it; when
+    /// both readings name something, nothing is chosen. (Only Linux
+    /// filesystems take a name that is no text.)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_path_is_given_back_as_a_listing_printed_it() -> Result<()> {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let fx = backed_up(&[("a\\b.txt", b"a backslash")], 1).await?;
+        let below = fx.src.join(OsString::from_vec(b"d\xff".to_vec()));
+        fs::create_dir(&below)?;
+        fs::write(
+            below.join(OsString::from_vec(b"caf\xe9".to_vec())),
+            b"not text",
+        )?;
+        fs::write(below.join("line\nbreak"), b"a newline")?;
+        // Two names that one spelling can be read as: `x\x41` as typed, and
+        // the `xA` that its escape spells.
+        fs::write(fx.src.join("x\\x41"), b"typed")?;
+        fs::write(fx.src.join("xA"), b"spelled")?;
+        fx.run().await?;
+
+        let printed = |path: &Path| OsString::from(escaped_path(path));
+        let selected = |target: &OsStr| -> Result<Vec<Vec<u8>>> {
+            let selection = select(&fx.cfg, "t", Some(target), None)?
+                .ok_or_else(|| anyhow!("no completed version"))?;
+            let mut paths: Vec<Vec<u8>> = selection
+                .files
+                .iter()
+                .map(|file| file.path.as_os_str().as_bytes().to_vec())
+                .collect();
+            paths.sort();
+            Ok(paths)
+        };
+        let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+        let odd = below.join(OsString::from_vec(b"caf\xe9".to_vec()));
+        let broken = below.join("line\nbreak");
+
+        // As a listing prints them: the file, and the directory.
+        assert_eq!(selected(&printed(&odd))?, vec![bytes(&odd)]);
+        let mut both = vec![bytes(&odd), bytes(&broken)];
+        both.sort();
+        assert_eq!(selected(&printed(&below))?, both);
+        assert_eq!(selected(&printed(&broken))?, vec![bytes(&broken)]);
+        // A backslash of a name, as typed and as printed.
+        let backslash = fx.src.join("a\\b.txt");
+        assert_eq!(selected(backslash.as_os_str())?, vec![bytes(&backslash)]);
+        assert_eq!(selected(&printed(&backslash))?, vec![bytes(&backslash)]);
+        // And by its bytes, as before.
+        assert_eq!(selected(odd.as_os_str())?, vec![bytes(&odd)]);
+
+        // One spelling, two entries: none is chosen, and both are shown.
+        let typed = fx.src.join("x\\x41");
+        let Err(err) = select(&fx.cfg, "t", Some(typed.as_os_str()), None) else {
+            return Err(anyhow!("one of two entries was chosen"));
+        };
+        let told = err.to_string();
+        assert!(told.contains("Two entries answer"), "{told}");
+        assert!(told.contains(&escaped_path(&typed)), "{told}");
+        assert!(told.contains(&escaped_path(&fx.src.join("xA"))), "{told}");
+        // Each one, as it is listed.
+        assert_eq!(selected(&printed(&typed))?, vec![bytes(&typed)]);
+
+        // A malformed escape that names nothing as typed says what is wrong.
+        let Err(err) = select(&fx.cfg, "t", Some(fx.src.join("caf\\x4").as_os_str()), None) else {
+            return Err(anyhow!("a malformed escape selected something"));
+        };
+        assert!(err.to_string().contains("two hex digits"), "{err:#}");
         Ok(())
     }
 

@@ -1,4 +1,10 @@
-use std::{fmt::Write as _, path::Path, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    fmt::Write as _,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[must_use]
 pub fn format_duration(duration: Duration) -> String {
@@ -54,9 +60,131 @@ pub fn escaped_path(path: &Path) -> String {
     out
 }
 
+/// The path that [`escaped_path`] spells as `text`, if `text` has a backslash
+/// (without one, it is spelled as it is): `\\` is a backslash and `\xNN` the
+/// byte of the hex digits `NN`, in either case. Every spelling that
+/// [`escaped_path`] gives comes back to the path it was made from.
+///
+/// # Errors
+/// Returns what is wrong with an escape: a backslash at the end, `\x` without
+/// two hex digits, or a backslash before anything else.
+pub fn unescaped_path(text: &OsStr) -> Result<Option<PathBuf>, String> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes.iter().copied().enumerate();
+    while let Some((at, byte)) = rest.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        match rest.next() {
+            Some((_, b'\\')) => out.push(b'\\'),
+            Some((_, b'x')) => {
+                let digits = [rest.next(), rest.next()];
+                let value = match digits {
+                    [Some((_, high)), Some((_, low))] => {
+                        hex_digit(high).zip(hex_digit(low)).map(|(h, l)| h << 4 | l)
+                    }
+                    _ => None,
+                };
+                let Some(value) = value else {
+                    return Err(format!(
+                        "the escape at character {} is `\\x` without two hex digits after it \
+                         (a byte is written `\\xNN`, as `\\xE9`)",
+                        at + 1
+                    ));
+                };
+                out.push(value);
+            }
+            Some((_, other)) => {
+                return Err(format!(
+                    "the backslash at character {} is followed by `{}`, which is no escape \
+                     (a backslash is written `\\\\`, a byte `\\xNN`)",
+                    at + 1,
+                    char::from(other).escape_default()
+                ));
+            }
+            None => {
+                return Err(
+                    "it ends with a backslash, which is no escape (a backslash is written \
+                     `\\\\`)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(Some(PathBuf::from(OsString::from_vec(out))))
+}
+
+/// The value of the hex digit `digit`, if it is one.
+fn hex_digit(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What [`escaped_path`] spells comes back to the path it spelled, for
+    /// every byte, alone, after text, and before it.
+    #[test]
+    fn an_escaped_path_comes_back_whole() -> Result<(), String> {
+        let back = |path: &[u8]| -> Result<Vec<u8>, String> {
+            let path = PathBuf::from(OsStr::from_bytes(path));
+            let spelled = escaped_path(&path);
+            Ok(unescaped_path(OsStr::new(&spelled))?
+                .unwrap_or_else(|| PathBuf::from(&spelled))
+                .into_os_string()
+                .into_vec())
+        };
+        for byte in 0..=u8::MAX {
+            for path in [
+                vec![b'/', byte],
+                vec![b'/', b'a', byte, b'z'],
+                vec![b'/', byte, byte, b'/', b'\\', byte],
+            ] {
+                assert_eq!(back(&path)?, path, "{path:?}");
+            }
+        }
+        for path in [
+            "/caf\u{e9}.txt".as_bytes(),
+            b"/caf\xe9.txt",
+            b"/a\\b\\\\c",
+            b"/a\\x41",
+            b"/two\nlines\t\x7f/\xc2\x85",
+            "/日本語/\u{1F600}".as_bytes(),
+            b"/\xff\xfe\xc3",
+        ] {
+            assert_eq!(back(path)?, path.to_vec(), "{path:?}");
+        }
+        Ok(())
+    }
+
+    /// A spelling without a backslash is a path as it is; a malformed escape
+    /// says what is wrong.
+    #[test]
+    fn a_malformed_escape_is_told() {
+        assert_eq!(unescaped_path(OsStr::new("/a/b")), Ok(None));
+        assert_eq!(
+            unescaped_path(OsStr::new("/caf\\xe9")),
+            Ok(Some(PathBuf::from(OsStr::from_bytes(b"/caf\xe9"))))
+        );
+        for (text, told) in [
+            ("/a\\x4", "two hex digits"),
+            ("/a\\xZZ", "two hex digits"),
+            ("/a\\x", "two hex digits"),
+            ("/a\\", "ends with a backslash"),
+            ("/a\\b", "followed by `b`"),
+        ] {
+            let told_now = unescaped_path(OsStr::new(text)).err().unwrap_or_default();
+            assert!(told_now.contains(told), "{text}: {told_now}");
+        }
+    }
 
     #[test]
     fn text_is_kept_except_backslashes_and_control_characters() {

@@ -8,7 +8,7 @@
 
 use crate::{
     db::sqlite::{DestinationSeal, SqliteCatalog, ViewEntry},
-    utils::format::escaped_path,
+    utils::format::{escaped_path, unescaped_path},
 };
 use anyhow::{Result, anyhow};
 use std::{
@@ -25,6 +25,9 @@ pub struct Snapshot {
     pub entries: Vec<ViewEntry>,
     /// For each configured destination, whether it holds this version in full.
     pub seals: Vec<DestinationSeal>,
+    /// The directory listed, as the backup has it: the one typed, or the one
+    /// its escapes spell (see [`path_named`]).
+    pub root: Option<PathBuf>,
 }
 
 /// How a `view` target addresses the snapshot.
@@ -75,6 +78,48 @@ pub fn parse_target(raw: &OsStr) -> Result<ViewTarget> {
     ))
 }
 
+/// The path of the backup that the path `typed` names. A path is taken as
+/// typed, bytes and all; one with a backslash may also be the spelling that
+/// [`escaped_path`] gives (`\xE9`, `\\`), which a listing or a message
+/// printed. `has` tells whether the backup has something at a path. The
+/// path as typed is taken when it has something or when its escapes spell
+/// nothing; the path its escapes spell when only that one has something.
+///
+/// # Errors
+/// Returns an error if both have something (two entries answer, and neither is
+/// guessed: both are shown), if `typed` has nothing and its escapes are
+/// malformed (what is wrong is told), or if `has` fails.
+pub fn path_named(typed: &Path, has: impl Fn(&Path) -> Result<bool>) -> Result<PathBuf> {
+    let spelled = match unescaped_path(typed.as_os_str()) {
+        Ok(None) => return Ok(typed.to_path_buf()),
+        Ok(Some(spelled)) if spelled == typed => return Ok(spelled),
+        Ok(Some(spelled)) => spelled,
+        Err(wrong) => {
+            return if has(typed)? {
+                Ok(typed.to_path_buf())
+            } else {
+                Err(anyhow!(
+                    "Nothing is at {} as typed, and it is not a path as listings spell one: \
+                     {wrong}",
+                    escaped_path(typed)
+                ))
+            };
+        }
+    };
+    match (has(typed)?, has(&spelled)?) {
+        (true, true) => Err(anyhow!(
+            "Two entries answer to the path given: {}, whose name has the characters as \
+             they were typed, and {}, which they spell as a listing does. Nothing was \
+             chosen: give the one meant as it is listed here (where a backslash of a name \
+             is doubled), or its file id",
+            escaped_path(typed),
+            escaped_path(&spelled)
+        )),
+        (false, true) => Ok(spelled),
+        (true | false, false) => Ok(typed.to_path_buf()),
+    }
+}
+
 /// Load a snapshot for a backup, optionally scoped to a directory subtree.
 ///
 /// Returns `Ok(None)` when the backup exists but has no recorded versions yet.
@@ -92,7 +137,14 @@ pub fn load_snapshot(
         return Ok(None);
     };
 
-    let entries = catalog.view_entries(version, root)?;
+    let root = root
+        .map(|typed| {
+            path_named(typed, |path| {
+                Ok(!catalog.view_entries(version, Some(path))?.is_empty())
+            })
+        })
+        .transpose()?;
+    let entries = catalog.view_entries(version, root.as_deref())?;
     let timestamp = catalog.version_timestamp(version)?;
     let seals = catalog.version_seals(version)?;
 
@@ -101,6 +153,7 @@ pub fn load_snapshot(
         timestamp,
         entries,
         seals,
+        root,
     }))
 }
 
@@ -342,6 +395,52 @@ fn render_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A typed path is taken as typed when something is there, or as its
+    /// escapes spell it when only that is there; when both are, nothing is
+    /// chosen; a malformed escape is told only when nothing is there as typed.
+    #[test]
+    fn a_path_is_named_as_typed_or_as_listed() -> Result<()> {
+        let raw = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+        let at = |there: Vec<PathBuf>| move |path: &Path| Ok(there.iter().any(|p| p == path));
+
+        // Without a backslash, as typed, whether or not something is there.
+        assert_eq!(path_named(&raw(b"/a/b"), at(vec![]))?, raw(b"/a/b"));
+        // As listed, when that is what is there.
+        let listed = raw(b"/caf\\xE9");
+        assert_eq!(
+            path_named(&listed, at(vec![raw(b"/caf\xe9")]))?,
+            raw(b"/caf\xe9")
+        );
+        assert_eq!(
+            path_named(&raw(b"/a\\\\b"), at(vec![raw(b"/a\\b")]))?,
+            raw(b"/a\\b")
+        );
+        // As typed, when that is there.
+        assert_eq!(path_named(&listed, at(vec![listed.clone()]))?, listed);
+        // As typed, when nothing is there either way: the caller says so.
+        assert_eq!(path_named(&listed, at(vec![]))?, listed);
+        // Both there: nothing is chosen, and both are shown.
+        let Err(err) = path_named(&listed, at(vec![listed.clone(), raw(b"/caf\xe9")])) else {
+            return Err(anyhow!("one of two entries was chosen"));
+        };
+        let told = err.to_string();
+        assert!(
+            told.contains("/caf\\\\xE9") && told.contains("/caf\\xE9"),
+            "{told}"
+        );
+        // A malformed escape, with something there as typed or not.
+        let malformed = raw(b"/a\\b");
+        assert_eq!(
+            path_named(&malformed, at(vec![malformed.clone()]))?,
+            malformed
+        );
+        let Err(err) = path_named(&malformed, at(vec![])) else {
+            return Err(anyhow!("a malformed escape named something"));
+        };
+        assert!(err.to_string().contains("followed by `b`"), "{err:#}");
+        Ok(())
+    }
 
     fn entries(items: &[(i64, &str)]) -> Vec<ViewEntry> {
         items
