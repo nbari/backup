@@ -1,0 +1,672 @@
+//! Recover a backup from one of its destinations, when its catalog is lost
+//! with the host (DESIGN §8).
+//!
+//! A recovery takes the name of the backup and a destination, and asks for
+//! the recovery phrase: nothing else is needed. At the destination it reads,
+//! under the namespace that the phrase gives, the marker, then the head of
+//! the latest publication (or of the generation it is told), and checks both
+//! with the catalog key before it uses anything in them. The head names the
+//! sealed catalog by its length and BLAKE3: the catalog is read whole into a
+//! spool and taken only when it has them, its tag holds and it opens whole
+//! with the key it carries. Nothing before that is opened as a database.
+//!
+//! The catalog is opened in a staging directory of its own (the one `new`
+//! uses), checked (a backup catalog of this format, with the phrase's public
+//! key and the latest version the head names), and adopted
+//! ([`SqliteCatalog::adopt_recovered`]): the destination it came from is
+//! where it is now, its head is its floor, and it has no credit, so that the
+//! next run or repair publishes there again before a version is sealed there.
+//! Then it is put in place as the catalog of the backup, and the key cache is
+//! written, as `new` does: a recovery that stops before leaves only its
+//! staging directory, which the next `new` or `recover` of the name removes.
+//!
+//! A recovery works under the backup's lock, and only where nothing of a
+//! backup of that name is. It writes nothing at the destination.
+
+use crate::{
+    db::sqlite::{Destination, Rebound, RecoveredFrom, SqliteCatalog},
+    engine::{
+        create::{Staging, check_name, ensure_names_free, put_in_place},
+        lock::CatalogLock,
+        published::{HEAD_LEN, Head, MARKER_LEN, open_catalog, read_marker},
+        wkey,
+    },
+    storage::{
+        BlobCopy, BlobStore, DestinationKind, Generation, Namespace, Numbered, ObjectKey, Store,
+        read_object, spool::Scratch,
+    },
+    utils::{
+        crypto::{BackupKeys, backup_keys},
+        hash::BlobDigest,
+    },
+};
+use anyhow::{Result, anyhow};
+use bip39::{Language, Mnemonic};
+use std::{
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+/// A recovery that may go ahead: the name is free, and held.
+pub struct Recovery {
+    config_dir: PathBuf,
+    name: String,
+    _lock: CatalogLock,
+}
+
+/// What a recovery did.
+#[derive(Debug)]
+pub struct Recovered {
+    /// Where the catalog of the backup is now.
+    pub db_path: PathBuf,
+    /// The generation of the publication it was recovered from.
+    pub generation: u64,
+    /// The latest version it holds.
+    pub version: u64,
+    /// What it changed of the destinations on record.
+    pub rebound: Rebound,
+    /// The destinations on record, as they are now.
+    pub destinations: Vec<Destination>,
+}
+
+impl Recovery {
+    /// Begin to recover the backup `name` in `config_dir`: under its lock,
+    /// where nothing of a backup of that name is. What a `new` or a `recover`
+    /// of the name that stopped left in its staging directory goes.
+    ///
+    /// # Errors
+    /// Returns an error if the name is not one a backup can have, the backup
+    /// is locked ([`crate::engine::lock::CatalogBusy`]), or anything of a
+    /// backup of that name is there.
+    pub fn begin(config_dir: &Path, name: &str) -> Result<Self> {
+        check_name(name).map_err(|err| anyhow!("{err}"))?;
+        let config_dir = std::path::absolute(config_dir)?;
+        let lock = CatalogLock::try_acquire(&config_dir, name)?;
+        Staging::remove_left(&config_dir, name)?;
+        ensure_names_free(
+            &config_dir.join(format!("{name}.db")),
+            &wkey::wkey_path(&config_dir, name),
+            name,
+        )?;
+        Ok(Self {
+            config_dir,
+            name: name.to_string(),
+            _lock: lock,
+        })
+    }
+
+    /// Recover the backup from the destination `from`, by the head of
+    /// `generation` there or, without one, by the latest; `phrase` gives the
+    /// recovery phrase.
+    ///
+    /// # Errors
+    /// Returns an error if the phrase cannot be had or is not one, `from` is
+    /// not a destination of the backup of that phrase, what is there is not
+    /// what a publication of it put there, or the catalog cannot be put in
+    /// place. Nothing is put in place then.
+    pub async fn recover(
+        self,
+        from: &str,
+        generation: Option<u64>,
+        phrase: impl FnOnce() -> Result<Zeroizing<String>>,
+    ) -> Result<Recovered> {
+        if DestinationKind::of_target(from) != DestinationKind::Filesystem {
+            return Err(anyhow!(
+                "A backup can be recovered only from a path, not {from}"
+            ));
+        }
+        if !Path::new(from).is_absolute() {
+            return Err(anyhow!("Destination path must be absolute: {from}"));
+        }
+        let phrase = phrase()?;
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
+            .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+        let keys = backup_keys(&mnemonic)?;
+
+        let found = Found::at(from, generation, &keys, &self.config_dir).await?;
+        let staging = Staging::make(&self.config_dir, &self.name)?;
+        let adopted = found.stage(&staging, &keys, from);
+        let rebound = match adopted {
+            Ok(rebound) => rebound,
+            Err(err) => {
+                return match staging.remove() {
+                    Ok(()) => Err(err),
+                    Err(left) => Err(err.context(format!("and it was not removed: {left:#}"))),
+                };
+            }
+        };
+        let db_path = self.config_dir.join(format!("{}.db", self.name));
+        put_in_place(&staging, &db_path, &keys)?;
+        let destinations = SqliteCatalog::open_to_read(&db_path)?.destinations()?;
+        Ok(Recovered {
+            db_path,
+            generation: found.head.generation.get(),
+            version: found.head.version,
+            rebound,
+            destinations,
+        })
+    }
+}
+
+/// What a recovery found at the destination, authenticated: its identity, the
+/// head it recovers by, and the sealed catalog that head names.
+struct Found {
+    ident: [u8; 16],
+    head: Head,
+    head_digest: [u8; 32],
+    sealed: crate::storage::spool::Spooled,
+}
+
+impl Found {
+    /// Read and check, at the destination `from` of the backup that `keys`
+    /// are of, the marker, the head of `generation` (the latest without
+    /// one), and the sealed catalog it names, spooled in `config_dir`.
+    async fn at(
+        from: &str,
+        generation: Option<u64>,
+        keys: &BackupKeys,
+        config_dir: &Path,
+    ) -> Result<Self> {
+        let namespace = Namespace::of(&keys.public_key);
+        let store = Store::open(DestinationKind::Filesystem, from, &namespace)
+            .ok_or_else(|| anyhow!("{from} has no store"))?;
+        // A namespace that is not there is a backup of another phrase, or a
+        // disk that is not mounted: nothing of this backup is there.
+        let store = store.pinned().await.map_err(|err| {
+            anyhow!(
+                "No backup of this recovery phrase is at {from} (another phrase's, or a disk \
+                 that is not mounted): {err:#}"
+            )
+        })?;
+
+        let marker = store
+            .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+            .await
+            .map_err(|err| anyhow!("{from}: the marker of the destination: {err:#}"))?;
+        let ident =
+            read_marker(&keys.catalog_key, &marker).map_err(|err| anyhow!("{from}: {err:#}"))?;
+
+        let generation = match generation {
+            Some(generation) => Generation::new(generation)?,
+            None => store
+                .highest(Numbered::Heads)
+                .await?
+                .ok_or_else(|| anyhow!("{from}: no catalog of the backup was published there"))?,
+        };
+        let bytes = store
+            .get_whole(&ObjectKey::Head(generation), u64::try_from(HEAD_LEN)?)
+            .await
+            .map_err(|err| anyhow!("{from}: head {generation}: {err:#}"))?;
+        let head = Head::decode(&keys.catalog_key, &bytes, generation)
+            .map_err(|err| anyhow!("{from}: {err:#}"))?;
+        if head.destination != ident {
+            return Err(anyhow!(
+                "{from}: head {generation} was published at another destination of this backup"
+            ));
+        }
+
+        let scratch = Scratch::ready(config_dir.to_path_buf())?;
+        let digest = BlobDigest {
+            len: head.catalog_len,
+            hash: head.catalog_digest,
+        };
+        let sealed =
+            match read_object(&store, &ObjectKey::Catalog(generation), digest, &scratch).await? {
+                BlobCopy::Blob(sealed) => sealed,
+                BlobCopy::Gone => {
+                    return Err(anyhow!(
+                        "{from}: the catalog of generation {generation} is gone"
+                    ));
+                }
+                BlobCopy::Damaged => {
+                    return Err(anyhow!(
+                        "{from}: the catalog of generation {generation} is damaged: it is not \
+                         the one its head names"
+                    ));
+                }
+                BlobCopy::Unread(err) => {
+                    return Err(anyhow!(
+                        "{from}: cannot read the catalog of generation {generation}: {err:#}"
+                    ));
+                }
+            };
+        Ok(Self {
+            ident,
+            head,
+            head_digest: *blake3::hash(&bytes).as_bytes(),
+            sealed,
+        })
+    }
+
+    /// Open the sealed catalog into `staging`, check it, and adopt it as the
+    /// catalog recovered from `from`. The catalog is left as one file, closed.
+    fn stage(&self, staging: &Staging, keys: &BackupKeys, from: &str) -> Result<Rebound> {
+        let path = staging.catalog();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let file = open_catalog(
+            &self.sealed,
+            &keys.private_key,
+            &keys.catalog_key,
+            self.head.generation,
+            file,
+        )?;
+        file.sync_all()?;
+        drop(file);
+
+        let catalog = SqliteCatalog::open(&path)?;
+        // The bytes are compared: a key is wrapped to the bytes on record.
+        if catalog.public_key()?.as_bytes() != keys.public_key.as_bytes() {
+            return Err(anyhow!(
+                "the recovered catalog is not of this recovery phrase"
+            ));
+        }
+        let rebound = catalog.adopt_recovered(&RecoveredFrom {
+            ident: self.ident,
+            target: from,
+            generation: self.head.generation.get(),
+            head_digest: self.head_digest,
+            catalog: self.sealed.digest(),
+            latest_version: self.head.version,
+        })?;
+        drop(catalog);
+        SqliteCatalog::fold_into_file(&path)?;
+        Ok(rebound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{
+        create::{CreateBackupRequest, created as create},
+        restore::{RestoreOptions, restore, select},
+        run::{IgnoreRules, RunBackupRequest, run},
+        testing::{TempRoot, namespace_dir},
+    };
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    struct Fixture {
+        tmp: TempRoot,
+        cfg: PathBuf,
+        src: PathBuf,
+        dests: Vec<PathBuf>,
+        phrase: String,
+    }
+
+    /// A backup `t` of a source with two files, at two destinations, run
+    /// once: each destination holds the catalog it published.
+    async fn fixture() -> Result<Fixture> {
+        let tmp = TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(src.join("dir"))?;
+        fs::write(src.join("a.txt"), b"the first file")?;
+        let long: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        fs::write(src.join("dir").join("b.bin"), long)?;
+        let dests: Vec<PathBuf> = (0..2)
+            .map(|i| tmp.path().join(format!("dest{i}")))
+            .collect();
+        let created = create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: dests
+                .iter()
+                .map(|dest| dest.to_string_lossy().into_owned())
+                .collect(),
+        })?;
+        let fx = Fixture {
+            tmp,
+            cfg,
+            src,
+            dests,
+            phrase: created.recovery_phrase,
+        };
+        run_in(&fx.cfg).await?;
+        Ok(fx)
+    }
+
+    /// Run the backup `t` of `cfg`, with its cached keys.
+    async fn run_in(cfg: &Path) -> Result<()> {
+        let keys = wkey::cached_keys(cfg, "t")?;
+        run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.to_path_buf(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
+            lock: CatalogLock::try_acquire(cfg, "t")?,
+        })
+        .await?;
+        Ok(())
+    }
+
+    impl Fixture {
+        fn dest(&self, index: usize) -> Result<&PathBuf> {
+            self.dests
+                .get(index)
+                .ok_or_else(|| anyhow!("no destination {index}"))
+        }
+
+        /// A configuration directory of a host that has nothing of the backup.
+        fn other_host(&self, name: &str) -> Result<PathBuf> {
+            let cfg = self.tmp.path().join(name);
+            fs::create_dir_all(&cfg)?;
+            Ok(cfg)
+        }
+
+        /// Recover `t` into `cfg` from `from`, with `phrase`.
+        async fn recover(
+            &self,
+            cfg: &Path,
+            from: &Path,
+            generation: Option<u64>,
+            phrase: &str,
+        ) -> Result<Recovered> {
+            let phrase = Zeroizing::new(phrase.to_string());
+            Recovery::begin(cfg, "t")?
+                .recover(&from.to_string_lossy(), generation, move || Ok(phrase))
+                .await
+        }
+
+        /// Restore every file of `version` (the latest without one) of `t`
+        /// in `cfg` into `out`, and give the bytes of `a.txt` and `dir/b.bin`.
+        async fn restored(
+            &self,
+            cfg: &Path,
+            out: &Path,
+            version: Option<i64>,
+        ) -> Result<(Vec<u8>, Vec<u8>)> {
+            let selection =
+                select(cfg, "t", None, version)?.ok_or_else(|| anyhow!("no version"))?;
+            let mnemonic = Mnemonic::parse_in_normalized(Language::English, &self.phrase)?;
+            let report = restore(
+                selection,
+                &mnemonic,
+                &RestoreOptions {
+                    into: out.to_path_buf(),
+                    overwrite: false,
+                },
+            )
+            .await?;
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            let at = out.join(self.src.strip_prefix("/")?);
+            Ok((
+                fs::read(at.join("a.txt"))?,
+                fs::read(at.join("dir").join("b.bin"))?,
+            ))
+        }
+    }
+
+    /// Nothing of the backup `t` is in `cfg`: no catalog, no key cache, no
+    /// staging directory.
+    fn nothing_in(cfg: &Path) -> Result<()> {
+        let left: Vec<String> = fs::read_dir(cfg)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|name| name != "t.lock")
+            .collect();
+        assert_eq!(left, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// Write `bytes` at `path`, in the place of the object there, if one is.
+    fn overwrite(path: &Path, bytes: &[u8]) -> Result<()> {
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    /// With the host, the sources and every other destination gone, a backup
+    /// is recovered from one destination, and its files restored from there
+    /// alone, byte for byte.
+    #[tokio::test]
+    async fn a_backup_is_recovered_from_one_destination_alone() -> Result<()> {
+        let fx = fixture().await?;
+        let a = fs::read(fx.src.join("a.txt"))?;
+        let b = fs::read(fx.src.join("dir").join("b.bin"))?;
+        fs::remove_dir_all(&fx.src)?;
+        fs::remove_dir_all(fx.dest(1)?)?;
+        fs::remove_dir_all(&fx.cfg)?;
+
+        let cfg = fx.other_host("new-host")?;
+        let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+        assert_eq!((recovered.version, recovered.generation), (1, 1));
+        assert_eq!(recovered.rebound, Rebound::default());
+        assert_eq!(recovered.destinations.len(), 2);
+        assert!(wkey::wkey_path(&cfg, "t").is_file());
+
+        let out = fx.tmp.path().join("out");
+        assert_eq!(fx.restored(&cfg, &out, None).await?, (a, b));
+        Ok(())
+    }
+
+    /// The first run after a recovery publishes the catalog again at the
+    /// destination it came from, and takes the other destination, which got
+    /// the same publication, for one of this catalog.
+    #[tokio::test]
+    async fn a_run_after_a_recovery_publishes_again_everywhere() -> Result<()> {
+        let fx = fixture().await?;
+        let cfg = fx.other_host("new-host")?;
+        fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+        let catalog = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
+        let from = fx.dest(0)?.to_string_lossy().into_owned();
+        let source = catalog
+            .destinations()?
+            .into_iter()
+            .find(|dest| dest.target == from)
+            .ok_or_else(|| anyhow!("the source is not on record"))?;
+        assert_eq!(source.heads.acked_gen, 0);
+        assert_eq!(
+            source.heads.floor.map(|(generation, _)| generation),
+            Some(1)
+        );
+        drop(catalog);
+
+        run_in(&cfg).await?;
+        for dest in &fx.dests {
+            let heads = namespace_dir(dest)?.join("heads");
+            assert!(heads.join("2").is_file(), "{}", dest.display());
+        }
+        let report = crate::engine::verify::verify(&cfg, "t", None, None).await?;
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+        assert_eq!((report.missing, report.lost_catalogs.len()), (0, 0));
+        Ok(())
+    }
+
+    /// What is not the catalog the head names, a phrase of another backup,
+    /// and a destination without its marker give nothing: the recovery
+    /// fails, and nothing of the backup is left.
+    #[tokio::test]
+    async fn nothing_is_recovered_from_what_cannot_be_trusted() -> Result<()> {
+        let fx = fixture().await?;
+        let from = fx.dest(0)?;
+        let namespace = namespace_dir(from)?;
+        let catalog = namespace.join("catalog").join("1");
+        let sealed = fs::read(&catalog)?;
+        let cfg = fx.other_host("new-host")?;
+
+        let refused = |result: Result<Recovered>, why: &str| -> Result<()> {
+            match result {
+                Ok(_) => Err(anyhow!("recovered, expected: {why}")),
+                Err(err) if format!("{err:#}").contains(why) => nothing_in(&cfg),
+                Err(err) => Err(anyhow!("{err:#}, expected: {why}")),
+            }
+        };
+
+        let mut changed = sealed.clone();
+        if let Some(byte) = changed.get_mut(200) {
+            *byte ^= 1;
+        }
+        overwrite(&catalog, &changed)?;
+        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "is damaged")?;
+        overwrite(&catalog, sealed.get(..sealed.len() - 1).unwrap_or_default())?;
+        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "is damaged")?;
+        fs::remove_file(&catalog)?;
+        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "is gone")?;
+        overwrite(&catalog, &sealed)?;
+
+        let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
+        refused(
+            fx.recover(&cfg, from, None, &other.to_string()).await,
+            "No backup of this recovery phrase",
+        )?;
+        refused(
+            fx.recover(&cfg, from, None, "not a phrase").await,
+            "Invalid",
+        )?;
+
+        let marker = namespace.join("destination");
+        let kept = fs::read(&marker)?;
+        fs::remove_file(&marker)?;
+        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "the marker")?;
+        overwrite(&marker, &kept)?;
+
+        // The head of one destination is not taken at the other.
+        let head = namespace.join("heads").join("1");
+        let ours = fs::read(&head)?;
+        overwrite(
+            &head,
+            &fs::read(namespace_dir(fx.dest(1)?)?.join("heads").join("1"))?,
+        )?;
+        refused(
+            fx.recover(&cfg, from, None, &fx.phrase).await,
+            "published at another destination",
+        )?;
+        overwrite(&head, &ours)?;
+
+        fx.recover(&cfg, from, None, &fx.phrase).await?;
+        Ok(())
+    }
+
+    /// A disk that is at another path than on record is recovered from where
+    /// it is: it takes that path, and the destination that was on record
+    /// there is detached, its records kept.
+    #[tokio::test]
+    async fn a_moved_disk_takes_the_path_it_is_at() -> Result<()> {
+        let fx = fixture().await?;
+        let (a, b) = (fx.dest(0)?, fx.dest(1)?);
+        let a_out = fs::read(fx.src.join("a.txt"))?;
+        // Only the first disk is left, and it is mounted where the second was.
+        fs::remove_dir_all(b)?;
+        fs::rename(a, b)?;
+
+        let cfg = fx.other_host("new-host")?;
+        let recovered = fx.recover(&cfg, b, None, &fx.phrase).await?;
+        let (b_target, a_target) = (b.to_string_lossy(), a.to_string_lossy());
+        assert_eq!(recovered.rebound.moved_from.as_deref(), Some(&*a_target));
+        let (was, detached) = recovered
+            .rebound
+            .detached
+            .clone()
+            .ok_or_else(|| anyhow!("nothing was detached"))?;
+        assert_eq!(was, b_target);
+        assert!(detached.starts_with("detached:"), "{detached}");
+        let kinds: Vec<(String, DestinationKind)> = recovered
+            .destinations
+            .iter()
+            .map(|dest| (dest.target.clone(), dest.kind))
+            .collect();
+        assert!(kinds.contains(&(b_target.into_owned(), DestinationKind::Filesystem)));
+        assert!(kinds.contains(&(detached, DestinationKind::Detached)));
+
+        let out = fx.tmp.path().join("out");
+        assert_eq!(fx.restored(&cfg, &out, None).await?.0, a_out);
+        // A run goes on at the disk it has; the detached one is left alone.
+        run_in(&cfg).await?;
+        Ok(())
+    }
+
+    /// A detached destination is pointed at its disk again by removing it
+    /// and adding the disk where it is: the disk keeps its identity, and the
+    /// next run takes what it holds.
+    #[tokio::test]
+    async fn a_detached_disk_is_added_again_where_it_is() -> Result<()> {
+        let fx = fixture().await?;
+        let (a, b) = (fx.dest(0)?, fx.dest(1)?);
+        // The second disk is moved away, and the first is mounted where it was.
+        let elsewhere = fx.tmp.path().join("elsewhere");
+        fs::rename(b, &elsewhere)?;
+        fs::rename(a, b)?;
+        let cfg = fx.other_host("new-host")?;
+        let recovered = fx.recover(&cfg, b, None, &fx.phrase).await?;
+        let (_, detached) = recovered
+            .rebound
+            .detached
+            .ok_or_else(|| anyhow!("nothing was detached"))?;
+
+        crate::engine::testing::set_destinations(&cfg, "t", &[b, &elsewhere])?;
+        let catalog = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
+        let targets: Vec<String> = catalog
+            .destinations()?
+            .into_iter()
+            .map(|dest| dest.target)
+            .collect();
+        assert!(!targets.contains(&detached), "{targets:?}");
+        drop(catalog);
+        run_in(&cfg).await?;
+        let report = crate::engine::verify::verify(&cfg, "t", None, None).await?;
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+        assert_eq!((report.missing, report.lost_catalogs.len()), (0, 0));
+        Ok(())
+    }
+
+    /// An older publication is recovered from when it is asked for, also
+    /// when the latest head cannot be taken.
+    #[tokio::test]
+    async fn an_older_generation_is_recovered_when_asked() -> Result<()> {
+        let fx = fixture().await?;
+        let first = fs::read(fx.src.join("a.txt"))?;
+        fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
+        run_in(&fx.cfg).await?;
+        let from = fx.dest(0)?;
+        let latest = namespace_dir(from)?.join("heads").join("2");
+        assert!(latest.is_file());
+        overwrite(&latest, &[0; HEAD_LEN])?;
+
+        let cfg = fx.other_host("new-host")?;
+        assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
+        nothing_in(&cfg)?;
+        let recovered = fx.recover(&cfg, from, Some(1), &fx.phrase).await?;
+        assert_eq!((recovered.version, recovered.generation), (1, 1));
+        let out = fx.tmp.path().join("out");
+        assert_eq!(fx.restored(&cfg, &out, None).await?.0, first);
+        // The destination holds catalogs newer than the recovered one: a run
+        // writes nothing there.
+        let _ = run_in(&cfg).await;
+        assert!(!namespace_dir(from)?.join("heads").join("3").exists());
+        Ok(())
+    }
+
+    /// A recovery goes ahead only where nothing of a backup of the name is,
+    /// and removes what a recovery of the name that stopped left.
+    #[tokio::test]
+    async fn a_recovery_needs_the_name_free() -> Result<()> {
+        let fx = fixture().await?;
+        let from = fx.dest(0)?;
+        let existing = fx.recover(&fx.cfg, from, None, &fx.phrase).await;
+        assert!(
+            existing.is_err_and(|err| err.to_string().contains("already exists")),
+            "a backup was recovered over another"
+        );
+
+        let cfg = fx.other_host("new-host")?;
+        let left = Staging::make(&cfg, "t")?;
+        fs::write(left.catalog(), b"half a catalog")?;
+        fx.recover(&cfg, from, None, &fx.phrase).await?;
+        assert!(!left.catalog().exists());
+        Ok(())
+    }
+}

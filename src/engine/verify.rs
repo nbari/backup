@@ -1030,8 +1030,8 @@ fn usable_stores(
     for destination in configured {
         let Some(store) = Store::open(destination.kind, &destination.target, &namespace) else {
             tracing::warn!(
-                "S3 destination not yet supported, skipping: {}",
-                destination.target
+                "{}",
+                crate::storage::skipped(destination.kind, &destination.target)
             );
             continue;
         };

@@ -763,6 +763,29 @@ A faithful restore needs more than bytes:
 
 ## 8. Restore, verify, prune & operations
 
+- **Recover** (`engine::recover`, `backup recover NAME --from PATH
+  [--generation N]`): under the backup's lock and only where nothing of a
+  backup of the name is (the checks of `new`). The phrase gives the keys and
+  the namespace. At the destination the marker, then the head (the highest, or
+  `N`) are read and checked with the catalog key, and the head must name the
+  marker's identity; the sealed catalog is read whole into a spool and taken
+  only with the head's length and BLAKE3, its tag, and a blob that opens whole.
+  It is opened into a staging directory of its own (`new`'s), checked (format,
+  the phrase's public key) and adopted in one transaction
+  (`adopt_recovered`): its latest version must be the head's; the destination
+  of the head's identity takes the path given (one on record there is detached,
+  kind `detached`, no store); publication `N`, which the catalog it seals could
+  not hold, is recorded, the head acknowledged at the source and made its
+  floor, its credit 0 (the next run or repair publishes there again before a
+  version is sealed there), and `catalog_gen` at least `N`. A peer that got the
+  same publication is admitted by the fence (the catalog digest of `N` is on
+  record). Then it is put in place as `new` puts a catalog in place, and the key
+  cache is written. Nothing is written at the destination. A destination
+  recovered from an older generation still holds the newer heads, a history
+  this catalog does not know: runs and repairs refuse it (the fence), restores
+  from it work. That is what the fence is for: a catalog older than a
+  destination does not write there.
+
 - **Restore** (fills the current placeholder): resolve the target (file id /
   path / whole snapshot at a version) → read each file's manifest (ordered chunk
   ids) → fetch each chunk (pack range or object) → unwrap its content key with

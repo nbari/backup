@@ -216,6 +216,42 @@ after its public key (`b` and 32 hex digits), so several backups can share one
 destination, and a machine that has only the recovery phrase finds its backup
 there.
 
+### Recovering a backup
+
+When the catalog is lost with the host or the configuration directory, one
+destination and the recovery phrase are enough to get the backup back:
+
+```bash
+backup recover mybackup --from /mnt/disk-a
+backup recover mybackup --from /mnt/disk-a --generation 4   # an older publication
+```
+
+`recover` asks for the recovery mnemonic on the terminal, reads the catalog
+that the last run (or repair) published at that destination, and checks it
+before it uses it: the destination's marker and the head are signed with a key
+that only the phrase gives, and the head names the sealed catalog by its
+length and hash. A catalog that is damaged, cut short, of another backup or of
+another destination is refused, and nothing is installed. The recovered
+catalog is put in place as the backup's, with its key cache, under a name that
+must be free in the configuration directory; nothing is written at the
+destination. `restore` works at once.
+
+The disk may be mounted somewhere else than before: the destination takes the
+path given with `--from`. If another destination is on record at that path, it
+is **detached** (`detached:<id>`): it keeps its records and is skipped until
+`backup edit mybackup --rm-to detached:<id> --to <path>` points it at its disk
+again.
+
+A backup recovered from an older publication (`--generation`) restores what
+that publication has; runs and repairs leave the destination it came from
+alone, since it holds catalogs newer than the recovered one.
+
+Before the recovered backup runs, stop the former host's scheduled runs: a
+backup has one writer. The destination recovered from is not counted as
+holding a recoverable copy until the next `run` or `verify --repair` publishes
+the catalog there again. Run `backup verify mybackup` (with `--deep` to read
+every blob) before relying on the other destinations.
+
 A version is marked **complete** only when its metadata is committed (after the
 run has stored what it could), so an **interrupted run is safe**: it leaves an
 unfinished version that `view` ignores (showing the last completed snapshot; it

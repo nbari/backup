@@ -28,6 +28,7 @@ async fn run() -> Result<()> {
         Action::Edit { .. } => actions::edit::handle(action, &globals)?,
         Action::Restore { .. } => actions::restore::handle(action, &globals).await?,
         Action::Verify { .. } => actions::verify::handle(action, &globals).await?,
+        Action::Recover { .. } => actions::recover::handle(action, &globals).await?,
     }
 
     Ok(())

@@ -1,5 +1,6 @@
 pub mod edit;
 pub mod new;
+pub mod recover;
 pub mod restore;
 pub mod run;
 pub mod show;
@@ -83,6 +84,14 @@ pub enum Action {
         version: Option<i64>,
         into: PathBuf,
         overwrite: bool,
+    },
+    Recover {
+        name: String,
+        /// The destination to recover from.
+        from: String,
+        /// The generation of the publication to recover from: the latest
+        /// when there is none.
+        generation: Option<u64>,
     },
     Verify {
         name: String,

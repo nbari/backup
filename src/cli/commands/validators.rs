@@ -66,25 +66,44 @@ impl TypedValueParser for Source {
 /// not valid UTF-8 once it is absolute is refused.
 #[must_use]
 pub fn destination() -> ValueParser {
+    ValueParser::from(destination_of)
+}
+
+/// A destination as [`destination`] takes it.
+fn destination_of(target: &str) -> std::result::Result<String, String> {
+    if target.is_empty() {
+        return Err("A destination cannot be empty".to_string());
+    }
+    if DestinationKind::of_target(target) == DestinationKind::S3 {
+        return Ok(target.to_string());
+    }
+
+    // Through its components, so one directory has one spelling: no trailing
+    // or doubled separators.
+    std::path::absolute(target)
+        .map_err(|err| format!("Invalid destination path: {err}"))?
+        .components()
+        .collect::<PathBuf>()
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "The destination path is not valid UTF-8".to_string())
+}
+
+/// Accept a destination to remove: a detached one (`detached:` and its
+/// identity, as a recovery names it) as it is, or any destination, as
+/// [`destination`] takes it.
+#[must_use]
+pub fn removed_destination() -> ValueParser {
     ValueParser::from(move |target: &str| -> std::result::Result<String, String> {
-        if target.is_empty() {
-            return Err("A destination cannot be empty".to_string());
-        }
-        if DestinationKind::of_target(target) == DestinationKind::S3 {
+        if target.starts_with(DETACHED_PREFIX) {
             return Ok(target.to_string());
         }
-
-        // Through its components, so one directory has one spelling: no trailing
-        // or doubled separators.
-        std::path::absolute(target)
-            .map_err(|err| format!("Invalid destination path: {err}"))?
-            .components()
-            .collect::<PathBuf>()
-            .into_os_string()
-            .into_string()
-            .map_err(|_| "The destination path is not valid UTF-8".to_string())
+        destination_of(target)
     })
 }
+
+/// How the target of a detached destination begins.
+const DETACHED_PREFIX: &str = "detached:";
 
 /// Accept a path that exists and is a file, and return its canonical form (see
 /// [`Source`]).
@@ -132,6 +151,25 @@ mod tests {
         assert_eq!(parse("s3://bucket/prefix")?, "s3://bucket/prefix");
         assert!(parse("").is_err());
 
+        Ok(())
+    }
+
+    /// A detached destination is removed by the target a recovery gave it;
+    /// any other is taken as a destination is.
+    #[test]
+    fn a_detached_destination_is_removed_by_its_target() -> Result<()> {
+        let parse = |value: &str| -> Result<String> {
+            let matches = Command::new("t")
+                .arg(Arg::new("rm-to").value_parser(removed_destination()))
+                .try_get_matches_from(["t", value])?;
+            matches
+                .get_one::<String>("rm-to")
+                .cloned()
+                .ok_or_else(|| anyhow!("no value"))
+        };
+        assert_eq!(parse("detached:00ff")?, "detached:00ff");
+        assert_eq!(parse("/mnt//a/")?, "/mnt/a");
+        assert!(parse("").is_err());
         Ok(())
     }
 

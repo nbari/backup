@@ -443,15 +443,22 @@ pub async fn read_blob<S: BlobStore>(
     digest: BlobDigest,
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
+    read_object(store, &ObjectKey::Blob(id.clone()), digest, scratch).await
+}
+
+/// [`read_blob`] for any object: a sealed catalog, which a recovery takes
+/// only when the whole object has the digest its head names.
+///
+/// # Errors
+/// See [`read_blob`].
+pub async fn read_object<S: BlobStore>(
+    store: &S,
+    key: &ObjectKey,
+    digest: BlobDigest,
+    scratch: &Scratch,
+) -> Result<BlobCopy<Spooled>> {
     Ok(
-        match fetch(
-            store,
-            &ObjectKey::Blob(id.clone()),
-            digest.len,
-            scratch.spool(),
-        )
-        .await?
-        {
+        match fetch(store, key, digest.len, scratch.spool()).await? {
             BlobCopy::Blob(spool) => {
                 let blob = spool.finish();
                 if blob.digest() == digest {
@@ -536,6 +543,10 @@ pub enum DestinationKind {
     Filesystem,
     /// An S3-compatible bucket (`s3://bucket/prefix`).
     S3,
+    /// A destination whose disk is at no path: a recovery gave its path to
+    /// the disk it recovered from (DESIGN §8). No target names one, and it has
+    /// no store until `edit` points it at a path again.
+    Detached,
 }
 
 impl DestinationKind {
@@ -555,6 +566,7 @@ impl DestinationKind {
         match self {
             Self::Filesystem => "filesystem",
             Self::S3 => "s3",
+            Self::Detached => "detached",
         }
     }
 
@@ -564,7 +576,22 @@ impl DestinationKind {
         match tag {
             "filesystem" => Some(Self::Filesystem),
             "s3" => Some(Self::S3),
+            "detached" => Some(Self::Detached),
             _ => None,
+        }
+    }
+}
+
+/// Why a destination of `kind` at `target` has no store: what a command that
+/// skips it says.
+#[must_use]
+pub fn skipped(kind: DestinationKind, target: &str) -> String {
+    match kind {
+        DestinationKind::Detached => {
+            format!("{target} is detached, at no path: skipped (`backup edit` points it at one)")
+        }
+        DestinationKind::S3 | DestinationKind::Filesystem => {
+            format!("S3 destination not yet supported, skipping: {target}")
         }
     }
 }
@@ -583,7 +610,7 @@ impl Store {
     pub fn open(kind: DestinationKind, target: &str, namespace: &Namespace) -> Option<Self> {
         match kind {
             DestinationKind::Filesystem => Some(Self::Local(LocalStore::at(target, namespace))),
-            DestinationKind::S3 => None,
+            DestinationKind::S3 | DestinationKind::Detached => None,
         }
     }
 
@@ -848,7 +875,11 @@ mod tests {
 
     #[test]
     fn a_kind_is_kept_by_its_tag() {
-        for kind in [DestinationKind::Filesystem, DestinationKind::S3] {
+        for kind in [
+            DestinationKind::Filesystem,
+            DestinationKind::S3,
+            DestinationKind::Detached,
+        ] {
             assert_eq!(DestinationKind::from_tag(kind.tag()), Some(kind));
         }
         assert_eq!(DestinationKind::from_tag("tape"), None);

@@ -1,5 +1,6 @@
 pub mod cmd_edit;
 pub mod cmd_new;
+pub mod cmd_recover;
 pub mod cmd_restore;
 pub mod cmd_run;
 pub mod cmd_show;
@@ -28,6 +29,7 @@ pub fn handler(matches: &clap::ArgMatches) -> Result<Action> {
         Some("edit") => cmd_edit::dispatch(get_subcommand_matches(matches, "edit")?),
         Some("restore") => cmd_restore::dispatch(get_subcommand_matches(matches, "restore")?),
         Some("verify") => cmd_verify::dispatch(get_subcommand_matches(matches, "verify")?),
+        Some("recover") => cmd_recover::dispatch(get_subcommand_matches(matches, "recover")?),
 
         _ => Err(anyhow!("Unsupported command")),
     }

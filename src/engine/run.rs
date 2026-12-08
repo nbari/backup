@@ -155,6 +155,9 @@ pub enum DestinationOutcome {
     Supplied,
     /// There is no backend for this kind of destination yet: nothing was written.
     Unsupported,
+    /// The destination is detached: a recovery gave its path to the disk it
+    /// recovered from, and it is at no path until `edit` points it at one.
+    Detached,
     /// The destination did not get everything; this is the first error. After
     /// a blob could not be written the run left the destination alone and went
     /// on with the others. A blob that could not be read from the destinations
@@ -728,8 +731,8 @@ fn usable_targets(
             });
         } else {
             warn!(
-                "S3 destination not yet supported, skipping: {}",
-                destination.target
+                "{}",
+                crate::storage::skipped(destination.kind, &destination.target)
             );
         }
     }
@@ -753,6 +756,9 @@ fn destination_reports(
                 .iter()
                 .position(|target| target.id == destination.id);
             let outcome = match index {
+                None if destination.kind == crate::storage::DestinationKind::Detached => {
+                    DestinationOutcome::Detached
+                }
                 None => DestinationOutcome::Unsupported,
                 Some(index) => failures
                     .of(index)

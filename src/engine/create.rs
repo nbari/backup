@@ -63,46 +63,65 @@ impl Created {
     /// one: an error after that leaves only the key cache out, which the
     /// phrase gives again.
     pub fn finish(self) -> Result<CreateBackupResult> {
-        let db_path = &self.result.db_path;
-        let config_dir = db_path.parent().unwrap_or_else(|| Path::new("/"));
-        let name = &self.staging.name;
-        // Under the lock, and looked at again: nothing is replaced, and the
-        // catalog goes in place only where no file of another is beside it.
-        let wkey_path = wkey::wkey_path(config_dir, name);
-        ensure_names_free(db_path, &wkey_path, name)?;
-        std::fs::rename(self.staging.catalog(), db_path)
-            .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))?;
-        // The backup is one from here on, whatever fails next.
-        let made = |err: anyhow::Error| {
-            anyhow!(
-                "The backup '{name}' was made, but {err:#}: a run asks for the recovery phrase \
-                 if its key cache {} is not there",
-                escaped_path(&wkey_path)
-            )
-        };
-        sync_directory(config_dir).map_err(made)?;
-        let _ = self.staging.remove();
-        // The catalog keeps the public key only. The naming key and the
-        // catalog key are cached in {name}.wkey so cron runs stay unattended;
-        // the phrase gives them again.
-        let installed = is_absent(&wkey_path).and_then(|absent| {
-            if absent {
-                wkey::write_keys(
-                    config_dir,
-                    name,
-                    &self.keys.public_key,
-                    &self.keys.naming_key,
-                    &self.keys.catalog_key,
-                )
-            } else {
-                Err(anyhow!("something is there already"))
-            }
-        });
-        installed
-            .map_err(|err| err.context("its key cache could not be written"))
-            .map_err(made)?;
+        put_in_place(&self.staging, &self.result.db_path, &self.keys)?;
         Ok(self.result)
     }
+}
+
+/// Put the catalog in `staging` in place as the catalog of its backup, at
+/// `db_path`, then write its key cache with `keys`, under the backup's lock.
+/// From then on it is a backup that commands take. A command that stops
+/// before leaves only its staging directory, which the next `new` or
+/// `recover` of the name removes.
+///
+/// # Errors
+/// Returns an error if something came to be where the catalog goes, or if a
+/// file cannot be moved. Once the catalog is in place the backup is one: an
+/// error after that leaves only the key cache out, which the phrase gives
+/// again.
+pub(crate) fn put_in_place(
+    staging: &Staging,
+    db_path: &Path,
+    keys: &crate::utils::crypto::BackupKeys,
+) -> Result<()> {
+    let config_dir = db_path.parent().unwrap_or_else(|| Path::new("/"));
+    let name = &staging.name;
+    // Under the lock, and looked at again: nothing is replaced, and the
+    // catalog goes in place only where no file of another is beside it.
+    let wkey_path = wkey::wkey_path(config_dir, name);
+    ensure_names_free(db_path, &wkey_path, name)?;
+    std::fs::rename(staging.catalog(), db_path)
+        .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))?;
+    // The backup is one from here on, whatever fails next.
+    let made = |err: anyhow::Error| {
+        anyhow!(
+            "The backup '{name}' was made, but {err:#}: a run asks for the recovery phrase \
+             if its key cache {} is not there",
+            escaped_path(&wkey_path)
+        )
+    };
+    sync_directory(config_dir).map_err(made)?;
+    let _ = staging.remove();
+    // The catalog keeps the public key only. The naming key and the
+    // catalog key are cached in {name}.wkey so cron runs stay unattended;
+    // the phrase gives them again.
+    let installed = is_absent(&wkey_path).and_then(|absent| {
+        if absent {
+            wkey::write_keys(
+                config_dir,
+                name,
+                &keys.public_key,
+                &keys.naming_key,
+                &keys.catalog_key,
+            )
+        } else {
+            Err(anyhow!("something is there already"))
+        }
+    });
+    installed
+        .map_err(|err| err.context("its key cache could not be written"))
+        .map_err(made)?;
+    Ok(())
 }
 
 /// [`create`] and [`Created::finish`] at once, for a test that has no phrase
@@ -451,7 +470,7 @@ fn initialize(
 /// backup in its file `backup`. No command looks for a backup there, not even
 /// one pointed at it (`--config`): its catalog is `catalog`, which is no
 /// backup's name. It holds no key.
-struct Staging {
+pub(crate) struct Staging {
     dir: PathBuf,
     name: String,
 }
@@ -462,7 +481,7 @@ const STAGING_PREFIX: &str = ".new-";
 impl Staging {
     /// Make a staging directory for the backup `name` in `config_dir`, with
     /// the file that names the backup in it, on disk.
-    fn make(config_dir: &Path, name: &str) -> Result<Self> {
+    pub(crate) fn make(config_dir: &Path, name: &str) -> Result<Self> {
         let dir = config_dir.join(format!("{STAGING_PREFIX}{:016x}", rand::random::<u64>()));
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -493,7 +512,7 @@ impl Staging {
     /// that a `new` left: directories (not links) of this user with a staging
     /// name whose file `backup` names it. Each is held open from when it is
     /// looked at, so what is removed is in it, wherever a path leads by then.
-    fn remove_left(config_dir: &Path, name: &str) -> Result<()> {
+    pub(crate) fn remove_left(config_dir: &Path, name: &str) -> Result<()> {
         let config = match open_directory(rustix::fs::CWD, config_dir, false) {
             Ok(Some(config)) => config,
             Ok(None) => return Ok(()),
@@ -542,13 +561,13 @@ impl Staging {
     }
 
     /// The catalog in the staging directory.
-    fn catalog(&self) -> PathBuf {
+    pub(crate) fn catalog(&self) -> PathBuf {
         self.dir.join(STAGED_CATALOG)
     }
 
     /// Remove what a `new` makes in the staging directory, then the directory.
     /// A directory that holds anything else is left.
-    fn remove(&self) -> Result<()> {
+    pub(crate) fn remove(&self) -> Result<()> {
         let cannot =
             |err: rustix::io::Errno| anyhow!("Cannot open {}: {err}", escaped_path(&self.dir));
         let Some(dir) = open_directory(rustix::fs::CWD, &self.dir, true).map_err(cannot)? else {
@@ -668,7 +687,7 @@ fn sync_directory(directory: &Path) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error that names what is there, or says that it cannot be told.
-fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) -> Result<()> {
+pub(crate) fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) -> Result<()> {
     if !is_absent(db_path)? {
         return Err(anyhow!("A backup with the name '{name}' already exists"));
     }

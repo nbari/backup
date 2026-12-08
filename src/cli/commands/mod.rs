@@ -1,5 +1,6 @@
 pub mod cmd_edit;
 pub mod cmd_new;
+pub mod cmd_recover;
 pub mod cmd_restore;
 pub mod cmd_run;
 pub mod cmd_show;
@@ -47,6 +48,7 @@ pub fn new(config_path: PathBuf) -> Command {
         .subcommand(cmd_edit::command())
         .subcommand(cmd_new::command())
         .subcommand(cmd_restore::command())
+        .subcommand(cmd_recover::command())
         .subcommand(cmd_run::command())
         .subcommand(cmd_show::command())
         .subcommand(cmd_verify::command())

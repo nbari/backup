@@ -4,6 +4,7 @@ pub mod edit;
 pub mod lock;
 pub(crate) mod publish;
 pub mod published;
+pub mod recover;
 pub mod restore;
 pub mod run;
 pub(crate) mod seal;

@@ -218,6 +218,10 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
                     format!("{stored} stored, version {version} is not complete here")
                 }
                 DestinationOutcome::Unsupported => "not supported yet, nothing stored".to_string(),
+                DestinationOutcome::Detached => {
+                    "detached, at no path: nothing stored (`backup edit` points it at one)"
+                        .to_string()
+                }
                 DestinationOutcome::Failed(_) => format!("FAILED after {stored} stored"),
             };
             format!("  {target}: {state}")
@@ -234,7 +238,9 @@ fn destination_failures(version: i64, destinations: &[DestinationReport]) -> Opt
             DestinationOutcome::Failed(reason) => {
                 Some(format!("  {}: {reason}", destination.target))
             }
-            DestinationOutcome::Supplied | DestinationOutcome::Unsupported => None,
+            DestinationOutcome::Supplied
+            | DestinationOutcome::Unsupported
+            | DestinationOutcome::Detached => None,
         })
         .collect();
     if failed.is_empty() {

@@ -54,7 +54,7 @@ pub fn command() -> Command {
                 .action(ArgAction::Append)
                 .long("rm-to")
                 .help("Remove a configured destination (the record of what it holds goes with it)")
-                .value_parser(validators::destination()),
+                .value_parser(validators::removed_destination()),
         )
 }
 

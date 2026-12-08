@@ -112,6 +112,36 @@ pub struct HeadEvidence {
     pub catalog: Option<[u8; 32]>,
 }
 
+/// What a recovery took from the destination it recovers from, once it was
+/// authenticated: the head it recovers by, and where the destination is now
+/// ([`SqliteCatalog::adopt_recovered`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RecoveredFrom<'a> {
+    /// The identity in the destination's marker, which the head binds.
+    pub ident: [u8; 16],
+    /// Where the destination is now.
+    pub target: &'a str,
+    /// The generation of the head.
+    pub generation: u64,
+    /// The BLAKE3 of the head's bytes.
+    pub head_digest: [u8; 32],
+    /// The length and the BLAKE3 of the sealed catalog the head names.
+    pub catalog: BlobDigest,
+    /// The latest completed version the head says its catalog holds.
+    pub latest_version: u64,
+}
+
+/// What a recovery changed of the destinations on record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rebound {
+    /// Where the destination recovered from was on record, when it is now
+    /// somewhere else.
+    pub moved_from: Option<String>,
+    /// The destination that was on record where it is now, detached: its
+    /// target as it was, and as it is now.
+    pub detached: Option<(String, String)>,
+}
+
 /// The publication a destination has the credit of
 /// ([`SqliteCatalog::credited_publications`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -715,6 +745,103 @@ impl SqliteCatalog {
         tx.commit()?;
 
         Ok(())
+    }
+
+    /// Adopt this catalog, which a recovery took from the destination
+    /// `from` (see DESIGN §8), in one transaction: its latest version must be
+    /// the one the head names. The destination with the identity of the head
+    /// is where it is now (one that was on record there is detached: its disk
+    /// is at no path until `edit` points it at one). The publication of the
+    /// head, which the catalog it seals could not hold, is on record, the
+    /// head at that destination is acknowledged and is its floor, and its
+    /// credit is none: what it seals is published there again before it is
+    /// sealed there. No generation up to the head's is allocated again.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog is not the one the head names (another
+    /// latest version, no destination of that identity, a publication of that
+    /// generation on record already), or cannot be written.
+    pub fn adopt_recovered(&self, from: &RecoveredFrom<'_>) -> Result<Rebound> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation = i64::try_from(from.generation)?;
+        let latest_version = i64::try_from(from.latest_version)?;
+
+        let latest: Option<i64> = tx.query_row(
+            "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if latest != Some(latest_version) {
+            return Err(anyhow!(
+                "the catalog holds {} as its latest version, and its head names version \
+                 {latest_version}",
+                latest.map_or_else(|| "no version".to_string(), |latest| latest.to_string())
+            ));
+        }
+        let (dest_id, target): (i64, String) = tx
+            .query_row(
+                "SELECT dest_id, target FROM Destinations WHERE ident = ?1",
+                params![from.ident.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("the catalog has no destination of the head's identity"))?;
+
+        let mut rebound = Rebound::default();
+        if target != from.target {
+            let there: Option<(i64, Option<Vec<u8>>)> = tx
+                .query_row(
+                    "SELECT dest_id, ident FROM Destinations WHERE target = ?1",
+                    params![from.target],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((other, ident)) = there {
+                let ident = ident
+                    .ok_or_else(|| anyhow!("{} is on record without an identity", from.target))?;
+                let detached = format!("detached:{}", hex::encode(ident));
+                tx.execute(
+                    "UPDATE Destinations SET kind = 'detached', target = ?2 WHERE dest_id = ?1",
+                    params![other, detached],
+                )?;
+                rebound.detached = Some((from.target.to_string(), detached));
+            }
+            tx.execute(
+                "UPDATE Destinations SET kind = 'filesystem', target = ?2 WHERE dest_id = ?1",
+                params![dest_id, from.target],
+            )?;
+            rebound.moved_from = Some(target);
+        }
+
+        tx.execute(
+            "INSERT INTO Publications (gen, catalog_len, catalog_digest, latest_version, state)
+             VALUES (?1, ?2, ?3, ?4, 'published')",
+            params![
+                generation,
+                stored_len(&from.catalog)?,
+                from.catalog.hash.as_slice(),
+                latest_version
+            ],
+        )
+        .map_err(|err| anyhow!("the publication of generation {generation}: {err}"))?;
+        tx.execute(
+            "INSERT INTO PublicationHeads (gen, dest_id, head_digest, state)
+             VALUES (?1, ?2, ?3, 'acknowledged')",
+            params![generation, dest_id, from.head_digest.as_slice()],
+        )?;
+        tx.execute(
+            "UPDATE Destinations SET acked_gen = 0, floor_gen = ?2, floor_head = ?3
+             WHERE dest_id = ?1",
+            params![dest_id, generation, from.head_digest.as_slice()],
+        )?;
+        tx.execute(
+            "UPDATE Generations SET catalog_gen = MAX(catalog_gen, ?1)",
+            params![generation],
+        )?;
+
+        tx.commit()?;
+        Ok(rebound)
     }
 
     /// How many copies that counted were recorded lost, ever: a number that
