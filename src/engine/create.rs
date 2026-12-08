@@ -266,8 +266,13 @@ pub(crate) fn make_destination_directories<'a>(
     // The configuration directory holds the catalogs, the key caches and what
     // goes with them: no destination is made at one of their names, however
     // it is reached.
-    let config = std::fs::canonicalize(config_dir)
-        .map_err(|err| anyhow!("Cannot look at {}: {err}", escaped_path(config_dir)))?;
+    let config = {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = std::fs::metadata(config_dir)
+            .map_err(|err| anyhow!("Cannot look at {}: {err}", escaped_path(config_dir)))?;
+        (metadata.dev(), metadata.ino())
+    };
     let mut seen: Vec<(Place, &String)> = Vec::new();
     for target in configured.iter().filter(local) {
         seen.push((Place::of(target)?.0, target));
@@ -286,7 +291,7 @@ pub(crate) fn make_destination_directories<'a>(
             ));
         }
         if is_kept_by_a_backup(Path::new(target), config_dir)
-            || is_kept_by_a_backup(&place.path, &config)
+            || is_kept_through(&place.path, config)
         {
             return Err(anyhow!(
                 "Cannot add the destination {target}: it is where the configuration directory \
@@ -314,14 +319,29 @@ pub(crate) fn make_destination_directories<'a>(
     Ok(made)
 }
 
+/// Whether `path`, resolved, leads through the configuration directory,
+/// known by its device and file number `config` (however it is reached:
+/// another mount of it included), to a name of a backup's files there (see
+/// [`is_kept_by_a_backup`]).
+fn is_kept_through(path: &Path, config: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    path.ancestors().skip(1).any(|ancestor| {
+        std::fs::metadata(ancestor).is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == config)
+            && is_kept_by_a_backup(path, ancestor)
+    })
+}
+
 /// Whether `path` is at or below a name in `config_dir` that the files of a
-/// backup have: its catalog and journal files, its key cache and the one
+/// backup have, whatever the case of its letters (a file system can take one
+/// for another): its catalog and journal files, its key cache and the one
 /// being written, its lock, its list of skipped files, or a staging directory.
 fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
     path.strip_prefix(config_dir)
         .ok()
         .and_then(|below| below.iter().next())
         .and_then(|first| first.to_str())
+        .map(str::to_ascii_lowercase)
         .is_some_and(|first| {
             first.starts_with(STAGING_PREFIX)
                 || [
@@ -503,8 +523,12 @@ impl Staging {
             let path = entry.path();
             let cannot =
                 |err: rustix::io::Errno| anyhow!("Cannot open {}: {err}", escaped_path(&path));
-            let Some(dir) = open_directory(&config, &file_name, true).map_err(cannot)? else {
-                continue;
+            // Another user's staging directory, in a configuration directory
+            // that is shared, cannot be opened: it is not this user's.
+            let dir = match open_directory(&config, &file_name, true) {
+                Ok(Some(dir)) => dir,
+                Ok(None) | Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => continue,
+                Err(err) => return Err(cannot(err)),
             };
             let owner = rustix::fs::fstat(&dir).map_err(cannot)?.st_uid;
             if owner != rustix::process::geteuid().as_raw() || !names_in(&dir, name) {
@@ -877,6 +901,8 @@ mod tests {
             cfg.join("w.db-wal").join("disk"),
             cfg.join(".w.tmp.wkey"),
             cfg.join("w-skipped_files.log"),
+            cfg.join("W.DB"),
+            cfg.join(".NEW-0123456789abcdef"),
             cfg.join("..").join(&cfg_name).join("w.db"),
             linked.join("w.db-journal"),
         ] {

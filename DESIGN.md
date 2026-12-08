@@ -374,7 +374,11 @@ contract tests (`storage::contract`).
   error that names it). No destination is made, by `new` or `edit`, at or
   below a name where the configuration directory keeps the files of any
   backup (catalog and journal files, key caches, locks, the list of skipped
-  files, staging directories), however the path leads there; and a name is
+  files, staging directories, whatever the case of the letters), however the
+  path leads there (the directory is known by its device and file number
+  along the resolved path, so another mount of it counts too); a staging
+  directory that this user cannot open is another user's and is left; and a
+  name is
   at most 237 bytes, so that every file named after it fits.
 - `highest` gives the highest generation among the heads or the catalogs, by
   number, and fails when a name there is not a generation (a canonical positive
