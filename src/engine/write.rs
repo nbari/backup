@@ -21,7 +21,7 @@ use crate::{
     db::sqlite::{IntentFound, Refused, SealedKey, SqliteCatalog, WriteIntent},
     engine::lock::CatalogLock,
     storage::{
-        AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, Store, read_blob,
+        AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, Store, check_blob, read_blob,
         spool::{Scratch, Spooled},
         store_blob,
     },
@@ -203,7 +203,7 @@ pub(crate) async fn reconcile(
         };
         let id = BlobId::new(&intent.hash)?;
         let found = if intent.conflict {
-            look_again(recorder, place, &id, scratch).await?
+            look_again(recorder, place, &id).await?
         } else {
             match read_blob(place.store, &id, intent.digest, scratch).await? {
                 BlobCopy::Blob(blob) => {
@@ -249,7 +249,6 @@ async fn look_again(
     recorder: &Recorder,
     place: &Place<'_>,
     id: &BlobId,
-    scratch: &Scratch,
 ) -> Result<Option<IntentFound>> {
     let Ok(meta) = place.store.head(&ObjectKey::Blob(id.clone())).await else {
         return Ok(None);
@@ -264,8 +263,9 @@ async fn look_again(
     let Some(active) = active.filter(|active| active.len == meta.size) else {
         return Ok(None);
     };
-    Ok(match read_blob(place.store, id, active, scratch).await? {
-        BlobCopy::Blob(_) => Some(IntentFound::Absent),
+    // Read to be compared, not kept: nothing of it is spooled.
+    Ok(match check_blob(place.store, id, active).await? {
+        BlobCopy::Blob(()) => Some(IntentFound::Absent),
         BlobCopy::Damaged | BlobCopy::Gone | BlobCopy::Unread(_) => None,
     })
 }
