@@ -1,0 +1,478 @@
+//! An S3 bucket on loopback for the tests: objects in memory, listing with
+//! continuation tokens, conditional creates, ranges and multipart uploads,
+//! answered over plain HTTP/1.1 (one request per connection). A test can put
+//! a hook in front of it to answer a request its own way: another status, a
+//! page it wrote, or an answer cut short.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
+
+pub const BUCKET: &str = "bucket";
+const MODIFIED: &str = "Tue, 01 Dec 2026 00:00:00 GMT";
+
+/// A request as the bucket got it.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub method: String,
+    /// The object key: the path after the bucket, empty for the bucket.
+    pub key: String,
+    pub query: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// An answer.
+#[derive(Clone, Debug)]
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn new(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+
+    pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    /// An S3 error document.
+    pub fn error(status: u16, code: &str) -> Self {
+        Self::new(status)
+            .header("Content-Type", "application/xml")
+            .body(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code>\
+                 <Message>{code}</Message></Error>"
+            ))
+    }
+}
+
+/// How a request is answered.
+pub enum Answer {
+    Reply(Reply),
+    /// The head of `reply` and this many bytes of its body, then the
+    /// connection is closed: an answer cut short.
+    Cut(Reply, usize),
+}
+
+impl From<Reply> for Answer {
+    fn from(reply: Reply) -> Self {
+        Self::Reply(reply)
+    }
+}
+
+type Hook = Box<dyn FnMut(&Request, &mut State) -> Option<Answer> + Send>;
+
+/// A multipart upload under way.
+#[derive(Default)]
+pub struct Upload {
+    pub key: String,
+    pub parts: BTreeMap<u16, Vec<u8>>,
+}
+
+/// What the bucket holds, and what it was asked.
+#[derive(Default)]
+pub struct State {
+    pub objects: BTreeMap<String, Vec<u8>>,
+    pub uploads: BTreeMap<String, Upload>,
+    next_upload: u64,
+    /// `METHOD key?query-names` of every request, in order.
+    pub log: Vec<String>,
+}
+
+/// The bucket and its server.
+#[derive(Clone)]
+pub struct Mock {
+    pub addr: SocketAddr,
+    state: Arc<Mutex<State>>,
+    hook: Arc<Mutex<Option<Hook>>>,
+}
+
+impl Mock {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock = Self {
+            addr: listener.local_addr().unwrap(),
+            state: Arc::default(),
+            hook: Arc::default(),
+        };
+        let server = mock.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let server = server.clone();
+                tokio::spawn(async move { server.serve(stream).await });
+            }
+        });
+        mock
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Answer requests with `hook` first: what it answers is sent, `None`
+    /// leaves the request to the bucket.
+    pub fn hook(&self, hook: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    async fn serve(&self, stream: TcpStream) {
+        let mut stream = BufReader::new(stream);
+        let Some(request) = read_request(&mut stream).await else {
+            return;
+        };
+        let answer = {
+            let mut state = self.state.lock().unwrap();
+            let names: Vec<&str> = request.query.keys().map(String::as_str).collect();
+            let entry = format!("{} {}?{}", request.method, request.key, names.join("&"));
+            state.log.push(entry);
+            let hooked = self
+                .hook
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|hook| hook(&request, &mut state));
+            hooked.unwrap_or_else(|| state.answer(&request).into())
+        };
+        let head_only = request.method == "HEAD";
+        let (reply, cut) = match answer {
+            Answer::Reply(reply) => (reply, None),
+            Answer::Cut(reply, len) => (reply, Some(len)),
+        };
+        let _ = write_reply(stream.get_mut(), &reply, head_only, cut).await;
+    }
+}
+
+async fn read_request(stream: &mut BufReader<TcpStream>) -> Option<Request> {
+    let mut line = String::new();
+    stream.read_line(&mut line).await.ok()?;
+    let mut words = line.split_whitespace();
+    let method = words.next()?.to_string();
+    let target = words.next()?.to_string();
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.ok()?;
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|len| len.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await.ok()?;
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let key = path
+        .strip_prefix(&format!("/{BUCKET}"))?
+        .trim_start_matches('/');
+    let query = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode(name), decode(value))
+        })
+        .collect();
+    Some(Request {
+        method,
+        key: decode(key),
+        query,
+        headers,
+        body,
+    })
+}
+
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&text[at + 1..at + 3], 16)
+        {
+            out.push(byte);
+            at += 3;
+            continue;
+        }
+        out.push(if bytes[at] == b'+' { b' ' } else { bytes[at] });
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn write_reply(
+    stream: &mut TcpStream,
+    reply: &Reply,
+    head_only: bool,
+    cut: Option<usize>,
+) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", reply.status);
+    let has_len = reply
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    for (name, value) in &reply.headers {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    if !has_len {
+        let _ = write!(head, "Content-Length: {}\r\n", reply.body.len());
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if !head_only {
+        let len = cut.unwrap_or(reply.body.len()).min(reply.body.len());
+        stream.write_all(&reply.body[..len]).await?;
+    }
+    stream.flush().await?;
+    stream.shutdown().await
+}
+
+fn etag(bytes: &[u8]) -> String {
+    format!("\"{}\"", &blake3::hash(bytes).to_hex()[..32])
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+impl State {
+    /// The bucket's own answer to `request`.
+    pub fn answer(&mut self, request: &Request) -> Reply {
+        let q = &request.query;
+        match (request.method.as_str(), request.key.is_empty()) {
+            ("GET", true) if q.contains_key("uploads") => self.uploads_page(),
+            ("GET", true) => self.page(request),
+            ("HEAD", false) => match self.objects.get(&request.key) {
+                Some(bytes) => Reply::new(200)
+                    .header("Content-Length", bytes.len().to_string())
+                    .header("ETag", etag(bytes))
+                    .header("Last-Modified", MODIFIED),
+                None => Reply::new(404),
+            },
+            ("GET", false) => self.get(request),
+            ("PUT", false) if q.contains_key("uploadId") => self.part(request),
+            ("PUT", false) => self.put(request),
+            ("POST", false) if q.contains_key("uploads") => self.create_upload(request),
+            ("POST", false) if q.contains_key("uploadId") => self.complete(request),
+            ("DELETE", false) if q.contains_key("uploadId") => {
+                match self.uploads.remove(&q["uploadId"]) {
+                    Some(_) => Reply::new(204),
+                    None => Reply::error(404, "NoSuchUpload"),
+                }
+            }
+            ("DELETE", false) => {
+                self.objects.remove(&request.key);
+                Reply::new(204)
+            }
+            _ => Reply::error(400, "InvalidRequest"),
+        }
+    }
+
+    fn get(&self, request: &Request) -> Reply {
+        let Some(bytes) = self.objects.get(&request.key) else {
+            return Reply::error(404, "NoSuchKey");
+        };
+        let Some(range) = request.headers.get("range") else {
+            return Reply::new(200)
+                .header("ETag", etag(bytes))
+                .header("Last-Modified", MODIFIED)
+                .body(bytes.clone());
+        };
+        let spec = range.strip_prefix("bytes=").unwrap_or_default();
+        let (start, end) = spec.split_once('-').unwrap_or(("", ""));
+        let start: usize = start.parse().unwrap_or(0);
+        let end: usize = end
+            .parse::<usize>()
+            .map_or(bytes.len(), |end| end + 1)
+            .min(bytes.len());
+        if start >= end {
+            return Reply::error(416, "InvalidRange");
+        }
+        Reply::new(206)
+            .header(
+                "Content-Range",
+                format!("bytes {start}-{}/{}", end - 1, bytes.len()),
+            )
+            .header("ETag", etag(bytes))
+            .body(bytes[start..end].to_vec())
+    }
+
+    fn put(&mut self, request: &Request) -> Reply {
+        if request.headers.get("if-none-match").map(String::as_str) == Some("*")
+            && self.objects.contains_key(&request.key)
+        {
+            return Reply::error(412, "PreconditionFailed");
+        }
+        let tag = etag(&request.body);
+        self.objects
+            .insert(request.key.clone(), request.body.clone());
+        Reply::new(200).header("ETag", tag)
+    }
+
+    fn create_upload(&mut self, request: &Request) -> Reply {
+        self.next_upload += 1;
+        let id = format!("upload-{}", self.next_upload);
+        self.uploads.insert(
+            id.clone(),
+            Upload {
+                key: request.key.clone(),
+                parts: BTreeMap::new(),
+            },
+        );
+        Reply::new(200).body(format!(
+            "<InitiateMultipartUploadResult><Bucket>{BUCKET}</Bucket><Key>{}</Key>\
+             <UploadId>{id}</UploadId></InitiateMultipartUploadResult>",
+            escape(&request.key)
+        ))
+    }
+
+    fn part(&mut self, request: &Request) -> Reply {
+        let number: u16 = request.query["partNumber"].parse().unwrap_or(0);
+        let Some(upload) = self.uploads.get_mut(&request.query["uploadId"]) else {
+            return Reply::error(404, "NoSuchUpload");
+        };
+        upload.parts.insert(number, request.body.clone());
+        Reply::new(200).header("ETag", etag(&request.body))
+    }
+
+    fn complete(&mut self, request: &Request) -> Reply {
+        let id = &request.query["uploadId"];
+        if !self.uploads.contains_key(id) {
+            return Reply::error(404, "NoSuchUpload");
+        }
+        if request.headers.get("if-none-match").map(String::as_str) == Some("*")
+            && self.objects.contains_key(&request.key)
+        {
+            self.uploads.remove(id);
+            return Reply::error(412, "PreconditionFailed");
+        }
+        let body = String::from_utf8_lossy(&request.body);
+        let numbers: Vec<u16> = body
+            .split("<PartNumber>")
+            .skip(1)
+            .filter_map(|rest| rest.split('<').next()?.parse().ok())
+            .collect();
+        let upload = self.uploads.remove(id).unwrap_or_default();
+        let mut bytes = Vec::new();
+        for number in numbers {
+            match upload.parts.get(&number) {
+                Some(part) => bytes.extend_from_slice(part),
+                None => return Reply::error(400, "InvalidPart"),
+            }
+        }
+        let tag = etag(&bytes);
+        self.objects.insert(request.key.clone(), bytes);
+        Reply::new(200).body(format!(
+            "<CompleteMultipartUploadResult><Bucket>{BUCKET}</Bucket><Key>{}</Key>\
+             <ETag>{}</ETag></CompleteMultipartUploadResult>",
+            escape(&request.key),
+            escape(&tag)
+        ))
+    }
+
+    /// A page of `ListObjectsV2`: the token is the last key of the page before.
+    fn page(&self, request: &Request) -> Reply {
+        let q = &request.query;
+        let prefix = q.get("prefix").cloned().unwrap_or_default();
+        let max: usize = q
+            .get("max-keys")
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(1000);
+        let token = q.get("continuation-token");
+        let after = token.map(|token| token.trim_start_matches("t:").to_string());
+        let keys: Vec<(&String, &Vec<u8>)> = self
+            .objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .filter(|(key, _)| after.as_ref().is_none_or(|after| *key > after))
+            .collect();
+        let page = &keys[..keys.len().min(max)];
+        let truncated = keys.len() > page.len();
+        let mut xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>{BUCKET}</Name>\
+             <Prefix>{}</Prefix><MaxKeys>{max}</MaxKeys><KeyCount>{}</KeyCount>\
+             <IsTruncated>{truncated}</IsTruncated>",
+            escape(&prefix),
+            page.len()
+        );
+        if let Some(token) = token {
+            let _ = write!(
+                xml,
+                "<ContinuationToken>{}</ContinuationToken>",
+                escape(token)
+            );
+        }
+        if truncated && let Some((last, _)) = page.last() {
+            let _ = write!(
+                xml,
+                "<NextContinuationToken>t:{}</NextContinuationToken>",
+                escape(last)
+            );
+        }
+        for (key, bytes) in page {
+            let _ = write!(
+                xml,
+                "<Contents><Key>{}</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified>\
+                 <ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                escape(key),
+                escape(&etag(bytes)),
+                bytes.len()
+            );
+        }
+        xml.push_str("</ListBucketResult>");
+        Reply::new(200)
+            .header("Content-Type", "application/xml")
+            .body(xml)
+    }
+
+    fn uploads_page(&self) -> Reply {
+        let mut xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult>\
+             <Bucket>{BUCKET}</Bucket><IsTruncated>false</IsTruncated>"
+        );
+        for (id, upload) in &self.uploads {
+            let _ = write!(
+                xml,
+                "<Upload><Key>{}</Key><UploadId>{id}</UploadId>\
+                 <Initiated>2026-12-01T00:00:00.000Z</Initiated></Upload>",
+                escape(&upload.key)
+            );
+        }
+        xml.push_str("</ListMultipartUploadsResult>");
+        Reply::new(200).body(xml)
+    }
+}

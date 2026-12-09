@@ -57,14 +57,20 @@ jiff = { version = "1.1.0", default-features = false, features = ["std"] }
 r2d2 = "0.8.10"
 r2d2_sqlite = "0.38.0"
 rand = "0.10.4"
+reqwest = { version = "0.13", default-features = false }
 rpassword = "7"
 rusqlite = { version = "0.43", features = ["backup", "bundled", "unlock_notify"] }
+# The S3 client, pinned to a reviewed commit of s3m's sandbox until the
+# release that has what S3 destinations need (s3m 0.27.0). Without its
+# `stream` feature: the client and the host configuration alone.
+s3m-core = { git = "https://github.com/s3m/s3m", rev = "0b94b355a6dc84fba77fb40d564db250674a7c72", default-features = false }
 scheduled-thread-pool = "0.2.8"
 sha2 = "0.11.3"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-normalization = "0.1.26"
+url = "2.5"
 x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets"] }
 zeroize = "1"
 zstd = "0.14.5"
@@ -74,6 +80,8 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["fs", "process"] }
 
 [dev-dependencies]
+quick-xml = { version = "0.42", features = ["serialize"] }
+secrecy = "0.10"
 tempfile = "3.27"
 
 [package.metadata.generate-rpm]

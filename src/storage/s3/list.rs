@@ -1,0 +1,243 @@
+//! A listing that is whole or none: every page is checked to answer the
+//! request it was sent for before anything is taken from it, so a page that
+//! was not read, answers another request, or was cut short never proves an
+//! absence or a highest generation.
+
+use super::{
+    S3Store,
+    error::{Kind, Op, S3Error},
+};
+use s3m_core::s3::{actions::ListObjectsV2, responses::ListBucketResult};
+use std::{collections::HashSet, fmt};
+
+/// An object a listing gave: its name and its size.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Listed {
+    pub key: String,
+    pub size: u64,
+}
+
+/// What a page was asked for.
+struct Asked<'a> {
+    bucket: &'a str,
+    prefix: &'a str,
+    max_keys: u32,
+    /// The continuation token sent, on a page after the first.
+    token: Option<&'a str>,
+}
+
+impl S3Store {
+    /// Every object whose name begins with `prefix`, page by page, given to
+    /// `take` in the order of their names. `object` says in a message what
+    /// is listed.
+    pub(super) async fn list(
+        &self,
+        prefix: &str,
+        max_keys: u32,
+        object: &(dyn fmt::Display + Sync),
+        mut take: impl FnMut(Listed) -> Result<(), S3Error>,
+    ) -> Result<(), S3Error> {
+        let mut token: Option<String> = None;
+        let mut seen = HashSet::new();
+        let mut last: Option<String> = None;
+        loop {
+            let mut request =
+                ListObjectsV2::new(Some(prefix.to_string()), None, Some(max_keys.to_string()));
+            request.continuation_token.clone_from(&token);
+            let page = self
+                .retrying(Op::List, object, || async {
+                    Ok(request.request(self.s3()).await?)
+                })
+                .await?;
+            let asked = Asked {
+                bucket: &self.inner.bucket,
+                prefix,
+                max_keys,
+                token: token.as_deref(),
+            };
+            let next = check(&asked, &page, last.as_deref())
+                .map_err(|what| self.error(Op::List, object, Kind::Protocol(what)))?;
+            last = page.contents.last().map(|entry| entry.key.clone()).or(last);
+            for entry in page.contents {
+                take(Listed {
+                    key: entry.key,
+                    size: entry.size,
+                })?;
+            }
+            match next {
+                None => return Ok(()),
+                Some(next) if !seen.insert(next.clone()) => {
+                    return Err(self.error(
+                        Op::List,
+                        object,
+                        Kind::Protocol("a listing that gave a continuation token twice"),
+                    ));
+                }
+                Some(next) => token = Some(next),
+            }
+        }
+    }
+}
+
+/// Check that `page` answers `asked`, whose last key before it was `last`,
+/// and give the token of the next page (`None` on the last one), or what is
+/// wrong with it.
+fn check(
+    asked: &Asked<'_>,
+    page: &ListBucketResult,
+    last: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    if page.name != asked.bucket || page.prefix != asked.prefix {
+        return Err("a page of a listing that answers another request");
+    }
+    if u32::try_from(page.max_keys).ok() != Some(asked.max_keys) {
+        return Err("a page of a listing with another page size");
+    }
+    if page
+        .common_prefixes
+        .as_ref()
+        .is_some_and(|common| !common.is_empty())
+    {
+        return Err("a page of a listing with common prefixes, which were not asked for");
+    }
+    let read = page.contents.len();
+    match page.key_count.value() {
+        Some(&count)
+            if usize::try_from(count).ok() == Some(read) && count <= u64::from(asked.max_keys) => {}
+        _ => return Err("a page of a listing whose key count is not what it gave"),
+    }
+    let echo = &page.continuation_token;
+    let echoed = match asked.token {
+        Some(sent) => echo.value().is_some_and(|token| token == sent),
+        None => echo.is_absent() || echo.is_blank(),
+    };
+    if !echoed || !(page.start_after.is_absent() || page.start_after.is_blank()) {
+        return Err("a page of a listing that does not echo its request");
+    }
+    let mut before = last;
+    for entry in &page.contents {
+        if !entry.key.is_ascii() || !entry.key.starts_with(asked.prefix) {
+            return Err("a listing with a name outside of what was asked for");
+        }
+        if before.is_some_and(|before| entry.key.as_str() <= before) {
+            return Err("a listing whose names do not rise");
+        }
+        before = Some(&entry.key);
+    }
+    if !page.is_truncated {
+        return Ok(None);
+    }
+    match &page.next_continuation_token {
+        Some(next) if read > 0 && next.is_ascii() && !next.trim().is_empty() => {
+            Ok(Some(next.clone()))
+        }
+        _ => Err("a page of a listing cut short without a way on"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    fn page(xml: &str) -> Result<ListBucketResult> {
+        Ok(quick_xml::de::from_str(&format!(
+            "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys>{xml}\
+             </ListBucketResult>"
+        ))?)
+    }
+
+    fn contents(keys: &[&str]) -> String {
+        use std::fmt::Write as _;
+        keys.iter().fold(String::new(), |mut xml, key| {
+            let _ = write!(
+                xml,
+                "<Contents><Key>{key}</Key><LastModified>x</LastModified><Size>1</Size>\
+                 </Contents>"
+            );
+            xml
+        })
+    }
+
+    const FIRST: Asked<'static> = Asked {
+        bucket: "b",
+        prefix: "p/",
+        max_keys: 2,
+        token: None,
+    };
+    const LATER: Asked<'static> = Asked {
+        token: Some("t1"),
+        ..FIRST
+    };
+
+    #[test]
+    fn a_page_that_answers_its_request_is_taken() -> Result<()> {
+        let last = page(&format!(
+            "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>{}",
+            contents(&["p/a"])
+        ))?;
+        assert_eq!(check(&FIRST, &last, None), Ok(None));
+        let cut = page(&format!(
+            "<KeyCount>2</KeyCount><IsTruncated>true</IsTruncated>\
+             <NextContinuationToken>t1</NextContinuationToken>{}",
+            contents(&["p/a", "p/b"])
+        ))?;
+        assert_eq!(check(&FIRST, &cut, None), Ok(Some("t1".to_string())));
+        let later = page(&format!(
+            "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>\
+             <ContinuationToken>t1</ContinuationToken><StartAfter/>{}",
+            contents(&["p/c"])
+        ))?;
+        assert_eq!(check(&LATER, &later, Some("p/b")), Ok(None));
+        let empty = page("<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>")?;
+        assert_eq!(check(&FIRST, &empty, None), Ok(None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_that_does_not_answer_its_request_fails() -> Result<()> {
+        let refused = [
+            // Entries that were not read, or more than were asked for.
+            (FIRST, "<IsTruncated>false</IsTruncated>".to_string(), None),
+            (FIRST, format!("<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{}", contents(&["p/a"])), None),
+            (FIRST, "<KeyCount>3</KeyCount><IsTruncated>false</IsTruncated>".to_string(), None),
+            (FIRST, "<KeyCount>x</KeyCount><IsTruncated>false</IsTruncated>".to_string(), None),
+            // A cursor that is not the one sent.
+            (LATER, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>{}", contents(&["p/c"])), Some("p/b")),
+            (LATER, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><ContinuationToken>t2</ContinuationToken>{}", contents(&["p/c"])), Some("p/b")),
+            (LATER, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><ContinuationToken>  </ContinuationToken>{}", contents(&["p/c"])), Some("p/b")),
+            (LATER, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><ContinuationToken>t1</ContinuationToken><ContinuationToken>t1</ContinuationToken>{}", contents(&["p/c"])), Some("p/b")),
+            (FIRST, "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><ContinuationToken>t0</ContinuationToken>".to_string(), None),
+            (FIRST, "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><StartAfter>p/a</StartAfter>".to_string(), None),
+            // Names outside, not rising, or not ASCII.
+            (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>{}", contents(&["q/a"])), None),
+            (FIRST, format!("<KeyCount>2</KeyCount><IsTruncated>false</IsTruncated>{}", contents(&["p/b", "p/a"])), None),
+            (LATER, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><ContinuationToken>t1</ContinuationToken>{}", contents(&["p/a"])), Some("p/b")),
+            (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>{}", contents(&["p/\u{fffd}"])), None),
+            // Common prefixes.
+            (FIRST, "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>p/x/</Prefix></CommonPrefixes>".to_string(), None),
+            // Cut short without a way on.
+            (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated>{}", contents(&["p/a"])), None),
+            (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken> </NextContinuationToken>{}", contents(&["p/a"])), None),
+            (FIRST, "<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken>".to_string(), None),
+            (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t\u{e9}</NextContinuationToken>{}", contents(&["p/a"])), None),
+        ];
+        for (asked, xml, last) in refused {
+            assert!(check(&asked, &page(&xml)?, last).is_err(), "{xml}");
+        }
+        let other = |name: &str, prefix: &str, max: &str| -> Result<ListBucketResult> {
+            Ok(quick_xml::de::from_str(&format!(
+                "<ListBucketResult><Name>{name}</Name><Prefix>{prefix}</Prefix>\
+                 <MaxKeys>{max}</MaxKeys><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>\
+                 </ListBucketResult>"
+            ))?)
+        };
+        for (name, prefix, max) in [("c", "p/", "2"), ("b", "p", "2"), ("b", "p/", "3")] {
+            assert!(
+                check(&FIRST, &other(name, prefix, max)?, None).is_err(),
+                "{name} {prefix} {max}"
+            );
+        }
+        Ok(())
+    }
+}

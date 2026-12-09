@@ -1,0 +1,293 @@
+//! A blob longer than a part goes up in parts, and is created only where
+//! nothing is: the completion is conditional (`If-None-Match: *`).
+//!
+//! Parts are sent a few at a time, each from its range of the spool, and a
+//! part that fails is sent again with the same number and bytes. The
+//! completion is a state machine: a lost answer completes again; an upload
+//! that is gone (`NoSuchUpload`) or refused (412) means an object is at the
+//! name, which is compared; one that turns out not to be there spends the
+//! upload, and a fresh one is started (twice at most, within the completion's
+//! one budget); a 409 starts a fresh one too. An upload that is given up is
+//! aborted, best effort; what is left is swept at the next admission.
+
+use super::{
+    PARTS_PER_UPLOAD, S3Store, body,
+    error::{Kind, Op},
+    write::Compared,
+};
+use crate::storage::{AlreadyThere, ObjectKey, spool::Spooled};
+use anyhow::{Result, bail};
+use futures::{StreamExt, TryStreamExt};
+use s3m_core::s3::{
+    RequestOptions,
+    actions::{
+        AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, Part,
+        UploadPartReader,
+    },
+};
+use std::collections::BTreeMap;
+
+/// The longest object backup sends to any provider: R2's limit.
+const MAX_OBJECT: u64 = (5 << 40) - (5 << 30);
+/// The longest part backup sends: R2's limit for a request.
+const MAX_PART: u64 = (5 << 30) - (5 << 20);
+/// How many fresh uploads a create may start after its first.
+const FRESH: u32 = 2;
+
+/// What a completion came to.
+enum Completed {
+    /// The object is the blob.
+    Done,
+    /// The upload is spent: a fresh one is needed.
+    Again,
+}
+
+impl S3Store {
+    pub(super) async fn create_in_parts(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
+        let name = self.name(key);
+        let len = blob.digest().len;
+        let size = part_size(len, self.inner.policy.part, self.inner.policy.max_parts)?;
+        let mut fresh = 0;
+        let mut completing = 0;
+        loop {
+            let upload = self.start(key, &name).await?;
+            let parts = match self.send_parts(key, &name, &upload, blob, size).await {
+                Ok(parts) => parts,
+                Err(err) => {
+                    self.abort(&name, &upload).await;
+                    return Err(err);
+                }
+            };
+            match self
+                .complete(key, &name, &upload, parts, blob, &mut completing)
+                .await?
+            {
+                Completed::Done => return Ok(()),
+                Completed::Again if fresh < FRESH && completing < self.inner.policy.tries => {
+                    fresh += 1;
+                }
+                Completed::Again => {
+                    return Err(self
+                        .error(
+                            Op::Complete,
+                            key,
+                            Kind::Protocol("an upload that had to be started again too many times"),
+                        )
+                        .into());
+                }
+            }
+        }
+    }
+
+    async fn start(&self, key: &ObjectKey, name: &str) -> Result<String> {
+        let request = CreateMultipartUpload::new(name, None, None, None, None);
+        let started = self
+            .retrying(Op::Upload, key, || async {
+                Ok(request.request(self.s3()).await?)
+            })
+            .await?;
+        if started.upload_id.trim().is_empty() {
+            bail!(self.error(
+                Op::Upload,
+                key,
+                Kind::Protocol("an upload started without an id")
+            ));
+        }
+        Ok(started.upload_id)
+    }
+
+    async fn send_parts(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+        upload: &str,
+        blob: &Spooled,
+        size: u64,
+    ) -> Result<BTreeMap<u16, Part>> {
+        let len = blob.digest().len;
+        let count = len.div_ceil(size).max(1);
+        let digests = blob
+            .part_digests()
+            .filter(|parts| parts.part == size && parts.sha256.len() as u64 == count)
+            .map(|parts| parts.sha256.clone());
+        futures::stream::iter(0..count)
+            .map(|index| {
+                let sha256 = digests
+                    .as_ref()
+                    .and_then(|all| all.get(usize::try_from(index).ok()?).copied());
+                let range = index * size..((index + 1) * size).min(len);
+                async move {
+                    let number = u16::try_from(index + 1)?;
+                    let etag = self
+                        .send_part(key, name, upload, blob, number, range, sha256)
+                        .await?;
+                    Ok::<_, anyhow::Error>((
+                        number,
+                        Part {
+                            etag,
+                            number,
+                            checksum: None,
+                        },
+                    ))
+                }
+            })
+            .buffer_unordered(PARTS_PER_UPLOAD)
+            .try_collect()
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_part(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+        upload: &str,
+        blob: &Spooled,
+        number: u16,
+        range: std::ops::Range<u64>,
+        sha256: Option<[u8; 32]>,
+    ) -> Result<String> {
+        let _permit = self.inner.parts.acquire().await?;
+        let sha256 = match sha256 {
+            Some(sha256) => sha256,
+            None => body::sha256(blob, range.clone()).await?,
+        };
+        let len = range.end - range.start;
+        Ok(self
+            .retrying(Op::Upload, key, || async {
+                let reader = body::PartReader::new(blob, range.clone());
+                Ok(
+                    UploadPartReader::new(name, upload, number, reader, len, sha256)
+                        .request(self.s3(), &RequestOptions::new())
+                        .await?,
+                )
+            })
+            .await?)
+    }
+
+    /// Complete `upload`, counting each try in `completing`, the budget that
+    /// every completion of the create shares.
+    async fn complete(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+        upload: &str,
+        parts: BTreeMap<u16, Part>,
+        blob: &Spooled,
+        completing: &mut u32,
+    ) -> Result<Completed> {
+        loop {
+            *completing += 1;
+            let request =
+                CompleteMultipartUpload::new(name, upload, parts.clone(), None).if_none_match();
+            let kind = match request.request(self.s3()).await {
+                Ok(result)
+                    if result.bucket == self.inner.bucket
+                        && result.key == name
+                        && !result.e_tag.trim().is_empty() =>
+                {
+                    return Ok(Completed::Done);
+                }
+                // Not the answer of this upload: the intent stays on record.
+                Ok(_) => {
+                    return Err(self
+                        .error(
+                            Op::Complete,
+                            key,
+                            Kind::Protocol("a completion that answers another upload"),
+                        )
+                        .into());
+                }
+                Err(err) => Kind::of(&err),
+            };
+            match kind {
+                Kind::NoSuchUpload => return self.compared(key, blob).await,
+                Kind::Precondition => {
+                    let compared = self.compared(key, blob).await;
+                    self.abort(name, upload).await;
+                    return compared;
+                }
+                Kind::Conflict => {
+                    self.abort(name, upload).await;
+                    return Ok(Completed::Again);
+                }
+                // An answer that cannot be told may be a completion that was
+                // done: complete again, within the budget, and never abort.
+                kind if (kind.is_transient() || ambiguous(kind))
+                    && *completing < self.inner.policy.tries =>
+                {
+                    tokio::time::sleep(self.pause(*completing)).await;
+                    continue;
+                }
+                kind if kind.is_transient() || ambiguous(kind) => {}
+                _ => self.abort(name, upload).await,
+            }
+            return Err(self.error(Op::Complete, key, kind).into());
+        }
+    }
+
+    /// What the object at the name is, after a completion that found one.
+    async fn compared(&self, key: &ObjectKey, blob: &Spooled) -> Result<Completed> {
+        match self.compare(key, blob).await? {
+            Compared::Same => Ok(Completed::Done),
+            Compared::Other => Err(AlreadyThere { key: key.clone() }.into()),
+            Compared::Gone => Ok(Completed::Again),
+        }
+    }
+
+    /// Abort `upload`, best effort: what is left is swept at the next
+    /// admission.
+    async fn abort(&self, name: &str, upload: &str) {
+        let request = AbortMultipartUpload::new(name, upload);
+        if let Err(err) = request.request_if_open(self.s3()).await {
+            tracing::debug!(destination = %self.label(), kind = %Kind::of(&err), "an upload was not aborted");
+        }
+    }
+}
+
+/// Whether a failed completion may have been done: an answer that cannot be
+/// read, or an error in a 200 whose code is not one that is told.
+const fn ambiguous(kind: Kind) -> bool {
+    matches!(kind, Kind::Protocol(_) | Kind::Status(200, _))
+}
+
+/// The length of the parts of a blob of `len` bytes: `part`, unless that
+/// makes more than `max_parts`, and then the length that makes that many,
+/// rounded up to a MiB. A blob or a part longer than backup sends is refused
+/// before anything is sent.
+fn part_size(len: u64, part: u64, max_parts: u64) -> Result<u64> {
+    if len > MAX_OBJECT {
+        bail!(
+            "a blob of {len} bytes is longer than backup sends to an S3 destination \
+             ({MAX_OBJECT} bytes, the lowest limit of the providers)"
+        );
+    }
+    let size = if len.div_ceil(part) <= max_parts {
+        part
+    } else {
+        len.div_ceil(max_parts).next_multiple_of(1 << 20)
+    };
+    if size > MAX_PART {
+        bail!("a blob of {len} bytes needs parts longer than backup sends ({MAX_PART} bytes)");
+    }
+    Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_are_of_a_part_or_longer_when_there_would_be_too_many() -> Result<()> {
+        let part = 128 << 20;
+        assert_eq!(part_size(1, part, 10_000)?, part);
+        assert_eq!(part_size(part * 10_000, part, 10_000)?, part);
+        let longer = part_size(part * 10_000 + 1, part, 10_000)?;
+        assert!(longer > part && longer % (1 << 20) == 0);
+        assert!((part * 10_000 + 1).div_ceil(longer) <= 10_000);
+        assert!(part_size(MAX_OBJECT + 1, part, 10_000).is_err());
+        assert!(part_size(MAX_OBJECT, part, 10_000).is_ok());
+        assert_eq!(part_size(10 << 20, 1 << 20, 4)?, 3 << 20);
+        Ok(())
+    }
+}

@@ -9,12 +9,16 @@
 //! nothing that a destination does not get as well.
 //!
 //! The digest of the blob is taken while it is written, so what is spooled is
-//! known by its length and hash without being read again.
+//! known by its length and hash without being read again. A scratch that
+//! feeds an S3 destination also takes the SHA-256 of each part of a blob as
+//! it is written ([`Scratch::digesting_parts`]): a request is signed with the
+//! SHA-256 of its body, and a part is then read once, to be sent.
 
 use crate::utils::{
     format::escaped_path,
     hash::{BlobDigest, BlobDigester},
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Write},
@@ -42,6 +46,8 @@ static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct Scratch {
     directory: Arc<Path>,
     in_memory: usize,
+    /// The length of the parts whose SHA-256 is taken, when it is.
+    parts: Option<u64>,
 }
 
 impl Scratch {
@@ -52,6 +58,7 @@ impl Scratch {
         Self {
             directory: Arc::from(directory.into()),
             in_memory: SPOOL_MEMORY,
+            parts: None,
         }
     }
 
@@ -76,6 +83,14 @@ impl Scratch {
         self
     }
 
+    /// The same directory, and the SHA-256 of each `part` bytes of a blob
+    /// taken as it is written (the last part may be shorter).
+    #[must_use]
+    pub fn digesting_parts(mut self, part: u64) -> Self {
+        self.parts = Some(part.max(1));
+        self
+    }
+
     /// Something to write a blob to.
     #[must_use]
     pub fn spool(&self) -> Spool {
@@ -83,6 +98,7 @@ impl Scratch {
             scratch: self.clone(),
             body: Body::Memory(Vec::new()),
             digester: BlobDigester::default(),
+            parts: self.parts.map(PartDigester::new),
         }
     }
 
@@ -153,6 +169,7 @@ pub struct Spool {
     scratch: Scratch,
     body: Body,
     digester: BlobDigester,
+    parts: Option<PartDigester>,
 }
 
 impl Spool {
@@ -162,6 +179,58 @@ impl Spool {
         Spooled {
             digest: self.digester.digest(),
             body: Arc::new(self.body),
+            parts: self.parts.map(|parts| Arc::new(parts.finish())),
+        }
+    }
+}
+
+/// The SHA-256 of each part of a blob, in order: every part but the last is
+/// `part` bytes long, and an empty blob has one empty part.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartDigests {
+    pub part: u64,
+    pub sha256: Vec<[u8; 32]>,
+}
+
+/// Takes the SHA-256 of each part of what is written.
+struct PartDigester {
+    part: u64,
+    filled: u64,
+    hasher: Sha256,
+    done: Vec<[u8; 32]>,
+}
+
+impl PartDigester {
+    fn new(part: u64) -> Self {
+        Self {
+            part,
+            filled: 0,
+            hasher: Sha256::new(),
+            done: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let room = usize::try_from(self.part - self.filled).unwrap_or(usize::MAX);
+            let (now, rest) = bytes.split_at(room.min(bytes.len()));
+            self.hasher.update(now);
+            self.filled += u64::try_from(now.len()).unwrap_or(u64::MAX);
+            if self.filled == self.part {
+                self.done.push(self.hasher.finalize_reset().into());
+                self.filled = 0;
+            }
+            bytes = rest;
+        }
+    }
+
+    fn finish(mut self) -> PartDigests {
+        if self.filled > 0 || self.done.is_empty() {
+            self.done.push(self.hasher.finalize().into());
+        }
+        PartDigests {
+            part: self.part,
+            sha256: self.done,
         }
     }
 }
@@ -191,8 +260,12 @@ impl Write for Spool {
                 .write(bytes)
                 .map_err(|err| self.scratch.trouble(&err))?,
         };
-        self.digester
-            .write_all(bytes.get(..taken).unwrap_or_default())?;
+        let taken = bytes.get(..taken).unwrap_or_default();
+        self.digester.write_all(taken)?;
+        if let Some(parts) = &mut self.parts {
+            parts.take(taken);
+        }
+        let taken = taken.len();
 
         Ok(taken)
     }
@@ -208,6 +281,7 @@ impl Write for Spool {
 pub struct Spooled {
     body: Arc<Body>,
     digest: BlobDigest,
+    parts: Option<Arc<PartDigests>>,
 }
 
 impl Spooled {
@@ -217,6 +291,45 @@ impl Spooled {
         Self {
             digest: BlobDigest::of(&blob),
             body: Arc::new(Body::Memory(blob)),
+            parts: None,
+        }
+    }
+
+    /// The SHA-256 of each part of the blob, when they were taken as it was
+    /// written.
+    #[must_use]
+    pub fn part_digests(&self) -> Option<&PartDigests> {
+        self.parts.as_deref()
+    }
+
+    /// Read the blob from `offset` into `buf`, as far as both go: how many
+    /// bytes were read, 0 at its end. By position, so it can be read from
+    /// several places at once.
+    ///
+    /// # Errors
+    /// Returns an error if the file the blob is in cannot be read.
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let left = self.digest.len.saturating_sub(offset);
+        let len = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        let Some(buf) = buf.get_mut(..len) else {
+            return Ok(0);
+        };
+        match &*self.body {
+            Body::Memory(blob) => {
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                let part = blob.get(start..).unwrap_or_default();
+                let len = part.len().min(buf.len());
+                buf.get_mut(..len)
+                    .unwrap_or_default()
+                    .copy_from_slice(part.get(..len).unwrap_or_default());
+                Ok(len)
+            }
+            Body::File(file) => loop {
+                match file.read_at(buf, offset) {
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    read => return read,
+                }
+            },
         }
     }
 
@@ -287,6 +400,54 @@ mod tests {
             spool.write_all(part)?;
         }
         Ok(spool.finish())
+    }
+
+    /// The SHA-256 of each part is that of the part's bytes, however the
+    /// blob was written to the spool, in memory or in a file; an empty blob
+    /// has one empty part, and a blob that ends at a part's end has no empty
+    /// part after it. `read_at` reads the blob by position.
+    #[test]
+    fn the_parts_of_a_blob_are_digested_as_it_is_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scratch = Scratch::new(dir.path())
+            .keeping_in_memory(1000)
+            .digesting_parts(300);
+        for len in [0, 1, 299, 300, 301, 900, 1001, 5000] {
+            let blob = blob(len);
+            for piece in [1, 7, 300, 4096] {
+                let spooled = spooled(&scratch, &blob, piece)?;
+                let parts = spooled.part_digests().map(|parts| parts.sha256.clone());
+                let wanted: Vec<[u8; 32]> = if blob.is_empty() {
+                    vec![Sha256::digest(b"").into()]
+                } else {
+                    blob.chunks(300)
+                        .map(|part| Sha256::digest(part).into())
+                        .collect()
+                };
+                assert_eq!(parts, Some(wanted), "{len} by {piece}");
+                let mut buf = vec![0; 123];
+                let mut read = Vec::new();
+                let mut offset = 0_u64;
+                loop {
+                    let n = spooled.read_at(&mut buf, offset)?;
+                    if n == 0 {
+                        break;
+                    }
+                    read.extend_from_slice(buf.get(..n).unwrap_or_default());
+                    offset += u64::try_from(n)?;
+                }
+                assert_eq!(read, blob, "{len} by {piece}");
+                assert_eq!(spooled.read_at(&mut buf, offset + 10)?, 0);
+            }
+        }
+        assert!(
+            Scratch::new(dir.path())
+                .spool()
+                .finish()
+                .part_digests()
+                .is_none()
+        );
+        Ok(())
     }
 
     /// A blob comes back as it was written, with its digest, from memory up

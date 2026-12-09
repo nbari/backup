@@ -1,0 +1,266 @@
+//! What an S3 destination's failure is, as backup's own error: the
+//! operation, the destination by its label, the object, and a kind. Of an
+//! error of the S3 client only the status and a code from a fixed list are
+//! kept: never its message (an S3 `SignatureDoesNotMatch` echoes the string
+//! that was signed), a URL, a header or a body.
+
+use s3m_core::s3::Error as ClientError;
+use std::fmt;
+
+/// What was being done.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Op {
+    Head,
+    List,
+    Get,
+    Put,
+    Create,
+    Upload,
+    Complete,
+    Abort,
+    Delete,
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Head => "look at",
+            Self::List => "list",
+            Self::Get => "read",
+            Self::Put => "write",
+            Self::Create => "create",
+            Self::Upload => "upload a part of",
+            Self::Complete => "complete the upload of",
+            Self::Abort => "abort the upload of",
+            Self::Delete => "delete",
+        })
+    }
+}
+
+/// The codes an error keeps: the ones the store acts on or that say what to
+/// do. Any other code is dropped, as the text of the error is.
+const CODES: [&str; 14] = [
+    "AccessDenied",
+    "ConditionalRequestConflict",
+    "InternalError",
+    "InvalidAccessKeyId",
+    "InvalidBucketName",
+    "NoSuchBucket",
+    "NoSuchKey",
+    "NoSuchUpload",
+    "PreconditionFailed",
+    "RequestTimeout",
+    "ServiceUnavailable",
+    "SignatureDoesNotMatch",
+    "SlowDown",
+    "TooManyRequests",
+];
+
+/// What went wrong.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// No object at the name (a 404 that is not about the bucket).
+    NotFound,
+    /// The bucket is not there.
+    NoSuchBucket,
+    /// The multipart upload is not there (completed or aborted already).
+    NoSuchUpload,
+    /// The keys are refused, or not allowed to do this.
+    AccessDenied,
+    /// The server asks to slow down.
+    Throttled,
+    /// An error of the server (5xx).
+    Server(u16),
+    /// No answer in time.
+    Timeout,
+    /// The connection failed or was cut.
+    Transport,
+    /// The answer does not say what it has to: what is wrong with it.
+    Protocol(&'static str),
+    /// `If-None-Match` failed: an object is at the name (412).
+    Precondition,
+    /// A conditional write raced another request (409
+    /// `ConditionalRequestConflict`).
+    Conflict,
+    /// A redirect, which is never followed.
+    Redirect(u16),
+    /// Another refusal, with its code when the code is one that is kept.
+    Status(u16, Option<&'static str>),
+    /// A request that could not be made, or a local failure.
+    Local,
+}
+
+impl Kind {
+    /// The kind of an error of the S3 client.
+    #[must_use]
+    pub fn of(err: &ClientError) -> Self {
+        match err {
+            ClientError::Api(api) => Self::of_status(api.status, err.code()),
+            ClientError::ResponseTimeout { .. } => Self::Timeout,
+            ClientError::Http(err) if err.is_timeout() => Self::Timeout,
+            // A body cut short is told as one that cannot be decoded: it is
+            // the connection that failed.
+            ClientError::Transport { .. } | ClientError::Http(_) => Self::Transport,
+            ClientError::Xml(_) => Self::Protocol("an answer that is not the XML it should be"),
+            ClientError::Header(_) => Self::Protocol("a header that cannot be read"),
+            ClientError::Other(_) => Self::Protocol("an answer that cannot be told"),
+            _ => Self::Local,
+        }
+    }
+
+    /// The kind of an answer with `status` and the code `code`.
+    #[must_use]
+    pub fn of_status(status: u16, code: Option<&str>) -> Self {
+        let code = code.and_then(|code| CODES.into_iter().find(|kept| *kept == code));
+        match (status, code) {
+            (404, Some("NoSuchBucket")) => Self::NoSuchBucket,
+            (404, Some("NoSuchUpload")) => Self::NoSuchUpload,
+            (404, _) => Self::NotFound,
+            (401 | 403, _) => Self::AccessDenied,
+            (412, _) => Self::Precondition,
+            (409, Some("ConditionalRequestConflict")) => Self::Conflict,
+            (429, _) | (_, Some("SlowDown" | "TooManyRequests")) => Self::Throttled,
+            // An error in a 200 (a completion) is the status it stands for.
+            (_, Some("InternalError")) => Self::Server(500),
+            (_, Some("ServiceUnavailable")) => Self::Server(503),
+            (_, Some("RequestTimeout")) => Self::Timeout,
+            (300..=399, _) => Self::Redirect(status),
+            (500..=599, _) => Self::Server(status),
+            _ => Self::Status(status, code),
+        }
+    }
+
+    /// Whether a request that failed so may be sent again: the connection,
+    /// time, throttling, and the server's own failures.
+    #[must_use]
+    pub const fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::Transport | Self::Timeout | Self::Throttled | Self::Server(500 | 502..=504)
+        )
+    }
+}
+
+impl From<ClientError> for Kind {
+    fn from(err: ClientError) -> Self {
+        Self::of(&err)
+    }
+}
+
+/// An error while a body is read: the connection, or the time. reqwest
+/// tells a body that ends before its length as one it cannot decode, but
+/// what was cut is the connection, and the read may go on.
+impl From<reqwest::Error> for Kind {
+    fn from(err: reqwest::Error) -> Self {
+        if err.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("there is no object at its name"),
+            Self::NoSuchBucket => f.write_str("the bucket is not there"),
+            Self::NoSuchUpload => f.write_str("the upload is not there"),
+            Self::AccessDenied => {
+                f.write_str("access denied: check the keys of the host in s3m's config.yml")
+            }
+            Self::Throttled => f.write_str("the server asks to slow down"),
+            Self::Server(status) => write!(f, "an error of the server ({status})"),
+            Self::Timeout => f.write_str("no answer in time"),
+            Self::Transport => f.write_str("the connection failed"),
+            Self::Protocol(what) => write!(f, "{what}"),
+            Self::Precondition => f.write_str("an object is at its name already"),
+            Self::Conflict => f.write_str("another request for the name was under way"),
+            Self::Redirect(status) => write!(f, "a redirect ({status}), which is not followed"),
+            Self::Status(status, Some(code)) => write!(f, "refused ({status} {code})"),
+            Self::Status(status, None) => write!(f, "refused ({status})"),
+            Self::Local => f.write_str("the request could not be made"),
+        }
+    }
+}
+
+/// A failure at an S3 destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct S3Error {
+    /// What was being done.
+    pub op: Op,
+    /// The destination, by its label.
+    pub destination: String,
+    /// The object, as a message names it.
+    pub object: String,
+    /// What went wrong.
+    pub kind: Kind,
+}
+
+impl fmt::Display for S3Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not {} {} at {}: {}",
+            self.op, self.object, self.destination, self.kind
+        )
+    }
+}
+
+impl std::error::Error for S3Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use s3m_core::s3::error::ApiError;
+
+    fn api(status: u16, code: &str, message: &str) -> ClientError {
+        ClientError::Api(ApiError {
+            status,
+            code: Some(code.to_string()),
+            message: Some(message.to_string()),
+            details: format!("{status} {code} {message}"),
+        })
+    }
+
+    #[test]
+    fn an_answer_is_told_by_its_status_and_code() {
+        let kinds = [
+            (404, "NoSuchKey", Kind::NotFound),
+            (404, "NoSuchBucket", Kind::NoSuchBucket),
+            (404, "NoSuchUpload", Kind::NoSuchUpload),
+            (403, "SignatureDoesNotMatch", Kind::AccessDenied),
+            (412, "PreconditionFailed", Kind::Precondition),
+            (409, "ConditionalRequestConflict", Kind::Conflict),
+            (409, "OperationAborted", Kind::Status(409, None)),
+            (503, "SlowDown", Kind::Throttled),
+            (429, "Other", Kind::Throttled),
+            (400, "RequestTimeout", Kind::Timeout),
+            (500, "InternalError", Kind::Server(500)),
+            (301, "PermanentRedirect", Kind::Redirect(301)),
+            (400, "InvalidArgument", Kind::Status(400, None)),
+        ];
+        for (status, code, kind) in kinds {
+            assert_eq!(Kind::of(&api(status, code, "m")), kind, "{status} {code}");
+        }
+        assert!(Kind::Server(503).is_transient() && Kind::Throttled.is_transient());
+        assert!(!Kind::Server(501).is_transient() && !Kind::AccessDenied.is_transient());
+        assert!(!Kind::Precondition.is_transient() && !Kind::Conflict.is_transient());
+    }
+
+    #[test]
+    fn an_error_shows_no_text_of_the_answer() {
+        let secret = "SECRET-sentinel";
+        let err = S3Error {
+            op: Op::Get,
+            destination: "s3://host/bucket".to_string(),
+            object: "the destination marker".to_string(),
+            kind: Kind::of(&api(403, secret, secret)),
+        };
+        for shown in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
+        let unknown = Kind::of(&api(400, secret, secret));
+        assert!(!format!("{unknown} {unknown:?}").contains("SECRET"));
+    }
+}
