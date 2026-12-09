@@ -848,6 +848,21 @@ impl Store {
         }
     }
 
+    /// Prove that the place refuses to create an object where one is: what
+    /// every write that must not replace rests on. A directory does (see
+    /// [`LocalStore`]); a bucket's provider is asked
+    /// ([`s3::S3Store::prove_create_only`]).
+    ///
+    /// # Errors
+    /// Returns an error if the provider does not refuse it, or the proof
+    /// could not be made.
+    pub async fn prove_create_only(&self) -> Result<()> {
+        match self {
+            Self::Local(_) => Ok(()),
+            Self::S3(store) => Box::pin(store.prove_create_only()).await,
+        }
+    }
+
     /// Tie `guard` to what this store writes: a share of it lives until each
     /// object the store has begun to put in place or to remove is dealt with
     /// (see [`LocalStore::holding`]).

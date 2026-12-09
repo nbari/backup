@@ -498,6 +498,9 @@ async fn a_real_server_keeps_the_contract() -> Result<()> {
     ] {
         if let Some(store) = real(policy)? {
             contract::check(&store).await?;
+            // The provider refuses a second create, by a PUT and by a
+            // completion, as enrollment proves.
+            store.prove_create_only().await?;
         }
     }
     Ok(())

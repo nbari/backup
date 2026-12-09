@@ -80,7 +80,11 @@ impl S3Store {
         }
     }
 
-    async fn start(&self, key: &ObjectKey, name: &str) -> Result<String> {
+    pub(super) async fn start(
+        &self,
+        key: &(dyn std::fmt::Display + Sync),
+        name: &str,
+    ) -> Result<String> {
         let request = CreateMultipartUpload::new(name, None, None, None, None);
         let started = self
             .retrying(Op::Upload, key, || async {
@@ -108,9 +112,9 @@ impl S3Store {
     /// Send the parts of `blob`, a few at a time. When one fails no other
     /// is started, and the ones under way are let finish, so that nothing
     /// of the upload is on its way when it is aborted.
-    async fn send_parts(
+    pub(super) async fn send_parts(
         &self,
-        key: &ObjectKey,
+        key: &(dyn std::fmt::Display + Sync),
         name: &str,
         upload: &str,
         blob: &Spooled,
@@ -168,7 +172,7 @@ impl S3Store {
     #[allow(clippy::too_many_arguments)]
     async fn send_part(
         &self,
-        key: &ObjectKey,
+        key: &(dyn std::fmt::Display + Sync),
         name: &str,
         upload: &str,
         blob: &Spooled,
@@ -266,7 +270,7 @@ impl S3Store {
 
     /// Abort `upload`, best effort: what is left is swept at the next
     /// admission.
-    async fn abort(&self, name: &str, upload: &str) {
+    pub(super) async fn abort(&self, name: &str, upload: &str) {
         let request = AbortMultipartUpload::new(name, upload);
         if let Err(err) = request.request_if_open(self.s3()).await {
             tracing::debug!(destination = %self.label(), kind = %Kind::of(&err), "an upload was not aborted");

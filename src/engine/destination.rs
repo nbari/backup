@@ -91,6 +91,9 @@ async fn enroll_all(
 /// The identity of the destination of `store`: the one in its marker, which
 /// is confirmed on disk, or a new one in a marker that is written now.
 async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<[u8; 16]> {
+    // Before anything is written there: a place that would let a create
+    // write over what is there is no destination.
+    store.prove_create_only().await?;
     if store.head(&ObjectKey::Marker).await?.is_some() {
         let bytes = read_marker_bytes(store).await?;
         let ident = read_marker(key, &bytes)

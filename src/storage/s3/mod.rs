@@ -19,6 +19,7 @@ mod multipart;
 pub mod names;
 mod objects;
 pub mod open;
+mod probe;
 mod read;
 pub mod target;
 mod write;
