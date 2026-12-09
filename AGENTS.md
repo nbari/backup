@@ -122,7 +122,10 @@ record, because the next run goes by them.
 The engine reaches a destination only through the `BlobStore` trait and typed
 `ObjectKey`s (`src/storage/mod.rs`); it never builds a path or an object name,
 and a destination string is classified in one place
-(`DestinationKind::of_target`). A blob is written only through `store_blob`
+(`DestinationKind::of_target`). A blob's key names its encoding
+(`ObjectKey::Blob(id, digest)`, the digest on record or the spool's; a disk
+names the blob by its id alone), and `create_spooled` refuses bytes that are
+not that encoding before it writes (`NotItsEncoding`). A blob is written only through `store_blob`
 (create or confirm, never replace; called from `engine::write`),
 and a copy is read to be passed on or counted as the blob only through
 `read_blob` (the blob, spooled) and `check_blob` (the answer alone), which

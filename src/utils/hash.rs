@@ -45,7 +45,7 @@ pub fn blake3_keyed_bytes(bytes: &[u8], key: &[u8; 32]) -> String {
 /// blob and the plain BLAKE3 of its bytes. The catalog records it with the key
 /// the blob was sealed under. It is a hash of ciphertext, so it says nothing
 /// about the content, and checking a copy against it needs no secret.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlobDigest {
     /// The length of the blob, in bytes.
     pub len: u64,

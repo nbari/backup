@@ -183,8 +183,16 @@ impl Blobs {
         Ok(LocalStore::new(namespace_dir(&self.0)?))
     }
 
+    /// The key of the blob of `id` on this disk, which names a blob by its id
+    /// alone: the digest in the key is not looked at.
     fn key(id: &str) -> Result<ObjectKey> {
-        Ok(ObjectKey::Blob(BlobId::new(id)?))
+        Ok(ObjectKey::Blob(
+            BlobId::new(id)?,
+            crate::utils::hash::BlobDigest {
+                len: 0,
+                hash: [0; 32],
+            },
+        ))
     }
 
     pub(crate) async fn put(&self, id: &str, bytes: &[u8]) -> Result<()> {

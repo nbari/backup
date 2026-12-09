@@ -216,7 +216,7 @@ impl LocalStore {
     /// none of the three names leads anywhere else.
     fn place(&self, key: &ObjectKey) -> (PathBuf, String) {
         match key {
-            ObjectKey::Blob(id) => (blob_directory(&self.root, id), id.to_string()),
+            ObjectKey::Blob(id, _) => (blob_directory(&self.root, id), id.to_string()),
             ObjectKey::Catalog(generation) => (self.root.join(CATALOG_DIR), generation.to_string()),
             ObjectKey::Head(generation) => (self.root.join(HEADS_DIR), generation.to_string()),
             ObjectKey::Marker => (self.root.clone(), MARKER_NAME.to_string()),
@@ -232,7 +232,7 @@ impl LocalStore {
     /// its name there.
     fn components(key: &ObjectKey) -> (Vec<String>, String) {
         match key {
-            ObjectKey::Blob(id) => {
+            ObjectKey::Blob(id, _) => {
                 let (first, second) = shards(id.as_str());
                 (vec![first.to_string(), second.to_string()], id.to_string())
             }
@@ -587,11 +587,12 @@ impl BlobStore for LocalStore {
     /// the object are synced, and a filesystem that cannot sync a directory
     /// cannot either.
     async fn create_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
+        super::check_encoding(key, blob)?;
         let (components, name) = Self::components(key);
         let (directory, _) = self.place(key);
         let (store, blob, key, hold) =
             (self.unheld(), blob.clone(), key.clone(), self.hold.clone());
-        let durability = if matches!(key, ObjectKey::Blob(_)) {
+        let durability = if matches!(key, ObjectKey::Blob(..)) {
             Durability::Lenient
         } else {
             Durability::Strict
@@ -1630,6 +1631,7 @@ fn cannot_be_asked_of_a_directory(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::hash::BlobDigest;
     use crate::{
         engine::testing::{Stepper, stepping_runtime},
         storage::contract::{self, generation},
@@ -1642,8 +1644,11 @@ mod tests {
         Ok((dir, store))
     }
 
+    /// The key of the blob of `id`, which a disk names by its id alone: the
+    /// digest in the key is not looked at by these tests, which put any bytes
+    /// there.
     fn blob(id: &str) -> Result<ObjectKey> {
-        Ok(ObjectKey::Blob(BlobId::new(id)?))
+        Ok(ObjectKey::Blob(BlobId::new(id)?, BlobDigest::of(b"")))
     }
 
     /// The ids and sizes of a listing, in order.

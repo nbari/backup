@@ -21,7 +21,7 @@ use crate::{
     db::sqlite::{IntentFound, Refused, SealedKey, SqliteCatalog, WriteIntent},
     engine::lock::CatalogLock,
     storage::{
-        AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, Store, check_blob, read_blob,
+        AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, Store, check_blob_at, read_blob,
         spool::{Scratch, Spooled},
         store_blob,
     },
@@ -203,7 +203,7 @@ pub(crate) async fn reconcile(
         };
         let id = BlobId::new(&intent.hash)?;
         let found = if intent.conflict {
-            look_again(recorder, place, &id).await?
+            look_again(recorder, place, &id, intent.digest).await?
         } else {
             match read_blob(place.store, &id, intent.digest, scratch).await? {
                 BlobCopy::Blob(blob) => {
@@ -240,17 +240,19 @@ pub(crate) async fn reconcile(
     Ok(troubles)
 }
 
-/// Look again at the object of a conflict at `place`: it is given up (as if
-/// nothing were there) when the object is gone, or when it is the blob of the
-/// content that is on record now (a destination added again, a key that came
-/// back): the next write of that blob takes it where it is. Anything else, or
-/// what cannot be told, stays a conflict.
+/// Look again at the object of a conflict at `place`, at the name of the write
+/// that found it (`named`): it is given up (as if nothing were there) when the
+/// object is gone, or when it is the blob of the content that is on record now
+/// (a destination added again, a key that came back): the next write of that
+/// blob takes it where it is. Anything else, or what cannot be told, stays a
+/// conflict.
 async fn look_again(
     recorder: &Recorder,
     place: &Place<'_>,
     id: &BlobId,
+    named: BlobDigest,
 ) -> Result<Option<IntentFound>> {
-    let Ok(meta) = place.store.head(&ObjectKey::Blob(id.clone())).await else {
+    let Ok(meta) = place.store.head(&ObjectKey::Blob(id.clone(), named)).await else {
         return Ok(None);
     };
     let Some(meta) = meta else {
@@ -264,7 +266,7 @@ async fn look_again(
         return Ok(None);
     };
     // Read to be compared, not kept: nothing of it is spooled.
-    Ok(match check_blob(place.store, id, active).await? {
+    Ok(match check_blob_at(place.store, id, named, active).await? {
         BlobCopy::Blob(()) => Some(IntentFound::Absent),
         BlobCopy::Damaged | BlobCopy::Gone | BlobCopy::Unread(_) => None,
     })

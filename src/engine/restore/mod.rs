@@ -712,13 +712,13 @@ async fn fetch(
 ) -> std::result::Result<(u64, bool), NotFilled> {
     let not_had = |err: anyhow::Error| NotFilled::NotHad(format!("{err:#}"));
     let key = content_key(context, id).map_err(not_had)?;
-    let blob_len = context
+    let digest = context
         .catalog
         .blob_digest(id)
         .map_err(not_had)?
-        .ok_or_else(|| NotFilled::NotHad("its content has no blob on record".to_string()))?
-        .len;
-    let object = ObjectKey::Blob(BlobId::new(id).map_err(not_had)?);
+        .ok_or_else(|| NotFilled::NotHad("its content has no blob on record".to_string()))?;
+    let blob_len = digest.len;
+    let object = ObjectKey::Blob(BlobId::new(id).map_err(not_had)?, digest);
 
     let recorded = context.holders.get(id).map_or(&[][..], Vec::as_slice);
     let (held, others): (Vec<&Source>, Vec<&Source>) = context

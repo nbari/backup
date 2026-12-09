@@ -155,8 +155,11 @@ impl fmt::Display for Generation {
 /// object name of its own, under the backup's namespace.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ObjectKey {
-    /// A sealed blob.
-    Blob(BlobId),
+    /// A sealed blob: the encoding with this digest of the content with this
+    /// id. A backend may name the object by the id alone (a disk) or by both
+    /// (S3, where a write can land late and must only ever put these bytes at
+    /// its name).
+    Blob(BlobId, BlobDigest),
     /// The sealed catalog of a publication.
     Catalog(Generation),
     /// The head of a publication: which catalog it is, and its tag.
@@ -174,9 +177,46 @@ pub enum Numbered {
     Catalogs,
 }
 
-impl From<BlobId> for ObjectKey {
-    fn from(id: BlobId) -> Self {
-        Self::Blob(id)
+impl fmt::Display for ObjectKey {
+    /// What the object is, for a message: a blob by its content id, a
+    /// catalog and a head by their generation.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Blob(id, _) => write!(f, "the blob of {id}"),
+            Self::Catalog(generation) => write!(f, "catalog {generation}"),
+            Self::Head(generation) => write!(f, "head {generation}"),
+            Self::Marker => f.write_str("the destination marker"),
+        }
+    }
+}
+
+/// The error of [`BlobStore::create_spooled`] for a blob whose bytes are not
+/// the encoding its key names: nothing is sent or written.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotItsEncoding {
+    /// The key that was asked for.
+    pub key: ObjectKey,
+}
+
+impl fmt::Display for NotItsEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the bytes given for {} are not its encoding", self.key)
+    }
+}
+
+impl std::error::Error for NotItsEncoding {}
+
+/// Refuse `blob` under `key` when the key is a blob's and `blob` is not the
+/// encoding it names. Every backend's `create_spooled` checks this first.
+///
+/// # Errors
+/// Returns [`NotItsEncoding`].
+pub(crate) fn check_encoding(key: &ObjectKey, blob: &Spooled) -> Result<()> {
+    match key {
+        ObjectKey::Blob(_, digest) if blob.digest() != *digest => {
+            Err(NotItsEncoding { key: key.clone() }.into())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -276,10 +316,12 @@ pub trait BlobStore: Send + Sync {
     /// replaced. An object that is there already with exactly these bytes is
     /// taken as this one, once it is on disk with its name (it is synced again,
     /// so a write that stopped before that counts only now). A reader gets the
-    /// whole object or none.
+    /// whole object or none. A blob's key names its encoding, and `blob` must
+    /// be it: checked before anything is written ([`check_encoding`]).
     ///
     /// # Errors
-    /// Returns [`AlreadyThere`] if an object with other bytes is under `key`,
+    /// Returns [`NotItsEncoding`] for a blob that is not the encoding its key
+    /// names, [`AlreadyThere`] if an object with other bytes is under `key`,
     /// and an error if the object cannot be stored or the one that is there
     /// cannot be read.
     fn create_spooled(
@@ -355,7 +397,7 @@ impl Write for Gathered {
 /// the blob cannot be stored or what is there cannot be read.
 pub async fn store_blob<S: BlobStore>(store: &S, id: &BlobId, sealed: &Spooled) -> Result<()> {
     store
-        .create_spooled(&ObjectKey::Blob(id.clone()), sealed)
+        .create_spooled(&ObjectKey::Blob(id.clone(), sealed.digest()), sealed)
         .await
 }
 
@@ -403,7 +445,7 @@ pub struct AlreadyThere {
 
 impl fmt::Display for AlreadyThere {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "another object is already at {:?}", self.key)
+        write!(f, "another object is already where {} goes", self.key)
     }
 }
 
@@ -443,7 +485,7 @@ pub async fn read_blob<S: BlobStore>(
     digest: BlobDigest,
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
-    read_object(store, &ObjectKey::Blob(id.clone()), digest, scratch).await
+    read_object(store, &ObjectKey::Blob(id.clone(), digest), digest, scratch).await
 }
 
 /// [`read_blob`] for any object: a sealed catalog, which a recovery takes
@@ -484,7 +526,23 @@ pub async fn check_blob<S: BlobStore>(
     id: &BlobId,
     digest: BlobDigest,
 ) -> Result<BlobCopy<()>> {
-    check_object(store, &ObjectKey::Blob(id.clone()), digest).await
+    check_object(store, &ObjectKey::Blob(id.clone(), digest), digest).await
+}
+
+/// [`check_blob`] at the name of another encoding of the content: whether the
+/// object at the name of the encoding `named` is the blob with `digest`. A
+/// conflict is looked at where it was found, which is the name of the write
+/// that found it.
+///
+/// # Errors
+/// Returns an error if the comparison could not be run.
+pub async fn check_blob_at<S: BlobStore>(
+    store: &S,
+    id: &BlobId,
+    named: BlobDigest,
+    digest: BlobDigest,
+) -> Result<BlobCopy<()>> {
+    check_object(store, &ObjectKey::Blob(id.clone(), named), digest).await
 }
 
 /// [`check_blob`] for any object: a sealed catalog or a head, which are
@@ -758,10 +816,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = LocalStore::new(dir.path());
         let id = BlobId::new("abcd0001")?;
-        let key = ObjectKey::Blob(id.clone());
-        let path = dir.path().join("ab").join("cd").join("abcd0001");
         let blob = b"the sealed blob".to_vec();
         let digest = BlobDigest::of(&blob);
+        let key = ObjectKey::Blob(id.clone(), digest);
+        let path = dir.path().join("ab").join("cd").join("abcd0001");
         let scratch = Scratch::new(dir.path().join("scratch"));
         let read = || read_blob(&store, &id, digest, &scratch);
 
@@ -833,7 +891,9 @@ mod tests {
         let id = BlobId::new("abcd0001")?;
         let blob = vec![7; 10_000];
         let digest = BlobDigest::of(&blob);
-        store.put(&ObjectKey::Blob(id.clone()), &blob).await?;
+        store
+            .put(&ObjectKey::Blob(id.clone(), digest), &blob)
+            .await?;
 
         // No file can be made here, and the blob is too long for memory.
         let nowhere = Scratch::new(dir.path().join("missing")).keeping_in_memory(100);
@@ -989,7 +1049,7 @@ mod tests {
             // The store's share and this one.
             assert_eq!(Arc::strong_count(&guard), 2);
 
-            let key = ObjectKey::Blob(BlobId::new("abcd0001")?);
+            let key = ObjectKey::Blob(BlobId::new("abcd0001")?, BlobDigest::of(b"x"));
             let path = dir
                 .path()
                 .join(namespace().as_str())
@@ -1036,7 +1096,7 @@ mod tests {
         for steps in 0..12 {
             stepping_runtime()?.block_on(async {
                 let (dir, store, guard, seen) = watched_store()?;
-                let key = ObjectKey::Blob(BlobId::new("abcd0001")?);
+                let key = ObjectKey::Blob(BlobId::new("abcd0001")?, BlobDigest::of(b"x"));
                 let path = dir
                     .path()
                     .join(namespace().as_str())
@@ -1088,7 +1148,7 @@ mod tests {
     fn a_blob_from_a_file_is_published_under_the_guard() -> Result<()> {
         stepping_runtime()?.block_on(async {
             let (dir, store, guard, seen) = watched_store()?;
-            let key = ObjectKey::Blob(BlobId::new("abcd0001")?);
+            let key = ObjectKey::Blob(BlobId::new("abcd0001")?, BlobDigest::of(b"x"));
             let path = dir
                 .path()
                 .join(namespace().as_str())

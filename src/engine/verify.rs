@@ -1511,7 +1511,8 @@ impl Look<'_> {
     /// before anything is tried about it.
     async fn at(&self, dest: &Dest) -> Result<Found> {
         let id = self.id;
-        let key = ObjectKey::Blob(id.clone());
+        let digest = self.digest()?;
+        let key = ObjectKey::Blob(id.clone(), digest);
         let meta = match dest.store.head(&key).await {
             Ok(Some(meta)) => meta,
             Ok(None) => {
@@ -1525,7 +1526,6 @@ impl Look<'_> {
                 )));
             }
         };
-        let digest = self.digest()?;
         if meta.size != digest.len {
             self.lose(dest)?;
             return Ok(Found::Damaged);
@@ -1600,7 +1600,7 @@ async fn unrecorded_copy(
     digest: BlobDigest,
     scratch: &Scratch,
 ) -> Result<Unrecorded> {
-    let key = ObjectKey::Blob(id.clone());
+    let key = ObjectKey::Blob(id.clone(), digest);
     match dest.store.head(&key).await {
         Ok(Some(meta)) if meta.size == digest.len => {}
         Ok(_) => return Ok(Unrecorded::Nothing),
@@ -4012,10 +4012,14 @@ mod tests {
         let first = stores.first().ok_or_else(|| anyhow!("no destination"))?;
         let uploaded = state("uploaded", true, false);
         let blob_id = BlobId::new(id.as_str())?;
+        // A copy is looked for under the digest on record: it names the
+        // object at a destination that names blobs by their encoding.
+        let digest = catalog.blob_digest(&id)?;
+        assert!(digest.is_some());
         let look = |repair| Look {
             repair,
             id: &blob_id,
-            digest: None,
+            digest,
             depth: Depth::Size,
         };
 
