@@ -81,11 +81,29 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
         )?;
     }
     for (was, detached) in &recovered.rebound.detached {
+        let add = if DestinationKind::detached_layout(detached) == Some(DestinationKind::S3) {
+            "add it where it is (`backup edit {name} --to <s3-target>`)"
+        } else {
+            "add its disk where it is (`backup edit {name} --to <path>`)"
+        }
+        .replace("{name}", name);
         writeln!(
             out,
-            "The destination on record at {was} is detached ({detached}): add its disk where \
-             it is (`backup edit {name} --to <path>`) and it is that destination again, with \
-             its records."
+            "The destination on record at {was} is detached ({detached}): {add} and it is that \
+             destination again, with its records."
+        )?;
+    }
+    for removed in &recovered.rebound.removed {
+        writeln!(
+            out,
+            "{removed} was on record where {at} is, and was never enrolled: it is removed."
+        )?;
+    }
+    for unread in &recovered.unread {
+        writeln!(
+            out,
+            "{unread} could not be looked at, to tell whether it is {at} under another name: it \
+             stays as it is. If it is, remove it (`backup edit {name} --rm-id <number>`)."
         )?;
     }
     writeln!(out, "Destinations on record:")?;

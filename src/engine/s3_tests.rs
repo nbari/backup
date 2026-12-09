@@ -159,3 +159,137 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
     );
     Ok(())
 }
+
+/// With the configuration directory gone, a backup kept at an S3
+/// destination is recovered from there alone, by its target in any
+/// spelling that parses: its files are restored from the bucket, a run
+/// publishes there again, and another target on record that is the same
+/// place (its marker is the destination's) is detached.
+#[tokio::test]
+async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use zeroize::Zeroizing;
+
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"kept in a bucket")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    // Other names of the same place, as an older release could keep them
+    // (the records are made by hand: `edit` refuses them as in the first):
+    // one never enrolled in another spelling, one under another host name
+    // with its own identity, and one at a host that is not in the config.
+    let spelled = format!("s3://mock/bucket/{prefix}/");
+    let mirror = format!("s3://mirror/bucket/{prefix}");
+    let nowhere = format!("s3://nowhere/bucket/{prefix}");
+    {
+        let conn = rusqlite::Connection::open(cfg.join("t.db"))?;
+        let ident: Vec<u8> = conn.query_row(
+            "SELECT ident FROM Destinations WHERE target = ?1",
+            [&target],
+            |row| row.get(0),
+        )?;
+        let mut other = ident.clone();
+        if let Some(first) = other.first_mut() {
+            *first ^= 0xff;
+        }
+        conn.execute(
+            "INSERT INTO Destinations (kind, target, ident) VALUES ('s3', ?1, ?2)",
+            rusqlite::params![mirror, other],
+        )?;
+        for legacy in [&spelled, &nowhere] {
+            conn.execute(
+                "INSERT INTO Destinations (kind, target) VALUES ('s3', ?1)",
+                [legacy],
+            )?;
+        }
+    }
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    let request = |cfg: &PathBuf| -> Result<RunBackupRequest> {
+        Ok(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
+            lock: CatalogLock::try_acquire(cfg, "t")?,
+        })
+    };
+    run(request(&cfg)?).await?;
+    std::fs::remove_dir_all(&cfg)?;
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    let given = Zeroizing::new(phrase.clone());
+    let recovered = Recovery::begin(&other, "t")?
+        .recover(&format!("{target}/"), None, move || Ok(given))
+        .await?;
+    assert_eq!(recovered.at, target);
+    assert_eq!(recovered.version, 1);
+    assert_eq!(recovered.rebound.held, Some(1));
+    assert_eq!(recovered.rebound.moved_from, None);
+    let detached = &recovered.rebound.detached;
+    assert!(
+        matches!(detached.as_slice(), [(was, now)] if *was == mirror && now.starts_with("detached-s3:")),
+        "{detached:?}"
+    );
+    assert_eq!(
+        recovered.rebound.removed.len(),
+        1,
+        "{:?}",
+        recovered.rebound
+    );
+    assert_eq!(recovered.unread, vec![nowhere.clone()]);
+
+    let out = tmp.path().join("out");
+    restore_all(&other, &phrase, &out).await?;
+    assert_eq!(
+        std::fs::read(out.join(src.strip_prefix("/")?).join("a.txt"))?,
+        b"kept in a bucket"
+    );
+
+    // The recovered catalog has no credit there: a run publishes again.
+    let result = run(request(&other)?).await?;
+    let report = result
+        .destinations
+        .iter()
+        .find(|report| report.target == target)
+        .ok_or_else(|| anyhow!("{:?}", result.destinations))?;
+    assert!(report.held && report.sealed, "{report:?}");
+    Ok(())
+}
+
+/// Restore every file of the latest version of `t` in `cfg` into `out`,
+/// with `phrase`.
+async fn restore_all(cfg: &std::path::Path, phrase: &str, out: &std::path::Path) -> Result<()> {
+    use crate::engine::restore::{RestoreOptions, restore, select};
+    use bip39::{Language, Mnemonic};
+    let selection = select(cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)?;
+    std::fs::create_dir_all(out)?;
+    let report = restore(
+        selection,
+        &mnemonic,
+        &RestoreOptions {
+            into: out.to_path_buf(),
+            overwrite: false,
+        },
+    )
+    .await?;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    Ok(())
+}

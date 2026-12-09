@@ -106,8 +106,8 @@ pub struct State {
     pub late: usize,
 }
 
-/// The bucket that every test can reach as the host `mock` of s3m's config,
-/// and that config: one server for the whole run, in a thread of its own
+/// The bucket that every test can reach as the host `mock` of s3m's config
+/// (and as `mirror`, another name of the same place), and that config: one server for the whole run, in a thread of its own
 /// (a test's runtime may be blocked while a store is used from another).
 /// What each test writes there is under a namespace of its own.
 pub fn shared() -> &'static (Mock, std::path::PathBuf) {
@@ -131,8 +131,9 @@ pub fn shared() -> &'static (Mock, std::path::PathBuf) {
         std::fs::write(
             &config,
             format!(
-                "hosts:\n  mock:\n    endpoint: {}\n    region: us-east-1\n    \
-                 access_key: AKIA\n    secret_key: secret\n",
+                "hosts:\n  mock:\n    endpoint: {0}\n    region: us-east-1\n    \
+                 access_key: AKIA\n    secret_key: secret\n  mirror:\n    endpoint: {0}\n    \
+                 region: us-east-1\n    access_key: AKIA\n    secret_key: secret\n",
                 mock.endpoint()
             ),
         )

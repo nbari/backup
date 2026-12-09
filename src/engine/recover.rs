@@ -20,6 +20,12 @@
 //! written, as `new` does: a recovery that stops before leaves only its
 //! staging directory, which the next `new` or `recover` of the name removes.
 //!
+//! The destination is a disk at the path it is mounted at now, or an S3
+//! destination by its target (its canonical spelling is where it is on
+//! record). Every other S3 destination on record is looked at before the
+//! catalog is adopted: one whose marker is the recovered destination's is
+//! that destination under another name, and is detached.
+//!
 //! A recovery works under the backup's lock, and only where nothing of a
 //! backup of that name is. It writes nothing at the destination.
 
@@ -75,6 +81,10 @@ pub struct Recovered {
     pub at: String,
     /// What it changed of the destinations on record.
     pub rebound: Rebound,
+    /// The other S3 destinations on record that could not be looked at, to
+    /// tell whether they are the one recovered from (by their labels): they
+    /// stay as they are.
+    pub unread: Vec<String>,
     /// The destinations on record, as they are now.
     pub destinations: Vec<Destination>,
 }
@@ -130,14 +140,8 @@ impl Recovery {
         generation: Option<u64>,
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
     ) -> Result<Recovered> {
-        if DestinationKind::of_target(from) != DestinationKind::Filesystem {
-            return Err(anyhow!(
-                "A backup can be recovered only from a path, not {from}"
-            ));
-        }
-        if !Path::new(from).is_absolute() {
-            return Err(anyhow!("Destination path must be absolute: {from}"));
-        }
+        let (kind, from) = place_of(from)?;
+        let from = from.as_str();
         let phrase = phrase()?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
             .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
@@ -154,11 +158,16 @@ impl Recovery {
             ));
         }
 
-        let found = Found::at(from, generation, &keys, &self.config_dir).await?;
+        let found = Found::at(kind, from, generation, &keys, &self.config_dir).await?;
         let staging = Staging::make(&self.config_dir, &self.name)?;
-        let staged = found
-            .stage(&staging, &keys, from)
-            .and_then(|staged| found.unchanged(&staged).map(|()| staged));
+        let staged = async {
+            let on_record = found.open_into(&staging, &keys)?;
+            let probed = found.probe(&on_record, &keys).await;
+            let staged = found.adopt(&staging, from, &on_record, &probed)?;
+            found.unchanged(&staged, &keys).await?;
+            Ok::<_, anyhow::Error>(staged)
+        }
+        .await;
         let staged = match staged {
             Ok(staged) => staged,
             Err(err) => {
@@ -177,8 +186,76 @@ impl Recovery {
             newer: found.newer,
             at: staged.at,
             rebound: staged.rebound,
+            unread: staged.unread,
             destinations: staged.destinations,
         })
+    }
+}
+
+/// The kind and the spelling of the destination a recovery is from: a disk
+/// by its absolute path, an S3 destination by its canonical target. A value
+/// that may name S3 and is not a target is refused without being shown (it
+/// may carry keys).
+///
+/// # Errors
+/// Returns an error if `from` is neither.
+fn place_of(from: &str) -> Result<(DestinationKind, String)> {
+    match DestinationKind::of_target(from) {
+        DestinationKind::S3 => crate::storage::s3::target::S3Target::parse(from)
+            .map(|target| (DestinationKind::S3, target.to_string()))
+            .map_err(|err| {
+                anyhow!(
+                    "The destination is not a valid S3 target: {err} (it is not shown: it may \
+                     carry keys)"
+                )
+            }),
+        DestinationKind::Filesystem if DestinationKind::may_name_s3(from.as_bytes()) => {
+            Err(anyhow!(
+                "The destination is not a valid S3 target, and a path cannot look like one (it \
+                 is not shown: it may carry keys)"
+            ))
+        }
+        DestinationKind::Filesystem if !Path::new(from).is_absolute() => {
+            Err(anyhow!("Destination path must be absolute: {from}"))
+        }
+        DestinationKind::Filesystem => Ok((DestinationKind::Filesystem, from.to_string())),
+        DestinationKind::Detached => Err(anyhow!(
+            "A backup can be recovered only from a path or an S3 target, not {from}"
+        )),
+    }
+}
+
+/// What the marker at an S3 target on record says.
+enum Probed {
+    /// The marker of the destination recovered from: the same place.
+    Same,
+    /// Another marker, or none.
+    Other,
+    /// It could not be looked at.
+    Unread,
+}
+
+/// What the marker at the S3 destination `target` of the backup that `keys`
+/// are of says of the identity `ident`.
+async fn probe(target: &str, namespace: &Namespace, keys: &BackupKeys, ident: [u8; 16]) -> Probed {
+    let Ok(Some(store)) = Store::open(DestinationKind::S3, target, namespace) else {
+        return Probed::Unread;
+    };
+    match store.head(&ObjectKey::Marker).await {
+        Ok(None) => return Probed::Other,
+        Ok(Some(_)) => {}
+        Err(_) => return Probed::Unread,
+    }
+    let Ok(len) = u64::try_from(MARKER_LEN) else {
+        return Probed::Unread;
+    };
+    match store.get_whole(&ObjectKey::Marker, len).await {
+        Ok(marker) => match read_marker(&keys.catalog_key, &marker) {
+            Ok(found) if found == ident => Probed::Same,
+            Ok(_) => Probed::Other,
+            Err(_) => Probed::Unread,
+        },
+        Err(_) => Probed::Unread,
     }
 }
 
@@ -267,14 +344,27 @@ struct Staged {
     /// them that led to the directory read.
     others: Vec<String>,
     aliases: Vec<String>,
+    /// The other S3 destinations on record that could not be looked at.
+    unread: Vec<String>,
+}
+
+/// How a recovery knows the destination it read.
+enum Binding {
+    /// A disk: which directory (device and number) the store holds.
+    Local { directory: (u64, u64) },
+    /// An S3 destination: by its canonical target, and its marker, which is
+    /// read again before the catalog is put in place.
+    Remote,
 }
 
 /// What a recovery found at the destination, authenticated: its identity, the
 /// head it recovers by, and the sealed catalog that head names.
 struct Found {
     ident: [u8; 16],
-    /// Which directory (device and number) the destination read is.
-    directory: (u64, u64),
+    /// How the destination read is known.
+    binding: Binding,
+    /// The store it was read through, held to it.
+    store: Store,
     /// The generation of a head there newer than the one recovered by, when
     /// an older one was asked for and the newest there is a head of this
     /// destination.
@@ -289,13 +379,15 @@ impl Found {
     /// are of, the marker, the head of `generation` (the latest without
     /// one), and the sealed catalog it names, spooled in `config_dir`.
     async fn at(
+        kind: DestinationKind,
         from: &str,
         generation: Option<u64>,
         keys: &BackupKeys,
         config_dir: &Path,
     ) -> Result<Self> {
         let namespace = Namespace::of(&keys.public_key);
-        let store = Store::open(DestinationKind::Filesystem, from, &namespace)?
+        let store = Store::open(kind, from, &namespace)
+            .map_err(|err| anyhow!("{from}: {err:#}"))?
             .ok_or_else(|| anyhow!("{from} has no store"))?;
         // A namespace that is not there is a backup of another phrase, or a
         // disk that is not mounted: nothing of this backup is there.
@@ -313,9 +405,14 @@ impl Found {
         let ident =
             read_marker(&keys.catalog_key, &marker).map_err(|err| anyhow!("{from}: {err:#}"))?;
 
-        let directory = store
-            .held_identity()?
-            .ok_or_else(|| anyhow!("{from}: the destination is not held"))?;
+        let binding = match kind {
+            DestinationKind::S3 => Binding::Remote,
+            _ => Binding::Local {
+                directory: store
+                    .held_identity()?
+                    .ok_or_else(|| anyhow!("{from}: the destination is not held"))?,
+            },
+        };
 
         let (generation, newer) = match generation {
             None => {
@@ -368,7 +465,8 @@ impl Found {
             };
         Ok(Self {
             ident,
-            directory,
+            binding,
+            store,
             newer,
             head,
             head_digest: *blake3::hash(&bytes).as_bytes(),
@@ -376,10 +474,9 @@ impl Found {
         })
     }
 
-    /// Open the sealed catalog into `staging`, check it, and adopt it as the
-    /// catalog recovered from `from`. The catalog is left as one file, closed,
-    /// and what is told of it is read before.
-    fn stage(&self, staging: &Staging, keys: &BackupKeys, from: &str) -> Result<Staged> {
+    /// Open the sealed catalog into `staging` and check it: the destinations
+    /// on record in it.
+    fn open_into(&self, staging: &Staging, keys: &BackupKeys) -> Result<Vec<Destination>> {
         let path = staging.catalog();
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -403,13 +500,85 @@ impl Found {
                 "the recovered catalog is not of this recovery phrase"
             ));
         }
-        // Told by the directory that was read, which the store holds, not by
-        // where a path leads now: the destination stays where it is on
-        // record when that leads to it, and any other on record that leads
-        // to it (a link to it, another spelling) is detached. A path that
-        // leads elsewhere now is not taken.
-        let read = |target: &str| directory_of(target) == Some(self.directory);
-        let on_record = catalog.destinations()?;
+        catalog.destinations()
+    }
+
+    /// What the marker at each other S3 destination on record says, when the
+    /// destination read is an S3 destination: another target may be the same
+    /// place (another name of its host, a legacy spelling). Nothing for a
+    /// disk: an S3 destination is not one.
+    async fn probe(&self, on_record: &[Destination], keys: &BackupKeys) -> Vec<(i64, Probed)> {
+        if !matches!(self.binding, Binding::Remote) {
+            return Vec::new();
+        }
+        let namespace = Namespace::of(&keys.public_key);
+        let mut probed = Vec::new();
+        for dest in on_record {
+            if dest.kind == DestinationKind::S3 && dest.ident != Some(self.ident) {
+                let what = probe(&dest.target, &namespace, keys, self.ident).await;
+                probed.push((dest.id, what));
+            }
+        }
+        probed
+    }
+
+    /// Adopt the catalog in `staging` as the catalog recovered from `from`.
+    /// The catalog is left as one file, closed, and what is told of it is
+    /// read before.
+    fn adopt(
+        &self,
+        staging: &Staging,
+        from: &str,
+        on_record: &[Destination],
+        probed: &[(i64, Probed)],
+    ) -> Result<Staged> {
+        let path = staging.catalog();
+        let catalog = SqliteCatalog::open(&path)?;
+        let (at, others, aliases, unread) = match self.binding {
+            Binding::Local { directory } => {
+                let (at, others, aliases) = self.local_place(from, on_record, directory)?;
+                (at, others, aliases, Vec::new())
+            }
+            Binding::Remote => {
+                let (at, aliases, unread) = self.remote_place(from, on_record, probed);
+                (at, Vec::new(), aliases, unread)
+            }
+        };
+        let rebound = catalog.adopt_recovered(&RecoveredFrom {
+            ident: self.ident,
+            target: &at,
+            aliases: &aliases,
+            generation: self.head.generation.get(),
+            head_digest: self.head_digest,
+            catalog: self.sealed.digest(),
+            latest_version: self.head.version,
+        })?;
+        let destinations = catalog.destinations()?;
+        drop(catalog);
+        SqliteCatalog::fold_into_file(&path)?;
+        Ok(Staged {
+            at,
+            rebound,
+            destinations,
+            others,
+            aliases,
+            unread,
+        })
+    }
+
+    /// Where the disk read is on record, the other disks on record, and those
+    /// of them that lead to it. Told by the directory that was read, which
+    /// the store holds, not by where a path leads now: the destination stays
+    /// where it is on record when that leads to it, and any other on record
+    /// that leads to it (a link to it, another spelling) is detached. A path
+    /// that leads elsewhere now is not taken.
+    fn local_place(
+        &self,
+        from: &str,
+        on_record: &[Destination],
+        directory: (u64, u64),
+    ) -> Result<(String, Vec<String>, Vec<String>)> {
+        let read = |target: &str| directory_of(target) == Some(directory);
         let at = match on_record
             .iter()
             .find(|dest| dest.ident == Some(self.ident) && dest.kind == DestinationKind::Filesystem)
@@ -434,44 +603,81 @@ impl Found {
             .filter(|target| read(target))
             .cloned()
             .collect();
-        let rebound = catalog.adopt_recovered(&RecoveredFrom {
-            ident: self.ident,
-            target: &at,
-            aliases: &aliases,
-            generation: self.head.generation.get(),
-            head_digest: self.head_digest,
-            catalog: self.sealed.digest(),
-            latest_version: self.head.version,
-        })?;
-        let destinations = catalog.destinations()?;
-        drop(catalog);
-        SqliteCatalog::fold_into_file(&path)?;
-        Ok(Staged {
-            at,
-            rebound,
-            destinations,
-            others,
-            aliases,
-        })
+        Ok((at, others, aliases))
     }
 
-    /// Whether the paths on record lead where they led when `staged` was
-    /// adopted: the destination's to the directory read, and no other one
-    /// there but those that were detached. Looked at again just before the
-    /// catalog is put in place; a path that changes after that is told by the
-    /// next run, which refuses a destination whose marker is not its own.
+    /// Where the S3 destination read is on record (its canonical target,
+    /// which `from` is), the other S3 destinations on record that are the
+    /// same place (the same spelling, or the marker read), and the labels of
+    /// those that could not be looked at.
+    fn remote_place(
+        &self,
+        from: &str,
+        on_record: &[Destination],
+        probed: &[(i64, Probed)],
+    ) -> (String, Vec<String>, Vec<String>) {
+        let at = from.to_string();
+        let mut aliases = Vec::new();
+        let mut unread = Vec::new();
+        for dest in on_record {
+            if dest.kind != DestinationKind::S3
+                || dest.ident == Some(self.ident)
+                || dest.target == at
+            {
+                continue;
+            }
+            let spelled = crate::storage::s3::target::S3Target::parse(&dest.target)
+                .is_ok_and(|target| target.to_string() == at);
+            let found = probed
+                .iter()
+                .find(|(id, _)| *id == dest.id)
+                .map(|(_, what)| what);
+            match found {
+                _ if spelled => aliases.push(dest.target.clone()),
+                Some(Probed::Same) => aliases.push(dest.target.clone()),
+                Some(Probed::Other) => {}
+                Some(Probed::Unread) | None => unread.push(dest.label()),
+            }
+        }
+        (at, aliases, unread)
+    }
+
+    /// Whether the destination read is where `staged` was adopted for: a
+    /// disk's paths on record lead where they led then (the destination's to
+    /// the directory read, and no other one there but those that were
+    /// detached), and an S3 destination still has the marker read. Looked at
+    /// again just before the catalog is put in place; a change after that is
+    /// told by the next run, which refuses a destination whose marker is not
+    /// its own.
     ///
     /// # Errors
-    /// Returns an error if one of them leads elsewhere now.
-    fn unchanged(&self, staged: &Staged) -> Result<()> {
-        let read = |target: &str| directory_of(target) == Some(self.directory);
-        let aliases: Vec<&String> = staged.others.iter().filter(|target| read(target)).collect();
-        if read(&staged.at) && aliases.iter().copied().eq(staged.aliases.iter()) {
+    /// Returns an error if one of them changed.
+    async fn unchanged(&self, staged: &Staged, keys: &BackupKeys) -> Result<()> {
+        let same = match self.binding {
+            Binding::Local { directory } => {
+                let read = |target: &str| directory_of(target) == Some(directory);
+                let aliases: Vec<&String> =
+                    staged.others.iter().filter(|target| read(target)).collect();
+                read(&staged.at) && aliases.iter().copied().eq(staged.aliases.iter())
+            }
+            Binding::Remote => {
+                let marker = self
+                    .store
+                    .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+                    .await
+                    .map_err(|err| {
+                        anyhow!("{}: the marker of the destination: {err:#}", staged.at)
+                    })?;
+                read_marker(&keys.catalog_key, &marker).is_ok_and(|ident| ident == self.ident)
+            }
+        };
+        if same {
             Ok(())
         } else {
             Err(anyhow!(
                 "The destinations changed while the backup was recovered from {}: a path on \
-                 record leads to another directory than it did. Recover it again",
+                 record leads to another directory than it did, or the marker there is \
+                 another. Recover it again",
                 staged.at
             ))
         }
@@ -625,6 +831,34 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
         fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    /// A recovery is from a path or an S3 target, each in the spelling it
+    /// is on record in; a value that may name S3 and is not a target is
+    /// refused, and never shown.
+    #[test]
+    fn a_recovery_is_from_a_path_or_an_s3_target() -> Result<()> {
+        assert_eq!(
+            place_of("s3://host/bucket/a/")?,
+            (DestinationKind::S3, "s3://host/bucket/a".to_string())
+        );
+        assert_eq!(
+            place_of("/mnt/a")?,
+            (DestinationKind::Filesystem, "/mnt/a".to_string())
+        );
+        for refused in [
+            "s3://KEY:CANARY@host/bucket",
+            "/mnt/s3:CANARY",
+            "https://CANARY",
+        ] {
+            let Err(err) = place_of(refused) else {
+                return Err(anyhow!("a value that is not a target was taken"));
+            };
+            assert!(!format!("{err:#}").contains("CANARY"), "{err:#}");
+        }
+        assert!(place_of("relative").is_err());
+        assert!(place_of(&DestinationKind::detached_target(&[1; 16])).is_err());
         Ok(())
     }
 

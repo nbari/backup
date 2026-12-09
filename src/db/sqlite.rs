@@ -178,6 +178,9 @@ pub struct Rebound {
     /// The latest version the destination recovered from holds in full (every
     /// blob of it on record there), if it holds one.
     pub held: Option<u64>,
+    /// The S3 destinations on record where it is now that were never
+    /// enrolled, removed (by their labels): nothing was on record of them.
+    pub removed: Vec<String>,
 }
 
 /// The publication a destination has the credit of
@@ -822,7 +825,8 @@ impl SqliteCatalog {
                 latest.map_or_else(|| "no version".to_string(), |latest| latest.to_string())
             ));
         }
-        let (dest_id, kind, target) = disk_of_identity(&tx, &from.ident)?;
+        let layout = DestinationKind::of_target(from.target);
+        let (dest_id, kind, target) = destination_of_identity(&tx, &from.ident, layout)?;
 
         let mut rebound = Rebound::default();
         let mut at_its_place: Vec<&str> = from.aliases.iter().map(String::as_str).collect();
@@ -830,37 +834,12 @@ impl SqliteCatalog {
             at_its_place.push(from.target);
         }
         for there in at_its_place {
-            let found: Option<(i64, String, Option<Vec<u8>>)> = tx
-                .query_row(
-                    "SELECT dest_id, kind, ident FROM Destinations
-                     WHERE target = ?1 AND dest_id != ?2",
-                    params![there, dest_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            let Some((other, other_kind, ident)) = found else {
-                continue;
-            };
-            let shown = crate::storage::label(
-                DestinationKind::from_tag(&other_kind).unwrap_or(DestinationKind::S3),
-                other,
-                there,
-            );
-            let ident: [u8; 16] = ident
-                .as_deref()
-                .and_then(|ident| ident.try_into().ok())
-                .ok_or_else(|| anyhow!("{shown} is on record without an identity"))?;
-            let detached = DestinationKind::detached_target(&ident);
-            tx.execute(
-                "UPDATE Destinations SET kind = 'detached', target = ?2 WHERE dest_id = ?1",
-                params![other, detached],
-            )?;
-            rebound.detached.push((shown, detached));
+            give_up_place(&tx, there, dest_id, &mut rebound)?;
         }
         if target != from.target {
             tx.execute(
-                "UPDATE Destinations SET kind = 'filesystem', target = ?2 WHERE dest_id = ?1",
-                params![dest_id, from.target],
+                "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
+                params![dest_id, from.target, layout.tag()],
             )?;
             rebound.moved_from = Some(crate::storage::label(kind, dest_id, &target));
         }
@@ -1293,21 +1272,25 @@ impl SqliteCatalog {
                 .iter()
                 .find(|(target, known)| **known == ident && destinations.contains(target));
             if let Some((target, _)) = at {
-                // A detached destination was a disk (only a local recovery
-                // detaches one): its records name objects in a disk's
-                // layout, which an S3 destination is not (DESIGN §8).
-                if DestinationKind::of_target(target) != DestinationKind::Filesystem {
+                // Its records name objects in the layout of what it was: it
+                // is taken back only at a place of that kind (DESIGN §8).
+                let kind = DestinationKind::of_target(target);
+                if DestinationKind::detached_layout(&detached.target) != Some(kind) {
                     return Err(anyhow!(
                         "Cannot add the destination {}: it has the marker of the detached \
-                         destination {}, which was a disk; its records are not of an S3 \
-                         destination",
-                        crate::storage::label(DestinationKind::S3, 0, target),
-                        detached.target
+                         destination {}, which was {}; its records are not of this place",
+                        crate::storage::label(kind, 0, target),
+                        detached.target,
+                        if kind == DestinationKind::S3 {
+                            "a disk"
+                        } else {
+                            "an S3 destination"
+                        }
                     ));
                 }
                 tx.execute(
-                    "UPDATE Destinations SET kind = 'filesystem', target = ?2 WHERE dest_id = ?1",
-                    params![detached.id, target],
+                    "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
+                    params![detached.id, target, kind.tag()],
                 )?;
                 reattached.push((detached.target, target.clone()));
             }
@@ -3185,11 +3168,16 @@ fn note_copies_changed(conn: &Connection) -> Result<()> {
 /// Record that a blob was written to a destination now. A copy is a copy of
 /// the blob on record: content that has none (its key was never used) cannot
 /// have one.
-/// The destination on record with the identity `ident` of the disk a
-/// recovery is from: its id, kind and target. One on record as an S3
-/// destination is not that disk: its records name objects in the layout of
-/// S3 (DESIGN §8).
-fn disk_of_identity(conn: &Connection, ident: &[u8; 16]) -> Result<(i64, DestinationKind, String)> {
+/// The destination on record with the identity `ident` of the destination
+/// a recovery is from, which is of the kind `layout`: its id, kind and
+/// target. One on record of another kind (an S3 destination for a disk, or
+/// the other way, detached or not) is not it: its records name objects in
+/// another layout (DESIGN §8).
+fn destination_of_identity(
+    conn: &Connection,
+    ident: &[u8; 16],
+    layout: DestinationKind,
+) -> Result<(i64, DestinationKind, String)> {
     let (dest_id, kind, target): (i64, String, String) = conn
         .query_row(
             "SELECT dest_id, kind, target FROM Destinations WHERE ident = ?1",
@@ -3200,13 +3188,65 @@ fn disk_of_identity(conn: &Connection, ident: &[u8; 16]) -> Result<(i64, Destina
         .ok_or_else(|| anyhow!("the catalog has no destination of the head's identity"))?;
     let kind = DestinationKind::from_tag(&kind)
         .ok_or_else(|| anyhow!("the destination of the head's identity has no kind"))?;
-    if kind == DestinationKind::S3 {
+    let was = match kind {
+        DestinationKind::Detached => DestinationKind::detached_layout(&target),
+        other => Some(other),
+    };
+    if was != Some(layout) {
+        let name = |kind| {
+            if kind == DestinationKind::S3 {
+                "an S3 destination"
+            } else {
+                "a disk"
+            }
+        };
         return Err(anyhow!(
-            "the destination of the head's identity is an S3 destination on record, and this \
-             one is a disk"
+            "the destination of the head's identity is on record as {}, and this one is {}",
+            was.map_or("neither", name),
+            name(layout)
         ));
     }
     Ok((dest_id, kind, target))
+}
+
+/// Give the place `there` up for the destination `dest_id` a recovery is
+/// from: another destination on record at it is detached (its records kept,
+/// its target the detached one of its kind), and an S3 destination there
+/// that was never enrolled is removed (nothing is on record of it).
+fn give_up_place(tx: &Connection, there: &str, dest_id: i64, rebound: &mut Rebound) -> Result<()> {
+    let found: Option<(i64, String, Option<Vec<u8>>)> = tx
+        .query_row(
+            "SELECT dest_id, kind, ident FROM Destinations WHERE target = ?1 AND dest_id != ?2",
+            params![there, dest_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((other, other_kind, ident)) = found else {
+        return Ok(());
+    };
+    let other_kind = DestinationKind::from_tag(&other_kind).unwrap_or(DestinationKind::S3);
+    let shown = crate::storage::label(other_kind, other, there);
+    let Some(ident) = ident
+        .as_deref()
+        .and_then(|ident| <[u8; 16]>::try_from(ident).ok())
+    else {
+        if other_kind == DestinationKind::S3 {
+            tx.execute(
+                "DELETE FROM Destinations WHERE dest_id = ?1",
+                params![other],
+            )?;
+            rebound.removed.push(shown);
+            return Ok(());
+        }
+        return Err(anyhow!("{shown} is on record without an identity"));
+    };
+    let detached = DestinationKind::detached_target_of(other_kind, &ident);
+    tx.execute(
+        "UPDATE Destinations SET kind = 'detached', target = ?2 WHERE dest_id = ?1",
+        params![other, detached],
+    )?;
+    rebound.detached.push((shown, detached));
+    Ok(())
 }
 
 /// Refuse records at an S3 destination that was never enrolled: nothing is
@@ -4889,6 +4929,54 @@ mod tests {
         catalog.set_destinations(&kept, &Idents::new())?;
         assert_eq!(generations(&catalog)?, (2, 0, 3));
 
+        Ok(())
+    }
+
+    /// A detached S3 destination is taken back at an S3 target with its
+    /// marker, as an S3 destination, and never at a disk: its records name
+    /// objects in an S3 destination's layout.
+    #[test]
+    fn a_detached_s3_destination_is_taken_back_only_as_one() -> Result<()> {
+        let (dir, catalog) = catalog()?;
+        let targets = ["/mnt/a".to_string()];
+        catalog.set_destinations(&targets, &idents_of(&targets))?;
+        let detached = DestinationKind::detached_target_of(DestinationKind::S3, &[6; 16]);
+        assert_eq!(
+            DestinationKind::of_target(&detached),
+            DestinationKind::Detached
+        );
+        assert_eq!(
+            DestinationKind::detached_layout(&detached),
+            Some(DestinationKind::S3)
+        );
+        assert_eq!(
+            crate::storage::label(DestinationKind::Detached, 9, &detached),
+            detached
+        );
+        Connection::open(dir.path().join("t.db"))?.execute(
+            "INSERT INTO Destinations (kind, target, ident) VALUES ('detached', ?1, ?2)",
+            params![detached, [6_u8; 16].as_slice()],
+        )?;
+
+        let disk = "/mnt/b".to_string();
+        let all = [targets[0].clone(), detached.clone(), disk.clone()];
+        let Err(refused) = catalog.set_destinations(&all, &Idents::from([(disk, [6; 16])])) else {
+            return Err(anyhow!("an S3 destination was taken back at a disk"));
+        };
+        assert!(
+            refused.to_string().contains("which was an S3 destination"),
+            "{refused}"
+        );
+
+        let bucket = "s3://host/bucket".to_string();
+        let all = [targets[0].clone(), detached, bucket.clone()];
+        catalog.set_destinations(&all, &Idents::from([(bucket.clone(), [6; 16])]))?;
+        let back = catalog
+            .destinations()?
+            .into_iter()
+            .find(|destination| destination.ident == Some([6; 16]))
+            .ok_or_else(|| anyhow!("gone"))?;
+        assert_eq!((back.kind, back.target), (DestinationKind::S3, bucket));
         Ok(())
     }
 

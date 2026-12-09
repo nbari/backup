@@ -700,33 +700,56 @@ pub enum DestinationKind {
     Filesystem,
     /// An S3-compatible bucket (`s3://bucket/prefix`).
     S3,
-    /// A destination whose disk is at no path: a recovery gave its path to
-    /// the disk it recovered from (DESIGN §8). Its target is
-    /// [`DestinationKind::detached_target`] of its identity, and it has no
-    /// store until `edit` adds its disk where it is again.
+    /// A destination that is at no place: a recovery gave its place to the
+    /// destination it recovered from, which another spelling of it led to
+    /// (DESIGN §8). Its target is [`DestinationKind::detached_target_of`]
+    /// its layout and identity, and it has no store until `edit` adds it
+    /// where it is again.
     Detached,
 }
 
-/// How the target of a detached destination begins.
+/// How the target of a detached disk begins.
 pub(crate) const DETACHED_PREFIX: &str = "detached:";
 
+/// How the target of a detached S3 destination begins.
+pub(crate) const DETACHED_S3_PREFIX: &str = "detached-s3:";
+
 impl DestinationKind {
-    /// The kind a target names: `s3://…` is a bucket, `detached:` and the 32
-    /// hex digits of an identity a detached destination, anything else a
-    /// path.
+    /// The kind a target names: `s3://…` is a bucket, `detached:` (a disk)
+    /// or `detached-s3:` (an S3 destination) and the 32 hex digits of an
+    /// identity a detached destination, anything else a path.
     #[must_use]
     pub fn of_target(target: &str) -> Self {
         if target.starts_with("s3://") {
             Self::S3
-        } else if target.strip_prefix(DETACHED_PREFIX).is_some_and(|ident| {
+        } else if Self::detached_layout(target).is_some() {
+            Self::Detached
+        } else {
+            Self::Filesystem
+        }
+    }
+
+    /// What a detached destination was, by its target: a disk or an S3
+    /// destination. Its records name objects in that layout, so it is taken
+    /// back only at a place of the same kind. `None` for a target that is
+    /// not a detached one.
+    #[must_use]
+    pub fn detached_layout(target: &str) -> Option<Self> {
+        let identity = |ident: &str| {
             ident.len() == 32
                 && ident
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        }) {
-            Self::Detached
+        };
+        if target.strip_prefix(DETACHED_PREFIX).is_some_and(identity) {
+            Some(Self::Filesystem)
+        } else if target
+            .strip_prefix(DETACHED_S3_PREFIX)
+            .is_some_and(identity)
+        {
+            Some(Self::S3)
         } else {
-            Self::Filesystem
+            None
         }
     }
 
@@ -742,10 +765,22 @@ impl DestinationKind {
                 .any(|three| three.eq_ignore_ascii_case(b"s3:"))
     }
 
-    /// The target of the detached destination of identity `ident`.
+    /// The target of the detached disk of identity `ident`.
     #[must_use]
     pub fn detached_target(ident: &[u8; 16]) -> String {
-        format!("{DETACHED_PREFIX}{}", hex::encode(ident))
+        Self::detached_target_of(Self::Filesystem, ident)
+    }
+
+    /// The target of the detached destination of identity `ident`, which was
+    /// of the kind `layout` (an S3 destination, or a disk).
+    #[must_use]
+    pub fn detached_target_of(layout: Self, ident: &[u8; 16]) -> String {
+        let prefix = if layout == Self::S3 {
+            DETACHED_S3_PREFIX
+        } else {
+            DETACHED_PREFIX
+        };
+        format!("{prefix}{}", hex::encode(ident))
     }
 
     /// The name of the kind as a catalog keeps it.
@@ -784,6 +819,9 @@ pub fn label(kind: DestinationKind, id: i64, target: &str) -> String {
             |_| format!("S3 destination #{id}"),
             |parsed| parsed.to_string(),
         ),
+        DestinationKind::Detached if DestinationKind::detached_layout(target).is_some() => {
+            target.to_string()
+        }
         _ if DestinationKind::may_name_s3(target.as_bytes()) => format!("destination #{id}"),
         DestinationKind::Filesystem | DestinationKind::Detached => target.to_string(),
     }

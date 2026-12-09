@@ -28,7 +28,10 @@ pub fn command() -> Command {
             Arg::new("from")
                 .long("from")
                 .value_name("DESTINATION")
-                .help("The destination to recover from: the path it is mounted at now")
+                .help(
+                    "The destination to recover from: the path it is mounted at now, or its S3 \
+                     target (s3://host/bucket/prefix)",
+                )
                 .required(true)
                 .value_parser(validators::destination()),
         )
