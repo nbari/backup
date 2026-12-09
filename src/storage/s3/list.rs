@@ -124,13 +124,20 @@ fn check(
         }
         before = Some(&entry.key);
     }
+    // A token is ASCII wherever it is given: a page that gives another
+    // cannot be told, also when it is the last one.
+    if page
+        .next_continuation_token
+        .as_ref()
+        .is_some_and(|next| !next.is_ascii())
+    {
+        return Err("a page of a listing with a token that cannot be sent");
+    }
     if !page.is_truncated {
         return Ok(None);
     }
     match &page.next_continuation_token {
-        Some(next) if read > 0 && next.is_ascii() && !next.trim().is_empty() => {
-            Ok(Some(next.clone()))
-        }
+        Some(next) if read > 0 && !next.trim().is_empty() => Ok(Some(next.clone())),
         _ => Err("a page of a listing cut short without a way on"),
     }
 }
@@ -221,6 +228,8 @@ mod tests {
             (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken> </NextContinuationToken>{}", contents(&["p/a"])), None),
             (FIRST, "<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken>".to_string(), None),
             (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t\u{e9}</NextContinuationToken>{}", contents(&["p/a"])), None),
+            // A token that cannot be sent, also on the last page.
+            (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>t\u{e9}</NextContinuationToken>{}", contents(&["p/a"])), None),
         ];
         for (asked, xml, last) in refused {
             assert!(check(&asked, &page(&xml)?, last).is_err(), "{xml}");

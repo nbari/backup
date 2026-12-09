@@ -10,7 +10,10 @@ use crate::storage::{
     BlobId, BlobStore, Generation, Numbered, ObjectKey, ObjectMeta, spool::Spooled,
 };
 use anyhow::Result;
-use s3m_core::s3::actions::{AbortMultipartUpload, DeleteObject, ListMultipartUploads};
+use s3m_core::s3::{
+    actions::{AbortMultipartUpload, DeleteObject, ListMultipartUploads},
+    responses::ListMultipartUploadsResult,
+};
 use std::{collections::HashSet, fmt, io::Write, ops::Range};
 
 /// What a listing is of, in a message.
@@ -24,6 +27,7 @@ impl fmt::Display for Listing {
 
 impl BlobStore for S3Store {
     async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
+        super::write::replaceable(key)?;
         self.replace(key, &Spooled::of(bytes.to_vec())).await
     }
 
@@ -102,10 +106,12 @@ impl BlobStore for S3Store {
     /// Abort every multipart upload of an object this store names: under the
     /// one-writer rule (the backup's lock), each is a write of this backup that
     /// stopped. `idle` is for a disk's temporary files, and not needed here.
-    async fn sweep_staging(&self, _idle: std::time::Duration) -> Result<usize> {
+    /// A page is acted on only once it is known to answer its request.
+    async fn sweep_exclusive(&self, _idle: std::time::Duration) -> Result<usize> {
         let what = Listing("the uploads");
         let root = self.root();
-        let mut request = ListMultipartUploads::new(Some("1000".to_string()));
+        let page_size = self.inner.policy.page;
+        let mut request = ListMultipartUploads::new(Some(page_size.to_string()));
         request.prefix = Some(root.as_str().to_string());
         let mut seen = HashSet::new();
         let mut aborted = 0;
@@ -115,6 +121,8 @@ impl BlobStore for S3Store {
                     Ok(request.request(self.s3()).await?)
                 })
                 .await?;
+            let next = uploads_page(&request, &page, &self.inner.bucket, page_size, &mut seen)
+                .map_err(|problem| self.error(Op::List, &what, Kind::Protocol(problem)))?;
             for upload in page.upload.unwrap_or_default() {
                 if !root.is_ours(&upload.key) {
                     continue;
@@ -126,22 +134,12 @@ impl BlobStore for S3Store {
                 .await?;
                 aborted += 1;
             }
-            if !page.is_truncated {
-                return Ok(aborted);
+            match next {
+                None => return Ok(aborted),
+                Some((key, id)) => {
+                    (request.key_marker, request.upload_id_marker) = (Some(key), Some(id));
+                }
             }
-            let next = (page.next_key_marker, page.next_upload_id_marker);
-            let fresh = matches!(&next, (Some(key), Some(_)) if !key.is_empty())
-                && seen.insert(next.clone());
-            if !fresh {
-                return Err(self
-                    .error(
-                        Op::List,
-                        &what,
-                        Kind::Protocol("a listing of uploads cut short without a way on"),
-                    )
-                    .into());
-            }
-            (request.key_marker, request.upload_id_marker) = next;
         }
     }
 
@@ -161,5 +159,57 @@ impl BlobStore for S3Store {
             .await?;
         tracing::debug!(destination = %self.label(), %key, deleted, "deleted");
         Ok(())
+    }
+}
+
+/// Whether `page` answers `request`, a listing of the uploads of `bucket`
+/// with pages of `page_size`: the bucket, the prefix and the markers it was
+/// asked for, the uploads under the prefix, and when it is cut short markers
+/// to go on from that were not given before (in `seen`). Gives them.
+fn uploads_page(
+    request: &ListMultipartUploads,
+    page: &ListMultipartUploadsResult,
+    bucket: &str,
+    page_size: u32,
+    seen: &mut HashSet<(String, String)>,
+) -> Result<Option<(String, String)>, &'static str> {
+    let echoes = |sent: &Option<String>, given: &Option<String>| match sent {
+        Some(sent) => given.as_ref() == Some(sent),
+        None => given.as_deref().is_none_or(|given| given.trim().is_empty()),
+    };
+    if page.bucket != bucket
+        || page.prefix != request.prefix
+        || !echoes(&request.key_marker, &page.key_marker)
+        || !echoes(&request.upload_id_marker, &page.upload_id_marker)
+    {
+        return Err("a listing of uploads that answers another request");
+    }
+    let uploads = page.upload.as_deref().unwrap_or_default();
+    if uploads.len() > usize::try_from(page_size).unwrap_or(usize::MAX)
+        || page
+            .common_prefixes
+            .as_ref()
+            .is_some_and(|common| !common.is_empty())
+        || uploads.iter().any(|upload| {
+            !request
+                .prefix
+                .as_deref()
+                .is_some_and(|prefix| upload.key.starts_with(prefix))
+        })
+    {
+        return Err("a listing of uploads with uploads that were not asked for");
+    }
+    if !page.is_truncated {
+        return Ok(None);
+    }
+    match (&page.next_key_marker, &page.next_upload_id_marker) {
+        (Some(key), Some(id))
+            if !key.trim().is_empty()
+                && !id.trim().is_empty()
+                && seen.insert((key.clone(), id.clone())) =>
+        {
+            Ok(Some((key.clone(), id.clone())))
+        }
+        _ => Err("a listing of uploads cut short without a way on"),
     }
 }

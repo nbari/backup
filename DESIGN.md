@@ -294,7 +294,7 @@ contract tests (`storage::contract`).
   and on disk. Heads, catalogs and markers are only ever created, never
   replaced. A write that is stopped leaves its file in `.tmp/`; admission for a
   run or a repair, under the backup's lock, removes the temporary files there
-  that were not written to for a day (`sweep_staging`): regular files with a
+  that were not written to for a day (`sweep_exclusive`): regular files with a
   temporary name only, never through a link. A warning is all a sweep that
   fails costs. The lock keeps the writers of this host away, and a backup has
   one writer; a day is far longer than a write stalls or two clocks differ.

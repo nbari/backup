@@ -27,6 +27,8 @@ mod write;
 pub(crate) mod mock;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_answers;
 
 use self::{
     error::{Kind, Op, S3Error},
@@ -37,25 +39,39 @@ use crate::storage::{Namespace, ObjectKey};
 use s3m_core::s3::S3;
 use std::{any::Any, fmt, future::Future, sync::Arc, time::Duration};
 
+/// Whether `etag` is an `ETag` that says something: a tag in quotes, weak or
+/// not, with something in the quotes. A tag of quotes alone, or of blanks,
+/// tells no object.
+pub(super) fn is_etag(etag: &str) -> bool {
+    let tag = etag.trim();
+    let tag = tag.strip_prefix("W/").unwrap_or(tag);
+    let inner = tag
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .unwrap_or(tag);
+    !inner.trim().is_empty()
+}
+
 /// The parts of one upload that are sent at once.
 const PARTS_PER_UPLOAD: usize = 4;
 /// The parts of a store's uploads that are sent at once.
 const PARTS_IN_FLIGHT: usize = 8;
 
-/// How the store goes about its requests.
+/// How the store goes about its requests: the default, and others only in
+/// this module's tests.
 #[derive(Clone, Copy, Debug)]
-pub struct Policy {
+struct Policy {
     /// How many times a request is sent at most.
-    pub tries: u32,
+    tries: u32,
     /// The pause before the first retry, doubled for each one after it.
-    pub pause: Duration,
+    pause: Duration,
     /// How many keys a page of a listing asks for.
-    pub page: u32,
+    page: u32,
     /// The length of a part: a blob longer than one goes up in parts.
-    pub part: u64,
+    part: u64,
     /// The most parts an upload has: a blob longer than this many parts goes
     /// up in longer ones.
-    pub max_parts: u64,
+    max_parts: u64,
 }
 
 /// The length of a part (`Policy::part`), and of the parts whose SHA-256 a
@@ -101,10 +117,31 @@ impl fmt::Debug for S3Store {
 }
 
 impl S3Store {
-    /// The store of the backup of `namespace` at `target`, through `s3`, a
-    /// client of the target's host and bucket (`open`).
-    #[must_use]
-    pub fn new(s3: S3, target: &S3Target, namespace: &Namespace, policy: Policy) -> Self {
+    /// The store of the backup of `namespace` at `target`, through the client
+    /// of the target's host in the s3m config file `config`
+    /// ([`open::client`], checked there).
+    ///
+    /// # Errors
+    /// Returns an [`open::OpenError`].
+    pub fn open(
+        target: &S3Target,
+        namespace: &Namespace,
+        config: &std::path::Path,
+    ) -> Result<Self, open::OpenError> {
+        let s3 = open::client(target, config)?;
+        Ok(Self::new(s3, target, namespace, Policy::default()))
+    }
+
+    /// The store through `s3`, a client of the target's host and bucket
+    /// that [`open`] made, with `policy`.
+    fn new(s3: S3, target: &S3Target, namespace: &Namespace, policy: Policy) -> Self {
+        let policy = Policy {
+            tries: policy.tries.max(1),
+            page: policy.page.max(1),
+            part: policy.part.max(1),
+            max_parts: policy.max_parts.max(1),
+            ..policy
+        };
         Self {
             inner: Arc::new(Inner {
                 s3,

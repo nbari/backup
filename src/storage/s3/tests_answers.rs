@@ -1,0 +1,518 @@
+//! Answers that a store must not take for what they are not: a read that
+//! says nothing about the object is never damage, a conflict or absence; an
+//! error is what its code says; an answer is checked against the request it
+//! answers before it is acted on.
+
+#![allow(clippy::unwrap_used)]
+
+use super::{
+    Policy,
+    error::Kind,
+    mock::{Answer, Reply, Request, Upload},
+    tests::{blob_key, bytes, kind, quick, store, store_with},
+};
+use crate::storage::{
+    AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, OtherLength, Undecided, check_blob,
+    spool::Spooled,
+};
+use anyhow::Result;
+use std::{
+    any::Any,
+    io::{self, Write},
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+fn is_get(request: &Request) -> bool {
+    request.method == "GET" && !request.key.is_empty()
+}
+
+fn is_completion(request: &Request) -> bool {
+    request.method == "POST" && request.query.contains_key("uploadId")
+}
+
+fn count(log: &[String], what: &str) -> usize {
+    log.iter().filter(|entry| entry.starts_with(what)).count()
+}
+
+/// A whole read counts the object as another one only when its answer has
+/// a length and was read to its end; otherwise it says nothing of the copy,
+/// and a create that finds the object at its name does not take it for a
+/// conflict.
+#[tokio::test]
+async fn a_whole_read_tells_another_object_only_when_read_to_its_end() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(3000);
+    let key = blob_key(&blob)?;
+    let digest = crate::utils::hash::BlobDigest::of(&blob);
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+
+    // The right bytes, without a length.
+    mock.hook(|request, state| {
+        is_get(request).then(|| {
+            state
+                .answer(request)
+                .header("Content-Length", "none")
+                .into()
+        })
+    });
+    let err = store
+        .get_whole_into(&key, blob.len() as u64, Vec::new())
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<OtherLength>().is_none(), "{err:#}");
+    assert!(err.downcast_ref::<Undecided>().is_some(), "{err:#}");
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Unread(_)
+    ));
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
+
+    // Another length, cut before its end: nothing is told, every time.
+    let longer = bytes(3005);
+    mock.hook(move |request, _| {
+        is_get(request).then(|| Answer::Cut(Reply::new(200).body(longer.clone()), 0))
+    });
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Unread(_)
+    ));
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
+
+    // Another length, read to its end: another object.
+    mock.hook(|_, _| None);
+    mock.state().objects.insert(store.name(&key), bytes(3005));
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Damaged
+    ));
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AlreadyThere>().is_some(), "{err:#}");
+    Ok(())
+}
+
+/// A read that fails says what it can: a 404 that a listing confirms is a
+/// copy that is gone, anything else is unread, and no other look is taken
+/// to make it say more.
+#[tokio::test]
+async fn a_failed_read_is_not_looked_at_again() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    let digest = crate::utils::hash::BlobDigest::of(&blob);
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+
+    mock.hook(|request, _| is_get(request).then(|| Reply::error(403, "AccessDenied").into()));
+    let before = mock.state().log.len();
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Unread(_)
+    ));
+    let log = mock.state().log.split_off(before);
+    assert_eq!(count(&log, "HEAD"), 0, "{log:?}");
+
+    // A 404 of what a look finds: unread, not gone.
+    mock.hook(|request, _| is_get(request).then(|| Reply::error(404, "NoSuchKey").into()));
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Unread(_)
+    ));
+
+    // A 404 that a listing confirms: gone.
+    mock.hook(|_, _| None);
+    mock.state().objects.clear();
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Gone
+    ));
+    Ok(())
+}
+
+/// Every `Content-Encoding` of an answer is looked at, and a range is
+/// answered by one `Content-Range` that is exactly it.
+#[tokio::test]
+async fn a_header_said_twice_or_with_a_sign_is_not_taken() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+
+    mock.hook(|request, state| {
+        is_get(request).then(|| {
+            state
+                .answer(request)
+                .header("Content-Encoding", "identity")
+                .header("Content-Encoding", "gzip")
+                .into()
+        })
+    });
+    let err = store
+        .get_whole_into(&key, blob.len() as u64, Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        kind(&err),
+        Some(Kind::Protocol("an answer with an encoded body"))
+    );
+    assert!(store.get(&key, None).await.is_err());
+
+    mock.hook(|request, state| {
+        is_get(request).then(|| {
+            state
+                .answer(request)
+                .header("Content-Range", "bytes 0-0/9999")
+                .into()
+        })
+    });
+    assert!(store.get(&key, Some(0..1)).await.is_err());
+
+    mock.hook(|request, state| {
+        is_get(request).then(|| {
+            let mut reply = state.answer(request);
+            for (name, value) in &mut reply.headers {
+                if name == "Content-Range" {
+                    *value = value.replace("/100", "/+100");
+                }
+            }
+            reply.into()
+        })
+    });
+    assert!(store.get(&key, Some(0..1)).await.is_err());
+    mock.hook(|_, _| None);
+    assert_eq!(
+        store.get(&key, Some(0..1)).await?,
+        blob.get(..1).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// An `ETag` of quotes alone, or of blanks, acknowledges nothing.
+#[tokio::test]
+async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    for tag in ["\"\"", "W/\"\"", "\" \"", " "] {
+        mock.hook(move |request, _| {
+            (request.method == "PUT").then(|| Reply::new(200).header("ETag", tag).into())
+        });
+        assert!(
+            store
+                .create_spooled(&key, &Spooled::of(blob.clone()))
+                .await
+                .is_err(),
+            "{tag}"
+        );
+        assert!(store.put(&ObjectKey::Marker, b"m").await.is_err(), "{tag}");
+    }
+    assert!(mock.state().objects.is_empty());
+    Ok(())
+}
+
+/// An error in a `200` to a completion is what its code says: a refusal
+/// that finds the blob there is the blob, an upload that is gone is
+/// compared, a conflict starts a fresh upload, and a refusal of the keys
+/// fails at once, aborting the upload.
+#[tokio::test]
+async fn an_error_in_a_completion_is_what_its_code_says() -> Result<()> {
+    let (mock, store) = store_with(Policy {
+        part: 1000,
+        ..quick()
+    })
+    .await?;
+    let blob = bytes(2500);
+    let key = blob_key(&blob)?;
+    let name = store.name(&key);
+
+    for code in ["PreconditionFailed", "NoSuchUpload"] {
+        mock.state().objects.insert(name.clone(), blob.clone());
+        mock.hook(move |request, _| is_completion(request).then(|| Reply::error(200, code).into()));
+        let before = mock.state().log.len();
+        store
+            .create_spooled(&key, &Spooled::of(blob.clone()))
+            .await?;
+        let log = mock.state().log.split_off(before);
+        assert_eq!(count(&log, "POST"), 2, "{code}: {log:?}");
+        mock.state().uploads.clear();
+    }
+
+    mock.state().objects.clear();
+    let mut once = true;
+    mock.hook(move |request, _| {
+        (is_completion(request) && std::mem::take(&mut once))
+            .then(|| Reply::error(200, "ConditionalRequestConflict").into())
+    });
+    let before = mock.state().log.len();
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    let log = mock.state().log.split_off(before);
+    assert_eq!(count(&log, &format!("POST {name}?uploads")), 2, "{log:?}");
+    assert_eq!(mock.state().objects.get(&name), Some(&blob));
+
+    mock.state().objects.clear();
+    mock.hook(|request, _| {
+        is_completion(request).then(|| Reply::error(200, "AccessDenied").into())
+    });
+    let before = mock.state().log.len();
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob))
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(Kind::AccessDenied));
+    let log = mock.state().log.split_off(before);
+    assert_eq!(count(&log, &format!("POST {name}?uploadId")), 1, "{log:?}");
+    assert!(mock.state().uploads.is_empty());
+    Ok(())
+}
+
+/// A redirect is never followed or tried again, whatever its code.
+#[tokio::test]
+async fn a_redirect_is_not_tried_again() -> Result<()> {
+    let (mock, store) = store().await?;
+    mock.hook(|_, _| Some(Reply::error(307, "SlowDown").into()));
+    let before = mock.state().log.len();
+    let err = store.put(&ObjectKey::Marker, b"m").await.unwrap_err();
+    assert_eq!(kind(&err), Some(Kind::Redirect(307)));
+    assert_eq!(mock.state().log.len(), before + 1);
+    Ok(())
+}
+
+/// An upload that starts for another object is not used, nor aborted.
+#[tokio::test]
+async fn an_upload_started_for_another_object_is_not_used() -> Result<()> {
+    let (mock, store) = store_with(Policy {
+        part: 1000,
+        ..quick()
+    })
+    .await?;
+    let blob = bytes(2500);
+    let key = blob_key(&blob)?;
+    mock.hook(|request, _| {
+        (request.method == "POST" && request.query.contains_key("uploads")).then(|| {
+            Reply::new(200)
+                .body(
+                    "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>other</Key>\
+                     <UploadId>u</UploadId></InitiateMultipartUploadResult>",
+                )
+                .into()
+        })
+    });
+    let before = mock.state().log.len();
+    assert!(
+        store
+            .create_spooled(&key, &Spooled::of(blob))
+            .await
+            .is_err()
+    );
+    let log = mock.state().log.split_off(before);
+    assert_eq!(count(&log, "PUT"), 0, "{log:?}");
+    assert_eq!(count(&log, "DELETE"), 0, "{log:?}");
+    Ok(())
+}
+
+/// When a part fails, no other one is started, and the ones under way end
+/// before the upload is aborted.
+#[tokio::test]
+async fn a_part_that_fails_lets_the_others_end_before_the_abort() -> Result<()> {
+    let (mock, store) = store_with(Policy {
+        part: 1000,
+        ..quick()
+    })
+    .await?;
+    let blob = bytes(12_000);
+    let key = blob_key(&blob)?;
+    // The other parts are answered late; the abort finds none under way.
+    let at_abort = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&at_abort);
+    mock.hook(move |request, state| {
+        let part = request.query.get("partNumber").map(String::as_str);
+        match (request.method.as_str(), part) {
+            ("PUT", Some("2")) => Some(Reply::error(400, "InvalidRequest").into()),
+            ("PUT", Some(_)) => Some(Answer::Late(
+                state.answer(request),
+                Duration::from_millis(200),
+            )),
+            ("DELETE", _) => {
+                seen.lock().ok()?.push(state.late);
+                None
+            }
+            _ => None,
+        }
+    });
+    assert!(
+        store
+            .create_spooled(&key, &Spooled::of(blob))
+            .await
+            .is_err()
+    );
+    let log = mock.state().log.clone();
+    let abort = log
+        .iter()
+        .position(|entry| entry.starts_with("DELETE"))
+        .unwrap_or_default();
+    assert!(abort > 0, "{log:?}");
+    assert_eq!(
+        count(log.get(abort..).unwrap_or_default(), "PUT"),
+        0,
+        "{log:?}"
+    );
+    assert!(count(&log, "PUT") < 12, "{log:?}");
+    assert_eq!(*at_abort.lock().unwrap(), [0]);
+    assert!(mock.state().uploads.is_empty());
+    Ok(())
+}
+
+/// A create that finds an object at its name, and then nothing there, is
+/// sent once more, and no more.
+#[tokio::test]
+async fn a_create_that_finds_nothing_after_a_refusal_is_sent_once_more() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    mock.hook(|request, _| {
+        (request.method == "PUT").then(|| Reply::error(412, "PreconditionFailed").into())
+    });
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob))
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(Kind::Precondition));
+    assert_eq!(count(&mock.state().log, "PUT"), 2);
+    Ok(())
+}
+
+/// Two encodings of one content are two objects, each read as itself.
+#[tokio::test]
+async fn two_encodings_of_one_content_are_two_objects() -> Result<()> {
+    let (_mock, store) = store().await?;
+    let (one, two) = (bytes(100), bytes(101));
+    let (first, second) = (blob_key(&one)?, blob_key(&two)?);
+    store
+        .create_spooled(&first, &Spooled::of(one.clone()))
+        .await?;
+    store
+        .create_spooled(&second, &Spooled::of(two.clone()))
+        .await?;
+    let listed = store.list_blobs().await?;
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|(id, _)| id.as_str() == "abcd1234"));
+    assert_eq!(store.get_whole_into(&first, 100, Vec::new()).await?, one);
+    assert_eq!(store.get_whole_into(&second, 101, Vec::new()).await?, two);
+    Ok(())
+}
+
+/// The sweep goes through every page of the uploads, and acts on a page
+/// only once it answers its request.
+#[tokio::test]
+async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
+    let (mock, store) = store_with(Policy { page: 2, ..quick() }).await?;
+    {
+        let mut state = mock.state();
+        for number in 1..=5_u64 {
+            let key = ObjectKey::Head(crate::storage::Generation::new(number)?);
+            state.uploads.insert(
+                format!("u{number}"),
+                Upload {
+                    key: store.name(&key),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let before = mock.state().log.len();
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 5);
+    let log = mock.state().log.split_off(before);
+    assert_eq!(count(&log, "GET ?"), 3, "{log:?}");
+
+    mock.state().uploads.insert(
+        "u9".to_string(),
+        Upload {
+            key: store.name(&ObjectKey::Marker),
+            ..Default::default()
+        },
+    );
+    mock.hook(|request, state| {
+        (request.query.contains_key("uploads") && request.method == "GET").then(|| {
+            let mut reply = state.answer(request);
+            reply.body = String::from_utf8_lossy(&reply.body)
+                .replace("<Prefix>backups/", "<Prefix>elsewhere/")
+                .into_bytes();
+            reply.into()
+        })
+    });
+    assert!(store.sweep_exclusive(Duration::ZERO).await.is_err());
+    assert_eq!(mock.state().uploads.len(), 1);
+    Ok(())
+}
+
+/// A sink that takes its first write only when it is let.
+struct Held {
+    entered: Option<mpsc::Sender<()>>,
+    let_go: mpsc::Receiver<()>,
+}
+
+impl Write for Held {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+            let _ = self.let_go.recv();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A read that is dropped while its sink writes keeps what the store keeps
+/// alive (a share of the lock) until the sink is done.
+#[tokio::test]
+async fn a_dropped_read_keeps_its_guard_while_its_sink_writes() -> Result<()> {
+    let (_mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    let guard: Arc<dyn Any + Send + Sync> = Arc::new(());
+    let kept = Arc::downgrade(&guard);
+    let held = store.clone().holding(guard);
+    let (entered, writing) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let sink = Held {
+        entered: Some(entered),
+        let_go: released,
+    };
+    let read = tokio::spawn(async move { held.get_whole_into(&key, 100, sink).await.map(drop) });
+    tokio::task::spawn_blocking(move || writing.recv()).await??;
+    read.abort();
+    assert!(read.await.is_err());
+    assert!(kept.upgrade().is_some());
+    release.send(())?;
+    for _ in 0..200 {
+        if kept.upgrade().is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("the guard outlived the sink")
+}

@@ -341,14 +341,16 @@ pub trait BlobStore: Send + Sync {
         numbered: Numbered,
     ) -> impl Future<Output = Result<Option<Generation>>> + Send;
 
-    /// Remove what a write that was stopped left of itself where the store
-    /// stages what it creates: the temporary files there that nothing wrote
-    /// to for longer than `idle` (a write that goes on writes to its file).
+    /// Remove what writes of this store that were stopped left of
+    /// themselves, as only the holder of the backup's lock may, at
+    /// admission: no other write of the backup is under way. On a disk, the
+    /// temporary files of its staging place that nothing wrote to for longer
+    /// than `idle`; at S3, every multipart upload of a name the store makes.
     /// Nothing else is touched. Gives how many were removed.
     ///
     /// # Errors
     /// Returns an error if the staging place cannot be looked at.
-    fn sweep_staging(
+    fn sweep_exclusive(
         &self,
         idle: std::time::Duration,
     ) -> impl Future<Output = Result<usize>> + Send;
@@ -434,6 +436,37 @@ impl fmt::Display for OtherLength {
 }
 
 impl std::error::Error for OtherLength {}
+
+/// The error of a read of an object that the store found not there, and
+/// confirmed so: it is gone, with no need of another look.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Absent {
+    /// The key that was read.
+    pub key: ObjectKey,
+}
+
+impl fmt::Display for Absent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} is not there", self.key)
+    }
+}
+
+impl std::error::Error for Absent {}
+
+/// The error of a read that says nothing about the object: a look at it
+/// would not tell more (a read that went on after it was cut and did not
+/// end as the object, a refusal, an answer that cannot be told). What it
+/// holds is the store's own error.
+#[derive(Debug)]
+pub struct Undecided(pub anyhow::Error);
+
+impl fmt::Display for Undecided {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Undecided {}
 
 /// The error of [`BlobStore::create_spooled`] when an object with other bytes is
 /// under the key: it is left as it is.
@@ -579,6 +612,11 @@ async fn fetch<S: BlobStore, W: Write + Send + 'static>(
         Err(err) if err.downcast_ref::<OtherLength>().is_some() => return Ok(BlobCopy::Damaged),
         // Not about the copy: it was not compared.
         Err(err) if err.downcast_ref::<SinkFailed>().is_some() => return Err(err),
+        // The store told already what the read says of the copy.
+        Err(err) if err.downcast_ref::<Absent>().is_some() => return Ok(BlobCopy::Gone),
+        Err(err) if err.downcast_ref::<Undecided>().is_some() => {
+            return Ok(BlobCopy::Unread(err));
+        }
         Err(err) => err,
     };
 
@@ -791,9 +829,9 @@ impl BlobStore for Store {
         }
     }
 
-    async fn sweep_staging(&self, idle: std::time::Duration) -> Result<usize> {
+    async fn sweep_exclusive(&self, idle: std::time::Duration) -> Result<usize> {
         match self {
-            Self::Local(store) => store.sweep_staging(idle).await,
+            Self::Local(store) => store.sweep_exclusive(idle).await,
         }
     }
 

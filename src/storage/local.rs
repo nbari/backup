@@ -643,7 +643,7 @@ impl BlobStore for LocalStore {
 
     /// The staging place is `.tmp` in the root: only the temporary files of
     /// [`temporary_file`] are removed there, and only regular files.
-    async fn sweep_staging(&self, idle: std::time::Duration) -> Result<usize> {
+    async fn sweep_exclusive(&self, idle: std::time::Duration) -> Result<usize> {
         let (store, hold) = (self.unheld(), self.hold.clone());
         tokio::task::spawn_blocking(move || {
             let _hold = hold;
@@ -1127,7 +1127,7 @@ fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Gen
 
 /// Remove the temporary files in the staging directory `.tmp` below `root`
 /// (at `path`) that were last written more than `idle` ago; see
-/// [`BlobStore::sweep_staging`]. Gives how many were removed.
+/// [`BlobStore::sweep_exclusive`]. Gives how many were removed.
 fn sweep_in(root: &OwnedFd, path: &Path, idle: std::time::Duration) -> Result<usize> {
     let directory = match open_directory_below(root, TMP_DIR) {
         Ok(directory) => directory,
@@ -2197,7 +2197,7 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_removes_only_what_stopped_writes_left() -> Result<()> {
         let (dir, store) = store()?;
-        assert_eq!(store.sweep_staging(Duration::from_hours(1)).await?, 0);
+        assert_eq!(store.sweep_exclusive(Duration::from_hours(1)).await?, 0);
         store
             .create_spooled(&ObjectKey::Head(generation(1)?), &Spooled::of(vec![1]))
             .await?;
@@ -2217,7 +2217,7 @@ mod tests {
         std::fs::create_dir(tmp.join(".dir.1.2.tmp"))?;
         std::os::unix::fs::symlink(&outside, tmp.join(".link.1.2.tmp"))?;
 
-        assert_eq!(store.sweep_staging(Duration::from_hours(1)).await?, 1);
+        assert_eq!(store.sweep_exclusive(Duration::from_hours(1)).await?, 1);
         assert!(!left.exists());
         for kept in [&other, &fresh, &tmp.join(".dir.1.2.tmp"), &outside] {
             assert!(kept.exists(), "{}", kept.display());

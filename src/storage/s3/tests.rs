@@ -16,7 +16,7 @@ use super::{
 use crate::{
     storage::{
         AlreadyThere, BlobId, BlobStore, Namespace, NotItsEncoding, Numbered, ObjectKey,
-        OtherLength, contract, spool::Scratch, spool::Spooled,
+        OtherLength, Undecided, contract, spool::Scratch, spool::Spooled,
     },
     utils::hash::BlobDigest,
 };
@@ -25,7 +25,7 @@ use s3m_core::s3::{Credentials, Region};
 use secrecy::SecretString;
 use std::{io::Write, time::Duration};
 
-async fn store_with(policy: Policy) -> Result<(Mock, S3Store)> {
+pub(super) async fn store_with(policy: Policy) -> Result<(Mock, S3Store)> {
     let mock = Mock::start().await;
     let target = S3Target::parse("s3://mock/bucket/backups")?;
     let credentials = Credentials::new("AKIA", &SecretString::new("secret".into()));
@@ -34,30 +34,37 @@ async fn store_with(policy: Policy) -> Result<(Mock, S3Store)> {
     Ok((mock, S3Store::new(s3, &target, &namespace, policy)))
 }
 
-fn quick() -> Policy {
+pub(super) fn quick() -> Policy {
     Policy {
         pause: Duration::ZERO,
         ..Policy::default()
     }
 }
 
-async fn store() -> Result<(Mock, S3Store)> {
+pub(super) async fn store() -> Result<(Mock, S3Store)> {
     store_with(quick()).await
 }
 
-fn bytes(len: usize) -> Vec<u8> {
+pub(super) fn bytes(len: usize) -> Vec<u8> {
     (0..=250_u8).cycle().take(len).collect()
 }
 
-fn blob_key(bytes: &[u8]) -> Result<ObjectKey> {
+pub(super) fn blob_key(bytes: &[u8]) -> Result<ObjectKey> {
     Ok(ObjectKey::Blob(
         BlobId::new("abcd1234")?,
         BlobDigest::of(bytes),
     ))
 }
 
-fn kind(err: &anyhow::Error) -> Option<Kind> {
-    err.downcast_ref::<S3Error>().map(|err| err.kind)
+/// The kind of a store's error, also inside an [`Undecided`] read.
+pub(super) fn kind(err: &anyhow::Error) -> Option<Kind> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<S3Error>())
+        .or_else(|| {
+            err.downcast_ref::<Undecided>()
+                .and_then(|undecided| undecided.0.downcast_ref::<S3Error>())
+        })
+        .map(|err| err.kind)
 }
 
 #[tokio::test]
@@ -420,7 +427,7 @@ async fn the_sweep_aborts_only_the_uploads_of_the_backup() -> Result<()> {
             );
         }
     }
-    assert_eq!(store.sweep_staging(Duration::ZERO).await?, 1);
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 1);
     let left: Vec<String> = mock.state().uploads.keys().cloned().collect();
     assert_eq!(left, ["u2", "u3"]);
     Ok(())
@@ -538,12 +545,14 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
     assert!(err.downcast_ref::<NotItsEncoding>().is_some());
 
     let name = store.name(&key);
+    // The provider's own error is not shown: only its kind.
     let stopped = s3m_core::s3::actions::CreateMultipartUpload::new(&name, None, None, None, None)
         .request(store.s3())
-        .await?;
+        .await
+        .map_err(|err| anyhow::anyhow!("could not start an upload: {}", Kind::of(&err)))?;
     assert_ne!(stopped.upload_id.len(), 0);
-    assert!(store.sweep_staging(Duration::ZERO).await? >= 1);
-    assert_eq!(store.sweep_staging(Duration::ZERO).await?, 0);
+    assert!(store.sweep_exclusive(Duration::ZERO).await? >= 1);
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 0);
     store.delete(&key).await?;
     assert_eq!(store.head(&key).await?, None);
     Ok(())

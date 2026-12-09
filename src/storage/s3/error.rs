@@ -110,21 +110,32 @@ impl Kind {
 
     /// The kind of an answer with `status` and the code `code`.
     #[must_use]
+    ///
+    /// A redirect is one whatever its code: it is never followed or retried.
+    /// Otherwise a code that is told goes first, so an error in a `200` (a
+    /// completion) is what its code says, and a refusal of the keys is one
+    /// whatever its status; then the status.
     pub fn of_status(status: u16, code: Option<&str>) -> Self {
         let code = code.and_then(|code| CODES.into_iter().find(|kept| *kept == code));
+        if (300..=399).contains(&status) {
+            return Self::Redirect(status);
+        }
         match (status, code) {
-            (404, Some("NoSuchBucket")) => Self::NoSuchBucket,
-            (404, Some("NoSuchUpload")) => Self::NoSuchUpload,
-            (404, _) => Self::NotFound,
-            (401 | 403, _) => Self::AccessDenied,
-            (412, _) => Self::Precondition,
-            (409, Some("ConditionalRequestConflict")) => Self::Conflict,
-            (429, _) | (_, Some("SlowDown" | "TooManyRequests")) => Self::Throttled,
-            // An error in a 200 (a completion) is the status it stands for.
+            (_, Some("NoSuchBucket")) => Self::NoSuchBucket,
+            (_, Some("NoSuchUpload")) => Self::NoSuchUpload,
+            (_, Some("PreconditionFailed")) => Self::Precondition,
+            (_, Some("ConditionalRequestConflict")) => Self::Conflict,
+            (_, Some("AccessDenied" | "SignatureDoesNotMatch" | "InvalidAccessKeyId")) => {
+                Self::AccessDenied
+            }
+            (_, Some("SlowDown" | "TooManyRequests")) => Self::Throttled,
+            (_, Some("RequestTimeout")) => Self::Timeout,
             (_, Some("InternalError")) => Self::Server(500),
             (_, Some("ServiceUnavailable")) => Self::Server(503),
-            (_, Some("RequestTimeout")) => Self::Timeout,
-            (300..=399, _) => Self::Redirect(status),
+            (404, _) | (_, Some("NoSuchKey")) => Self::NotFound,
+            (401 | 403, _) => Self::AccessDenied,
+            (412, _) => Self::Precondition,
+            (429, _) => Self::Throttled,
             (500..=599, _) => Self::Server(status),
             _ => Self::Status(status, code),
         }
@@ -238,7 +249,16 @@ mod tests {
             (400, "RequestTimeout", Kind::Timeout),
             (500, "InternalError", Kind::Server(500)),
             (301, "PermanentRedirect", Kind::Redirect(301)),
+            (307, "SlowDown", Kind::Redirect(307)),
             (400, "InvalidArgument", Kind::Status(400, None)),
+            (500, "SignatureDoesNotMatch", Kind::AccessDenied),
+            // An error in a 200 is what its code says.
+            (200, "PreconditionFailed", Kind::Precondition),
+            (200, "NoSuchUpload", Kind::NoSuchUpload),
+            (200, "ConditionalRequestConflict", Kind::Conflict),
+            (200, "AccessDenied", Kind::AccessDenied),
+            (200, "InternalError", Kind::Server(500)),
+            (200, "Unknown", Kind::Status(200, None)),
         ];
         for (status, code, kind) in kinds {
             assert_eq!(Kind::of(&api(status, code, "m")), kind, "{status} {code}");

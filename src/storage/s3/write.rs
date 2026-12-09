@@ -7,11 +7,10 @@
 
 use super::{
     S3Store, body,
-    error::{Kind, Op, S3Error},
+    error::{Kind, Op},
 };
-use crate::{
-    storage::{AlreadyThere, ObjectKey, OtherLength, check_encoding, spool::Spooled},
-    utils::hash::BlobDigester,
+use crate::storage::{
+    Absent, AlreadyThere, ObjectKey, OtherLength, check_encoding, spool::Spooled,
 };
 use anyhow::{Result, bail};
 use s3m_core::s3::{RequestOptions, actions::PutObjectReader};
@@ -31,9 +30,7 @@ impl S3Store {
     /// Put `blob` under `key`, in the place of what is there: never a
     /// blob's key, which is only ever created.
     pub(super) async fn replace(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        if matches!(key, ObjectKey::Blob(..)) {
-            bail!("{key} is only ever created at an S3 destination, never written over");
-        }
+        replaceable(key)?;
         if blob.digest().len > self.inner.policy.part {
             bail!("{key} is longer than a part, and is only ever created at an S3 destination");
         }
@@ -52,17 +49,18 @@ impl S3Store {
     }
 
     /// The SHA-256 of `blob`, which is one part long at most: the one its
-    /// spool took, or read for it.
+    /// spool took, or taken now.
     async fn sha256(&self, blob: &Spooled) -> Result<[u8; 32]> {
         let len = blob.digest().len;
-        if let Some(bytes) = blob.in_memory() {
-            return Ok(Sha256::digest(bytes).into());
+        if let Some(parts) = blob.part_digests()
+            && parts.part >= len
+            && let [sha256] = parts.sha256.as_slice()
+        {
+            return Ok(*sha256);
         }
-        match blob.part_digests() {
-            Some(parts) if parts.part >= len && parts.sha256.len() == 1 => {
-                Ok(parts.sha256.first().copied().unwrap_or_default())
-            }
-            _ => Ok(body::sha256(blob, 0..len).await?),
+        match blob.in_memory() {
+            Some(bytes) => Ok(Sha256::digest(bytes).into()),
+            None => Ok(body::sha256(blob, 0..len).await?),
         }
     }
 
@@ -77,6 +75,7 @@ impl S3Store {
         let len = blob.digest().len;
         let sha256 = self.sha256(blob).await?;
         let mut tried = 0;
+        let mut gone = false;
         loop {
             tried += 1;
             let reader = body::PartReader::new(blob, 0..len);
@@ -93,11 +92,14 @@ impl S3Store {
                 Err(err) => Kind::of(&err),
             };
             match kind {
+                // What a create found at the name and is gone since is
+                // created once more, and no more: an object that comes and
+                // goes is not this one.
                 Kind::Precondition => match self.compare(key, blob).await? {
                     Compared::Same => return Ok(()),
                     Compared::Other => return Err(AlreadyThere { key: key.clone() }.into()),
-                    Compared::Gone if tried < self.inner.policy.tries => continue,
-                    Compared::Gone => {}
+                    Compared::Gone if !gone && tried < self.inner.policy.tries => gone = true,
+                    Compared::Gone => return Err(self.error(Op::Create, key, kind).into()),
                 },
                 Kind::Conflict if tried < self.inner.policy.tries => {}
                 kind if kind.is_transient() && tried < self.inner.policy.tries => {}
@@ -111,41 +113,32 @@ impl S3Store {
     }
 
     /// What is under `key` compared with `blob`, read whole. Only a read that
-    /// completed (and, resumed, was checked) tells another object; a read
-    /// that fails is that error.
+    /// was read to its end (and, resumed, was checked) tells another object,
+    /// and only a listing that confirms a 404 tells nothing; a read that
+    /// fails otherwise is that error.
     pub(super) async fn compare(&self, key: &ObjectKey, blob: &Spooled) -> Result<Compared> {
         let wanted = blob.digest();
-        match self
-            .read_whole_into(key, wanted.len, BlobDigester::default())
-            .await
-        {
-            Ok(digester) if digester.digest() == wanted => Ok(Compared::Same),
+        match self.read_digest(key, wanted.len).await {
+            Ok(digest) if digest == wanted => Ok(Compared::Same),
             Ok(_) => Ok(Compared::Other),
             Err(err) if err.downcast_ref::<OtherLength>().is_some() => Ok(Compared::Other),
-            Err(err)
-                if err
-                    .downcast_ref::<S3Error>()
-                    .is_some_and(|err| err.kind == Kind::NotFound) =>
-            {
-                match self.look(key).await? {
-                    None => Ok(Compared::Gone),
-                    Some(_) => Err(self
-                        .error(
-                            Op::Get,
-                            key,
-                            Kind::Protocol("an object that a read does not find and a look does"),
-                        )
-                        .into()),
-                }
-            }
+            Err(err) if err.downcast_ref::<Absent>().is_some() => Ok(Compared::Gone),
             Err(err) => Err(err),
         }
     }
 }
 
+/// That `key` may be written over: never a blob's.
+pub(super) fn replaceable(key: &ObjectKey) -> Result<()> {
+    if matches!(key, ObjectKey::Blob(..)) {
+        bail!("{key} is only ever created at an S3 destination, never written over");
+    }
+    Ok(())
+}
+
 /// An answer to a write counts when it has an `ETag`.
 pub(super) fn etagged(etag: Option<&str>) -> Result<(), Kind> {
-    if etag.is_some_and(|etag| !etag.trim().is_empty()) {
+    if etag.is_some_and(super::is_etag) {
         Ok(())
     } else {
         Err(Kind::Protocol("an answer to a write without an ETag"))

@@ -10,6 +10,10 @@ use std::{
     io,
     ops::Range,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio::{
@@ -142,12 +146,19 @@ impl AsyncRead for PartReader {
 /// Returns an error if the blob cannot be read.
 pub(super) async fn sha256(blob: &Spooled, range: Range<u64>) -> io::Result<[u8; 32]> {
     let blob = blob.clone();
+    // Dropped with the future that waits for the digest: the worker stops
+    // reading then, and does not hash a whole part for nothing.
+    let waiting = Waiting::default();
+    let wanted = Arc::clone(&waiting.0);
     tokio::task::spawn_blocking(move || {
         let mut hasher = Sha256::new();
         let mut chunk =
             vec![0; CHUNK.min(usize::try_from(range.end - range.start).unwrap_or(CHUNK))];
         let mut at = range.start;
         while at < range.end {
+            if !wanted.load(Ordering::Relaxed) {
+                return Err(io::Error::other("a digest that nothing waits for"));
+            }
             let len = usize::try_from(range.end - at)
                 .unwrap_or(usize::MAX)
                 .min(chunk.len());
@@ -166,6 +177,21 @@ pub(super) async fn sha256(blob: &Spooled, range: Range<u64>) -> io::Result<[u8;
     })
     .await
     .map_err(io::Error::other)?
+}
+
+/// Whether a digest is still waited for: until this is dropped.
+struct Waiting(Arc<AtomicBool>);
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

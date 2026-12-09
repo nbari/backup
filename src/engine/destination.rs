@@ -209,7 +209,7 @@ pub(crate) async fn admit(
     // Admitted under the backup's lock, which no other writer of it holds:
     // what a write that was stopped left in staging there goes (see
     // `STAGING_IDLE`).
-    match store.sweep_staging(STAGING_IDLE).await {
+    match store.sweep_exclusive(STAGING_IDLE).await {
         Ok(0) => {}
         Ok(removed) => tracing::debug!("{target}: removed {removed} file(s) left in staging"),
         Err(err) => tracing::warn!("{target}: {err:#}"),

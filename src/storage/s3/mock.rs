@@ -75,6 +75,8 @@ pub enum Answer {
     /// The head of `reply` and this many bytes of its body, then the
     /// connection is closed: an answer cut short.
     Cut(Reply, usize),
+    /// `reply`, sent after this pause: [`State::late`] counts it until then.
+    Late(Reply, std::time::Duration),
 }
 
 impl From<Reply> for Answer {
@@ -100,6 +102,8 @@ pub struct State {
     next_upload: u64,
     /// `METHOD key?query-names` of every request, in order.
     pub log: Vec<String>,
+    /// The late answers that are not sent yet.
+    pub late: usize,
 }
 
 /// The bucket and its server.
@@ -158,12 +162,22 @@ impl Mock {
                 .unwrap()
                 .as_mut()
                 .and_then(|hook| hook(&request, &mut state));
-            hooked.unwrap_or_else(|| state.answer(&request).into())
+            let answer = hooked.unwrap_or_else(|| state.answer(&request).into());
+            if matches!(answer, Answer::Late(..)) {
+                state.late += 1;
+            }
+            answer
         };
         let head_only = request.method == "HEAD";
         let (reply, cut) = match answer {
             Answer::Reply(reply) => (reply, None),
             Answer::Cut(reply, len) => (reply, Some(len)),
+            Answer::Late(reply, pause) => {
+                tokio::time::sleep(pause).await;
+                let _ = write_reply(stream.get_mut(), &reply, head_only, None).await;
+                self.state.lock().unwrap().late -= 1;
+                return;
+            }
         };
         let _ = write_reply(stream.get_mut(), &reply, head_only, cut).await;
     }
@@ -239,12 +253,16 @@ async fn write_reply(
     cut: Option<usize>,
 ) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", reply.status);
+    // A `Content-Length` of `none` is left out: the body ends where the
+    // connection does.
     let has_len = reply
         .headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
     for (name, value) in &reply.headers {
-        let _ = write!(head, "{name}: {value}\r\n");
+        if !(name.eq_ignore_ascii_case("content-length") && value == "none") {
+            let _ = write!(head, "{name}: {value}\r\n");
+        }
     }
     if !has_len {
         let _ = write!(head, "Content-Length: {}\r\n", reply.body.len());
@@ -274,7 +292,7 @@ impl State {
     pub fn answer(&mut self, request: &Request) -> Reply {
         let q = &request.query;
         match (request.method.as_str(), request.key.is_empty()) {
-            ("GET", true) if q.contains_key("uploads") => self.uploads_page(),
+            ("GET", true) if q.contains_key("uploads") => self.uploads_page(request),
             ("GET", true) => self.page(request),
             ("HEAD", false) => match self.objects.get(&request.key) {
                 Some(bytes) => Reply::new(200)
@@ -459,17 +477,51 @@ impl State {
             .body(xml)
     }
 
-    fn uploads_page(&self) -> Reply {
+    /// A page of the uploads under `prefix`, in the order of key then id,
+    /// after the markers, as S3 gives it.
+    fn uploads_page(&self, request: &Request) -> Reply {
+        let q = &request.query;
+        let get = |name: &str| q.get(name).cloned().unwrap_or_default();
+        let (prefix, key_marker, id_marker) =
+            (get("prefix"), get("key-marker"), get("upload-id-marker"));
+        let max = q
+            .get("max-uploads")
+            .and_then(|max| max.parse::<usize>().ok())
+            .unwrap_or(1000);
+        let mut all: Vec<(&str, &str)> = self
+            .uploads
+            .iter()
+            .map(|(id, upload)| (upload.key.as_str(), id.as_str()))
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .filter(|&(key, id)| {
+                key_marker.is_empty() || (key, id) > (key_marker.as_str(), id_marker.as_str())
+            })
+            .collect();
+        all.sort_unstable();
+        let truncated = all.len() > max;
+        all.truncate(max);
         let mut xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult>\
-             <Bucket>{BUCKET}</Bucket><IsTruncated>false</IsTruncated>"
+             <Bucket>{BUCKET}</Bucket><Prefix>{}</Prefix><KeyMarker>{}</KeyMarker>\
+             <UploadIdMarker>{}</UploadIdMarker><MaxUploads>{max}</MaxUploads>\
+             <IsTruncated>{truncated}</IsTruncated>",
+            escape(&prefix),
+            escape(&key_marker),
+            escape(&id_marker)
         );
-        for (id, upload) in &self.uploads {
+        if truncated && let Some((key, id)) = all.last() {
+            let _ = write!(
+                xml,
+                "<NextKeyMarker>{}</NextKeyMarker><NextUploadIdMarker>{id}</NextUploadIdMarker>",
+                escape(key)
+            );
+        }
+        for (key, id) in all {
             let _ = write!(
                 xml,
                 "<Upload><Key>{}</Key><UploadId>{id}</UploadId>\
                  <Initiated>2026-12-01T00:00:00.000Z</Initiated></Upload>",
-                escape(&upload.key)
+                escape(key)
             );
         }
         xml.push_str("</ListMultipartUploadsResult>");

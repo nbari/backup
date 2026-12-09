@@ -147,7 +147,7 @@ the catalog records) and admitted before a run or a repair trusts its records
 or writes there (`admit`: the namespace held open for the command, the marker
 the one on record, the highest head fenced against the floor and raising
 it, and the temporary files that stopped writes left in its `.tmp` swept,
-`sweep_staging`); one that is refused is a failed destination, never "absent", and gains
+`sweep_exclusive`); one that is refused is a failed destination, never "absent", and gains
 no holding. Below a destination's own directory nothing is opened through a
 link: a link there is not an object. Heads, sealed catalogs and
 the destination marker are written only with `create_spooled`, which never

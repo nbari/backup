@@ -17,7 +17,7 @@ use super::{
 };
 use crate::storage::{AlreadyThere, ObjectKey, spool::Spooled};
 use anyhow::{Result, bail};
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, stream::FuturesUnordered};
 use s3m_core::s3::{
     RequestOptions,
     actions::{
@@ -65,6 +65,7 @@ impl S3Store {
                 Completed::Done => return Ok(()),
                 Completed::Again if fresh < FRESH && completing < self.inner.policy.tries => {
                     fresh += 1;
+                    tokio::time::sleep(self.pause(fresh)).await;
                 }
                 Completed::Again => {
                     return Err(self
@@ -93,9 +94,20 @@ impl S3Store {
                 Kind::Protocol("an upload started without an id")
             ));
         }
+        if started.bucket != self.inner.bucket || started.key != name {
+            // An upload of something else is not this one's to abort.
+            bail!(self.error(
+                Op::Upload,
+                key,
+                Kind::Protocol("an upload started for another object")
+            ));
+        }
         Ok(started.upload_id)
     }
 
+    /// Send the parts of `blob`, a few at a time. When one fails no other
+    /// is started, and the ones under way are let finish, so that nothing
+    /// of the upload is on its way when it is aborted.
     async fn send_parts(
         &self,
         key: &ObjectKey,
@@ -109,31 +121,48 @@ impl S3Store {
         let digests = blob
             .part_digests()
             .filter(|parts| parts.part == size && parts.sha256.len() as u64 == count)
-            .map(|parts| parts.sha256.clone());
-        futures::stream::iter(0..count)
-            .map(|index| {
-                let sha256 = digests
-                    .as_ref()
-                    .and_then(|all| all.get(usize::try_from(index).ok()?).copied());
-                let range = index * size..((index + 1) * size).min(len);
-                async move {
-                    let number = u16::try_from(index + 1)?;
-                    let etag = self
-                        .send_part(key, name, upload, blob, number, range, sha256)
-                        .await?;
-                    Ok::<_, anyhow::Error>((
+            .map(|parts| parts.sha256.as_slice());
+        let one = |index: u64| {
+            let sha256 = digests.and_then(|all| all.get(usize::try_from(index).ok()?).copied());
+            let range = index * size..((index + 1) * size).min(len);
+            async move {
+                let number = u16::try_from(index + 1)?;
+                let etag = self
+                    .send_part(key, name, upload, blob, number, range, sha256)
+                    .await?;
+                Ok::<_, anyhow::Error>((
+                    number,
+                    Part {
+                        etag,
                         number,
-                        Part {
-                            etag,
-                            number,
-                            checksum: None,
-                        },
-                    ))
+                        checksum: None,
+                    },
+                ))
+            }
+        };
+        let mut under_way = FuturesUnordered::new();
+        let mut next = 0;
+        let mut parts = BTreeMap::new();
+        let mut failed = None;
+        loop {
+            while failed.is_none() && next < count && under_way.len() < PARTS_PER_UPLOAD {
+                under_way.push(one(next));
+                next += 1;
+            }
+            match under_way.next().await {
+                None => break,
+                Some(Ok((number, part))) => {
+                    parts.insert(number, part);
                 }
-            })
-            .buffer_unordered(PARTS_PER_UPLOAD)
-            .try_collect()
-            .await
+                Some(Err(err)) => {
+                    failed.get_or_insert(err);
+                }
+            }
+        }
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(parts),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -184,7 +213,7 @@ impl S3Store {
                 Ok(result)
                     if result.bucket == self.inner.bucket
                         && result.key == name
-                        && !result.e_tag.trim().is_empty() =>
+                        && super::is_etag(&result.e_tag) =>
                 {
                     return Ok(Completed::Done);
                 }

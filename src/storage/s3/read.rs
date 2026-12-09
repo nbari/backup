@@ -14,7 +14,7 @@ use super::{
     error::{Kind, Op, S3Error},
 };
 use crate::{
-    storage::{ObjectKey, ObjectMeta, OtherLength, SinkFailed},
+    storage::{Absent, ObjectKey, ObjectMeta, OtherLength, SinkFailed, Undecided},
     utils::hash::{BlobDigest, BlobDigester},
 };
 use anyhow::{Result, anyhow, bail};
@@ -108,7 +108,7 @@ impl S3Store {
                     .and_then(|value| {
                         value.strip_prefix(&format!("bytes {}-{}/", range.start, range.end - 1))
                     })
-                    .and_then(|total| total.parse::<u64>().ok())
+                    .and_then(number)
                     .is_some_and(|total| total >= range.end);
                 if !answered || response.content_length() != Some(want) {
                     return Err(Kind::Protocol(
@@ -137,41 +137,69 @@ impl S3Store {
     }
 
     /// Read the whole object under `key`, `len` bytes long, into `sink`:
-    /// see [`crate::storage::BlobStore::get_whole_into`].
+    /// see [`crate::storage::BlobStore::get_whole_into`]. Besides its
+    /// errors, an object that a 404 and a listing say is not there is
+    /// [`Absent`], and a read that failed otherwise is [`Undecided`]: no
+    /// look at the object would tell more.
     pub(super) async fn read_whole_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
         len: u64,
         sink: W,
     ) -> Result<W> {
+        let digesting = matches!(key, ObjectKey::Blob(..));
+        Ok(self.read_into(key, len, sink, digesting).await?.0)
+    }
+
+    /// The digest of the whole object under `key`, `len` bytes long, read
+    /// for it: as [`S3Store::read_whole_into`] reads.
+    pub(super) async fn read_digest(&self, key: &ObjectKey, len: u64) -> Result<BlobDigest> {
+        let (_, digest) = self.read_into(key, len, io::sink(), true).await?;
+        digest.ok_or_else(|| anyhow!("a read of {key} without its digest"))
+    }
+
+    /// Read into `sink`, and take the digest of what was read when
+    /// `digesting` (always for a blob, whose read may go on after a cut).
+    async fn read_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+        digesting: bool,
+    ) -> Result<(W, Option<BlobDigest>)> {
         let blob = match key {
             ObjectKey::Blob(_, digest) => Some(*digest),
             _ => None,
         };
         let (queue, batches) = mpsc::channel(QUEUED);
-        let worker = tokio::task::spawn_blocking(move || drain(batches, sink, blob.is_some()));
+        // The worker keeps what the store keeps alive (a share of the lock)
+        // for as long as it writes, also when the read is dropped meanwhile.
+        let guard = self.guard.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            drain(batches, sink, digesting || blob.is_some())
+        });
         let streamed = self.stream(key, len, blob.is_some(), &queue).await;
         drop(queue);
         let drained = worker
             .await
             .map_err(|err| anyhow!("a read stopped: {err}"))?;
-        let (sink, digest) = match (streamed, drained) {
+        let (sink, digest, resumed) = match (streamed, drained) {
             (_, Err(err)) => return Err(SinkFailed(err).into()),
             (Err(err), Ok(_)) => return Err(err),
-            (Ok(resumed), Ok((sink, digest))) => (sink, resumed.then_some(digest).flatten()),
+            (Ok(resumed), Ok((sink, digest))) => (sink, digest, resumed),
         };
-        if let (Some(given), Some(wanted)) = (digest, blob)
+        if resumed
+            && let (Some(given), Some(wanted)) = (digest, blob)
             && given != wanted
         {
-            return Err(self
-                .error(
-                    Op::Get,
-                    key,
-                    Kind::Protocol("a read that was resumed and did not give the blob"),
-                )
-                .into());
+            return Err(undecided(self.error(
+                Op::Get,
+                key,
+                Kind::Protocol("a read that was resumed and did not give the blob"),
+            )));
         }
-        Ok(sink)
+        Ok((sink, digest))
     }
 
     /// Hand the object to the worker through `queue`, going on from where
@@ -200,9 +228,10 @@ impl S3Store {
             match self.get_from(key, &name, len, &mut sent, queue).await {
                 Ok(()) => return Ok(resumed),
                 Err(Failure::Final(err)) => return Err(err),
+                Err(Failure::NotFound) => return Err(self.absent(key).await),
                 Err(Failure::Transient(kind)) => {
                     if tried >= self.inner.policy.tries || (sent > 0 && !resumable) {
-                        return Err(self.error(Op::Get, key, kind).into());
+                        return Err(undecided(self.error(Op::Get, key, kind)));
                     }
                     resumed |= sent > 0;
                     tracing::debug!(destination = %self.label(), %kind, sent, "reading on");
@@ -212,8 +241,24 @@ impl S3Store {
         }
     }
 
+    /// The error of a read that found nothing: [`Absent`] when a listing
+    /// confirms it, [`Undecided`] otherwise.
+    async fn absent(&self, key: &ObjectKey) -> anyhow::Error {
+        match self.look(key).await {
+            Ok(None) => Absent { key: key.clone() }.into(),
+            Ok(Some(_)) => undecided(self.error(
+                Op::Get,
+                key,
+                Kind::Protocol("an object that a read does not find and a look does"),
+            )),
+            Err(err) => undecided(err),
+        }
+    }
+
     /// One GET of the object from byte `sent` on, handing what it reads to
-    /// `queue` and counting it in `sent`.
+    /// `queue` and counting it in `sent`. An object of another length is
+    /// [`OtherLength`] only once its answer was read to its end: an answer
+    /// that is cut says nothing.
     async fn get_from(
         &self,
         key: &ObjectKey,
@@ -223,7 +268,7 @@ impl S3Store {
         queue: &mpsc::Sender<Batch>,
     ) -> Result<(), Failure> {
         let from = *sent;
-        let final_error = |kind| Failure::Final(self.error(Op::Get, key, kind).into());
+        let final_error = |kind| Failure::Final(undecided(self.error(Op::Get, key, kind)));
         let request = if from == 0 {
             GetObject::new(name, None)
         } else {
@@ -236,16 +281,19 @@ impl S3Store {
             Err(err) => return Err(Failure::of(self, key, Kind::of(&err))),
         };
         identity(&response).map_err(final_error)?;
+        let given = response
+            .content_length()
+            .ok_or_else(|| final_error(Kind::Protocol("an answer without its length")))?;
         let rest = len - from;
-        if from == 0 {
-            if response.content_length() != Some(len) {
-                return Err(Failure::Final(OtherLength { wanted: len }.into()));
-            }
-        } else {
+        if from == 0 && given != len {
+            return match discard(&mut response, given).await {
+                Ok(()) => Err(Failure::Final(OtherLength { wanted: len }.into())),
+                Err(kind) => Err(Failure::of(self, key, kind)),
+            };
+        }
+        if from > 0 {
             let wanted = format!("bytes {from}-{}/{len}", len - 1);
-            if content_range(&response) != Some(wanted.as_str())
-                || response.content_length() != Some(rest)
-            {
+            if content_range(&response) != Some(wanted.as_str()) || given != rest {
                 return Err(final_error(Kind::Protocol(
                     "a read that went on answered with another range",
                 )));
@@ -257,7 +305,7 @@ impl S3Store {
                 Ok(Some(chunk)) => {
                     let room = rest - (*sent - from) - batch.len() as u64;
                     if chunk.len() as u64 > room {
-                        return Err(Failure::Final(OtherLength { wanted: len }.into()));
+                        return Err(final_error(Kind::Protocol("an answer longer than it says")));
                     }
                     batch.extend_from_slice(&chunk);
                     if batch.len() >= BATCH {
@@ -270,10 +318,31 @@ impl S3Store {
         }
         hand(queue, &mut batch, sent).await?;
         if *sent != len {
-            return Err(Failure::Final(OtherLength { wanted: len }.into()));
+            return Err(final_error(Kind::Protocol(
+                "an answer shorter than it says",
+            )));
         }
         Ok(())
     }
+}
+
+/// Read the body of `response`, `len` bytes long, and drop it: whether it
+/// was all there.
+async fn discard(response: &mut Response, len: u64) -> Result<(), Kind> {
+    let mut read = 0_u64;
+    while let Some(chunk) = response.chunk().await? {
+        read += chunk.len() as u64;
+    }
+    if read == len {
+        Ok(())
+    } else {
+        Err(Kind::Protocol("an answer that is not as long as it says"))
+    }
+}
+
+/// `err`, as the error of a read that says nothing about the object.
+fn undecided(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    Undecided(err.into()).into()
 }
 
 /// What a sink is given: bytes, or a request to say when it has taken
@@ -286,16 +355,18 @@ enum Batch {
 enum Failure {
     /// The read may go on.
     Transient(Kind),
+    /// Nothing at the name: to be confirmed.
+    NotFound,
     /// The read is over: this error.
     Final(anyhow::Error),
 }
 
 impl Failure {
     fn of(store: &S3Store, key: &ObjectKey, kind: Kind) -> Self {
-        if kind.is_transient() {
-            Self::Transient(kind)
-        } else {
-            Self::Final(store.error(Op::Get, key, kind).into())
+        match kind {
+            Kind::NotFound => Self::NotFound,
+            kind if kind.is_transient() => Self::Transient(kind),
+            kind => Self::Final(undecided(store.error(Op::Get, key, kind))),
         }
     }
 }
@@ -360,12 +431,8 @@ fn drain<W: Write>(
 /// What a HEAD has to say for its answer to count: the length, the `ETag`
 /// and the date of the object.
 fn meta(headers: &BTreeMap<String, String>) -> Result<ObjectMeta, &'static str> {
-    let size = headers
-        .get("content-length")
-        .and_then(|len| len.parse::<u64>().ok());
-    let tagged = headers
-        .get("etag")
-        .is_some_and(|tag| !tag.trim().is_empty());
+    let size = headers.get("content-length").and_then(|len| number(len));
+    let tagged = headers.get("etag").is_some_and(|tag| super::is_etag(tag));
     let dated = headers
         .get("last-modified")
         .is_some_and(|date| !date.trim().is_empty());
@@ -375,20 +442,43 @@ fn meta(headers: &BTreeMap<String, String>) -> Result<ObjectMeta, &'static str> 
     }
 }
 
-/// An answer whose body is the object as it is stored, not encoded.
+/// An answer whose body is the object as it is stored, not encoded: every
+/// coding it names, in every `Content-Encoding`, is `identity`.
 fn identity(response: &Response) -> Result<(), Kind> {
-    match response.headers().get(header::CONTENT_ENCODING) {
-        None => Ok(()),
-        Some(value) if value.as_bytes().eq_ignore_ascii_case(b"identity") => Ok(()),
-        Some(_) => Err(Kind::Protocol("an answer with an encoded body")),
+    let plain = response
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| {
+            value.to_str().is_ok_and(|codings| {
+                codings
+                    .split(',')
+                    .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+            })
+        });
+    if plain {
+        Ok(())
+    } else {
+        Err(Kind::Protocol("an answer with an encoded body"))
     }
 }
 
+/// The one `Content-Range` of an answer: none when there is none, or more
+/// than one.
 fn content_range(response: &Response) -> Option<&str> {
-    response
-        .headers()
-        .get(header::CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok())
+    let mut all = response.headers().get_all(header::CONTENT_RANGE).iter();
+    match (all.next(), all.next()) {
+        (Some(one), None) => one.to_str().ok(),
+        _ => None,
+    }
+}
+
+/// A decimal number, digits alone (no sign).
+fn number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// The body of `response`, which is `len` bytes long.
