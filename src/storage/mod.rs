@@ -631,6 +631,18 @@ impl DestinationKind {
         }
     }
 
+    /// Whether a value given on the command line may name an S3 target, spelled
+    /// right or not: it has `://` in it, or `s3:` in any case. Such a value is
+    /// never printed (it may carry keys, as `s3://key:secret@…` would); a
+    /// value that is not one is not hidden by mistake for being one.
+    #[must_use]
+    pub fn may_name_s3(value: &[u8]) -> bool {
+        value.windows(3).any(|three| three == b"://")
+            || value
+                .windows(3)
+                .any(|three| three.eq_ignore_ascii_case(b"s3:"))
+    }
+
     /// The target of the detached destination of identity `ident`.
     #[must_use]
     pub fn detached_target(ident: &[u8; 16]) -> String {
@@ -804,6 +816,32 @@ mod tests {
     use crate::engine::testing::{Stepper, stepping_runtime};
     use std::{path::PathBuf, sync::Mutex};
     use x25519_dalek::PublicKey;
+
+    /// What may name an S3 target is told by its bytes, in any case, also
+    /// misspelled; a path is not taken for one.
+    #[test]
+    fn a_value_that_may_name_s3_is_told() {
+        for value in [
+            &b"s3://host/bucket"[..],
+            b"S3://host/bucket",
+            b"s3:host/bucket",
+            b"--to=s3://key:secret@host/b",
+            b"https://host/bucket",
+            b"-s3://host",
+            b"/data/\xff\xfes3:x",
+        ] {
+            assert!(DestinationKind::may_name_s3(value), "{value:?}");
+        }
+        for value in [
+            &b"/data/backup"[..],
+            b"s3",
+            b"./s3/bucket",
+            b"detached:00",
+            b"",
+        ] {
+            assert!(!DestinationKind::may_name_s3(value), "{value:?}");
+        }
+    }
 
     /// A copy is the blob only when the whole object has the digest on
     /// record. What has another length or other bytes is damaged, what is not

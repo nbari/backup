@@ -1,6 +1,9 @@
-use crate::cli::{actions::Action, commands, dispatch::handler, globals::GlobalArgs, telemetry};
+use crate::{
+    cli::{actions::Action, commands, dispatch::handler, globals::GlobalArgs, telemetry},
+    storage::DestinationKind,
+};
 use anyhow::{Context, Result};
-use std::{fs, path::PathBuf};
+use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt, path::PathBuf};
 
 /// Default configuration directory: `~/.backup` (or `/tmp/.backup` if the home
 /// directory cannot be determined).
@@ -39,7 +42,17 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
 pub fn start() -> Result<(Action, GlobalArgs)> {
     // The default is only used to populate clap's `--config` default value; the
     // *effective* directory (after `-c/--config`) is resolved from the matches.
-    let matches = commands::new(default_config_dir()).get_matches();
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let matches = match commands::new(default_config_dir()).try_get_matches_from(&args) {
+        Ok(matches) => matches,
+        Err(err) => match hidden(&err, &args) {
+            Some(message) => {
+                eprintln!("{message}");
+                std::process::exit(err.exit_code());
+            }
+            None => err.exit(),
+        },
+    };
     let quiet = matches.get_flag("quiet");
 
     let config_dir = resolve_config_dir(&matches)?;
@@ -49,6 +62,27 @@ pub fn start() -> Result<(Action, GlobalArgs)> {
     let action = handler(&matches)?;
 
     Ok((action, global_args))
+}
+
+/// What to print in place of clap's error when the command line has a value
+/// that may name an S3 target: clap's error can quote it (an unknown argument,
+/// a value it refused), and it may carry keys. `None` when clap's error is
+/// printed as it is: help, the version, or a command line without such a
+/// value.
+fn hidden(err: &clap::Error, args: &[OsString]) -> Option<String> {
+    if !err.use_stderr()
+        || !args
+            .iter()
+            .skip(1)
+            .any(|arg| DestinationKind::may_name_s3(arg.as_bytes()))
+    {
+        return None;
+    }
+    let kind = err.kind().as_str().unwrap_or("invalid arguments");
+    Some(format!(
+        "error: the command line is not valid ({kind}); it has what may be an S3 target, which \
+         is not shown\n\nFor more information, try '--help'."
+    ))
 }
 
 #[cfg(test)]
@@ -104,6 +138,70 @@ mod tests {
         // here — it would create ~/.backup as a side effect).
         let parsed = matches.get_one::<String>("config").map(PathBuf::from);
         assert_eq!(parsed, Some(default_config_dir()));
+        Ok(())
+    }
+
+    /// clap quotes what it refused; a command line with what may be an S3
+    /// target gets a message that quotes nothing of it, and the others clap's
+    /// own error.
+    #[test]
+    fn a_refused_command_line_with_an_s3_target_is_not_quoted() -> Result<()> {
+        let secret = "SECRET-SENTINEL";
+        let target = format!("s3://key:{secret}@host/bucket");
+        let refused = [
+            // A stray value.
+            vec!["backup".to_string(), "show".to_string(), target.clone()],
+            // A value clap takes for an option.
+            vec![
+                "backup".to_string(),
+                "recover".to_string(),
+                "b".to_string(),
+                "--from".to_string(),
+                format!("-{target}"),
+            ],
+            // An unknown option spelled with the value.
+            vec![
+                "backup".to_string(),
+                "show".to_string(),
+                format!("--to={target}"),
+            ],
+            // Another case of the scheme, without slashes.
+            vec![
+                "backup".to_string(),
+                "show".to_string(),
+                format!("S3:key:{secret}"),
+            ],
+        ];
+        let mut quoted = 0;
+        for args in refused {
+            let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let err = commands::new(default_config_dir())
+                .try_get_matches_from(&args)
+                .err()
+                .context("the command line was taken")?;
+            // clap quotes all of it, or a part (`-s` of `-s3://…`).
+            if err.render().to_string().contains(secret) {
+                quoted += 1;
+            }
+            let message = hidden(&err, &args).context("clap's error is printed")?;
+            assert!(!message.contains(secret), "{message}");
+            assert!(message.contains("is not shown"), "{message}");
+        }
+        assert!(quoted >= 2, "clap quoted the secret {quoted} times");
+
+        // Without such a value, help, or the version: clap's own.
+        for args in [
+            vec!["backup", "show", "--no-such-option"],
+            vec!["backup", "--help"],
+            vec!["backup", "--version"],
+        ] {
+            let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let err = commands::new(default_config_dir())
+                .try_get_matches_from(&args)
+                .err()
+                .context("the command line was taken")?;
+            assert_eq!(hidden(&err, &args), None, "{args:?}");
+        }
         Ok(())
     }
 }
