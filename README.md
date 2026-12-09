@@ -256,6 +256,24 @@ the disk says it is that destination).
 A catalog with an S3 destination is in a format that releases without S3
 cannot open; one without stays in the format they open.
 
+What backup assumes of a bucket, and what to set on it:
+
+- **One writer.** As with a disk, a backup has one writer: stop the former
+  host's runs before a recovered backup runs.
+- **The same place.** The endpoint and bucket of a host stay what they were
+  while a command runs; a host moved to another place is another destination
+  (its marker is not there).
+- **https.** A service on the local network that speaks only `http` (a NAS)
+  is reached through a TLS proxy, or on a loopback address.
+- **Stopped uploads.** A write stopped half way leaves an upload in parts,
+  which the next run or repair aborts. A lifecycle rule that aborts incomplete
+  multipart uploads after a few days keeps a bucket clean of those that
+  nothing comes back for.
+- **Versioned buckets.** backup never replaces or deletes a blob, a head or a
+  catalog, so versioning keeps nothing more of them; what a repair writes again
+  is a new object. Objects that no catalog records (a run stopped before it
+  recorded them) stay until they are removed by hand.
+
 ### Recovering a backup
 
 When the catalog is lost with the host or the configuration directory, one
