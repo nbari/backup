@@ -771,20 +771,21 @@ impl DestinationKind {
 }
 
 /// What a destination is called in every message, report and log line:
-/// its canonical S3 target when the stored one parses as one, "S3
-/// destination #id" (or "destination #id", whatever its kind) when it may
-/// name S3 and does not parse (a legacy row: its text may carry keys), and
-/// its path or detached target otherwise. A stored target is never printed
-/// otherwise.
+/// an S3 destination by its canonical target when the stored one parses,
+/// "S3 destination #id" otherwise (a legacy row: its text may carry keys,
+/// with or without a scheme); a local one by its path, or "destination #id"
+/// when its path may name S3 (such a path is never opened, see
+/// [`Store::open`]); a detached one by its target. A stored target is never
+/// printed otherwise.
 #[must_use]
 pub fn label(kind: DestinationKind, id: i64, target: &str) -> String {
-    if !DestinationKind::may_name_s3(target.as_bytes()) {
-        return target.to_string();
-    }
-    match s3::target::S3Target::parse(target) {
-        Ok(parsed) => parsed.to_string(),
-        Err(_) if kind == DestinationKind::S3 => format!("S3 destination #{id}"),
-        Err(_) => format!("destination #{id}"),
+    match kind {
+        DestinationKind::S3 => s3::target::S3Target::parse(target).map_or_else(
+            |_| format!("S3 destination #{id}"),
+            |parsed| parsed.to_string(),
+        ),
+        _ if DestinationKind::may_name_s3(target.as_bytes()) => format!("destination #{id}"),
+        DestinationKind::Filesystem | DestinationKind::Detached => target.to_string(),
     }
 }
 
@@ -820,6 +821,15 @@ impl Store {
         namespace: &Namespace,
     ) -> Result<Option<Self>> {
         match kind {
+            // A path that may name S3 (a value an earlier release took for a
+            // path) is not opened: whatever an error would say of it would
+            // show it, and it may carry keys.
+            DestinationKind::Filesystem if DestinationKind::may_name_s3(target.as_bytes()) => {
+                Err(anyhow!(
+                    "its path looks like an S3 target, which is not shown: it is not used \
+                     (`backup edit` removes it)"
+                ))
+            }
             DestinationKind::Filesystem => Ok(Some(Self::Local(LocalStore::at(target, namespace)))),
             DestinationKind::S3 => {
                 let parsed = s3::target::S3Target::parse(target)
@@ -995,6 +1005,32 @@ mod tests {
     use crate::engine::testing::{Stepper, stepping_runtime};
     use std::{path::PathBuf, sync::Mutex};
     use x25519_dalek::PublicKey;
+
+    /// A stored target is shown by its label: an S3 row only as a target
+    /// that parses (with or without a scheme, a row that does not is its
+    /// number), a local row whose path may name S3 as its number, and such a
+    /// path is never opened, so no error shows it either.
+    #[test]
+    fn a_stored_target_is_shown_only_by_its_label() -> anyhow::Result<()> {
+        use DestinationKind::{Detached, Filesystem, S3};
+        for (kind, target, shown) in [
+            (S3, "s3://host/bucket/p", "s3://host/bucket/p"),
+            (S3, "host/bucket?token=CANARY", "S3 destination #7"),
+            (S3, "s3://key:CANARY@host/bucket", "S3 destination #7"),
+            (Filesystem, "/mnt/a", "/mnt/a"),
+            (Filesystem, "S3:/key:CANARY@host", "destination #7"),
+            (Filesystem, "/mnt/s3://CANARY", "destination #7"),
+            (Detached, "detached:00", "detached:00"),
+        ] {
+            assert_eq!(label(kind, 7, target), shown, "{target}");
+        }
+        let namespace = Namespace::of(&PublicKey::from([7; 32]));
+        let Err(err) = Store::open(Filesystem, "S3:/key:CANARY@host", &namespace) else {
+            return Err(anyhow!("a path that may name S3 was opened"));
+        };
+        assert!(!format!("{err:#} {err:?}").contains("CANARY"), "{err:?}");
+        Ok(())
+    }
 
     /// What may name an S3 target is told by its bytes, in any case, also
     /// misspelled; a path is not taken for one.

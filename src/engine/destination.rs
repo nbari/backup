@@ -834,6 +834,39 @@ mod tests {
         Ok(())
     }
 
+    /// A disk with the marker of a destination on record is refused, and the
+    /// one on record is named by its label: a stored target that does not
+    /// parse is not shown.
+    #[test]
+    fn a_copy_of_a_destination_is_refused_by_its_label() -> Result<()> {
+        let fx = Fixture::new()?;
+        let [one, _] = &fx.dests;
+        let copy = fx.tmp.path().join("copy");
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(one)
+            .arg(&copy)
+            .status()?;
+        assert!(copied.success());
+        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute_batch(&format!(
+            "UPDATE Destinations SET kind = 's3', target = 's3://bad/bucket?CANARY'
+             WHERE target = '{}';
+             PRAGMA user_version = {};",
+            one.to_string_lossy(),
+            crate::db::sqlite::CATALOG_FORMAT
+        ))?;
+        let Err(err) = fx.edit(&[&copy], None) else {
+            return Err(anyhow!("a copy of a destination was added"));
+        };
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains("it is the destination S3 destination #"),
+            "{shown}"
+        );
+        assert!(!shown.contains("CANARY"), "{shown}");
+        Ok(())
+    }
+
     fn tip(generation: u64, digest: u8, catalog: u8) -> Result<Tip> {
         Ok(Tip {
             head: Head {

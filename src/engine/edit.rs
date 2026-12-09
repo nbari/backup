@@ -237,7 +237,8 @@ fn enroll_added(
         .into_iter()
         .filter(|kept| kept.kind != DestinationKind::Detached)
         .filter(|kept| destinations.contains(&kept.target))
-        .filter_map(|kept| kept.ident.map(|ident| (kept.target, ident)))
+        // By their labels: they are only named, in an error.
+        .filter_map(|kept| kept.ident.map(|ident| (kept.label(), ident)))
         .collect();
     destination::enroll(made, &keys.catalog_key, &active)
 }
