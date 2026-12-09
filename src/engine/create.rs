@@ -218,6 +218,86 @@ pub(crate) fn ensure_absolute_destinations<'a>(
     Ok(())
 }
 
+/// The destinations as they are stored: an S3 target in its canonical
+/// spelling (see [`S3Target`](crate::storage::s3::target::S3Target)), a local
+/// path as it is, each once.
+///
+/// # Errors
+/// Returns an error for a value that may name S3 and is not an S3 target,
+/// which says what is wrong and never shows it: it may carry keys.
+pub(crate) fn stored_targets(given: Vec<String>) -> Result<Vec<String>> {
+    let mut stored: Vec<String> = Vec::new();
+    for value in given {
+        let target = if DestinationKind::may_name_s3(value.as_bytes()) {
+            crate::storage::s3::target::S3Target::parse(&value)
+                .map_err(|err| {
+                    anyhow!(
+                        "A destination is not a valid S3 target: {err} (it is not shown: it \
+                         may carry keys)"
+                    )
+                })?
+                .to_string()
+        } else {
+            value
+        };
+        if !stored.contains(&target) {
+            stored.push(target);
+        }
+    }
+    Ok(stored)
+}
+
+/// The store of each S3 destination among `added`, once none of them is in
+/// another of `added` or of `configured`, or has one in it (their places,
+/// see [`Place`](crate::storage::s3::Place)), whatever their hosts are
+/// called. Nothing is sent: a store is only made.
+///
+/// # Errors
+/// Returns an error naming the first destination whose host gives no client
+/// (one that is configured included: whether it is in the way cannot be
+/// told) or that is in the way of another.
+pub(crate) fn open_s3_destinations<'a>(
+    added: impl IntoIterator<Item = &'a String>,
+    configured: &[String],
+    namespace: &Namespace,
+) -> Result<Vec<(String, Store)>> {
+    use crate::storage::s3::{Place, open, target::S3Target};
+
+    let s3 = |target: &&String| DestinationKind::of_target(target) == DestinationKind::S3;
+    let added: Vec<&String> = added.into_iter().filter(s3).collect();
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = open::config_file();
+    let place = |target: &str| -> Result<(String, Place)> {
+        let parsed = S3Target::parse(target)
+            .map_err(|err| anyhow!("A destination is not a valid S3 target: {err}"))?;
+        let label = parsed.to_string();
+        let place = Place::of(&parsed, &config)
+            .map_err(|err| anyhow!("Cannot add the destination {label}: {err}"))?;
+        Ok((label, place))
+    };
+    let mut seen: Vec<(String, Place)> = Vec::new();
+    for target in configured.iter().filter(s3) {
+        seen.push(place(target)?);
+    }
+    let mut made = Vec::new();
+    for target in added {
+        let (label, here) = place(target)?;
+        if let Some((other, _)) = seen.iter().find(|(_, there)| here.nests(there)) {
+            return Err(anyhow!(
+                "Cannot add the destination {label}: it is in the destination {other}, or that \
+                 one is in it (they are at the same bucket of the same endpoint)"
+            ));
+        }
+        let store = Store::open(DestinationKind::S3, target, namespace)?
+            .ok_or_else(|| anyhow!("Cannot add the destination {label}: it has no store"))?;
+        seen.push((label, here));
+        made.push((target.clone(), store));
+    }
+    Ok(made)
+}
+
 /// Where a local destination leads: the path it resolves to (the deepest part
 /// of it that is there with its links followed, and the rest as it is
 /// spelled), and which directory (device and number) is there, if one is.
@@ -411,6 +491,7 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
 pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     check_name(&request.name).map_err(|err| anyhow!("{err}"))?;
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
+    request.destinations = stored_targets(std::mem::take(&mut request.destinations))?;
     ensure_absolute_destinations(&request.destinations)?;
     // Resolved once: the lock, the catalog and the key cache are in one directory,
     // wherever the working directory goes meanwhile.
@@ -468,8 +549,11 @@ fn initialize(
     let db_path = staging.catalog();
     let catalog = SqliteCatalog::initialize(&db_path)?;
     let namespace = Namespace::of(&keys.public_key);
-    let made =
+    // Nothing is sent to open them: before a directory is made.
+    let remote = open_s3_destinations(&request.destinations, &[], &namespace)?;
+    let mut made =
         make_destination_directories(&request.config_dir, &request.destinations, &[], &namespace)?;
+    made.extend(remote);
     let idents = destination::enroll(made, &keys.catalog_key, &[])?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);

@@ -7,6 +7,8 @@ pub mod published;
 pub mod recover;
 pub mod restore;
 pub mod run;
+#[cfg(test)]
+mod s3_tests;
 pub(crate) mod seal;
 pub mod show;
 #[cfg(test)]

@@ -14,7 +14,7 @@ use crate::{
     engine::{
         create::{
             ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents,
-            make_destination_directories,
+            make_destination_directories, open_s3_destinations, stored_targets,
         },
         destination,
         lock::CatalogLock,
@@ -67,7 +67,16 @@ pub struct EditBackupResult {
 /// something while another command is at work on the backup.
 pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     ensure_absolute_sources(request.add_directories.iter().chain(&request.add_files))?;
+    request.add_destinations = stored_targets(std::mem::take(&mut request.add_destinations))?;
     ensure_absolute_destinations(&request.add_destinations)?;
+    // A removal names a destination as it is stored: an S3 target that
+    // parses by its canonical spelling, anything else exactly (a stored
+    // target that does not parse can still be removed).
+    request.remove_destinations = request
+        .remove_destinations
+        .into_iter()
+        .map(|value| canonical_or_exact(&value).unwrap_or(value))
+        .collect();
     // Resolved once: the lock and the catalog are in one directory, wherever the
     // working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
@@ -137,7 +146,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             .filter(|target| {
                 !existing.contains(target) && !request.add_destinations.contains(target)
             })
-            .cloned(),
+            .map(|target| shown_removal(target)),
     );
     let original = existing.clone();
     let mut destinations = merge_strings(
@@ -184,11 +193,11 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     })
 }
 
-/// Make and enroll the local destinations among `added` (see
+/// Make and enroll the local and S3 destinations among `added` (see
 /// [`destination::enroll`]), which go with `original` into `destinations`:
 /// their identities.
 ///
-/// Only a local destination that is added is enrolled, with the catalog key;
+/// Only a destination that is added is enrolled, with the catalog key;
 /// for anything else no secret is needed. The key is had before anything is
 /// made: from the key cache, or from the phrase that `ask_phrase` asks for.
 fn enroll_added(
@@ -199,9 +208,13 @@ fn enroll_added(
     original: &[String],
     destinations: &[String],
 ) -> Result<Idents> {
-    let local =
-        |target: &&String| DestinationKind::of_target(target) == DestinationKind::Filesystem;
-    if !added.iter().any(local) {
+    let enrolled = |target: &&String| {
+        matches!(
+            DestinationKind::of_target(target),
+            DestinationKind::Filesystem | DestinationKind::S3
+        )
+    };
+    if !added.iter().any(enrolled) {
         return Ok(Idents::new());
     }
     let keys = wkey::unlock(config_dir, name, || match ask_phrase {
@@ -212,8 +225,11 @@ fn enroll_added(
         )),
     })?;
     let namespace = Namespace::of(&catalog.public_key()?);
-    let made =
+    // Nothing is sent to open them: before a directory is made.
+    let remote = open_s3_destinations(added.iter().copied(), original, &namespace)?;
+    let mut made =
         make_destination_directories(config_dir, added.iter().copied(), original, &namespace)?;
+    made.extend(remote);
     // A detached destination is not at a disk: the disk with its marker is
     // it, at its disk again (see `SqliteCatalog::set_destinations`).
     let active: Vec<(String, [u8; 16])> = catalog
@@ -224,6 +240,25 @@ fn enroll_added(
         .filter_map(|kept| kept.ident.map(|ident| (kept.target, ident)))
         .collect();
     destination::enroll(made, &keys.catalog_key, &active)
+}
+
+/// The canonical spelling of `value` when it is an S3 target.
+fn canonical_or_exact(value: &str) -> Option<String> {
+    DestinationKind::may_name_s3(value.as_bytes())
+        .then(|| crate::storage::s3::target::S3Target::parse(value).ok())
+        .flatten()
+        .map(|target| target.to_string())
+}
+
+/// How a removal that named nothing is shown: a value that may name S3 and
+/// is not an S3 target is not (it may carry keys).
+fn shown_removal(value: &str) -> String {
+    if DestinationKind::may_name_s3(value.as_bytes()) {
+        canonical_or_exact(value)
+            .unwrap_or_else(|| "a value that may name an S3 target (not shown)".to_string())
+    } else {
+        value.to_string()
+    }
 }
 
 /// Resolve the paths to remove against what the backup holds (or is about to).
@@ -334,11 +369,11 @@ mod tests {
         let disk = temp_dir.path().join("mnt").join("a");
         let disk_target = disk.to_string_lossy().into_owned();
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
-        req.add_destinations = vec![disk_target.clone(), "s3://host/bucket/x".to_string()];
+        req.add_destinations = vec![disk_target.clone(), "s3://mock/bucket/x".to_string()];
         let result = edit(req)?;
         assert_eq!(
             result.destinations,
-            vec![disk_target.clone(), "s3://host/bucket/x".to_string()]
+            vec![disk_target.clone(), "s3://mock/bucket/x".to_string()]
         );
         // The directory of an added destination is made, with the backup's
         // namespace in it: a run does not make it.
@@ -349,7 +384,7 @@ mod tests {
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
         req.remove_destinations = vec![disk_target];
         let result = edit(req)?;
-        assert_eq!(result.destinations, vec!["s3://host/bucket/x".to_string()]);
+        assert_eq!(result.destinations, vec!["s3://mock/bucket/x".to_string()]);
         // Removing it leaves what is there alone.
         assert!(disk.is_dir());
 
@@ -794,10 +829,10 @@ mod tests {
 
         // A bucket is not a path.
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
-        req.add_destinations = vec!["s3://bucket/prefix".to_string()];
+        req.add_destinations = vec!["s3://mock/bucket/prefix".to_string()];
         assert_eq!(
             edit(req)?.destinations,
-            vec!["s3://bucket/prefix".to_string()]
+            vec!["s3://mock/bucket/prefix".to_string()]
         );
 
         Ok(())

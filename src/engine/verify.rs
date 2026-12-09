@@ -1847,17 +1847,21 @@ mod tests {
             .iter()
             .map(|d| d.to_string_lossy().into_owned())
             .collect();
-        if with_s3 {
-            configured.push("s3://example-bucket/prefix".to_string());
-        }
 
         let created = create(CreateBackupRequest {
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
             files: Vec::new(),
-            destinations: configured,
+            destinations: configured.clone(),
         })?;
+        if with_s3 {
+            // As a catalog without S3 may hold one: never enrolled, at a
+            // host that s3m's config does not have.
+            configured.push("s3://example-bucket/prefix".to_string());
+            SqliteCatalog::open(&cfg.join("t.db"))?
+                .set_destinations(&configured, &crate::db::sqlite::Idents::new())?;
+        }
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let keys = wkey::cached_keys(&cfg, "t")?;
         let naming_key = keys.naming_key.clone();
@@ -4285,7 +4289,7 @@ mod tests {
         let troubles = repaired?.troubles;
         assert!(
             matches!(troubles.as_slice(), [unread, unopened]
-                if unread.contains("cannot be read") && unopened.contains("cannot read s3m's config")),
+                if unread.contains("cannot be read") && unopened.contains("is not in s3m's config")),
             "{troubles:?}"
         );
         assert_eq!(catalog.wrapped_content_key(&id)?, key);

@@ -806,7 +806,11 @@ mod tests {
         assert!(fx.record(&three)?.ident.is_some());
 
         fs::remove_file(wkey::wkey_path(&fx.cfg, "t"))?;
-        fx.edit(&[Path::new("s3://bucket/t")], None)?;
+        // An S3 destination needs it too: its marker is written.
+        refused(
+            fx.edit(&[Path::new("s3://mock/bucket/t")], None),
+            "cannot be asked for here",
+        )?;
         let four = fx.tmp.path().join("four");
         refused(fx.edit(&[&four], None), "cannot be asked for here")?;
         assert!(!four.exists());

@@ -106,6 +106,41 @@ pub struct State {
     pub late: usize,
 }
 
+/// The bucket that every test can reach as the host `mock` of s3m's config,
+/// and that config: one server for the whole run, in a thread of its own
+/// (a test's runtime may be blocked while a store is used from another).
+/// What each test writes there is under a namespace of its own.
+pub fn shared() -> &'static (Mock, std::path::PathBuf) {
+    static SHARED: std::sync::OnceLock<(Mock, std::path::PathBuf)> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                sender.send(Mock::start().await).unwrap();
+                std::future::pending::<()>().await;
+            });
+        });
+        let mock = receiver.recv().unwrap();
+        let dir = tempfile::tempdir().unwrap().keep();
+        let config = dir.join("config.yml");
+        std::fs::write(
+            &config,
+            format!(
+                "hosts:\n  mock:\n    endpoint: {}\n    region: us-east-1\n    \
+                 access_key: AKIA\n    secret_key: secret\n",
+                mock.endpoint()
+            ),
+        )
+        .unwrap();
+        (mock, config)
+    })
+}
+
 /// The bucket and its server.
 #[derive(Clone)]
 pub struct Mock {

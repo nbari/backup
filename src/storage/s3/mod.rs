@@ -125,6 +125,45 @@ impl fmt::Debug for S3Store {
     }
 }
 
+/// Where the objects of an S3 destination are: the URL its client sends
+/// to (the endpoint, as s3m builds it, and the bucket; not the signing
+/// region) and the parts of its prefix. Two destinations whose places nest
+/// are one inside the other, whatever their hosts are called.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Place {
+    url: String,
+    prefix: Vec<String>,
+}
+
+impl Place {
+    /// The place of `target`, through the host in the s3m config `config`.
+    ///
+    /// # Errors
+    /// Returns an [`open::OpenError`] when the host gives no client.
+    pub fn of(
+        target: &target::S3Target,
+        config: &std::path::Path,
+    ) -> Result<Self, open::OpenError> {
+        let s3 = open::client(target, config)?;
+        let url = s3
+            .endpoint()
+            .map_err(|_| open::OpenError::NoEndpoint(target.host().to_string()))?;
+        Ok(Self {
+            url: url.as_str().trim_end_matches('/').to_string(),
+            prefix: target.prefix().map_or_else(Vec::new, |prefix| {
+                prefix.split('/').map(str::to_string).collect()
+            }),
+        })
+    }
+
+    /// Whether one of `self` and `other` is in the other (or they are one).
+    #[must_use]
+    pub fn nests(&self, other: &Self) -> bool {
+        self.url == other.url
+            && (self.prefix.starts_with(&other.prefix) || other.prefix.starts_with(&self.prefix))
+    }
+}
+
 /// A store against a bucket on loopback, for the tests of what works
 /// through any store.
 #[cfg(test)]

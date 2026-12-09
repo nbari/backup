@@ -81,28 +81,13 @@ pub fn config_file() -> PathBuf {
     s3m_core::config::config_dir().join("config.yml")
 }
 
-/// In tests, never the config of the machine: a file that is not there,
-/// unless a test of a real server gave one ([`use_config_file`]).
+/// In tests, never the config of the machine: one of the tests' own, which
+/// names the host `mock`, a bucket on loopback that every test can reach
+/// ([`super::mock::shared`]).
 #[cfg(test)]
 #[must_use]
 pub fn config_file() -> PathBuf {
-    TEST_CONFIG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("/nonexistent/backup-tests/s3m/config.yml"))
-}
-
-#[cfg(test)]
-static TEST_CONFIG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Make `path` the s3m config of every store a test opens from now on: the
-/// same file for every test that sets one.
-#[cfg(test)]
-pub fn use_config_file(path: PathBuf) {
-    *TEST_CONFIG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+    super::mock::shared().1.clone()
 }
 
 /// The client of `target`, with the host's endpoint, region and keys from
