@@ -452,7 +452,7 @@ mod tests {
                 DestinationKind::Filesystem,
                 &path.to_string_lossy(),
                 &namespace,
-            )
+            )?
             .ok_or_else(|| anyhow!("no store"))
         }
 

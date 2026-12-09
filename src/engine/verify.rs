@@ -322,8 +322,9 @@ pub async fn verify_to(
     // Read once: the destinations a check looks at are those it compares
     // with the destinations at its end.
     let configured = catalog.destinations()?;
-    let stores = usable_stores(&catalog, &configured, lock.as_ref())?;
-    let (stores, refused) = admit_for(repair, keys.as_ref(), &catalog, stores).await?;
+    let (stores, unopened) = usable_stores(&catalog, &configured, lock.as_ref())?;
+    let (stores, mut refused) = admit_for(repair, keys.as_ref(), &catalog, stores).await?;
+    refused.extend(unopened);
     let recorder = lock
         .as_ref()
         .map(|lock| Recorder::new(catalog.clone(), lock.clone()));
@@ -1022,20 +1023,35 @@ async fn reconcile_stores(
     reconcile(recorder, &places, scratch).await
 }
 
+/// A store for each destination at a place, and why each one whose store
+/// cannot be opened (an S3 host that does not resolve) is not looked at: it
+/// fails the check, it is not skipped. A detached destination has neither.
+///
+/// # Errors
+/// Returns an error if the catalog's public key cannot be read, or no
+/// destination can be looked at.
 fn usable_stores(
     catalog: &SqliteCatalog,
     configured: &[Destination],
     lock: Option<&Arc<CatalogLock>>,
-) -> Result<Vec<Dest>> {
+) -> Result<(Vec<Dest>, Vec<Refusal>)> {
     let mut stores = Vec::new();
+    let mut unopened = Vec::new();
     let namespace = Namespace::of(&catalog.public_key()?);
     for destination in configured {
-        let Some(store) = Store::open(destination.kind, &destination.target, &namespace) else {
-            tracing::warn!(
-                "{}",
-                crate::storage::skipped(destination.kind, &destination.target)
-            );
-            continue;
+        let store = match Store::open(destination.kind, &destination.target, &namespace) {
+            Ok(Some(store)) => store,
+            Ok(None) => {
+                tracing::warn!("{}", crate::storage::skipped(&destination.target));
+                continue;
+            }
+            Err(err) => {
+                unopened.push(Refusal {
+                    identified: None,
+                    why: format!("{err:#}; nothing there was checked or repaired"),
+                });
+                continue;
+            }
         };
         stores.push(Dest {
             id: destination.id,
@@ -1049,10 +1065,18 @@ fn usable_stores(
         });
     }
     if stores.is_empty() {
-        return Err(anyhow!("no usable (filesystem) destinations configured"));
+        let why: Vec<String> = unopened.into_iter().map(|refusal| refusal.why).collect();
+        return Err(if why.is_empty() {
+            anyhow!("no destination of the backup is at a place")
+        } else {
+            anyhow!(
+                "no destination of the backup can be looked at: {}",
+                why.join("; ")
+            )
+        });
     }
 
-    Ok(stores)
+    Ok((stores, unopened))
 }
 
 /// The stores of the destinations that are admitted (see
@@ -3861,7 +3885,7 @@ mod tests {
     async fn a_version_completed_during_a_check_is_not_vouched_for() -> Result<()> {
         let fx = setup(1).await?;
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
+        let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let latest = catalog.latest_version()?;
         let told = |latest: Option<i64>| {
             let (catalog, stores) = (&catalog, &stores);
@@ -3972,7 +3996,7 @@ mod tests {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
+        let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let (page, _) = catalog.contents_page(i64::MIN, 10, None)?;
         let now = page
             .into_iter()
@@ -4009,7 +4033,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         fx.store(0)?.remove(&id).await?;
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
+        let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let holders: Vec<i64> = stores.iter().map(|dest| dest.id).collect();
 
         // The check of this one content, as a repair runs it.
@@ -4066,7 +4090,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         fx.store(0)?.remove(&id).await?;
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
+        let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let first = stores.first().ok_or_else(|| anyhow!("no destination"))?;
         let uploaded = state("uploaded", true, false);
         let blob_id = BlobId::new(id.as_str())?;
@@ -4156,7 +4180,7 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let blob = Spooled::of(fx.store(0)?.get(&id).await?);
         let catalog = fx.catalog()?;
-        let stores = usable_stores(&catalog, &catalog.destinations()?, None)?;
+        let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let recorder = Recorder::new(catalog.clone(), Arc::new(fx.lock()?));
         let repair = Repair {
             catalog: &catalog,
@@ -4216,9 +4240,9 @@ mod tests {
         Ok(())
     }
 
-    /// A copy on record at a destination that a repair cannot look at (there is
-    /// no backend for it) is not known to be gone: the blob is not sealed again
-    /// over it, which would part that copy from its key.
+    /// A copy on record at a destination that a repair cannot look at (an S3
+    /// host that is not in s3m's config) is not known to be gone: the blob is
+    /// not sealed again over it, which would part that copy from its key.
     #[tokio::test]
     async fn a_copy_where_the_repair_cannot_look_keeps_its_key() -> Result<()> {
         let fx = build(&[("a.txt", b"hello world")], 1, true).await?;
@@ -4236,7 +4260,8 @@ mod tests {
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         let troubles = repaired?.troubles;
         assert!(
-            matches!(troubles.as_slice(), [trouble] if trouble.contains("cannot be read")),
+            matches!(troubles.as_slice(), [unread, unopened]
+                if unread.contains("cannot be read") && unopened.contains("cannot read s3m's config")),
             "{troubles:?}"
         );
         assert_eq!(catalog.wrapped_content_key(&id)?, key);
@@ -5058,15 +5083,17 @@ mod tests {
         Ok(())
     }
 
-    /// `s3://` destinations are not wired yet; verify must skip them rather than
-    /// fail, and count only the filesystem destinations it can actually check.
+    /// An S3 destination whose host cannot give a client is not skipped: it
+    /// fails the check, and the others are checked.
     #[tokio::test]
-    async fn s3_destinations_are_skipped() -> Result<()> {
+    async fn an_s3_destination_that_cannot_be_opened_fails_the_check() -> Result<()> {
         let fx = build(&[("a.txt", b"hello world")], 1, true).await?;
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!(
-            report.destinations, 1,
-            "only the filesystem dest is checked"
+        assert_eq!(report.destinations, 2);
+        assert!(
+            matches!(report.troubles.as_slice(), [trouble] if trouble.contains("cannot read s3m's config")),
+            "{:?}",
+            report.troubles
         );
         assert_eq!(report.missing, 0);
         Ok(())

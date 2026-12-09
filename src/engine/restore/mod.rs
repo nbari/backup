@@ -353,7 +353,15 @@ fn sources(destinations: &[Destination], namespace: &Namespace) -> Vec<Source> {
     destinations
         .iter()
         .filter_map(|destination| {
-            let store = Store::open(destination.kind, &destination.target, namespace)?;
+            // One that cannot be opened is not read from: the others are,
+            // and a content none of them gives is told as missing.
+            let store = match Store::open(destination.kind, &destination.target, namespace) {
+                Ok(store) => store?,
+                Err(err) => {
+                    tracing::warn!("not read from: {err:#}");
+                    return None;
+                }
+            };
             Some(Source {
                 id: destination.id,
                 name: destination.target.clone(),

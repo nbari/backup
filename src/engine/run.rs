@@ -153,8 +153,6 @@ pub struct DestinationReport {
 pub enum DestinationOutcome {
     /// The run wrote what it had to write there.
     Supplied,
-    /// There is no backend for this kind of destination yet: nothing was written.
-    Unsupported,
     /// The destination is detached: a recovery gave its path to the disk it
     /// recovered from, and it is at no path until `edit` points it at one.
     Detached,
@@ -534,8 +532,10 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         public_key,
         scratch,
     };
+    let (targets, unopened) =
+        usable_targets(&destinations, &Namespace::of(&ctx.public_key), ctx.lock);
     let (targets, admitted, resumed) =
-        ready_targets(&ctx, &destinations, &publisher, &failures).await?;
+        ready_targets(&ctx, &destinations, targets, &publisher, &failures).await?;
     let targets = Arc::new(targets);
 
     // Upload phase; metadata-only if no destination can be written to.
@@ -592,6 +592,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     let reports = destination_reports(
         &destinations,
         &targets,
+        &unopened,
         &copies,
         &failures,
         &catalog.version_seals(version)?,
@@ -613,11 +614,10 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
 async fn ready_targets(
     ctx: &UploadCtx<'_>,
     destinations: &[Destination],
+    mut targets: Vec<Target>,
     publisher: &Publisher<'_>,
     failures: &Failures,
 ) -> Result<(Vec<Target>, Vec<i64>, Troubles)> {
-    let namespace = Namespace::of(&ctx.public_key);
-    let mut targets = usable_targets(destinations, &namespace, ctx.lock);
     admit_targets(
         ctx.catalog,
         destinations,
@@ -713,31 +713,31 @@ async fn record_version(
     .await?
 }
 
-/// A store for each destination that has a backend: a path. S3 is not wired yet.
+/// A store for each destination that is at a place, and why each one whose
+/// store cannot be opened (an S3 host that does not resolve) failed: by its
+/// id. A detached destination has neither.
 fn usable_targets(
     destinations: &[Destination],
     namespace: &Namespace,
     lock: &LockShare,
-) -> Vec<Target> {
+) -> (Vec<Target>, Vec<(i64, String)>) {
     let mut targets = Vec::new();
+    let mut unopened = Vec::new();
     for destination in destinations {
-        if let Some(store) = Store::open(destination.kind, &destination.target, namespace) {
-            targets.push(Target {
+        match Store::open(destination.kind, &destination.target, namespace) {
+            Ok(Some(store)) => targets.push(Target {
                 id: destination.id,
                 name: destination.target.clone(),
                 store: store.holding(lock.clone()),
                 ident: destination.ident,
                 seen: 0,
-            });
-        } else {
-            warn!(
-                "{}",
-                crate::storage::skipped(destination.kind, &destination.target)
-            );
+            }),
+            Ok(None) => warn!("{}", crate::storage::skipped(&destination.target)),
+            Err(err) => unopened.push((destination.id, format!("{err:#}"))),
         }
     }
 
-    targets
+    (targets, unopened)
 }
 
 /// What each configured destination got from the run, and whether it now holds
@@ -745,6 +745,7 @@ fn usable_targets(
 fn destination_reports(
     destinations: &[Destination],
     targets: &[Target],
+    unopened: &[(i64, String)],
     copies: &[(String, i64)],
     failures: &Trouble,
     seals: &[DestinationSeal],
@@ -759,7 +760,12 @@ fn destination_reports(
                 None if destination.kind == crate::storage::DestinationKind::Detached => {
                     DestinationOutcome::Detached
                 }
-                None => DestinationOutcome::Unsupported,
+                None => unopened
+                    .iter()
+                    .find(|(id, _)| *id == destination.id)
+                    .map_or(DestinationOutcome::Detached, |(_, reason)| {
+                        DestinationOutcome::Failed(reason.clone())
+                    }),
                 Some(index) => failures
                     .of(index)
                     .map_or(DestinationOutcome::Supplied, |error| {

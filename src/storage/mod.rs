@@ -770,18 +770,11 @@ impl DestinationKind {
     }
 }
 
-/// Why a destination of `kind` at `target` has no store: what a command that
-/// skips it says.
+/// What a command that skips the detached destination `target` says: it
+/// has no store until `edit` points it at a place.
 #[must_use]
-pub fn skipped(kind: DestinationKind, target: &str) -> String {
-    match kind {
-        DestinationKind::Detached => {
-            format!("{target} is detached, at no path: skipped (`backup edit` points it at one)")
-        }
-        DestinationKind::S3 | DestinationKind::Filesystem => {
-            format!("S3 destination not yet supported, skipping: {target}")
-        }
-    }
+pub fn skipped(target: &str) -> String {
+    format!("{target} is detached, at no path: skipped (`backup edit` points it at one)")
 }
 
 /// The store of a destination: one of the backends there are.
@@ -789,16 +782,35 @@ pub fn skipped(kind: DestinationKind, target: &str) -> String {
 pub enum Store {
     /// A directory.
     Local(LocalStore),
+    /// A prefix in a bucket.
+    S3(s3::S3Store),
 }
 
 impl Store {
     /// The store of the backup of `namespace` at the destination `target` of
-    /// kind `kind`, or `None` when there is no backend for that kind yet (S3).
-    #[must_use]
-    pub fn open(kind: DestinationKind, target: &str, namespace: &Namespace) -> Option<Self> {
+    /// kind `kind`, or `None` when it is detached (at no place). An S3 target
+    /// is reached through the host of s3m's config ([`s3::open::config_file`]).
+    ///
+    /// # Errors
+    /// Returns an error if the target is not an S3 target that parses, or its
+    /// host cannot give a client: the destination failed, it is not skipped.
+    /// The error names the destination by its label, never by the stored
+    /// text.
+    pub fn open(
+        kind: DestinationKind,
+        target: &str,
+        namespace: &Namespace,
+    ) -> Result<Option<Self>> {
         match kind {
-            DestinationKind::Filesystem => Some(Self::Local(LocalStore::at(target, namespace))),
-            DestinationKind::S3 | DestinationKind::Detached => None,
+            DestinationKind::Filesystem => Ok(Some(Self::Local(LocalStore::at(target, namespace)))),
+            DestinationKind::S3 => {
+                let parsed = s3::target::S3Target::parse(target)
+                    .map_err(|err| anyhow!("an S3 destination that is not valid: {err}"))?;
+                let store = s3::S3Store::open(&parsed, namespace, &s3::open::config_file())
+                    .map_err(|err| anyhow!("{parsed}: {err}"))?;
+                Ok(Some(Self::S3(store)))
+            }
+            DestinationKind::Detached => Ok(None),
         }
     }
 
@@ -817,6 +829,10 @@ impl Store {
                     tokio::task::spawn_blocking(move || store.pinned()).await??,
                 ))
             }
+            // A client of the host the target resolved to when it was
+            // opened: the endpoint and bucket of a host stay the same for a
+            // command.
+            Self::S3(store) => Ok(Self::S3(store.clone())),
         }
     }
 
@@ -828,6 +844,7 @@ impl Store {
     pub fn held_identity(&self) -> Result<Option<(u64, u64)>> {
         match self {
             Self::Local(store) => store.held_identity(),
+            Self::S3(_) => Ok(None),
         }
     }
 
@@ -838,6 +855,7 @@ impl Store {
     pub fn holding(self, guard: Arc<dyn Any + Send + Sync>) -> Self {
         match self {
             Self::Local(store) => Self::Local(store.holding(guard)),
+            Self::S3(store) => Self::S3(store.holding(guard)),
         }
     }
 }
@@ -846,18 +864,21 @@ impl BlobStore for Store {
     async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
         match self {
             Self::Local(store) => store.put(key, bytes).await,
+            Self::S3(store) => Box::pin(store.put(key, bytes)).await,
         }
     }
 
     async fn get(&self, key: &ObjectKey, range: Option<Range<u64>>) -> Result<Vec<u8>> {
         match self {
             Self::Local(store) => store.get(key, range).await,
+            Self::S3(store) => Box::pin(store.get(key, range)).await,
         }
     }
 
     async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         match self {
             Self::Local(store) => store.put_spooled(key, blob).await,
+            Self::S3(store) => Box::pin(store.put_spooled(key, blob)).await,
         }
     }
 
@@ -869,42 +890,68 @@ impl BlobStore for Store {
     ) -> Result<W> {
         match self {
             Self::Local(store) => store.get_whole_into(key, len, sink).await,
+            Self::S3(store) => Box::pin(store.get_whole_into(key, len, sink)).await,
+        }
+    }
+
+    async fn get_whole_tagged_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> Result<(W, Option<String>)> {
+        match self {
+            Self::Local(store) => store.get_whole_tagged_into(key, len, sink).await,
+            Self::S3(store) => Box::pin(store.get_whole_tagged_into(key, len, sink)).await,
+        }
+    }
+
+    async fn confirms_other(&self, key: &ObjectKey, len: u64, tag: Option<String>) -> Result<bool> {
+        match self {
+            Self::Local(store) => store.confirms_other(key, len, tag).await,
+            Self::S3(store) => Box::pin(store.confirms_other(key, len, tag)).await,
         }
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
         match self {
             Self::Local(store) => store.head(key).await,
+            Self::S3(store) => Box::pin(store.head(key)).await,
         }
     }
 
     async fn create_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         match self {
             Self::Local(store) => store.create_spooled(key, blob).await,
+            Self::S3(store) => Box::pin(store.create_spooled(key, blob)).await,
         }
     }
 
     async fn highest(&self, numbered: Numbered) -> Result<Option<Generation>> {
         match self {
             Self::Local(store) => store.highest(numbered).await,
+            Self::S3(store) => Box::pin(store.highest(numbered)).await,
         }
     }
 
     async fn sweep_exclusive(&self, idle: std::time::Duration) -> Result<usize> {
         match self {
             Self::Local(store) => store.sweep_exclusive(idle).await,
+            Self::S3(store) => Box::pin(store.sweep_exclusive(idle)).await,
         }
     }
 
     async fn list_blobs(&self) -> Result<Vec<(BlobId, ObjectMeta)>> {
         match self {
             Self::Local(store) => store.list_blobs().await,
+            Self::S3(store) => Box::pin(store.list_blobs()).await,
         }
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<()> {
         match self {
             Self::Local(store) => store.delete(key).await,
+            Self::S3(store) => Box::pin(store.delete(key)).await,
         }
     }
 }
@@ -1168,7 +1215,7 @@ mod tests {
                 .join("abcd0001"),
             seen: seen.clone(),
         });
-        let store = Store::open(DestinationKind::Filesystem, root, &namespace)
+        let store = Store::open(DestinationKind::Filesystem, root, &namespace)?
             .ok_or_else(|| anyhow!("no store"))?
             .holding(guard.clone());
 
@@ -1320,12 +1367,22 @@ mod tests {
         })
     }
 
-    /// A directory has a store, and what has no backend yet has none.
+    /// A directory has a store, a detached destination none, and an S3
+    /// target that does not parse is an error that does not show it.
     #[test]
-    fn a_destination_has_a_store_when_its_kind_has_a_backend() {
+    fn a_destination_has_a_store_unless_it_is_detached() -> Result<()> {
         let namespace = namespace();
-        assert!(Store::open(DestinationKind::Filesystem, "/mnt/a", &namespace).is_some());
-        assert!(Store::open(DestinationKind::S3, "s3://bucket/prefix", &namespace).is_none());
+        assert!(matches!(
+            Store::open(DestinationKind::Filesystem, "/mnt/a", &namespace)?,
+            Some(Store::Local(_))
+        ));
+        assert!(Store::open(DestinationKind::Detached, "detached:1", &namespace)?.is_none());
+        let Err(err) = Store::open(DestinationKind::S3, "s3://h/Bucket/secret?x", &namespace)
+        else {
+            return Err(anyhow!("an S3 target that does not parse opened"));
+        };
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
+        Ok(())
     }
 
     /// The namespace of the public key of 32 bytes of 7, by the C reference

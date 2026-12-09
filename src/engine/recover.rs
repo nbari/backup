@@ -295,7 +295,7 @@ impl Found {
         config_dir: &Path,
     ) -> Result<Self> {
         let namespace = Namespace::of(&keys.public_key);
-        let store = Store::open(DestinationKind::Filesystem, from, &namespace)
+        let store = Store::open(DestinationKind::Filesystem, from, &namespace)?
             .ok_or_else(|| anyhow!("{from} has no store"))?;
         // A namespace that is not there is a backup of another phrase, or a
         // disk that is not mounted: nothing of this backup is there.

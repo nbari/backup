@@ -75,9 +75,34 @@ impl std::error::Error for OpenError {}
 
 /// s3m's config file: `config.yml` in s3m's directory (`S3M_HOME`, otherwise
 /// `~/.config/s3m`).
+#[cfg(not(test))]
 #[must_use]
 pub fn config_file() -> PathBuf {
     s3m_core::config::config_dir().join("config.yml")
+}
+
+/// In tests, never the config of the machine: a file that is not there,
+/// unless a test of a real server gave one ([`use_config_file`]).
+#[cfg(test)]
+#[must_use]
+pub fn config_file() -> PathBuf {
+    TEST_CONFIG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/backup-tests/s3m/config.yml"))
+}
+
+#[cfg(test)]
+static TEST_CONFIG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Make `path` the s3m config of every store a test opens from now on: the
+/// same file for every test that sets one.
+#[cfg(test)]
+pub fn use_config_file(path: PathBuf) {
+    *TEST_CONFIG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
 }
 
 /// The client of `target`, with the host's endpoint, region and keys from

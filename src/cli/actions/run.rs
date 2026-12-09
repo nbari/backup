@@ -217,7 +217,6 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
                 DestinationOutcome::Supplied => {
                     format!("{stored} stored, version {version} is not complete here")
                 }
-                DestinationOutcome::Unsupported => "not supported yet, nothing stored".to_string(),
                 DestinationOutcome::Detached => {
                     "detached, at no path: nothing stored (`backup edit` points it at one)"
                         .to_string()
@@ -238,9 +237,7 @@ fn destination_failures(version: i64, destinations: &[DestinationReport]) -> Opt
             DestinationOutcome::Failed(reason) => {
                 Some(format!("  {}: {reason}", destination.target))
             }
-            DestinationOutcome::Supplied
-            | DestinationOutcome::Unsupported
-            | DestinationOutcome::Detached => None,
+            DestinationOutcome::Supplied | DestinationOutcome::Detached => None,
         })
         .collect();
     if failed.is_empty() {
@@ -608,12 +605,7 @@ mod tests {
                 (false, false),
                 DestinationOutcome::Failed("cannot store abc: disk full".to_string()),
             ),
-            report(
-                "s3://bucket/c",
-                0,
-                (false, false),
-                DestinationOutcome::Unsupported,
-            ),
+            report("/mnt/c", 0, (false, false), DestinationOutcome::Detached),
             report("/mnt/d", 0, (false, false), DestinationOutcome::Supplied),
             report("/mnt/e", 0, (true, false), DestinationOutcome::Supplied),
         ];
@@ -623,7 +615,7 @@ mod tests {
             vec![
                 "  /mnt/a: 2 stored, version 7 can be recovered from here alone",
                 "  /mnt/b: FAILED after 1 stored",
-                "  s3://bucket/c: not supported yet, nothing stored",
+                "  /mnt/c: detached, at no path: nothing stored (`backup edit` points it at one)",
                 "  /mnt/d: 0 stored, version 7 is not complete here",
                 "  /mnt/e: 0 stored, holds version 7 in full, not yet recoverable from here alone",
             ]
