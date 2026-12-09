@@ -130,6 +130,20 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
             ask_phrase: None,
         })
     };
+    let namespace = crate::storage::Namespace::of(
+        &SqliteCatalog::open_to_read(&tmp.path().join("t.db"))?.public_key()?,
+    );
+    let Err(error) = add(format!("s3://mirror/bucket/other/{namespace}/heads")) else {
+        return Err(anyhow!(
+            "a destination inside the backup's objects was added"
+        ));
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("inside the objects of this backup"),
+        "{error}"
+    );
     for inside in [format!("{target}/in"), "s3://mock/bucket".to_string()] {
         let Err(error) = add(inside.clone()) else {
             return Err(anyhow!("{inside} was added"));

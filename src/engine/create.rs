@@ -299,6 +299,19 @@ pub(crate) fn open_s3_destinations<'a>(
     let mut made = Vec::new();
     for target in added {
         let (label, here) = place(target)?;
+        // Whatever host reaches it, a destination is never inside the
+        // objects of this backup.
+        let inside = S3Target::parse(target).is_ok_and(|parsed| {
+            parsed
+                .prefix()
+                .is_some_and(|prefix| prefix.split('/').any(|part| part == namespace.as_str()))
+        });
+        if inside {
+            return Err(anyhow!(
+                "Cannot add the destination {label}: it is inside the objects of this backup \
+                 ({namespace})"
+            ));
+        }
         if let Some((other, _)) = seen.iter().find(|(_, there)| here.nests(there)) {
             return Err(anyhow!(
                 "Cannot add the destination {label}: it is in the destination {other}, or that \
