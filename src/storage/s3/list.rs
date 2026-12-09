@@ -15,6 +15,8 @@ use std::{collections::HashSet, fmt};
 pub(super) struct Listed {
     pub key: String,
     pub size: u64,
+    /// Its `ETag`, as the listing gives it.
+    pub etag: String,
 }
 
 /// What a page was asked for.
@@ -62,6 +64,7 @@ impl S3Store {
                 take(Listed {
                     key: entry.key,
                     size: entry.size,
+                    etag: entry.e_tag,
                 })?;
             }
             match next {

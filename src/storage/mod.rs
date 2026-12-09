@@ -288,6 +288,39 @@ pub trait BlobStore: Send + Sync {
         sink: W,
     ) -> impl Future<Output = Result<W>> + Send;
 
+    /// [`BlobStore::get_whole_into`], with what the store names the state of
+    /// the object it read by (an S3 `ETag`), for
+    /// [`BlobStore::confirms_other`]; a disk names none.
+    ///
+    /// # Errors
+    /// Returns the errors of [`BlobStore::get_whole_into`].
+    fn get_whole_tagged_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> impl Future<Output = Result<(W, Option<String>)>> + Send {
+        let read = self.get_whole_into(key, len, sink);
+        async move { Ok((read.await?, None)) }
+    }
+
+    /// Whether the store, by another word than a read's, has the object
+    /// `key` at `len` bytes, as the read tagged `tag` had it: asked before
+    /// the bytes of a whole read that are not what is on record count as
+    /// another object. A disk's read is its own word: yes.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot tell.
+    fn confirms_other(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        tag: Option<String>,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        let _ = (key, len, tag);
+        async { Ok(true) }
+    }
+
     /// [`BlobStore::get_whole_into`] for an object that is short enough to be
     /// held: its bytes. Not having the room for them is a [`SinkFailed`].
     ///
@@ -539,13 +572,13 @@ pub async fn read_object<S: BlobStore>(
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
     Ok(
-        match fetch(store, key, digest.len, scratch.spool()).await? {
-            BlobCopy::Blob(spool) => {
+        match Box::pin(fetch(store, key, digest.len, scratch.spool())).await? {
+            BlobCopy::Blob((spool, tag)) => {
                 let blob = spool.finish();
                 if blob.digest() == digest {
                     BlobCopy::Blob(blob)
                 } else {
-                    BlobCopy::Damaged
+                    Box::pin(other_bytes(store, key, digest.len, tag)).await
                 }
             }
             BlobCopy::Damaged => BlobCopy::Damaged,
@@ -596,25 +629,47 @@ pub async fn check_object<S: BlobStore>(
     digest: BlobDigest,
 ) -> Result<BlobCopy<()>> {
     Ok(
-        match fetch(store, key, digest.len, BlobDigester::default()).await? {
-            BlobCopy::Blob(digester) if digester.digest() == digest => BlobCopy::Blob(()),
-            BlobCopy::Blob(_) | BlobCopy::Damaged => BlobCopy::Damaged,
+        match Box::pin(fetch(store, key, digest.len, BlobDigester::default())).await? {
+            BlobCopy::Blob((digester, _)) if digester.digest() == digest => BlobCopy::Blob(()),
+            BlobCopy::Blob((_, tag)) => Box::pin(other_bytes(store, key, digest.len, tag)).await,
+            BlobCopy::Damaged => BlobCopy::Damaged,
             BlobCopy::Gone => BlobCopy::Gone,
             BlobCopy::Unread(err) => BlobCopy::Unread(err),
         },
     )
 }
 
+/// What a whole read of `key` (`len` bytes, tagged `tag`) that gave other
+/// bytes than the ones on record says: damage, when the store confirms it
+/// read the object at the name (see [`BlobStore::confirms_other`]), and
+/// nothing otherwise.
+async fn other_bytes<S: BlobStore, T>(
+    store: &S,
+    key: &ObjectKey,
+    len: u64,
+    tag: Option<String>,
+) -> BlobCopy<T> {
+    match store.confirms_other(key, len, tag).await {
+        Ok(true) => BlobCopy::Damaged,
+        Ok(false) => BlobCopy::Unread(anyhow!(
+            "{key}: a read gave other bytes than the ones on record, and the store does not \
+             confirm it read the object at its name"
+        )),
+        Err(err) => BlobCopy::Unread(err),
+    }
+}
+
 /// Read the object `key` at `store`, which is `len` bytes long, into `sink`:
-/// what it is when it cannot be read, and the sink when it was.
+/// what it is when it cannot be read, and the sink with the read's tag when
+/// it was.
 async fn fetch<S: BlobStore, W: Write + Send + 'static>(
     store: &S,
     key: &ObjectKey,
     len: u64,
     sink: W,
-) -> Result<BlobCopy<W>> {
-    let err = match store.get_whole_into(key, len, sink).await {
-        Ok(sink) => return Ok(BlobCopy::Blob(sink)),
+) -> Result<BlobCopy<(W, Option<String>)>> {
+    let err = match store.get_whole_tagged_into(key, len, sink).await {
+        Ok(read) => return Ok(BlobCopy::Blob(read)),
         Err(err) if err.downcast_ref::<OtherLength>().is_some() => return Ok(BlobCopy::Damaged),
         // Not about the copy: it was not compared.
         Err(err) if err.downcast_ref::<SinkFailed>().is_some() => return Err(err),
@@ -627,13 +682,13 @@ async fn fetch<S: BlobStore, W: Write + Send + 'static>(
     };
 
     // The error of a read does not tell an object that is not there from one
-    // that cannot be reached; a look at it does. A copy that went away since
-    // it was last looked at is gone, and one that is there with another
-    // length is not the blob, read or not. Only what may still be the blob is
-    // unread.
+    // that cannot be reached; a look at it does: a copy that went away since
+    // it was last looked at is gone. One that is there and could not be read
+    // is unread, whatever size the look gives: a look is not the evidence of
+    // damage, a read is (a store tells another length it opened by
+    // `OtherLength`).
     Ok(match store.head(key).await {
         Ok(None) => BlobCopy::Gone,
-        Ok(Some(meta)) if meta.size != len => BlobCopy::Damaged,
         Ok(Some(_)) | Err(_) => BlobCopy::Unread(err),
     })
 }
@@ -945,20 +1000,19 @@ mod tests {
         std::fs::remove_dir(&path)?;
 
         // There, and not readable (unless everything is, to this user): it
-        // may be the blob when it is as long, and is not when it is not.
-        for (bytes, may_be_the_blob) in [(blob.as_slice(), true), (beginning, false)] {
+        // is unread, whatever size a look gives it, as only a read is the
+        // evidence of damage.
+        for bytes in [blob.as_slice(), beginning] {
             store.put(&key, bytes).await?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
             if std::fs::read(&path).is_err() {
-                let copy = read().await?;
-                assert_eq!(
-                    (
-                        matches!(copy, BlobCopy::Unread(_)),
-                        matches!(copy, BlobCopy::Damaged)
-                    ),
-                    (may_be_the_blob, !may_be_the_blob)
+                assert!(matches!(read().await?, BlobCopy::Unread(_)), "{bytes:?}");
+                assert!(
+                    matches!(check_blob(&store, &id, digest).await?, BlobCopy::Unread(_)),
+                    "{bytes:?}"
                 );
             }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
 
         Ok(())

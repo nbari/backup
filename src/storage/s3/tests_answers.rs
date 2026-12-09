@@ -735,6 +735,103 @@ async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
     Ok(())
 }
 
+/// Other bytes of the blob's own length count as another object only when
+/// the listing has the object the read had (its length and `ETag`): a page
+/// of that length in front of the bucket says nothing, a head of its fixed
+/// length included, while what the bucket really holds is damage and, for a
+/// create, a conflict.
+#[tokio::test]
+async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(3000);
+    let key = blob_key(&blob)?;
+    let id = BlobId::new("abcd1234")?;
+    let digest = crate::utils::hash::BlobDigest::of(&blob);
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    let page = |len: usize| {
+        Reply::new(200)
+            .header("ETag", "\"page\"")
+            .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+            .header("Content-Length", len.to_string())
+            .body(vec![b'<'; len])
+    };
+    mock.hook(move |request, _| is_get(request).then(|| page(3000).into()));
+    assert!(matches!(
+        check_blob(&store, &id, digest).await?,
+        BlobCopy::Unread(_)
+    ));
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
+
+    // A head, whose length is fixed: the same.
+    let head = ObjectKey::Head(crate::storage::Generation::new(7)?);
+    let bytes_of_head = vec![7_u8; 113];
+    mock.hook(|_, _| None);
+    store
+        .create_spooled(&head, &Spooled::of(bytes_of_head.clone()))
+        .await?;
+    mock.hook(move |request, _| is_get(request).then(|| page(113).into()));
+    let head_digest = crate::utils::hash::BlobDigest::of(&bytes_of_head);
+    assert!(matches!(
+        crate::storage::check_object(&store, &head, head_digest).await?,
+        BlobCopy::Unread(_)
+    ));
+
+    // What the bucket holds, with its own ETag in the read and the listing.
+    mock.hook(|_, _| None);
+    let mut other = blob.clone();
+    if let Some(last) = other.last_mut() {
+        *last ^= 1;
+    }
+    mock.state().objects.insert(store.name(&key), other);
+    assert!(matches!(
+        check_blob(&store, &id, digest).await?,
+        BlobCopy::Damaged
+    ));
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AlreadyThere>().is_some(), "{err:#}");
+    Ok(())
+}
+
+/// The small whole read (`get` of the marker) takes an answer only when it
+/// describes the object, as the streaming one does; an `ETag` given twice
+/// with the same value is one.
+#[tokio::test]
+async fn a_small_whole_read_needs_a_description() -> Result<()> {
+    let (mock, store) = store().await?;
+    store.put(&ObjectKey::Marker, b"mark").await?;
+    mock.hook(|request, _| {
+        is_get(request).then(|| {
+            Reply::new(200)
+                .header("Content-Length", "4")
+                .body(b"page".to_vec())
+                .into()
+        })
+    });
+    assert!(store.get(&ObjectKey::Marker, None).await.is_err());
+    mock.hook(|request, state| {
+        is_get(request).then(|| {
+            let reply = state.answer(request);
+            let tag = reply
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+                .map_or_else(String::new, |(_, value)| value.clone());
+            reply.header("ETag", tag).into()
+        })
+    });
+    assert_eq!(store.get(&ObjectKey::Marker, None).await?, b"mark");
+    Ok(())
+}
+
 /// A whole read is the object only from an answer that describes it (its
 /// `ETag` and date): a page of the blob's length is not other bytes there.
 #[tokio::test]

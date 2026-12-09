@@ -52,18 +52,22 @@ impl S3Store {
         meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)))
     }
 
-    /// The size a listing gives the object `name`, `None` when it does not
+    /// What a listing gives of the object `name`, `None` when it does not
     /// have it.
-    async fn listed_size(&self, key: &ObjectKey, name: &str) -> Result<Option<u64>, S3Error> {
-        let mut size = None;
+    async fn listed_entry(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+    ) -> Result<Option<super::list::Listed>, S3Error> {
+        let mut found = None;
         self.list(name, 2, key, |entry| {
             if entry.key == name {
-                size = Some(entry.size);
+                found = Some(entry);
             }
             Ok(())
         })
         .await?;
-        Ok(size)
+        Ok(found)
     }
 
     /// After a 404: `None` when a listing of the exact name does not have it,
@@ -149,6 +153,11 @@ impl S3Store {
                         "a read of the whole object answered with a range",
                     ));
                 }
+                if !described(&response) {
+                    return Err(Kind::Protocol(
+                        "a read of the whole object without the ETag and the date of the object",
+                    ));
+                }
                 let len = response
                     .content_length()
                     .ok_or(Kind::Protocol("an answer without its length"))?;
@@ -168,15 +177,54 @@ impl S3Store {
         len: u64,
         sink: W,
     ) -> Result<W> {
+        Ok(self.read_whole_tagged_into(key, len, sink).await?.0)
+    }
+
+    /// [`S3Store::read_whole_into`], with the `ETag` of the answer that the
+    /// read began with.
+    pub(super) async fn read_whole_tagged_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> Result<(W, Option<String>)> {
         let digesting = matches!(key, ObjectKey::Blob(..));
-        Ok(self.read_into(key, len, sink, digesting).await?.0)
+        let (sink, _, tag) = self.read_into(key, len, sink, digesting).await?;
+        Ok((sink, tag))
+    }
+
+    /// Whether the listing has the object `key` at `len` bytes with the
+    /// `ETag` `tag` of the answer a read had: another word than the read's
+    /// for what is at the name, which a page that stands in for the object
+    /// does not give. An `ETag` is compared without its quotes.
+    pub(super) async fn listed_as(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        tag: Option<&str>,
+    ) -> Result<bool, S3Error> {
+        let bare = |tag: &str| tag.trim_start_matches("W/").trim_matches('"').to_string();
+        let Some(tag) = tag else {
+            return Ok(false);
+        };
+        Ok(self
+            .listed_entry(key, &self.name(key))
+            .await?
+            .is_some_and(|entry| entry.size == len && bare(&entry.etag) == bare(tag)))
     }
 
     /// The digest of the whole object under `key`, `len` bytes long, read
     /// for it: as [`S3Store::read_whole_into`] reads.
-    pub(super) async fn read_digest(&self, key: &ObjectKey, len: u64) -> Result<BlobDigest> {
-        let (_, digest) = self.read_into(key, len, io::sink(), true).await?;
-        digest.ok_or_else(|| anyhow!("a read of {key} without its digest"))
+    pub(super) async fn read_digest(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+    ) -> Result<(BlobDigest, Option<String>)> {
+        let (_, digest, tag) = self.read_into(key, len, io::sink(), true).await?;
+        Ok((
+            digest.ok_or_else(|| anyhow!("a read of {key} without its digest"))?,
+            tag,
+        ))
     }
 
     /// Read into `sink`, and take the digest of what was read when
@@ -187,7 +235,7 @@ impl S3Store {
         len: u64,
         sink: W,
         digesting: bool,
-    ) -> Result<(W, Option<BlobDigest>)> {
+    ) -> Result<(W, Option<BlobDigest>, Option<String>)> {
         let blob = match key {
             ObjectKey::Blob(_, digest) => Some(*digest),
             _ => None,
@@ -200,7 +248,10 @@ impl S3Store {
             let _guard = guard;
             drain(batches, sink, digesting || blob.is_some())
         });
-        let streamed = self.stream(key, len, blob.is_some(), &queue).await;
+        let mut tag = None;
+        let streamed = self
+            .stream(key, len, blob.is_some(), &queue, &mut tag)
+            .await;
         drop(queue);
         let drained = worker.await.map_err(|err| {
             SinkFailed(io::Error::other(format!(
@@ -222,7 +273,7 @@ impl S3Store {
                 Kind::Protocol("a read that was resumed and did not give the blob"),
             )));
         }
-        Ok((sink, digest))
+        Ok((sink, digest, tag))
     }
 
     /// Hand the object to the worker through `queue`, going on from where
@@ -235,6 +286,7 @@ impl S3Store {
         len: u64,
         resumable: bool,
         queue: &mpsc::Sender<Batch>,
+        tag: &mut Option<String>,
     ) -> Result<bool> {
         let name = self.name(key);
         let mut sent = 0_u64;
@@ -248,7 +300,7 @@ impl S3Store {
                     return Err(sink_gone());
                 }
             }
-            match self.get_from(key, &name, len, &mut sent, queue).await {
+            match self.get_from(key, &name, len, &mut sent, queue, tag).await {
                 Ok(()) => return Ok(resumed),
                 Err(Failure::Final(err)) => return Err(err),
                 Err(Failure::NotFound) => return Err(self.absent(key).await),
@@ -289,6 +341,7 @@ impl S3Store {
         len: u64,
         sent: &mut u64,
         queue: &mpsc::Sender<Batch>,
+        tag: &mut Option<String>,
     ) -> Result<(), Failure> {
         let from = *sent;
         let final_error = |kind| Failure::Final(undecided(self.error(Op::Get, key, kind)));
@@ -323,6 +376,9 @@ impl S3Store {
                 "a read of the whole object without the ETag and the date of the object",
             )));
         }
+        if from == 0 {
+            *tag = answer_tag(&response).map(str::to_string);
+        }
         // Another length counts only when the body bears it out (see
         // `bears_out`: a shorter one read to its end, a longer one until a
         // chunk passes the blob's length), and a listing, which a page that
@@ -332,8 +388,8 @@ impl S3Store {
             // A body cut on its way is a read error like any other: tried
             // again within the budget, as nothing reached the sink.
             return Err(match bears_out(&mut response, given, len).await {
-                Ok(true) => match self.listed_size(key, name).await {
-                    Ok(Some(size)) if size == given => {
+                Ok(true) => match self.listed_entry(key, name).await {
+                    Ok(Some(entry)) if entry.size == given => {
                         Failure::Final(OtherLength { wanted: len }.into())
                     }
                     Ok(_) => final_error(Kind::Protocol(
@@ -405,19 +461,26 @@ async fn bears_out(response: &mut Response, given: u64, len: u64) -> reqwest::Re
 /// Whether `response` describes a stored object as a look does: one
 /// `ETag` that says something, and one `Last-Modified` that is not blank.
 fn described(response: &Response) -> bool {
-    let one = |name| {
-        let mut all = response.headers().get_all(name).iter();
-        match (all.next(), all.next()) {
-            (Some(one), None) => one.to_str().ok(),
-            _ => None,
-        }
-    };
-    one(header::ETAG).is_some_and(super::is_etag)
-        && one(header::LAST_MODIFIED).is_some_and(|date| !date.trim().is_empty())
+    answer_tag(response).is_some()
+        && one_value(response, header::LAST_MODIFIED).is_some_and(|date| !date.trim().is_empty())
+}
+
+/// The one value of the field `name` of `response`: a field repeated with
+/// the same value is one, with another value none.
+fn one_value(response: &Response, name: header::HeaderName) -> Option<&str> {
+    let mut all = response.headers().get_all(name).iter();
+    let first = all.next()?.to_str().ok()?;
+    all.all(|other| other.to_str().ok() == Some(first))
+        .then_some(first)
+}
+
+/// The `ETag` of `response`, when it has one that says something.
+fn answer_tag(response: &Response) -> Option<&str> {
+    one_value(response, header::ETAG).filter(|tag| super::is_etag(tag))
 }
 
 /// `err`, as the error of a read that says nothing about the object.
-fn undecided(err: impl Into<anyhow::Error>) -> anyhow::Error {
+pub(super) fn undecided(err: impl Into<anyhow::Error>) -> anyhow::Error {
     Undecided(err.into()).into()
 }
 

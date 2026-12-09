@@ -121,8 +121,19 @@ impl S3Store {
     pub(super) async fn compare(&self, key: &ObjectKey, blob: &Spooled) -> Result<Compared> {
         let wanted = blob.digest();
         match self.read_digest(key, wanted.len).await {
-            Ok(digest) if digest == wanted => Ok(Compared::Same),
-            Ok(_) => Ok(Compared::Other),
+            Ok((digest, _)) if digest == wanted => Ok(Compared::Same),
+            // Other bytes of the same length count as another object only
+            // when the listing has the object the read had (see
+            // `S3Store::listed_as`).
+            Ok((_, tag)) => match self.listed_as(key, wanted.len, tag.as_deref()).await {
+                Ok(true) => Ok(Compared::Other),
+                Ok(false) => Err(super::read::undecided(self.error(
+                    Op::Get,
+                    key,
+                    Kind::Protocol("other bytes that a listing does not bear out"),
+                ))),
+                Err(err) => Err(super::read::undecided(err)),
+            },
             Err(err) if err.downcast_ref::<OtherLength>().is_some() => Ok(Compared::Other),
             Err(err) if err.downcast_ref::<Absent>().is_some() => Ok(Compared::Gone),
             Err(err) => Err(err),
