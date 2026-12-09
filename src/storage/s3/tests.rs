@@ -451,3 +451,100 @@ async fn an_error_shows_nothing_of_the_answer() -> Result<()> {
     }
     Ok(())
 }
+
+/// The endpoint, keys and bucket of a real S3 server, from
+/// `BACKUP_TEST_S3_ENDPOINT`, `BACKUP_TEST_S3_KEY`, `BACKUP_TEST_S3_SECRET` and
+/// `BACKUP_TEST_S3_BUCKET`, or `None` when they are not set: the tests that
+/// need one say so and pass.
+fn real(policy: Policy) -> Result<Option<S3Store>> {
+    let var = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value: &String| !value.is_empty())
+    };
+    let (Some(endpoint), Some(key), Some(secret), Some(bucket)) = (
+        var("BACKUP_TEST_S3_ENDPOINT"),
+        var("BACKUP_TEST_S3_KEY"),
+        var("BACKUP_TEST_S3_SECRET"),
+        var("BACKUP_TEST_S3_BUCKET"),
+    ) else {
+        eprintln!("BACKUP_TEST_S3_* is not set: no real S3 server is tested");
+        return Ok(None);
+    };
+    let prefix = format!("test-{:016x}", rand::random::<u64>());
+    let target = S3Target::parse(&format!("s3://test/{bucket}/{prefix}"))?;
+    let credentials = Credentials::new(&key, &SecretString::new(secret.into()));
+    let s3 = open::with(
+        &target,
+        &credentials,
+        &Region::custom("us-east-1", endpoint),
+    )?;
+    let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+    Ok(Some(S3Store::new(s3, &target, &namespace, policy)))
+}
+
+#[tokio::test]
+async fn a_real_server_keeps_the_contract() -> Result<()> {
+    for policy in [
+        Policy::default(),
+        Policy {
+            page: 2,
+            ..Policy::default()
+        },
+    ] {
+        if let Some(store) = real(policy)? {
+            contract::check(&store).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Parts of 5 MiB, the shortest a real server takes: a blob of two parts and
+/// a byte, created, created again (the same bytes), and refused for other
+/// bytes; then a stopped upload swept.
+#[tokio::test]
+async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
+    let Some(store) = real(Policy {
+        part: 5 << 20,
+        ..Policy::default()
+    })?
+    else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path()).digesting_parts(5 << 20);
+    let bytes = bytes((10 << 20) + 1);
+    let mut spool = scratch.spool();
+    spool.write_all(&bytes)?;
+    let blob = spool.finish();
+    let key = ObjectKey::Blob(BlobId::new("abcd1234")?, blob.digest());
+    store.create_spooled(&key, &blob).await?;
+    store.create_spooled(&key, &blob).await?;
+    let read = store
+        .get_whole_into(&key, blob.digest().len, Vec::new())
+        .await?;
+    assert!(read == bytes);
+    let other: Vec<u8> = bytes.iter().map(|byte| byte ^ 1).collect();
+    let mut spool = scratch.spool();
+    spool.write_all(&other)?;
+    let other = spool.finish();
+    let err = store
+        .create_spooled(
+            &ObjectKey::Blob(BlobId::new("abcd1234")?, blob.digest()),
+            &other,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<NotItsEncoding>().is_some());
+
+    let name = store.name(&key);
+    let stopped = s3m_core::s3::actions::CreateMultipartUpload::new(&name, None, None, None, None)
+        .request(store.s3())
+        .await?;
+    assert_ne!(stopped.upload_id.len(), 0);
+    assert!(store.sweep_staging(Duration::ZERO).await? >= 1);
+    assert_eq!(store.sweep_staging(Duration::ZERO).await?, 0);
+    store.delete(&key).await?;
+    assert_eq!(store.head(&key).await?, None);
+    Ok(())
+}
