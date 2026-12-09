@@ -300,6 +300,65 @@ async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
     Ok(())
 }
 
+/// An answer with two different `ETag`s, in two fields or joined in one,
+/// contradicts itself and acknowledges nothing: not a PUT, not a part.
+#[tokio::test]
+async fn two_etags_acknowledge_nothing() -> Result<()> {
+    let (mock, store) = store_with(Policy {
+        part: 1000,
+        ..quick()
+    })
+    .await?;
+    let small = bytes(100);
+    let large = bytes(2500);
+    for joined in [false, true] {
+        let tagged = move |reply: Reply| {
+            if joined {
+                reply.header("ETag", "\"aaaa\", \"bbbb\"")
+            } else {
+                reply.header("ETag", "\"aaaa\"").header("ETag", "\"bbbb\"")
+            }
+        };
+        mock.hook(move |request, _| {
+            (request.method == "PUT").then(|| tagged(Reply::new(200)).into())
+        });
+        assert!(
+            store
+                .create_spooled(&blob_key(&small)?, &Spooled::of(small.clone()))
+                .await
+                .is_err(),
+            "{joined}"
+        );
+        assert!(
+            store.put(&ObjectKey::Marker, b"m").await.is_err(),
+            "{joined}"
+        );
+        // A part, answered so, does not go into a completion.
+        mock.hook(move |request, state| {
+            (request.method == "PUT" && request.query.contains_key("partNumber")).then(|| {
+                let _ = state.answer(request);
+                tagged(Reply::new(200)).into()
+            })
+        });
+        assert!(
+            store
+                .create_spooled(&blob_key(&large)?, &Spooled::of(large.clone()))
+                .await
+                .is_err(),
+            "{joined}"
+        );
+        assert!(mock.state().objects.is_empty(), "{joined}");
+        let completions = mock
+            .state()
+            .log
+            .iter()
+            .filter(|entry| entry.starts_with("POST ") && entry.ends_with("?uploadId"))
+            .count();
+        assert_eq!(completions, 0, "{joined}");
+    }
+    Ok(())
+}
+
 /// A refusal is one whatever code it carries: it is not taken for an object
 /// at the name, nor for one that is not there, and nothing more is asked.
 #[tokio::test]

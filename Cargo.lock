@@ -1916,9 +1916,10 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "s3m-core"
 version = "0.26.0"
-source = "git+https://github.com/s3m/s3m?rev=0b94b355a6dc84fba77fb40d564db250674a7c72#0b94b355a6dc84fba77fb40d564db250674a7c72"
+source = "git+https://github.com/s3m/s3m?rev=8f66196cda40d3a2d396160b5a8c0f9b736b6581#8f66196cda40d3a2d396160b5a8c0f9b736b6581"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64ct",
  "blake3",
  "bytes",
@@ -1938,7 +1939,6 @@ dependencies = [
  "percent-encoding",
  "quick-xml",
  "reqwest",
- "ring",
  "rustls",
  "rustls-platform-verifier",
  "secrecy",
