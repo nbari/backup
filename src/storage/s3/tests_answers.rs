@@ -617,6 +617,77 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
     Ok(())
 }
 
+/// Another length counts only when the body bears it out, read no further
+/// than the blob would be: a shorter object to its end, a longer one to one
+/// byte past the blob, however long it says it is.
+#[tokio::test]
+async fn another_length_is_borne_out_by_the_body() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(3000);
+    let key = blob_key(&blob)?;
+    let digest = crate::utils::hash::BlobDigest::of(&blob);
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    let described = |length: &str, body: usize| {
+        Reply::new(200)
+            .header("ETag", "\"t\"")
+            .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+            .header("Content-Length", length)
+            .body(bytes(body))
+    };
+    // (answer, bytes delivered, whether it is another object)
+    let cases = [
+        (described("3005", 3005), 0, false),
+        (described("3005", 3005), 2999, false),
+        (described("3005", 3005), 3000, false),
+        (described("3005", 3005), 3001, true),
+        (described("1000000000000", 3001), 3001, true),
+        (described("2000", 2000), 1000, false),
+        (described("2000", 2000), 2000, true),
+        (described("0", 0), 0, true),
+    ];
+    for (answer, delivered, other) in cases {
+        let sent = answer.clone();
+        mock.hook(move |request, _| is_get(request).then(|| Answer::Cut(sent.clone(), delivered)));
+        let copy = check_blob(&store, &BlobId::new("abcd1234")?, digest).await?;
+        let err = store
+            .create_spooled(&key, &Spooled::of(blob.clone()))
+            .await
+            .unwrap_err();
+        let conflict = err.downcast_ref::<AlreadyThere>().is_some();
+        if other {
+            assert!(matches!(copy, BlobCopy::Damaged), "{delivered}");
+            assert!(conflict, "{delivered}: {err:#}");
+        } else {
+            assert!(matches!(copy, BlobCopy::Unread(_)), "{delivered}");
+            assert!(!conflict, "{delivered}: {err:#}");
+        }
+    }
+    mock.hook(|_, _| None);
+    Ok(())
+}
+
+/// A read of a small object whole (the marker) takes no answer with a
+/// range: it holds a part of the object at most.
+#[tokio::test]
+async fn a_whole_get_takes_no_range() -> Result<()> {
+    let (mock, store) = store().await?;
+    mock.hook(|request, _| {
+        is_get(request).then(|| {
+            Reply::new(200)
+                .header("ETag", "\"t\"")
+                .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+                .header("Content-Range", "bytes 0-1/3")
+                .body(b"ab".to_vec())
+                .into()
+        })
+    });
+    let answer = store.get(&ObjectKey::Marker, None).await;
+    assert!(answer.is_err(), "{answer:?}");
+    Ok(())
+}
+
 /// An upload that a listing gives twice, on a page or across pages, or
 /// without an id, stops the sweep: it would be counted twice and leave
 /// another in place.

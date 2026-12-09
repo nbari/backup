@@ -128,6 +128,13 @@ impl S3Store {
                     .request(self.s3(), &RequestOptions::new())
                     .await?;
                 identity(&response)?;
+                // A whole read asked for no range: an answer that names one
+                // holds a part of the object at most.
+                if response.headers().contains_key(header::CONTENT_RANGE) {
+                    return Err(Kind::Protocol(
+                        "a read of the whole object answered with a range",
+                    ));
+                }
                 let len = response
                     .content_length()
                     .ok_or(Kind::Protocol("an answer without its length"))?;
@@ -259,8 +266,8 @@ impl S3Store {
 
     /// One GET of the object from byte `sent` on, handing what it reads to
     /// `queue` and counting it in `sent`. An object of another length is
-    /// [`OtherLength`] only once its answer was read to its end: an answer
-    /// that is cut says nothing.
+    /// [`OtherLength`] only once its body bears it out (see [`bears_out`]):
+    /// an answer that is cut says nothing.
     async fn get_from(
         &self,
         key: &ObjectKey,
@@ -294,15 +301,21 @@ impl S3Store {
                 "a read of the whole object answered with a range",
             )));
         }
-        // Another length is told by what a look would be told by (the
-        // length, the ETag and the date of the object), and the body is not
-        // read for it: it may be as long as an object can be.
+        // Another length counts only from an answer that describes the
+        // object as a look does (its ETag and its date) and whose body bears
+        // it out, read no further than the blob would be: a shorter one to
+        // its end, a longer one to one byte past the blob's length.
         if from == 0 && given != len {
-            return Err(if described(&response) {
+            if !described(&response) {
+                return Err(final_error(Kind::Protocol(
+                    "an answer of another length without the ETag and the date of the object",
+                )));
+            }
+            return Err(if bears_out(&mut response, given, len).await {
                 Failure::Final(OtherLength { wanted: len }.into())
             } else {
                 final_error(Kind::Protocol(
-                    "an answer of another length without the ETag and the date of the object",
+                    "an answer of another length that its body does not bear out",
                 ))
             });
         }
@@ -338,6 +351,29 @@ impl S3Store {
             )));
         }
         Ok(())
+    }
+}
+
+/// Whether the body of `response`, which says it is `given` bytes long,
+/// shows an object of another length than `len`: a shorter one read to its
+/// clean end with exactly `given` bytes, a longer one with more than `len`
+/// bytes delivered. What is read is let go; no more than `len + 1` bytes are.
+async fn bears_out(response: &mut Response, given: u64, len: u64) -> bool {
+    let mut read = 0_u64;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                read += chunk.len() as u64;
+                if read > given {
+                    return false;
+                }
+                if given > len && read > len {
+                    return true;
+                }
+            }
+            Ok(None) => return given < len && read == given,
+            Err(_) => return false,
+        }
     }
 }
 
