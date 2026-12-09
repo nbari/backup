@@ -114,6 +114,7 @@ impl BlobStore for S3Store {
         let mut request = ListMultipartUploads::new(Some(page_size.to_string()));
         request.prefix = Some(root.as_str().to_string());
         let mut seen = HashSet::new();
+        let mut listed = HashSet::new();
         let mut aborted = 0;
         loop {
             let page = self
@@ -121,8 +122,15 @@ impl BlobStore for S3Store {
                     Ok(request.request(self.s3()).await?)
                 })
                 .await?;
-            let next = uploads_page(&request, &page, &self.inner.bucket, page_size, &mut seen)
-                .map_err(|problem| self.error(Op::List, &what, Kind::Protocol(problem)))?;
+            let next = uploads_page(
+                &request,
+                &page,
+                &self.inner.bucket,
+                page_size,
+                &mut seen,
+                &mut listed,
+            )
+            .map_err(|problem| self.error(Op::List, &what, Kind::Protocol(problem)))?;
             for upload in page.upload.unwrap_or_default() {
                 if !root.is_ours(&upload.key) {
                     continue;
@@ -166,13 +174,15 @@ impl BlobStore for S3Store {
 /// with pages of `page_size`: the bucket, the prefix, the page size and the
 /// markers it was asked for, the uploads under the prefix, and when it is
 /// cut short the last upload it gave as the markers to go on from, not
-/// given before (in `seen`). Gives them.
+/// given before (in `seen`); and each upload once across the pages (in
+/// `listed`). Gives them.
 fn uploads_page(
     request: &ListMultipartUploads,
     page: &ListMultipartUploadsResult,
     bucket: &str,
     page_size: u32,
     seen: &mut HashSet<(String, String)>,
+    listed: &mut HashSet<(String, String)>,
 ) -> Result<Option<(String, String)>, &'static str> {
     let echoes = |sent: &Option<String>, given: &Option<String>| match sent {
         Some(sent) => given.as_ref() == Some(sent),
@@ -186,6 +196,14 @@ fn uploads_page(
         return Err("a listing of uploads that answers another request");
     }
     let uploads = page.upload.as_deref().unwrap_or_default();
+    // Each upload once, across the pages, and each with an id: an upload
+    // given twice would be counted twice and leave another one in place.
+    if uploads.iter().any(|upload| {
+        upload.upload_id.trim().is_empty()
+            || !listed.insert((upload.key.clone(), upload.upload_id.clone()))
+    }) {
+        return Err("a listing of uploads that gives an upload twice, or one without an id");
+    }
     let page_size = usize::try_from(page_size).unwrap_or(usize::MAX);
     if page.max_uploads != page_size {
         return Err("a listing of uploads with another page size");

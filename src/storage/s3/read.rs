@@ -287,6 +287,13 @@ impl S3Store {
             .content_length()
             .ok_or_else(|| final_error(Kind::Protocol("an answer without its length")))?;
         let rest = len - from;
+        // A whole read asked for no range: an answer that names one is not
+        // an answer to it, whatever length it gives.
+        if from == 0 && response.headers().contains_key(header::CONTENT_RANGE) {
+            return Err(final_error(Kind::Protocol(
+                "a read of the whole object answered with a range",
+            )));
+        }
         // Another length is told by what a look would be told by (the
         // length, the ETag and the date of the object), and the body is not
         // read for it: it may be as long as an object can be.

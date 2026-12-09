@@ -35,12 +35,13 @@ fn count(log: &[String], what: &str) -> usize {
     log.iter().filter(|entry| entry.starts_with(what)).count()
 }
 
-/// A whole read counts the object as another one only when its answer has
-/// a length and was read to its end; otherwise it says nothing of the copy,
-/// and a create that finds the object at its name does not take it for a
-/// conflict.
+/// A whole read counts the object as another one only when its answer
+/// describes the object as a look would (its length, `ETag` and date) and
+/// answers the read that was sent (no range); otherwise it says nothing of
+/// the copy, and a create that finds the object at its name does not take
+/// it for a conflict.
 #[tokio::test]
-async fn a_whole_read_tells_another_object_only_when_read_to_its_end() -> Result<()> {
+async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
     let key = blob_key(&blob)?;
@@ -74,22 +75,50 @@ async fn a_whole_read_tells_another_object_only_when_read_to_its_end() -> Result
         .unwrap_err();
     assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
 
-    // Another length, cut before its end: nothing is told, every time.
+    // Another length, without the ETag or the date of the object, or
+    // answered with a range that the whole read did not ask for: nothing is
+    // told, every time.
     let longer = bytes(3005);
-    mock.hook(move |request, _| {
-        is_get(request).then(|| Answer::Cut(Reply::new(200).body(longer.clone()), 0))
-    });
-    assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
-        BlobCopy::Unread(_)
-    ));
-    let err = store
-        .create_spooled(&key, &Spooled::of(blob.clone()))
-        .await
-        .unwrap_err();
-    assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
+    let answers = [
+        Reply::new(200).body(longer.clone()),
+        Reply::new(200).header("ETag", "\"t\"").body(longer.clone()),
+        Reply::new(200)
+            .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+            .body(longer),
+        Reply::new(200)
+            .header("ETag", "\"t\"")
+            .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+            .header("Content-Range", "bytes 0-1/3000")
+            .body(blob.get(..2).unwrap_or_default().to_vec()),
+    ];
+    for answer in answers {
+        let sent = answer.clone();
+        mock.hook(move |request, _| is_get(request).then(|| Answer::Cut(sent.clone(), 0)));
+        assert!(
+            matches!(
+                check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+                BlobCopy::Unread(_)
+            ),
+            "{answer:?}"
+        );
+        let err = store
+            .create_spooled(&key, &Spooled::of(blob.clone()))
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
+        let whole = answer.clone();
+        mock.hook(move |request, _| is_get(request).then(|| whole.clone().into()));
+        assert!(
+            matches!(
+                check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+                BlobCopy::Unread(_)
+            ),
+            "{answer:?}"
+        );
+    }
 
-    // Another length, read to its end: another object.
+    // Another length, described as a look describes it: another object,
+    // without its body being read.
     mock.hook(|_, _| None);
     mock.state().objects.insert(store.name(&key), bytes(3005));
     assert!(matches!(
@@ -585,6 +614,112 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
         assert!(store.sweep_exclusive(Duration::ZERO).await.is_err(), "{to}");
         assert_eq!(mock.state().uploads.len(), 3, "{to}");
     }
+    Ok(())
+}
+
+/// An upload that a listing gives twice, on a page or across pages, or
+/// without an id, stops the sweep: it would be counted twice and leave
+/// another in place.
+#[tokio::test]
+async fn the_sweep_takes_each_upload_once() -> Result<()> {
+    type Rewrite = fn(&str) -> String;
+    let (mock, store) = store_with(Policy { page: 2, ..quick() }).await?;
+    let repeat_on_the_page: Rewrite = |body| match (body.find("<Upload>"), body.find("</Upload>")) {
+        (Some(start), Some(end)) => {
+            let upload = body.get(start..end + "</Upload>".len()).unwrap_or_default();
+            body.replacen(upload, &format!("{upload}{upload}"), 1)
+        }
+        _ => body.to_string(),
+    };
+    let without_id: Rewrite = |body| {
+        body.replacen("<UploadId>u", "<UploadId> </UploadId><X>u", 1)
+            .replacen("</UploadId><Initiated>", "</X><Initiated>", 1)
+    };
+    for rewrite in [repeat_on_the_page, without_id] {
+        {
+            let mut state = mock.state();
+            state.uploads.clear();
+            let key = ObjectKey::Head(crate::storage::Generation::new(9)?);
+            state.uploads.insert(
+                "u9".to_string(),
+                Upload {
+                    key: store.name(&key),
+                    ..Default::default()
+                },
+            );
+        }
+        mock.hook(move |request, state| {
+            (request.query.contains_key("uploads") && request.method == "GET").then(|| {
+                let mut reply = state.answer(request);
+                reply.body = rewrite(&String::from_utf8_lossy(&reply.body)).into_bytes();
+                reply.into()
+            })
+        });
+        assert!(store.sweep_exclusive(Duration::ZERO).await.is_err());
+        assert_eq!(mock.state().uploads.len(), 1);
+    }
+
+    // The same upload on a later page as on an earlier one.
+    {
+        let mut state = mock.state();
+        state.uploads.clear();
+        for number in 7..=9_u64 {
+            let key = ObjectKey::Head(crate::storage::Generation::new(number)?);
+            state.uploads.insert(
+                format!("u{number}"),
+                Upload {
+                    key: store.name(&key),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let first = mock
+        .state()
+        .uploads
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_default();
+    let first_key = mock
+        .state()
+        .uploads
+        .get(&first)
+        .map_or_else(String::new, |upload| upload.key.clone());
+    mock.hook(move |request, state| {
+        (request.query.contains_key("uploads")
+            && request.method == "GET"
+            && request.query.contains_key("key-marker"))
+        .then(|| {
+            let reply = state.answer(request);
+            let body = String::from_utf8_lossy(&reply.body).replace(
+                "</IsTruncated>",
+                &format!(
+                    "</IsTruncated><Upload><Key>{first_key}</Key><UploadId>{first}</UploadId>\
+                     <Initiated>2026-12-01T00:00:00.000Z</Initiated></Upload>"
+                ),
+            );
+            reply.body(body).into()
+        })
+    });
+    assert!(store.sweep_exclusive(Duration::ZERO).await.is_err());
+    Ok(())
+}
+
+/// A 409 is tried again only for a conditional write that conflicted,
+/// whatever other code it carries.
+#[tokio::test]
+async fn a_conflict_of_another_kind_is_not_tried_again() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    mock.hook(|request, _| (request.method == "PUT").then(|| Reply::error(409, "SlowDown").into()));
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob))
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(Kind::Status(409, Some("SlowDown"))));
+    assert_eq!(count(&mock.state().log, "PUT"), 1);
     Ok(())
 }
 

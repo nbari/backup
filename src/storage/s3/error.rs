@@ -131,6 +131,8 @@ impl Kind {
             (404, _) => Self::NotFound,
             (412, _) | (200, Some("PreconditionFailed")) => Self::Precondition,
             (200 | 409, Some("ConditionalRequestConflict")) => Self::Conflict,
+            // Any other 409 is not tried again, whatever its code.
+            (409, _) => Self::Status(status, code),
             (429, _) | (_, Some("SlowDown" | "TooManyRequests")) => Self::Throttled,
             (_, Some("RequestTimeout")) => Self::Timeout,
             (_, Some("InternalError")) => Self::Server(500),
@@ -263,6 +265,7 @@ mod tests {
                 Kind::Status(400, Some("PreconditionFailed")),
             ),
             (500, "ConditionalRequestConflict", Kind::Server(500)),
+            (409, "SlowDown", Kind::Status(409, Some("SlowDown"))),
             // An error in a 200 is what its code says.
             (200, "PreconditionFailed", Kind::Precondition),
             (200, "NoSuchUpload", Kind::NoSuchUpload),
