@@ -105,7 +105,13 @@ fn ask_for_mnemonic(name: &str) -> Result<Mnemonic> {
 /// also when the command is quiet. The files that failed come before the ones
 /// that exist, so that a long list of the second does not hide the first.
 fn problem_lines(report: &RestoreReport) -> Vec<String> {
-    let mut lines = Vec::new();
+    // A destination that was not read from is told even when every file
+    // came from another: it may be the one that is needed next time.
+    let mut lines: Vec<String> = report
+        .unread
+        .iter()
+        .map(|why| format!("Not read from: {why}"))
+        .collect();
 
     let existing = report.existing.iter().map(|path| (path.as_path(), None));
     let failed = report
@@ -177,6 +183,7 @@ mod tests {
                 (PathBuf::from("/src/c"), "cannot write".to_string()),
             ],
             unrecorded: 1,
+            unread: vec!["S3 destination #2: it was never enrolled".to_string()],
         }
     }
 
@@ -185,6 +192,7 @@ mod tests {
         assert_eq!(
             problem_lines(&report()),
             vec![
+                "Not read from: S3 destination #2: it was never enrolled",
                 "Not restored: /src/a\\x0Ab: no destination gave it",
                 "Not restored: /src/c: cannot write",
                 "Not restored: /src/kept.txt: exists and was left alone (see --overwrite)",

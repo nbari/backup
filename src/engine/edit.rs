@@ -170,6 +170,12 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         destinations.retain(|target| !reattached.iter().any(|(detached, _)| detached == target));
     }
 
+    // By their labels: a stored target is never printed.
+    let destinations = catalog
+        .destinations()?
+        .iter()
+        .map(crate::db::sqlite::Destination::label)
+        .collect();
     Ok(EditBackupResult {
         directories,
         files,
@@ -328,11 +334,11 @@ mod tests {
         let disk = temp_dir.path().join("mnt").join("a");
         let disk_target = disk.to_string_lossy().into_owned();
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
-        req.add_destinations = vec![disk_target.clone(), "s3://bucket/x".to_string()];
+        req.add_destinations = vec![disk_target.clone(), "s3://host/bucket/x".to_string()];
         let result = edit(req)?;
         assert_eq!(
             result.destinations,
-            vec![disk_target.clone(), "s3://bucket/x".to_string()]
+            vec![disk_target.clone(), "s3://host/bucket/x".to_string()]
         );
         // The directory of an added destination is made, with the backup's
         // namespace in it: a run does not make it.
@@ -343,7 +349,7 @@ mod tests {
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
         req.remove_destinations = vec![disk_target];
         let result = edit(req)?;
-        assert_eq!(result.destinations, vec!["s3://bucket/x".to_string()]);
+        assert_eq!(result.destinations, vec!["s3://host/bucket/x".to_string()]);
         // Removing it leaves what is there alone.
         assert!(disk.is_dir());
 

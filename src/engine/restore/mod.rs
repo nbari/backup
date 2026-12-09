@@ -190,6 +190,9 @@ pub struct RestoreReport {
     /// How many contents were taken from a destination that is not recorded
     /// to hold them, because none that is gave them.
     pub unrecorded: usize,
+    /// The destinations that were not read from, each with the reason (by
+    /// its label): its store could not be opened, or it was never enrolled.
+    pub unread: Vec<String>,
 }
 
 impl RestoreReport {
@@ -281,7 +284,8 @@ pub async fn restore(
     }
 
     let destinations = catalog.destinations()?;
-    let sources = sources(&destinations, &Namespace::of(&catalog.public_key()?));
+    let (sources, unread) = sources(&destinations, &Namespace::of(&catalog.public_key()?));
+    report.unread = unread;
     if sources.is_empty() {
         // Each file is told, like one whose content no destination gives; and
         // nothing is made for a restore that restores nothing.
@@ -348,27 +352,32 @@ pub async fn restore(
     Ok(report)
 }
 
-/// A store for each destination that has a backend, in configured order.
-fn sources(destinations: &[Destination], namespace: &Namespace) -> Vec<Source> {
-    destinations
-        .iter()
-        .filter_map(|destination| {
-            // One that cannot be opened is not read from: the others are,
-            // and a content none of them gives is told as missing.
-            let store = match Store::open(destination.kind, &destination.target, namespace) {
-                Ok(store) => store?,
-                Err(err) => {
-                    tracing::warn!("not read from: {err:#}");
-                    return None;
-                }
-            };
-            Some(Source {
+/// A store for each destination at a place, in configured order, and why
+/// each of the others that is not detached is not read from: its store
+/// could not be opened, or it is an S3 destination that was never enrolled
+/// (what is there is not known to be the backup's).
+fn sources(destinations: &[Destination], namespace: &Namespace) -> (Vec<Source>, Vec<String>) {
+    let mut sources = Vec::new();
+    let mut unread = Vec::new();
+    for destination in destinations {
+        if destination.kind == DestinationKind::S3 && destination.ident.is_none() {
+            unread.push(format!(
+                "{}: it was never enrolled (`backup edit` removes it and adds it again)",
+                destination.label()
+            ));
+            continue;
+        }
+        match Store::open(destination.kind, &destination.target, namespace) {
+            Ok(Some(store)) => sources.push(Source {
                 id: destination.id,
-                name: destination.target.clone(),
+                name: destination.label(),
                 store,
-            })
-        })
-        .collect()
+            }),
+            Ok(None) => {}
+            Err(err) => unread.push(format!("{}: {err:#}", destination.label())),
+        }
+    }
+    (sources, unread)
 }
 
 /// Why no file is restored from a backup that has nowhere to read from.

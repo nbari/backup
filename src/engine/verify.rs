@@ -887,7 +887,7 @@ impl Began {
             losses: catalog.losses()?,
             destinations: configured
                 .iter()
-                .map(|dest| (dest.id, dest.target.clone(), dest.ident))
+                .map(|dest| (dest.id, dest.label(), dest.ident))
                 .collect(),
         })
     }
@@ -1039,23 +1039,39 @@ fn usable_stores(
     let mut unopened = Vec::new();
     let namespace = Namespace::of(&catalog.public_key()?);
     for destination in configured {
+        // What is at an S3 destination that was never enrolled is not known
+        // to be the backup's: it is not looked at, not even by a check.
+        if destination.kind == crate::storage::DestinationKind::S3 && destination.ident.is_none() {
+            unopened.push(Refusal {
+                identified: None,
+                why: format!(
+                    "{} was never enrolled (`backup edit` removes it and adds it again); \
+                     nothing there was checked or repaired",
+                    destination.label()
+                ),
+            });
+            continue;
+        }
         let store = match Store::open(destination.kind, &destination.target, &namespace) {
             Ok(Some(store)) => store,
             Ok(None) => {
-                tracing::warn!("{}", crate::storage::skipped(&destination.target));
+                tracing::warn!("{}", crate::storage::skipped(&destination.label()));
                 continue;
             }
             Err(err) => {
                 unopened.push(Refusal {
                     identified: None,
-                    why: format!("{err:#}; nothing there was checked or repaired"),
+                    why: format!(
+                        "{}: {err:#}; nothing there was checked or repaired",
+                        destination.label()
+                    ),
                 });
                 continue;
             }
         };
         stores.push(Dest {
             id: destination.id,
-            name: destination.target.clone(),
+            name: destination.label(),
             store: match lock {
                 Some(lock) => store.holding(lock.clone()),
                 None => store,
@@ -4253,6 +4269,14 @@ mod tests {
             .into_iter()
             .find(|destination| destination.kind == crate::storage::DestinationKind::S3)
             .ok_or_else(|| anyhow!("no bucket"))?;
+        // Enrolled, as a catalog of the format with S3 has it, at a host
+        // s3m's config does not give.
+        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute_batch(&format!(
+            "UPDATE Destinations SET ident = randomblob(16) WHERE dest_id = {};
+             PRAGMA user_version = {};",
+            bucket.id,
+            crate::db::sqlite::CATALOG_FORMAT
+        ))?;
         catalog.record_copy_states(&[(id.clone(), bucket.id, CopyState::Uploaded)])?;
         fx.store(0)?.remove(&id).await?;
         let key = catalog.wrapped_content_key(&id)?;
@@ -5083,15 +5107,16 @@ mod tests {
         Ok(())
     }
 
-    /// An S3 destination whose host cannot give a client is not skipped: it
-    /// fails the check, and the others are checked.
+    /// An S3 destination that was never enrolled is not looked at, not even
+    /// by a check, and is not skipped: it fails the check, and the others
+    /// are checked.
     #[tokio::test]
-    async fn an_s3_destination_that_cannot_be_opened_fails_the_check() -> Result<()> {
+    async fn an_s3_destination_that_was_never_enrolled_fails_the_check() -> Result<()> {
         let fx = build(&[("a.txt", b"hello world")], 1, true).await?;
         let report = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!(report.destinations, 2);
         assert!(
-            matches!(report.troubles.as_slice(), [trouble] if trouble.contains("cannot read s3m's config")),
+            matches!(report.troubles.as_slice(), [trouble] if trouble.contains("was never enrolled")),
             "{:?}",
             report.troubles
         );

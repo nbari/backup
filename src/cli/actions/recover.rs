@@ -92,10 +92,9 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
     for destination in &recovered.destinations {
         let note = match destination.kind {
             DestinationKind::Detached => " (detached)",
-            DestinationKind::S3 => " (not supported yet)",
-            DestinationKind::Filesystem => "",
+            DestinationKind::S3 | DestinationKind::Filesystem => "",
         };
-        writeln!(out, "  {}{note}", destination.target)?;
+        writeln!(out, "  {}{note}", destination.label())?;
     }
     writeln!(
         out,

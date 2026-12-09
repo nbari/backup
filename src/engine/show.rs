@@ -34,7 +34,12 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
             name,
             directories: catalog.configured_directories()?,
             files: catalog.configured_files()?,
-            destinations: catalog.configured_destinations()?,
+            // By their labels: a stored target is never printed.
+            destinations: catalog
+                .destinations()?
+                .iter()
+                .map(crate::db::sqlite::Destination::label)
+                .collect(),
         });
     }
 

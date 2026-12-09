@@ -134,7 +134,7 @@ pub(crate) fn seal_lines(seals: &[DestinationSeal]) -> Vec<String> {
             ),
             (None, _) => "no (not every blob of this version is stored there)".to_string(),
         };
-        lines.push(format!("  {}: {state}", seal.target));
+        lines.push(format!("  {}: {state}", seal.label()));
     }
 
     lines
@@ -153,7 +153,9 @@ mod tests {
 
     #[test]
     fn each_destination_says_whether_the_version_is_restorable_from_it() {
-        let seal = |target: &str, held_at, sealed| DestinationSeal {
+        let seal = |dest_id, target: &str, held_at, sealed| DestinationSeal {
+            dest_id,
+            kind: crate::storage::DestinationKind::of_target(target),
             target: target.to_string(),
             held_at,
             sealed,
@@ -161,16 +163,18 @@ mod tests {
 
         assert_eq!(
             seal_lines(&[
-                seal("/mnt/a", Some(0), true),
-                seal("/mnt/b", Some(0), false),
-                seal("s3://bucket/c", None, false),
+                seal(1, "/mnt/a", Some(0), true),
+                seal(2, "/mnt/b", Some(0), false),
+                seal(3, "s3://host/bucket/c", None, false),
+                seal(4, "s3://key:SECRET@host/bucket", None, false),
             ]),
             vec![
                 "Restorable from:",
                 "  /mnt/a: yes (1970-01-01 00:00:00 UTC), also from there alone",
                 "  /mnt/b: yes (1970-01-01 00:00:00 UTC), with this catalog; not yet \
                  recoverable from there alone",
-                "  s3://bucket/c: no (not every blob of this version is stored there)",
+                "  s3://host/bucket/c: no (not every blob of this version is stored there)",
+                "  S3 destination #4: no (not every blob of this version is stored there)",
             ]
         );
         assert_eq!(

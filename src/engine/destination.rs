@@ -178,7 +178,7 @@ pub(crate) async fn admit(
     store: &Store,
     key: &CatalogKey,
 ) -> Result<Admitted> {
-    let target = &destination.target;
+    let target = &destination.label();
     let ident = destination.ident.ok_or_else(|| {
         anyhow!("{target} was not enrolled: remove it (`backup edit --rm-to`) and add it again")
     })?;
@@ -267,7 +267,7 @@ async fn take_tip(
     key: &CatalogKey,
     ident: [u8; 16],
 ) -> Result<Option<Tip>> {
-    let target = &destination.target;
+    let target = &destination.label();
     let floor = destination.heads.floor;
     let tip = match store.highest(Numbered::Heads).await? {
         None => None,

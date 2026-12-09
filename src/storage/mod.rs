@@ -708,7 +708,7 @@ pub enum DestinationKind {
 }
 
 /// How the target of a detached destination begins.
-const DETACHED_PREFIX: &str = "detached:";
+pub(crate) const DETACHED_PREFIX: &str = "detached:";
 
 impl DestinationKind {
     /// The kind a target names: `s3://…` is a bucket, `detached:` and the 32
@@ -770,6 +770,24 @@ impl DestinationKind {
     }
 }
 
+/// What a destination is called in every message, report and log line:
+/// its canonical S3 target when the stored one parses as one, "S3
+/// destination #id" (or "destination #id", whatever its kind) when it may
+/// name S3 and does not parse (a legacy row: its text may carry keys), and
+/// its path or detached target otherwise. A stored target is never printed
+/// otherwise.
+#[must_use]
+pub fn label(kind: DestinationKind, id: i64, target: &str) -> String {
+    if !DestinationKind::may_name_s3(target.as_bytes()) {
+        return target.to_string();
+    }
+    match s3::target::S3Target::parse(target) {
+        Ok(parsed) => parsed.to_string(),
+        Err(_) if kind == DestinationKind::S3 => format!("S3 destination #{id}"),
+        Err(_) => format!("destination #{id}"),
+    }
+}
+
 /// What a command that skips the detached destination `target` says: it
 /// has no store until `edit` points it at a place.
 #[must_use]
@@ -805,9 +823,9 @@ impl Store {
             DestinationKind::Filesystem => Ok(Some(Self::Local(LocalStore::at(target, namespace)))),
             DestinationKind::S3 => {
                 let parsed = s3::target::S3Target::parse(target)
-                    .map_err(|err| anyhow!("an S3 destination that is not valid: {err}"))?;
+                    .map_err(|err| anyhow!("its target is not a valid S3 target: {err}"))?;
                 let store = s3::S3Store::open(&parsed, namespace, &s3::open::config_file())
-                    .map_err(|err| anyhow!("{parsed}: {err}"))?;
+                    .map_err(|err| anyhow!("{err}"))?;
                 Ok(Some(Self::S3(store)))
             }
             DestinationKind::Detached => Ok(None),

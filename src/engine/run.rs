@@ -727,12 +727,12 @@ fn usable_targets(
         match Store::open(destination.kind, &destination.target, namespace) {
             Ok(Some(store)) => targets.push(Target {
                 id: destination.id,
-                name: destination.target.clone(),
+                name: destination.label(),
                 store: store.holding(lock.clone()),
                 ident: destination.ident,
                 seen: 0,
             }),
-            Ok(None) => warn!("{}", crate::storage::skipped(&destination.target)),
+            Ok(None) => warn!("{}", crate::storage::skipped(&destination.label())),
             Err(err) => unopened.push((destination.id, format!("{err:#}"))),
         }
     }
@@ -773,17 +773,17 @@ fn destination_reports(
                     }),
             };
             DestinationReport {
-                target: destination.target.clone(),
+                target: destination.label(),
                 stored: copies
                     .iter()
                     .filter(|(_, dest_id)| *dest_id == destination.id)
                     .count(),
                 held: seals
                     .iter()
-                    .any(|seal| seal.target == destination.target && seal.held_at.is_some()),
+                    .any(|seal| seal.dest_id == destination.id && seal.held_at.is_some()),
                 sealed: seals
                     .iter()
-                    .any(|seal| seal.target == destination.target && seal.sealed),
+                    .any(|seal| seal.dest_id == destination.id && seal.sealed),
                 outcome,
             }
         })
