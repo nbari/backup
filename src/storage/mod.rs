@@ -267,9 +267,9 @@ pub trait BlobStore: Send + Sync {
     /// Read the whole object under `key`, which is `len` bytes long, into
     /// `sink`: its bytes in their order, a part at a time, and nothing after
     /// them. This is how an object is read to compare it with what is known
-    /// of it, or to open it: one of another length is not read to find out
-    /// that it is not it, and what is read is the object from its first byte
-    /// to its end. Gives the sink back when all of the object is in it.
+    /// of it, or to open it: one of another length is not read further than
+    /// the blob would be to find out that it is not it, nor into the sink,
+    /// and what is read is the object from its first byte to its end. Gives the sink back when all of the object is in it.
     ///
     /// The sink may have taken the beginning of the object when this fails:
     /// what is in it counts only when this succeeds.

@@ -112,8 +112,10 @@ impl S3Store {
         }
     }
 
-    /// What is under `key` compared with `blob`, read whole. Only a read that
-    /// was read to its end (and, resumed, was checked) tells another object,
+    /// What is under `key` compared with `blob`, read whole. Only a read of
+    /// the same length read to its end (and, resumed, checked), or one of
+    /// another length whose body bears it out (read no further than the
+    /// blob and a chunk), tells another object,
     /// and only a listing that confirms a 404 tells nothing; a read that
     /// fails otherwise is that error.
     pub(super) async fn compare(&self, key: &ObjectKey, blob: &Spooled) -> Result<Compared> {

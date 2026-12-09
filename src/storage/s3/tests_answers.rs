@@ -117,8 +117,8 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
         );
     }
 
-    // Another length, described as a look describes it: another object,
-    // without its body being read.
+    // Another length, described as a look describes it and borne out by
+    // its body: another object.
     mock.hook(|_, _| None);
     mock.state().objects.insert(store.name(&key), bytes(3005));
     assert!(matches!(
@@ -724,6 +724,73 @@ async fn another_length_is_borne_out_by_the_body() -> Result<()> {
         }
     }
     mock.hook(|_, _| None);
+    Ok(())
+}
+
+/// A body cut on its way while another length is checked is a read error,
+/// tried again within the budget: the next answer, the blob, counts.
+#[tokio::test]
+async fn a_cut_while_checking_another_length_is_tried_again() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(3000);
+    let key = blob_key(&blob)?;
+    let digest = crate::utils::hash::BlobDigest::of(&blob);
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let once = cut.clone();
+    mock.hook(move |request, _| {
+        (is_get(request) && !once.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| {
+            Answer::Cut(
+                Reply::new(200)
+                    .header("ETag", "\"t\"")
+                    .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+                    .header("Content-Length", "3005")
+                    .body(bytes(3005)),
+                0,
+            )
+        })
+    });
+    let before = count(&mock.state().log, "GET");
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Blob(..)
+    ));
+    assert_eq!(count(&mock.state().log, "GET") - before, 2);
+    mock.hook(|_, _| None);
+    Ok(())
+}
+
+/// A look at the whole object answered with a range, or with an encoded
+/// body, gives the length of something else: it says nothing of the copy.
+#[tokio::test]
+async fn a_look_takes_no_range_and_no_encoding() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(3);
+    let key = blob_key(&blob)?;
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    for (name, value) in [
+        ("Content-Range", "bytes 0-1/3"),
+        ("Content-Encoding", "gzip"),
+    ] {
+        mock.hook(move |request, state| {
+            (request.method == "HEAD").then(|| {
+                let mut reply = state.answer(request);
+                for (header, length) in &mut reply.headers {
+                    if header.eq_ignore_ascii_case("content-length") {
+                        *length = "2".to_string();
+                    }
+                }
+                reply.header(name, value).into()
+            })
+        });
+        assert!(store.head(&key).await.is_err(), "{name}");
+    }
+    mock.hook(|_, _| None);
+    assert_eq!(store.head(&key).await?.map(|meta| meta.size), Some(3));
     Ok(())
 }
 

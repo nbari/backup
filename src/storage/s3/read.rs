@@ -311,12 +311,14 @@ impl S3Store {
                     "an answer of another length without the ETag and the date of the object",
                 )));
             }
-            return Err(if bears_out(&mut response, given, len).await {
-                Failure::Final(OtherLength { wanted: len }.into())
-            } else {
-                final_error(Kind::Protocol(
+            // A body cut on its way is a read error like any other: tried
+            // again within the budget, as nothing reached the sink.
+            return Err(match bears_out(&mut response, given, len).await {
+                Ok(true) => Failure::Final(OtherLength { wanted: len }.into()),
+                Ok(false) => final_error(Kind::Protocol(
                     "an answer of another length that its body does not bear out",
-                ))
+                )),
+                Err(err) => Failure::of(self, key, Kind::from(err)),
             });
         }
         if from > 0 {
@@ -357,24 +359,21 @@ impl S3Store {
 /// Whether the body of `response`, which says it is `given` bytes long,
 /// shows an object of another length than `len`: a shorter one read to its
 /// clean end with exactly `given` bytes, a longer one with more than `len`
-/// bytes delivered. What is read is let go; no more than `len + 1` bytes are.
-async fn bears_out(response: &mut Response, given: u64, len: u64) -> bool {
+/// bytes delivered. What is read is let go: the read stops at the chunk that
+/// passes `len`, so a little more than `len + 1` bytes may be taken, never
+/// more than the blob and one chunk. A transport error is returned as it is.
+async fn bears_out(response: &mut Response, given: u64, len: u64) -> reqwest::Result<bool> {
     let mut read = 0_u64;
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                read += chunk.len() as u64;
-                if read > given {
-                    return false;
-                }
-                if given > len && read > len {
-                    return true;
-                }
-            }
-            Ok(None) => return given < len && read == given,
-            Err(_) => return false,
+    while let Some(chunk) = response.chunk().await? {
+        read += chunk.len() as u64;
+        if read > given {
+            return Ok(false);
+        }
+        if given > len && read > len {
+            return Ok(true);
         }
     }
+    Ok(given < len && read == given)
 }
 
 /// Whether `response` describes a stored object as a look does: one
@@ -482,6 +481,19 @@ fn drain<W: Write>(
 /// What a HEAD has to say for its answer to count: the length, the `ETag`
 /// and the date of the object.
 fn meta(headers: &BTreeMap<String, String>) -> Result<ObjectMeta, &'static str> {
+    // A look asks for the whole object: a range, or an encoded body, gives
+    // the length of something else than the object as it is stored.
+    if headers.contains_key("content-range") {
+        return Err("a look at the whole object answered with a range");
+    }
+    let plain = headers.get("content-encoding").is_none_or(|codings| {
+        codings
+            .split(',')
+            .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+    });
+    if !plain {
+        return Err("a look answered with an encoded body");
+    }
     let size = headers.get("content-length").and_then(|len| number(len));
     let tagged = headers.get("etag").is_some_and(|tag| super::is_etag(tag));
     let dated = headers
