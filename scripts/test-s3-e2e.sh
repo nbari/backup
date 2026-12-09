@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# A backup at an S3-compatible service, end to end through the binary: `new`
+# with a disk and a bucket, `run`, `verify --deep`, `restore`, then, with the
+# configuration directory gone, `recover` from the bucket alone, `restore`
+# again and a `run` that publishes there again.
+#
+# It needs a service and a bucket of its own (RustFS in development, never a
+# bucket that holds anything else):
+#
+#   BACKUP_TEST_S3_ENDPOINT=http://127.0.0.1:19000 BACKUP_TEST_S3_KEY=… \
+#   BACKUP_TEST_S3_SECRET=… BACKUP_TEST_S3_BUCKET=backup-test \
+#   bash scripts/test-s3-e2e.sh
+#
+# Without those variables it says so and succeeds. The mnemonic is typed into
+# `restore` and `recover` through a terminal that `script` (util-linux) makes.
+# What it stores stays in the bucket, under a prefix of its own.
+set -euo pipefail
+
+for name in ENDPOINT KEY SECRET BUCKET; do
+  var="BACKUP_TEST_S3_$name"
+  if [[ -z "${!var:-}" ]]; then
+    echo "test-s3-e2e: $var is not set, skipped"
+    exit 0
+  fi
+done
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cargo build --locked -q --manifest-path "$repo/Cargo.toml"
+bin="$repo/target/debug/backup"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+export S3M_HOME="$work/s3m"
+mkdir -p "$S3M_HOME"
+cat >"$S3M_HOME/config.yml" <<EOF
+hosts:
+  e2e:
+    endpoint: $BACKUP_TEST_S3_ENDPOINT
+    region: us-east-1
+    access_key: $BACKUP_TEST_S3_KEY
+    secret_key: $BACKUP_TEST_S3_SECRET
+EOF
+chmod 600 "$S3M_HOME/config.yml"
+
+prefix="e2e-$(date +%s)-$RANDOM"
+target="s3://e2e/$BACKUP_TEST_S3_BUCKET/$prefix"
+src="$work/src"
+mkdir -p "$src/dir" "$work/disk"
+printf 'the first file\n' >"$src/a.txt"
+printf 'a name with a space\n' >"$src/dir/b c.txt"
+# Larger than a part: sent in parts.
+head -c $((20 * 1024 * 1024)) /dev/urandom >"$src/dir/large.bin"
+
+fail() {
+  echo "test-s3-e2e: $*" >&2
+  exit 1
+}
+
+# The command line `$@`, with the mnemonic typed on its terminal.
+typed() {
+  local line
+  printf -v line '%q ' "$@"
+  printf '%s\n' "$phrase" | script -qec "$line" /dev/null
+}
+
+cfg="$work/cfg"
+mkdir -p "$cfg"
+phrase="$("$bin" -c "$cfg" new e2e -d "$src" -t "$work/disk" -t "$target" |
+  sed -n 's/^\[ \(.*\) \]$/\1/p')"
+[[ "$(wc -w <<<"$phrase")" -eq 12 ]] || fail "new printed no recovery phrase"
+
+"$bin" -c "$cfg" -q run e2e
+"$bin" -c "$cfg" verify e2e --deep >/dev/null
+
+typed "$bin" -c "$cfg" -q restore e2e --into "$work/out" >/dev/null
+diff -r "$src" "$work/out$src" || fail "the restored files differ"
+
+# The host is lost: the bucket and the phrase are all there is.
+rm -rf "$cfg" "$work/disk"
+cfg="$work/recovered"
+mkdir -p "$cfg"
+typed "$bin" -c "$cfg" recover e2e --from "$target/" >"$work/recover.log"
+grep -q "Recovered \"e2e\" from $target:" "$work/recover.log" ||
+  fail "recover said: $(cat "$work/recover.log")"
+
+typed "$bin" -c "$cfg" -q restore e2e --into "$work/again" >/dev/null
+diff -r "$src" "$work/again$src" || fail "the files restored after recover differ"
+
+# The disk is gone: the run fails there, and publishes at the bucket again,
+# which holds the new version alone; `verify --deep` finds nothing wrong there.
+if "$bin" -c "$cfg" run e2e >"$work/run.log" 2>&1; then
+  fail "a run with a destination gone succeeded"
+fi
+grep -q "^  $target: .*version 2 can be recovered from here alone" "$work/run.log" ||
+  fail "the run said: $(cat "$work/run.log")"
+"$bin" -c "$cfg" verify e2e --deep >"$work/verify.log" 2>&1 || true
+if grep -q "$target" "$work/verify.log"; then
+  fail "verify said: $(cat "$work/verify.log")"
+fi
+grep -q "across 2 destination(s)" "$work/verify.log" ||
+  fail "verify said: $(cat "$work/verify.log")"
+
+echo "test-s3-e2e: ok ($target)"
