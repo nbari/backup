@@ -112,30 +112,29 @@ impl Kind {
     #[must_use]
     ///
     /// A redirect is one whatever its code: it is never followed or retried.
-    /// Otherwise a code that is told goes first, so an error in a `200` (a
-    /// completion) is what its code says, and a refusal of the keys is one
-    /// whatever its status; then the status.
+    /// A refusal (401, 403, or a code that refuses the keys) is one whatever
+    /// else it says. A code that tells a state of the object counts only with
+    /// the status it is documented with, or in a `200` (an error in a
+    /// completion); then the status.
     pub fn of_status(status: u16, code: Option<&str>) -> Self {
         let code = code.and_then(|code| CODES.into_iter().find(|kept| *kept == code));
         if (300..=399).contains(&status) {
             return Self::Redirect(status);
         }
         match (status, code) {
-            (_, Some("NoSuchBucket")) => Self::NoSuchBucket,
-            (_, Some("NoSuchUpload")) => Self::NoSuchUpload,
-            (_, Some("PreconditionFailed")) => Self::Precondition,
-            (_, Some("ConditionalRequestConflict")) => Self::Conflict,
-            (_, Some("AccessDenied" | "SignatureDoesNotMatch" | "InvalidAccessKeyId")) => {
+            (401 | 403, _)
+            | (_, Some("AccessDenied" | "SignatureDoesNotMatch" | "InvalidAccessKeyId")) => {
                 Self::AccessDenied
             }
-            (_, Some("SlowDown" | "TooManyRequests")) => Self::Throttled,
+            (200 | 404, Some("NoSuchBucket")) => Self::NoSuchBucket,
+            (200 | 404, Some("NoSuchUpload")) => Self::NoSuchUpload,
+            (404, _) => Self::NotFound,
+            (412, _) | (200, Some("PreconditionFailed")) => Self::Precondition,
+            (200 | 409, Some("ConditionalRequestConflict")) => Self::Conflict,
+            (429, _) | (_, Some("SlowDown" | "TooManyRequests")) => Self::Throttled,
             (_, Some("RequestTimeout")) => Self::Timeout,
             (_, Some("InternalError")) => Self::Server(500),
             (_, Some("ServiceUnavailable")) => Self::Server(503),
-            (404, _) | (_, Some("NoSuchKey")) => Self::NotFound,
-            (401 | 403, _) => Self::AccessDenied,
-            (412, _) => Self::Precondition,
-            (429, _) => Self::Throttled,
             (500..=599, _) => Self::Server(status),
             _ => Self::Status(status, code),
         }
@@ -252,6 +251,18 @@ mod tests {
             (307, "SlowDown", Kind::Redirect(307)),
             (400, "InvalidArgument", Kind::Status(400, None)),
             (500, "SignatureDoesNotMatch", Kind::AccessDenied),
+            // A refusal is one whatever its code says.
+            (403, "PreconditionFailed", Kind::AccessDenied),
+            (403, "NoSuchKey", Kind::AccessDenied),
+            (401, "NoSuchUpload", Kind::AccessDenied),
+            // A state of the object only with its own status.
+            (400, "NoSuchUpload", Kind::Status(400, Some("NoSuchUpload"))),
+            (
+                400,
+                "PreconditionFailed",
+                Kind::Status(400, Some("PreconditionFailed")),
+            ),
+            (500, "ConditionalRequestConflict", Kind::Server(500)),
             // An error in a 200 is what its code says.
             (200, "PreconditionFailed", Kind::Precondition),
             (200, "NoSuchUpload", Kind::NoSuchUpload),

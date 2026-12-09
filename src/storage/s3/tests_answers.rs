@@ -209,7 +209,7 @@ async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(100);
     let key = blob_key(&blob)?;
-    for tag in ["\"\"", "W/\"\"", "\" \"", " "] {
+    for tag in ["\"\"", "W/\"\"", "\" \"", " ", "\"", "\"abc", "a\"b"] {
         mock.hook(move |request, _| {
             (request.method == "PUT").then(|| Reply::new(200).header("ETag", tag).into())
         });
@@ -223,6 +223,116 @@ async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
         assert!(store.put(&ObjectKey::Marker, b"m").await.is_err(), "{tag}");
     }
     assert!(mock.state().objects.is_empty());
+
+    // Nor does it describe an object to a look.
+    mock.hook(|_, _| None);
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    mock.hook(|request, state| {
+        (request.method == "HEAD").then(|| {
+            let mut reply = state.answer(request);
+            for (name, value) in &mut reply.headers {
+                if name == "ETag" {
+                    *value = "\"".to_string();
+                }
+            }
+            reply.into()
+        })
+    });
+    assert!(store.head(&key).await.is_err());
+
+    // Nor completes an upload.
+    let (mock, store) = store_with(Policy {
+        part: 1000,
+        ..quick()
+    })
+    .await?;
+    let blob = bytes(2500);
+    let key = blob_key(&blob)?;
+    let name = store.name(&key);
+    mock.hook(move |request, _| {
+        is_completion(request).then(|| {
+            Reply::new(200)
+                .body(format!(
+                    "<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>{name}</Key>\
+                     <ETag>\"</ETag></CompleteMultipartUploadResult>"
+                ))
+                .into()
+        })
+    });
+    assert!(
+        store
+            .create_spooled(&key, &Spooled::of(blob))
+            .await
+            .is_err()
+    );
+    assert!(mock.state().objects.is_empty());
+    Ok(())
+}
+
+/// A refusal is one whatever code it carries: it is not taken for an object
+/// at the name, nor for one that is not there, and nothing more is asked.
+#[tokio::test]
+async fn a_refusal_is_one_whatever_its_code() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    let digest = crate::utils::hash::BlobDigest::of(&blob);
+    mock.hook(|request, _| {
+        (request.method == "PUT").then(|| Reply::error(403, "PreconditionFailed").into())
+    });
+    let before = mock.state().log.len();
+    let err = store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(Kind::AccessDenied));
+    let log = mock.state().log.split_off(before);
+    assert_eq!(log.len(), 1, "{log:?}");
+
+    mock.hook(|_, _| None);
+    mock.state().objects.clear();
+    mock.hook(|request, _| is_get(request).then(|| Reply::error(403, "NoSuchKey").into()));
+    let before = mock.state().log.len();
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Unread(_)
+    ));
+    let log = mock.state().log.split_off(before);
+    assert_eq!(log.len(), 1, "{log:?}");
+    Ok(())
+}
+
+/// A sink that fails by panicking is the sink's failure: the copy is not
+/// looked at to say what it is.
+#[tokio::test]
+async fn a_sink_that_panics_says_nothing_of_the_copy() -> Result<()> {
+    #[derive(Debug)]
+    struct Panics;
+    impl Write for Panics {
+        #[allow(clippy::panic)]
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("a sink that fails")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let (mock, store) = store().await?;
+    let blob = bytes(100);
+    let key = blob_key(&blob)?;
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    let before = mock.state().log.len();
+    let err = store.get_whole_into(&key, 100, Panics).await.unwrap_err();
+    assert!(
+        err.downcast_ref::<crate::storage::SinkFailed>().is_some(),
+        "{err:#}"
+    );
+    let log = mock.state().log.split_off(before);
+    assert_eq!(count(&log, "HEAD"), 0, "{log:?}");
     Ok(())
 }
 
@@ -442,24 +552,39 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
     let log = mock.state().log.split_off(before);
     assert_eq!(count(&log, "GET ?"), 3, "{log:?}");
 
-    mock.state().uploads.insert(
-        "u9".to_string(),
-        Upload {
-            key: store.name(&ObjectKey::Marker),
-            ..Default::default()
-        },
-    );
-    mock.hook(|request, state| {
-        (request.query.contains_key("uploads") && request.method == "GET").then(|| {
-            let mut reply = state.answer(request);
-            reply.body = String::from_utf8_lossy(&reply.body)
-                .replace("<Prefix>backups/", "<Prefix>elsewhere/")
-                .into_bytes();
-            reply.into()
-        })
-    });
-    assert!(store.sweep_exclusive(Duration::ZERO).await.is_err());
-    assert_eq!(mock.state().uploads.len(), 1);
+    // A page that answers another prefix, another page size, or goes on
+    // from past its last upload: nothing on it is aborted.
+    for (from, to) in [
+        ("<Prefix>backups/", "<Prefix>elsewhere/"),
+        ("<MaxUploads>2<", "<MaxUploads>1<"),
+        ("<NextKeyMarker>", "<NextKeyMarker>~"),
+    ] {
+        {
+            let mut state = mock.state();
+            state.uploads.clear();
+            for number in 7..=9_u64 {
+                let key = ObjectKey::Head(crate::storage::Generation::new(number)?);
+                state.uploads.insert(
+                    format!("u{number}"),
+                    Upload {
+                        key: store.name(&key),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        mock.hook(move |request, state| {
+            (request.query.contains_key("uploads") && request.method == "GET").then(|| {
+                let mut reply = state.answer(request);
+                reply.body = String::from_utf8_lossy(&reply.body)
+                    .replace(from, to)
+                    .into_bytes();
+                reply.into()
+            })
+        });
+        assert!(store.sweep_exclusive(Duration::ZERO).await.is_err(), "{to}");
+        assert_eq!(mock.state().uploads.len(), 3, "{to}");
+    }
     Ok(())
 }
 

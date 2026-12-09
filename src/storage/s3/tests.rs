@@ -16,7 +16,7 @@ use super::{
 use crate::{
     storage::{
         AlreadyThere, BlobId, BlobStore, Namespace, NotItsEncoding, Numbered, ObjectKey,
-        OtherLength, Undecided, contract, spool::Scratch, spool::Spooled,
+        OtherLength, contract, spool::Scratch, spool::Spooled,
     },
     utils::hash::BlobDigest,
 };
@@ -56,14 +56,11 @@ pub(super) fn blob_key(bytes: &[u8]) -> Result<ObjectKey> {
     ))
 }
 
-/// The kind of a store's error, also inside an [`Undecided`] read.
+/// The kind of a store's error, also inside an [`Undecided`] read (its
+/// source).
 pub(super) fn kind(err: &anyhow::Error) -> Option<Kind> {
     err.chain()
         .find_map(|cause| cause.downcast_ref::<S3Error>())
-        .or_else(|| {
-            err.downcast_ref::<Undecided>()
-                .and_then(|undecided| undecided.0.downcast_ref::<S3Error>())
-        })
         .map(|err| err.kind)
 }
 
@@ -513,6 +510,7 @@ async fn a_real_server_keeps_the_contract() -> Result<()> {
 async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
     let Some(store) = real(Policy {
         part: 5 << 20,
+        page: 2,
         ..Policy::default()
     })?
     else {
@@ -544,14 +542,25 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
         .unwrap_err();
     assert!(err.downcast_ref::<NotItsEncoding>().is_some());
 
-    let name = store.name(&key);
-    // The provider's own error is not shown: only its kind.
-    let stopped = s3m_core::s3::actions::CreateMultipartUpload::new(&name, None, None, None, None)
-        .request(store.s3())
-        .await
-        .map_err(|err| anyhow::anyhow!("could not start an upload: {}", Kind::of(&err)))?;
-    assert_ne!(stopped.upload_id.len(), 0);
-    assert!(store.sweep_exclusive(Duration::ZERO).await? >= 1);
+    // Stopped uploads, more than a page of them, two under one name: the
+    // sweep goes through the pages and aborts each.
+    let names = [
+        store.name(&key),
+        store.name(&key),
+        store.name(&ObjectKey::Marker),
+        store.name(&ObjectKey::Head(crate::storage::Generation::new(1)?)),
+        store.name(&ObjectKey::Catalog(crate::storage::Generation::new(1)?)),
+    ];
+    for name in &names {
+        // The provider's own error is not shown: only its kind.
+        let stopped =
+            s3m_core::s3::actions::CreateMultipartUpload::new(name, None, None, None, None)
+                .request(store.s3())
+                .await
+                .map_err(|err| anyhow::anyhow!("could not start an upload: {}", Kind::of(&err)))?;
+        assert_ne!(stopped.upload_id.len(), 0);
+    }
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, names.len());
     assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 0);
     store.delete(&key).await?;
     assert_eq!(store.head(&key).await?, None);

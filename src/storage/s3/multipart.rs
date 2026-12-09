@@ -65,7 +65,7 @@ impl S3Store {
                 Completed::Done => return Ok(()),
                 Completed::Again if fresh < FRESH && completing < self.inner.policy.tries => {
                     fresh += 1;
-                    tokio::time::sleep(self.pause(fresh)).await;
+                    tokio::time::sleep(self.pause(completing)).await;
                 }
                 Completed::Again => {
                     return Err(self

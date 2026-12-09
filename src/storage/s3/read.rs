@@ -181,9 +181,11 @@ impl S3Store {
         });
         let streamed = self.stream(key, len, blob.is_some(), &queue).await;
         drop(queue);
-        let drained = worker
-            .await
-            .map_err(|err| anyhow!("a read stopped: {err}"))?;
+        let drained = worker.await.map_err(|err| {
+            SinkFailed(io::Error::other(format!(
+                "the sink of a read stopped: {err}"
+            )))
+        })?;
         let (sink, digest, resumed) = match (streamed, drained) {
             (_, Err(err)) => return Err(SinkFailed(err).into()),
             (Err(err), Ok(_)) => return Err(err),
@@ -285,11 +287,17 @@ impl S3Store {
             .content_length()
             .ok_or_else(|| final_error(Kind::Protocol("an answer without its length")))?;
         let rest = len - from;
+        // Another length is told by what a look would be told by (the
+        // length, the ETag and the date of the object), and the body is not
+        // read for it: it may be as long as an object can be.
         if from == 0 && given != len {
-            return match discard(&mut response, given).await {
-                Ok(()) => Err(Failure::Final(OtherLength { wanted: len }.into())),
-                Err(kind) => Err(Failure::of(self, key, kind)),
-            };
+            return Err(if described(&response) {
+                Failure::Final(OtherLength { wanted: len }.into())
+            } else {
+                final_error(Kind::Protocol(
+                    "an answer of another length without the ETag and the date of the object",
+                ))
+            });
         }
         if from > 0 {
             let wanted = format!("bytes {from}-{}/{len}", len - 1);
@@ -326,18 +334,18 @@ impl S3Store {
     }
 }
 
-/// Read the body of `response`, `len` bytes long, and drop it: whether it
-/// was all there.
-async fn discard(response: &mut Response, len: u64) -> Result<(), Kind> {
-    let mut read = 0_u64;
-    while let Some(chunk) = response.chunk().await? {
-        read += chunk.len() as u64;
-    }
-    if read == len {
-        Ok(())
-    } else {
-        Err(Kind::Protocol("an answer that is not as long as it says"))
-    }
+/// Whether `response` describes a stored object as a look does: one
+/// `ETag` that says something, and one `Last-Modified` that is not blank.
+fn described(response: &Response) -> bool {
+    let one = |name| {
+        let mut all = response.headers().get_all(name).iter();
+        match (all.next(), all.next()) {
+            (Some(one), None) => one.to_str().ok(),
+            _ => None,
+        }
+    };
+    one(header::ETAG).is_some_and(super::is_etag)
+        && one(header::LAST_MODIFIED).is_some_and(|date| !date.trim().is_empty())
 }
 
 /// `err`, as the error of a read that says nothing about the object.

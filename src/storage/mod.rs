@@ -462,11 +462,15 @@ pub struct Undecided(pub anyhow::Error);
 
 impl fmt::Display for Undecided {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:#}", self.0)
+        f.write_str("a read that says nothing of the object")
     }
 }
 
-impl std::error::Error for Undecided {}
+impl std::error::Error for Undecided {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 /// The error of [`BlobStore::create_spooled`] when an object with other bytes is
 /// under the key: it is left as it is.

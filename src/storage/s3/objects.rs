@@ -163,9 +163,10 @@ impl BlobStore for S3Store {
 }
 
 /// Whether `page` answers `request`, a listing of the uploads of `bucket`
-/// with pages of `page_size`: the bucket, the prefix and the markers it was
-/// asked for, the uploads under the prefix, and when it is cut short markers
-/// to go on from that were not given before (in `seen`). Gives them.
+/// with pages of `page_size`: the bucket, the prefix, the page size and the
+/// markers it was asked for, the uploads under the prefix, and when it is
+/// cut short the last upload it gave as the markers to go on from, not
+/// given before (in `seen`). Gives them.
 fn uploads_page(
     request: &ListMultipartUploads,
     page: &ListMultipartUploadsResult,
@@ -185,7 +186,11 @@ fn uploads_page(
         return Err("a listing of uploads that answers another request");
     }
     let uploads = page.upload.as_deref().unwrap_or_default();
-    if uploads.len() > usize::try_from(page_size).unwrap_or(usize::MAX)
+    let page_size = usize::try_from(page_size).unwrap_or(usize::MAX);
+    if page.max_uploads != page_size {
+        return Err("a listing of uploads with another page size");
+    }
+    if uploads.len() > page_size
         || page
             .common_prefixes
             .as_ref()
@@ -202,10 +207,16 @@ fn uploads_page(
     if !page.is_truncated {
         return Ok(None);
     }
+    // A page cut short goes on from the last upload it gave, and from
+    // nowhere it went on from before: nothing is skipped, nothing repeats.
+    let last = uploads
+        .last()
+        .map(|upload| (upload.key.as_str(), upload.upload_id.as_str()));
     match (&page.next_key_marker, &page.next_upload_id_marker) {
         (Some(key), Some(id))
             if !key.trim().is_empty()
                 && !id.trim().is_empty()
+                && last == Some((key.as_str(), id.as_str()))
                 && seen.insert((key.clone(), id.clone())) =>
         {
             Ok(Some((key.clone(), id.clone())))

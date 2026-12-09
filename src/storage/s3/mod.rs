@@ -45,11 +45,19 @@ use std::{any::Any, fmt, future::Future, sync::Arc, time::Duration};
 pub(super) fn is_etag(etag: &str) -> bool {
     let tag = etag.trim();
     let tag = tag.strip_prefix("W/").unwrap_or(tag);
-    let inner = tag
-        .strip_prefix('"')
-        .and_then(|tag| tag.strip_suffix('"'))
-        .unwrap_or(tag);
-    !inner.trim().is_empty()
+    // Quoted, as HTTP has it; bare, as some providers give it. Either way
+    // visible ASCII with no quote inside, and something there.
+    let inner = match tag.strip_prefix('"') {
+        Some(rest) => match rest.strip_suffix('"') {
+            Some(inner) => inner,
+            None => return false,
+        },
+        None => tag,
+    };
+    !inner.is_empty()
+        && inner
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"')
 }
 
 /// The parts of one upload that are sent at once.
