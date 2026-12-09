@@ -12,7 +12,8 @@ with shared modules exported from `src/lib.rs`.
 - `src/db`: SQLite metadata catalog and schema logic.
 - `src/storage`: the storage backend trait, typed object keys, the namespace
   of a backup at a destination, the spool that keeps a sealed blob while it is
-  on its way, and the filesystem backend (S3 is not wired yet).
+  on its way, the filesystem backend, and the S3 backend (`storage::s3`, on
+  s3m-core).
 - `src/utils`: crypto, the blob format (`sealing`), catalog tags (`tag`),
   hashing, formatting, and small helpers.
 
@@ -75,7 +76,7 @@ reverted content, deduplication, and ignore-rule behavior.
 SQLite metadata correctness is the priority. The project scans files, hashes
 content, tracks versions, stores each content as an encrypted blob at the
 filesystem destinations, verifies and repairs those copies, and restores the
-files of a version. File attributes, chunking, S3 and pruning are not there yet.
+files of a version. File attributes, chunking and pruning are not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a
@@ -162,6 +163,23 @@ the destination marker are written only with `create_spooled`, which never
 replaces an object (`AlreadyThere`), and their bytes are made and checked only
 in `engine::published` (each tagged with the catalog key, the tag checked
 first).
+
+An S3 destination (`storage::s3`, on s3m-core) is a target
+`s3://host/bucket/prefix`, kept in its canonical spelling, whose host is
+looked up in s3m's `config.yml` (`open::config_file`; in tests the loopback
+bucket `mock::shared`). It is enrolled like a disk, after
+`prove_create_only` (the provider refuses a second create, by PUT and by
+completion; the probe is `<root>.tmp/probe-<hex>`, swept at admission with
+the uploads of stopped writes), and checked against the destinations on
+record by its `Place` (the origin and the whole path its client sends to).
+A stored target is never printed: messages name a destination by
+`storage::label` (an S3 target by its canonical spelling, anything that may
+name S3 by its number), and `start` refuses a value that may name S3 where
+a path is taken. A destination on record that may name S3 and is not
+enrolled holds no records (`holds_records`). `recover` binds to an S3
+destination by its canonical target (`Binding::Remote`), probes the other S3
+rows by their markers, and detaches a row as `detached-s3:<id>`; a detached
+row is taken back only at a place of the kind it was.
 
 No workflow holds a file or a blob whole: memory does not grow with the size
 of a file, and `verify` goes through the catalog a page at a time

@@ -8,10 +8,6 @@
 //! a listing confirms it. What leaves this module as an error is an
 //! [`S3Error`], which shows nothing of an answer.
 
-// The engine does not open an S3 store yet (#34): until it does, what only
-// the engine will call is not used.
-#![allow(dead_code)]
-
 mod body;
 pub mod error;
 mod list;

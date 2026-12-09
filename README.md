@@ -6,8 +6,8 @@ backup system.
 The implementation covers the metadata engine, key management, and the local
 write path: scanning files, computing keyed content identifiers, detecting
 changes, tracking versions, and **compressing, encrypting, and writing
-content-addressed blobs** to one or more filesystem destinations, and restoring
-the files of a version from them. Remote (S3) backends are not implemented yet.
+content-addressed blobs** to one or more destinations (local directories and
+S3-compatible buckets), and restoring the files of a version from them.
 
 ## Current status
 
@@ -24,12 +24,14 @@ Implemented:
 - store version history in SQLite
 - keep enough metadata to query historical snapshots
 - compress (zstd) + encrypt (ChaCha20-Poly1305) each new file's content and write
-  the blob to every configured filesystem destination, deduplicated by content id
+  the blob to every configured destination, deduplicated by content id
   (one blob per file content, sealed as the file is read: a file of any size
   takes the same memory)
 - record which destination holds which blob: a destination that is added later,
   or that failed during a run, is brought up to date by the next run, and each
   version says which destinations it can be restored from
+- S3-compatible destinations (`s3://host/bucket/prefix`), reached through a host
+  of [s3m](https://github.com/s3m/s3m)'s configuration
 - verify stored blobs against the catalog and repair missing copies
   (copy from a healthy destination, or re-seal from the source file)
 - lock a backup while a command changes it (`run`, `verify --repair`, `edit`,
@@ -41,8 +43,6 @@ Not implemented yet:
 
 - file attributes: modes, owners, times, links, empty directories and special
   files are neither recorded nor restored (a restore gives the content)
-- S3 or other remote storage backends (filesystem destinations work; S3 via `s3m`
-  is planned)
 - chunking / pack files (a file's content is one blob: a large file that
   changes is stored again in full)
 
@@ -96,8 +96,8 @@ backup run mybackup
 `run` scans the configured paths and, for each new file content, **compresses
 (zstd), encrypts (ChaCha20-Poly1305), and writes a blob** to every configured
 destination, keyed by its content id (so identical content is stored once). With
-no destination set it records metadata only. Current limits: one blob per
-file content, filesystem destinations only (S3 via `s3m` is planned).
+no destination set it records metadata only. Current limit: one blob per
+file content.
 
 A file is sealed as it is read, 64 KiB at a time, so the memory a run takes
 does not grow with the size of the files. The sealed blob of a file is kept
@@ -216,6 +216,46 @@ after its public key (`b` and 32 hex digits), so several backups can share one
 destination, and a machine that has only the recovery phrase finds its backup
 there.
 
+### S3 destinations
+
+A destination can be a bucket of an S3-compatible service, with a prefix or
+without:
+
+```bash
+backup new mybackup -d /home/user1 -t /mnt/disk-a -t s3://aws/my-bucket/backups
+backup edit mybackup --to s3://rustfs/backups
+```
+
+`aws` and `rustfs` are hosts of s3m's configuration (`config.yml` in
+`$S3M_HOME`, otherwise `~/.config/s3m`): the endpoint or region, and the access
+key and secret key (or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`). Keys
+are never part of a target. An endpoint is reached over `https`; `http` is
+taken only for a loopback address. A target is kept in one spelling (no
+trailing `/`), and its prefix has only letters, digits, `.`, `_`, `-` and `/`.
+
+When an S3 destination is added, `new` and `edit` first check that the service
+refuses to create an object where one is (`If-None-Match: *`, for a PUT and
+for the completion of an upload in parts): every write that must not replace
+what is there rests on it, and a service that ignores it is refused. They
+then write the marker, as at a disk. A destination that is in another of the
+backup, or has one in it (the same bucket of the same endpoint, whatever the
+hosts are called, with one prefix inside the other), is refused, and so is
+one inside the objects of the backup.
+
+A destination is never printed with what was typed for it: messages, `show`
+and the reports of a run name an S3 destination by its target as it is kept
+(`s3://aws/my-bucket/backups`). A value that may name an S3 target (it has
+`://` or `s3:` in it) is refused where a command takes a local path, and is
+not shown. A destination kept by an earlier release in a form that cannot be
+shown is named by its number (`S3 destination #3`), and is removed by it:
+`backup edit mybackup --rm-id 3`. A disk kept at a path that looks like an S3
+target is not used: mount or link it at another path and move it there with
+its records, `backup edit mybackup --rm-id 3 --to /mnt/disk-a` (the marker on
+the disk says it is that destination).
+
+A catalog with an S3 destination is in a format that releases without S3
+cannot open; one without stays in the format they open.
+
 ### Recovering a backup
 
 When the catalog is lost with the host or the configuration directory, one
@@ -224,6 +264,7 @@ destination and the recovery phrase are enough to get the backup back:
 ```bash
 backup recover mybackup --from /mnt/disk-a
 backup recover mybackup --from /mnt/disk-a --generation 4   # an older publication
+backup recover mybackup --from s3://aws/my-bucket/backups   # needs the host in s3m's config
 ```
 
 `recover` asks for the recovery mnemonic on the terminal, reads the catalog
@@ -250,7 +291,13 @@ spelling or through a link, is **detached** (`detached:<id>`): it keeps its
 records and is skipped. Adding its disk where it is now, `backup edit
 mybackup --to <path>`, makes it that destination again (its marker says which
 one it is), with its records; `--rm-to detached:<id>` forgets it. (A directory
-whose name looks like that is given as a path: `./detached:<id>`.)
+whose name looks like that is given as a path: `./detached:<id>`.) An S3
+destination recovered from is where its target is now. Every other S3
+destination on record is looked at: one whose marker is the recovered one's
+(another host name for the same place) is detached as `detached-s3:<id>`, one
+that is the same place and was never enrolled is removed, and one that cannot
+be looked at is reported and kept. A detached destination is taken back only
+at a place of its own kind: a disk at a path, an S3 destination at a target.
 
 A backup recovered from an older publication (`--generation`) restores what
 that publication has; runs and repairs leave the destination it came from
@@ -819,7 +866,7 @@ The goal is to support:
 - complete version history
 - deleted-file tracking
 - point-in-time restore
-- future storage backends such as S3, MinIO, B2, and local filesystem storage
+- storage backends: local filesystems and S3-compatible services today
 
 SQLite is currently the authoritative metadata store. Storage backends should be
 blob repositories only; metadata should remain the source of truth.
