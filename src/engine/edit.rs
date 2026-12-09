@@ -173,12 +173,9 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             ask_phrase,
             &catalog,
             &added,
-            &original,
             &destinations,
         )?;
-        catalog.set_directories(&directories)?;
-        catalog.set_files(&files)?;
-        let reattached = catalog.set_destinations(&destinations, &idents)?;
+        let reattached = catalog.set_definition(&directories, &files, &destinations, &idents)?;
         destinations.retain(|target| !reattached.iter().any(|(detached, _)| detached == target));
     }
 
@@ -191,8 +188,9 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
 }
 
 /// Make and enroll the local and S3 destinations among `added` (see
-/// [`destination::enroll`]), which go with `original` into `destinations`:
-/// their identities.
+/// [`destination::enroll`]), which go with those on record into
+/// `destinations`: their identities. One that is in the way of a destination
+/// on record (of the kind on record) is refused.
 ///
 /// Only a destination that is added is enrolled, with the catalog key;
 /// for anything else no secret is needed. The key is had before anything is
@@ -202,7 +200,6 @@ fn enroll_added(
     ask_phrase: Option<AskPhrase>,
     catalog: &SqliteCatalog,
     added: &[&String],
-    original: &[String],
     destinations: &[String],
 ) -> Result<Idents> {
     let enrolled = |target: &&String| {
@@ -223,9 +220,22 @@ fn enroll_added(
     })?;
     let namespace = Namespace::of(&catalog.public_key()?);
     // Nothing is sent to open them: before a directory is made.
-    let remote = open_s3_destinations(added.iter().copied(), original, &namespace)?;
+    // The destinations on record, by the kind on record. An S3 destination
+    // that is given up is in nobody's way (one whose host is gone is given
+    // up so); a disk is, even given up (a disk that is not mounted leaves
+    // its mount point), unless its path cannot be used: it can only move,
+    // with its records, to where its marker is.
+    let on_record = catalog.destinations()?;
+    let stays = |kept: &&crate::db::sqlite::Destination| destinations.contains(&kept.target);
+    let remote: Vec<_> = on_record.iter().filter(stays).cloned().collect();
+    let local: Vec<_> = on_record
+        .iter()
+        .filter(|kept| stays(kept) || !DestinationKind::may_name_s3(kept.target.as_bytes()))
+        .cloned()
+        .collect();
+    let remote = open_s3_destinations(added.iter().copied(), &remote, &namespace)?;
     let mut made =
-        make_destination_directories(config_dir, added.iter().copied(), original, &namespace)?;
+        make_destination_directories(config_dir, added.iter().copied(), &local, &namespace)?;
     made.extend(remote);
     // A detached destination is not at a disk: the disk with its marker is
     // it, at its disk again (see `SqliteCatalog::set_destinations`).
@@ -237,7 +247,12 @@ fn enroll_added(
         // By their labels: they are only named, in an error.
         .filter_map(|kept| kept.ident.map(|ident| (kept.label(), ident)))
         .collect();
-    destination::enroll(made, &keys.catalog_key, &active)
+    destination::enroll(
+        made,
+        &keys.catalog_key,
+        &active,
+        destination::OnFailure::Keep,
+    )
 }
 
 /// The destinations of `catalog` by their labels: a stored target is never
@@ -250,27 +265,36 @@ fn labels(catalog: &SqliteCatalog) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The stored targets the removals of destinations name: an S3 target that
-/// parses by its canonical spelling, anything else exactly (a stored target
-/// that does not parse can still be removed), and a number by the target on
-/// record with it. A number that names none is among `unmatched`.
+/// The stored targets the removals of destinations name: a target on
+/// record exactly as it is spelled there (an earlier release kept S3
+/// targets as they were given), else an S3 target that parses by its
+/// canonical spelling, else the value as it is (a stored target that does
+/// not parse can still be removed); and a number by the target on record
+/// with it. A number that names none is among `unmatched`.
 fn destination_removals(
     catalog: &SqliteCatalog,
     given: Vec<String>,
     ids: &[i64],
     unmatched: &mut Vec<String>,
 ) -> Result<Vec<String>> {
+    let on_record = catalog.destinations()?;
     let mut removals: Vec<String> = given
         .into_iter()
-        .map(|value| canonical_or_exact(&value).unwrap_or(value))
-        .collect();
-    if !ids.is_empty() {
-        let on_record = catalog.destinations()?;
-        for id in ids {
-            match on_record.iter().find(|destination| destination.id == *id) {
-                Some(destination) => removals.push(destination.target.clone()),
-                None => unmatched.push(format!("destination #{id}")),
+        .map(|value| {
+            if on_record
+                .iter()
+                .any(|destination| destination.target == value)
+            {
+                value
+            } else {
+                canonical_or_exact(&value).unwrap_or(value)
             }
+        })
+        .collect();
+    for id in ids {
+        match on_record.iter().find(|destination| destination.id == *id) {
+            Some(destination) => removals.push(destination.target.clone()),
+            None => unmatched.push(format!("destination #{id}")),
         }
     }
     Ok(removals)
@@ -870,6 +894,103 @@ mod tests {
             vec!["s3://mock/bucket/prefix".to_string()]
         );
 
+        Ok(())
+    }
+
+    /// A disk on record at a path that cannot be used (an earlier release
+    /// took it; it may name S3) moves, with its records, to a path added in
+    /// the same edit where its marker is.
+    #[test]
+    fn a_disk_moves_with_its_records_to_where_its_marker_is() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let disk = temp_dir.path().join("disk");
+        let disk_target = disk.to_string_lossy().into_owned();
+        // A second one after it: a row made again would not have its id.
+        let other = temp_dir.path().join("other").to_string_lossy().into_owned();
+        create(CreateBackupRequest {
+            name: "demo".to_string(),
+            config_dir: temp_dir.path().to_path_buf(),
+            directories: vec![PathBuf::from("/data")],
+            files: Vec::new(),
+            destinations: vec![disk_target.clone(), other.clone()],
+        })?;
+        let legacy = temp_dir.path().join("S3:CANARY");
+        std::os::unix::fs::symlink(&disk, &legacy)?;
+        let db = temp_dir.path().join("demo.db");
+        rusqlite::Connection::open(&db)?.execute(
+            "UPDATE Destinations SET target = ?1 WHERE target = ?2",
+            [legacy.to_string_lossy().as_ref(), disk_target.as_str()],
+        )?;
+        let before = SqliteCatalog::open_to_read(&db)?.destinations()?;
+        let [was, _] = before.as_slice() else {
+            return Err(anyhow!("{before:?}"));
+        };
+
+        let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
+        req.remove_destination_ids = vec![was.id];
+        req.add_destinations = vec![disk_target.clone()];
+        let result = edit(req)?;
+        assert_eq!(result.destinations, vec![disk_target.clone(), other]);
+        let after = SqliteCatalog::open_to_read(&db)?.destinations()?;
+        let [now, _] = after.as_slice() else {
+            return Err(anyhow!("{after:?}"));
+        };
+        assert_eq!(
+            (now.id, now.ident, &now.target),
+            (was.id, was.ident, &disk_target)
+        );
+        Ok(())
+    }
+
+    /// A target on record in a spelling an earlier release kept is removed
+    /// by that spelling.
+    #[test]
+    fn a_target_is_removed_as_it_is_on_record() -> Result<()> {
+        let (temp_dir, name) = setup(&["/data/a"], &[])?;
+        let db = temp_dir.path().join(format!("{name}.db"));
+        let legacy = "s3://foo/bucket/".to_string();
+        crate::db::sqlite::SqliteCatalog::open(&db)?.set_destinations(
+            std::slice::from_ref(&legacy),
+            &crate::db::sqlite::Idents::new(),
+        )?;
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destinations = vec![legacy];
+        let result = edit(req)?;
+        assert_eq!(result.destinations, Vec::<String>::new());
+        assert_eq!(result.unmatched_removals, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// A disk on record at a path an earlier release took, which may name
+    /// S3, is not shown when a disk added is in its way; and the edit that is
+    /// refused leaves the sources as they were.
+    #[test]
+    fn a_refused_edit_changes_nothing_and_shows_no_stored_target() -> Result<()> {
+        let (temp_dir, name) = setup(&["/data/a"], &[])?;
+        let disk = temp_dir.path().join("disk");
+        std::fs::create_dir_all(&disk)?;
+        let legacy = temp_dir.path().join("S3:CANARY");
+        std::os::unix::fs::symlink(&disk, &legacy)?;
+        let legacy = legacy.to_string_lossy().into_owned();
+        let db = temp_dir.path().join(format!("{name}.db"));
+        crate::db::sqlite::SqliteCatalog::open(&db)?.set_destinations(
+            std::slice::from_ref(&legacy),
+            &crate::db::sqlite::Idents::from([(legacy.clone(), [3; 16])]),
+        )?;
+
+        let mut req = request(temp_dir.path(), &name, &["/data/b"], &[], &["/data/a"], &[]);
+        req.add_destinations = vec![disk.to_string_lossy().into_owned()];
+        let Err(err) = edit(req) else {
+            return Err(anyhow!("a disk in the way of another was added"));
+        };
+        let shown = format!("{err:#}");
+        assert!(!shown.contains("CANARY"), "{shown}");
+        assert!(shown.contains("destination #"), "{shown}");
+        let catalog = crate::db::sqlite::SqliteCatalog::open(&db)?;
+        assert_eq!(
+            catalog.configured_directories()?,
+            vec![PathBuf::from("/data/a")]
+        );
         Ok(())
     }
 

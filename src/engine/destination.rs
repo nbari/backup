@@ -48,6 +48,7 @@ pub(crate) fn enroll(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
     active: &[(String, [u8; 16])],
+    on_failure: OnFailure,
 ) -> Result<Idents> {
     if made.is_empty() {
         return Ok(Idents::new());
@@ -58,39 +59,82 @@ pub(crate) fn enroll(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(enroll_all(made, key, active))
+                    .block_on(enroll_all(made, key, active, on_failure))
             })
             .join()
             .map_err(|_| anyhow!("The enrollment of the destinations stopped"))?
     })
 }
 
+/// What an enrollment that fails does with the markers it wrote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OnFailure {
+    /// They stay: they are of a backup that has its key, which takes them
+    /// back when the destination is added again (`edit`).
+    Keep,
+    /// They go, as far as they can: they are of a backup that is not made
+    /// (`new`), whose key nobody has. What cannot be removed is told.
+    Remove,
+}
+
 async fn enroll_all(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
     active: &[(String, [u8; 16])],
+    on_failure: OnFailure,
 ) -> Result<Idents> {
     let mut known: Vec<(String, [u8; 16])> = active.to_vec();
     let mut idents = Idents::new();
+    let mut written: Vec<(&String, &Store)> = Vec::new();
+    let mut failed = None;
     for (target, store) in &made {
-        let ident = enroll_one(store, key)
-            .await
-            .map_err(|err| anyhow!("Cannot add the destination {target}: {err:#}"))?;
+        let (ident, wrote) = match enroll_one(store, key).await {
+            Ok(enrolled) => enrolled,
+            Err(err) => {
+                failed = Some(anyhow!("Cannot add the destination {target}: {err:#}"));
+                break;
+            }
+        };
+        if wrote {
+            written.push((target, store));
+        }
         if let Some((other, _)) = known.iter().find(|(_, known)| *known == ident) {
-            return Err(anyhow!(
+            failed = Some(anyhow!(
                 "Cannot add the destination {target}: it is the destination {other} of this \
                  backup (its marker says so), or a copy of it"
             ));
+            break;
         }
         known.push((target.clone(), ident));
         idents.insert(target.clone(), ident);
     }
-    Ok(idents)
+    let Some(err) = failed else {
+        return Ok(idents);
+    };
+    if on_failure == OnFailure::Keep {
+        return Err(err);
+    }
+    let mut left = Vec::new();
+    for (target, store) in written {
+        if store.delete(&ObjectKey::Marker).await.is_err() {
+            left.push(target.as_str());
+        }
+    }
+    if left.is_empty() {
+        Err(err)
+    } else {
+        Err(err.context(format!(
+            "and the marker written at {} was left: it is of no backup (this one was not \
+             made), and can be removed",
+            left.join(", ")
+        )))
+    }
 }
 
-/// The identity of the destination of `store`: the one in its marker, which
-/// is confirmed on disk, or a new one in a marker that is written now.
-async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<[u8; 16]> {
+/// The identity of the destination of `store`, and whether its marker was
+/// written now: the one in its marker, which is confirmed on disk, or a new
+/// one in a marker that is written now.
+async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<([u8; 16], bool)> {
     // Before anything is written there: a place that would let a create
     // write over what is there is no destination.
     store.prove_create_only().await?;
@@ -103,7 +147,7 @@ async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<[u8; 16]> {
         store
             .create_spooled(&ObjectKey::Marker, &Spooled::of(bytes))
             .await?;
-        return Ok(ident);
+        return Ok((ident, false));
     }
 
     for (numbered, what) in [(Numbered::Heads, "heads"), (Numbered::Catalogs, "catalogs")] {
@@ -119,7 +163,7 @@ async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<[u8; 16]> {
     store
         .create_spooled(&ObjectKey::Marker, &Spooled::of(marker(key, &ident)))
         .await?;
-    Ok(ident)
+    Ok((ident, true))
 }
 
 /// The bytes of the marker of `store`, which is there: of the length of a
@@ -727,7 +771,7 @@ mod tests {
             &[],
             &Namespace::of(&fx.catalog()?.public_key()?),
         )?;
-        let written = enroll(made, &*fx.key()?, &[])?;
+        let written = enroll(made, &*fx.key()?, &[], OnFailure::Keep)?;
         set_destinations(&fx.cfg, "t", &[two, one, &three])?;
         assert_eq!(fx.record(&three)?.ident, written.get(&target).copied());
 
@@ -753,7 +797,7 @@ mod tests {
         let away = fx.tmp.path().join("away");
         fs::rename(&three, &away)?;
         fs::create_dir_all(three.join(namespace.as_str()))?;
-        enroll(made, &*fx.key()?, &[])?;
+        enroll(made, &*fx.key()?, &[], OnFailure::Keep)?;
 
         assert!(away.join(namespace.as_str()).join("destination").exists());
         assert!(!three.join(namespace.as_str()).join("destination").exists());

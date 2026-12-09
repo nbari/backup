@@ -638,7 +638,8 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
     let before = mock.state().log.len();
     assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 5);
     let log = mock.state().log.split_off(before);
-    assert_eq!(count(&log, "GET ?"), 3, "{log:?}");
+    // Three pages of uploads, and the probes.
+    assert_eq!(count(&log, "GET ?"), 4, "{log:?}");
 
     // A page that answers another prefix, another page size, or goes on
     // from past its last upload: nothing on it is aborted.

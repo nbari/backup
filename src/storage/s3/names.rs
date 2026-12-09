@@ -1,8 +1,9 @@
 //! The names of a backup's objects in a bucket: everything under
 //! `<prefix>/<namespace>/`, a blob named by its id and the BLAKE3 of its
 //! encoding (`blobs/<id>.<hash>`), catalogs and heads by their generation,
-//! and the marker. Only these names are made, and only these are read back
-//! from a listing.
+//! the marker, and the probes of an enrollment (`.tmp/probe-<128 bits in
+//! hex>`). Only these names are made, and only these are read back from a
+//! listing.
 
 use crate::storage::{BlobId, Generation, Namespace, Numbered, ObjectKey};
 use anyhow::{Result, anyhow};
@@ -11,6 +12,7 @@ const BLOBS: &str = "blobs/";
 const CATALOGS: &str = "catalog/";
 const HEADS: &str = "heads/";
 const MARKER: &str = "destination";
+const PROBES: &str = ".tmp/probe-";
 
 /// Where a backup's objects are in a bucket.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,11 +65,36 @@ impl Root {
         format!("{}{dir}", self.0)
     }
 
+    /// The prefix that every probe name has.
+    #[must_use]
+    pub fn probes(&self) -> String {
+        format!("{}{PROBES}", self.0)
+    }
+
+    /// The name of the probe `nonce`.
+    #[must_use]
+    pub fn probe(&self, nonce: u128) -> String {
+        format!("{}{nonce:032x}", self.probes())
+    }
+
+    /// Whether `name` is that of a probe: the probe prefix and 32 lowercase
+    /// hex digits, nothing else.
+    #[must_use]
+    pub fn is_probe(&self, name: &str) -> bool {
+        name.strip_prefix(&self.probes()).is_some_and(|nonce| {
+            nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
     /// Whether `name` is one this store makes: a multipart upload at it can
     /// only be a stopped write of this backup.
     #[must_use]
     pub fn is_ours(&self, name: &str) -> bool {
         name == self.name(&ObjectKey::Marker)
+            || self.is_probe(name)
             || self.blob(name).is_some()
             || [Numbered::Heads, Numbered::Catalogs]
                 .into_iter()
@@ -168,5 +195,22 @@ mod tests {
         }
         assert!(root.generation(Numbered::Heads, "other/5").is_err());
         assert!(!root.is_ours(&format!("{}destination.bak", root.0)));
+    }
+
+    /// A probe's name is ours, and only one of 32 lowercase hex digits.
+    #[test]
+    fn a_probe_is_named_under_tmp() {
+        let root = root(Some("p"));
+        let probe = root.probe(0xab);
+        assert!(probe.starts_with(&format!("{}.tmp/probe-", root.as_str())));
+        assert!(root.is_probe(&probe) && root.is_ours(&probe));
+        for not in [
+            format!("{probe}0"),
+            probe.to_uppercase(),
+            format!("{}.tmp/probe-", root.as_str()),
+            format!("{}probe-{:032x}", root.as_str(), 1),
+        ] {
+            assert!(!root.is_probe(&not), "{not}");
+        }
     }
 }

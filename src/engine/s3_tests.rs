@@ -293,3 +293,95 @@ async fn restore_all(cfg: &std::path::Path, phrase: &str, out: &std::path::Path)
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     Ok(())
 }
+
+/// A `new` whose enrollment fails at a destination takes back the markers
+/// it wrote at the others: they would be of no backup, as nobody has the
+/// phrase of the one that was not made.
+#[test]
+fn a_new_that_fails_leaves_no_marker() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (ok, refused) = (prefix(), prefix());
+    // Only for the requests under `refused`: the shared bucket serves the
+    // other tests meanwhile.
+    let denied = refused.clone();
+    mock::shared().0.hook(move |request, _| {
+        (request.method == "PUT" && request.key.contains(&denied))
+            .then(|| mock::Answer::Reply(mock::Reply::error(403, "AccessDenied")))
+    });
+    let disk = tmp.path().join("disk");
+    std::fs::create_dir_all(tmp.path().join("cfg"))?;
+    let created = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: tmp.path().join("cfg"),
+        directories: vec![PathBuf::from("/data")],
+        files: Vec::new(),
+        destinations: vec![
+            disk.to_string_lossy().into_owned(),
+            format!("s3://mock/bucket/{ok}"),
+            format!("s3://mirror/bucket/{refused}"),
+        ],
+    });
+    let Err(err) = created else {
+        return Err(anyhow!("a backup was made"));
+    };
+    assert!(
+        format!("{err:#}").contains("Cannot add the destination"),
+        "{err:#}"
+    );
+    assert_eq!(names_under(&ok), Vec::<String>::new());
+    let markers: Vec<PathBuf> = std::fs::read_dir(&disk)?
+        .map(|entry| Ok(entry?.path().join("destination")))
+        .collect::<Result<_>>()?;
+    assert!(
+        !markers.is_empty() && markers.iter().all(|marker| !marker.exists()),
+        "{markers:?}"
+    );
+    Ok(())
+}
+
+/// An S3 destination on record whose target does not parse (an earlier
+/// release kept what it was given) cannot be placed: an S3 destination is
+/// not added beside it, which could be in its way, and it is named by its
+/// label.
+#[test]
+fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: tmp.path().to_path_buf(),
+        directories: vec![PathBuf::from("/data")],
+        files: Vec::new(),
+        destinations: Vec::new(),
+    })?;
+    let legacy = "s3://mock/bucket?CANARY".to_string();
+    SqliteCatalog::open(&tmp.path().join("t.db"))?.set_destinations(
+        std::slice::from_ref(&legacy),
+        &crate::db::sqlite::Idents::new(),
+    )?;
+    let added = format!("s3://mock/bucket/{}", prefix());
+    let add = |removed: Vec<String>| {
+        edit(EditBackupRequest {
+            name: "t".to_string(),
+            config_dir: tmp.path().to_path_buf(),
+            add_directories: Vec::new(),
+            add_files: Vec::new(),
+            add_destinations: vec![added.clone()],
+            remove_directories: Vec::new(),
+            remove_files: Vec::new(),
+            remove_destinations: removed,
+            remove_destination_ids: Vec::new(),
+            ask_phrase: None,
+        })
+    };
+    let Err(err) = add(Vec::new()) else {
+        return Err(anyhow!("an S3 destination was added"));
+    };
+    let shown = format!("{err:#}");
+    assert!(shown.contains("--rm-id"), "{shown}");
+    assert!(!shown.contains("CANARY"), "{shown}");
+
+    // Given up in the same edit, it is in nobody's way.
+    let edited = add(vec![legacy])?;
+    assert_eq!(edited.destinations, vec![added.clone()]);
+    Ok(())
+}

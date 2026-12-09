@@ -864,8 +864,9 @@ impl Store {
             // show it, and it may carry keys.
             DestinationKind::Filesystem if DestinationKind::may_name_s3(target.as_bytes()) => {
                 Err(anyhow!(
-                    "its path looks like an S3 target, which is not shown: it is not used \
-                     (`backup edit` removes it)"
+                    "its path looks like an S3 target, which is not shown: it is not used. \
+                     Mount or link the disk at a path without '://' or 's3:' and move it there \
+                     with its records (`backup edit <name> --rm-id <number> --to <path>`)"
                 ))
             }
             DestinationKind::Filesystem => Ok(Some(Self::Local(LocalStore::at(target, namespace)))),

@@ -490,18 +490,33 @@ impl SqliteCatalog {
     pub fn set_directories(&self, dirs: &[PathBuf]) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-
-        tx.execute("DELETE FROM config_directories", [])?;
-
-        let mut stmt = tx.prepare("INSERT OR IGNORE INTO config_directories (path) VALUES (?1)")?;
-        for dir in dirs {
-            stmt.execute(params![path_bytes(dir)])?;
-        }
-
-        drop(stmt);
+        set_paths_in(&tx, "config_directories", dirs)?;
         tx.commit()?;
-
         Ok(())
+    }
+
+    /// Replace the configured directories, files and destinations at once
+    /// (see [`Self::set_destinations`]): an edit is saved whole or not at
+    /// all, so a destination that is refused leaves the sources as they
+    /// were.
+    ///
+    /// # Errors
+    /// Returns an error if any of them cannot be stored: nothing is changed
+    /// then.
+    pub fn set_definition(
+        &self,
+        dirs: &[PathBuf],
+        files: &[PathBuf],
+        destinations: &[String],
+        idents: &Idents,
+    ) -> Result<Vec<(String, String)>> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        set_paths_in(&tx, "config_directories", dirs)?;
+        set_paths_in(&tx, "config_files", files)?;
+        let reattached = set_destinations_in(&tx, destinations, idents)?;
+        tx.commit()?;
+        Ok(reattached)
     }
 
     /// Replace the configured files with the given set (stored verbatim).
@@ -511,17 +526,8 @@ impl SqliteCatalog {
     pub fn set_files(&self, files: &[PathBuf]) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-
-        tx.execute("DELETE FROM config_files", [])?;
-
-        let mut stmt = tx.prepare("INSERT OR IGNORE INTO config_files (path) VALUES (?1)")?;
-        for file in files {
-            stmt.execute(params![path_bytes(file)])?;
-        }
-
-        drop(stmt);
+        set_paths_in(&tx, "config_files", files)?;
         tx.commit()?;
-
         Ok(())
     }
 
@@ -1258,68 +1264,7 @@ impl SqliteCatalog {
     ) -> Result<Vec<(String, String)>> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-
-        let mut reattached = Vec::new();
-        for detached in configured_destinations(&tx)? {
-            let found = detached.ident.filter(|_| {
-                detached.kind == DestinationKind::Detached
-                    && destinations.contains(&detached.target)
-            });
-            let Some(ident) = found else {
-                continue;
-            };
-            let at = idents
-                .iter()
-                .find(|(target, known)| **known == ident && destinations.contains(target));
-            if let Some((target, _)) = at {
-                // Its records name objects in the layout of what it was: it
-                // is taken back only at a place of that kind (DESIGN §8).
-                let kind = DestinationKind::of_target(target);
-                if DestinationKind::detached_layout(&detached.target) != Some(kind) {
-                    return Err(anyhow!(
-                        "Cannot add the destination {}: it has the marker of the detached \
-                         destination {}, which was {}; its records are not of this place",
-                        crate::storage::label(kind, 0, target),
-                        detached.target,
-                        if kind == DestinationKind::S3 {
-                            "a disk"
-                        } else {
-                            "an S3 destination"
-                        }
-                    ));
-                }
-                tx.execute(
-                    "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
-                    params![detached.id, target, kind.tag()],
-                )?;
-                reattached.push((detached.target, target.clone()));
-            }
-        }
-        let destinations: Vec<&String> = destinations
-            .iter()
-            .filter(|target| !reattached.iter().any(|(detached, _)| detached == *target))
-            .collect();
-
-        let mut changed = !reattached.is_empty();
-        for destination in configured_destinations(&tx)? {
-            if !destinations.contains(&&destination.target) {
-                tx.execute(
-                    "DELETE FROM Destinations WHERE dest_id = ?1",
-                    params![destination.id],
-                )?;
-                changed = true;
-            }
-        }
-        for target in destinations {
-            changed |= add_destination(&tx, target, idents.get(target))?;
-        }
-        // The next catalog says which destinations there are and what each
-        // holds: a destination given up is owed to the others like a copy
-        // that is lost.
-        if changed {
-            note_copies_changed(&tx)?;
-        }
-
+        let reattached = set_destinations_in(&tx, destinations, idents)?;
         tx.commit()?;
 
         Ok(reattached)
@@ -3168,6 +3113,119 @@ fn note_copies_changed(conn: &Connection) -> Result<()> {
 /// Record that a blob was written to a destination now. A copy is a copy of
 /// the blob on record: content that has none (its key was never used) cannot
 /// have one.
+/// Replace the rows of `table` (configured directories or files) with
+/// `paths`, in `tx`.
+fn set_paths_in(tx: &Connection, table: &str, paths: &[PathBuf]) -> Result<()> {
+    tx.execute(&format!("DELETE FROM {table}"), [])?;
+    let mut stmt = tx.prepare(&format!("INSERT OR IGNORE INTO {table} (path) VALUES (?1)"))?;
+    for path in paths {
+        stmt.execute(params![path_bytes(path)])?;
+    }
+    Ok(())
+}
+
+/// [`SqliteCatalog::set_destinations`], in `tx`.
+fn set_destinations_in(
+    tx: &Connection,
+    destinations: &[String],
+    idents: &Idents,
+) -> Result<Vec<(String, String)>> {
+    let mut reattached = Vec::new();
+    for detached in configured_destinations(tx)? {
+        let found = detached.ident.filter(|_| {
+            detached.kind == DestinationKind::Detached && destinations.contains(&detached.target)
+        });
+        let Some(ident) = found else {
+            continue;
+        };
+        let at = idents
+            .iter()
+            .find(|(target, known)| **known == ident && destinations.contains(target));
+        if let Some((target, _)) = at {
+            // Its records name objects in the layout of what it was: it
+            // is taken back only at a place of that kind (DESIGN §8).
+            let kind = DestinationKind::of_target(target);
+            if DestinationKind::detached_layout(&detached.target) != Some(kind) {
+                return Err(anyhow!(
+                    "Cannot add the destination {}: it has the marker of the detached \
+                     destination {}, which was {}; its records are not of this place",
+                    crate::storage::label(kind, 0, target),
+                    detached.target,
+                    if kind == DestinationKind::S3 {
+                        "a disk"
+                    } else {
+                        "an S3 destination"
+                    }
+                ));
+            }
+            tx.execute(
+                "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
+                params![detached.id, target, kind.tag()],
+            )?;
+            reattached.push((detached.target, target.clone()));
+        }
+    }
+    let destinations: Vec<&String> = destinations
+        .iter()
+        .filter(|target| !reattached.iter().any(|(detached, _)| detached == *target))
+        .collect();
+
+    // A destination given up while a place of its kind that is added has its
+    // marker is that destination where it is now (a disk mounted at another
+    // path, or out of a path that cannot be used): it moves there, with its
+    // records.
+    let mut moved = false;
+    for row in configured_destinations(tx)? {
+        let Some(ident) = row.ident else {
+            continue;
+        };
+        if row.kind == DestinationKind::Detached || destinations.contains(&&row.target) {
+            continue;
+        }
+        let to = destinations.iter().find(|target| {
+            idents.get(target.as_str()) == Some(&ident)
+                && DestinationKind::of_target(target) == row.kind
+        });
+        let Some(to) = to else {
+            continue;
+        };
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM Destinations WHERE target = ?1)",
+            params![to],
+            |found| found.get(0),
+        )?;
+        if !taken {
+            tx.execute(
+                "UPDATE Destinations SET target = ?2 WHERE dest_id = ?1",
+                params![row.id, to],
+            )?;
+            moved = true;
+        }
+    }
+
+    let mut changed = !reattached.is_empty() || moved;
+    for destination in configured_destinations(tx)? {
+        if !destinations.contains(&&destination.target) {
+            tx.execute(
+                "DELETE FROM Destinations WHERE dest_id = ?1",
+                params![destination.id],
+            )?;
+            changed = true;
+        }
+    }
+    for target in destinations {
+        changed |= add_destination(tx, target, idents.get(target))?;
+    }
+    // The next catalog says which destinations there are and what each
+    // holds: a destination given up is owed to the others like a copy
+    // that is lost.
+    if changed {
+        note_copies_changed(tx)?;
+    }
+
+    Ok(reattached)
+}
+
 /// The destination on record with the identity `ident` of the destination
 /// a recovery is from, which is of the kind `layout`: its id, kind and
 /// target. One on record of another kind (an S3 destination for a disk, or
@@ -5179,6 +5237,33 @@ mod tests {
         assert_eq!(catalog.configured_directories()?, directories);
         assert_eq!(catalog.configured_destinations()?, targets);
 
+        Ok(())
+    }
+
+    /// An edit is saved whole or not at all: a destination that is refused
+    /// leaves the directories and the files as they were.
+    #[test]
+    fn an_edit_is_saved_whole_or_not_at_all() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let targets = ["/mnt/a".to_string()];
+        catalog.set_destinations(&targets, &idents_of(&targets))?;
+        catalog.set_directories(&[PathBuf::from("/src")])?;
+        catalog.set_files(&[PathBuf::from("/f")])?;
+
+        let more = ["/mnt/a".to_string(), "/mnt/b".to_string()];
+        assert!(
+            catalog
+                .set_definition(&[PathBuf::from("/other")], &[], &more, &idents_of(&targets))
+                .is_err()
+        );
+        assert_eq!(catalog.configured_directories()?, [PathBuf::from("/src")]);
+        assert_eq!(catalog.configured_files()?, [PathBuf::from("/f")]);
+        assert_eq!(catalog.configured_destinations()?, targets);
+
+        catalog.set_definition(&[PathBuf::from("/other")], &[], &more, &idents_of(&more))?;
+        assert_eq!(catalog.configured_directories()?, [PathBuf::from("/other")]);
+        assert_eq!(catalog.configured_files()?, Vec::<PathBuf>::new());
+        assert_eq!(catalog.configured_destinations()?, more);
         Ok(())
     }
 

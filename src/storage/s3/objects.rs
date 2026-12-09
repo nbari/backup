@@ -156,12 +156,34 @@ impl BlobStore for S3Store {
                 aborted += 1;
             }
             match next {
-                None => return Ok(aborted),
+                None => break,
                 Some((key, id)) => {
                     (request.key_marker, request.upload_id_marker) = (Some(key), Some(id));
                 }
             }
         }
+        // The probes of an enrollment that could not be deleted.
+        let mut probes = Vec::new();
+        self.list(&root.probes(), page_size, &Listing("the probes"), |entry| {
+            if root.is_probe(&entry.key) {
+                probes.push(entry.key);
+            }
+            Ok(())
+        })
+        .await?;
+        for name in probes {
+            let request = DeleteObject::new(&name);
+            self.retrying(Op::Delete, &Listing("a probe"), || async {
+                match request.request(self.s3()).await {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.status() == Some(404) => Ok(()),
+                    Err(err) => Err(Kind::of(&err)),
+                }
+            })
+            .await?;
+            aborted += 1;
+        }
+        Ok(aborted)
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<()> {

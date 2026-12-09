@@ -75,9 +75,9 @@ pub struct Recovered {
     /// when an older publication was asked for and that head is one of the
     /// destination's.
     pub newer: Option<u64>,
-    /// Where the destination recovered from is on record now: where it was
-    /// when that is the directory it was recovered from, however that was
-    /// spelled.
+    /// Where the destination recovered from is on record now (its label):
+    /// where it was when that is the directory it was recovered from,
+    /// however that was spelled.
     pub at: String,
     /// What it changed of the destinations on record.
     pub rebound: Rebound,
@@ -184,7 +184,7 @@ impl Recovery {
             generation: found.head.generation.get(),
             version: found.head.version,
             newer: found.newer,
-            at: staged.at,
+            at: staged.shown,
             rebound: staged.rebound,
             unread: staged.unread,
             destinations: staged.destinations,
@@ -338,6 +338,8 @@ async fn newer_head(
 /// A recovered catalog in its staging directory, adopted.
 struct Staged {
     at: String,
+    /// What the destination recovered from is called (its label).
+    shown: String,
     rebound: Rebound,
     destinations: Vec<Destination>,
     /// The other local destinations on record, as they were, and those of
@@ -556,8 +558,15 @@ impl Found {
         let destinations = catalog.destinations()?;
         drop(catalog);
         SqliteCatalog::fold_into_file(&path)?;
+        // By its label: the path on record that leads to it may be one an
+        // earlier release took, which may name S3.
+        let shown = destinations
+            .iter()
+            .find(|dest| dest.target == at)
+            .map_or_else(|| "the destination".to_string(), Destination::label);
         Ok(Staged {
             at,
+            shown,
             rebound,
             destinations,
             others,
@@ -666,7 +675,7 @@ impl Found {
                     .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
                     .await
                     .map_err(|err| {
-                        anyhow!("{}: the marker of the destination: {err:#}", staged.at)
+                        anyhow!("{}: the marker of the destination: {err:#}", staged.shown)
                     })?;
                 read_marker(&keys.catalog_key, &marker).is_ok_and(|ident| ident == self.ident)
             }
@@ -678,7 +687,7 @@ impl Found {
                 "The destinations changed while the backup was recovered from {}: a path on \
                  record leads to another directory than it did, or the marker there is \
                  another. Recover it again",
-                staged.at
+                staged.shown
             ))
         }
     }

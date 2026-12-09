@@ -1,5 +1,5 @@
 use crate::{
-    db::sqlite::SqliteCatalog,
+    db::sqlite::{Destination, SqliteCatalog},
     engine::{destination, lock::CatalogLock, wkey},
     storage::{
         DestinationKind, Namespace, Store,
@@ -258,7 +258,7 @@ pub(crate) fn stored_targets(given: Vec<String>) -> Result<Vec<String>> {
 /// told) or that is in the way of another.
 pub(crate) fn open_s3_destinations<'a>(
     added: impl IntoIterator<Item = &'a String>,
-    configured: &[String],
+    configured: &[Destination],
     namespace: &Namespace,
 ) -> Result<Vec<(String, Store)>> {
     use crate::storage::s3::{Place, open, target::S3Target};
@@ -278,8 +278,23 @@ pub(crate) fn open_s3_destinations<'a>(
         Ok((label, place))
     };
     let mut seen: Vec<(String, Place)> = Vec::new();
-    for target in configured.iter().filter(s3) {
-        seen.push(place(target)?);
+    // By the kind on record, and named by their labels.
+    for dest in configured
+        .iter()
+        .filter(|dest| dest.kind == DestinationKind::S3)
+    {
+        let label = dest.label();
+        let there = S3Target::parse(&dest.target)
+            .map_err(|err| anyhow!("its target is not a valid S3 target: {err}"))
+            .and_then(|parsed| Place::of(&parsed, &config).map_err(|err| anyhow!("{err}")))
+            .map_err(|err| {
+                anyhow!(
+                    "Cannot tell whether an S3 destination added is in the way of the \
+                     destination {label}: {err:#} (`backup edit --rm-id {}` removes it)",
+                    dest.id
+                )
+            })?;
+        seen.push((label, there));
     }
     let mut made = Vec::new();
     for target in added {
@@ -307,14 +322,21 @@ struct Place {
 }
 
 impl Place {
-    /// Where `target` leads.
+    /// Where `target` leads; `shown` is what it is called in an error.
     ///
     /// # Errors
     /// When a part of it cannot be looked at, or leads through a link to what
     /// is not there: whether it is another destination cannot be told then.
-    fn of(target: &str) -> Result<(Self, Existing)> {
-        let existing = existing_part(Path::new(target))
-            .map_err(|err| anyhow!("Cannot look at the destination {target}: {err:#}"))?;
+    fn of(target: &str, shown: &str) -> Result<(Self, Existing)> {
+        let existing = existing_part(Path::new(target)).map_err(|err| {
+            // What went wrong names the path: not shown when it may carry
+            // keys.
+            if DestinationKind::may_name_s3(target.as_bytes()) {
+                anyhow!("Cannot look at the destination {shown}")
+            } else {
+                anyhow!("Cannot look at the destination {shown}: {err:#}")
+            }
+        })?;
         let place = Self {
             path: existing.resolved_path(),
             identity: existing.identity(),
@@ -340,7 +362,9 @@ impl Place {
 /// Which directory (device and number) the local destination `target` leads
 /// to now, if it leads to one that is there and can be looked at.
 pub(crate) fn directory_of(target: &str) -> Option<(u64, u64)> {
-    Place::of(target).ok().and_then(|(place, _)| place.identity)
+    Place::of(target, "")
+        .ok()
+        .and_then(|(place, _)| place.identity)
 }
 
 /// Make the directories of the destinations in `destinations` that are paths,
@@ -372,7 +396,7 @@ pub(crate) fn directory_of(target: &str) -> Option<(u64, u64)> {
 pub(crate) fn make_destination_directories<'a>(
     config_dir: &Path,
     destinations: impl IntoIterator<Item = &'a String>,
-    configured: &[String],
+    configured: &[Destination],
     namespace: &Namespace,
 ) -> Result<Vec<(String, Store)>> {
     let local =
@@ -393,14 +417,19 @@ pub(crate) fn make_destination_directories<'a>(
             .map_err(|err| anyhow!("Cannot look at {}: {err}", escaped_path(config_dir)))?;
         (metadata.dev(), metadata.ino())
     };
-    let mut seen: Vec<(Place, &String)> = Vec::new();
-    for target in configured.iter().filter(local) {
-        seen.push((Place::of(target)?.0, target));
+    // By the kind on record, and named by their labels.
+    let mut seen: Vec<(Place, String)> = Vec::new();
+    for dest in configured
+        .iter()
+        .filter(|dest| dest.kind == DestinationKind::Filesystem)
+    {
+        let label = dest.label();
+        seen.push((Place::of(&dest.target, &label)?.0, label));
     }
     let name = std::ffi::OsStr::new(namespace.as_str());
     let mut to_make = Vec::new();
     for target in added {
-        let (place, existing) = Place::of(target)?;
+        let (place, existing) = Place::of(target, target)?;
         // Whatever leads there (another mount of a destination, a link), a
         // destination is never inside the directory of this backup.
         let inside = |path: &Path| path.iter().any(|component| component == name);
@@ -426,7 +455,7 @@ pub(crate) fn make_destination_directories<'a>(
                 ));
             }
         }
-        seen.push((place, target));
+        seen.push((place, target.clone()));
         to_make.push((target, existing));
     }
 
@@ -554,7 +583,8 @@ fn initialize(
     let mut made =
         make_destination_directories(&request.config_dir, &request.destinations, &[], &namespace)?;
     made.extend(remote);
-    let idents = destination::enroll(made, &keys.catalog_key, &[])?;
+    // A marker written for a backup that is not made is of no backup.
+    let idents = destination::enroll(made, &keys.catalog_key, &[], destination::OnFailure::Remove)?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);
     catalog.save_definition(

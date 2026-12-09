@@ -569,3 +569,49 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
     assert_eq!(store.head(&key).await?, None);
     Ok(())
 }
+
+/// Places nest by the whole path below the origin, however the endpoint and
+/// the bucket share it: a path-style endpoint whose path has the bucket is in
+/// the way of a target that names the bucket; another bucket, another part
+/// of the path or another origin is not.
+#[test]
+fn places_nest_by_the_whole_path() -> anyhow::Result<()> {
+    use super::Place;
+    let at = |url: &str, prefix: Option<&str>| -> anyhow::Result<Place> {
+        Ok(Place::at(&url::Url::parse(url)?, prefix))
+    };
+    let here = at("http://x:9000/bucket", Some("base/path"))?;
+    assert!(here.nests(&at("http://x:9000/bucket/base/", Some("path/nested"))?));
+    assert!(here.nests(&at("http://x:9000/bucket/base/path", None)?));
+    assert!(at("http://x:9000/bucket/base/path", None)?.nests(&here));
+    for apart in [
+        at("http://x:9000/bucket2", Some("base/path"))?,
+        at("http://x:9000/bucket", Some("base/pathX"))?,
+        at("http://x:9000/bucket", Some("other"))?,
+        at("http://y:9000/bucket", Some("base/path"))?,
+        at("https://x:9000/bucket", Some("base/path"))?,
+    ] {
+        assert!(!here.nests(&apart), "{apart:?}");
+    }
+    Ok(())
+}
+
+/// A probe that an enrollment could not delete is swept when the
+/// destination is admitted; a name that only looks like one is left.
+#[tokio::test]
+async fn the_sweep_deletes_the_probes_left() -> Result<()> {
+    let (mock, store) = store().await?;
+    let root = store.root().clone();
+    let left = root.probe(7);
+    let stray = format!("{}x", root.probe(8));
+    {
+        let mut state = mock.state();
+        state.objects.insert(left.clone(), b"first".to_vec());
+        state.objects.insert(stray.clone(), b"other".to_vec());
+    }
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 1);
+    let state = mock.state();
+    assert!(!state.objects.contains_key(&left));
+    assert!(state.objects.contains_key(&stray));
+    Ok(())
+}

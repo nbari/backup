@@ -125,14 +125,16 @@ impl fmt::Debug for S3Store {
     }
 }
 
-/// Where the objects of an S3 destination are: the URL its client sends
-/// to (the endpoint, as s3m builds it, and the bucket; not the signing
-/// region) and the parts of its prefix. Two destinations whose places nest
-/// are one inside the other, whatever their hosts are called.
+/// Where the objects of an S3 destination are: the origin its client sends
+/// to (scheme, host and port, as s3m builds them with the bucket; not the
+/// signing region), and the parts of the whole path below it (the path of
+/// the endpoint, the bucket of a path-style endpoint, and the prefix). Two
+/// destinations whose places nest are one inside the other, whatever their
+/// hosts are called and however the endpoint and the bucket share the path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Place {
-    url: String,
-    prefix: Vec<String>,
+    origin: String,
+    path: Vec<String>,
 }
 
 impl Place {
@@ -148,19 +150,31 @@ impl Place {
         let url = s3
             .endpoint()
             .map_err(|_| open::OpenError::NoEndpoint(target.host().to_string()))?;
-        Ok(Self {
-            url: url.as_str().trim_end_matches('/').to_string(),
-            prefix: target.prefix().map_or_else(Vec::new, |prefix| {
-                prefix.split('/').map(str::to_string).collect()
-            }),
-        })
+        Ok(Self::at(&url, target.prefix()))
+    }
+
+    /// The place of the objects under `prefix` at the URL `url`.
+    fn at(url: &url::Url, prefix: Option<&str>) -> Self {
+        let mut path: Vec<String> = url.path_segments().map_or_else(Vec::new, |segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_string)
+                .collect()
+        });
+        if let Some(prefix) = prefix {
+            path.extend(prefix.split('/').map(str::to_string));
+        }
+        Self {
+            origin: url.origin().ascii_serialization(),
+            path,
+        }
     }
 
     /// Whether one of `self` and `other` is in the other (or they are one).
     #[must_use]
     pub fn nests(&self, other: &Self) -> bool {
-        self.url == other.url
-            && (self.prefix.starts_with(&other.prefix) || other.prefix.starts_with(&self.prefix))
+        self.origin == other.origin
+            && (self.path.starts_with(&other.path) || other.path.starts_with(&self.path))
     }
 }
 

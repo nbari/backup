@@ -3,8 +3,9 @@
 //! completion of an upload in parts. Every write backup makes at an S3
 //! destination that must not replace what is there rests on that refusal: a
 //! provider that ignores the condition would write over a head, a catalog or
-//! the marker. The probe is an object of its own under the backup's prefix,
-//! deleted when the proof is done.
+//! the marker. The probe is an object of its own under the backup's prefix
+//! (`.tmp/probe-…`), deleted when the proof is done; one that could not be
+//! deleted is swept when the destination is admitted.
 
 use super::{
     S3Store, body,
@@ -20,9 +21,6 @@ use s3m_core::s3::{
 };
 use sha2::{Digest, Sha256};
 
-/// How the name of a probe begins, under the backup's prefix.
-pub(super) const PROBE: &str = "probe-";
-
 /// What a message calls the probe.
 const WHAT: &str = "the probe of the create condition";
 
@@ -37,14 +35,20 @@ impl S3Store {
     pub async fn prove_create_only(&self) -> Result<()> {
         let mut nonce = [0_u8; 16];
         rand::rng().fill_bytes(&mut nonce);
-        let name = format!(
-            "{}{PROBE}{:032x}",
-            self.root().as_str(),
-            u128::from_be_bytes(nonce)
-        );
+        let name = self.root().probe(u128::from_be_bytes(nonce));
         let proved = self.prove_at(&name).await;
-        if let Err(err) = DeleteObject::new(&name).request(self.s3()).await {
-            tracing::debug!(destination = %self.label(), kind = %Kind::of(&err), "the probe was not deleted");
+        let delete = DeleteObject::new(&name);
+        let deleted = self
+            .retrying(Op::Delete, &WHAT, || async {
+                match delete.request(self.s3()).await {
+                    Ok(_) => Ok(()),
+                    Err(err) if err.status() == Some(404) => Ok(()),
+                    Err(err) => Err(Kind::of(&err)),
+                }
+            })
+            .await;
+        if let Err(err) = deleted {
+            tracing::debug!(destination = %self.label(), "the probe was not deleted: {err:#}");
         }
         proved
     }

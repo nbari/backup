@@ -10,11 +10,14 @@ use std::io::Write;
 /// # Errors
 /// Returns an error if the backup database cannot be created or initialized.
 pub fn handle(action: Action) -> Result<()> {
-    handle_to(action, &mut std::io::stdout().lock())
+    // Standard output is taken only once the backup is made: a destination
+    // is enrolled on a thread of its own, which may log there meanwhile.
+    handle_to(action, || std::io::stdout().lock())
 }
 
-/// [`handle`], which gives the recovery phrase to `out`.
-fn handle_to(action: Action, out: &mut impl Write) -> Result<()> {
+/// [`handle`], which gives the recovery phrase to what `out` gives once the
+/// backup is made.
+fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
     if let Action::New {
         name,
         config,
@@ -33,7 +36,7 @@ fn handle_to(action: Action, out: &mut impl Write) -> Result<()> {
 
         // The backup is finished only once the phrase was given: without it,
         // nothing stored under its keys could ever be recovered.
-        print_recovery_phrase(out, created.recovery_phrase()).map_err(|err| {
+        print_recovery_phrase(&mut out(), created.recovery_phrase()).map_err(|err| {
             anyhow!(
                 "The recovery phrase could not be shown ({err}): the backup was not \
                      finished. Run `backup new` again"
@@ -101,14 +104,14 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().to_path_buf();
 
-        let Err(err) = handle_to(new(&cfg), &mut Broken) else {
+        let Err(err) = handle_to(new(&cfg), || Broken) else {
             return Err(anyhow!("finished without giving the phrase"));
         };
         assert!(err.to_string().contains("was not finished"), "{err:#}");
         assert!(!cfg.join("t.db").exists());
 
         let mut out = Vec::new();
-        handle_to(new(&cfg), &mut out)?;
+        handle_to(new(&cfg), || &mut out)?;
         assert!(String::from_utf8(out)?.contains("Your recovery phrase is"));
         SqliteCatalog::open(&cfg.join("t.db"))?;
 
