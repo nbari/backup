@@ -56,6 +56,17 @@ pub fn command() -> Command {
                 .help("Remove a configured destination (the record of what it holds goes with it)")
                 .value_parser(validators::removed_destination()),
         )
+        .arg(
+            Arg::new("rm-id")
+                .action(ArgAction::Append)
+                .long("rm-id")
+                .value_name("NUMBER")
+                .help(
+                    "Remove a configured destination by its number, as shown for one whose \
+                     target is not shown (\"S3 destination #3\")",
+                )
+                .value_parser(value_parser!(i64).range(1..)),
+        )
 }
 
 #[cfg(test)]

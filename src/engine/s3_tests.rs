@@ -126,6 +126,7 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
             remove_directories: Vec::new(),
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
+            remove_destination_ids: Vec::new(),
             ask_phrase: None,
         })
     };

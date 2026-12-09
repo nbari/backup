@@ -53,6 +53,10 @@ pub fn start() -> Result<(Action, GlobalArgs)> {
             None => err.exit(),
         },
     };
+    if let Some(message) = s3_in_a_path(&matches) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
     let quiet = matches.get_flag("quiet");
 
     let config_dir = resolve_config_dir(&matches)?;
@@ -85,9 +89,112 @@ fn hidden(err: &clap::Error, args: &[OsString]) -> Option<String> {
     ))
 }
 
+/// The arguments of each command that take a path, the global `--config`
+/// included: a destination (`--to`, `--rm-to`) is not one of them.
+const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
+    ("", &["config"]),
+    ("new", &["config", "directory", "file"]),
+    (
+        "edit",
+        &["config", "directory", "file", "rm-dir", "rm-file"],
+    ),
+    ("recover", &["config", "from"]),
+    ("restore", &["config", "target", "into"]),
+    ("run", &["config", "temp-dir"]),
+    ("verify", &["config", "temp-dir"]),
+    ("view", &["config", "target"]),
+    ("show", &["config"]),
+];
+
+/// What to say of a command line that gives a path that may name an S3
+/// target (`://`, or `s3:` in any case), read as it was given, before any
+/// value parser made something else of it: such a path is refused, and not
+/// shown (it may carry keys). `None` when every path is a path.
+fn s3_in_a_path(matches: &clap::ArgMatches) -> Option<String> {
+    let (command, chosen) = matches.subcommand().unwrap_or(("", matches));
+    let arguments = PATH_ARGUMENTS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .map_or(&[][..], |(_, arguments)| *arguments);
+    let given = |id: &str| {
+        chosen
+            .try_get_raw(id)
+            .ok()
+            .flatten()
+            .is_some_and(|mut values| {
+                values.any(|value| DestinationKind::may_name_s3(value.as_bytes()))
+            })
+    };
+    arguments.iter().find(|id| given(id)).map(|id| {
+        format!(
+            "error: the value of '{id}' may name an S3 target, which is not shown: it takes a \
+             local path, which cannot have '://' or 's3:' in it\n\nFor more information, try \
+             '--help'."
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value that may name S3 where a path is taken is refused, whether
+    /// clap takes it (then it is told at start) or not (then clap's error is
+    /// not shown), and it is never shown; a destination may be one.
+    #[test]
+    fn an_s3_target_in_a_path_is_refused_and_not_shown() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        // Made, so a value parser that wants a directory takes it.
+        let shaped = tmp.path().join("s3:CANARY");
+        fs::create_dir_all(&shaped)?;
+        let shaped = shaped.to_string_lossy().into_owned();
+        let url = "s3://key:CANARY@host/bucket".to_string();
+        let lines: Vec<Vec<String>> = [
+            vec!["-c", &shaped, "show"],
+            vec!["new", "n", "-d", &shaped, "--to", "/mnt/a"],
+            vec!["new", "n", "-d", &url, "--to", "/mnt/a"],
+            vec!["edit", "n", "--rm-dir", &shaped],
+            vec!["edit", "n", "--rm-file", &url],
+            vec!["recover", "n", "--from", &url],
+            vec!["restore", "n", &shaped, "--into", "/tmp/x"],
+            vec!["restore", "n", "/a", "--into", &url],
+            vec!["run", "n", "--temp-dir", &shaped],
+            vec!["verify", "n", "--temp-dir", &url],
+            vec!["view", "n", &url],
+        ]
+        .iter()
+        .map(|line| {
+            std::iter::once("backup")
+                .chain(line.iter().copied())
+                .map(String::from)
+                .collect()
+        })
+        .collect();
+        for line in lines {
+            let args: Vec<OsString> = line.iter().map(OsString::from).collect();
+            let told = match commands::new(default_config_dir()).try_get_matches_from(&args) {
+                Ok(matches) => s3_in_a_path(&matches),
+                Err(err) => hidden(&err, &args),
+            };
+            let Some(told) = told else {
+                return Err(anyhow::anyhow!("{line:?} was taken"));
+            };
+            assert!(!told.contains("CANARY"), "{line:?}: {told}");
+        }
+
+        // A destination may be an S3 target.
+        let matches = commands::new(default_config_dir()).try_get_matches_from([
+            "backup",
+            "new",
+            "n",
+            "-d",
+            "/tmp",
+            "--to",
+            "s3://host/bucket",
+        ])?;
+        assert_eq!(s3_in_a_path(&matches), None);
+        Ok(())
+    }
 
     #[test]
     fn default_config_dir_is_dot_backup_under_home() -> Result<()> {

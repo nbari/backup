@@ -21,6 +21,7 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         remove_directories,
         remove_files,
         remove_destinations,
+        remove_destination_ids,
     } = action
     {
         let result = edit(EditBackupRequest {
@@ -32,6 +33,7 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             remove_directories,
             remove_files,
             remove_destinations,
+            remove_destination_ids,
             ask_phrase: Some(Box::new(ask_phrase(&globals.home, &name))),
         })?;
 

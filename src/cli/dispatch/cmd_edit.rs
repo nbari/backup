@@ -45,5 +45,11 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .unwrap_or_default()
             .cloned()
             .collect(),
+
+        remove_destination_ids: matches
+            .get_many::<i64>("rm-id")
+            .unwrap_or_default()
+            .copied()
+            .collect(),
     })
 }

@@ -120,6 +120,7 @@ pub(crate) fn set_destinations(config_dir: &Path, name: &str, targets: &[&Path])
             .filter(|target| !targets.contains(target))
             .cloned()
             .collect(),
+        remove_destination_ids: Vec::new(),
         ask_phrase: None,
     })?;
     Ok(())

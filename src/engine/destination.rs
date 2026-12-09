@@ -504,6 +504,7 @@ mod tests {
                 remove_directories: Vec::new(),
                 remove_files: Vec::new(),
                 remove_destinations: Vec::new(),
+                remove_destination_ids: Vec::new(),
                 ask_phrase: ask,
             })?;
             Ok(())

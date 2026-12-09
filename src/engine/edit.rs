@@ -44,6 +44,9 @@ pub struct EditBackupRequest {
     pub remove_directories: Vec<PathBuf>,
     pub remove_files: Vec<PathBuf>,
     pub remove_destinations: Vec<String>,
+    /// Destinations to remove by their number, as a label shows one whose
+    /// target is not shown ("S3 destination #3").
+    pub remove_destination_ids: Vec<i64>,
     /// Asks for the recovery phrase when a destination is added whose marker
     /// needs the catalog key and the key cache is not there. `None` where
     /// nothing can be asked: the cache is needed then.
@@ -69,14 +72,6 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     ensure_absolute_sources(request.add_directories.iter().chain(&request.add_files))?;
     request.add_destinations = stored_targets(std::mem::take(&mut request.add_destinations))?;
     ensure_absolute_destinations(&request.add_destinations)?;
-    // A removal names a destination as it is stored: an S3 target that
-    // parses by its canonical spelling, anything else exactly (a stored
-    // target that does not parse can still be removed).
-    request.remove_destinations = request
-        .remove_destinations
-        .into_iter()
-        .map(|value| canonical_or_exact(&value).unwrap_or(value))
-        .collect();
     // Resolved once: the lock and the catalog are in one directory, wherever the
     // working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
@@ -89,7 +84,8 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         && request.add_destinations.is_empty()
         && request.remove_directories.is_empty()
         && request.remove_files.is_empty()
-        && request.remove_destinations.is_empty());
+        && request.remove_destinations.is_empty()
+        && request.remove_destination_ids.is_empty());
     // Held from before the configuration is read until the new one is written.
     let _lock = if changes {
         Some(CatalogLock::try_acquire_existing(
@@ -137,6 +133,13 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         .filter(|file| !directories.iter().any(|dir| file.starts_with(dir)))
         .collect::<Vec<_>>();
 
+    request.remove_destinations = destination_removals(
+        &catalog,
+        std::mem::take(&mut request.remove_destinations),
+        &request.remove_destination_ids,
+        &mut unmatched_removals,
+    )?;
+
     // Destinations are independent targets (no parent/child collapsing).
     let existing = catalog.configured_destinations()?;
     unmatched_removals.extend(
@@ -179,16 +182,10 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         destinations.retain(|target| !reattached.iter().any(|(detached, _)| detached == target));
     }
 
-    // By their labels: a stored target is never printed.
-    let destinations = catalog
-        .destinations()?
-        .iter()
-        .map(crate::db::sqlite::Destination::label)
-        .collect();
     Ok(EditBackupResult {
         directories,
         files,
-        destinations,
+        destinations: labels(&catalog)?,
         unmatched_removals,
     })
 }
@@ -241,6 +238,42 @@ fn enroll_added(
         .filter_map(|kept| kept.ident.map(|ident| (kept.label(), ident)))
         .collect();
     destination::enroll(made, &keys.catalog_key, &active)
+}
+
+/// The destinations of `catalog` by their labels: a stored target is never
+/// printed.
+fn labels(catalog: &SqliteCatalog) -> Result<Vec<String>> {
+    Ok(catalog
+        .destinations()?
+        .iter()
+        .map(crate::db::sqlite::Destination::label)
+        .collect())
+}
+
+/// The stored targets the removals of destinations name: an S3 target that
+/// parses by its canonical spelling, anything else exactly (a stored target
+/// that does not parse can still be removed), and a number by the target on
+/// record with it. A number that names none is among `unmatched`.
+fn destination_removals(
+    catalog: &SqliteCatalog,
+    given: Vec<String>,
+    ids: &[i64],
+    unmatched: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    let mut removals: Vec<String> = given
+        .into_iter()
+        .map(|value| canonical_or_exact(&value).unwrap_or(value))
+        .collect();
+    if !ids.is_empty() {
+        let on_record = catalog.destinations()?;
+        for id in ids {
+            match on_record.iter().find(|destination| destination.id == *id) {
+                Some(destination) => removals.push(destination.target.clone()),
+                None => unmatched.push(format!("destination #{id}")),
+            }
+        }
+    }
+    Ok(removals)
 }
 
 /// The canonical spelling of `value` when it is an S3 target.
@@ -359,6 +392,7 @@ mod tests {
             remove_directories: rm_dirs.iter().map(PathBuf::from).collect(),
             remove_files: rm_files.iter().map(PathBuf::from).collect(),
             remove_destinations: Vec::new(),
+            remove_destination_ids: Vec::new(),
             ask_phrase: None,
         }
     }
@@ -836,6 +870,38 @@ mod tests {
             vec!["s3://mock/bucket/prefix".to_string()]
         );
 
+        Ok(())
+    }
+
+    /// A destination whose target is not shown is removed by its number; a
+    /// number that names none is told as one.
+    #[test]
+    fn a_destination_is_removed_by_its_number() -> Result<()> {
+        let (temp_dir, name) = setup(&["/data/a"], &[])?;
+        let db = temp_dir.path().join(format!("{name}.db"));
+        let legacy = "s3://key:CANARY@host/bucket".to_string();
+        crate::db::sqlite::SqliteCatalog::open(&db)?.set_destinations(
+            std::slice::from_ref(&legacy),
+            &crate::db::sqlite::Idents::new(),
+        )?;
+        let req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        let shown = edit(req)?.destinations;
+        let [label] = shown.as_slice() else {
+            return Err(anyhow!("{shown:?}"));
+        };
+        let id: i64 = label
+            .strip_prefix("S3 destination #")
+            .ok_or_else(|| anyhow!("{label}"))?
+            .parse()?;
+
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destination_ids = vec![id, id + 40];
+        let result = edit(req)?;
+        assert_eq!(result.destinations, Vec::<String>::new());
+        assert_eq!(
+            result.unmatched_removals,
+            vec![format!("destination #{}", id + 40)]
+        );
         Ok(())
     }
 

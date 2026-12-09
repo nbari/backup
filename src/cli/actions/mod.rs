@@ -79,6 +79,7 @@ pub enum Action {
         remove_directories: Vec<PathBuf>,
         remove_files: Vec<PathBuf>,
         remove_destinations: Vec<String>,
+        remove_destination_ids: Vec<i64>,
     },
     Restore {
         name: String,
