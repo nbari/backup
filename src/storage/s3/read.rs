@@ -203,14 +203,13 @@ impl S3Store {
         len: u64,
         tag: Option<&str>,
     ) -> Result<bool, S3Error> {
-        let bare = |tag: &str| tag.trim_start_matches("W/").trim_matches('"').to_string();
-        let Some(tag) = tag else {
+        let Some(tag) = tag.and_then(opaque) else {
             return Ok(false);
         };
         Ok(self
             .listed_entry(key, &self.name(key))
             .await?
-            .is_some_and(|entry| entry.size == len && bare(&entry.etag) == bare(tag)))
+            .is_some_and(|entry| entry.size == len && opaque(&entry.etag) == Some(tag)))
     }
 
     /// The digest of the whole object under `key`, `len` bytes long, read
@@ -472,6 +471,22 @@ fn one_value(response: &Response, name: header::HeaderName) -> Option<&str> {
     let first = all.next()?.to_str().ok()?;
     all.all(|other| other.to_str().ok() == Some(first))
         .then_some(first)
+}
+
+/// The opaque part of a valid entity tag (`"x"`, `W/"x"`, or bare as some
+/// providers give it): one weak prefix and one pair of quotes taken off,
+/// `None` for a tag that is not one (see `is_etag`).
+fn opaque(tag: &str) -> Option<&str> {
+    if !super::is_etag(tag) {
+        return None;
+    }
+    let tag = tag.trim();
+    let tag = tag.strip_prefix("W/").unwrap_or(tag);
+    Some(
+        tag.strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(tag),
+    )
 }
 
 /// The `ETag` of `response`, when it has one that says something.

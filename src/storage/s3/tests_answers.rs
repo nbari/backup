@@ -768,6 +768,32 @@ async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<(
         .unwrap_err();
     assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
 
+    // Nor when the listing names it with a tag that is not one, however
+    // close to the answer's.
+    for listed in ["\"\"page\"\"", "W/W/\"page\"", "\"page"] {
+        mock.hook(move |request, state| {
+            if is_get(request) {
+                return Some(page(3000).into());
+            }
+            let listing = request.method == "GET"
+                && request.key.is_empty()
+                && !request.query.contains_key("uploads");
+            listing.then(|| {
+                let reply = state.answer(request);
+                let body = with_etags(&String::from_utf8_lossy(&reply.body), listed);
+                Reply {
+                    body: body.into_bytes(),
+                    ..reply
+                }
+                .into()
+            })
+        });
+        assert!(
+            matches!(check_blob(&store, &id, digest).await?, BlobCopy::Unread(_)),
+            "{listed}"
+        );
+    }
+
     // A head, whose length is fixed: the same.
     let head = ObjectKey::Head(crate::storage::Generation::new(7)?);
     let bytes_of_head = vec![7_u8; 113];
@@ -799,6 +825,22 @@ async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<(
         .unwrap_err();
     assert!(err.downcast_ref::<AlreadyThere>().is_some(), "{err:#}");
     Ok(())
+}
+
+/// `body`, a listing, with the `ETag` of each entry made `tag`.
+fn with_etags(body: &str, tag: &str) -> String {
+    let tag = tag.replace('"', "&quot;");
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<ETag>") {
+        out.push_str(rest.get(..start + "<ETag>".len()).unwrap_or_default());
+        rest = rest.get(start + "<ETag>".len()..).unwrap_or_default();
+        let end = rest.find("</ETag>").unwrap_or(rest.len());
+        out.push_str(&tag);
+        rest = rest.get(end..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The small whole read (`get` of the marker) takes an answer only when it
