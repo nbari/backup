@@ -124,6 +124,13 @@ impl fmt::Debug for S3Store {
     }
 }
 
+/// A store against a bucket on loopback, for the tests of what works
+/// through any store.
+#[cfg(test)]
+pub(crate) async fn mocked() -> anyhow::Result<(mock::Mock, S3Store)> {
+    tests::store().await
+}
+
 impl S3Store {
     /// The store of the backup of `namespace` at `target`, through the client
     /// of the target's host in the s3m config file `config`

@@ -1461,6 +1461,40 @@ enum Found {
     Unknown(String),
 }
 
+/// What is at `store` (the destination `name`) of the copy of the blob of
+/// `id`, whose digest on record is `digest`, looked at to `depth`. A copy is
+/// `Gone` only when the store confirms there is no object, and `Damaged` only
+/// on a read: a look of another size is read before it is believed, as what a
+/// look gives is the store's word for the object, and a read of another
+/// length counts only on the evidence of its body. Nothing of it is kept.
+async fn copy_at<S: BlobStore>(
+    store: &S,
+    name: &str,
+    id: &BlobId,
+    digest: BlobDigest,
+    depth: Depth,
+) -> Result<Found> {
+    let key = ObjectKey::Blob(id.clone(), digest);
+    match store.head(&key).await {
+        Ok(Some(meta)) if meta.size == digest.len && depth == Depth::Size => {
+            return Ok(Found::InPlace);
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(Found::Gone),
+        Err(err) => {
+            return Ok(Found::Unknown(format!(
+                "cannot look for {id} at {name}: {err:#}"
+            )));
+        }
+    }
+    Ok(match check_blob(store, id, digest).await? {
+        BlobCopy::Blob(()) => Found::InPlace,
+        BlobCopy::Damaged => Found::Damaged,
+        BlobCopy::Gone => Found::Gone,
+        BlobCopy::Unread(err) => Found::Unknown(format!("cannot read {id} at {name}: {err:#}")),
+    })
+}
+
 /// How the recorded copies of one blob are looked at.
 #[derive(Clone, Copy)]
 struct Look<'a> {
@@ -1510,46 +1544,11 @@ impl Look<'_> {
     /// stops counting at once: before the next destination is looked at, and
     /// before anything is tried about it.
     async fn at(&self, dest: &Dest) -> Result<Found> {
-        let id = self.id;
-        let digest = self.digest()?;
-        let key = ObjectKey::Blob(id.clone(), digest);
-        let meta = match dest.store.head(&key).await {
-            Ok(Some(meta)) => meta,
-            Ok(None) => {
-                self.lose(dest)?;
-                return Ok(Found::Gone);
-            }
-            Err(err) => {
-                return Ok(Found::Unknown(format!(
-                    "cannot look for {id} at {}: {err:#}",
-                    dest.name
-                )));
-            }
-        };
-        if meta.size != digest.len {
+        let found = copy_at(&dest.store, &dest.name, self.id, self.digest()?, self.depth).await?;
+        if matches!(found, Found::Gone | Found::Damaged) {
             self.lose(dest)?;
-            return Ok(Found::Damaged);
         }
-        if self.depth == Depth::Size {
-            return Ok(Found::InPlace);
-        }
-
-        // Read and compared a part at a time: nothing of it is kept.
-        match check_blob(&dest.store, id, digest).await? {
-            BlobCopy::Blob(()) => Ok(Found::InPlace),
-            BlobCopy::Damaged => {
-                self.lose(dest)?;
-                Ok(Found::Damaged)
-            }
-            BlobCopy::Gone => {
-                self.lose(dest)?;
-                Ok(Found::Gone)
-            }
-            BlobCopy::Unread(err) => Ok(Found::Unknown(format!(
-                "cannot read {id} at {}: {err:#}",
-                dest.name
-            ))),
-        }
+        Ok(found)
     }
 
     /// The digest that a copy on record is a copy of.
@@ -1709,6 +1708,58 @@ mod tests {
     use anyhow::anyhow;
     use bip39::{Language, Mnemonic};
     use std::fs;
+
+    /// A look of another size is not the store's last word: the copy is
+    /// read before it stops counting, and counts when it is the blob. Only
+    /// a read borne out by the body, or a confirmed absence, takes it off.
+    #[tokio::test]
+    async fn a_look_of_another_size_is_read_before_a_copy_stops_counting() -> Result<()> {
+        use crate::storage::{s3::mock::Answer, spool::Spooled};
+        let (mock, store) = crate::storage::s3::mocked().await?;
+        let blob: Vec<u8> = (0..=250_u8).cycle().take(3000).collect();
+        let id = BlobId::new("abcd1234")?;
+        let digest = BlobDigest::of(&blob);
+        store
+            .create_spooled(
+                &ObjectKey::Blob(id.clone(), digest),
+                &Spooled::of(blob.clone()),
+            )
+            .await?;
+        mock.hook(|request, state| {
+            (request.method == "HEAD").then(|| {
+                let mut reply = state.answer(request);
+                for (name, value) in &mut reply.headers {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        *value = "2".to_string();
+                    }
+                }
+                Answer::from(reply)
+            })
+        });
+        for depth in [Depth::Size, Depth::Bytes] {
+            let found = copy_at(&store, "d", &id, digest, depth).await?;
+            assert!(matches!(found, Found::InPlace), "{depth:?}");
+        }
+
+        // What a read bears out is damage; a confirmed absence is gone.
+        mock.hook(|_, _| None);
+        let name = mock
+            .state()
+            .objects
+            .keys()
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow!("no object"))?;
+        mock.state()
+            .objects
+            .insert(name, blob.get(..2900).unwrap_or_default().to_vec());
+        let found = copy_at(&store, "d", &id, digest, Depth::Size).await?;
+        assert!(matches!(found, Found::Damaged));
+        mock.state().objects.clear();
+        let found = copy_at(&store, "d", &id, digest, Depth::Size).await?;
+        assert!(matches!(found, Found::Gone));
+        Ok(())
+    }
 
     struct Fixture {
         _tmp: TempRoot,

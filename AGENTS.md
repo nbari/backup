@@ -92,7 +92,9 @@ content again. The catalog records, with the key of a blob, the
 digest of the sealed blob (`BlobDigest`: length and plain BLAKE3, `blob_len` and
 `blob_hash` in `Files`). A copy is passed on (`run` backfill, repair) only after
 its bytes are compared with that digest; `verify` compares the size, `verify
---deep` the bytes; a repair without a recorded copy to work from works from an
+--deep` the bytes, and a copy whose size differs is read before it counts as
+damaged (a look is the store's word, a read of another length is evidence);
+a repair without a recorded copy to work from works from an
 unrecorded one that matches, and puts it on disk again where it is before it
 counts. Both writers write a blob only through `engine::write::write_blob`: a
 blob sealed now is proposed first (`propose`, `Proposals`), the write is on

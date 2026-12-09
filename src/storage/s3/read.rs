@@ -303,8 +303,8 @@ impl S3Store {
         }
         // Another length counts only from an answer that describes the
         // object as a look does (its ETag and its date) and whose body bears
-        // it out, read no further than the blob would be: a shorter one to
-        // its end, a longer one to one byte past the blob's length.
+        // it out (see `bears_out`): a shorter one read to its end, a longer
+        // one until a chunk passes the blob's length.
         if from == 0 && given != len {
             if !described(&response) {
                 return Err(final_error(Kind::Protocol(
