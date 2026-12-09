@@ -920,17 +920,19 @@ fn unpublished(catalog: &SqliteCatalog, stores: &[Dest], lost: Vec<Lost>) -> Res
 
 /// What the object `key` at `store` is, against `digest`, as far as `depth`
 /// says: by its size, or by its bytes.
-async fn look_at(
-    store: &Store,
+async fn look_at<S: BlobStore>(
+    store: &S,
     key: &ObjectKey,
     digest: BlobDigest,
     depth: Depth,
 ) -> Result<BlobCopy<()>> {
+    // A look of another size is read before it is believed (see
+    // [`copy_at`]).
     Ok(match depth {
         Depth::Bytes => check_object(store, key, digest).await?,
         Depth::Size => match store.head(key).await {
             Ok(None) => BlobCopy::Gone,
-            Ok(Some(meta)) if meta.size != digest.len => BlobCopy::Damaged,
+            Ok(Some(meta)) if meta.size != digest.len => check_object(store, key, digest).await?,
             Ok(Some(_)) => BlobCopy::Blob(()),
             Err(err) => BlobCopy::Unread(err),
         },
@@ -1740,6 +1742,11 @@ mod tests {
             let found = copy_at(&store, "d", &id, digest, depth).await?;
             assert!(matches!(found, Found::InPlace), "{depth:?}");
         }
+
+        // So is a catalog or a head the destination has the credit of.
+        let key = ObjectKey::Blob(id.clone(), digest);
+        let found = look_at(&store, &key, digest, Depth::Size).await?;
+        assert!(matches!(found, BlobCopy::Blob(())));
 
         // What a read bears out is damage; a confirmed absence is gone.
         mock.hook(|_, _| None);

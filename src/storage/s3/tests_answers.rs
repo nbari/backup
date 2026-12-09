@@ -677,13 +677,15 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
 }
 
 /// Another length counts only when the body bears it out, read no further
-/// than the blob would be: a shorter object to its end, a longer one to one
-/// byte past the blob, however long it says it is.
+/// than the blob would be (a shorter object to its end, a longer one past the
+/// blob, however long it says it is), and a listing has the object at that
+/// length: a page that stands in for the object is not another object.
 #[tokio::test]
-async fn another_length_is_borne_out_by_the_body() -> Result<()> {
+async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
     let key = blob_key(&blob)?;
+    let name = store.name(&key);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
@@ -695,18 +697,24 @@ async fn another_length_is_borne_out_by_the_body() -> Result<()> {
             .header("Content-Length", length)
             .body(bytes(body))
     };
-    // (answer, bytes delivered, whether it is another object)
+    // (answer, bytes delivered, the length the bucket has, whether it is
+    // another object)
     let cases = [
-        (described("3005", 3005), 0, false),
-        (described("3005", 3005), 2999, false),
-        (described("3005", 3005), 3000, false),
-        (described("3005", 3005), 3001, true),
-        (described("1000000000000", 3001), 3001, true),
-        (described("2000", 2000), 1000, false),
-        (described("2000", 2000), 2000, true),
-        (described("0", 0), 0, true),
+        (described("3005", 3005), 0, 3005, false),
+        (described("3005", 3005), 2999, 3005, false),
+        (described("3005", 3005), 3000, 3005, false),
+        (described("3005", 3005), 3001, 3005, true),
+        (described("1000000000000", 3001), 3001, 3000, false),
+        (described("2000", 2000), 1000, 2000, false),
+        (described("2000", 2000), 2000, 2000, true),
+        (described("0", 0), 0, 0, true),
+        // A page in front of the bucket: whole, described, and not what the
+        // bucket has.
+        (described("55", 55), 55, 3000, false),
+        (described("3005", 3005), 3001, 3000, false),
     ];
-    for (answer, delivered, other) in cases {
+    for (answer, delivered, held, other) in cases {
+        mock.state().objects.insert(name.clone(), bytes(held));
         let sent = answer.clone();
         mock.hook(move |request, _| is_get(request).then(|| Answer::Cut(sent.clone(), delivered)));
         let copy = check_blob(&store, &BlobId::new("abcd1234")?, digest).await?;
@@ -716,14 +724,44 @@ async fn another_length_is_borne_out_by_the_body() -> Result<()> {
             .unwrap_err();
         let conflict = err.downcast_ref::<AlreadyThere>().is_some();
         if other {
-            assert!(matches!(copy, BlobCopy::Damaged), "{delivered}");
-            assert!(conflict, "{delivered}: {err:#}");
+            assert!(matches!(copy, BlobCopy::Damaged), "{delivered}/{held}");
+            assert!(conflict, "{delivered}/{held}: {err:#}");
         } else {
-            assert!(matches!(copy, BlobCopy::Unread(_)), "{delivered}");
-            assert!(!conflict, "{delivered}: {err:#}");
+            assert!(matches!(copy, BlobCopy::Unread(_)), "{delivered}/{held}");
+            assert!(!conflict, "{delivered}/{held}: {err:#}");
         }
     }
     mock.hook(|_, _| None);
+    Ok(())
+}
+
+/// A whole read is the object only from an answer that describes it (its
+/// `ETag` and date): a page of the blob's length is not other bytes there.
+#[tokio::test]
+async fn a_whole_read_without_a_description_says_nothing() -> Result<()> {
+    let (mock, store) = store().await?;
+    let blob = bytes(3000);
+    let key = blob_key(&blob)?;
+    let digest = crate::utils::hash::BlobDigest::of(&blob);
+    store
+        .create_spooled(&key, &Spooled::of(blob.clone()))
+        .await?;
+    mock.hook(|request, _| {
+        is_get(request).then(|| {
+            Reply::new(200)
+                .header("Content-Type", "text/html")
+                .header("Content-Length", "3000")
+                .body(vec![b'x'; 3000])
+                .into()
+        })
+    });
+    let copy = check_blob(&store, &BlobId::new("abcd1234")?, digest).await?;
+    assert!(matches!(copy, BlobCopy::Unread(_)));
+    mock.hook(|_, _| None);
+    assert!(matches!(
+        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        BlobCopy::Blob(())
+    ));
     Ok(())
 }
 

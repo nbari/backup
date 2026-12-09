@@ -52,6 +52,20 @@ impl S3Store {
         meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)))
     }
 
+    /// The size a listing gives the object `name`, `None` when it does not
+    /// have it.
+    async fn listed_size(&self, key: &ObjectKey, name: &str) -> Result<Option<u64>, S3Error> {
+        let mut size = None;
+        self.list(name, 2, key, |entry| {
+            if entry.key == name {
+                size = Some(entry.size);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(size)
+    }
+
     /// After a 404: `None` when a listing of the exact name does not have it,
     /// what a second look finds when it has. A listing that fails (no bucket
     /// included) is an error.
@@ -301,20 +315,32 @@ impl S3Store {
                 "a read of the whole object answered with a range",
             )));
         }
-        // Another length counts only from an answer that describes the
-        // object as a look does (its ETag and its date) and whose body bears
-        // it out (see `bears_out`): a shorter one read to its end, a longer
-        // one until a chunk passes the blob's length.
+        // A whole read is the object only from an answer that describes it
+        // as a look does (its ETag and its date): any other says nothing of
+        // the copy, whatever its body.
+        if from == 0 && !described(&response) {
+            return Err(final_error(Kind::Protocol(
+                "a read of the whole object without the ETag and the date of the object",
+            )));
+        }
+        // Another length counts only when the body bears it out (see
+        // `bears_out`: a shorter one read to its end, a longer one until a
+        // chunk passes the blob's length), and a listing, which a page that
+        // stands in for the object does not give, has the object at that
+        // length.
         if from == 0 && given != len {
-            if !described(&response) {
-                return Err(final_error(Kind::Protocol(
-                    "an answer of another length without the ETag and the date of the object",
-                )));
-            }
             // A body cut on its way is a read error like any other: tried
             // again within the budget, as nothing reached the sink.
             return Err(match bears_out(&mut response, given, len).await {
-                Ok(true) => Failure::Final(OtherLength { wanted: len }.into()),
+                Ok(true) => match self.listed_size(key, name).await {
+                    Ok(Some(size)) if size == given => {
+                        Failure::Final(OtherLength { wanted: len }.into())
+                    }
+                    Ok(_) => final_error(Kind::Protocol(
+                        "an answer of another length that a listing does not bear out",
+                    )),
+                    Err(err) => Failure::Final(undecided(err)),
+                },
                 Ok(false) => final_error(Kind::Protocol(
                     "an answer of another length that its body does not bear out",
                 )),
