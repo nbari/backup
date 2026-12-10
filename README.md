@@ -255,10 +255,6 @@ target is not used: mount or link it at another path and move it there with
 its records, `backup edit mybackup --rm-id 3 --to /mnt/disk-a` (the marker on
 the disk says it is that destination).
 
-A catalog takes a new format when its first S3 destination is added, and keeps
-it after that destination is removed: a release without S3 (0.4.0) cannot open
-it. A catalog that never had one stays in the format 0.4.0 opens.
-
 What backup assumes of a bucket, and what to set on it:
 
 - **One writer.** As with a disk, a backup has one writer: stop the former
@@ -689,16 +685,16 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens the catalogs of 0.4.0
-(format 12) and its own (format 13, which a catalog takes when its first S3
-destination is added). A catalog in another format is refused with a message
-and left untouched: that includes the catalogs of 0.3.0 and earlier (0.1.x
-stored names as text, 0.2.0 did not record what each destination holds, 0.3.0
-kept a random naming key and wrote its objects at the top of a destination).
+The catalog carries a format number. This version opens its own format (14)
+only. A catalog in another format is refused with a message and left
+untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
+as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random
+naming key and wrote its objects at the top of a destination, 0.4.0 and 0.4.1
+wrote formats 12 and 13).
 There are no migrations yet: remove `~/.backup/<name>.db` and
 `~/.backup/<name>.wkey` and create the backup again with `backup new`. The
 objects that 0.3.0 and earlier wrote at a destination are not read, and can be
-removed once the backup is made again. A release before 0.4.0 cannot open a
+removed once the backup is made again. An earlier release cannot open a
 catalog made by this version.
 
 Files added with `-f/--file` are scanned together with the directories. If one

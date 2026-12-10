@@ -1856,8 +1856,8 @@ mod tests {
             destinations: configured.clone(),
         })?;
         if with_s3 {
-            // As a catalog without S3 may hold one: never enrolled, at a
-            // host that s3m's config does not have.
+            // An S3 destination that was never enrolled, at a host that
+            // s3m's config does not have.
             configured.push("s3://example-bucket/prefix".to_string());
             SqliteCatalog::open(&cfg.join("t.db"))?
                 .set_destinations(&configured, &crate::db::sqlite::Idents::new())?;

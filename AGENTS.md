@@ -58,12 +58,7 @@ listing and log line uses `utils::format::escaped_path`. Destinations are text
 
 A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`. There are
 no migrations yet; add them there once real backups have to be kept. A catalog
-is created in `FORMAT_WITHOUT_S3` (12, which a release without S3 opens too)
-and takes `CATALOG_FORMAT` (13, the same tables) in the transaction that
-enrolls its first S3 destination, never to go back; both are read and written
-(`CATALOG_FORMATS`). A catalog in format 12 with S3 state (an S3 destination
-with an identity, a copy or an intended write, or a detached one that was not
-local) is refused on every open.
+in any other format is refused, and left as it was.
 
 ## Testing Guidelines
 

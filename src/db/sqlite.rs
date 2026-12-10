@@ -22,9 +22,7 @@ use std::{
 };
 use x25519_dalek::PublicKey;
 
-/// The catalog format a catalog takes when it enrolls its first S3
-/// destination, kept in `PRAGMA user_version`. This version reads and writes
-/// it and [`FORMAT_WITHOUT_S3`] ([`CATALOG_FORMATS`]); a catalog with any
+/// The catalog format, kept in `PRAGMA user_version`. A catalog with any
 /// other number is refused: there are no migrations yet, and a format this
 /// binary does not know must not be written to.
 ///
@@ -43,19 +41,11 @@ use x25519_dalek::PublicKey;
 /// (never released either) could hold a backup that `new` had not finished.
 /// Format 10 (never released) had no attempt number for an intended write,
 /// nor an index of file names by content, and format 11 (never released) did
-/// not count the copies recorded lost.
-pub(crate) const CATALOG_FORMAT: i64 = 13;
-
-/// The format of a catalog that has never enrolled an S3 destination: the
-/// tables of [`CATALOG_FORMAT`], which a release that knows no S3 opens too.
-/// A catalog is created in it, and leaves it, never to come back, in the
-/// transaction that enrolls its first S3 destination: a binary that would
-/// write S3 state as if it were not there cannot open it then. A catalog in
-/// this format with S3 state is refused (see `check_without_s3`).
-pub(crate) const FORMAT_WITHOUT_S3: i64 = 12;
-
-/// The formats this version reads and writes.
-const CATALOG_FORMATS: [i64; 2] = [FORMAT_WITHOUT_S3, CATALOG_FORMAT];
+/// not count the copies recorded lost. Formats 12 and 13 (0.4.0 and 0.4.1, the
+/// same tables as this one) were one format in two numbers: a catalog took 13
+/// when it enrolled its first S3 destination, so that 0.4.0, which knew no
+/// S3, could not open it.
+pub(crate) const CATALOG_FORMAT: i64 = 14;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -2400,7 +2390,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     )?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-    tx.pragma_update(None, "user_version", FORMAT_WITHOUT_S3)?;
+    tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     tx.commit()?;
 
     Ok(())
@@ -2440,15 +2430,12 @@ fn check_catalog_format(conn: &Connection) -> Result<()> {
     let format = format_number(conn)?;
 
     if application_id(conn)? == APPLICATION_ID {
-        if format == FORMAT_WITHOUT_S3 {
-            return check_without_s3(conn);
-        }
-        if CATALOG_FORMATS.contains(&format) {
+        if format == CATALOG_FORMAT {
             return Ok(());
         }
         return Err(anyhow!(
             "Catalog format {format} is not supported by this version of backup, which \
-             uses formats {FORMAT_WITHOUT_S3} and {CATALOG_FORMAT}"
+             uses format {CATALOG_FORMAT}"
         ));
     }
     if has_table(conn, EARLIER_VERSIONS_TABLE)? {
@@ -2458,52 +2445,6 @@ fn check_catalog_format(conn: &Connection) -> Result<()> {
         ));
     }
     Err(anyhow!("Not a backup catalog"))
-}
-
-/// Refuse a catalog in [`FORMAT_WITHOUT_S3`] that has S3 state: an S3
-/// destination with an identity, a write intended there or a copy counted
-/// there, or a detached destination that was not local. A release that knows
-/// no S3 opens such a catalog, and would publish it; backup's commands never
-/// make one (only its library could), so it is refused before any use. An S3
-/// destination without any of that (a placeholder) is no state: it stays, to
-/// be shown and removed.
-fn check_without_s3(conn: &Connection) -> Result<()> {
-    let s3_state: bool = conn.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM Destinations
-             WHERE (kind = 's3'
-                    AND (ident IS NOT NULL
-                         OR EXISTS (SELECT 1 FROM BlobCopies
-                                    WHERE BlobCopies.dest_id = Destinations.dest_id)
-                         OR EXISTS (SELECT 1 FROM WriteIntents
-                                    WHERE WriteIntents.dest_id = Destinations.dest_id)))
-                OR (kind = 'detached' AND substr(target, 1, ?1) <> ?2)
-         )",
-        params![
-            i64::try_from(crate::storage::DETACHED_PREFIX.len())?,
-            crate::storage::DETACHED_PREFIX
-        ],
-        |row| row.get(0),
-    )?;
-    if s3_state {
-        return Err(anyhow!(
-            "This catalog (format {FORMAT_WITHOUT_S3}) has the state of an S3 destination, \
-             which only format {CATALOG_FORMAT} can have: it was not made by backup's \
-             commands, and is not used"
-        ));
-    }
-    Ok(())
-}
-
-/// Raise the format of the catalog `tx` writes to [`CATALOG_FORMAT`], in the
-/// transaction that enrolls an S3 destination; a catalog that has S3 state in
-/// [`FORMAT_WITHOUT_S3`] is refused before anything is changed.
-fn raise_for_s3(tx: &Connection) -> Result<()> {
-    if format_number(tx)? == FORMAT_WITHOUT_S3 {
-        check_without_s3(tx)?;
-        tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
-    }
-    Ok(())
 }
 
 /// Read the backup public key from a `SQLite` database.
@@ -2894,9 +2835,6 @@ fn add_destination(conn: &Connection, target: &str, ident: Option<&[u8; 16]>) ->
         return Err(anyhow!(
             "Cannot add the destination {target}: it was not enrolled (it has no marker)"
         ));
-    }
-    if kind == DestinationKind::S3 && ident.is_some() {
-        raise_for_s3(conn)?;
     }
     let added = conn.execute(
         "INSERT INTO Destinations (kind, target, ident) VALUES (?1, ?2, ?3)",
@@ -3365,8 +3303,7 @@ fn give_up_place(tx: &Connection, there: &str, dest_id: i64, rebound: &mut Rebou
 }
 
 /// Refuse records at an S3 destination that was never enrolled: nothing is
-/// written there, so nothing is on record of it, and a catalog without S3
-/// may hold it only so (see `check_without_s3`).
+/// written there, so nothing is on record of it.
 fn holds_records(conn: &Connection, dest_id: i64) -> Result<()> {
     let placeholder: bool = conn
         .query_row(
@@ -5285,80 +5222,6 @@ mod tests {
         Ok(())
     }
 
-    /// A catalog leaves the format a release without S3 opens only in the
-    /// transaction that enrolls an S3 destination; until then an S3
-    /// placeholder (no identity, no records) is no state. A catalog in that
-    /// format with S3 state (only the library could make one) is refused on
-    /// every open, a reader's too, before anything is used.
-    #[test]
-    fn only_an_s3_enrollment_leaves_the_format_without_s3() -> Result<()> {
-        let (dir, catalog) = catalog()?;
-        let db_path = dir.path().join("t.db");
-        let placeholder = "s3://host/bucket/old".to_string();
-        catalog.set_destinations(std::slice::from_ref(&placeholder), &Idents::new())?;
-        drop(catalog);
-        assert_eq!(user_version(&db_path)?, FORMAT_WITHOUT_S3);
-        drop(SqliteCatalog::open(&db_path)?);
-        drop(SqliteCatalog::open_to_read(&db_path)?);
-
-        let s3_row = "(SELECT dest_id FROM Destinations WHERE kind = 's3')";
-        for (name, state) in [
-            (
-                "ident.db",
-                "UPDATE Destinations SET ident = zeroblob(16) WHERE kind = 's3'".to_string(),
-            ),
-            (
-                "copy.db",
-                format!(
-                    "INSERT INTO BlobCopies (file_id, dest_id, state) VALUES (1, {s3_row}, 'uploaded')"
-                ),
-            ),
-            (
-                "intent.db",
-                format!(
-                    "INSERT INTO WriteIntents (file_id, dest_id, blob_len, blob_hash, state, attempt)
-                     VALUES (1, {s3_row}, 1, zeroblob(32), 'intended', 1)"
-                ),
-            ),
-            (
-                "detached.db",
-                "INSERT INTO Destinations (kind, target, ident)
-                 VALUES ('detached', 'detached-s3:00', randomblob(16))"
-                    .to_string(),
-            ),
-        ] {
-            let path = dir.path().join(name);
-            std::fs::copy(&db_path, &path)?;
-            // A copy or an intent of a content the catalog has not (one
-            // stands for any): the check looks at the destination alone.
-            Connection::open(&path)?.execute_batch(&format!("PRAGMA foreign_keys = OFF; {state}"))?;
-            let before = std::fs::read(&path)?;
-            for open in [SqliteCatalog::open, SqliteCatalog::open_to_read] {
-                let Err(error) = open(&path) else {
-                    return Err(anyhow!("{name} was opened"));
-                };
-                assert!(
-                    error.to_string().contains("the state of an S3 destination"),
-                    "{name}: {error}"
-                );
-            }
-            assert_eq!(std::fs::read(&path)?, before, "{name}");
-        }
-
-        // The first enrollment raises it, in its transaction; nothing lowers it.
-        let catalog = SqliteCatalog::open(&db_path)?;
-        let enrolled = "s3://host/bucket/new".to_string();
-        let both = [placeholder, enrolled.clone()];
-        catalog.set_destinations(&both, &Idents::from([(enrolled, [9; 16])]))?;
-        catalog.set_destinations(&both[..1], &Idents::new())?;
-        drop(catalog);
-        assert_eq!(user_version(&db_path)?, CATALOG_FORMAT);
-        drop(SqliteCatalog::open(&db_path)?);
-        drop(SqliteCatalog::open_to_read(&db_path)?);
-
-        Ok(())
-    }
-
     /// A catalog is folded into one file once a connection that still holds
     /// it lets it go, with what was committed in its log; one that is not
     /// there is not made.
@@ -6140,7 +6003,7 @@ mod tests {
         let version = scan(&catalog, &[(b"/b/a", "h")])?;
         drop(catalog);
 
-        assert_eq!(user_version(&db_path)?, FORMAT_WITHOUT_S3);
+        assert_eq!(user_version(&db_path)?, CATALOG_FORMAT);
         assert_eq!(
             application_id(&Connection::open(&db_path)?)?,
             APPLICATION_ID
@@ -6180,8 +6043,7 @@ mod tests {
              CREATE TABLE BackupVersions (version_id INTEGER PRIMARY KEY);
              INSERT INTO Paths (path) VALUES ('/b');",
         )?;
-        // A catalog in a later format, and one in the format before this one,
-        // which did not record what each destination holds.
+        // A catalog in a later format, and one in the format before this one.
         let later = dir.path().join("later.db");
         create_metadata_schema(&later)?;
         Connection::open(&later)?.pragma_update(None, "user_version", CATALOG_FORMAT + 1)?;
@@ -6193,7 +6055,7 @@ mod tests {
                  CREATE TABLE config_destinations (id INTEGER PRIMARY KEY, target TEXT) STRICT;
                  PRAGMA application_id = {APPLICATION_ID};
                  PRAGMA user_version = {};",
-                FORMAT_WITHOUT_S3 - 1
+                CATALOG_FORMAT - 1
             ),
         )?;
         // Databases that are not catalogs, whatever they carry: nothing, a format
@@ -6224,7 +6086,7 @@ mod tests {
         let unsupported = |format: i64| format!("Catalog format {format} is not supported");
         let (too_new, too_old) = (
             unsupported(CATALOG_FORMAT + 1),
-            unsupported(FORMAT_WITHOUT_S3 - 1),
+            unsupported(CATALOG_FORMAT - 1),
         );
         for (db_path, message, attempts) in [
             (
@@ -6258,7 +6120,7 @@ mod tests {
 
         // An empty database is what `initialize` starts from.
         SqliteCatalog::initialize(&empty)?;
-        assert_eq!(user_version(&empty)?, FORMAT_WITHOUT_S3);
+        assert_eq!(user_version(&empty)?, CATALOG_FORMAT);
 
         Ok(())
     }
