@@ -70,6 +70,9 @@ pub struct Selection {
     files: Vec<RestoreEntry>,
     /// The directories, links, pipes, sockets and devices, by path.
     others: Vec<ScannedEntry>,
+    /// The directories of the backup above the path selected: made, or
+    /// checked, with what is selected, and only then.
+    above: Vec<ScannedEntry>,
 }
 
 impl Selection {
@@ -83,7 +86,7 @@ impl Selection {
     /// others.
     #[must_use]
     pub fn entry_count(&self) -> usize {
-        self.files.len() + self.others.len()
+        self.files.len() + self.others.len() + self.above.len()
     }
 
     /// For each configured destination, whether it holds the version in full.
@@ -131,6 +134,7 @@ pub fn select_as(
 
     let mut files = catalog.restore_entries(version)?;
     let mut others = catalog.other_entries(version)?;
+    let mut above = Vec::new();
     if let Some(target) = target {
         let wanted = match parse_target(target)? {
             ViewTarget::Id(id) => catalog.file_path_at_version(id, version)?.ok_or_else(|| {
@@ -146,6 +150,17 @@ pub fn select_as(
             })?,
         };
         let not_a_directory = |other: &ScannedEntry| other.special != Special::Directory;
+        // The directories of the backup above it are selected with it: each
+        // is made with its attributes as a restore of everything makes it,
+        // and one that exists is checked as such (one that would open what
+        // is restored to others is not restored into).
+        above = others
+            .iter()
+            .filter(|other| {
+                !not_a_directory(other) && other.path != wanted && wanted.starts_with(&other.path)
+            })
+            .cloned()
+            .collect();
         if files.iter().any(|file| file.path == wanted)
             || others
                 .iter()
@@ -176,6 +191,7 @@ pub fn select_as(
         version,
         files,
         others,
+        above,
     }))
 }
 
@@ -187,6 +203,10 @@ pub struct RestoreOptions {
     /// Replace a file or a link that has the name of a restored file. Without
     /// it, what exists is left alone, and the file is not restored.
     pub overwrite: bool,
+    /// Restore onto a volume that gives what is made more access than asked
+    /// (one without modes, such as FAT). Without it, such a volume is
+    /// refused before anything is written there.
+    pub wider_modes: bool,
 }
 
 /// What a restore did.
@@ -209,11 +229,11 @@ pub struct RestoreReport {
     /// not let give them), or a set-id or sticky bit the system refused. They
     /// have no set-id bit of another, and their group no more access than
     /// everyone else.
-    pub not_owned: usize,
+    pub not_owned: Vec<PathBuf>,
     /// The entries in place with more access than on record: the volume
     /// restored into did not keep the mode they were given (one without
     /// modes, such as FAT).
-    pub wider: usize,
+    pub wider: Vec<PathBuf>,
     /// The entries that were not written because something has their name.
     pub existing: Vec<PathBuf>,
     /// The entries that could not be restored, each with the reason.
@@ -268,32 +288,35 @@ struct Context<'a> {
 struct ContentOutcome {
     restored: usize,
     bytes: u64,
-    not_owned: usize,
-    wider: usize,
+    not_owned: Vec<PathBuf>,
+    wider: Vec<PathBuf>,
     existing: Vec<PathBuf>,
     failed: Vec<(PathBuf, String)>,
     unrecorded: bool,
 }
 
 impl RestoreReport {
-    /// Count an entry in place by what it was `given` of its attributes.
-    fn tally(&mut self, given: Given) {
-        match given {
-            Given::Whole => {}
-            Given::Less => self.not_owned += 1,
-            Given::Wider => self.wider += 1,
-        }
+    /// Tell the entry at `path`, in place, by what it was `given` of its
+    /// attributes.
+    fn tally(&mut self, path: &Path, given: Given) {
+        tally(&mut self.not_owned, &mut self.wider, path, given);
     }
 }
 
 impl ContentOutcome {
-    /// Count a file in place by what it was `given` of its attributes.
-    fn tally(&mut self, given: Given) {
-        match given {
-            Given::Whole => {}
-            Given::Less => self.not_owned += 1,
-            Given::Wider => self.wider += 1,
-        }
+    /// Tell the file at `path`, in place, by what it was `given` of its
+    /// attributes.
+    fn tally(&mut self, path: &Path, given: Given) {
+        tally(&mut self.not_owned, &mut self.wider, path, given);
+    }
+}
+
+/// Put `path` in `less` or `wider` by what it was `given`.
+fn tally(less: &mut Vec<PathBuf>, wider: &mut Vec<PathBuf>, path: &Path, given: Given) {
+    match given {
+        Given::Whole => {}
+        Given::Less => less.push(path.to_path_buf()),
+        Given::Wider => wider.push(path.to_path_buf()),
     }
 }
 
@@ -320,27 +343,19 @@ pub async fn restore(
         name,
         version,
         mut files,
-        others,
+        mut others,
+        above,
     } = selection;
 
     // Derived once: every key of the backup is unwrapped with the private
     // key, and what is restored is checked with the naming key. Restore needs
     // no key cache.
-    let keys = backup_keys(mnemonic)?;
-    // The bytes are compared: two encodings of one point compare equal as
-    // keys, and a key is wrapped to the bytes on record.
-    if keys.public_key.as_bytes() != catalog.public_key()?.as_bytes() {
-        return Err(anyhow!(
-            "Incorrect mnemonic: it is not the one of backup \"{name}\"."
-        ));
-    }
-    let private_key = keys.private_key;
-    let naming_key = Arc::new(keys.naming_key);
+    let (private_key, naming_key) = keys_of(&catalog, mnemonic, &name)?;
 
     let mut report = RestoreReport {
         version,
         selected: files.len(),
-        others_selected: others.len(),
+        others_selected: others.len() + above.len(),
         ..RestoreReport::default()
     };
     if files.is_empty() && others.is_empty() {
@@ -359,10 +374,12 @@ pub async fn restore(
             .map(|file| (file.path, NO_DESTINATION.to_string()))
             .collect();
         if others.is_empty() {
+            report.others_selected = 0;
             report.failed.sort();
             return Ok(report);
         }
     }
+    others.extend(above);
     let holders = catalog.recorded_copies_of_versions()?;
     let Place {
         output,
@@ -418,8 +435,8 @@ pub async fn restore(
         };
         report.restored += outcome.restored;
         report.bytes += outcome.bytes;
-        report.not_owned += outcome.not_owned;
-        report.wider += outcome.wider;
+        report.not_owned.extend(outcome.not_owned);
+        report.wider.extend(outcome.wider);
         report.existing.extend(outcome.existing);
         report.failed.extend(outcome.failed);
         report.unrecorded += usize::from(outcome.unrecorded);
@@ -435,8 +452,28 @@ pub async fn restore(
     report.existing.sort();
     report.failed.sort();
     report.left_out.sort();
+    report.not_owned.sort();
+    report.wider.sort();
 
     Ok(report)
+}
+
+/// The keys a restore of backup `name` reads with: from `mnemonic`, which
+/// has to be the backup's.
+fn keys_of(
+    catalog: &SqliteCatalog,
+    mnemonic: &Mnemonic,
+    name: &str,
+) -> Result<(StaticSecret, Arc<Zeroizing<[u8; 32]>>)> {
+    let keys = backup_keys(mnemonic)?;
+    // The bytes are compared: two encodings of one point compare equal as
+    // keys, and a key is wrapped to the bytes on record.
+    if keys.public_key.as_bytes() != catalog.public_key()?.as_bytes() {
+        return Err(anyhow!(
+            "Incorrect mnemonic: it is not the one of backup \"{name}\"."
+        ));
+    }
+    Ok((keys.private_key, Arc::new(keys.naming_key)))
 }
 
 /// The `files` and `specials` that are not below a directory that could not
@@ -591,7 +628,7 @@ async fn make_specials(
         match outcome {
             Ok(Ok((Written::Restored(_), as_recorded))) => {
                 report.others_made += 1;
-                report.tally(as_recorded);
+                report.tally(&special.path, as_recorded);
             }
             Ok(Ok((Written::Exists, _))) => report.existing.push(special.path.clone()),
             Ok(Err(err)) => report
@@ -621,7 +658,7 @@ async fn settle_directories(
         match settled {
             Ok(Ok(Settled::Applied(as_recorded) | Settled::Kept(as_recorded))) => {
                 report.others_made += 1;
-                report.tally(as_recorded);
+                report.tally(&directory.path, as_recorded);
             }
             Ok(Ok(Settled::Differs)) => report.existing.push(directory.path.clone()),
             Ok(Err(err)) => report
@@ -742,6 +779,7 @@ fn open_output(
         &options.into,
         OutputOptions {
             overwrite: options.overwrite,
+            wider_modes: options.wider_modes,
             kept_out: kept_out.clone(),
             kept_free,
         },
@@ -917,7 +955,7 @@ async fn restore_content(
             Ok(Ok((Written::Restored(bytes), as_recorded))) => {
                 outcome.restored += 1;
                 outcome.bytes += bytes;
-                outcome.tally(as_recorded);
+                outcome.tally(path, as_recorded);
             }
             Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
             Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
@@ -1328,6 +1366,7 @@ mod tests {
             let options = RestoreOptions {
                 into: out.to_path_buf(),
                 overwrite,
+                wider_modes: false,
             };
             restore(selection, &self.mnemonic, &options).await
         }
@@ -1509,6 +1548,49 @@ mod tests {
         Ok(())
     }
 
+    /// A file selected alone comes with the directories of the backup above
+    /// it: made with their attributes, and one that exists checked, so a
+    /// directory that would open the file to others is not restored into.
+    #[tokio::test]
+    async fn the_directories_above_a_file_come_with_it() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = backup(1)?;
+        fx.put("private/notes.txt", b"mine")?;
+        fs::set_permissions(fx.src.join("private"), fs::Permissions::from_mode(0o750))?;
+        fx.run().await?;
+        let target = fx.src.join("private/notes.txt");
+
+        let out = fx.out("out");
+        let report = fx
+            .restore(&out, Some(target.as_os_str()), None, false)
+            .await?;
+        assert!(report.is_complete(), "{report:?}");
+        let mode =
+            |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o7777) };
+        assert_eq!(mode(&fx.restored(&out, "private"))?, 0o750);
+
+        let open = fx.out("open");
+        let private = fx.restored(&open, "private");
+        fs::create_dir_all(&private)?;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o777))?;
+        let report = fx
+            .restore(&open, Some(target.as_os_str()), None, false)
+            .await?;
+        let failed: Vec<&Path> = report
+            .failed
+            .iter()
+            .map(|(path, _)| path.as_path())
+            .collect();
+        assert_eq!(
+            failed,
+            vec![fx.src.join("private").as_path(), target.as_path()]
+        );
+        assert!(!private.join("notes.txt").exists());
+
+        Ok(())
+    }
+
     /// Assert that nothing in `directories` has the name of a temporary
     /// file or directory of a restore.
     fn no_temporary_names(directories: &[&Path]) -> Result<()> {
@@ -1635,7 +1717,7 @@ mod tests {
         assert_eq!(look(&there)?, look(&fx.src.join("empty"))?);
         assert_eq!(look(&link)?.0, "link to run.sh");
         // Their own: what the restorer is given back is its own.
-        assert_eq!(report.not_owned, 0);
+        assert_eq!(report.not_owned, Vec::<PathBuf>::new());
         // Nothing is left of the directories that links and pipes were
         // made in.
         no_temporary_names(&[&restored, &fx.restored(&again, "")])?;
@@ -2015,6 +2097,7 @@ mod tests {
         let options = RestoreOptions {
             into: out.clone(),
             overwrite: true,
+            wider_modes: false,
         };
         let Err(err) = restore(selection, &other, &options).await else {
             return Err(anyhow!("restored with a mnemonic of another backup"));

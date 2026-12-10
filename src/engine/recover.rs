@@ -819,6 +819,7 @@ mod tests {
                 &RestoreOptions {
                     into: out.to_path_buf(),
                     overwrite: false,
+                    wider_modes: false,
                 },
             )
             .await?;

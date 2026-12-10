@@ -64,6 +64,15 @@ pub fn command() -> Command {
                 .help("Replace what exists where an entry is restored, and give directories that exist their attributes")
                 .action(ArgAction::SetTrue),
         )
+        .arg(
+            Arg::new("wider-modes")
+                .long("wider-modes")
+                .help(
+                    "Restore onto a volume that keeps no modes (FAT), where entries get more \
+                     access than on record; each is listed",
+                )
+                .action(ArgAction::SetTrue),
+        )
 }
 
 #[cfg(test)]

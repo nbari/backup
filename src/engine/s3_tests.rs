@@ -476,6 +476,7 @@ async fn restore_all(cfg: &std::path::Path, phrase: &str, out: &std::path::Path)
         &RestoreOptions {
             into: out.to_path_buf(),
             overwrite: false,
+            wider_modes: false,
         },
     )
     .await?;

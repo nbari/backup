@@ -681,9 +681,13 @@ Current limits of `restore`:
   group's has no set-group-id bit, and the mode is narrowed so that nobody
   gains access by the change (the group it has now and everyone else get
   only what both the recorded group and everyone else had). A set-id or
-  sticky bit the system refuses is left off. The summary counts such
-  entries, and apart from them those that have more access than on record
-  because the volume does not keep modes (FAT). A directory that cannot be
+  sticky bit the system refuses is left off, keeping as many of the others
+  as it allows. Each such entry is listed, also with `-q`.
+- **Volumes without modes.** A volume that gives what is made more access
+  than asked (FAT mounted with a mask that lets others read) is refused
+  before anything is written to it: mount it with a private mask
+  (`umask=077`), or pass `--wider-modes`, and each entry that has more
+  access than on record is listed. A directory that cannot be
   made or prepared fails what is below it as well. On a volume that gives
   every client one owner (NFS `all_squash`), nothing the restore makes is
   its own alone, so links and pipes made there are only as safe as that
@@ -696,10 +700,11 @@ Current limits of `restore`:
   a sticky bit it lacks) is not restored into at all without `--overwrite`.
   With `--overwrite` it gives nobody but its owner more than the recorded
   mode while it is filled, and takes that mode at the end; a
-  restore that is stopped can leave it writable by its owner. A directory
-  made on the way to what is selected that is not selected itself (the
-  directories above a single file, `--into` itself) is its owner's alone
-  (`0700`). Hard links, access control lists and extended attributes are not
+  restore that is stopped can leave it writable by its owner. The directories of the backup above what is
+  selected come with it (a single file is restored with the directories it
+  was in, made with their attributes, or checked when they exist); one made
+  on the way that is not in the backup (`--into` itself, the directories
+  above a source) is its owner's alone (`0700`). Hard links, access control lists and extended attributes are not
   restored.
 - There is no restore to the original paths by default: `--into` is required.
   (`--into /` writes each file where it was, with the limits above.)

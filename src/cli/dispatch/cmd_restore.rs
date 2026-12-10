@@ -17,5 +17,6 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("A directory to restore into is required"))?,
         overwrite: matches.get_flag("overwrite"),
+        wider_modes: matches.get_flag("wider-modes"),
     })
 }

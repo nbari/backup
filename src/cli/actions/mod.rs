@@ -91,6 +91,8 @@ pub enum Action {
         version: Option<i64>,
         into: PathBuf,
         overwrite: bool,
+        /// Restore onto a volume that gives entries more access than asked.
+        wider_modes: bool,
     },
     Recover {
         name: String,

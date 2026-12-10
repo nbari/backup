@@ -33,6 +33,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         version,
         into,
         overwrite,
+        wider_modes,
     } = action
     else {
         return Ok(());
@@ -60,7 +61,12 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     }
 
     let mnemonic = ask_for_mnemonic(&name)?;
-    let report = restore(selection, &mnemonic, &RestoreOptions { into, overwrite }).await?;
+    let options = RestoreOptions {
+        into,
+        overwrite,
+        wider_modes,
+    };
+    let report = restore(selection, &mnemonic, &options).await?;
     drop(mnemonic);
 
     for line in problem_lines(&report) {
@@ -133,6 +139,39 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
     for (path, why) in report.left_out.iter().take(FAILURES_SHOWN) {
         lines.push(format!("Left out: {}: {why}", escaped_path(path)));
     }
+    // Told also with `--quiet`: what is in place is not all that is on
+    // record.
+    for path in report.wider.iter().take(FAILURES_SHOWN) {
+        lines.push(format!(
+            "More access than on record: {} (the volume keeps no modes)",
+            escaped_path(path)
+        ));
+    }
+    if let Some(more) = report
+        .wider
+        .len()
+        .checked_sub(FAILURES_SHOWN)
+        .filter(|more| *more > 0)
+    {
+        lines.push(format!("(and {more} more with more access than on record)"));
+    }
+    for path in report.not_owned.iter().take(FAILURES_SHOWN) {
+        lines.push(format!(
+            "Not all on record given: {} (an owner or a group, which only root gives back, or \
+             mode bits the system refused or the volume does not keep; nobody gains access by \
+             it)",
+            escaped_path(path)
+        ));
+    }
+    if let Some(more) = report
+        .not_owned
+        .len()
+        .checked_sub(FAILURES_SHOWN)
+        .filter(|more| *more > 0)
+    {
+        lines.push(format!("(and {more} more not given all on record)"));
+    }
+
     for (path, reason) in problems.iter().take(FAILURES_SHOWN) {
         let reason = reason.unwrap_or("exists and was left alone (see --overwrite)");
         lines.push(format!("Not restored: {}: {reason}", escaped_path(path)));
@@ -185,27 +224,6 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
         lines.push(format!(
             "{} could not be restored.",
             entries(report.failed.len())
-        ));
-    }
-    if report.not_owned > 0 {
-        lines.push(format!(
-            "{} not given all that is on record: an owner or a group, which only root gives \
-             back, or a set-id or sticky bit the system refused. A set-id bit stays only with \
-             the owner or group it was recorded for, and nobody gains access by the change.",
-            match report.not_owned {
-                1 => "1 entry is".to_string(),
-                n => format!("{n} entries are"),
-            }
-        ));
-    }
-    if report.wider > 0 {
-        lines.push(format!(
-            "{} more access than on record: the volume restored into does not keep the mode \
-             given (one without modes, such as FAT).",
-            match report.wider {
-                1 => "1 entry has".to_string(),
-                n => format!("{n} entries have"),
-            }
         ));
     }
     if report.unrecorded > 0 {
