@@ -664,7 +664,7 @@ mod tests {
     fn scanned(path: &str, hash: &str) -> ScannedFile {
         ScannedFile {
             path: PathBuf::from(path),
-            hash: hash.to_string(),
+            hash: crate::utils::hash::ContentId::named(hash),
         }
     }
 

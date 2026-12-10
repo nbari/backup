@@ -3,14 +3,17 @@ use crate::{
     utils::{
         crypto::{content_key_aad, encrypt, generate_file_key},
         format::escaped_path,
-        hash::BlobDigest,
+        hash::{BlobDigest, ContentId},
     },
 };
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef},
+};
 use scheduled_thread_pool::{OnPoolDropBehavior, ScheduledThreadPool};
 use std::{
     cmp,
@@ -44,8 +47,9 @@ use x25519_dalek::PublicKey;
 /// not count the copies recorded lost. Formats 12 and 13 (0.4.0 and 0.4.1, the
 /// same tables as this one) were one format in two numbers: a catalog took 13
 /// when it enrolled its first S3 destination, so that 0.4.0, which knew no
-/// S3, could not open it.
-pub(crate) const CATALOG_FORMAT: i64 = 14;
+/// S3, could not open it. Format 14 kept a content id as 64 hexadecimal
+/// characters of text.
+pub(crate) const CATALOG_FORMAT: i64 = 15;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -71,7 +75,27 @@ const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 #[derive(Clone, Debug)]
 pub struct ScannedFile {
     pub path: PathBuf,
-    pub hash: String,
+    pub hash: ContentId,
+}
+
+/// A content id is bound and read as its 32 bytes, the one place the catalog
+/// converts it; a value of another length is refused.
+impl ToSql for ContentId {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_bytes())))
+    }
+}
+
+impl FromSql for ContentId {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let bytes = value.as_blob()?;
+        <[u8; 32]>::try_from(bytes)
+            .map(Self::from_bytes)
+            .map_err(|_| FromSqlError::InvalidBlobSize {
+                expected_size: 32,
+                blob_size: bytes.len(),
+            })
+    }
 }
 
 /// A place the backup's blobs are stored in (a `Destinations` row).
@@ -247,7 +271,7 @@ pub struct SealedKey<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WriteIntent {
     /// The content id.
-    pub hash: String,
+    pub hash: ContentId,
     /// Where the blob was to be written.
     pub dest_id: i64,
     /// The digest of the blob that was to be written.
@@ -307,7 +331,7 @@ pub struct ScanRecord<'a> {
 pub struct ContentToCheck {
     pub file_id: i64,
     /// Its content id.
-    pub id: String,
+    pub id: ContentId,
     /// The destinations recorded as holding its blob.
     pub holders: Vec<i64>,
     /// Whether a version has it, so that every destination is to hold its
@@ -322,7 +346,7 @@ pub struct ContentToCheck {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RestoreEntry {
     pub path: PathBuf,
-    pub hash: String,
+    pub hash: ContentId,
 }
 
 /// A file entry for browsing: its stable id (`FileNames.name_id`) and full path.
@@ -543,7 +567,7 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be queried.
-    pub fn is_stored(&self, hash: &str) -> Result<bool> {
+    pub fn is_stored(&self, hash: &ContentId) -> Result<bool> {
         let conn = self.pool.get()?;
         Ok(get_file_id(&conn, hash)?.is_some())
     }
@@ -553,7 +577,7 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be queried or the stored key is malformed.
-    pub fn wrapped_content_key(&self, hash: &str) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+    pub fn wrapped_content_key(&self, hash: &ContentId) -> Result<Option<(Vec<u8>, [u8; 32])>> {
         let conn = self.pool.get()?;
 
         let row = conn
@@ -675,7 +699,7 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be queried or the digest is malformed.
-    pub fn blob_digest(&self, hash: &str) -> Result<Option<BlobDigest>> {
+    pub fn blob_digest(&self, hash: &ContentId) -> Result<Option<BlobDigest>> {
         let conn = self.pool.get()?;
         let row: Option<(Option<i64>, Option<Vec<u8>>)> = conn
             .query_row(
@@ -701,7 +725,7 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be queried.
-    pub fn recorded_copies(&self) -> Result<HashMap<String, Vec<i64>>> {
+    pub fn recorded_copies(&self) -> Result<HashMap<ContentId, Vec<i64>>> {
         let conn = self.pool.get()?;
         recorded_copies(&conn, false)
     }
@@ -712,7 +736,7 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be queried.
-    pub fn recorded_copies_of_versions(&self) -> Result<HashMap<String, Vec<i64>>> {
+    pub fn recorded_copies_of_versions(&self) -> Result<HashMap<ContentId, Vec<i64>>> {
         let conn = self.pool.get()?;
         recorded_copies(&conn, true)
     }
@@ -735,7 +759,7 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if a content id is not in the catalog or the update fails.
-    pub fn record_copy_states(&self, changes: &[(String, i64, CopyState)]) -> Result<()> {
+    pub fn record_copy_states(&self, changes: &[(ContentId, i64, CopyState)]) -> Result<()> {
         let mut conn = self.pool.get()?;
         // The write lock from the start: a transaction that reads first and
         // then finds another writer in its way fails instead of waiting.
@@ -916,7 +940,7 @@ impl SqliteCatalog {
     #[cfg(test)]
     pub fn record_sealed_copy(
         &self,
-        hash: &str,
+        hash: &ContentId,
         sealed: &SealedKey<'_>,
         stored_at: i64,
     ) -> Result<()> {
@@ -950,7 +974,7 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the encoding on record is still needed, or the
     /// update fails.
-    pub fn propose(&self, hash: &str, sealed: &SealedKey<'_>) -> Result<()> {
+    pub fn propose(&self, hash: &ContentId, sealed: &SealedKey<'_>) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -991,7 +1015,7 @@ impl SqliteCatalog {
     /// record (or, while there is one, the proposed one), if a copy of the content is on record there already,
     /// if another write there was not reconciled, or if another blob was found
     /// at its name there (that is never written over).
-    pub fn intend_write(&self, hash: &str, dest_id: i64, digest: BlobDigest) -> Result<i64> {
+    pub fn intend_write(&self, hash: &ContentId, dest_id: i64, digest: BlobDigest) -> Result<i64> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1093,7 +1117,7 @@ impl SqliteCatalog {
     /// encoding on record is still needed, or if the update fails.
     pub fn record_written_copy(
         &self,
-        hash: &str,
+        hash: &ContentId,
         dest_id: i64,
         digest: BlobDigest,
         attempt: i64,
@@ -1157,8 +1181,13 @@ impl SqliteCatalog {
                 ))
             })?;
             for row in rows {
-                let (hash, len, blob_hash, conflict, attempt): (String, i64, Vec<u8>, bool, i64) =
-                    row?;
+                let (hash, len, blob_hash, conflict, attempt): (
+                    ContentId,
+                    i64,
+                    Vec<u8>,
+                    bool,
+                    i64,
+                ) = row?;
                 let digest = blob_digest_of(Some(len), Some(blob_hash))?
                     .ok_or_else(|| anyhow!("A write of {hash} has no digest"))?;
                 intents.push(WriteIntent {
@@ -2091,9 +2120,9 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if file key metadata cannot be read.
     #[cfg(test)]
-    pub(crate) fn first_wrapped_file_key(&self) -> Result<(String, Vec<u8>, [u8; 32])> {
+    pub(crate) fn first_wrapped_file_key(&self) -> Result<(ContentId, Vec<u8>, [u8; 32])> {
         let conn = self.pool.get()?;
-        let (hash, encrypted_key, ephemeral_public_key): (String, Vec<u8>, Vec<u8>) = conn
+        let (hash, encrypted_key, ephemeral_public_key): (ContentId, Vec<u8>, Vec<u8>) = conn
             .query_row(
                 "SELECT hash, encrypted_key, ephemeral_public_key FROM Files LIMIT 1",
                 [],
@@ -2324,7 +2353,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         -- Both are NULL while no blob was stored under the key.
         CREATE TABLE Files (
             file_id INTEGER PRIMARY KEY,
-            hash TEXT NOT NULL UNIQUE,
+            hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
             encrypted_key BLOB NOT NULL,
             ephemeral_public_key BLOB NOT NULL,
             blob_len INTEGER CHECK (blob_len >= 0),
@@ -2847,7 +2876,7 @@ fn add_destination(conn: &Connection, target: &str, ident: Option<&[u8; 16]>) ->
 
 /// For every content id (only those that a version has, with `in_versions`),
 /// the destinations recorded as holding its blob.
-fn recorded_copies(conn: &Connection, in_versions: bool) -> Result<HashMap<String, Vec<i64>>> {
+fn recorded_copies(conn: &Connection, in_versions: bool) -> Result<HashMap<ContentId, Vec<i64>>> {
     // A file name is recorded only with the version it belongs to, so content
     // that has one is content that a completed version has.
     let scope_sql = if in_versions {
@@ -2865,7 +2894,7 @@ fn recorded_copies(conn: &Connection, in_versions: bool) -> Result<HashMap<Strin
     ))?;
     let mut rows = stmt.query([])?;
 
-    let mut copies: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut copies: HashMap<ContentId, Vec<i64>> = HashMap::new();
     while let Some(row) = rows.next()? {
         let destinations = copies.entry(row.get(0)?).or_default();
         if let Some(dest_id) = row.get::<_, Option<i64>>(1)? {
@@ -2950,7 +2979,7 @@ fn drop_unintended_proposal(conn: &Connection, file_id: i64) -> Result<()> {
 fn ensure_encoding_free(
     conn: &Connection,
     file_id: i64,
-    hash: &str,
+    hash: &ContentId,
     incoming: Option<BlobDigest>,
 ) -> Result<()> {
     let (held, intended): (bool, bool) = conn.query_row(
@@ -2990,7 +3019,7 @@ fn ensure_encoding_free(
 
 /// Make the proposed encoding of a content, whose blob has `digest`, the
 /// encoding on record (see [`SqliteCatalog::record_written_copy`]).
-fn promote(conn: &Connection, file_id: i64, hash: &str, digest: BlobDigest) -> Result<()> {
+fn promote(conn: &Connection, file_id: i64, hash: &ContentId, digest: BlobDigest) -> Result<()> {
     ensure_encoding_free(conn, file_id, hash, Some(digest))?;
     // A content that a recorded version has may be in a catalog published
     // without a key for it (it was stored nowhere then): such a catalog is
@@ -3321,7 +3350,12 @@ fn holds_records(conn: &Connection, dest_id: i64) -> Result<()> {
     Ok(())
 }
 
-fn record_uploaded_copy(conn: &Connection, file_id: i64, hash: &str, dest_id: i64) -> Result<()> {
+fn record_uploaded_copy(
+    conn: &Connection,
+    file_id: i64,
+    hash: &ContentId,
+    dest_id: i64,
+) -> Result<()> {
     holds_records(conn, dest_id)?;
     let sealed: bool = conn.query_row(
         "SELECT blob_hash IS NOT NULL FROM Files WHERE file_id = ?1",
@@ -3705,7 +3739,7 @@ fn get_or_insert_path(conn: &Connection, path: &[u8]) -> Result<i64> {
 }
 
 /// The id of the `Files` row of a content id, inserting the row if it is new.
-fn get_or_insert_file(conn: &Connection, hash: &str, public_key: PublicKey) -> Result<i64> {
+fn get_or_insert_file(conn: &Connection, hash: &ContentId, public_key: PublicKey) -> Result<i64> {
     if let Some(file_id) = get_file_id(conn, hash)? {
         return Ok(file_id);
     }
@@ -3723,7 +3757,7 @@ fn get_or_insert_file(conn: &Connection, hash: &str, public_key: PublicKey) -> R
 /// `digest` is that of the blob sealed under the key, when one was stored.
 fn insert_file(
     conn: &Connection,
-    hash: &str,
+    hash: &ContentId,
     wrapped: &[u8],
     eph: &[u8; 32],
     digest: Option<&BlobDigest>,
@@ -3743,16 +3777,16 @@ fn insert_file(
     get_file_id(conn, hash)?.ok_or_else(|| anyhow!("Failed to get inserted file id"))
 }
 
-fn get_file_id(conn: &Connection, hash: &str) -> Result<Option<i64>> {
+fn get_file_id(conn: &Connection, hash: &ContentId) -> Result<Option<i64>> {
     let mut stmt = conn.prepare("SELECT file_id FROM Files WHERE hash = ?1")?;
     let mut rows = stmt.query(params![hash])?;
 
     rows.next()?.map_or(Ok(None), |row| Ok(Some(row.get(0)?)))
 }
 
-fn encrypted_file_key(public_key: PublicKey, hash: &str) -> Result<(Vec<u8>, [u8; 32])> {
+fn encrypted_file_key(public_key: PublicKey, hash: &ContentId) -> Result<(Vec<u8>, [u8; 32])> {
     let file_key = generate_file_key();
-    encrypt(&file_key, &public_key, &content_key_aad(hash))
+    encrypt(&file_key, &public_key, &content_key_aad(&hash.to_hex()))
 }
 
 fn get_active_file_id(conn: &Connection, path_id: i64, file_name: &[u8]) -> Result<Option<i64>> {
@@ -3811,6 +3845,11 @@ mod tests {
 
     type Open = fn(&Path) -> Result<SqliteCatalog>;
 
+    /// The content a test calls `label`.
+    fn id(label: &str) -> ContentId {
+        ContentId::named(label)
+    }
+
     fn public_key() -> PublicKey {
         PublicKey::from(&StaticSecret::from([7u8; 32]))
     }
@@ -3864,9 +3903,10 @@ mod tests {
         let version = catalog.create_version()?;
         // The blob of content that had none comes with the key it was sealed
         // under; a further copy of a blob is one under the key on record.
-        for (hash, dest_id) in copies {
+        for (label, dest_id) in copies {
+            let hash = &id(label);
             if catalog.blob_digest(hash)?.is_some() {
-                let uploaded = ((*hash).to_string(), *dest_id, CopyState::Uploaded);
+                let uploaded = (*hash, *dest_id, CopyState::Uploaded);
                 catalog.record_copy_states(&[uploaded])?;
             } else {
                 catalog.record_sealed_copy(hash, &sealed_key(&[1], &[2; 32]), *dest_id)?;
@@ -3874,9 +3914,9 @@ mod tests {
         }
         let scanned: Vec<ScannedFile> = files
             .iter()
-            .map(|(path, hash)| ScannedFile {
+            .map(|(path, label)| ScannedFile {
                 path: raw(path),
-                hash: (*hash).to_string(),
+                hash: id(label),
             })
             .collect();
         catalog.record_scan(
@@ -3939,14 +3979,14 @@ mod tests {
 
     /// Of every content a check goes through: whether a version has it, and
     /// the destinations recorded as holding its blob.
-    fn owed(catalog: &SqliteCatalog) -> Result<Vec<(String, bool, Vec<i64>)>> {
+    fn owed(catalog: &SqliteCatalog) -> Result<Vec<(ContentId, bool, Vec<i64>)>> {
         Ok(contents(catalog, None)?
             .into_iter()
             .map(|content| (content.id, content.owed, content.holders))
             .collect())
     }
 
-    fn holders(catalog: &SqliteCatalog, hash: &str) -> Result<Vec<i64>> {
+    fn holders(catalog: &SqliteCatalog, hash: &ContentId) -> Result<Vec<i64>> {
         let mut holders = catalog
             .recorded_copies()?
             .remove(hash)
@@ -3961,12 +4001,12 @@ mod tests {
     #[test]
     fn the_digest_of_a_blob_is_recorded_with_its_key() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
-        let uploaded = |dest_id| ("h1".to_string(), dest_id, CopyState::Uploaded);
-        let lost = |dest_id| ("h1".to_string(), dest_id, CopyState::Lost);
+        let uploaded = |dest_id| (id("h1"), dest_id, CopyState::Uploaded);
+        let lost = |dest_id| (id("h1"), dest_id, CopyState::Lost);
 
         // Recorded without a blob anywhere: a key, and nothing sealed under it.
         scan(&catalog, &[(b"/b/x", "h1")])?;
-        assert_eq!(catalog.blob_digest("h1")?, None);
+        assert_eq!(catalog.blob_digest(&id("h1"))?, None);
         assert!(
             contents(&catalog, None)?
                 .iter()
@@ -3980,27 +4020,27 @@ mod tests {
             error.to_string().contains("no blob is on record"),
             "{error}"
         );
-        assert_eq!(holders(&catalog, "h1")?, Vec::<i64>::new());
+        assert_eq!(holders(&catalog, &id("h1"))?, Vec::<i64>::new());
 
         // The first copy brings the key and the digest; a further copy of the
         // same blob is one under them.
         let first = sealed_key(&[5; 61], &[4; 32]);
-        catalog.record_sealed_copy("h1", &first, a)?;
-        assert_eq!(catalog.blob_digest("h1")?, Some(first.digest));
-        catalog.record_sealed_copy("h1", &first, b)?;
-        assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
+        catalog.record_sealed_copy(&id("h1"), &first, a)?;
+        assert_eq!(catalog.blob_digest(&id("h1"))?, Some(first.digest));
+        catalog.record_sealed_copy(&id("h1"), &first, b)?;
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a, b]);
 
         // Sealed again once no copy is on record: the digest goes with the key.
         catalog.record_copy_states(&[lost(a), lost(b)])?;
         let second = sealed_key(&[6; 61], &[4; 32]);
-        catalog.record_sealed_copy("h1", &second, b)?;
+        catalog.record_sealed_copy(&id("h1"), &second, b)?;
         assert_ne!(first.digest, second.digest);
-        let digests: Vec<(String, Option<BlobDigest>)> = contents(&catalog, None)?
+        let digests: Vec<(ContentId, Option<BlobDigest>)> = contents(&catalog, None)?
             .into_iter()
             .map(|content| (content.id, content.digest))
             .collect();
-        assert_eq!(digests, vec![("h1".to_string(), Some(second.digest))]);
-        assert_eq!(catalog.blob_digest("unknown")?, None);
+        assert_eq!(digests, vec![(id("h1"), Some(second.digest))]);
+        assert_eq!(catalog.blob_digest(&id("unknown"))?, None);
 
         Ok(())
     }
@@ -4048,14 +4088,14 @@ mod tests {
         // Recorded without a blob anywhere: sealed nowhere.
         let v1 = scan(&catalog, files)?;
         assert_eq!(held(&catalog, v1)?, vec![false, false]);
-        assert_eq!(holders(&catalog, "h1")?, Vec::<i64>::new());
+        assert_eq!(holders(&catalog, &id("h1"))?, Vec::<i64>::new());
 
         // One destination gets both blobs, the other only one.
         let v2 = scan_storing(&catalog, files, &[("h1", a), ("h2", a), ("h1", b)])?;
         assert_eq!(held(&catalog, v2)?, vec![true, false]);
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
-        assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
-        assert_eq!(holders(&catalog, "h2")?, vec![a]);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a, b]);
+        assert_eq!(holders(&catalog, &id("h2"))?, vec![a]);
 
         // A version with another file is not complete where that file is not.
         let v3 = scan_storing(
@@ -4083,9 +4123,9 @@ mod tests {
     fn a_loss_is_counted_once() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
         scan(&catalog, &[(b"/b/x", "h1")])?;
-        catalog.record_sealed_copy("h1", &sealed_key(&[5; 61], &[4; 32]), a)?;
+        catalog.record_sealed_copy(&id("h1"), &sealed_key(&[5; 61], &[4; 32]), a)?;
         assert_eq!(catalog.losses()?, 0);
-        let lost = |dest_id| ("h1".to_string(), dest_id, CopyState::Lost);
+        let lost = |dest_id| (id("h1"), dest_id, CopyState::Lost);
         catalog.record_copy_states(&[lost(a)])?;
         assert_eq!(catalog.losses()?, 1);
         catalog.record_copy_states(&[lost(a), lost(b)])?;
@@ -4124,28 +4164,25 @@ mod tests {
 
         // What a run leaves when it is stopped after two blobs.
         catalog.create_version()?;
-        catalog.record_sealed_copy("h1", &sealed_key(&[5; 61], &[4; 32]), a)?;
-        catalog.record_sealed_copy("gone", &sealed_key(&[3; 61], &[2; 32]), a)?;
+        catalog.record_sealed_copy(&id("h1"), &sealed_key(&[5; 61], &[4; 32]), a)?;
+        catalog.record_sealed_copy(&id("gone"), &sealed_key(&[3; 61], &[2; 32]), a)?;
         assert_eq!(catalog.latest_version()?, None);
-        assert_eq!(catalog.wrapped_content_key("h1")?, key);
-        assert_eq!(holders(&catalog, "h1")?, vec![a]);
+        assert_eq!(catalog.wrapped_content_key(&id("h1"))?, key);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a]);
 
         // The next run finds one of the two again and has nothing to store for
         // it: the version it records is complete where the blob already is,
         // under the key the blob was sealed with.
         let v2 = scan(&catalog, &[(b"/b/x", "h1")])?;
-        assert_eq!(catalog.wrapped_content_key("h1")?, key);
+        assert_eq!(catalog.wrapped_content_key(&id("h1"))?, key);
         assert_eq!(held(&catalog, v2)?, vec![true, false]);
 
         // The other is content that no version has. A run still knows where it
         // is; nobody is owed it, so a check looks only at its copy.
-        assert_eq!(catalog.recorded_copies()?.get("gone"), Some(&vec![a]));
+        assert_eq!(catalog.recorded_copies()?.get(&id("gone")), Some(&vec![a]));
         assert_eq!(
             owed(&catalog)?,
-            vec![
-                ("h1".to_string(), true, vec![a]),
-                ("gone".to_string(), false, vec![a])
-            ]
+            vec![(id("h1"), true, vec![a]), (id("gone"), false, vec![a])]
         );
 
         // Content of an earlier version only is still owed, and its files
@@ -4154,12 +4191,12 @@ mod tests {
         assert_eq!(
             owed(&catalog)?,
             vec![
-                ("h1".to_string(), true, vec![a]),
-                ("gone".to_string(), false, vec![a]),
-                ("h2".to_string(), true, Vec::new())
+                (id("h1"), true, vec![a]),
+                (id("gone"), false, vec![a]),
+                (id("h2"), true, Vec::new())
             ]
         );
-        let sources = |version| -> Result<Vec<(String, Vec<PathBuf>)>> {
+        let sources = |version| -> Result<Vec<(ContentId, Vec<PathBuf>)>> {
             Ok(contents(&catalog, Some(version))?
                 .into_iter()
                 .map(|content| (content.id, content.sources))
@@ -4168,24 +4205,24 @@ mod tests {
         assert_eq!(
             sources(v2)?,
             vec![
-                ("h1".to_string(), vec![PathBuf::from("/b/x")]),
-                ("gone".to_string(), Vec::new()),
-                ("h2".to_string(), Vec::new())
+                (id("h1"), vec![PathBuf::from("/b/x")]),
+                (id("gone"), Vec::new()),
+                (id("h2"), Vec::new())
             ]
         );
         assert_eq!(
             sources(v3)?,
             vec![
-                ("h1".to_string(), Vec::new()),
-                ("gone".to_string(), Vec::new()),
-                ("h2".to_string(), vec![PathBuf::from("/b/y")])
+                (id("h1"), Vec::new()),
+                (id("gone"), Vec::new()),
+                (id("h2"), vec![PathBuf::from("/b/y")])
             ]
         );
 
         // A further copy of the same blob comes with the same key.
-        catalog.record_sealed_copy("h1", &sealed_key(&[5; 61], &[4; 32]), b)?;
-        assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
-        assert_eq!(catalog.wrapped_content_key("h1")?, key);
+        catalog.record_sealed_copy(&id("h1"), &sealed_key(&[5; 61], &[4; 32]), b)?;
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a, b]);
+        assert_eq!(catalog.wrapped_content_key(&id("h1"))?, key);
 
         Ok(())
     }
@@ -4204,7 +4241,7 @@ mod tests {
 
         // A run copies the missing blob to the other destination and is stopped.
         catalog.create_version()?;
-        catalog.record_copy_states(&[("h1".to_string(), b, CopyState::Uploaded)])?;
+        catalog.record_copy_states(&[(id("h1"), b, CopyState::Uploaded)])?;
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
 
         let v4 = scan(&catalog, &[(b"/b/x", "h2")])?;
@@ -4245,19 +4282,19 @@ mod tests {
         let v2 = scan_storing(&catalog, &[(b"/b/y", "h2")], &everywhere[2..])?;
         assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
-        let change = |hash: &str, dest_id, state| (hash.to_string(), dest_id, state);
+        let change = |hash: &ContentId, dest_id, state| (*hash, dest_id, state);
         catalog.record_copy_states(&[
-            change("h1", a, CopyState::Verified),
-            change("h1", b, CopyState::Lost),
+            change(&id("h1"), a, CopyState::Verified),
+            change(&id("h1"), b, CopyState::Lost),
         ])?;
-        assert_eq!(holders(&catalog, "h1")?, vec![a]);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a]);
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
         assert_eq!(held(&catalog, v2)?, vec![true, true]);
 
         // Written again: the copy counts, and the version is complete there
         // again once the seals are worked out.
-        catalog.record_copy_states(&[change("h1", b, CopyState::Uploaded)])?;
-        assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
+        catalog.record_copy_states(&[change(&id("h1"), b, CopyState::Uploaded)])?;
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a, b]);
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
         catalog.hold_complete_versions(&[a])?;
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
@@ -4267,13 +4304,13 @@ mod tests {
         // Finding a blob in place does not make a copy of one that stopped
         // counting: that takes writing it.
         catalog.record_copy_states(&[
-            change("h2", b, CopyState::Lost),
-            change("h2", b, CopyState::Verified),
+            change(&id("h2"), b, CopyState::Lost),
+            change(&id("h2"), b, CopyState::Verified),
         ])?;
-        assert_eq!(holders(&catalog, "h2")?, vec![a]);
+        assert_eq!(holders(&catalog, &id("h2"))?, vec![a]);
         catalog.hold_complete_versions(&[b])?;
         assert_eq!(held(&catalog, v2)?, vec![true, false]);
-        catalog.record_copy_states(&[change("h2", b, CopyState::Uploaded)])?;
+        catalog.record_copy_states(&[change(&id("h2"), b, CopyState::Uploaded)])?;
         catalog.hold_complete_versions(&[b])?;
         assert_eq!(held(&catalog, v2)?, vec![true, true]);
 
@@ -4281,8 +4318,8 @@ mod tests {
         assert!(
             catalog
                 .record_copy_states(&[
-                    change("h2", a, CopyState::Lost),
-                    change("unknown", a, CopyState::Verified),
+                    change(&id("h2"), a, CopyState::Lost),
+                    change(&id("unknown"), a, CopyState::Verified),
                 ])
                 .is_err()
         );
@@ -4318,43 +4355,43 @@ mod tests {
     fn a_key_is_replaced_only_when_no_copy_needs_it() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
         let v1 = scan_storing(&catalog, &[(b"/b/x", "h1")], &[("h1", a), ("h1", b)])?;
-        let old_key = catalog.wrapped_content_key("h1")?;
-        let lost = |dest_id| ("h1".to_string(), dest_id, CopyState::Lost);
+        let old_key = catalog.wrapped_content_key(&id("h1"))?;
+        let lost = |dest_id| (id("h1"), dest_id, CopyState::Lost);
 
         // A recorded copy needs the key.
         assert!(
             catalog
-                .record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), a)
+                .record_sealed_copy(&id("h1"), &sealed_key(&[9; 61], &[8; 32]), a)
                 .is_err()
         );
         catalog.record_copy_states(&[lost(a)])?;
         assert!(
             catalog
-                .record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), a)
+                .record_sealed_copy(&id("h1"), &sealed_key(&[9; 61], &[8; 32]), a)
                 .is_err()
         );
-        assert_eq!(catalog.wrapped_content_key("h1")?, old_key);
-        assert_eq!(holders(&catalog, "h1")?, vec![b]);
+        assert_eq!(catalog.wrapped_content_key(&id("h1"))?, old_key);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![b]);
 
         // Lost everywhere, sealed again and stored at one destination.
         catalog.record_copy_states(&[lost(b)])?;
-        catalog.record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), a)?;
+        catalog.record_sealed_copy(&id("h1"), &sealed_key(&[9; 61], &[8; 32]), a)?;
         let new_key = Some((vec![9; 61], [8; 32]));
-        assert_eq!(catalog.wrapped_content_key("h1")?, new_key);
-        assert_eq!(holders(&catalog, "h1")?, vec![a]);
+        assert_eq!(catalog.wrapped_content_key(&id("h1"))?, new_key);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a]);
         catalog.hold_complete_versions(&[a, b])?;
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
 
         // Another blob is not written while the copy at a needs the key.
         assert!(
             catalog
-                .record_sealed_copy("h1", &sealed_key(&[1; 61], &[8; 32]), b)
+                .record_sealed_copy(&id("h1"), &sealed_key(&[1; 61], &[8; 32]), b)
                 .is_err()
         );
-        assert_eq!(holders(&catalog, "h1")?, vec![a]);
-        catalog.record_sealed_copy("h1", &sealed_key(&[9; 61], &[8; 32]), b)?;
-        assert_eq!(holders(&catalog, "h1")?, vec![a, b]);
-        assert_eq!(catalog.wrapped_content_key("h1")?, new_key);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a]);
+        catalog.record_sealed_copy(&id("h1"), &sealed_key(&[9; 61], &[8; 32]), b)?;
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a, b]);
+        assert_eq!(catalog.wrapped_content_key(&id("h1"))?, new_key);
 
         Ok(())
     }
@@ -4397,8 +4434,8 @@ mod tests {
         for file in 1..=files {
             conn.execute(
                 "INSERT INTO Files (file_id, hash, encrypted_key, ephemeral_public_key)
-                 VALUES (?1, ?1, x'01', x'02')",
-                params![file],
+                 VALUES (?1, ?2, x'01', x'02')",
+                params![file, id(&file.to_string())],
             )?;
             // Some contents have two names, some none.
             for name in 0..pick(3)? {
@@ -4666,7 +4703,7 @@ mod tests {
     /// The digest of the encoding on record of `hash`, and of its proposal.
     fn encodings(
         catalog: &SqliteCatalog,
-        hash: &str,
+        hash: &ContentId,
     ) -> Result<(Option<BlobDigest>, Option<BlobDigest>)> {
         let conn = catalog.pool.get()?;
         let Some(file_id) = get_file_id(&conn, hash)? else {
@@ -4681,8 +4718,8 @@ mod tests {
     /// Write the blob of `sealed` at `dest_id` as a writer does: intended
     /// first, recorded once it is in place.
     fn write(catalog: &SqliteCatalog, dest_id: i64, sealed: &SealedKey<'_>) -> Result<()> {
-        let attempt = catalog.intend_write("h", dest_id, sealed.digest)?;
-        catalog.record_written_copy("h", dest_id, sealed.digest, attempt)
+        let attempt = catalog.intend_write(&id("h"), dest_id, sealed.digest)?;
+        catalog.record_written_copy(&id("h"), dest_id, sealed.digest, attempt)
     }
 
     /// The one write on record at `dest_id`.
@@ -4717,27 +4754,27 @@ mod tests {
         let first = sealed_key(&[1], &[1; 32]);
         let second = sealed_key(&[2], &[2; 32]);
 
-        catalog.propose("h", &first)?;
-        assert_eq!(encodings(&catalog, "h")?, (None, Some(first.digest)));
-        let at_a = catalog.intend_write("h", a, first.digest)?;
-        let at_b = catalog.intend_write("h", b, first.digest)?;
+        catalog.propose(&id("h"), &first)?;
+        assert_eq!(encodings(&catalog, &id("h"))?, (None, Some(first.digest)));
+        let at_a = catalog.intend_write(&id("h"), a, first.digest)?;
+        let at_b = catalog.intend_write(&id("h"), b, first.digest)?;
         // Taken up again, a write is the same one.
-        assert_eq!(catalog.intend_write("h", b, first.digest)?, at_b);
+        assert_eq!(catalog.intend_write(&id("h"), b, first.digest)?, at_b);
         // Stopped after the write at a and before its record: nothing changed
         // but what is intended.
-        assert_eq!(encodings(&catalog, "h")?, (None, Some(first.digest)));
-        assert_eq!(holders(&catalog, "h")?, Vec::<i64>::new());
+        assert_eq!(encodings(&catalog, &id("h"))?, (None, Some(first.digest)));
+        assert_eq!(holders(&catalog, &id("h"))?, Vec::<i64>::new());
 
-        catalog.record_written_copy("h", a, first.digest, at_a)?;
-        assert_eq!(encodings(&catalog, "h")?, (Some(first.digest), None));
-        assert_eq!(holders(&catalog, "h")?, vec![a]);
+        catalog.record_written_copy(&id("h"), a, first.digest, at_a)?;
+        assert_eq!(encodings(&catalog, &id("h"))?, (Some(first.digest), None));
+        assert_eq!(holders(&catalog, &id("h"))?, vec![a]);
         // No blob was on record before: no seal depended on a key.
         assert_eq!(generations(&catalog)?.1, 0);
         let left = catalog.write_intents(&[a, b])?;
         assert_eq!(
             left,
             vec![WriteIntent {
-                hash: "h".to_string(),
+                hash: id("h"),
                 dest_id: b,
                 digest: first.digest,
                 attempt: at_b,
@@ -4747,16 +4784,16 @@ mod tests {
 
         // The write at b ended in an error after the blob may have been put in
         // place, and the copy at a is lost: b's write still needs the key.
-        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
-        let Err(err) = catalog.propose("h", &second) else {
+        catalog.record_copy_states(&[(id("h"), a, CopyState::Lost)])?;
+        let Err(err) = catalog.propose(&id("h"), &second) else {
             return Err(anyhow!("proposed while a write may have left the blob"));
         };
         assert!(err.to_string().contains("may have left it"), "{err:#}");
-        assert_eq!(encodings(&catalog, "h")?, (Some(first.digest), None));
+        assert_eq!(encodings(&catalog, &id("h"))?, (Some(first.digest), None));
 
         // Reconciled: the blob is at b, whole. It counts there.
-        catalog.record_written_copy("h", b, first.digest, at_b)?;
-        assert_eq!(holders(&catalog, "h")?, vec![b]);
+        catalog.record_written_copy(&id("h"), b, first.digest, at_b)?;
+        assert_eq!(holders(&catalog, &id("h"))?, vec![b]);
         assert_eq!(catalog.write_intents(&[a, b])?, Vec::new());
 
         Ok(())
@@ -4771,29 +4808,32 @@ mod tests {
         let old = sealed_key(&[1], &[1; 32]);
         let new = sealed_key(&[2], &[2; 32]);
 
-        catalog.propose("h", &old)?;
+        catalog.propose(&id("h"), &old)?;
         write(&catalog, a, &old)?;
-        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
+        catalog.record_copy_states(&[(id("h"), a, CopyState::Lost)])?;
 
-        catalog.propose("h", &new)?;
+        catalog.propose(&id("h"), &new)?;
         assert_eq!(
-            encodings(&catalog, "h")?,
+            encodings(&catalog, &id("h"))?,
             (Some(old.digest), Some(new.digest))
         );
         // While it is proposed and its write intended, only the new blob is
         // written.
-        let attempt = catalog.intend_write("h", b, new.digest)?;
-        let Err(err) = catalog.intend_write("h", a, old.digest) else {
+        let attempt = catalog.intend_write(&id("h"), b, new.digest)?;
+        let Err(err) = catalog.intend_write(&id("h"), a, old.digest) else {
             return Err(anyhow!("intended a write of the outgoing blob"));
         };
         assert!(err.to_string().contains("not the one"), "{err:#}");
         assert_eq!(generations(&catalog)?.1, 0);
 
-        catalog.record_written_copy("h", b, new.digest, attempt)?;
-        assert_eq!(encodings(&catalog, "h")?, (Some(new.digest), None));
-        assert_eq!(catalog.wrapped_content_key("h")?, Some((vec![2], [2; 32])));
+        catalog.record_written_copy(&id("h"), b, new.digest, attempt)?;
+        assert_eq!(encodings(&catalog, &id("h"))?, (Some(new.digest), None));
+        assert_eq!(
+            catalog.wrapped_content_key(&id("h"))?,
+            Some((vec![2], [2; 32]))
+        );
         assert_eq!(generations(&catalog)?.1, 1);
-        assert_eq!(holders(&catalog, "h")?, vec![b]);
+        assert_eq!(holders(&catalog, &id("h"))?, vec![b]);
 
         Ok(())
     }
@@ -4807,32 +4847,32 @@ mod tests {
         let old = sealed_key(&[1], &[1; 32]);
         let new = sealed_key(&[2], &[2; 32]);
 
-        catalog.propose("h", &old)?;
+        catalog.propose(&id("h"), &old)?;
         write(&catalog, b, &old)?;
         // A copy at b, which may be out of reach: the key stays.
-        let Err(err) = catalog.propose("h", &new) else {
+        let Err(err) = catalog.propose(&id("h"), &new) else {
             return Err(anyhow!("proposed while a copy needs the key"));
         };
         assert!(err.to_string().contains("copy made under"), "{err:#}");
 
         // The copy is lost, and a write of the old blob at a was begun.
-        catalog.record_copy_states(&[("h".to_string(), b, CopyState::Lost)])?;
-        catalog.intend_write("h", a, old.digest)?;
-        let Err(err) = catalog.propose("h", &new) else {
+        catalog.record_copy_states(&[(id("h"), b, CopyState::Lost)])?;
+        catalog.intend_write(&id("h"), a, old.digest)?;
+        let Err(err) = catalog.propose(&id("h"), &new) else {
             return Err(anyhow!("proposed while a write may have left the old blob"));
         };
         assert!(err.to_string().contains("may have left it"), "{err:#}");
 
         // Nothing is at a: the write is given up, and the key is free.
         catalog.resolve_intent(&only_intent(&catalog, a)?, IntentFound::Absent)?;
-        catalog.propose("h", &new)?;
-        catalog.intend_write("h", c, new.digest)?;
+        catalog.propose(&id("h"), &new)?;
+        catalog.intend_write(&id("h"), c, new.digest)?;
 
         // Nothing is at c either: the proposal stays, and does nothing. The
         // encoding on record is the old one, as it was.
         catalog.resolve_intent(&only_intent(&catalog, c)?, IntentFound::Absent)?;
         assert_eq!(
-            encodings(&catalog, "h")?,
+            encodings(&catalog, &id("h"))?,
             (Some(old.digest), Some(new.digest))
         );
         assert_eq!(generations(&catalog)?.1, 0);
@@ -4840,11 +4880,11 @@ mod tests {
         // A proposal that no write intends gives way to the next one, and to a
         // write of the blob on record (one found where it is, to be taken).
         let third = sealed_key(&[3], &[3; 32]);
-        catalog.propose("h", &third)?;
-        assert_eq!(encodings(&catalog, "h")?.1, Some(third.digest));
+        catalog.propose(&id("h"), &third)?;
+        assert_eq!(encodings(&catalog, &id("h"))?.1, Some(third.digest));
         write(&catalog, a, &old)?;
-        assert_eq!(encodings(&catalog, "h")?, (Some(old.digest), None));
-        assert_eq!(holders(&catalog, "h")?, vec![a]);
+        assert_eq!(encodings(&catalog, &id("h"))?, (Some(old.digest), None));
+        assert_eq!(holders(&catalog, &id("h"))?, vec![a]);
 
         Ok(())
     }
@@ -4858,30 +4898,30 @@ mod tests {
         let first = sealed_key(&[1], &[1; 32]);
         let second = sealed_key(&[2], &[2; 32]);
 
-        catalog.propose("h", &first)?;
-        catalog.intend_write("h", a, first.digest)?;
+        catalog.propose(&id("h"), &first)?;
+        catalog.intend_write(&id("h"), a, first.digest)?;
         catalog.resolve_intent(&only_intent(&catalog, a)?, IntentFound::Foreign)?;
-        assert_eq!(encodings(&catalog, "h")?, (None, Some(first.digest)));
+        assert_eq!(encodings(&catalog, &id("h"))?, (None, Some(first.digest)));
         let conflict = only_intent(&catalog, a)?;
         assert!(conflict.conflict);
         // The proposal is still there for the next destination.
         write(&catalog, b, &first)?;
-        assert_eq!(encodings(&catalog, "h")?, (Some(first.digest), None));
-        catalog.record_copy_states(&[("h".to_string(), b, CopyState::Lost)])?;
+        assert_eq!(encodings(&catalog, &id("h"))?, (Some(first.digest), None));
+        catalog.record_copy_states(&[(id("h"), b, CopyState::Lost)])?;
 
         // The conflict needs no key, and keeps every write away from a.
-        catalog.propose("h", &second)?;
-        let Err(err) = catalog.intend_write("h", a, second.digest) else {
+        catalog.propose(&id("h"), &second)?;
+        let Err(err) = catalog.intend_write(&id("h"), a, second.digest) else {
             return Err(anyhow!("intended a write over another blob"));
         };
         assert!(err.to_string().contains("left as it is"), "{err:#}");
         write(&catalog, b, &second)?;
-        assert_eq!(encodings(&catalog, "h")?, (Some(second.digest), None));
+        assert_eq!(encodings(&catalog, &id("h"))?, (Some(second.digest), None));
 
         // The other blob is gone from a: a can be written.
         catalog.resolve_intent(&conflict, IntentFound::Absent)?;
         write(&catalog, a, &second)?;
-        assert_eq!(holders(&catalog, "h")?, vec![a, b]);
+        assert_eq!(holders(&catalog, &id("h"))?, vec![a, b]);
 
         Ok(())
     }
@@ -4894,11 +4934,11 @@ mod tests {
     fn the_first_blob_of_content_in_a_version_takes_the_seals_off() -> Result<()> {
         let (_dir, catalog, a, _b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
         scan(&catalog, &[(b"/src/f", "h")])?;
-        assert_eq!(encodings(&catalog, "h")?, (None, None));
+        assert_eq!(encodings(&catalog, &id("h"))?, (None, None));
         let before = generations(&catalog)?;
 
         let first = sealed_key(&[1], &[1; 32]);
-        catalog.propose("h", &first)?;
+        catalog.propose(&id("h"), &first)?;
         write(&catalog, a, &first)?;
         assert_eq!(generations(&catalog)?.1, before.0 + 1);
 
@@ -4913,15 +4953,15 @@ mod tests {
         let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
         let first = sealed_key(&[1], &[1; 32]);
 
-        catalog.propose("h", &first)?;
-        let Err(err) = catalog.record_written_copy("h", a, first.digest, 1) else {
+        catalog.propose(&id("h"), &first)?;
+        let Err(err) = catalog.record_written_copy(&id("h"), a, first.digest, 1) else {
             return Err(anyhow!("recorded a copy that was not intended"));
         };
         assert!(err.to_string().contains("no write of that blob"), "{err:#}");
-        assert_eq!(encodings(&catalog, "h")?, (None, Some(first.digest)));
+        assert_eq!(encodings(&catalog, &id("h"))?, (None, Some(first.digest)));
 
         write(&catalog, a, &first)?;
-        let Err(err) = catalog.intend_write("h", a, first.digest) else {
+        let Err(err) = catalog.intend_write(&id("h"), a, first.digest) else {
             return Err(anyhow!("intended a write over a counted copy"));
         };
         assert!(
@@ -4931,12 +4971,12 @@ mod tests {
 
         // What was found of an earlier write does not count for a later one
         // of the same blob, nor for another blob.
-        let earlier = catalog.intend_write("h", b, first.digest)?;
+        let earlier = catalog.intend_write(&id("h"), b, first.digest)?;
         catalog.resolve_intent(&only_intent(&catalog, b)?, IntentFound::Absent)?;
-        let later = catalog.intend_write("h", b, first.digest)?;
+        let later = catalog.intend_write(&id("h"), b, first.digest)?;
         assert_ne!(later, earlier);
         let stale = WriteIntent {
-            hash: "h".to_string(),
+            hash: id("h"),
             dest_id: b,
             digest: first.digest,
             attempt: earlier,
@@ -4945,7 +4985,7 @@ mod tests {
         assert!(catalog.resolve_intent(&stale, IntentFound::Absent).is_err());
         assert!(
             catalog
-                .record_written_copy("h", b, first.digest, earlier)
+                .record_written_copy(&id("h"), b, first.digest, earlier)
                 .is_err()
         );
         let other = WriteIntent {
@@ -5183,13 +5223,13 @@ mod tests {
         .map_err(|ids| anyhow!("{ids:?}"))?;
         scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a)])?;
         for state in [CopyState::Uploaded, CopyState::Verified, CopyState::Lost] {
-            let refused = catalog.record_copy_states(&[("h".to_string(), placeholder, state)]);
+            let refused = catalog.record_copy_states(&[(id("h"), placeholder, state)]);
             assert!(refused.is_err(), "{state:?}");
         }
         let digest = catalog
-            .blob_digest("h")?
+            .blob_digest(&id("h"))?
             .ok_or_else(|| anyhow!("no digest"))?;
-        assert!(catalog.intend_write("h", placeholder, digest).is_err());
+        assert!(catalog.intend_write(&id("h"), placeholder, digest).is_err());
         drop(catalog);
         drop(SqliteCatalog::open(&dir.path().join("t.db"))?);
 
@@ -5331,7 +5371,7 @@ mod tests {
         credit(&catalog, b, GENERATION_MAX)?;
         assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
 
-        catalog.record_copy_states(&[("h".to_string(), a, CopyState::Lost)])?;
+        catalog.record_copy_states(&[(id("h"), a, CopyState::Lost)])?;
         assert_eq!(held(&catalog, v1)?, vec![false, true]);
         assert_eq!(sealed(&catalog, v1)?, vec![false, true]);
         assert_eq!(
@@ -5391,15 +5431,15 @@ mod tests {
         assert_eq!(generations(&catalog)?, (2, 0, 1));
 
         // The loss of g at a: v2 is no longer sealed there, v1 still is.
-        catalog.record_copy_states(&[("g".to_string(), a, CopyState::Lost)])?;
+        catalog.record_copy_states(&[(id("g"), a, CopyState::Lost)])?;
         assert_eq!(sealed(&catalog, v2)?, vec![false, true]);
         assert_eq!(sealed(&catalog, v1)?, vec![true, true]);
         assert_eq!(generations(&catalog)?, (2, 0, 3));
 
         // g is held nowhere: sealed again under a new key, which no catalog
         // published so far holds. Every seal goes, v1's included.
-        catalog.record_copy_states(&[("g".to_string(), c, CopyState::Lost)])?;
-        catalog.record_sealed_copy("g", &sealed_key(&[9], &[3; 32]), a)?;
+        catalog.record_copy_states(&[(id("g"), c, CopyState::Lost)])?;
+        catalog.record_sealed_copy(&id("g"), &sealed_key(&[9], &[3; 32]), a)?;
         assert_eq!(generations(&catalog)?, (2, 3, 3));
         catalog.hold_complete_versions(&[a])?;
         assert_eq!(held(&catalog, v2)?, vec![true, false]);
@@ -5424,12 +5464,12 @@ mod tests {
         let (_dir, catalog, a, b) = catalog_with_destinations()?;
         let first = sealed_key(&[1], &[2; 32]);
         let second = sealed_key(&[9], &[3; 32]);
-        let key = |catalog: &SqliteCatalog| catalog.wrapped_content_key("h");
+        let key = |catalog: &SqliteCatalog| catalog.wrapped_content_key(&id("h"));
 
         // The only copy is at b, which this host cannot reach (S3).
-        catalog.record_sealed_copy("h", &first, b)?;
+        catalog.record_sealed_copy(&id("h"), &first, b)?;
         let recorded = key(&catalog)?;
-        let Err(err) = catalog.record_sealed_copy("h", &second, a) else {
+        let Err(err) = catalog.record_sealed_copy(&id("h"), &second, a) else {
             return Err(anyhow!("replaced a key that a copy needs"));
         };
         assert!(err.to_string().contains("copy made under"), "{err:#}");
@@ -5437,18 +5477,18 @@ mod tests {
         assert_eq!(generations(&catalog)?.1, 0);
 
         // The copy is lost, but a write of the blob at b is still intended.
-        catalog.record_copy_states(&[("h".to_string(), b, CopyState::Lost)])?;
+        catalog.record_copy_states(&[(id("h"), b, CopyState::Lost)])?;
         let intend = |state: &str| -> Result<()> {
             catalog.pool.get()?.execute(
                 "INSERT INTO WriteIntents (file_id, dest_id, blob_len, blob_hash, state, attempt)
-                 SELECT file_id, ?1, blob_len, blob_hash, ?2, 1 FROM Files WHERE hash = 'h'
+                 SELECT file_id, ?1, blob_len, blob_hash, ?2, 1 FROM Files WHERE hash = ?3
                  ON CONFLICT (file_id, dest_id) DO UPDATE SET state = ?2",
-                params![b, state],
+                params![b, state, id("h")],
             )?;
             Ok(())
         };
         intend("intended")?;
-        let Err(err) = catalog.record_sealed_copy("h", &second, a) else {
+        let Err(err) = catalog.record_sealed_copy(&id("h"), &second, a) else {
             return Err(anyhow!("replaced a key that an intended write needs"));
         };
         assert!(err.to_string().contains("may have left it"), "{err:#}");
@@ -5456,7 +5496,7 @@ mod tests {
 
         // The object found there is another: it does not need the key.
         intend("conflict")?;
-        catalog.record_sealed_copy("h", &second, a)?;
+        catalog.record_sealed_copy(&id("h"), &second, a)?;
         assert_ne!(key(&catalog)?, recorded);
         assert_eq!(generations(&catalog)?.1, 1);
 
@@ -5514,14 +5554,14 @@ mod tests {
         assert_eq!(held(&catalog, v1)?, vec![true, true]);
 
         catalog.set_destinations(&["/mnt/a".to_string()], &idents_of(&["/mnt/a".to_string()]))?;
-        assert_eq!(holders(&catalog, "h1")?, vec![a]);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a]);
         assert_eq!(held(&catalog, v1)?, vec![true]);
 
         catalog.set_destinations(
             &["/mnt/a".to_string(), "s3://bucket/b".to_string()],
             &idents_of(&["/mnt/a".to_string(), "s3://bucket/b".to_string()]),
         )?;
-        assert_eq!(holders(&catalog, "h1")?, vec![a]);
+        assert_eq!(holders(&catalog, &id("h1"))?, vec![a]);
         assert_eq!(held(&catalog, v1)?, vec![true, false]);
         assert_eq!(
             catalog.configured_destinations()?,
@@ -5595,7 +5635,7 @@ mod tests {
         let record = |version: i64| {
             let scanned = [ScannedFile {
                 path: raw(b"/b/new"),
-                hash: "h2".to_string(),
+                hash: id("h2"),
             }];
             catalog.record_scan(
                 &ScanRecord {
@@ -5720,7 +5760,7 @@ mod tests {
             let mut contents = 0_i64;
             let mut put = |slot: i64, first: i64| -> Result<()> {
                 contents += 1;
-                file.execute(params![contents, format!("h{contents}")])?;
+                file.execute(params![contents, id(&format!("h{contents}"))])?;
                 let leaf = format!("f{slot}").into_bytes();
                 if first > 1 {
                     end.execute(params![slot % 1000, leaf, first - 1])?;
@@ -5790,8 +5830,8 @@ mod tests {
     }
 
     /// What a version restores, as path bytes and content id, sorted.
-    fn restored(catalog: &SqliteCatalog, version: i64) -> Result<Vec<(Vec<u8>, String)>> {
-        let mut entries: Vec<(Vec<u8>, String)> = catalog
+    fn restored(catalog: &SqliteCatalog, version: i64) -> Result<Vec<(Vec<u8>, ContentId)>> {
+        let mut entries: Vec<(Vec<u8>, ContentId)> = catalog
             .restore_entries(version)?
             .into_iter()
             .map(|entry| (path_bytes(&entry.path).to_vec(), entry.hash))
@@ -5800,10 +5840,10 @@ mod tests {
         Ok(entries)
     }
 
-    fn expected(files: &[(&[u8], &str)]) -> Vec<(Vec<u8>, String)> {
-        let mut entries: Vec<(Vec<u8>, String)> = files
+    fn expected(files: &[(&[u8], &str)]) -> Vec<(Vec<u8>, ContentId)> {
+        let mut entries: Vec<(Vec<u8>, ContentId)> = files
             .iter()
-            .map(|(path, hash)| (path.to_vec(), (*hash).to_string()))
+            .map(|(path, label)| (path.to_vec(), id(label)))
             .collect();
         entries.sort();
         entries
@@ -5992,6 +6032,36 @@ mod tests {
                 "{statement}: {error}"
             );
         }
+
+        Ok(())
+    }
+
+    /// A content id is kept as its 32 bytes and read back as it was; the
+    /// catalog takes no id of another length, and reads none.
+    #[test]
+    fn a_content_id_is_kept_as_its_32_bytes() -> Result<()> {
+        let (dir, catalog) = catalog()?;
+        let version = scan(&catalog, &[(b"/b/a", "h")])?;
+        assert_eq!(restored(&catalog, version)?, expected(&[(b"/b/a", "h")]));
+
+        let conn = Connection::open(dir.path().join("t.db"))?;
+        let (kind, stored): (String, Vec<u8>) =
+            conn.query_row("SELECT typeof(hash), hash FROM Files", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        assert_eq!(kind, "blob");
+        assert_eq!(stored, id("h").as_bytes());
+
+        for wrong in ["x'00'", "zeroblob(31)", "zeroblob(33)", "'0011'"] {
+            let insert = format!(
+                "INSERT INTO Files (hash, encrypted_key, ephemeral_public_key)
+                 VALUES ({wrong}, x'01', x'02')"
+            );
+            assert!(conn.execute(&insert, []).is_err(), "{wrong}");
+        }
+        let short: rusqlite::Result<ContentId> =
+            conn.query_row("SELECT zeroblob(31)", [], |row| row.get(0));
+        assert!(short.is_err());
 
         Ok(())
     }

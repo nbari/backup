@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
 use std::{
+    fmt,
     fs::File,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
@@ -15,7 +16,50 @@ use zeroize::Zeroizing;
 /// # Errors
 /// Returns an error if the file cannot be opened or read.
 pub fn blake3(file_path: &Path) -> Result<String> {
-    hash_file(file_path, &mut blake3::Hasher::new())
+    Ok(hash_file(file_path, &mut blake3::Hasher::new())?
+        .to_hex()
+        .to_string())
+}
+
+/// The id of a content: the keyed BLAKE3 of its bytes, under the backup's
+/// naming key (see [`blake3_keyed`]).
+///
+/// The catalog keeps the 32 bytes; the lowercase hex spelling ([`Self::to_hex`],
+/// also what `Display` writes) is what names a blob at a destination, what the
+/// wrap of a content key and the frames of a blob are bound to, and what is
+/// shown.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ContentId([u8; 32]);
+
+impl ContentId {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// The id in 64 lowercase hexadecimal digits.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    /// An id for a test to stand for a content: the plain BLAKE3 of `label`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn named(label: &str) -> Self {
+        Self(*blake3::hash(label.as_bytes()).as_bytes())
+    }
+}
+
+impl fmt::Display for ContentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
 }
 
 /// Get the keyed BLAKE3 content identifier of a file.
@@ -27,18 +71,17 @@ pub fn blake3(file_path: &Path) -> Result<String> {
 ///
 /// # Errors
 /// Returns an error if the file cannot be opened or read.
-pub fn blake3_keyed(file_path: &Path, key: &[u8; 32]) -> Result<String> {
-    hash_file(file_path, &mut blake3::Hasher::new_keyed(key))
+pub fn blake3_keyed(file_path: &Path, key: &[u8; 32]) -> Result<ContentId> {
+    let hash = hash_file(file_path, &mut blake3::Hasher::new_keyed(key))?;
+    Ok(ContentId(*hash.as_bytes()))
 }
 
 /// Keyed BLAKE3 content identifier of an in-memory buffer (same keying as
 /// [`blake3_keyed`]). Lets callers verify re-read bytes against a scanned id
 /// without another disk read.
 #[must_use]
-pub fn blake3_keyed_bytes(bytes: &[u8], key: &[u8; 32]) -> String {
-    let mut hasher = blake3::Hasher::new_keyed(key);
-    hasher.update(bytes);
-    hasher.finalize().to_hex().to_string()
+pub fn blake3_keyed_bytes(bytes: &[u8], key: &[u8; 32]) -> ContentId {
+    ContentId(*blake3::keyed_hash(key, bytes).as_bytes())
 }
 
 /// What tells the copies of a sealed blob from anything else: the length of the
@@ -107,7 +150,7 @@ fn length(bytes: &[u8]) -> u64 {
 
 /// What is not a regular file when it is opened (a link put in its place, a
 /// pipe) is not read: it is an error.
-fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<String> {
+fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<blake3::Hash> {
     let Some(mut file) = open_plain(file_path)? else {
         return Err(anyhow!("not a regular file any more"));
     };
@@ -122,7 +165,7 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<String> {
             .ok_or_else(|| anyhow::anyhow!("Invalid read buffer size"))?;
         hasher.update(chunk);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(hasher.finalize())
 }
 
 /// Open the regular file at `path` to read it: `None` when what is there is
@@ -186,6 +229,28 @@ mod tests {
         Ok(())
     }
 
+    /// A content id is spelled as it was when the catalog kept it as text:
+    /// the name of its blob at a destination and the associated data of its
+    /// wrapped key are the same bytes as before.
+    #[test]
+    fn a_content_id_is_spelled_as_the_hex_it_was() {
+        let key = [3_u8; 32];
+        let id = blake3_keyed_bytes(b"content", &key);
+        let hex = blake3::keyed_hash(&key, b"content").to_hex().to_string();
+
+        assert_eq!(
+            id.as_bytes(),
+            blake3::keyed_hash(&key, b"content").as_bytes()
+        );
+        assert_eq!(id.to_hex(), hex);
+        assert_eq!(id.to_string(), hex);
+        assert_eq!(crate::storage::BlobId::of(&id).as_str(), hex);
+        assert_eq!(
+            crate::utils::crypto::content_key_aad(&id.to_hex()),
+            [b"backup:content-key:v1:".as_slice(), hex.as_bytes()].concat()
+        );
+    }
+
     #[test]
     fn a_digest_tells_a_blob_from_what_is_not_it() {
         let blob = b"sealed bytes";
@@ -236,7 +301,7 @@ mod tests {
         // Same content, different naming keys -> uncorrelatable identifiers.
         assert_ne!(id_a, id_b);
         // Keyed identifier never matches the bare BLAKE3 hash.
-        assert_ne!(id_a, plain);
+        assert_ne!(id_a.to_hex(), plain);
 
         Ok(())
     }

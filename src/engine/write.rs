@@ -25,7 +25,7 @@ use crate::{
         spool::{Scratch, Spooled},
         store_blob,
     },
-    utils::hash::BlobDigest,
+    utils::hash::{BlobDigest, ContentId},
 };
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -85,10 +85,10 @@ pub(crate) struct FreshKey {
 /// Returns an error if the catalog cannot be written.
 pub(crate) async fn propose(
     recorder: &Recorder,
-    hash: &str,
+    hash: &ContentId,
     key: FreshKey,
 ) -> Result<std::result::Result<(), String>> {
-    let hash = hash.to_string();
+    let hash = *hash;
     refused(
         recorder
             .call(move |catalog| {
@@ -119,7 +119,7 @@ pub(crate) enum Wrote {
     Failed(anyhow::Error),
 }
 
-/// Write `blob`, the blob of `id`, at the destination `dest_id` (whose store
+/// Write `blob`, the blob of the content `hash`, at the destination `dest_id` (whose store
 /// is `store`), and record the copy: intended first, then created or taken
 /// where exactly it is, then counted.
 ///
@@ -130,10 +130,11 @@ pub(crate) async fn write_blob(
     recorder: &Recorder,
     store: &Store,
     dest_id: i64,
-    id: &BlobId,
+    hash: &ContentId,
     blob: &Spooled,
 ) -> Result<Wrote> {
-    let (hash, digest) = (id.to_string(), blob.digest());
+    let (hash, digest) = (*hash, blob.digest());
+    let id = &BlobId::of(&hash);
     let intended = recorder
         .call(move |catalog| catalog.intend_write(&hash, dest_id, digest))
         .await;
@@ -142,7 +143,7 @@ pub(crate) async fn write_blob(
         Err(reason) => return Ok(Wrote::Refused(reason)),
     };
     let intent = WriteIntent {
-        hash: id.to_string(),
+        hash,
         dest_id,
         digest,
         attempt,
@@ -201,9 +202,9 @@ pub(crate) async fn reconcile(
         let Some(place) = places.iter().find(|place| place.dest_id == intent.dest_id) else {
             continue;
         };
-        let id = BlobId::new(&intent.hash)?;
+        let id = BlobId::of(&intent.hash);
         let found = if intent.conflict {
-            look_again(recorder, place, &id, intent.digest).await?
+            look_again(recorder, place, intent.hash, intent.digest).await?
         } else {
             match read_blob(place.store, &id, intent.digest, scratch).await? {
                 BlobCopy::Blob(blob) => {
@@ -249,16 +250,16 @@ pub(crate) async fn reconcile(
 async fn look_again(
     recorder: &Recorder,
     place: &Place<'_>,
-    id: &BlobId,
+    hash: ContentId,
     named: BlobDigest,
 ) -> Result<Option<IntentFound>> {
+    let id = &BlobId::of(&hash);
     let Ok(meta) = place.store.head(&ObjectKey::Blob(id.clone(), named)).await else {
         return Ok(None);
     };
     let Some(meta) = meta else {
         return Ok(Some(IntentFound::Absent));
     };
-    let hash = id.to_string();
     let active = recorder
         .call(move |catalog| catalog.blob_digest(&hash))
         .await?;

@@ -1190,7 +1190,7 @@ mod tests {
         let keys = wkey::cached_keys(&fx.cfg, "t")?;
         let id =
             crate::utils::hash::blake3_keyed_bytes(b"the first file, changed", &keys.naming_key);
-        let path = crate::engine::testing::blob_path(fx.dest(0)?, &id)?;
+        let path = crate::engine::testing::blob_path(fx.dest(0)?, id)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }

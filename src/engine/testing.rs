@@ -163,7 +163,9 @@ pub(crate) fn namespace_dir(destination: &Path) -> Result<PathBuf> {
 /// # Errors
 /// Returns an error if the destination has no single namespace, or `id` is
 /// too short.
-pub(crate) fn blob_path(destination: &Path, id: &str) -> Result<PathBuf> {
+pub(crate) fn blob_path(destination: &Path, id: impl std::fmt::Display) -> Result<PathBuf> {
+    let id = id.to_string();
+    let id = id.as_str();
     let shard = |range| id.get(range).ok_or_else(|| anyhow::anyhow!("short id"));
     Ok(namespace_dir(destination)?
         .join(shard(0..2)?)
@@ -186,9 +188,9 @@ impl Blobs {
 
     /// The key of the blob of `id` on this disk, which names a blob by its id
     /// alone: the digest in the key is not looked at.
-    fn key(id: &str) -> Result<ObjectKey> {
+    fn key(id: impl std::fmt::Display) -> Result<ObjectKey> {
         Ok(ObjectKey::Blob(
-            BlobId::new(id)?,
+            BlobId::new(id.to_string())?,
             crate::utils::hash::BlobDigest {
                 len: 0,
                 hash: [0; 32],
@@ -196,19 +198,19 @@ impl Blobs {
         ))
     }
 
-    pub(crate) async fn put(&self, id: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) async fn put(&self, id: impl std::fmt::Display, bytes: &[u8]) -> Result<()> {
         self.store()?.put(&Self::key(id)?, bytes).await
     }
 
-    pub(crate) async fn get(&self, id: &str) -> Result<Vec<u8>> {
+    pub(crate) async fn get(&self, id: impl std::fmt::Display) -> Result<Vec<u8>> {
         self.store()?.get(&Self::key(id)?, None).await
     }
 
-    pub(crate) async fn exists(&self, id: &str) -> Result<bool> {
+    pub(crate) async fn exists(&self, id: impl std::fmt::Display) -> Result<bool> {
         Ok(self.store()?.head(&Self::key(id)?).await?.is_some())
     }
 
-    pub(crate) async fn remove(&self, id: &str) -> Result<()> {
+    pub(crate) async fn remove(&self, id: impl std::fmt::Display) -> Result<()> {
         self.store()?.delete(&Self::key(id)?).await
     }
 }

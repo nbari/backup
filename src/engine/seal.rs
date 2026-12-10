@@ -9,7 +9,7 @@
 use crate::{
     storage::spool::{Scratch, Spooled},
     utils::{
-        hash::open_plain,
+        hash::{ContentId, open_plain},
         sealing::{Sealer, WrappedKey},
     },
 };
@@ -63,7 +63,7 @@ impl Sealing {
     /// Returns an error if the content cannot be sealed or its blob cannot be
     /// kept in the scratch directory. A file that cannot be read, or that is
     /// not what was scanned, is an answer and no error.
-    pub(crate) fn seal_file(&self, path: &Path, id: &str) -> Result<Source> {
+    pub(crate) fn seal_file(&self, path: &Path, id: &ContentId) -> Result<Source> {
         let mut file = match open_plain(path) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(Source::Changed),
@@ -71,7 +71,7 @@ impl Sealing {
         };
 
         let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
-        let mut sealer = Sealer::new(self.scratch.spool(), &self.public_key, id)?;
+        let mut sealer = Sealer::new(self.scratch.spool(), &self.public_key, &id.to_hex())?;
         let mut buffer = Zeroizing::new(vec![0_u8; READ_LEN]);
         loop {
             let size = match file.read(&mut buffer) {
@@ -84,7 +84,7 @@ impl Sealing {
             hasher.update(part);
             sealer.write_all(part)?;
         }
-        if hasher.finalize().to_hex().as_str() != id {
+        if ContentId::from_bytes(*hasher.finalize().as_bytes()) != *id {
             return Ok(Source::Changed);
         }
         let (spool, key) = sealer.finish()?;
@@ -133,17 +133,17 @@ mod tests {
     }
 
     impl Fixture {
-        fn id(&self, content: &[u8]) -> String {
+        fn id(&self, content: &[u8]) -> ContentId {
             blake3_keyed_bytes(content, &self.sealing.naming_key)
         }
 
         /// The content that a sealed blob opens to.
-        fn opened(&self, sealed: &Sealed, id: &str) -> Result<Vec<u8>> {
+        fn opened(&self, sealed: &Sealed, id: &ContentId) -> Result<Vec<u8>> {
             let key = decrypt(
                 &sealed.key.wrapped,
                 &sealed.key.ephemeral_public_key,
                 &self.mnemonic,
-                &content_key_aad(id),
+                &content_key_aad(&id.to_hex()),
             )?;
             let key: [u8; 32] = key
                 .as_slice()
@@ -153,7 +153,7 @@ mod tests {
             sealed.blob.write_to(&mut blob)?;
             assert_eq!(sealed.blob.digest(), BlobDigest::of(&blob));
 
-            Ok(open_content(&blob, id, &key)?.to_vec())
+            Ok(open_content(&blob, &id.to_hex(), &key)?.to_vec())
         }
     }
 

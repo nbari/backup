@@ -17,7 +17,7 @@ pub mod spool;
 #[cfg(test)]
 pub(crate) mod contract;
 
-use crate::utils::hash::{BlobDigest, BlobDigester};
+use crate::utils::hash::{BlobDigest, BlobDigester, ContentId};
 use anyhow::{Result, anyhow};
 use local::LocalStore;
 use spool::{Scratch, Spooled};
@@ -58,6 +58,12 @@ impl BlobId {
         }
 
         Ok(Self(id))
+    }
+
+    /// The id of the blob of the content `id`: its hex spelling.
+    #[must_use]
+    pub fn of(id: &ContentId) -> Self {
+        Self(id.to_hex())
     }
 
     #[must_use]

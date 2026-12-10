@@ -14,7 +14,7 @@ use crate::{
     },
     utils::{
         format::escaped_path,
-        hash::{BlobDigest, blake3_keyed, open_plain},
+        hash::{BlobDigest, ContentId, blake3_keyed, open_plain},
         tag::CatalogKey,
     },
 };
@@ -191,7 +191,7 @@ enum Supply {
 
 /// One blob to bring to the destinations that lack it.
 struct Upload {
-    hash: String,
+    hash: ContentId,
     /// The source files with this content, as scanned. To seal the blob, the
     /// first that still has the content is read.
     paths: Vec<PathBuf>,
@@ -202,7 +202,7 @@ struct Upload {
 
 /// What became of one [`Upload`].
 struct Supplied {
-    hash: String,
+    hash: ContentId,
     /// The destinations (by id) the blob was written to. Each of these copies
     /// is on record, with the key of the blob, since it was written.
     copies: Vec<i64>,
@@ -239,7 +239,7 @@ type Failures = Arc<Mutex<Trouble>>;
 struct UploadOutcome {
     /// The blob copies written, and recorded as they were: content id and
     /// destination id.
-    copies: Vec<(String, i64)>,
+    copies: Vec<(ContentId, i64)>,
     /// The scanned files that can be recorded: all but those whose content
     /// could not be read as scanned.
     storable: Vec<ScannedFile>,
@@ -746,7 +746,7 @@ fn destination_reports(
     destinations: &[Destination],
     targets: &[Target],
     unopened: &[(i64, String)],
-    copies: &[(String, i64)],
+    copies: &[(ContentId, i64)],
     failures: &Trouble,
     seals: &[DestinationSeal],
 ) -> Vec<DestinationReport> {
@@ -821,16 +821,16 @@ fn lacking_and_holding(
 /// under a key the catalog never got.
 fn plan_uploads(
     files: &[ScannedFile],
-    recorded: &HashMap<String, Vec<i64>>,
+    recorded: &HashMap<ContentId, Vec<i64>>,
     targets: &[Target],
     failures: &Failures,
 ) -> Vec<Upload> {
-    let mut planned: HashMap<&str, Option<usize>> = HashMap::new();
+    let mut planned: HashMap<ContentId, Option<usize>> = HashMap::new();
     let mut uploads: Vec<Upload> = Vec::new();
 
     for file in files {
         // Every file with the content is a source for it.
-        if let Some(planned) = planned.get(file.hash.as_str()) {
+        if let Some(planned) = planned.get(&file.hash) {
             if let Some(upload) = planned.and_then(|index| uploads.get_mut(index)) {
                 upload.paths.push(file.path.clone());
             }
@@ -859,7 +859,7 @@ fn plan_uploads(
                                 ),
                             );
                         }
-                        planned.insert(&file.hash, None);
+                        planned.insert(file.hash, None);
                         continue;
                     }
                 }
@@ -868,12 +868,12 @@ fn plan_uploads(
 
         // Every destination holds it already.
         if to.is_empty() {
-            planned.insert(&file.hash, None);
+            planned.insert(file.hash, None);
             continue;
         }
-        planned.insert(&file.hash, Some(uploads.len()));
+        planned.insert(file.hash, Some(uploads.len()));
         uploads.push(Upload {
-            hash: file.hash.clone(),
+            hash: file.hash,
             paths: vec![file.path.clone()],
             supply,
             to,
@@ -899,12 +899,12 @@ fn plan_kept_uploads(
     };
     let recorded = catalog.recorded_copies()?;
     let scanned_paths: HashSet<&Path> = storable.iter().map(|file| file.path.as_path()).collect();
-    let mut seen: HashSet<&str> = storable.iter().map(|file| file.hash.as_str()).collect();
+    let mut seen: HashSet<ContentId> = storable.iter().map(|file| file.hash).collect();
     let entries = catalog.restore_entries(version)?;
     let mut uploads = Vec::new();
 
     for entry in &entries {
-        if scanned_paths.contains(entry.path.as_path()) || !seen.insert(&entry.hash) {
+        if scanned_paths.contains(entry.path.as_path()) || !seen.insert(entry.hash) {
             continue;
         }
         let Some(holders) = recorded.get(&entry.hash) else {
@@ -929,7 +929,7 @@ fn plan_kept_uploads(
             continue;
         }
         uploads.push(Upload {
-            hash: entry.hash.clone(),
+            hash: entry.hash,
             paths: vec![entry.path.clone()],
             supply: Supply::Copy(holding),
             to: lacking,
@@ -1085,7 +1085,7 @@ async fn supply_destinations(
             stored_blobs += 1;
         }
         for dest_id in supplied.copies {
-            copies.push((supplied.hash.clone(), dest_id));
+            copies.push((supplied.hash, dest_id));
         }
     }
 
@@ -1208,8 +1208,7 @@ impl Supplier {
             copies: Vec::new(),
             skipped: Vec::new(),
         };
-        let hash = supplied.hash.clone();
-        let hash = hash.as_str();
+        let hash = supplied.hash;
 
         // Nothing is read or sealed for destinations that are out of the run.
         let to: Vec<usize> = to
@@ -1219,13 +1218,11 @@ impl Supplier {
         if to.is_empty() {
             return Ok(supplied);
         }
-        let id = BlobId::new(hash)?;
-
         // The key comes with a blob that is sealed now, and is proposed for
         // the content before the blob is written anywhere. A blob that is
         // copied is opened by the key on record.
         let blob = match supply {
-            Supply::Copy(holders) => match self.read_copy(&id, &holders).await? {
+            Supply::Copy(holders) => match self.read_copy(&hash, &holders).await? {
                 Ok(blob) => blob,
                 Err(reason) => {
                     for index in to {
@@ -1237,7 +1234,7 @@ impl Supplier {
             // A blob on record that no copy is counted of may be where it was
             // left (a destination added again, a write that was not
             // recorded): sealing the content again would part it from its key.
-            Supply::Reseal => match self.find_in_place(&id, &to).await? {
+            Supply::Reseal => match self.find_in_place(&hash, &to).await? {
                 Ok(Some(blob)) => blob,
                 Ok(None) => match self.seal_and_propose(&mut supplied, &paths, &to).await? {
                     Some(blob) => blob,
@@ -1261,7 +1258,7 @@ impl Supplier {
                 continue;
             }
             let target = target_at(&self.targets, index)?;
-            match write_blob(&self.recorder, &target.store, target.id, &id, &blob).await? {
+            match write_blob(&self.recorder, &target.store, target.id, &hash, &blob).await? {
                 Wrote::Copy => supplied.copies.push(target.id),
                 Wrote::Refused(reason) => note_incomplete(&self.failures, index, &reason),
                 Wrote::Foreign => note_incomplete(
@@ -1322,10 +1319,11 @@ impl Supplier {
     /// one of them cannot be read, since what is there may be the blob.
     async fn find_in_place(
         &self,
-        id: &BlobId,
+        hash: &ContentId,
         to: &[usize],
     ) -> Result<std::result::Result<Option<Spooled>, String>> {
-        let Some(digest) = self.digest_of(id).await? else {
+        let id = &BlobId::of(hash);
+        let Some(digest) = self.digest_of(*hash).await? else {
             return Ok(Ok(None));
         };
         let mut unread = None;
@@ -1358,10 +1356,11 @@ impl Supplier {
     /// reconciles the records with the destinations.
     async fn read_copy(
         &self,
-        id: &BlobId,
+        hash: &ContentId,
         holders: &[usize],
     ) -> Result<std::result::Result<Spooled, String>> {
-        let Some(digest) = self.digest_of(id).await? else {
+        let id = &BlobId::of(hash);
+        let Some(digest) = self.digest_of(*hash).await? else {
             return Ok(Err(format!(
                 "cannot copy {id}: the catalog has no digest to check a copy of it against"
             )));
@@ -1394,8 +1393,7 @@ impl Supplier {
     }
 
     /// The digest on record for the blob of a content id.
-    async fn digest_of(&self, id: &BlobId) -> Result<Option<BlobDigest>> {
-        let hash = id.as_str().to_string();
+    async fn digest_of(&self, hash: ContentId) -> Result<Option<BlobDigest>> {
         self.recorder
             .call(move |catalog| catalog.blob_digest(&hash))
             .await
@@ -1408,12 +1406,12 @@ impl Supplier {
     /// blob means that none has it.
     async fn seal_source(
         &self,
-        hash: &str,
+        hash: &ContentId,
         paths: &[PathBuf],
     ) -> Result<(Option<Sealed>, Vec<PathBuf>)> {
         let mut skipped = Vec::new();
         for path in paths {
-            let (sealing, source, id) = (self.sealing.clone(), path.clone(), hash.to_string());
+            let (sealing, source, id) = (self.sealing.clone(), path.clone(), *hash);
             let seal = move || sealing.seal_file(&source, &id);
             // A path that has become a symlink since the scan is not read
             // through, and what the file has now is compared with the scanned
@@ -2145,7 +2143,7 @@ async fn process_file(
     }))
 }
 
-async fn calculate_hash(file_path: PathBuf, naming_key: &NamingKey) -> Result<String> {
+async fn calculate_hash(file_path: PathBuf, naming_key: &NamingKey) -> Result<ContentId> {
     let file_path_clone = file_path.clone();
     let naming_key = naming_key.clone();
     tokio::task::spawn_blocking(move || blake3_keyed(&file_path, &naming_key))
@@ -2306,14 +2304,12 @@ mod tests {
         Ok((mnemonic, public_key))
     }
 
-    fn hash_content(naming_key: &NamingKey, content: &str) -> String {
-        let mut hasher = ::blake3::Hasher::new_keyed(naming_key);
-        hasher.update(content.as_bytes());
-        hasher.finalize().to_hex().to_string()
+    fn hash_content(naming_key: &NamingKey, content: &str) -> ContentId {
+        blake3_keyed_bytes(content.as_bytes(), naming_key)
     }
 
     fn write_test_file(
-        expected: &mut BTreeMap<PathBuf, String>,
+        expected: &mut BTreeMap<PathBuf, ContentId>,
         path: &Path,
         content: &str,
         naming_key: &NamingKey,
@@ -2328,19 +2324,19 @@ mod tests {
         Ok(())
     }
 
-    fn remove_test_file(expected: &mut BTreeMap<PathBuf, String>, path: &Path) -> Result<()> {
+    fn remove_test_file(expected: &mut BTreeMap<PathBuf, ContentId>, path: &Path) -> Result<()> {
         fs::remove_file(path)?;
         expected.remove(path);
 
         Ok(())
     }
 
-    fn snapshot_from_expected(expected: &BTreeMap<PathBuf, String>) -> Vec<RestoreEntry> {
+    fn snapshot_from_expected(expected: &BTreeMap<PathBuf, ContentId>) -> Vec<RestoreEntry> {
         expected
             .iter()
             .map(|(path, hash)| RestoreEntry {
                 path: path.clone(),
-                hash: hash.clone(),
+                hash: *hash,
             })
             .collect()
     }
@@ -2349,7 +2345,7 @@ mod tests {
         config_dir: &Path,
         name: &str,
         label: &'static str,
-        expected: &BTreeMap<PathBuf, String>,
+        expected: &BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
         naming_key: &NamingKey,
     ) -> Result<()> {
@@ -2398,7 +2394,7 @@ mod tests {
             let path = entry.path.strip_prefix(root).unwrap_or(&entry.path);
             output.push_str(&path.display().to_string());
             output.push(' ');
-            output.push_str(&entry.hash);
+            output.push_str(&entry.hash.to_hex());
         }
 
         output
@@ -2442,7 +2438,7 @@ mod tests {
             &encrypted_key,
             &ephemeral_public_key,
             mnemonic,
-            &content_key_aad(&hash),
+            &content_key_aad(&hash.to_hex()),
         )?;
 
         assert_eq!(file_key.len(), 32);
@@ -2454,7 +2450,7 @@ mod tests {
         root: &Path,
         name: &str,
         paths: &TestPaths,
-        expected: &mut BTreeMap<PathBuf, String>,
+        expected: &mut BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
         naming_key: &NamingKey,
     ) -> Result<()> {
@@ -2498,7 +2494,7 @@ mod tests {
         root: &Path,
         name: &str,
         paths: &TestPaths,
-        expected: &mut BTreeMap<PathBuf, String>,
+        expected: &mut BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
         naming_key: &NamingKey,
     ) -> Result<()> {
@@ -2578,7 +2574,7 @@ mod tests {
         root: &Path,
         name: &str,
         paths: &TestPaths,
-        expected: &mut BTreeMap<PathBuf, String>,
+        expected: &mut BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
         naming_key: &NamingKey,
     ) -> Result<()> {
@@ -2702,7 +2698,7 @@ mod tests {
             .iter()
             .map(|(name, hash)| ScannedFile {
                 path: PathBuf::from(format!("/backup/{name}")),
-                hash: (*hash).to_string(),
+                hash: ContentId::named(hash),
             })
             .collect::<Vec<_>>();
 
@@ -2718,7 +2714,7 @@ mod tests {
         )
     }
 
-    fn restore_hashes(catalog: &SqliteCatalog, version: i64) -> Result<Vec<String>> {
+    fn restore_hashes(catalog: &SqliteCatalog, version: i64) -> Result<Vec<ContentId>> {
         Ok(catalog
             .restore_entries(version)?
             .into_iter()
@@ -2833,7 +2829,10 @@ mod tests {
 
         assert_eq!(catalog.count_rows("FileNames")?, 1);
         assert_eq!(catalog.count_active_file_names()?, 1);
-        assert_eq!(restore_hashes(&catalog, 2)?, vec!["hash-a".to_string()]);
+        assert_eq!(
+            restore_hashes(&catalog, 2)?,
+            vec![ContentId::named("hash-a")]
+        );
 
         Ok(())
     }
@@ -2845,8 +2844,14 @@ mod tests {
         scan_files(&catalog, 1, &[("file.txt", "hash-a")])?;
         scan_files(&catalog, 2, &[("file.txt", "hash-b")])?;
 
-        assert_eq!(restore_hashes(&catalog, 1)?, vec!["hash-a".to_string()]);
-        assert_eq!(restore_hashes(&catalog, 2)?, vec!["hash-b".to_string()]);
+        assert_eq!(
+            restore_hashes(&catalog, 1)?,
+            vec![ContentId::named("hash-a")]
+        );
+        assert_eq!(
+            restore_hashes(&catalog, 2)?,
+            vec![ContentId::named("hash-b")]
+        );
 
         Ok(())
     }
@@ -2858,8 +2863,11 @@ mod tests {
         scan_files(&catalog, 1, &[("file.txt", "hash-a")])?;
         scan_files(&catalog, 2, &[])?;
 
-        assert_eq!(restore_hashes(&catalog, 1)?, vec!["hash-a".to_string()]);
-        assert_eq!(restore_hashes(&catalog, 2)?, Vec::<String>::new());
+        assert_eq!(
+            restore_hashes(&catalog, 1)?,
+            vec![ContentId::named("hash-a")]
+        );
+        assert_eq!(restore_hashes(&catalog, 2)?, Vec::<ContentId>::new());
 
         Ok(())
     }
@@ -2873,9 +2881,18 @@ mod tests {
         scan_files(&catalog, 3, &[("file.txt", "hash-a")])?;
 
         assert_eq!(catalog.count_rows("FileNames")?, 3);
-        assert_eq!(restore_hashes(&catalog, 1)?, vec!["hash-a".to_string()]);
-        assert_eq!(restore_hashes(&catalog, 2)?, vec!["hash-b".to_string()]);
-        assert_eq!(restore_hashes(&catalog, 3)?, vec!["hash-a".to_string()]);
+        assert_eq!(
+            restore_hashes(&catalog, 1)?,
+            vec![ContentId::named("hash-a")]
+        );
+        assert_eq!(
+            restore_hashes(&catalog, 2)?,
+            vec![ContentId::named("hash-b")]
+        );
+        assert_eq!(
+            restore_hashes(&catalog, 3)?,
+            vec![ContentId::named("hash-a")]
+        );
 
         Ok(())
     }
@@ -2941,13 +2958,13 @@ mod tests {
         let (wrapped, eph) = catalog
             .wrapped_content_key(&id)?
             .ok_or_else(|| anyhow!("no wrapped key for content"))?;
-        let key_vec = decrypt(&wrapped, &eph, &mnemonic, &content_key_aad(&id))?;
+        let key_vec = decrypt(&wrapped, &eph, &mnemonic, &content_key_aad(&id.to_hex()))?;
         let key: [u8; 32] = key_vec
             .as_slice()
             .try_into()
             .map_err(|_| anyhow!("bad key length"))?;
         let blob = store.get(&id).await?;
-        let plaintext = open_content(&blob, &id, &key)?;
+        let plaintext = open_content(&blob, &id.to_hex(), &key)?;
         assert_eq!(plaintext.as_slice(), b"hello world");
 
         // Re-run with no changes stores nothing new (dedup / idempotent).
@@ -3043,12 +3060,12 @@ mod tests {
         let (wrapped, eph) = catalog
             .wrapped_content_key(&id)?
             .ok_or_else(|| anyhow!("no wrapped key"))?;
-        let key_vec = decrypt(&wrapped, &eph, &mnemonic, &content_key_aad(&id))?;
+        let key_vec = decrypt(&wrapped, &eph, &mnemonic, &content_key_aad(&id.to_hex()))?;
         let key: [u8; 32] = key_vec
             .as_slice()
             .try_into()
             .map_err(|_| anyhow!("bad key length"))?;
-        let plaintext = open_content(&store.get(&id).await?, &id, &key)?;
+        let plaintext = open_content(&store.get(&id).await?, &id.to_hex(), &key)?;
         assert_eq!(plaintext.as_slice(), b"hello world");
 
         Ok(())
@@ -3152,7 +3169,7 @@ mod tests {
 
         /// The blob copies on record: the content id, and the directory of the
         /// destination that has the copy.
-        fn recorded_blobs(catalog: &SqliteCatalog) -> Result<Vec<(String, PathBuf)>> {
+        fn recorded_blobs(catalog: &SqliteCatalog) -> Result<Vec<(ContentId, PathBuf)>> {
             let destinations = catalog.destinations()?;
             let mut blobs = Vec::new();
             for (id, holders) in catalog.recorded_copies()? {
@@ -3161,7 +3178,7 @@ mod tests {
                         .iter()
                         .find(|destination| destination.id == holder)
                         .ok_or_else(|| anyhow!("a copy at a destination that is not configured"))?;
-                    blobs.push((id.clone(), PathBuf::from(&destination.target)));
+                    blobs.push((id, PathBuf::from(&destination.target)));
                 }
             }
             blobs.sort();
@@ -3171,20 +3188,25 @@ mod tests {
 
         /// Whether the key the catalog has for the content `id` opens the blob
         /// at `destination`, and the blob is that content.
-        async fn opens(&self, destination: &Path, id: &str) -> Result<bool> {
+        async fn opens(&self, destination: &Path, id: &ContentId) -> Result<bool> {
             use crate::utils::crypto::open_content;
 
             let Some((wrapped, eph)) = self.catalog()?.wrapped_content_key(id)? else {
                 return Ok(false);
             };
-            let key: [u8; 32] = decrypt(&wrapped, &eph, &self.mnemonic, &content_key_aad(id))?
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow!("bad key length"))?;
+            let key: [u8; 32] = decrypt(
+                &wrapped,
+                &eph,
+                &self.mnemonic,
+                &content_key_aad(&id.to_hex()),
+            )?
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("bad key length"))?;
             let blob = Blobs::new(destination).get(id).await?;
 
-            Ok(open_content(&blob, id, &key)
-                .is_ok_and(|plain| blake3_keyed_bytes(&plain, &self.naming_key) == id))
+            Ok(open_content(&blob, &id.to_hex(), &key)
+                .is_ok_and(|plain| blake3_keyed_bytes(&plain, &self.naming_key) == *id))
         }
 
         fn catalog(&self) -> Result<SqliteCatalog> {
@@ -3211,13 +3233,19 @@ mod tests {
                 .catalog()?
                 .wrapped_content_key(&id)?
                 .ok_or_else(|| anyhow!("no wrapped key for content"))?;
-            let key: [u8; 32] = decrypt(&wrapped, &eph, &self.mnemonic, &content_key_aad(&id))?
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow!("bad key length"))?;
+            let key: [u8; 32] = decrypt(
+                &wrapped,
+                &eph,
+                &self.mnemonic,
+                &content_key_aad(&id.to_hex()),
+            )?
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("bad key length"))?;
             let blob = store.get(&id).await?;
 
-            Ok(open_content(&blob, &id, &key).is_ok_and(|plain| plain.as_slice() == contents))
+            Ok(open_content(&blob, &id.to_hex(), &key)
+                .is_ok_and(|plain| plain.as_slice() == contents))
         }
 
         /// For each configured destination, whether it holds every blob of
@@ -3276,7 +3304,7 @@ mod tests {
             vec![
                 RestoreEntry {
                     path: backup.configured_file.clone(),
-                    hash: id.clone(),
+                    hash: id,
                 },
                 RestoreEntry {
                     path: backup.src.join("a.txt"),
@@ -3976,7 +4004,7 @@ mod tests {
     }
 
     /// The file of a blob at a filesystem destination.
-    fn blob_file(destination: &Path, id: &str) -> Result<PathBuf> {
+    fn blob_file(destination: &Path, id: &ContentId) -> Result<PathBuf> {
         crate::engine::testing::blob_path(destination, id)
     }
 
@@ -4296,13 +4324,13 @@ mod tests {
         fs::write(&backup.dest, "in the way")?;
         // What a repair records when it finds the copies gone.
         let catalog = backup.catalog()?;
-        let lost: Vec<(String, i64, CopyState)> = catalog
+        let lost: Vec<(ContentId, i64, CopyState)> = catalog
             .recorded_copies()?
             .into_iter()
             .flat_map(|(hash, holders)| {
                 holders
                     .into_iter()
-                    .map(move |dest_id| (hash.clone(), dest_id, CopyState::Lost))
+                    .map(move |dest_id| (hash, dest_id, CopyState::Lost))
             })
             .collect();
         assert_eq!(lost.len(), 2);
@@ -4580,7 +4608,7 @@ mod tests {
             ));
         };
         assert!(reason.contains("is gone"), "{reason}");
-        assert!(reason.contains(&id), "{reason}");
+        assert!(reason.contains(&id.to_hex()), "{reason}");
         assert!(backup.restores_from(&second_dest, b"only by file").await?);
         assert!(backup.restores_from(&second_dest, b"content 7").await?);
         assert!(
@@ -5339,7 +5367,7 @@ mod tests {
                 version,
                 scanned_files: &[ScannedFile {
                     path: PathBuf::from("/backup/a.txt"),
-                    hash: "hash-a".to_string(),
+                    hash: ContentId::named("hash-a"),
                 }],
                 close_missing_files: true,
                 admitted: None,

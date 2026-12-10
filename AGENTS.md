@@ -56,6 +56,12 @@ neither on its way to the catalog or a lookup nor to print it: every message,
 listing and log line uses `utils::format::escaped_path`. Destinations are text
 (a local path or an S3 target).
 
+A content id is a `utils::hash::ContentId` (32 bytes) end to end, and the
+catalog keeps its bytes (`Files.hash`, bound and read by its `ToSql`/`FromSql`
+in `src/db/sqlite.rs`). Its lowercase hex (`to_hex`) is used only where text is
+needed: a blob's name (`BlobId::of`), the associated data of a content key and
+of a blob's frames, and output.
+
 A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`. There are
 no migrations yet; add them there once real backups have to be kept. A catalog
 in any other format is refused, and left as it was.

@@ -39,6 +39,7 @@ use crate::{
     utils::{
         crypto::{backup_keys, content_key_aad, unwrap_key},
         format::escaped_path,
+        hash::ContentId,
         sealing::Opener,
     },
 };
@@ -217,7 +218,7 @@ struct Context<'a> {
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
     /// The destinations (by id) recorded as holding each content.
-    holders: &'a HashMap<String, Vec<i64>>,
+    holders: &'a HashMap<ContentId, Vec<i64>>,
     output: Arc<Output>,
     /// The directory restored into, as the system resolves it.
     root: &'a Path,
@@ -312,7 +313,7 @@ pub async fn restore(
     )?;
 
     // Each content once, for all the files that have it.
-    let mut by_content: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut by_content: BTreeMap<ContentId, Vec<PathBuf>> = BTreeMap::new();
     for file in files {
         by_content.entry(file.hash).or_default().push(file.path);
     }
@@ -569,7 +570,11 @@ enum NotFilled {
 /// The content is fetched once, into the first of the files that can take it,
 /// and the others are copies of that one. A file whose place cannot be used,
 /// or that exists, does not keep the others from getting the content.
-async fn restore_content(context: &Context<'_>, id: &str, paths: &[PathBuf]) -> ContentOutcome {
+async fn restore_content(
+    context: &Context<'_>,
+    id: &ContentId,
+    paths: &[PathBuf],
+) -> ContentOutcome {
     let mut outcome = ContentOutcome::default();
     let mut kept: Option<Kept> = None;
     // Why no destination gave the content, once that is known.
@@ -724,7 +729,7 @@ impl Write for Content {
 /// the file again before the next one is asked.
 async fn fetch(
     context: &Context<'_>,
-    id: &str,
+    id: &ContentId,
     staged: &Staged,
 ) -> std::result::Result<(u64, bool), NotFilled> {
     let not_had = |err: anyhow::Error| NotFilled::NotHad(format!("{err:#}"));
@@ -735,7 +740,7 @@ async fn fetch(
         .map_err(not_had)?
         .ok_or_else(|| NotFilled::NotHad("its content has no blob on record".to_string()))?;
     let blob_len = digest.len;
-    let object = ObjectKey::Blob(BlobId::new(id).map_err(not_had)?, digest);
+    let object = ObjectKey::Blob(BlobId::of(id), digest);
 
     let recorded = context.holders.get(id).map_or(&[][..], Vec::as_slice);
     let (held, others): (Vec<&Source>, Vec<&Source>) = context
@@ -756,7 +761,7 @@ async fn fetch(
             len: 0,
             unwritten: unwritten.clone(),
         };
-        let blob = Opener::new(sink, id, &key);
+        let blob = Opener::new(sink, &id.to_hex(), &key);
         let length = match source.store.get_whole_into(&object, blob_len, blob).await {
             Ok(blob) => finish(blob, id).await,
             Err(err) => Err(err),
@@ -791,11 +796,11 @@ async fn fetch(
 /// The end of a blob that was read whole: it has to end as it was sealed, and
 /// what came out of it has to be the content `id`: its digest, keyed as the
 /// backup's content ids are. Gives the length of the content.
-async fn finish(opener: Opener<Content>, id: &str) -> Result<u64> {
-    let id = id.to_string();
+async fn finish(opener: Opener<Content>, id: &ContentId) -> Result<u64> {
+    let id = *id;
     tokio::task::spawn_blocking(move || {
         let content = opener.finish()?;
-        if content.hasher.finalize().to_hex().as_str() != id {
+        if ContentId::from_bytes(*content.hasher.finalize().as_bytes()) != id {
             return Err(anyhow!("what is in the blob is not the content on record"));
         }
         Ok(content.len)
@@ -808,12 +813,12 @@ async fn finish(opener: Opener<Content>, id: &str) -> Result<u64> {
 /// directory that is restored into since it was written.
 async fn copy(
     context: &Context<'_>,
-    id: &str,
+    id: &ContentId,
     kept: &Kept,
     staged: &Staged,
 ) -> std::result::Result<(), NotFilled> {
     let (from, to, len) = (kept.file.clone(), staged.file(), kept.len);
-    let (id, naming_key) = (id.to_string(), context.naming_key.clone());
+    let (id, naming_key) = (*id, context.naming_key.clone());
     let copied =
         tokio::task::spawn_blocking(move || copy_content(&from, &to, len, &id, &naming_key)).await;
 
@@ -831,7 +836,7 @@ fn copy_content(
     from: &File,
     mut to: &File,
     len: u64,
-    id: &str,
+    id: &ContentId,
     naming_key: &[u8; 32],
 ) -> Result<()> {
     let mut hasher = blake3::Hasher::new_keyed(naming_key);
@@ -850,7 +855,7 @@ fn copy_content(
             .map_err(|err| anyhow!("cannot write it: {err}"))?;
         offset = offset.saturating_add(u64::try_from(size)?);
     }
-    if offset != len || hasher.finalize().to_hex().as_str() != id {
+    if offset != len || ContentId::from_bytes(*hasher.finalize().as_bytes()) != *id {
         return Err(anyhow!(
             "the file it is a copy of was changed during the restore"
         ));
@@ -860,7 +865,7 @@ fn copy_content(
 }
 
 /// The key of the content `id`, unwrapped.
-fn content_key(context: &Context<'_>, id: &str) -> Result<Zeroizing<[u8; 32]>> {
+fn content_key(context: &Context<'_>, id: &ContentId) -> Result<Zeroizing<[u8; 32]>> {
     let (wrapped, ephemeral) = context
         .catalog
         .wrapped_content_key(id)?
@@ -869,7 +874,7 @@ fn content_key(context: &Context<'_>, id: &str) -> Result<Zeroizing<[u8; 32]>> {
         &wrapped,
         &ephemeral,
         context.private_key,
-        &content_key_aad(id),
+        &content_key_aad(&id.to_hex()),
     )
     .map_err(|err| anyhow!("the key of its content cannot be unwrapped: {err}"))?;
     let key: [u8; 32] = key
@@ -1045,7 +1050,7 @@ mod tests {
         }
 
         /// The content id of `content` in this backup.
-        fn id(&self, content: &[u8]) -> String {
+        fn id(&self, content: &[u8]) -> ContentId {
             blake3_keyed_bytes(content, &self.naming_key)
         }
 
@@ -1099,7 +1104,7 @@ mod tests {
     }
 
     /// Flip a byte in the middle of the blob of `id` at a destination.
-    async fn tamper(blobs: &Blobs, id: &str) -> Result<()> {
+    async fn tamper(blobs: &Blobs, id: &ContentId) -> Result<()> {
         let mut blob = blobs.get(id).await?;
         let middle = blob.len() / 2;
         let byte = blob
@@ -1331,7 +1336,7 @@ mod tests {
         catalog.save_public_key(&public_key)?;
         let scanned = |path: &str, hash: &str| ScannedFile {
             path: PathBuf::from(path),
-            hash: hash.to_string(),
+            hash: ContentId::named(hash),
         };
         let first = catalog.create_version()?;
         catalog.record_scan(
@@ -1712,7 +1717,7 @@ mod tests {
         // On record at the second destination only, where it is gone; the
         // first still has the blob.
         fx.catalog()?
-            .record_copy_states(&[(id.clone(), first, CopyState::Lost)])?;
+            .record_copy_states(&[(id, first, CopyState::Lost)])?;
         fx.blobs(1)?.remove(&id).await?;
         let records = fx.copy_records()?;
 
@@ -1735,7 +1740,11 @@ mod tests {
         let fx = backed_up(&[("a.txt", b"hello world"), ("b.txt", b"second")], 1).await?;
         let id = fx.id(b"hello world");
         // Sealed for this id, and so opened by its key, with other content.
-        let forged = seal_content(b"something else", &fx.catalog()?.public_key()?, &id)?;
+        let forged = seal_content(
+            b"something else",
+            &fx.catalog()?.public_key()?,
+            &id.to_hex(),
+        )?;
         fx.blobs(0)?.put(&id, &forged.blob).await?;
         let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
         let digest = BlobDigest::of(&forged.blob);

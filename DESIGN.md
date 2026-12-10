@@ -89,7 +89,10 @@ Three choices define it:
 
 - Authoritative metadata is a local SQLite catalog (`~/.backup/<name>.db`).
 - `Files(hash UNIQUE, encrypted_key, ephemeral_public_key, blob_len, blob_hash)`
-  — `hash` is the **keyed-BLAKE3 content id**; one row per unique content.
+  — `hash` is the **keyed-BLAKE3 content id**, its 32 bytes (`ContentId`,
+  bound and read in one place); one row per unique content. Its lowercase hex
+  spelling is what names a blob and what the key wrap and the frames are
+  bound to.
   `blob_len` and `blob_hash` are the length and the plain BLAKE3 of the sealed
   blob (catalog format 4): what a copy is checked against, without a secret.
   They are recorded and replaced together with the key, and are NULL while no
@@ -109,7 +112,7 @@ Three choices define it:
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 14; 0.4.0 wrote 12,
+  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 15; 0.4.0 wrote 12,
   and 0.4.1 12, or 13 once an S3 destination was enrolled). A database is opened
   only if it carries both, and it is looked at through a read-only connection
   before anything is written, so a refused database is left exactly as it

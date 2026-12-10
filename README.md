@@ -685,7 +685,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens its own format (14)
+The catalog carries a format number. This version opens its own format (15)
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random

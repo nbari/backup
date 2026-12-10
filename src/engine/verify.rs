@@ -95,7 +95,10 @@ use crate::{
         check_object, read_blob,
         spool::{Scratch, Spooled},
     },
-    utils::{hash::BlobDigest, tag::CatalogKey},
+    utils::{
+        hash::{BlobDigest, ContentId},
+        tag::CatalogKey,
+    },
 };
 use anyhow::{Result, anyhow};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -541,7 +544,7 @@ async fn check_contents(
 struct Taken<'a> {
     report: &'a mut VerifyReport,
     /// The copies a repair found in place, to be recorded with the page.
-    verified: Vec<(String, i64, CopyState)>,
+    verified: Vec<(ContentId, i64, CopyState)>,
     unresolved: &'a mut HashSet<i64>,
     /// The first failure, the one reported.
     failure: &'a mut Option<anyhow::Error>,
@@ -1150,7 +1153,7 @@ struct Dest {
 
 /// One content id to check.
 struct Content<'a> {
-    id: &'a str,
+    id: &'a ContentId,
     /// The destinations (by id) recorded as holding its blob.
     holders: &'a [i64],
     /// Whether a version has this content, so that every destination is to
@@ -1192,7 +1195,7 @@ struct ContentOutcome {
     /// The copies a repair found in place, for the caller to mark verified:
     /// content id, destination, state. (What a repair finds gone and what it
     /// writes is recorded at once, not here.)
-    verified: Vec<(String, i64, CopyState)>,
+    verified: Vec<(ContentId, i64, CopyState)>,
     /// What could not be looked at, read or written at a destination. The check
     /// goes on past it; the copies concerned keep the record they had.
     troubles: Vec<String>,
@@ -1248,9 +1251,10 @@ async fn check_into(
         depth,
         sources,
     } = content;
-    let blob_id = BlobId::new(id)?;
+    let blob_id = BlobId::of(id);
     let look = Look {
         repair,
+        content: *id,
         id: &blob_id,
         digest,
         depth,
@@ -1286,7 +1290,7 @@ async fn check_into(
         // take it does not keep the others from getting theirs.
         for idx in lacking {
             let dest = store_at(stores, *idx)?;
-            if store_copy(outcome, repair, dest, &blob_id, &blob).await? {
+            if store_copy(outcome, repair, dest, id, &blob).await? {
                 outcome.repaired_by_copy += 1;
             }
         }
@@ -1337,7 +1341,7 @@ async fn check_into(
         let mut has_copy = false;
         for idx in lacking {
             let dest = store_at(stores, *idx)?;
-            has_copy |= store_copy(outcome, repair, dest, &blob_id, &sealed.blob).await?;
+            has_copy |= store_copy(outcome, repair, dest, id, &sealed.blob).await?;
         }
         outcome.repaired_by_reseal = usize::from(has_copy);
     }
@@ -1408,7 +1412,7 @@ async fn working_copy(
         }
         outcome
             .verified
-            .push((id.to_string(), dest.id, CopyState::Verified));
+            .push((look.content, dest.id, CopyState::Verified));
     }
 
     Ok(blob)
@@ -1478,7 +1482,7 @@ async fn check_unused(
             Found::InPlace => {
                 outcome
                     .verified
-                    .push((look.id.to_string(), dest.id, CopyState::Verified));
+                    .push((look.content, dest.id, CopyState::Verified));
             }
             Found::Gone => outcome.unused_missing += 1,
             Found::Damaged => {
@@ -1541,6 +1545,8 @@ async fn copy_at<S: BlobStore>(
 #[derive(Clone, Copy)]
 struct Look<'a> {
     repair: Option<Repair<'a>>,
+    /// The content whose blob it is, and the blob's name.
+    content: ContentId,
     id: &'a BlobId,
     digest: Option<BlobDigest>,
     depth: Depth,
@@ -1606,11 +1612,9 @@ impl Look<'_> {
     /// With a repair, record that the destination does not hold the blob.
     fn lose(&self, dest: &Dest) -> Result<()> {
         if let Some(repair) = self.repair {
-            repair.catalog.record_copy_states(&[(
-                self.id.to_string(),
-                dest.id,
-                CopyState::Lost,
-            )])?;
+            repair
+                .catalog
+                .record_copy_states(&[(self.content, dest.id, CopyState::Lost)])?;
         }
 
         Ok(())
@@ -1672,7 +1676,7 @@ async fn store_copy(
     outcome: &mut ContentOutcome,
     repair: Repair<'_>,
     dest: &Dest,
-    id: &BlobId,
+    id: &ContentId,
     blob: &Spooled,
 ) -> Result<bool> {
     let trouble = match write_blob(repair.recorder, &dest.store, dest.id, id, blob).await? {
@@ -1705,7 +1709,7 @@ fn store_at(stores: &[Dest], idx: usize) -> Result<&Dest> {
 /// unrecoverable.
 async fn seal_from_source(
     repair: Repair<'_>,
-    id: &str,
+    id: &ContentId,
     sources: &[PathBuf],
 ) -> Result<Option<Sealed>> {
     let sealing = Sealing {
@@ -1721,7 +1725,7 @@ async fn seal_from_source(
         if !is_plain_source_file(path).await {
             continue;
         }
-        let (sealing, source, id) = (sealing.clone(), path.clone(), id.to_string());
+        let (sealing, source, id) = (sealing.clone(), path.clone(), *id);
         let seal = move || sealing.seal_file(&source, &id);
         if let Source::Sealed(sealed) = tokio::task::spawn_blocking(seal).await?? {
             return Ok(Some(sealed));
@@ -1916,18 +1920,18 @@ mod tests {
         catalog: &SqliteCatalog,
         store: &Blobs,
         mnemonic: &Mnemonic,
-        id: &str,
+        id: &ContentId,
     ) -> Result<Vec<u8>> {
         let (wrapped, eph) = catalog
             .wrapped_content_key(id)?
             .ok_or_else(|| anyhow!("no wrapped key"))?;
-        let key_vec = decrypt(&wrapped, &eph, mnemonic, &content_key_aad(id))?;
+        let key_vec = decrypt(&wrapped, &eph, mnemonic, &content_key_aad(&id.to_hex()))?;
         let key: [u8; 32] = key_vec
             .as_slice()
             .try_into()
             .map_err(|_| anyhow!("bad key length"))?;
         let blob = store.get(id).await?;
-        Ok(open_content(&blob, id, &key)?.to_vec())
+        Ok(open_content(&blob, &id.to_hex(), &key)?.to_vec())
     }
 
     impl Fixture {
@@ -1938,7 +1942,7 @@ mod tests {
         /// What the catalog records for each copy of `id`, by destination in the
         /// order they were added: its state, and whether it has an upload and a
         /// verification time.
-        fn copies(&self, id: &str) -> Result<Vec<(String, bool, bool)>> {
+        fn copies(&self, id: &ContentId) -> Result<Vec<(String, bool, bool)>> {
             let conn = rusqlite::Connection::open(self.cfg.join("t.db"))?;
             let copies = conn
                 .prepare(
@@ -1975,7 +1979,7 @@ mod tests {
     }
 
     /// Change one bit of a stored blob where it lies: the size stays.
-    async fn flip_a_bit(store: &Blobs, id: &str) -> Result<()> {
+    async fn flip_a_bit(store: &Blobs, id: &ContentId) -> Result<()> {
         let mut bytes = store.get(id).await?;
         let last = bytes.last_mut().ok_or_else(|| anyhow!("an empty blob"))?;
         *last ^= 1;
@@ -1983,7 +1987,7 @@ mod tests {
     }
 
     /// Cut the last byte off a stored blob.
-    async fn cut_short(store: &Blobs, id: &str) -> Result<()> {
+    async fn cut_short(store: &Blobs, id: &ContentId) -> Result<()> {
         let mut bytes = store.get(id).await?;
         bytes.pop();
         store.put(id, &bytes).await
@@ -2138,7 +2142,7 @@ mod tests {
             fs::remove_file(fx.src.join("a.txt"))?;
 
             let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-            assert_eq!(report.unrecoverable, vec![id.clone()]);
+            assert_eq!(report.unrecoverable, vec![id.to_hex()]);
             assert_eq!((report.missing, report.damaged), (2, 1));
             assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
             assert!(!fx.store(1)?.exists(&id).await?);
@@ -2153,7 +2157,7 @@ mod tests {
     /// The second destination of a backup has a good copy that is not on
     /// record, the copy on record at the first is damaged (other bytes of the
     /// same size), and there is no source to seal from.
-    async fn only_an_unrecorded_copy_is_good() -> Result<(Fixture, String, Vec<u8>)> {
+    async fn only_an_unrecorded_copy_is_good() -> Result<(Fixture, ContentId, Vec<u8>)> {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let catalog = fx.catalog()?;
@@ -2163,7 +2167,7 @@ mod tests {
             .map(|destination| destination.id)
             .ok_or_else(|| anyhow!("no second destination"))?;
         let good = fx.store(1)?.get(&id).await?;
-        catalog.record_copy_states(&[(id.clone(), second, CopyState::Lost)])?;
+        catalog.record_copy_states(&[(id, second, CopyState::Lost)])?;
         flip_a_bit(&fx.store(0)?, &id).await?;
         fs::remove_file(fx.src.join("a.txt"))?;
 
@@ -2230,7 +2234,7 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
-        assert_eq!(report.unrecoverable, vec![id.clone()]);
+        assert_eq!(report.unrecoverable, vec![id.to_hex()]);
         assert_eq!(report.from_unrecorded, 0);
         assert_eq!(fs::read(&elsewhere)?, good);
 
@@ -2382,7 +2386,7 @@ mod tests {
             .get(2)
             .map(|destination| destination.id)
             .ok_or_else(|| anyhow!("no third destination"))?;
-        catalog.record_copy_states(&[(id.clone(), third, CopyState::Lost)])?;
+        catalog.record_copy_states(&[(id, third, CopyState::Lost)])?;
         fx.store(1)?.remove(&id).await?;
         fs::remove_file(fx.src.join("a.txt"))?;
         let recorded = blob_path(&fx, 0, &id)?;
@@ -2426,7 +2430,7 @@ mod tests {
             .map(|destination| destination.id)
             .ok_or_else(|| anyhow!("no second destination"))?;
         let good = fx.store(0)?.get(&id).await?;
-        let lose_second = || catalog.record_copy_states(&[(id.clone(), second, CopyState::Lost)]);
+        let lose_second = || catalog.record_copy_states(&[(id, second, CopyState::Lost)]);
 
         // The same size and other bytes, with a good copy on record elsewhere.
         lose_second()?;
@@ -2484,7 +2488,7 @@ mod tests {
     async fn stopped_reseal(
         intended: &[usize],
         put: &[usize],
-    ) -> Result<(Fixture, String, Vec<i64>, Vec<u8>, (Vec<u8>, [u8; 32]))> {
+    ) -> Result<(Fixture, ContentId, Vec<i64>, Vec<u8>, (Vec<u8>, [u8; 32]))> {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let catalog = fx.catalog()?;
@@ -2495,11 +2499,11 @@ mod tests {
             .collect();
         for (index, dest_id) in dests.iter().enumerate() {
             fx.store(index)?.remove(&id).await?;
-            catalog.record_copy_states(&[(id.clone(), *dest_id, CopyState::Lost)])?;
+            catalog.record_copy_states(&[(id, *dest_id, CopyState::Lost)])?;
         }
         fs::remove_file(fx.src.join("a.txt"))?;
 
-        let sealed = seal_content(b"hello world", &catalog.public_key()?, &id)?;
+        let sealed = seal_content(b"hello world", &catalog.public_key()?, &id.to_hex())?;
         let digest = BlobDigest::of(&sealed.blob);
         catalog.propose(
             &id,
@@ -2577,7 +2581,7 @@ mod tests {
         assert_ne!(old_key, Some(key.clone()));
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!(report.unrecoverable, vec![id.clone()]);
+        assert_eq!(report.unrecoverable, vec![id.to_hex()]);
         assert_eq!(fx.catalog()?.write_intents(&dests)?, Vec::new());
         assert_eq!(fx.catalog()?.wrapped_content_key(&id)?, old_key);
 
@@ -2636,7 +2640,7 @@ mod tests {
                 assert_eq!(catalog.wrapped_content_key(&id)?, Some(key.clone()));
             }
             // Nothing else is sealed for the content while it is pending.
-            let other = seal_content(b"hello world", &catalog.public_key()?, &id)?;
+            let other = seal_content(b"hello world", &catalog.public_key()?, &id.to_hex())?;
             assert!(
                 catalog
                     .propose(
@@ -2713,7 +2717,7 @@ mod tests {
     /// Every destination of the backup in `fx` is removed and added again, the
     /// first with the blobs it had, the others emptied: nothing is counted
     /// anywhere.
-    async fn add_every_destination_again(fx: &Fixture, id: &str) -> Result<()> {
+    async fn add_every_destination_again(fx: &Fixture, id: &ContentId) -> Result<()> {
         let dests: Vec<&Path> = fx.dests.iter().map(PathBuf::as_path).collect();
         for index in 1..dests.len() {
             fx.store(index)?.remove(id).await?;
@@ -2774,7 +2778,7 @@ mod tests {
                 .first()
                 .map(|destination| destination.id)
                 .ok_or_else(|| anyhow!("no destination"))?;
-            let other = seal_content(b"hello world", &catalog.public_key()?, &id)?;
+            let other = seal_content(b"hello world", &catalog.public_key()?, &id.to_hex())?;
             let digest = BlobDigest::of(&other.blob);
             catalog.propose(
                 &id,
@@ -3598,7 +3602,7 @@ mod tests {
         fs::remove_file(fx.src.join("a.txt"))?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!(report.unrecoverable, vec![id.clone()]);
+        assert_eq!(report.unrecoverable, vec![id.to_hex()]);
         assert_eq!(fx.copies(&id)?, vec![state("pending", false, false); 2]);
         assert_eq!(fx.copies(&kept)?, vec![state("verified", true, true); 2]);
         assert_eq!(fx.held()?, vec![false, false]);
@@ -3749,7 +3753,7 @@ mod tests {
         })
     }
 
-    fn blob_path(fx: &Fixture, dest: usize, id: &str) -> Result<PathBuf> {
+    fn blob_path(fx: &Fixture, dest: usize, id: &ContentId) -> Result<PathBuf> {
         crate::engine::testing::blob_path(
             fx.dests
                 .get(dest)
@@ -4113,13 +4117,14 @@ mod tests {
         let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let first = stores.first().ok_or_else(|| anyhow!("no destination"))?;
         let uploaded = state("uploaded", true, false);
-        let blob_id = BlobId::new(id.as_str())?;
+        let blob_id = BlobId::of(&id);
         // A copy is looked for under the digest on record: it names the
         // object at a destination that names blobs by their encoding.
         let digest = catalog.blob_digest(&id)?;
         assert!(digest.is_some());
         let look = |repair| Look {
             repair,
+            content: id,
             id: &blob_id,
             digest,
             depth: Depth::Size,
@@ -4210,8 +4215,7 @@ mod tests {
             scratch: &Scratch::new(&fx.cfg),
         };
         let dest = |index: usize| stores.get(index).ok_or_else(|| anyhow!("no destination"));
-        let lost =
-            |index: usize| Ok::<_, anyhow::Error>((id.clone(), dest(index)?.id, CopyState::Lost));
+        let lost = |index: usize| Ok::<_, anyhow::Error>((id, dest(index)?.id, CopyState::Lost));
         let (uploaded, pending) = (
             state("uploaded", true, false),
             state("pending", false, false),
@@ -4223,8 +4227,7 @@ mod tests {
         catalog.record_copy_states(&[lost(1)?, lost(2)?])?;
 
         let mut outcome = ContentOutcome::default();
-        let blob_id = BlobId::new(id.as_str())?;
-        assert!(store_copy(&mut outcome, repair, dest(1)?, &blob_id, &blob).await?);
+        assert!(store_copy(&mut outcome, repair, dest(1)?, &id, &blob).await?);
         assert_eq!(
             fx.copies(&id)?,
             vec![uploaded.clone(), uploaded.clone(), pending.clone()]
@@ -4248,7 +4251,7 @@ mod tests {
         assert_eq!(propose(&recorder, &id, key).await?, Ok(()));
         assert_eq!(catalog.wrapped_content_key(&id)?, old_key);
 
-        assert!(store_copy(&mut outcome, repair, dest(2)?, &blob_id, &sealed.blob).await?);
+        assert!(store_copy(&mut outcome, repair, dest(2)?, &id, &sealed.blob).await?);
         assert_eq!(outcome.troubles, Vec::<String>::new());
         assert_ne!(catalog.wrapped_content_key(&id)?, old_key);
         assert_eq!(fx.copies(&id)?, vec![pending.clone(), pending, uploaded]);
@@ -4281,7 +4284,7 @@ mod tests {
             bucket.id,
             crate::db::sqlite::CATALOG_FORMAT
         ))?;
-        catalog.record_copy_states(&[(id.clone(), bucket.id, CopyState::Uploaded)])?;
+        catalog.record_copy_states(&[(id, bucket.id, CopyState::Uploaded)])?;
         fx.store(0)?.remove(&id).await?;
         let key = catalog.wrapped_content_key(&id)?;
 
@@ -4312,8 +4315,8 @@ mod tests {
             .get(2)
             .ok_or_else(|| anyhow!("no destination 2"))
             .and_then(|dest| crate::engine::testing::namespace_dir(dest))?
-            .join(id.get(0..2).ok_or_else(|| anyhow!("short id"))?)
-            .join(id.get(2..4).ok_or_else(|| anyhow!("short id"))?);
+            .join(id.to_hex().get(0..2).ok_or_else(|| anyhow!("short id"))?)
+            .join(id.to_hex().get(2..4).ok_or_else(|| anyhow!("short id"))?);
         if !deny_writes(&shard)? {
             return Ok(());
         }
@@ -4348,9 +4351,9 @@ mod tests {
             .first()
             .ok_or_else(|| anyhow!("no destination 0"))
             .and_then(|dest| crate::engine::testing::namespace_dir(dest))?
-            .join(id.get(0..2).ok_or_else(|| anyhow!("short id"))?)
-            .join(id.get(2..4).ok_or_else(|| anyhow!("short id"))?)
-            .join(&id);
+            .join(id.to_hex().get(0..2).ok_or_else(|| anyhow!("short id"))?)
+            .join(id.to_hex().get(2..4).ok_or_else(|| anyhow!("short id"))?)
+            .join(id.to_hex());
         fs::remove_file(&blob)?;
         fs::create_dir(&blob)?;
         fx.store(2)?.remove(&id).await?;
@@ -4534,7 +4537,7 @@ mod tests {
             .first()
             .map(|destination| destination.id)
             .ok_or_else(|| anyhow!("no destination"))?;
-        let sealed = seal_content(contents, &catalog.public_key()?, &unused)?;
+        let sealed = seal_content(contents, &catalog.public_key()?, &unused.to_hex())?;
         fx.store(0)?.put(&unused, &sealed.blob).await?;
         catalog.record_sealed_copy(
             &unused,
@@ -4612,7 +4615,7 @@ mod tests {
             .first()
             .map(|destination| destination.id)
             .ok_or_else(|| anyhow!("no destination"))?;
-        let sealed = seal_content(contents, &catalog.public_key()?, &unused)?;
+        let sealed = seal_content(contents, &catalog.public_key()?, &unused.to_hex())?;
         fx.store(0)?.put(&unused, &sealed.blob).await?;
         catalog.record_sealed_copy(
             &unused,
@@ -4820,8 +4823,8 @@ mod tests {
             .id;
         // What the stopped repair left: the copy at the second destination on
         // record, the version not sealed there yet.
-        catalog.record_copy_states(&[(id.clone(), second, CopyState::Lost)])?;
-        catalog.record_copy_states(&[(id.clone(), second, CopyState::Uploaded)])?;
+        catalog.record_copy_states(&[(id, second, CopyState::Lost)])?;
+        catalog.record_copy_states(&[(id, second, CopyState::Uploaded)])?;
         assert_eq!(fx.held()?, vec![true, false, true]);
         // Since then that blob went, and its place cannot be looked at; the
         // third destination lost its blob too.
@@ -4955,7 +4958,7 @@ mod tests {
 
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 0);
-        assert_eq!(report.unrecoverable, vec![id]);
+        assert_eq!(report.unrecoverable, vec![id.to_hex()]);
 
         Ok(())
     }
@@ -4977,7 +4980,7 @@ mod tests {
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.repaired_by_reseal, 0);
-        assert_eq!(report.unrecoverable, vec![id]);
+        assert_eq!(report.unrecoverable, vec![id.to_hex()]);
 
         Ok(())
     }
@@ -5000,7 +5003,7 @@ mod tests {
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.repaired_by_reseal, 0);
-        assert_eq!(report.unrecoverable, vec![id]);
+        assert_eq!(report.unrecoverable, vec![id.to_hex()]);
 
         Ok(())
     }
@@ -5198,7 +5201,7 @@ mod tests {
     }
 
     /// Build a backup with `count` distinct files (`f0.txt`…), one blob each.
-    async fn build_many(count: usize, dest_count: usize) -> Result<(Fixture, Vec<String>)> {
+    async fn build_many(count: usize, dest_count: usize) -> Result<(Fixture, Vec<ContentId>)> {
         let owned: Vec<(String, Vec<u8>)> = (0..count)
             .map(|i| (format!("f{i}.txt"), format!("content-{i}").into_bytes()))
             .collect();
@@ -5239,7 +5242,7 @@ mod tests {
     /// the out-of-order fan-out and returned sorted (deterministic output).
     #[tokio::test]
     async fn repair_collects_all_unrecoverable_sorted() -> Result<()> {
-        let (fx, mut ids) = build_many(8, 1).await?;
+        let (fx, ids) = build_many(8, 1).await?;
         let store = fx.store(0)?;
 
         for id in &ids {
@@ -5252,6 +5255,7 @@ mod tests {
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.repaired_by_reseal, 0);
 
+        let mut ids: Vec<String> = ids.iter().map(ContentId::to_hex).collect();
         ids.sort();
         assert_eq!(report.unrecoverable, ids);
         Ok(())
