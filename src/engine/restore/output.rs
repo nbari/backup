@@ -169,13 +169,47 @@ struct Files {
 pub(super) enum Given {
     /// All of them.
     Whole,
-    /// Less: an owner or a group, or a set-id or sticky bit, that the
-    /// system did not let the restorer give; its mode is narrowed for the
-    /// owner and group it has ([`mode_for`]).
-    Less,
+    /// Not all of them, and nobody gains access: an owner or a group, or a
+    /// set-id or sticky bit, that the system did not let the restorer give
+    /// (its mode is then narrowed for the owner and group it has,
+    /// [`mode_for`]), or a mode the volume does not keep that gives others
+    /// no more.
+    Less(Taken),
     /// More access than on record: the volume did not keep the mode it was
-    /// given (one without modes, such as FAT).
-    Wider,
+    /// given (one without modes, such as FAT). Without `wider_modes` such an
+    /// entry is not restored.
+    Wider(Taken),
+}
+
+/// The mode and the owner an entry has, as it tells them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Taken {
+    /// Its permission bits, with set-id and sticky.
+    pub(super) mode: u32,
+    /// Its owner and group.
+    pub(super) owner: (u32, u32),
+}
+
+/// What an entry that `stat` tells of was given, when it was to have `mode`
+/// and the owner and group `wanted`. A directory that others may write in,
+/// without the sticky bit it was to have, gives them more (they may remove
+/// what is in it), and so does a set-id bit it was not to have.
+fn given(stat: &rustix::fs::Stat, mode: u32, wanted: (u32, u32)) -> Given {
+    let taken = Taken {
+        mode: permissions_of(stat),
+        owner: (stat.st_uid, stat.st_gid),
+    };
+    let lost_sticky = FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        && mode & 0o1000 != 0
+        && taken.mode & 0o1000 == 0
+        && taken.mode & 0o022 != 0;
+    if taken.mode & 0o6077 & !mode != 0 || lost_sticky {
+        Given::Wider(taken)
+    } else if taken.mode == mode && taken.owner == wanted {
+        Given::Whole
+    } else {
+        Given::Less(taken)
+    }
 }
 
 /// What a directory of the backup was found to be when it was settled.
@@ -357,8 +391,14 @@ impl Output {
             }
             // Asked to be its owner's alone, it is that, or the volume keeps
             // no modes: nothing is written into it then unless that is asked.
+            // It is removed again: a restore that tries again makes it again,
+            // and checks it again.
             if made && !self.wider_modes && gives_more(permissions_of(&stat), 0o700) {
-                return Err(at(anyhow!("{WIDER}")));
+                let left = match remove_own(&directory, parent, inode, AtFlags::REMOVEDIR) {
+                    Ok(()) => String::new(),
+                    Err(err) => format!(" (and it was not removed: {err})"),
+                };
+                return Err(at(anyhow!("{WIDER}{left}")));
             }
             directory = next;
             let mut files = self.files();
@@ -393,26 +433,31 @@ impl Output {
         &self,
         names: &[OsString],
         attributes: &Attributes,
-    ) -> Result<Inode> {
+        selected: bool,
+    ) -> Result<(Inode, bool)> {
         let (directory, _) = self.open_parents(names)?;
         let stat = fstat(&directory)?;
         let inode = inode_of(&stat);
         if self.files().made.contains(&inode) {
-            return Ok(inode);
+            return Ok((inode, true));
         }
         let now = permissions_of(&stat);
         let recorded = mode_for(attributes, stat.st_uid, stat.st_gid);
-        if !self.overwrite {
+        if !self.overwrite || !selected {
             // Kept as it is, it has to keep what is restored into it from
             // those it was kept from.
             if gives_more(now, recorded) {
+                let remedy = if selected {
+                    "--overwrite gives it its own"
+                } else {
+                    "a restore of the directory itself with --overwrite gives it its own"
+                };
                 return Err(anyhow!(
                     "it exists, and gives others more than on record (mode {now:04o}, on record \
-                     {recorded:04o}), so nothing is restored into it; --overwrite gives it its \
-                     own"
+                     {recorded:04o}), so nothing is restored into it; {remedy}"
                 ));
             }
-            return Ok(inode);
+            return Ok((inode, false));
         }
         // With `overwrite` it takes its attributes at the end. Until then it
         // gives nobody but its owner more than the mode on record, with the
@@ -430,14 +475,16 @@ impl Output {
             rustix::fs::fchmod(&directory, as_mode(mode))
                 .map_err(|err| anyhow!("cannot write in it: {err}"))?;
             let taken = permissions_of(&fstat(&directory)?);
-            if gives_more(taken, mode) {
+            // With `wider_modes`, a volume that keeps no modes is taken as it
+            // is: the settle tells the directory as wider.
+            if gives_more(taken, mode) && !self.wider_modes {
                 return Err(anyhow!(
                     "it keeps a wider mode ({taken:04o}) than it was given ({mode:04o}), so \
                      nothing is restored into it"
                 ));
             }
         }
-        Ok(inode)
+        Ok((inode, false))
     }
 
     /// Give the directory that `names` leads to from the root, which
@@ -465,23 +512,35 @@ impl Output {
             ));
         }
         if !self.overwrite && !self.files().made.contains(&made) {
-            let same_mode = permissions_of(&stat) == mode_for(attributes, stat.st_uid, stat.st_gid);
+            let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
             let as_recorded = (stat.st_uid, stat.st_gid) == (attributes.uid, attributes.gid);
-            return Ok(if same_mode && (as_recorded || !owner) {
-                Settled::Kept(if as_recorded {
-                    Given::Whole
+            return Ok(
+                if permissions_of(&stat) == wanted && (as_recorded || !owner) {
+                    Settled::Kept(given(&stat, wanted, (attributes.uid, attributes.gid)))
                 } else {
-                    Given::Less
-                })
-            } else {
-                Settled::Differs
-            });
+                    Settled::Differs
+                },
+            );
         }
-        Ok(Settled::Applied(apply(
-            &File::from(directory),
-            attributes,
-            owner,
-        )?))
+        let directory = File::from(directory);
+        let applied = apply(&directory, attributes, owner)?;
+        if let Given::Wider(taken) = applied
+            && !self.wider_modes
+        {
+            // Filled already: it is left to its owner alone, and told.
+            let narrowed = rustix::fs::fchmod(&directory, as_mode(taken.mode & 0o700))
+                .map_err(anyhow::Error::from)
+                .and_then(|()| Ok(permissions_of(&fstat(&directory)?)))
+                .map_or_else(
+                    |err| format!(" (and it could not be left to its owner alone: {err:#})"),
+                    |now| format!(", so it was left to its owner alone (mode {now:04o})"),
+                );
+            return Err(anyhow!(
+                "it took a wider mode ({:04o}) than it was given{narrowed}: {WIDER}",
+                taken.mode
+            ));
+        }
+        Ok(Settled::Applied(applied))
     }
 
     /// Make the link or the pipe `special` that `names` leads to from the
@@ -554,6 +613,14 @@ impl Output {
         private.made_entry.set(true);
         let inode = inode_of(&statat(&private.fd, entry, AtFlags::SYMLINK_NOFOLLOW)?);
         let whole = give_attributes(&private.fd, entry, special, attributes, owner)?;
+        if let Given::Wider(taken) = whole
+            && !self.wider_modes
+        {
+            return Err(anyhow!(
+                "it took a wider mode ({:04o}) than it was given: {WIDER}",
+                taken.mode
+            ));
+        }
         let temporary = Temporary {
             name: entry.to_os_string(),
             inode,
@@ -623,7 +690,11 @@ impl Output {
                     };
                     return match (made, removed) {
                         (Ok(stat), Ok(())) => Ok((inode_of(&stat).0, stat.st_uid)),
-                        (Err(err), _) => Err(anyhow!("cannot tell who owns what is made: {err}")),
+                        (Err(err), _) => Err(anyhow!(
+                            "cannot tell who owns what is made: {err} (the temporary file {} is \
+                             left)",
+                            escaped_path(Path::new(&name))
+                        )),
                         (Ok(_), Err(left)) => Err(anyhow!(
                             "the temporary file {} was not removed: {left}",
                             escaped_path(Path::new(&name))
@@ -1085,7 +1156,16 @@ impl Staged {
     /// # Errors
     /// Returns an error if the file does not take them.
     pub(super) fn apply(&self, attributes: &Attributes, owner: bool) -> Result<Given> {
-        apply(&self.file, attributes, owner)
+        let applied = apply(&self.file, attributes, owner)?;
+        if let Given::Wider(taken) = applied
+            && !self.output.wider_modes
+        {
+            return Err(anyhow!(
+                "it took a wider mode ({:04o}) than it was given: {WIDER}",
+                taken.mode
+            ));
+        }
+        Ok(applied)
     }
 
     /// Put the file in place: it has its content, `len` bytes of it.
@@ -1428,13 +1508,10 @@ fn apply(file: &File, attributes: &Attributes, owner: bool) -> Result<Given> {
         }
     }
     let mode = mode_for(attributes, stat.st_uid, stat.st_gid);
-    let given = set_mode(file, mode)?;
+    set_mode(file, mode)?;
     file.set_times(std::fs::FileTimes::new().set_modified(modified(attributes)?))
         .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
-    Ok(match given {
-        Given::Whole if (stat.st_uid, stat.st_gid) != wanted => Given::Less,
-        given => given,
-    })
+    Ok(given(&fstat(file)?, mode, wanted))
 }
 
 /// The mode an entry with `attributes` takes when it is the file of `uid`
@@ -1518,29 +1595,27 @@ fn modes_to_try(mode: u32) -> Vec<u32> {
 /// Give `file` its `mode`, or as much of it as the system lets the restorer
 /// give: one that refuses a set-id or sticky bit (a set-group-id bit for a
 /// group the restorer is not one of, the sticky bit of a file on FreeBSD)
-/// is asked again with fewer of those bits ([`modes_to_try`]). With what it took, as the file tells it after (Linux
-/// takes the set-group-id bit away without an error, and a volume without
-/// modes keeps its own).
-fn set_mode(file: &File, mode: u32) -> Result<Given> {
+/// is asked again with fewer of those bits ([`modes_to_try`]). What it
+/// took is read from the file after ([`given`]): Linux takes the
+/// set-group-id bit away without an error, and a volume without modes keeps
+/// its own.
+fn set_mode(file: &File, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    let mut refused = None;
     for given in modes_to_try(mode) {
         match file.set_permissions(std::fs::Permissions::from_mode(given)) {
-            Ok(()) => {
-                let taken = permissions_of(&fstat(file)?);
-                return Ok(if gives_more(taken, mode) {
-                    Given::Wider
-                } else if taken == mode {
-                    Given::Whole
-                } else {
-                    Given::Less
-                });
+            Ok(()) => return Ok(()),
+            Err(err) if Errno::from_io_error(&err).is_some_and(is_bit_refused) => {
+                refused = Some(err);
             }
-            Err(err) if Errno::from_io_error(&err).is_some_and(is_bit_refused) => {}
             Err(err) => return Err(anyhow!("cannot give it its mode: {err}")),
         }
     }
-    Err(anyhow!("cannot give it its mode: refused"))
+    Err(match refused {
+        Some(err) => anyhow!("cannot give it its mode: {err}"),
+        None => anyhow!("cannot give it its mode"),
+    })
 }
 
 /// Give the link or the pipe `special`, made as `name` in `private`, a
@@ -1604,13 +1679,15 @@ fn give_attributes(
         // A link's own mode gives no access; one the system does not keep
         // (Linux) is told as not given.
         let now = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        return Ok(
-            if (now.st_uid, now.st_gid) == wanted && permissions_of(&now) == mode {
-                Given::Whole
-            } else {
-                Given::Less
-            },
-        );
+        let taken = Taken {
+            mode: permissions_of(&now),
+            owner: (now.st_uid, now.st_gid),
+        };
+        return Ok(if taken.owner == wanted && taken.mode == mode {
+            Given::Whole
+        } else {
+            Given::Less(taken)
+        });
     }
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let opened = openat(private, name, flags, Mode::empty())?;
@@ -1864,6 +1941,55 @@ mod tests {
         assert_eq!(mode_for(&recorded(0o1777, 10, 20), 11, 21), 0o1777);
     }
 
+    /// What an entry took is told by its kind: a lost sticky bit matters
+    /// for a directory others may write in, and nothing gives others more
+    /// but their own bits and set-id bits.
+    #[test]
+    fn what_an_entry_took_is_told_by_its_kind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("file"), b"x")?;
+        let with = |path: &Path, mode: u32| -> Result<rustix::fs::Stat> {
+            let mut stat = rustix::fs::stat(path)?;
+            stat.st_mode = (stat.st_mode & !0o7777) | as_mode(mode).bits();
+            Ok(stat)
+        };
+        let directory = |mode| with(dir.path(), mode);
+        let file = |mode| with(&dir.path().join("file"), mode);
+        let me = rustix::fs::stat(dir.path())?;
+        let owner = (me.st_uid, me.st_gid);
+
+        assert_eq!(given(&directory(0o1777)?, 0o1777, owner), Given::Whole);
+        // Others may remove what is in it.
+        assert!(matches!(
+            given(&directory(0o0777)?, 0o1777, owner),
+            Given::Wider(_)
+        ));
+        // Nobody else may write in it: nobody gains.
+        assert!(matches!(
+            given(&directory(0o0700)?, 0o1700, owner),
+            Given::Less(_)
+        ));
+        // A file without its sticky bit gives nobody more.
+        assert!(matches!(
+            given(&file(0o0600)?, 0o1600, owner),
+            Given::Less(_)
+        ));
+        assert!(matches!(
+            given(&file(0o0644)?, 0o0600, owner),
+            Given::Wider(_)
+        ));
+        assert!(matches!(
+            given(&file(0o4600)?, 0o0600, owner),
+            Given::Wider(_)
+        ));
+        // More for its owner alone gives others nothing.
+        assert!(matches!(
+            given(&file(0o0700)?, 0o0600, owner),
+            Given::Less(_)
+        ));
+        Ok(())
+    }
+
     /// A refused mode is tried again with as many of its set-id and sticky
     /// bits as can be kept; a failure is no refusal.
     #[test]
@@ -1888,7 +2014,7 @@ mod tests {
         let file = File::open(&path)?;
         // Root's, with a group no one restoring here is one of.
         let given = apply(&file, &recorded(0o6770, 0, 0x7fff_fff0), false)?;
-        assert_eq!(given, Given::Less);
+        assert!(matches!(given, Given::Less(Taken { mode: 0o0700, .. })));
         assert_eq!(mode(&path)?, 0o0700);
         let metadata = std::fs::metadata(&path)?;
         assert_eq!(
@@ -1914,7 +2040,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let output = open(dir.path(), false)?;
         let attributes = recorded(0o750, 0, 0);
-        let made = output.make_directory(&names(&["d"]), &attributes)?;
+        let made = output.make_directory(&names(&["d"]), &attributes, true)?.0;
         std::fs::rename(dir.path().join("d"), dir.path().join("moved"))?;
         std::fs::create_dir(dir.path().join("d"))?;
         let Err(err) = output.settle_directory(&names(&["d"]), made, &attributes, false) else {
@@ -1926,9 +2052,9 @@ mod tests {
         );
 
         // `e` as a volume that ignores case would give it to `E` as well.
-        let made = output.make_directory(&names(&["e"]), &attributes)?;
+        let made = output.make_directory(&names(&["e"]), &attributes, true)?.0;
         output.files().directories.insert(made, PathBuf::from("E"));
-        let Err(err) = output.make_directory(&names(&["e"]), &attributes) else {
+        let Err(err) = output.make_directory(&names(&["e"]), &attributes, true) else {
             return Err(anyhow!("merged two directories"));
         };
         assert!(
@@ -1952,7 +2078,9 @@ mod tests {
         let output = open(dir.path(), true)?;
         let me = std::fs::metadata(&open_one)?;
         let attributes = recorded(0o710, me.uid(), me.gid());
-        let made = output.make_directory(&names(&["open"]), &attributes)?;
+        let made = output
+            .make_directory(&names(&["open"]), &attributes, true)?
+            .0;
         // The sticky bit it had stays while it is filled.
         assert_eq!(mode(&open_one)? & 0o1077, 0o1010);
         output.write(&names(&["open", "secret"]), b"x")?;
@@ -1975,9 +2103,11 @@ mod tests {
         let me = std::fs::metadata(&there)?;
         // Of another group: its members would get only what everyone does.
         let attributes = recorded(0o750, me.uid(), me.gid().wrapping_add(1));
-        let made = output.make_directory(&names(&["there"]), &attributes)?;
+        let made = output
+            .make_directory(&names(&["there"]), &attributes, true)?
+            .0;
         let settled = output.settle_directory(&names(&["there"]), made, &attributes, false)?;
-        assert_eq!(settled, Settled::Kept(Given::Less));
+        assert!(matches!(settled, Settled::Kept(Given::Less(_))));
         let mine = recorded(0o750, me.uid(), me.gid());
         let settled = output.settle_directory(&names(&["there"]), made, &mine, false)?;
         assert_eq!(settled, Settled::Differs);
@@ -1997,14 +2127,15 @@ mod tests {
         std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o777))?;
         let me = std::fs::metadata(&wide)?;
         let attributes = recorded(0o1700, me.uid(), me.gid());
-        let Err(err) = open(dir.path(), false)?.make_directory(&names(&["wide"]), &attributes)
+        let Err(err) =
+            open(dir.path(), false)?.make_directory(&names(&["wide"]), &attributes, true)
         else {
             return Err(anyhow!("restored into a directory wider than on record"));
         };
         assert!(err.to_string().contains("--overwrite"), "{err:#}");
         assert_eq!(mode(&wide)?, 0o777);
 
-        open(dir.path(), true)?.make_directory(&names(&["wide"]), &attributes)?;
+        open(dir.path(), true)?.make_directory(&names(&["wide"]), &attributes, true)?;
         assert_eq!(mode(&wide)?, 0o1700);
         assert!(!gives_more(0o1700, 0o1777) && gives_more(0o0777, 0o1777));
         assert!(gives_more(0o0750, 0o0700) && !gives_more(0o0700, 0o0750));

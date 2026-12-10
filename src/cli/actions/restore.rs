@@ -141,9 +141,9 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
     }
     // Told also with `--quiet`: what is in place is not all that is on
     // record.
-    for path in report.wider.iter().take(FAILURES_SHOWN) {
+    for (path, how) in report.wider.iter().take(FAILURES_SHOWN) {
         lines.push(format!(
-            "More access than on record: {} (the volume keeps no modes)",
+            "More access than on record: {}: {how} (the volume keeps no modes)",
             escaped_path(path)
         ));
     }
@@ -155,11 +155,9 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
     {
         lines.push(format!("(and {more} more with more access than on record)"));
     }
-    for path in report.not_owned.iter().take(FAILURES_SHOWN) {
+    for (path, how) in report.not_owned.iter().take(FAILURES_SHOWN) {
         lines.push(format!(
-            "Not all on record given: {} (an owner or a group, which only root gives back, or \
-             mode bits the system refused or the volume does not keep; nobody gains access by \
-             it)",
+            "Not as on record: {}: {how} (nobody gains access by it)",
             escaped_path(path)
         ));
     }
@@ -169,7 +167,7 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
         .checked_sub(FAILURES_SHOWN)
         .filter(|more| *more > 0)
     {
-        lines.push(format!("(and {more} more not given all on record)"));
+        lines.push(format!("(and {more} more not as on record)"));
     }
 
     for (path, reason) in problems.iter().take(FAILURES_SHOWN) {

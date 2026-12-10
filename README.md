@@ -687,7 +687,11 @@ Current limits of `restore`:
   than asked (FAT mounted with a mask that lets others read) is refused
   before anything is written to it: mount it with a private mask
   (`umask=077`), or pass `--wider-modes`, and each entry that has more
-  access than on record is listed. A directory that cannot be
+  access than on record is listed. Without it, a file or a pipe whose mode
+  comes out wider is not put in place, and a directory that does is left to
+  its owner alone and told as failed. An entry that has less than on
+  record, or another owner, is listed with what it has and what is on
+  record. A directory that cannot be
   made or prepared fails what is below it as well. On a volume that gives
   every client one owner (NFS `all_squash`), nothing the restore makes is
   its own alone, so links and pipes made there are only as safe as that

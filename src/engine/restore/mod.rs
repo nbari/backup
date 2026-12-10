@@ -47,9 +47,11 @@ use crate::{
 use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
-use output::{Given, Inode, Output, OutputOptions, Settled, Stage, Staged, Written, names_of};
+use output::{
+    Given, Inode, Output, OutputOptions, Settled, Stage, Staged, Taken, Written, names_of,
+};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, ErrorKind, Write},
@@ -229,11 +231,11 @@ pub struct RestoreReport {
     /// not let give them), or a set-id or sticky bit the system refused. They
     /// have no set-id bit of another, and their group no more access than
     /// everyone else.
-    pub not_owned: Vec<PathBuf>,
+    pub not_owned: Vec<(PathBuf, String)>,
     /// The entries in place with more access than on record: the volume
     /// restored into did not keep the mode they were given (one without
     /// modes, such as FAT).
-    pub wider: Vec<PathBuf>,
+    pub wider: Vec<(PathBuf, String)>,
     /// The entries that were not written because something has their name.
     pub existing: Vec<PathBuf>,
     /// The entries that could not be restored, each with the reason.
@@ -288,8 +290,8 @@ struct Context<'a> {
 struct ContentOutcome {
     restored: usize,
     bytes: u64,
-    not_owned: Vec<PathBuf>,
-    wider: Vec<PathBuf>,
+    not_owned: Vec<(PathBuf, String)>,
+    wider: Vec<(PathBuf, String)>,
     existing: Vec<PathBuf>,
     failed: Vec<(PathBuf, String)>,
     unrecorded: bool,
@@ -298,26 +300,52 @@ struct ContentOutcome {
 impl RestoreReport {
     /// Tell the entry at `path`, in place, by what it was `given` of its
     /// attributes.
-    fn tally(&mut self, path: &Path, given: Given) {
-        tally(&mut self.not_owned, &mut self.wider, path, given);
+    fn tally(&mut self, path: &Path, given: Given, recorded: &Attributes) {
+        tally(&mut self.not_owned, &mut self.wider, path, given, recorded);
     }
 }
 
 impl ContentOutcome {
     /// Tell the file at `path`, in place, by what it was `given` of its
     /// attributes.
-    fn tally(&mut self, path: &Path, given: Given) {
-        tally(&mut self.not_owned, &mut self.wider, path, given);
+    fn tally(&mut self, path: &Path, given: Given, recorded: &Attributes) {
+        tally(&mut self.not_owned, &mut self.wider, path, given, recorded);
     }
 }
 
-/// Put `path` in `less` or `wider` by what it was `given`.
-fn tally(less: &mut Vec<PathBuf>, wider: &mut Vec<PathBuf>, path: &Path, given: Given) {
+/// Put `path` in `less` or `wider` by what it was `given`, with how it
+/// differs from what is `recorded`.
+fn tally(
+    less: &mut Vec<(PathBuf, String)>,
+    wider: &mut Vec<(PathBuf, String)>,
+    path: &Path,
+    given: Given,
+    recorded: &Attributes,
+) {
     match given {
         Given::Whole => {}
-        Given::Less => less.push(path.to_path_buf()),
-        Given::Wider => wider.push(path.to_path_buf()),
+        Given::Less(taken) => less.push((path.to_path_buf(), difference(taken, recorded))),
+        Given::Wider(taken) => wider.push((path.to_path_buf(), difference(taken, recorded))),
     }
+}
+
+/// How what an entry has, `taken`, differs from what is `recorded`.
+fn difference(taken: Taken, recorded: &Attributes) -> String {
+    let mut parts = Vec::new();
+    if taken.mode != recorded.mode & 0o7777 {
+        parts.push(format!(
+            "mode {:04o}, on record {:04o}",
+            taken.mode,
+            recorded.mode & 0o7777
+        ));
+    }
+    if taken.owner != (recorded.uid, recorded.gid) {
+        parts.push(format!(
+            "owner {}:{}, on record {}:{}",
+            taken.owner.0, taken.owner.1, recorded.uid, recorded.gid
+        ));
+    }
+    parts.join("; ")
 }
 
 /// Write the files of `selection` below `options.into`.
@@ -379,7 +407,7 @@ pub async fn restore(
             return Ok(report);
         }
     }
-    others.extend(above);
+    let above_paths = with_the_directories_above(files.is_empty(), &mut others, above, &mut report);
     let holders = catalog.recorded_copies_of_versions()?;
     let Place {
         output,
@@ -414,7 +442,8 @@ pub async fn restore(
         .partition(|other| other.special == Special::Directory);
     // By components: a directory before anything below it.
     directories.sort_by(|a, b| a.path.cmp(&b.path));
-    let (prepared, unprepared) = make_directories(&context, &directories, &mut report).await;
+    let (prepared, unprepared) =
+        make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&unprepared, files, specials, &mut report);
 
     // Each content once, for all the files that have it.
@@ -530,9 +559,13 @@ fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<(PathBuf, Att
 /// there is, to settle it as that, and the paths of those that are not. One
 /// that cannot be made is told, and is not settled, and neither is one
 /// below it.
+///
+/// A directory of `above` (above what is selected, not selected itself) that
+/// exists is checked and left as it is.
 async fn make_directories<'a>(
     context: &Context<'_>,
     directories: &'a [ScannedEntry],
+    above: &HashSet<PathBuf>,
     report: &mut RestoreReport,
 ) -> (
     Vec<(&'a ScannedEntry, Vec<OsString>, Inode)>,
@@ -550,10 +583,17 @@ async fn make_directories<'a>(
             Ok(names) => {
                 let (output, attributes) = (context.output.clone(), directory.attributes);
                 let at = names.clone();
-                match tokio::task::spawn_blocking(move || output.make_directory(&at, &attributes))
-                    .await
+                let selected = !above.contains(&directory.path);
+                match tokio::task::spawn_blocking(move || {
+                    output.make_directory(&at, &attributes, selected)
+                })
+                .await
                 {
-                    Ok(Ok(inode)) => Ok((names, inode)),
+                    Ok(Ok((_, false))) if !selected => {
+                        report.others_made += 1;
+                        continue;
+                    }
+                    Ok(Ok((inode, _))) => Ok((names, inode)),
                     Ok(Err(err)) => Err(format!("{err:#}")),
                     Err(err) => Err(format!("{err:#}")),
                 }
@@ -577,6 +617,40 @@ async fn make_directories<'a>(
     (prepared, unprepared)
 }
 
+/// Add to `others` the directories `above` what is selected, and give their
+/// paths: only when something is written below them (`no_files`, and every
+/// one of `others` left out, writes nothing).
+fn with_the_directories_above(
+    no_files: bool,
+    others: &mut Vec<ScannedEntry>,
+    above: Vec<ScannedEntry>,
+    report: &mut RestoreReport,
+) -> HashSet<PathBuf> {
+    if no_files
+        && others
+            .iter()
+            .all(|other| left_out(&other.special).is_some())
+    {
+        report.others_selected -= above.len();
+        return HashSet::new();
+    }
+    let paths = above.iter().map(|entry| entry.path.clone()).collect();
+    others.extend(above);
+    paths
+}
+
+/// Why an entry of the kind `special` is left out of a restore, if it is.
+fn left_out(special: &Special) -> Option<&'static str> {
+    match special {
+        Special::Socket => Some("a socket is made by the program that listens on it"),
+        Special::CharDevice { .. } | Special::BlockDevice { .. } => {
+            Some("devices are recorded, not restored")
+        }
+        Special::Fifo if cfg!(target_vendor = "apple") => Some("pipes are not restored on macOS"),
+        _ => None,
+    }
+}
+
 /// Make each of the links and pipes of `specials`; leave out the sockets and
 /// the devices.
 async fn make_specials(
@@ -585,29 +659,11 @@ async fn make_specials(
     report: &mut RestoreReport,
 ) {
     for special in specials {
-        match &special.special {
-            Special::Socket => {
-                report.left_out.push((
-                    special.path.clone(),
-                    "a socket is made by the program that listens on it".to_string(),
-                ));
-                continue;
-            }
-            Special::CharDevice { .. } | Special::BlockDevice { .. } => {
-                report.left_out.push((
-                    special.path.clone(),
-                    "devices are recorded, not restored".to_string(),
-                ));
-                continue;
-            }
-            Special::Fifo if cfg!(target_vendor = "apple") => {
-                report.left_out.push((
-                    special.path.clone(),
-                    "pipes are not restored on macOS".to_string(),
-                ));
-                continue;
-            }
-            _ => {}
+        if let Some(why) = left_out(&special.special) {
+            report
+                .left_out
+                .push((special.path.clone(), why.to_string()));
+            continue;
         }
         let names = match place_of(context, &special.path) {
             Ok(names) => names,
@@ -628,7 +684,7 @@ async fn make_specials(
         match outcome {
             Ok(Ok((Written::Restored(_), as_recorded))) => {
                 report.others_made += 1;
-                report.tally(&special.path, as_recorded);
+                report.tally(&special.path, as_recorded, &special.attributes);
             }
             Ok(Ok((Written::Exists, _))) => report.existing.push(special.path.clone()),
             Ok(Err(err)) => report
@@ -658,7 +714,7 @@ async fn settle_directories(
         match settled {
             Ok(Ok(Settled::Applied(as_recorded) | Settled::Kept(as_recorded))) => {
                 report.others_made += 1;
-                report.tally(&directory.path, as_recorded);
+                report.tally(&directory.path, as_recorded, &directory.attributes);
             }
             Ok(Ok(Settled::Differs)) => report.existing.push(directory.path.clone()),
             Ok(Err(err)) => report
@@ -955,7 +1011,7 @@ async fn restore_content(
             Ok(Ok((Written::Restored(bytes), as_recorded))) => {
                 outcome.restored += 1;
                 outcome.bytes += bytes;
-                outcome.tally(path, as_recorded);
+                outcome.tally(path, as_recorded, &attributes);
             }
             Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
             Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
@@ -1558,8 +1614,24 @@ mod tests {
         let fx = backup(1)?;
         fx.put("private/notes.txt", b"mine")?;
         fs::set_permissions(fx.src.join("private"), fs::Permissions::from_mode(0o750))?;
+        let socket = std::os::unix::net::UnixListener::bind(fx.src.join("private/socket"))?;
         fx.run().await?;
+        drop(socket);
         let target = fx.src.join("private/notes.txt");
+
+        // Nothing is written for a socket, and nothing is made for it.
+        let none = fx.out("none");
+        let report = fx
+            .restore(
+                &none,
+                Some(fx.src.join("private/socket").as_os_str()),
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(report.left_out.len(), 1, "{report:?}");
+        assert_eq!(report.others_selected, 1);
+        assert!(!fx.restored(&none, "private").exists());
 
         let out = fx.out("out");
         let report = fx
@@ -1587,6 +1659,22 @@ mod tests {
             vec![fx.src.join("private").as_path(), target.as_path()]
         );
         assert!(!private.join("notes.txt").exists());
+
+        // One made narrower since is left as it is, with --overwrite too,
+        // and the restore is complete.
+        for overwrite in [false, true] {
+            let kept = fx.out(if overwrite { "kept-overwrite" } else { "kept" });
+            let private = fx.restored(&kept, "private");
+            fs::create_dir_all(&private)?;
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+            let report = fx
+                .restore(&kept, Some(target.as_os_str()), None, overwrite)
+                .await?;
+            assert!(report.is_complete(), "{report:?}");
+            assert!(report.existing.is_empty(), "{report:?}");
+            assert_eq!(mode(&private)?, 0o700);
+            assert_eq!(fs::read(private.join("notes.txt"))?, b"mine");
+        }
 
         Ok(())
     }
@@ -1717,7 +1805,7 @@ mod tests {
         assert_eq!(look(&there)?, look(&fx.src.join("empty"))?);
         assert_eq!(look(&link)?.0, "link to run.sh");
         // Their own: what the restorer is given back is its own.
-        assert_eq!(report.not_owned, Vec::<PathBuf>::new());
+        assert_eq!(report.not_owned, Vec::<(PathBuf, String)>::new());
         // Nothing is left of the directories that links and pipes were
         // made in.
         no_temporary_names(&[&restored, &fx.restored(&again, "")])?;
