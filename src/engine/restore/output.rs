@@ -132,6 +132,10 @@ pub(super) struct Output {
     /// Makes the names of the temporary files differ.
     sequence: AtomicU64,
     files: Mutex<Files>,
+    /// The owner each volume gives what this restore makes on it, by device,
+    /// where it is not the restorer (NFS that squashes owners, a volume
+    /// mounted with an owner of its own): learnt when first needed.
+    volume_owners: Mutex<HashMap<i128, u32>>,
 }
 
 /// The files of a restore, by what they are. Looked at and changed under one
@@ -163,8 +167,9 @@ pub(super) enum Settled {
     /// owner's or group's (see [`apply`]).
     Applied(bool),
     /// It was there, and has the mode (and, when the owner is given, the
-    /// owner) on record: it is left as it is.
-    Kept,
+    /// owner) on record, as this restore would give it: it is left as it is;
+    /// `false` when it is not its recorded owner's or group's.
+    Kept(bool),
     /// It was there with another mode or owner, and is left alone: only
     /// `overwrite` gives it those on record.
     Differs,
@@ -232,6 +237,7 @@ impl Output {
             nonce: u128::from_le_bytes(nonce),
             sequence: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
+            volume_owners: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -303,7 +309,6 @@ impl Output {
     /// path of this restore reached, and, when this restore made it, its
     /// own. With the last one, and its path below the root.
     fn walk(&self, parents: &[OsString], create: bool) -> Result<(OwnedFd, PathBuf)> {
-        let euid = rustix::process::geteuid().as_raw();
         let mut directory = self.root.try_clone()?;
         let mut so_far = PathBuf::new();
         for parent in parents {
@@ -318,20 +323,20 @@ impl Output {
                     .map_err(|err| at(anyhow!("cannot open the directory: {err}")))?;
                 (opened, false)
             };
-            directory = next;
-            let stat = fstat(&directory)?;
+            let stat = fstat(&next)?;
             let inode = inode_of(&stat);
             if self.kept_out.contains(&inode) {
                 return Err(at(anyhow!("{BELONGS_TO_THE_BACKUP}")));
             }
-            // Made here, it is the restorer's: another one is something that
-            // took its name since.
-            if made && stat.st_uid != euid {
+            // Made here, it is the restore's: one of another owner is
+            // something that took its name since.
+            if made && !self.is_made_here(&directory, &stat).map_err(at)? {
                 return Err(at(anyhow!(
                     "what has its name is not the directory that was made: its directory was \
                      changed during the restore"
                 )));
             }
+            directory = next;
             let mut files = self.files();
             match files.directories.entry(inode) {
                 Entry::Occupied(reached) if *reached.get() != so_far => {
@@ -376,7 +381,10 @@ impl Output {
         // needs no such mode to write.
         if self.overwrite && !self.files().made.contains(&inode) {
             let now = stat.st_mode & 0o7777;
-            let mut mode = now & (attributes.mode | 0o700);
+            // The sticky bit stays until the end: it keeps others' files in
+            // it from being removed by anyone.
+            let allowed = mode_for(attributes, stat.st_uid, stat.st_gid) | 0o700 | 0o1000;
+            let mut mode = now & allowed;
             if !rustix::process::geteuid().is_root() {
                 mode |= 0o700;
             }
@@ -413,11 +421,11 @@ impl Output {
             ));
         }
         if !self.overwrite && !self.files().made.contains(&made) {
-            let same_mode = stat.st_mode & 0o7777 == attributes.mode;
+            let same_mode = stat.st_mode & 0o7777 == mode_for(attributes, stat.st_uid, stat.st_gid);
             let same_owner =
                 !owner || (stat.st_uid, stat.st_gid) == (attributes.uid, attributes.gid);
             return Ok(if same_mode && same_owner {
-                Settled::Kept
+                Settled::Kept((stat.st_uid, stat.st_gid) == (attributes.uid, attributes.gid))
             } else {
                 Settled::Differs
             });
@@ -518,6 +526,60 @@ impl Output {
         })
     }
 
+    /// Whether what `stat` tells of, which this restore has just made in
+    /// `directory`, has the owner of what the restore makes there: the
+    /// restorer, or the owner the volume gives a new file in `directory`.
+    fn is_made_here(&self, directory: &OwnedFd, stat: &rustix::fs::Stat) -> Result<bool> {
+        if stat.st_uid == rustix::process::geteuid().as_raw() {
+            return Ok(true);
+        }
+        let device = inode_of(stat).0;
+        let known = self
+            .volume_owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&device)
+            .copied();
+        let owner = if let Some(owner) = known {
+            owner
+        } else {
+            let owner = self.owner_of_a_new_file(directory)?;
+            self.volume_owners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(device, owner);
+            owner
+        };
+        Ok(owner == stat.st_uid)
+    }
+
+    /// The owner the volume gives a file this restore makes in `directory`:
+    /// told by the descriptor of a file made there for that, and removed.
+    fn owner_of_a_new_file(&self, directory: &OwnedFd) -> Result<u32> {
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        for _ in 0..TEMPORARY_NAMES_TRIED {
+            let name = self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed));
+            match openat(directory, &name, flags, FILE_MODE) {
+                Ok(file) => {
+                    let owner = fstat(&file).map(|stat| stat.st_uid);
+                    let removed = unlinkat(directory, &name, AtFlags::empty());
+                    return match (owner, removed) {
+                        (Ok(owner), Ok(())) => Ok(owner),
+                        (Err(err), _) => Err(anyhow!("cannot tell who owns what is made: {err}")),
+                        (Ok(_), Err(left)) => Err(anyhow!(
+                            "the temporary file {} was not removed: {left}",
+                            escaped_path(Path::new(&name))
+                        )),
+                    };
+                }
+                Err(Errno::EXIST) => {}
+                Err(err) => return Err(anyhow!("cannot tell who owns what is made: {err}")),
+            }
+        }
+        Err(Errno::EXIST.into())
+    }
+
     /// Make, in `directory`, a directory under a name that nothing has, that
     /// nobody but the restorer (and root) may write in, and open it: what is
     /// made in it keeps its name until it is moved out.
@@ -537,33 +599,40 @@ impl Output {
                 let stat = fstat(&fd)?;
                 Ok((fd, stat))
             });
-            let checked = match opened {
-                Ok((fd, stat))
-                    if stat.st_uid == rustix::process::geteuid().as_raw()
-                        && (Mode::from_raw_mode(stat.st_mode) & (Mode::RWXG | Mode::RWXO))
-                            .is_empty() =>
-                {
-                    Ok((fd, inode_of(&stat)))
+            let (fd, stat) = match opened {
+                Ok(opened) => opened,
+                Err(err) => {
+                    return Err(match unlinkat(directory, &name, AtFlags::REMOVEDIR) {
+                        Ok(()) => anyhow!("cannot open the directory made for it: {err}"),
+                        Err(left) => anyhow!(
+                            "cannot open the directory made for it: {err} (and the temporary \
+                             directory {} was not removed: {left})",
+                            escaped_path(Path::new(&name))
+                        ),
+                    });
                 }
-                Ok(_) => Err(anyhow!(
-                    "the directory made for it is not the restore's: its directory was changed \
-                     during the restore"
-                )),
-                Err(err) => Err(anyhow!("cannot open the directory made for it: {err}")),
             };
-            return match checked {
-                Ok((fd, inode)) => {
-                    files.staged.insert(inode);
-                    Ok(Private { name, inode, fd })
-                }
-                Err(err) => Err(match unlinkat(directory, &name, AtFlags::REMOVEDIR) {
-                    Ok(()) => err,
-                    Err(left) => anyhow!(
-                        "{err} (and the temporary directory {} was not removed: {left})",
-                        escaped_path(Path::new(&name))
-                    ),
-                }),
-            };
+            // Something else under its name is left as it is: it is not the
+            // restore's to remove.
+            if !self.is_made_here(directory, &stat)? {
+                return Err(anyhow!(
+                    "the temporary directory {} is not the one that was made: its directory was \
+                     changed during the restore",
+                    escaped_path(Path::new(&name))
+                ));
+            }
+            // Nobody else may write in it, whatever a default ACL gave.
+            let private = Mode::from_raw_mode(stat.st_mode) & (Mode::RWXG | Mode::RWXO);
+            if !private.is_empty() && rustix::fs::fchmod(&fd, DIRECTORY_MODE).is_err() {
+                let _ = unlinkat(directory, &name, AtFlags::REMOVEDIR);
+                return Err(anyhow!(
+                    "the directory made for it cannot be made the restore's alone (a volume \
+                     without modes takes no link or pipe)"
+                ));
+            }
+            let inode = inode_of(&stat);
+            files.staged.insert(inode);
+            return Ok(Private { name, inode, fd });
         }
 
         Err(Errno::EXIST.into())
@@ -572,10 +641,19 @@ impl Output {
     /// Remove the directory `private` from `directory`, with what is left in
     /// it.
     fn remove_private(&self, directory: &OwnedFd, private: &Private) -> Result<()> {
-        let removed = match unlinkat(&private.fd, PRIVATE_ENTRY, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => unlinkat(directory, &private.name, AtFlags::REMOVEDIR),
+        // Its name is removed only while it names it: what took the name
+        // is not the restore's to remove.
+        let ours = |()| match statat(directory, &private.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if inode_of(&stat) == private.inode => Ok(()),
+            Ok(_) => Err(Errno::EXIST),
             Err(err) => Err(err),
         };
+        let removed = match unlinkat(&private.fd, PRIVATE_ENTRY, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(err) => Err(err),
+        }
+        .and_then(ours)
+        .and_then(|()| unlinkat(directory, &private.name, AtFlags::REMOVEDIR));
         match removed {
             Ok(()) => {
                 self.files().staged.remove(&private.inode);
@@ -1206,51 +1284,85 @@ fn apply(file: &File, attributes: &Attributes, owner: bool) -> Result<bool> {
     let mut stat = fstat(file)?;
     let wanted = (attributes.uid, attributes.gid);
     if (stat.st_uid, stat.st_gid) != wanted {
-        let uid = owner.then_some(attributes.uid);
-        if std::os::unix::fs::fchown(file, uid, Some(attributes.gid)).is_ok() {
-            stat = fstat(file)?;
+        let uid = owner.then(|| rustix::fs::Uid::from_raw(attributes.uid));
+        match rustix::fs::fchown(file, uid, Some(rustix::fs::Gid::from_raw(attributes.gid))) {
+            Ok(()) => stat = fstat(file)?,
+            Err(err) if is_refusal(err) => {}
+            Err(err) => return Err(anyhow!("cannot give it its owner: {err}")),
         }
     }
     let mode = mode_for(attributes, stat.st_uid, stat.st_gid);
-    set_mode(file, mode)?;
+    let whole_mode = set_mode(file, mode)?;
     file.set_times(std::fs::FileTimes::new().set_modified(modified(attributes)?))
         .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
-    Ok((stat.st_uid, stat.st_gid) == wanted)
+    Ok(whole_mode && (stat.st_uid, stat.st_gid) == wanted)
 }
 
 /// The mode an entry with `attributes` takes when it is the file of `uid`
 /// and `gid`: the one on record when they are the owner and group on
-/// record. The set-user-id bit is given only to the recorded owner, the
-/// set-group-id bit only to the recorded group, and another group gets no
-/// more than everyone else: the bits on record are for those on record.
+/// record. Otherwise nobody gains access: those of the recorded group (or
+/// the recorded owner) that are now among the others are given no more than
+/// they had, and so are those of the group it has now, which were among the
+/// others. The set-user-id bit is given only to the recorded owner, the
+/// set-group-id bit only to the recorded group.
 fn mode_for(attributes: &Attributes, uid: u32, gid: u32) -> u32 {
-    let mut mode = attributes.mode & 0o7777;
+    let mode = attributes.mode & 0o7777;
+    let (mut special, owner, mut group, mut others) = (
+        mode & 0o7000,
+        (mode >> 6) & 0o7,
+        (mode >> 3) & 0o7,
+        mode & 0o7,
+    );
     if uid != attributes.uid {
-        mode &= !0o4000;
+        special &= !0o4000;
+        group &= owner;
+        others &= owner;
     }
     if gid != attributes.gid {
-        let others = mode & 0o007;
-        mode = (mode & !0o2070) | (((mode >> 3) & others) << 3);
+        special &= !0o2000;
+        let both = group & others;
+        (group, others) = (both, both);
     }
-    mode
+    special | (owner << 6) | (group << 3) | others
 }
 
-/// Give `file` its `mode`. A system that does not let the restorer give a
-/// set-id or sticky bit (a set-group-id bit for a group it is not one of,
-/// the sticky bit of a file on FreeBSD) gives it the mode without them.
-fn set_mode(file: &File, mode: u32) -> Result<()> {
+/// Whether `err` is a system's refusal to let the restorer do what it asked
+/// (as opposed to a failure): such a refusal of an owner or of a set-id bit
+/// leaves the entry without it, and is told as that.
+fn is_refusal(err: Errno) -> bool {
+    #[cfg(any(target_os = "freebsd", target_vendor = "apple"))]
+    if err == Errno::FTYPE {
+        return true;
+    }
+    err == Errno::PERM || err == Errno::INVAL
+}
+
+/// Give `file` its `mode`, or as much of it as the system lets the restorer
+/// give: one that refuses a set-id or sticky bit (a set-group-id bit for a
+/// group the restorer is not one of, the sticky bit of a file on FreeBSD)
+/// is asked again without the sticky bit, then without the set-group-id bit,
+/// then without the set-user-id bit. Whether it took the whole mode, as the
+/// file tells it after (Linux takes the set-group-id bit away without an
+/// error).
+fn set_mode(file: &File, mode: u32) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
 
-    let set = |mode| file.set_permissions(std::fs::Permissions::from_mode(mode));
-    set(mode)
-        .or_else(|err| {
-            if mode & 0o7000 == 0 {
-                Err(err)
-            } else {
-                set(mode & 0o777)
+    let mut given = mode;
+    loop {
+        match file.set_permissions(std::fs::Permissions::from_mode(given)) {
+            Ok(()) => return Ok(fstat(file)?.st_mode & 0o7777 == mode),
+            Err(err) => {
+                let refused = Errno::from_io_error(&err).is_some_and(is_refusal);
+                match [0o1000, 0o2000, 0o4000]
+                    .into_iter()
+                    .find(|bit| refused && given & bit != 0)
+                {
+                    Some(bit) => given &= !bit,
+                    None => return Err(anyhow!("cannot give it its mode: {err}")),
+                }
             }
-        })
-        .map_err(|err| anyhow!("cannot give it its mode: {err}"))
+        }
+    }
 }
 
 /// Give the link or the pipe `special`, made as `name` in `private`, a
@@ -1270,13 +1382,17 @@ fn give_attributes(
         let wanted = (attributes.uid, attributes.gid);
         let uid = owner.then(|| rustix::fs::Uid::from_raw(attributes.uid));
         // Refused, it is told by the owner it has.
-        let _ = rustix::fs::chownat(
+        match rustix::fs::chownat(
             private,
             name,
             uid,
             Some(rustix::fs::Gid::from_raw(attributes.gid)),
             AtFlags::SYMLINK_NOFOLLOW,
-        );
+        ) {
+            Ok(()) => {}
+            Err(err) if is_refusal(err) => {}
+            Err(err) => return Err(anyhow!("cannot give it its owner: {err}")),
+        }
         let stat = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let mode = mode_for(attributes, stat.st_uid, stat.st_gid);
         match rustix::fs::chmodat(
@@ -1551,11 +1667,15 @@ mod tests {
         assert_eq!(mode_for(&attributes, 11, 20), 0o2754);
         assert_eq!(mode_for(&attributes, 10, 21), 0o4744);
         assert_eq!(mode_for(&attributes, 11, 21), 0o0744);
-        // Never more than the group had.
-        assert_eq!(mode_for(&recorded(0o0757, 10, 20), 10, 21), 0o0757);
-        assert_eq!(mode_for(&recorded(0o0717, 10, 20), 10, 21), 0o0717);
+        // Another group: neither its members nor those of the recorded one,
+        // now among everyone else, gain access.
+        assert_eq!(mode_for(&recorded(0o0757, 10, 20), 10, 21), 0o0755);
         assert_eq!(mode_for(&recorded(0o0771, 10, 20), 10, 21), 0o0711);
         assert_eq!(mode_for(&recorded(0o0640, 10, 20), 10, 21), 0o0600);
+        assert_eq!(mode_for(&recorded(0o0604, 10, 20), 10, 21), 0o0600);
+        // Another owner: the recorded one, now in the group or among
+        // everyone else, gains nothing either.
+        assert_eq!(mode_for(&recorded(0o0077, 10, 20), 11, 20), 0o0000);
         assert_eq!(mode_for(&recorded(0o1777, 10, 20), 11, 21), 0o1777);
     }
 
@@ -1629,16 +1749,68 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let open_one = dir.path().join("open");
         std::fs::create_dir(&open_one)?;
-        std::fs::set_permissions(&open_one, std::fs::Permissions::from_mode(0o777))?;
+        std::fs::set_permissions(&open_one, std::fs::Permissions::from_mode(0o1777))?;
         let output = open(dir.path(), true)?;
         let me = std::fs::metadata(&open_one)?;
         let attributes = recorded(0o710, me.uid(), me.gid());
         let made = output.make_directory(&names(&["open"]), &attributes)?;
-        assert_eq!(mode(&open_one)? & 0o077, 0o010);
+        // The sticky bit it had stays while it is filled.
+        assert_eq!(mode(&open_one)? & 0o1077, 0o1010);
         output.write(&names(&["open", "secret"]), b"x")?;
         let settled = output.settle_directory(&names(&["open"]), made, &attributes, false)?;
         assert_eq!(settled, Settled::Applied(true));
         assert_eq!(mode(&open_one)?, 0o710);
+
+        Ok(())
+    }
+
+    /// A directory that exists is kept as it is when it has the mode this
+    /// restorer would give it, and told when it has another.
+    #[test]
+    fn a_directory_that_exists_is_compared_with_what_it_would_get() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let there = dir.path().join("there");
+        std::fs::create_dir(&there)?;
+        std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o700))?;
+        let output = open(dir.path(), false)?;
+        let me = std::fs::metadata(&there)?;
+        // Of another group: its members would get only what everyone does.
+        let attributes = recorded(0o750, me.uid(), me.gid().wrapping_add(1));
+        let made = output.make_directory(&names(&["there"]), &attributes)?;
+        let settled = output.settle_directory(&names(&["there"]), made, &attributes, false)?;
+        assert_eq!(settled, Settled::Kept(false));
+        let mine = recorded(0o750, me.uid(), me.gid());
+        let settled = output.settle_directory(&names(&["there"]), made, &mine, false)?;
+        assert_eq!(settled, Settled::Differs);
+        assert_eq!(mode(&there)?, 0o700);
+
+        Ok(())
+    }
+
+    /// What this restore made is known by the owner the volume gives what it
+    /// makes: the restorer, or, where the volume gives another (owners
+    /// squashed), that one, learnt from a file made for it; anything else
+    /// took its name.
+    #[test]
+    fn what_was_made_is_known_by_the_owner_the_volume_gives() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+        std::fs::create_dir(dir.path().join("d"))?;
+        let mut stat = rustix::fs::stat(dir.path().join("d"))?;
+        assert!(output.is_made_here(&output.root, &stat)?);
+        let me = stat.st_uid;
+        stat.st_uid = me.wrapping_add(1);
+        assert!(!output.is_made_here(&output.root, &stat)?);
+        // The file made to learn it is gone.
+        assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+        // A volume that gives what is made another owner.
+        let device = inode_of(&stat).0;
+        output
+            .volume_owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(device, stat.st_uid);
+        assert!(output.is_made_here(&output.root, &stat)?);
 
         Ok(())
     }

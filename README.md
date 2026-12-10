@@ -678,8 +678,12 @@ Current limits of `restore`:
   else gets their own entries, with the recorded group where they are one of
   it; the bits on record are for those on record, so an entry that is not
   its recorded owner's has no set-user-id bit, one that is not its recorded
-  group's has no set-group-id bit, and that group gets no more access than
-  everyone else. The summary counts such entries.
+  group's has no set-group-id bit, and the mode is narrowed so that nobody
+  gains access by the change (the group it has now and everyone else get
+  only what both the recorded group and everyone else had). A set-id or
+  sticky bit the system refuses is left off. The summary counts such
+  entries. A directory that cannot be made or prepared fails what is below
+  it as well.
 - **What is left as it is.** Sockets and devices are recorded and listed as
   left out, not made (a program makes its socket), and pipes are not made on
   macOS. A directory that exists keeps its attributes unless `--overwrite` is

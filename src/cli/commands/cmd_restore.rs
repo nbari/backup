@@ -10,9 +10,10 @@ pub fn command() -> Command {
              Each entry is written below the directory at its whole original path: files \
              with the content they had in the version, directories (empty ones too), links \
              and pipes, each with its mode and modification time. Owners and groups are \
-             given back when root restores; otherwise an entry is the restorer's, its group \
-             where the restorer is one of it, without set-id bits, and a group other than \
-             the recorded one gets no more access than everyone else. Sockets and devices \
+             given back when root restores; otherwise an entry is the restorer's, with the \
+             recorded group where the restorer is one of it. A set-id bit stays only with the \
+             owner or group it was recorded for, and the mode is narrowed so that nobody gains \
+             access by the change of owner or group. Sockets and devices \
              are left out, and pipes on macOS. Nothing that exists is replaced unless \
              --overwrite is given: then a file, a link or a pipe is replaced, and a \
              directory that exists takes the mode, owner and time on record. A directory \

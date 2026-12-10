@@ -162,7 +162,7 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
     )];
     if report.others_selected > 0 {
         lines.push(format!(
-            "Made {} of {} directories, links and other entries.",
+            "{} of {} directories, links and other entries are in place.",
             report.others_made, report.others_selected
         ));
     }
@@ -189,8 +189,9 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
     }
     if report.not_owned > 0 {
         lines.push(format!(
-            "{} not the recorded owner's or group's (only root gives them back): \
-             without set-id bits, and with no more access for their group than for everyone.",
+            "{} not given all that is on record: an owner or a group, which only root gives \
+             back, or a set-id or sticky bit the system refused. A set-id bit stays only with \
+             the owner or group it was recorded for, and nobody gains access by the change.",
             match report.not_owned {
                 1 => "1 entry is".to_string(),
                 n => format!("{n} entries are"),

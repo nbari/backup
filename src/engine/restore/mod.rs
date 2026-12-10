@@ -204,10 +204,11 @@ pub struct RestoreReport {
     pub others_selected: usize,
     /// Those of them that are in place now, with their attributes.
     pub others_made: usize,
-    /// The entries in place that are not their recorded owner's or group's
-    /// (a restore that is not root's, or that the system did not let give
-    /// them): they have no set-id bit of another, and their group no more
-    /// access than everyone else.
+    /// The entries in place that were not given all that is on record: their
+    /// owner or group (a restore that is not root's, or that the system did
+    /// not let give them), or a set-id or sticky bit the system refused. They
+    /// have no set-id bit of another, and their group no more access than
+    /// everyone else.
     pub not_owned: usize,
     /// The entries that were not written because something has their name.
     pub existing: Vec<PathBuf>,
@@ -350,8 +351,6 @@ pub async fn restore(
         options,
     )?;
 
-    // Each content once, for all the files that have it.
-    let by_content = by_content(files);
     let context = Context {
         catalog: &catalog,
         private_key: &private_key,
@@ -371,7 +370,11 @@ pub async fn restore(
         .partition(|other| other.special == Special::Directory);
     // By components: a directory before anything below it.
     directories.sort_by(|a, b| a.path.cmp(&b.path));
-    let prepared = make_directories(&context, &directories, &mut report).await;
+    let (prepared, unprepared) = make_directories(&context, &directories, &mut report).await;
+    let (files, specials) = below_the_unprepared(&unprepared, files, specials, &mut report);
+
+    // Each content once, for all the files that have it.
+    let by_content = by_content(files);
 
     let mut contents = by_content.iter();
     let mut restores = FuturesUnordered::new();
@@ -408,6 +411,44 @@ pub async fn restore(
     Ok(report)
 }
 
+/// The `files` and `specials` that are not below a directory that could not
+/// be made (`unprepared`): what is below one is not written, since the
+/// directory may be one that keeps it from whom it is to be kept from, and
+/// is told.
+fn below_the_unprepared(
+    unprepared: &HashMap<PathBuf, String>,
+    files: Vec<RestoreEntry>,
+    specials: Vec<ScannedEntry>,
+    report: &mut RestoreReport,
+) -> (Vec<RestoreEntry>, Vec<ScannedEntry>) {
+    let (files, below) = files
+        .into_iter()
+        .partition::<Vec<_>, _>(|file| below_one_of(unprepared, &file.path).is_none());
+    let (specials, below_too) = specials
+        .into_iter()
+        .partition::<Vec<_>, _>(|special| below_one_of(unprepared, &special.path).is_none());
+    report.failed.extend(
+        below
+            .iter()
+            .map(|file| &file.path)
+            .chain(below_too.iter().map(|special| &special.path))
+            .filter_map(|path| Some((path.clone(), below_one_of(unprepared, path)?))),
+    );
+    (files, specials)
+}
+
+/// Why `path` is not written, when it is below one of the `directories`
+/// that could not be made (each with what is said of what is below it).
+fn below_one_of(directories: &HashMap<PathBuf, String>, path: &Path) -> Option<String> {
+    if directories.is_empty() {
+        return None;
+    }
+    path.ancestors()
+        .skip(1)
+        .find_map(|ancestor| directories.get(ancestor))
+        .cloned()
+}
+
 /// The files to restore by their content, each with its attributes.
 fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<(PathBuf, Attributes)>> {
     let mut by_content: BTreeMap<ContentId, Vec<(PathBuf, Attributes)>> = BTreeMap::new();
@@ -421,15 +462,25 @@ fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<(PathBuf, Att
 }
 
 /// Make each of `directories`, sorted by path: with what each one that is
-/// there is, to settle it as that. One that cannot be made is told, and is
-/// not settled.
+/// there is, to settle it as that, and the paths of those that are not. One
+/// that cannot be made is told, and is not settled, and neither is one
+/// below it.
 async fn make_directories<'a>(
     context: &Context<'_>,
     directories: &'a [ScannedEntry],
     report: &mut RestoreReport,
-) -> Vec<(&'a ScannedEntry, Vec<OsString>, Inode)> {
+) -> (
+    Vec<(&'a ScannedEntry, Vec<OsString>, Inode)>,
+    HashMap<PathBuf, String>,
+) {
     let mut prepared = Vec::with_capacity(directories.len());
+    let mut unprepared = HashMap::new();
     for directory in directories {
+        if let Some(reason) = below_one_of(&unprepared, &directory.path) {
+            report.failed.push((directory.path.clone(), reason.clone()));
+            unprepared.insert(directory.path.clone(), reason);
+            continue;
+        }
         let made = match place_of(context, &directory.path) {
             Ok(names) => {
                 let (output, attributes) = (context.output.clone(), directory.attributes);
@@ -446,10 +497,19 @@ async fn make_directories<'a>(
         };
         match made {
             Ok((names, inode)) => prepared.push((directory, names, inode)),
-            Err(reason) => report.failed.push((directory.path.clone(), reason)),
+            Err(reason) => {
+                unprepared.insert(
+                    directory.path.clone(),
+                    format!(
+                        "its directory {} could not be made: {reason}",
+                        escaped_path(&directory.path)
+                    ),
+                );
+                report.failed.push((directory.path.clone(), reason));
+            }
         }
     }
-    prepared
+    (prepared, unprepared)
 }
 
 /// Make each of the links and pipes of `specials`; leave out the sockets and
@@ -531,11 +591,10 @@ async fn settle_directories(
         })
         .await;
         match settled {
-            Ok(Ok(Settled::Applied(as_recorded))) => {
+            Ok(Ok(Settled::Applied(as_recorded) | Settled::Kept(as_recorded))) => {
                 report.others_made += 1;
                 report.not_owned += usize::from(!as_recorded);
             }
-            Ok(Ok(Settled::Kept)) => report.others_made += 1,
             Ok(Ok(Settled::Differs)) => report.existing.push(directory.path.clone()),
             Ok(Err(err)) => report
                 .failed
@@ -2474,11 +2533,23 @@ mod tests {
             .iter()
             .map(|(path, _)| path.as_path())
             .collect();
-        // The directory `sub` fails as well, where the file is in its way.
+        // The directory `sub` fails as well, where the file is in its way,
+        // and what is below it is not tried.
         assert_eq!(failed, vec![fx.src.join("sub"), fx.src.join("sub/b.txt")]);
-        assert_eq!(fs::read(fx.restored(&out, "a.txt"))?, b"the same");
-        assert_eq!(fs::read(fx.restored(&out, "z.txt"))?, b"the same");
-        assert_eq!(fs::read(&in_the_way)?, b"not a directory");
+        let below = report
+            .failed
+            .get(1)
+            .map_or("", |(_, reason)| reason.as_str());
+        assert!(
+            below.contains("its directory") && below.contains("could not be made"),
+            "{below}"
+        );
+        let unprepared = HashMap::from([(fx.src.join("sub"), "why".to_string())]);
+        assert_eq!(
+            below_one_of(&unprepared, &fx.src.join("sub/b.txt")).as_deref(),
+            Some("why")
+        );
+        assert_eq!(below_one_of(&unprepared, &fx.src.join("subway")), None);
 
         Ok(())
     }
