@@ -682,14 +682,20 @@ Current limits of `restore`:
   gains access by the change (the group it has now and everyone else get
   only what both the recorded group and everyone else had). A set-id or
   sticky bit the system refuses is left off. The summary counts such
-  entries. A directory that cannot be made or prepared fails what is below
-  it as well.
+  entries, and apart from them those that have more access than on record
+  because the volume does not keep modes (FAT). A directory that cannot be
+  made or prepared fails what is below it as well. On a volume that gives
+  every client one owner (NFS `all_squash`), nothing the restore makes is
+  its own alone, so links and pipes made there are only as safe as that
+  volume.
 - **What is left as it is.** Sockets and devices are recorded and listed as
   left out, not made (a program makes its socket), and pipes are not made on
   macOS. A directory that exists keeps its attributes unless `--overwrite` is
   given, and is reported when its mode (or, for root, its owner) is not the
-  one on record. With `--overwrite` it gives nobody but its owner more than
-  the recorded mode while it is filled, and takes that mode at the end; a
+  one on record; one that gives others more than on record (a permission, or
+  a sticky bit it lacks) is not restored into at all without `--overwrite`.
+  With `--overwrite` it gives nobody but its owner more than the recorded
+  mode while it is filled, and takes that mode at the end; a
   restore that is stopped can leave it writable by its owner. A directory
   made on the way to what is selected that is not selected itself (the
   directories above a single file, `--into` itself) is its owner's alone

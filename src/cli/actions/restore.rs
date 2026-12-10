@@ -198,6 +198,16 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
             }
         ));
     }
+    if report.wider > 0 {
+        lines.push(format!(
+            "{} more access than on record: the volume restored into does not keep the mode \
+             given (one without modes, such as FAT).",
+            match report.wider {
+                1 => "1 entry has".to_string(),
+                n => format!("{n} entries have"),
+            }
+        ));
+    }
     if report.unrecorded > 0 {
         // A repair compares a copy with the catalog before it uses it: it works
         // from the copies that were good here when no recorded one is.

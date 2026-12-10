@@ -47,7 +47,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
-use output::{Inode, Output, OutputOptions, Settled, Stage, Staged, Written, names_of};
+use output::{Given, Inode, Output, OutputOptions, Settled, Stage, Staged, Written, names_of};
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
@@ -210,6 +210,10 @@ pub struct RestoreReport {
     /// have no set-id bit of another, and their group no more access than
     /// everyone else.
     pub not_owned: usize,
+    /// The entries in place with more access than on record: the volume
+    /// restored into did not keep the mode they were given (one without
+    /// modes, such as FAT).
+    pub wider: usize,
     /// The entries that were not written because something has their name.
     pub existing: Vec<PathBuf>,
     /// The entries that could not be restored, each with the reason.
@@ -265,9 +269,32 @@ struct ContentOutcome {
     restored: usize,
     bytes: u64,
     not_owned: usize,
+    wider: usize,
     existing: Vec<PathBuf>,
     failed: Vec<(PathBuf, String)>,
     unrecorded: bool,
+}
+
+impl RestoreReport {
+    /// Count an entry in place by what it was `given` of its attributes.
+    fn tally(&mut self, given: Given) {
+        match given {
+            Given::Whole => {}
+            Given::Less => self.not_owned += 1,
+            Given::Wider => self.wider += 1,
+        }
+    }
+}
+
+impl ContentOutcome {
+    /// Count a file in place by what it was `given` of its attributes.
+    fn tally(&mut self, given: Given) {
+        match given {
+            Given::Whole => {}
+            Given::Less => self.not_owned += 1,
+            Given::Wider => self.wider += 1,
+        }
+    }
 }
 
 /// Write the files of `selection` below `options.into`.
@@ -392,6 +419,7 @@ pub async fn restore(
         report.restored += outcome.restored;
         report.bytes += outcome.bytes;
         report.not_owned += outcome.not_owned;
+        report.wider += outcome.wider;
         report.existing.extend(outcome.existing);
         report.failed.extend(outcome.failed);
         report.unrecorded += usize::from(outcome.unrecorded);
@@ -563,7 +591,7 @@ async fn make_specials(
         match outcome {
             Ok(Ok((Written::Restored(_), as_recorded))) => {
                 report.others_made += 1;
-                report.not_owned += usize::from(!as_recorded);
+                report.tally(as_recorded);
             }
             Ok(Ok((Written::Exists, _))) => report.existing.push(special.path.clone()),
             Ok(Err(err)) => report
@@ -593,7 +621,7 @@ async fn settle_directories(
         match settled {
             Ok(Ok(Settled::Applied(as_recorded) | Settled::Kept(as_recorded))) => {
                 report.others_made += 1;
-                report.not_owned += usize::from(!as_recorded);
+                report.tally(as_recorded);
             }
             Ok(Ok(Settled::Differs)) => report.existing.push(directory.path.clone()),
             Ok(Err(err)) => report
@@ -889,7 +917,7 @@ async fn restore_content(
             Ok(Ok((Written::Restored(bytes), as_recorded))) => {
                 outcome.restored += 1;
                 outcome.bytes += bytes;
-                outcome.not_owned += usize::from(!as_recorded);
+                outcome.tally(as_recorded);
             }
             Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
             Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
