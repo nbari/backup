@@ -90,6 +90,69 @@ jobs:
         with:
           target: x86_64-apple-darwin
 
+  # The S3 store against a real S3 service (RustFS, in a container of the job):
+  # the shared backend tests and a blob in parts, then a backup end to end
+  # through the binary (`scripts/test-s3-e2e.sh`: new, run, verify --deep,
+  # restore, recover from the bucket alone). Elsewhere these tests are skipped,
+  # so here a skip fails the job. The keys are the container's own.
+  s3:
+    name: S3 (RustFS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      rustfs:
+        image: ghcr.io/rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff
+        ports:
+          - 19000:9000
+        env:
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+    env:
+      BACKUP_TEST_S3_ENDPOINT: http://127.0.0.1:19000
+      BACKUP_TEST_S3_KEY: rustfsadmin
+      BACKUP_TEST_S3_SECRET: rustfsadmin
+      BACKUP_TEST_S3_BUCKET: backup-test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: ./.github/actions/rust-toolchain
+
+      - name: Create the bucket
+        shell: bash
+        run: |
+          set -euo pipefail
+          for _ in $(seq 60); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "${BACKUP_TEST_S3_ENDPOINT}/" || true)"
+            [[ "${code}" != 000 ]] && break
+            sleep 1
+          done
+          curl -fsS --aws-sigv4 "aws:amz:us-east-1:s3" \
+            --user "${BACKUP_TEST_S3_KEY}:${BACKUP_TEST_S3_SECRET}" \
+            -X PUT "${BACKUP_TEST_S3_ENDPOINT}/${BACKUP_TEST_S3_BUCKET}"
+
+      - name: Test the store against the service
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib storage::s3::tests::a_real_server -- --nocapture 2>&1 | tee s3-tests.log
+          if grep -q 'is not set' s3-tests.log; then
+            echo "::error::The S3 tests were skipped."
+            exit 1
+          fi
+          grep -q 'a_real_server_keeps_the_contract ... ok' s3-tests.log
+          grep -q 'a_real_server_takes_a_blob_in_parts ... ok' s3-tests.log
+
+      - name: Back up end to end
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-s3-e2e.sh 2>&1 | tee s3-e2e.log
+          grep -q '^test-s3-e2e: ok' s3-e2e.log
+
   # The same crate checks the release runs, so a package crates.io would refuse (missing
   # metadata, unpublishable files) fails here on develop, not after the release tag exists.
   crate:
@@ -123,6 +186,7 @@ jobs:
       - test
       - build
       - macos
+      - s3
       - crate
     runs-on: ubuntu-latest
     steps:
