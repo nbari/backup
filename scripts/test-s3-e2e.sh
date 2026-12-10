@@ -12,7 +12,8 @@
 #   bash scripts/test-s3-e2e.sh
 #
 # Without those variables it says so and succeeds. The mnemonic is typed into
-# `restore` and `recover` through a terminal that `script` (util-linux) makes.
+# `restore` and `recover` through a terminal that `script` (util-linux 2.35 or
+# later) makes, without echo.
 # What it stores stays in the bucket, under a prefix of its own.
 set -euo pipefail
 
@@ -26,7 +27,13 @@ done
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cargo build --locked -q --manifest-path "$repo/Cargo.toml"
-bin="$repo/target/debug/backup"
+# Where cargo puts what it builds (`CARGO_TARGET_DIR`, a configuration), never
+# a binary another build left in the repository.
+target_dir="$(cargo metadata --locked --no-deps --format-version 1 \
+  --manifest-path "$repo/Cargo.toml" |
+  sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+bin="$target_dir/debug/backup"
+[[ -x "$bin" ]] || { echo "test-s3-e2e: no binary at $bin" >&2; exit 1; }
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -57,11 +64,17 @@ fail() {
   exit 1
 }
 
-# The command line `$@`, with the mnemonic typed on its terminal.
+# The command line `$@`, with the mnemonic typed on its terminal, which does
+# not echo it.
 typed() {
   local line
   printf -v line '%q ' "$@"
-  printf '%s\n' "$phrase" | script -qec "$line" /dev/null
+  printf '%s\n' "$phrase" | script -q -E never -ec "$line" /dev/null
+}
+
+# What a command printed, never with the mnemonic in it.
+shown() {
+  sed "s/$phrase/[the mnemonic]/g" "$1"
 }
 
 cfg="$work/cfg"
@@ -82,7 +95,7 @@ cfg="$work/recovered"
 mkdir -p "$cfg"
 typed "$bin" -c "$cfg" recover e2e --from "$target/" >"$work/recover.log"
 grep -q "Recovered \"e2e\" from $target:" "$work/recover.log" ||
-  fail "recover said: $(cat "$work/recover.log")"
+  fail "recover said: $(shown "$work/recover.log")"
 
 typed "$bin" -c "$cfg" -q restore e2e --into "$work/again" >/dev/null
 diff -r "$src" "$work/again$src" || fail "the files restored after recover differ"

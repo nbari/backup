@@ -593,6 +593,13 @@ fn places_nest_by_the_whole_path() -> anyhow::Result<()> {
     ] {
         assert!(!here.nests(&apart), "{apart:?}");
     }
+    // A segment anywhere in the whole path: the endpoint's, the bucket's,
+    // the prefix's; never a part of one.
+    assert!(at("http://x:9000/bucket/ns", Some("base"))?.has_segment("ns"));
+    assert!(at("http://x:9000/ns", None)?.has_segment("ns"));
+    assert!(here.has_segment("path"));
+    assert!(!here.has_segment("pat"));
+    assert!(!at("http://ns:9000/bucket", Some("nsx"))?.has_segment("ns"));
     Ok(())
 }
 

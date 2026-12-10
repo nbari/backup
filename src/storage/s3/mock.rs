@@ -110,9 +110,9 @@ pub struct State {
 /// (and as `mirror`, another name of the same place), and that config: one server for the whole run, in a thread of its own
 /// (a test's runtime may be blocked while a store is used from another).
 /// What each test writes there is under a namespace of its own. A test
-/// that hooks it answers only for the names under a prefix of its own and
-/// leaves every other request to the bucket: the other tests are served
-/// meanwhile, and a second hook would take the place of the first.
+/// that hooks it ([`Mock::add_hook`]) answers only for the names under a
+/// prefix of its own and leaves every other request to the bucket: the
+/// other tests are served meanwhile, their own hooks included.
 pub fn shared() -> &'static (Mock, std::path::PathBuf) {
     static SHARED: std::sync::OnceLock<(Mock, std::path::PathBuf)> = std::sync::OnceLock::new();
     SHARED.get_or_init(|| {
@@ -151,6 +151,9 @@ pub struct Mock {
     pub addr: SocketAddr,
     state: Arc<Mutex<State>>,
     hook: Arc<Mutex<Option<Hook>>>,
+    /// The hooks of the tests that share this bucket, each for its own
+    /// names, tried before `hook`.
+    added: Arc<Mutex<Vec<Hook>>>,
 }
 
 impl Mock {
@@ -160,6 +163,7 @@ impl Mock {
             addr: listener.local_addr().unwrap(),
             state: Arc::default(),
             hook: Arc::default(),
+            added: Arc::default(),
         };
         let server = mock.clone();
         tokio::spawn(async move {
@@ -181,6 +185,16 @@ impl Mock {
         *self.hook.lock().unwrap() = Some(Box::new(hook));
     }
 
+    /// Answer requests with `hook` before the hooks added earlier and the one
+    /// of [`Mock::hook`]: on a bucket that tests share, each adds its own,
+    /// which answers only for the names under a prefix of its own.
+    pub fn add_hook(
+        &self,
+        hook: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static,
+    ) {
+        self.added.lock().unwrap().insert(0, Box::new(hook));
+    }
+
     pub fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
@@ -196,11 +210,18 @@ impl Mock {
             let entry = format!("{} {}?{}", request.method, request.key, names.join("&"));
             state.log.push(entry);
             let hooked = self
-                .hook
+                .added
                 .lock()
                 .unwrap()
-                .as_mut()
-                .and_then(|hook| hook(&request, &mut state));
+                .iter_mut()
+                .find_map(|hook| hook(&request, &mut state))
+                .or_else(|| {
+                    self.hook
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|hook| hook(&request, &mut state))
+                });
             let answer = hooked.unwrap_or_else(|| state.answer(&request).into());
             if matches!(answer, Answer::Late(..)) {
                 state.late += 1;

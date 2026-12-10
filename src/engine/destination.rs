@@ -50,20 +50,79 @@ pub(crate) fn enroll(
     active: &[(String, [u8; 16])],
     on_failure: OnFailure,
 ) -> Result<Idents> {
+    enroll_written(made, key, active, on_failure).map(|(idents, _)| idents)
+}
+
+/// [`enroll`], with the markers written now, which a `new` takes back if it
+/// fails before its catalog is in place.
+pub(crate) fn enroll_written(
+    made: Vec<(String, Store)>,
+    key: &CatalogKey,
+    active: &[(String, [u8; 16])],
+    on_failure: OnFailure,
+) -> Result<(Idents, Written)> {
     if made.is_empty() {
-        return Ok(Idents::new());
+        return Ok((Idents::new(), Written(Vec::new())));
     }
+    on_a_thread(enroll_all(made, key, active, on_failure))
+}
+
+/// Run `work` on a thread of its own, with a runtime of its own: a store may
+/// be used from a runtime that is blocked meanwhile.
+fn on_a_thread<T: Send>(work: impl std::future::Future<Output = Result<T>> + Send) -> Result<T> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(enroll_all(made, key, active, on_failure))
+                    .block_on(work)
             })
             .join()
             .map_err(|_| anyhow!("The enrollment of the destinations stopped"))?
     })
+}
+
+/// The markers an enrollment wrote, each with its destination's label and
+/// store.
+pub(crate) struct Written(Vec<(String, Store)>);
+
+impl Written {
+    /// Take the markers back, as far as they can be, after `err`: they are of
+    /// a backup that is not made, whose key nobody has. What cannot be
+    /// removed is told with `err`.
+    pub(crate) fn taken_back(self, err: anyhow::Error) -> anyhow::Error {
+        if self.0.is_empty() {
+            return err;
+        }
+        let left = on_a_thread(async { Ok(take_back(&self.0).await) })
+            .unwrap_or_else(|_| self.0.iter().map(|(target, _)| target.clone()).collect());
+        left_markers(err, &left)
+    }
+}
+
+/// Delete the markers at `written`: the labels of those that are left.
+async fn take_back(written: &[(String, Store)]) -> Vec<String> {
+    let mut left = Vec::new();
+    for (target, store) in written {
+        if store.delete(&ObjectKey::Marker).await.is_err() {
+            left.push(target.clone());
+        }
+    }
+    left
+}
+
+/// `err`, with the markers `left` told.
+fn left_markers(err: anyhow::Error, left: &[String]) -> anyhow::Error {
+    if left.is_empty() {
+        err
+    } else {
+        err.context(format!(
+            "and the marker written at {} was left: it is of no backup (this one was not \
+             made), and can be removed",
+            left.join(", ")
+        ))
+    }
 }
 
 /// What an enrollment that fails does with the markers it wrote.
@@ -82,10 +141,10 @@ async fn enroll_all(
     key: &CatalogKey,
     active: &[(String, [u8; 16])],
     on_failure: OnFailure,
-) -> Result<Idents> {
+) -> Result<(Idents, Written)> {
     let mut known: Vec<(String, [u8; 16])> = active.to_vec();
     let mut idents = Idents::new();
-    let mut written: Vec<(&String, &Store)> = Vec::new();
+    let mut written: Vec<(String, Store)> = Vec::new();
     let mut failed = None;
     for (target, store) in &made {
         let (ident, wrote) = match enroll_one(store, key).await {
@@ -96,7 +155,7 @@ async fn enroll_all(
             }
         };
         if wrote {
-            written.push((target, store));
+            written.push((target.clone(), store.clone()));
         }
         if let Some((other, _)) = known.iter().find(|(_, known)| *known == ident) {
             failed = Some(anyhow!(
@@ -109,26 +168,12 @@ async fn enroll_all(
         idents.insert(target.clone(), ident);
     }
     let Some(err) = failed else {
-        return Ok(idents);
+        return Ok((idents, Written(written)));
     };
     if on_failure == OnFailure::Keep {
         return Err(err);
     }
-    let mut left = Vec::new();
-    for (target, store) in written {
-        if store.delete(&ObjectKey::Marker).await.is_err() {
-            left.push(target.as_str());
-        }
-    }
-    if left.is_empty() {
-        Err(err)
-    } else {
-        Err(err.context(format!(
-            "and the marker written at {} was left: it is of no backup (this one was not \
-             made), and can be removed",
-            left.join(", ")
-        )))
-    }
+    Err(left_markers(err, &take_back(&written).await))
 }
 
 /// The identity of the destination of `store`, and whether its marker was
@@ -245,6 +290,16 @@ pub(crate) async fn admit(
              destination of this backup (are two disks swapped?)"
         ));
     }
+
+    // Every write there that must not replace what is there rests on the
+    // provider's refusal of a second create: proved when the destination was
+    // enrolled, and again before a command writes there, as the place its
+    // host leads to may be another provider's now (a destination recovered
+    // from, a bucket moved). Nothing is a disk's to prove.
+    store
+        .prove_create_only()
+        .await
+        .map_err(|err| anyhow!("{target}: {err:#}"))?;
 
     // It is the destination on record from here on: what is refused now is
     // what it holds.

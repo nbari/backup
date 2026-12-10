@@ -3124,6 +3124,55 @@ fn set_paths_in(tx: &Connection, table: &str, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to give up a disk on record at a path that cannot be used (an
+/// earlier release took it; it may name S3) that holds records, while a
+/// disk is added that does not have its marker: that is the move
+/// `edit --rm-id N --to <path>` makes, to a path that is not where the disk
+/// is, and the records would be lost with it. Given up in an edit of its
+/// own, it goes with its records.
+fn unmoved_disk(tx: &Connection, destinations: &[&String]) -> Result<()> {
+    let adds_a_disk = destinations.iter().try_fold(false, |found, target| {
+        if found || DestinationKind::of_target(target) != DestinationKind::Filesystem {
+            return Ok::<_, anyhow::Error>(found);
+        }
+        let on_record: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM Destinations WHERE target = ?1)",
+            params![target],
+            |row| row.get(0),
+        )?;
+        Ok(!on_record)
+    })?;
+    if !adds_a_disk {
+        return Ok(());
+    }
+    for row in configured_destinations(tx)? {
+        if row.kind != DestinationKind::Filesystem
+            || row.ident.is_none()
+            || destinations.contains(&&row.target)
+            || !DestinationKind::may_name_s3(row.target.as_bytes())
+        {
+            continue;
+        }
+        let records: bool = tx.query_row(
+            "SELECT floor_gen > 0 OR acked_gen > 0
+                 OR EXISTS (SELECT 1 FROM BlobCopies WHERE dest_id = ?1)
+             FROM Destinations WHERE dest_id = ?1",
+            params![row.id],
+            |found| found.get(0),
+        )?;
+        if records {
+            return Err(anyhow!(
+                "Cannot give up the destination {} while a disk is added: no disk added has \
+                 its marker, so none is where it is, and its records would be lost. Add the \
+                 path where its disk is, or give it up in an edit of its own to let its \
+                 records go",
+                row.label()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`SqliteCatalog::set_destinations`], in `tx`.
 fn set_destinations_in(
     tx: &Connection,
@@ -3202,6 +3251,8 @@ fn set_destinations_in(
             moved = true;
         }
     }
+
+    unmoved_disk(tx, &destinations)?;
 
     let mut changed = !reattached.is_empty() || moved;
     for destination in configured_destinations(tx)? {

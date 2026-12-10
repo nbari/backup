@@ -23,7 +23,7 @@ use crate::{
     storage::{DestinationKind, Namespace},
     utils::format::escaped_path,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -270,7 +270,11 @@ fn labels(catalog: &SqliteCatalog) -> Result<Vec<String>> {
 /// targets as they were given), else an S3 target that parses by its
 /// canonical spelling, else the value as it is (a stored target that does
 /// not parse can still be removed); and a number by the target on record
-/// with it. A number that names none is among `unmatched`.
+/// with it. A number that names none is among `unmatched`. A number is
+/// taken only for a destination that is shown by its number, whose target
+/// cannot be given (a row of an earlier release that may name S3); one
+/// shown by its target is removed by it: a number given earlier may name
+/// another destination now, since a removed row's number can be reused.
 fn destination_removals(
     catalog: &SqliteCatalog,
     given: Vec<String>,
@@ -293,11 +297,26 @@ fn destination_removals(
         .collect();
     for id in ids {
         match on_record.iter().find(|destination| destination.id == *id) {
-            Some(destination) => removals.push(destination.target.clone()),
+            Some(destination) if shown_by_number(destination) => {
+                removals.push(destination.target.clone());
+            }
+            Some(destination) => bail!(
+                "destination #{id} is {}: remove it by its target (--rm-to), not by its \
+                 number",
+                destination.label()
+            ),
             None => unmatched.push(format!("destination #{id}")),
         }
     }
     Ok(removals)
+}
+
+/// Whether a destination is shown by its number, not by its target
+/// ([`crate::storage::label`]).
+fn shown_by_number(destination: &crate::db::sqlite::Destination) -> bool {
+    let label = destination.label();
+    label == format!("destination #{}", destination.id)
+        || label == format!("S3 destination #{}", destination.id)
 }
 
 /// The canonical spelling of `value` when it is an S3 target.
@@ -942,6 +961,56 @@ mod tests {
         Ok(())
     }
 
+    /// A disk on record at a path that cannot be used, which holds records,
+    /// is not given up in the edit that adds a disk without its marker: that
+    /// disk is not where it is. Given up alone, it goes with its records.
+    #[test]
+    fn a_disk_with_records_is_not_moved_to_a_disk_without_its_marker() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let disk = temp_dir.path().join("disk");
+        let disk_target = disk.to_string_lossy().into_owned();
+        create(CreateBackupRequest {
+            name: "demo".to_string(),
+            config_dir: temp_dir.path().to_path_buf(),
+            directories: vec![PathBuf::from("/data")],
+            files: Vec::new(),
+            destinations: vec![disk_target.clone()],
+        })?;
+        let legacy = temp_dir.path().join("S3:CANARY");
+        std::os::unix::fs::symlink(&disk, &legacy)?;
+        let db = temp_dir.path().join("demo.db");
+        rusqlite::Connection::open(&db)?.execute(
+            "UPDATE Destinations SET target = ?1, floor_gen = 1, floor_head = zeroblob(32)
+             WHERE target = ?2",
+            [legacy.to_string_lossy().as_ref(), disk_target.as_str()],
+        )?;
+        let before = SqliteCatalog::open_to_read(&db)?.destinations()?;
+        let [was] = before.as_slice() else {
+            return Err(anyhow!("{before:?}"));
+        };
+
+        let empty = temp_dir.path().join("empty").to_string_lossy().into_owned();
+        let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
+        req.remove_destination_ids = vec![was.id];
+        req.add_destinations = vec![empty];
+        let error = edit(req)
+            .err()
+            .ok_or_else(|| anyhow!("a disk with records was replaced"))?;
+        let shown = format!("{error:#}");
+        assert!(shown.contains("its records would be lost"), "{shown}");
+        assert!(!shown.contains("CANARY"), "{shown}");
+        let after = SqliteCatalog::open_to_read(&db)?.destinations()?;
+        let [still] = after.as_slice() else {
+            return Err(anyhow!("{after:?}"));
+        };
+        assert_eq!((still.id, still.ident), (was.id, was.ident));
+
+        let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
+        req.remove_destination_ids = vec![was.id];
+        assert_eq!(edit(req)?.destinations, Vec::<String>::new());
+        Ok(())
+    }
+
     /// A target on record in a spelling an earlier release kept is removed
     /// by that spelling.
     #[test]
@@ -1023,6 +1092,28 @@ mod tests {
             result.unmatched_removals,
             vec![format!("destination #{}", id + 40)]
         );
+
+        // The number is free again, and a disk added now may take it: the
+        // same removal given again names a destination shown by its path,
+        // which is removed by that path alone.
+        let disk = temp_dir.path().join("disk");
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![disk.to_str().ok_or_else(|| anyhow!("path"))?.to_owned()];
+        edit(req)?;
+        let reused = crate::db::sqlite::SqliteCatalog::open(&db)?
+            .destinations()?
+            .into_iter()
+            .map(|destination| destination.id)
+            .collect::<Vec<_>>();
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destination_ids = reused.clone();
+        let error = edit(req)
+            .err()
+            .ok_or_else(|| anyhow!("a disk was removed by its number"))?
+            .to_string();
+        assert!(error.contains("remove it by its target"), "{error}");
+        let kept = edit(request(temp_dir.path(), &name, &[], &[], &[], &[]))?.destinations;
+        assert_eq!(kept.len(), 1, "{kept:?}");
         Ok(())
     }
 

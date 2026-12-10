@@ -166,6 +166,13 @@ impl Place {
         }
     }
 
+    /// Whether `segment` is one of the segments of the whole path (the
+    /// endpoint's, the bucket's when it is in the path, the prefix's).
+    #[must_use]
+    pub fn has_segment(&self, segment: &str) -> bool {
+        self.path.iter().any(|part| part == segment)
+    }
+
     /// Whether one of `self` and `other` is in the other (or they are one).
     #[must_use]
     pub fn nests(&self, other: &Self) -> bool {

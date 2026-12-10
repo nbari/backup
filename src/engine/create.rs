@@ -42,6 +42,9 @@ pub struct Created {
     result: CreateBackupResult,
     staging: Staging,
     keys: crate::utils::crypto::BackupKeys,
+    /// The markers written at the destinations: of no backup until the
+    /// catalog is in place.
+    written: destination::Written,
     _lock: CatalogLock,
 }
 
@@ -65,6 +68,18 @@ impl Created {
     pub fn finish(self) -> Result<CreateBackupResult> {
         put_in_place(&self.staging, &self.result.db_path, &self.keys)?;
         Ok(self.result)
+    }
+
+    /// Give the backup up before it is finished, for `err`: the markers
+    /// written at its destinations are taken back (nobody has the phrase of
+    /// the backup they are of) and its staging directory is removed.
+    #[must_use]
+    pub fn abandon(self, err: anyhow::Error) -> anyhow::Error {
+        let err = self.written.taken_back(err);
+        match self.staging.remove() {
+            Ok(()) => err,
+            Err(left) => err.context(format!("and it was not removed: {left:#}")),
+        }
     }
 }
 
@@ -299,14 +314,10 @@ pub(crate) fn open_s3_destinations<'a>(
     let mut made = Vec::new();
     for target in added {
         let (label, here) = place(target)?;
-        // Whatever host reaches it, a destination is never inside the
-        // objects of this backup.
-        let inside = S3Target::parse(target).is_ok_and(|parsed| {
-            parsed
-                .prefix()
-                .is_some_and(|prefix| prefix.split('/').any(|part| part == namespace.as_str()))
-        });
-        if inside {
+        // Whatever host reaches it, and wherever in the path (the
+        // endpoint's included), a destination is never inside the objects
+        // of this backup.
+        if here.has_segment(namespace.as_str()) {
             return Err(anyhow!(
                 "Cannot add the destination {label}: it is inside the objects of this backup \
                  ({namespace})"
@@ -560,13 +571,14 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     // of the same name can be tried again.
     let staging = Staging::make(&request.config_dir, &request.name)?;
     match initialize(&staging, request) {
-        Ok((recovery_phrase, keys)) => Ok(Created {
+        Ok((recovery_phrase, keys, written)) => Ok(Created {
             result: CreateBackupResult {
                 recovery_phrase,
                 db_path,
             },
             staging,
             keys,
+            written,
             _lock: lock,
         }),
         Err(err) => match staging.remove() {
@@ -582,7 +594,11 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
 fn initialize(
     staging: &Staging,
     request: CreateBackupRequest,
-) -> Result<(String, crate::utils::crypto::BackupKeys)> {
+) -> Result<(
+    String,
+    crate::utils::crypto::BackupKeys,
+    destination::Written,
+)> {
     let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
     let keys = backup_keys(&mnemonic)?;
 
@@ -597,20 +613,27 @@ fn initialize(
         make_destination_directories(&request.config_dir, &request.destinations, &[], &namespace)?;
     made.extend(remote);
     // A marker written for a backup that is not made is of no backup.
-    let idents = destination::enroll(made, &keys.catalog_key, &[], destination::OnFailure::Remove)?;
+    let (idents, written) =
+        destination::enroll_written(made, &keys.catalog_key, &[], destination::OnFailure::Remove)?;
 
     let backup_dirs = get_unique_dir_parents(request.directories);
-    catalog.save_definition(
-        &keys.public_key,
-        &backup_dirs,
-        &request.files,
-        &request.destinations,
-        &idents,
-    )?;
-    drop(catalog);
-    SqliteCatalog::fold_into_file(&db_path)?;
+    let recorded = catalog
+        .save_definition(
+            &keys.public_key,
+            &backup_dirs,
+            &request.files,
+            &request.destinations,
+            &idents,
+        )
+        .and_then(|()| {
+            drop(catalog);
+            SqliteCatalog::fold_into_file(&db_path)
+        });
+    if let Err(err) = recorded {
+        return Err(written.taken_back(err));
+    }
 
-    Ok((mnemonic.to_string(), keys))
+    Ok((mnemonic.to_string(), keys, written))
 }
 
 /// Where a `new` makes a backup until it is finished: a directory of its own

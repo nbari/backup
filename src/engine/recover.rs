@@ -164,7 +164,7 @@ impl Recovery {
             let on_record = found.open_into(&staging, &keys)?;
             let probed = found.probe(&on_record, &keys).await;
             let staged = found.adopt(&staging, from, &on_record, &probed)?;
-            found.unchanged(&staged, &keys).await?;
+            found.unchanged(&staged, &keys, &on_record, &probed).await?;
             Ok::<_, anyhow::Error>(staged)
         }
         .await;
@@ -226,6 +226,7 @@ fn place_of(from: &str) -> Result<(DestinationKind, String)> {
 }
 
 /// What the marker at an S3 target on record says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Probed {
     /// The marker of the destination recovered from: the same place.
     Same,
@@ -654,14 +655,21 @@ impl Found {
     /// Whether the destination read is where `staged` was adopted for: a
     /// disk's paths on record lead where they led then (the destination's to
     /// the directory read, and no other one there but those that were
-    /// detached), and an S3 destination still has the marker read. Looked at
-    /// again just before the catalog is put in place; a change after that is
-    /// told by the next run, which refuses a destination whose marker is not
-    /// its own.
+    /// detached), and an S3 destination still has the marker read, and each
+    /// other S3 destination on record says what it said when it was detached,
+    /// removed or kept (`probed`). Looked at again just before the catalog is
+    /// put in place; a change after that is told by the next run, which
+    /// refuses a destination whose marker is not its own.
     ///
     /// # Errors
     /// Returns an error if one of them changed.
-    async fn unchanged(&self, staged: &Staged, keys: &BackupKeys) -> Result<()> {
+    async fn unchanged(
+        &self,
+        staged: &Staged,
+        keys: &BackupKeys,
+        on_record: &[Destination],
+        probed: &[(i64, Probed)],
+    ) -> Result<()> {
         let same = match self.binding {
             Binding::Local { directory } => {
                 let read = |target: &str| directory_of(target) == Some(directory);
@@ -678,6 +686,7 @@ impl Found {
                         anyhow!("{}: the marker of the destination: {err:#}", staged.shown)
                     })?;
                 read_marker(&keys.catalog_key, &marker).is_ok_and(|ident| ident == self.ident)
+                    && self.probe(on_record, keys).await == probed
             }
         };
         if same {
@@ -685,8 +694,8 @@ impl Found {
         } else {
             Err(anyhow!(
                 "The destinations changed while the backup was recovered from {}: a path on \
-                 record leads to another directory than it did, or the marker there is \
-                 another. Recover it again",
+                 record leads to another directory than it did, or a marker there or at \
+                 another destination on record is another. Recover it again",
                 staged.shown
             ))
         }

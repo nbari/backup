@@ -287,6 +287,178 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     Ok(())
 }
 
+/// A recovery reads again, before it puts the catalog in place, the markers
+/// of the other S3 destinations that told it which of them to detach: one
+/// that answered with the marker of the destination recovered from, and has
+/// its own again, is not detached.
+#[tokio::test]
+async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use zeroize::Zeroizing;
+
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(tmp.path().join("src"))?;
+    std::fs::write(tmp.path().join("src/a.txt"), b"a")?;
+    let (from, second) = (prefix(), prefix());
+    let target = format!("s3://mock/bucket/{from}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![tmp.path().join("src")],
+        files: Vec::new(),
+        destinations: vec![target.clone(), format!("s3://mock/bucket/{second}")],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key.clone(),
+        catalog_key: keys.catalog_key.clone(),
+        lock: CatalogLock::try_acquire(&cfg, "t")?,
+    })
+    .await?;
+    std::fs::remove_dir_all(&cfg)?;
+    let marker = |prefix: &str| {
+        names_under(prefix)
+            .into_iter()
+            .find(|name| name.ends_with("/destination"))
+            .ok_or_else(|| anyhow!("no marker under {prefix}"))
+    };
+    let (source, own) = (marker(&from)?, marker(&second)?);
+
+    // The first look at the second destination's marker finds the one of
+    // the destination recovered from; the next ones, its own.
+    let looks = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&looks);
+    let (swapped, kept) = (own.clone(), Arc::new(std::sync::Mutex::new(None)));
+    mock::shared().0.add_hook(move |request, state| {
+        if request.key != swapped {
+            return None;
+        }
+        let mut kept = kept.lock().ok()?;
+        match seen.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let other = state.objects.get(&source)?.clone();
+                *kept = state.objects.insert(swapped.clone(), other);
+            }
+            2 => {
+                if let Some(bytes) = kept.take() {
+                    state.objects.insert(swapped.clone(), bytes);
+                }
+            }
+            _ => {}
+        }
+        None
+    });
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    let given = Zeroizing::new(phrase.clone());
+    let Err(error) = Recovery::begin(&other, "t")?
+        .recover(&target, None, move || Ok(given))
+        .await
+    else {
+        return Err(anyhow!("a recovery took a marker that changed"));
+    };
+    assert!(
+        format!("{error:#}").contains("changed while the backup was recovered"),
+        "{error:#}"
+    );
+    assert!(looks.load(Ordering::SeqCst) >= 3);
+    assert!(!other.join("t.db").exists());
+
+    // Read again, the second destination is another place: it is kept.
+    let given = Zeroizing::new(phrase);
+    let recovered = Recovery::begin(&other, "t")?
+        .recover(&target, None, move || Ok(given))
+        .await?;
+    assert!(
+        recovered.rebound.detached.is_empty(),
+        "{:?}",
+        recovered.rebound
+    );
+    Ok(())
+}
+
+/// Before a command writes at an S3 destination, the provider is proved to
+/// refuse a second create again: one that no longer does (a recovered
+/// destination, a moved bucket) fails, and nothing there is written over or
+/// added.
+#[tokio::test]
+async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"first")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    let request = || -> Result<RunBackupRequest> {
+        Ok(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+        })
+    };
+    run(request()?).await?;
+
+    // From now on the provider takes a create where an object is: what is
+    // there goes before the write.
+    let under = format!("{prefix}/");
+    mock::shared().0.add_hook(move |request, state| {
+        if request.key.starts_with(&under)
+            && request.headers.get("if-none-match").map(String::as_str) == Some("*")
+        {
+            state.objects.remove(&request.key);
+        }
+        None
+    });
+    let objects = || -> std::collections::BTreeMap<String, Vec<u8>> {
+        let state = mock::shared().0.state();
+        state
+            .objects
+            .iter()
+            .filter(|(name, _)| name.starts_with(&format!("{prefix}/")))
+            .map(|(name, bytes)| (name.clone(), bytes.clone()))
+            .collect()
+    };
+    let before = objects();
+    std::fs::write(src.join("a.txt"), b"second")?;
+    let shown = match run(request()?).await {
+        Ok(result) => format!("{:?}", result.destinations),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(shown.contains("wrote over"), "{shown}");
+    assert_eq!(objects(), before);
+    Ok(())
+}
+
 /// Restore every file of the latest version of `t` in `cfg` into `out`,
 /// with `phrase`.
 async fn restore_all(cfg: &std::path::Path, phrase: &str, out: &std::path::Path) -> Result<()> {
@@ -318,7 +490,7 @@ fn a_new_that_fails_leaves_no_marker() -> Result<()> {
     // Only for the requests under `refused`: the shared bucket serves the
     // other tests meanwhile.
     let denied = refused.clone();
-    mock::shared().0.hook(move |request, _| {
+    mock::shared().0.add_hook(move |request, _| {
         (request.method == "PUT" && request.key.contains(&denied))
             .then(|| mock::Answer::Reply(mock::Reply::error(403, "AccessDenied")))
     });

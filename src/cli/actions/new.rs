@@ -36,12 +36,12 @@ fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
 
         // The backup is finished only once the phrase was given: without it,
         // nothing stored under its keys could ever be recovered.
-        print_recovery_phrase(&mut out(), created.recovery_phrase()).map_err(|err| {
-            anyhow!(
+        if let Err(err) = print_recovery_phrase(&mut out(), created.recovery_phrase()) {
+            return Err(created.abandon(anyhow!(
                 "The recovery phrase could not be shown ({err}): the backup was not \
-                     finished. Run `backup new` again"
-            )
-        })?;
+                 finished. Run `backup new` again"
+            )));
+        }
         created.finish()?;
     }
 
@@ -94,6 +94,51 @@ mod tests {
             file: None,
             destination: Vec::new(),
         }
+    }
+
+    /// A `new` whose phrase could not be given takes back the markers it
+    /// wrote at its destinations, and leaves no staging directory: they are
+    /// of a backup nobody has the phrase of.
+    #[test]
+    fn a_new_whose_phrase_was_not_given_leaves_no_marker() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let disk = tmp.path().join("disk");
+        std::fs::create_dir_all(&cfg)?;
+        let Action::New {
+            name,
+            config,
+            directory,
+            file,
+            ..
+        } = new(&cfg)
+        else {
+            return Err(anyhow!("not a new"));
+        };
+        let action = Action::New {
+            name,
+            config,
+            directory,
+            file,
+            destination: vec![disk.to_string_lossy().into_owned()],
+        };
+        assert!(handle_to(action, || Broken).is_err());
+        let markers: Vec<std::path::PathBuf> = std::fs::read_dir(&disk)?
+            .map(|entry| Ok(entry?.path().join("destination")))
+            .collect::<Result<_>>()?;
+        assert!(
+            !markers.is_empty() && markers.iter().all(|marker| !marker.exists()),
+            "{markers:?}"
+        );
+        let left: Vec<_> = std::fs::read_dir(&cfg)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<Result<_>>()?;
+        assert!(
+            left.iter()
+                .all(|name| !name.to_string_lossy().starts_with(".new-")),
+            "{left:?}"
+        );
+        Ok(())
     }
 
     /// The backup is finished only once its phrase was written out: where it
