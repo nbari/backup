@@ -133,11 +133,11 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         .filter(|file| !directories.iter().any(|dir| file.starts_with(dir)))
         .collect::<Vec<_>>();
 
-    not_added_if_given_up(&mut request.add_destinations, &request.remove_destinations);
     request.remove_destinations = destination_removals(
         &catalog,
         std::mem::take(&mut request.remove_destinations),
         &request.remove_destination_ids,
+        &mut request.add_destinations,
         &mut unmatched_removals,
     )?;
 
@@ -271,32 +271,47 @@ fn labels(catalog: &SqliteCatalog) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The stored targets the removals of destinations name: a target on
-/// record exactly as it is spelled there (an earlier release kept S3
-/// targets as they were given), else an S3 target that parses by its
-/// canonical spelling, else the value as it is (a stored target that does
-/// not parse can still be removed); and a number by the target on record
-/// with it. A number that names none is among `unmatched`. A number is
-/// taken only for a destination that is shown by its number, whose target
-/// cannot be given (a row of an earlier release that may name S3); one
-/// shown by its target is removed by it: a number given earlier may name
-/// another destination now, since a removed row's number can be reused.
 /// An S3 target given up and added in one edit is not added, in any
-/// spelling of it: the removal wins, as for any destination.
-fn not_added_if_given_up(add: &mut Vec<String>, remove: &[String]) {
+/// spelling of it: the removal wins, as for any destination. Returns the
+/// canonical spellings of the additions it took out.
+fn not_added_if_given_up(add: &mut Vec<String>, remove: &[String]) -> Vec<String> {
     let given_up: Vec<String> = remove
         .iter()
         .filter_map(|value| canonical_or_exact(value))
         .collect();
-    add.retain(|target| canonical_or_exact(target).is_none_or(|it| !given_up.contains(&it)));
+    let mut cancelled = Vec::new();
+    add.retain(|target| match canonical_or_exact(target) {
+        Some(it) if given_up.contains(&it) => {
+            cancelled.push(it);
+            false
+        }
+        _ => true,
+    });
+    cancelled
 }
 
+/// The stored targets the removals of destinations name, and only those
+/// (an S3 target given up is first taken out of `add`,
+/// [`not_added_if_given_up`]):
+/// a target on record exactly as it is spelled there (an earlier release
+/// kept S3 targets as they were given), and, for an S3 target, every S3
+/// destination on record in any spelling of it; a value that is to be added
+/// too (in `add`) goes as it is, which takes it out of the additions; and a
+/// number by the target on record with it. A value that names nothing, and
+/// was not an addition taken out (`cancelled`), and a number that names
+/// none, are among `unmatched`. A number is taken only for a destination
+/// that is shown by its number, whose target cannot be given (a row of an
+/// earlier release that may name S3); one shown by its target is removed by
+/// it: a number given earlier may name another destination now, since a
+/// removed row's number can be reused.
 fn destination_removals(
     catalog: &SqliteCatalog,
     given: Vec<String>,
     ids: &[i64],
+    add: &mut Vec<String>,
     unmatched: &mut Vec<String>,
 ) -> Result<Vec<String>> {
+    let cancelled = not_added_if_given_up(add, &given);
     let on_record = catalog.destinations()?;
     let mut removals = Vec::new();
     for value in given {
@@ -319,10 +334,12 @@ fn destination_removals(
                 }
             }
         }
-        if named.is_empty() {
-            removals.push(canonical.unwrap_or(value));
-        } else {
+        if !named.is_empty() {
             removals.extend(named);
+        } else if add.contains(&value) {
+            removals.push(value);
+        } else if !canonical.is_some_and(|it| cancelled.contains(&it)) {
+            unmatched.push(shown_removal(&value));
         }
     }
     for id in ids {
@@ -1126,6 +1143,17 @@ mod tests {
         let result = edit(req)?;
         assert_eq!(result.unmatched_removals, Vec::<String>::new());
         assert_eq!(result.destinations, Vec::<String>::new());
+
+        // One that is not on record is not added, nor made.
+        let other = temp_dir.path().join("other");
+        let other_target = other.to_string_lossy().into_owned();
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![other_target.clone()];
+        req.remove_destinations = vec![other_target];
+        let result = edit(req)?;
+        assert_eq!(result.unmatched_removals, Vec::<String>::new());
+        assert_eq!(result.destinations, Vec::<String>::new());
+        assert!(!other.exists());
         Ok(())
     }
 
@@ -1219,6 +1247,40 @@ mod tests {
         let result = edit(req)?;
         assert_eq!(result.unmatched_removals.len(), 1);
         assert_eq!(shown(&db)?, before);
+
+        // Nor in the other direction, with its records: a removal that names
+        // no row goes to no row, whatever its canonical spelling is.
+        SqliteCatalog::open(&db)?.set_destinations(&[], &Idents::new())?;
+        let raw = rusqlite::Connection::open(&db)?;
+        raw.pragma_update(None, "foreign_keys", false)?;
+        raw.execute(
+            "INSERT INTO Destinations (kind, target, ident) VALUES ('filesystem', ?1, ?2)",
+            rusqlite::params![&spellings[0], [2_u8; 16].as_slice()],
+        )?;
+        raw.execute(
+            "INSERT INTO BlobCopies (file_id, dest_id, state) VALUES (1, ?1, 'verified')",
+            [raw.last_insert_rowid()],
+        )?;
+        let copies = |raw: &rusqlite::Connection| -> Result<i64> {
+            Ok(raw.query_row("SELECT COUNT(*) FROM BlobCopies", [], |row| row.get(0))?)
+        };
+        let before = shown(&db)?;
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destinations = vec![spellings[1].clone()];
+        let result = edit(req)?;
+        assert_eq!(result.unmatched_removals.len(), 1);
+        assert_eq!(shown(&db)?, before);
+        assert_eq!(copies(&raw)?, 1);
+
+        // An addition given up in another spelling is a removal that named
+        // something: nothing is said of it, and nothing is added.
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.add_destinations = vec!["s3://foo/other".to_string()];
+        req.remove_destinations = vec!["s3://foo/other/".to_string()];
+        let result = edit(req)?;
+        assert_eq!(result.unmatched_removals, Vec::<String>::new());
+        assert_eq!(shown(&db)?, before);
+        assert_eq!(copies(&raw)?, 1);
         Ok(())
     }
 
