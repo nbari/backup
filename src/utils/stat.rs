@@ -21,15 +21,18 @@ pub const RACY_MARGIN: Duration = Duration::from_secs(3);
 pub const RACY_MARGIN: Duration = Duration::from_millis(100);
 
 /// What a restore applies to a file besides its content.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Attributes {
     /// The permission bits of `st_mode` (with set-id and sticky), without the
     /// file type: the kind of an entry is kept apart.
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// Nanoseconds since the Unix epoch.
-    pub mtime_ns: i64,
+    /// The modification time: seconds since the Unix epoch, and nanoseconds
+    /// past them, each as the system gives it (a time before 1678 or after
+    /// 2262 does not fit in nanoseconds alone).
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
 }
 
 /// An entry that is not a regular file, with what a restore needs to make it
@@ -143,17 +146,17 @@ impl Observed {
     /// What `metadata` (of a `stat`, an `lstat` or an `fstat`) says.
     #[must_use]
     pub fn of(metadata: &Metadata) -> Self {
-        let mtime_ns = nanos(metadata.mtime(), metadata.mtime_nsec());
         Self {
             attributes: Attributes {
                 mode: metadata.mode() & 0o7777,
                 uid: metadata.uid(),
                 gid: metadata.gid(),
-                mtime_ns,
+                mtime_sec: metadata.mtime(),
+                mtime_nsec: u32::try_from(metadata.mtime_nsec()).unwrap_or_default(),
             },
             signature: Signature {
                 size: metadata.size(),
-                mtime_ns,
+                mtime_ns: nanos(metadata.mtime(), metadata.mtime_nsec()),
                 ctime_ns: nanos(metadata.ctime(), metadata.ctime_nsec()),
                 ino: metadata.ino(),
                 dev: metadata.dev(),
@@ -219,11 +222,16 @@ mod tests {
         assert_eq!(observed.signature.size, 5);
         assert_eq!(observed.signature.ino, metadata.ino());
         assert_eq!(observed.attributes.mode, metadata.mode() & 0o7777);
+        let since = then.duration_since(UNIX_EPOCH)?;
         assert_eq!(
-            observed.attributes.mtime_ns,
-            i64::try_from(then.duration_since(UNIX_EPOCH)?.as_nanos())?
+            observed.attributes.mtime_sec,
+            i64::try_from(since.as_secs())?
         );
-        assert_eq!(observed.signature.mtime_ns, observed.attributes.mtime_ns);
+        assert_eq!(observed.attributes.mtime_nsec, since.subsec_nanos());
+        assert_eq!(
+            observed.signature.mtime_ns,
+            i64::try_from(since.as_nanos())?
+        );
         // Its ctime is now: racy now, not once the margin has passed.
         assert!(observed.is_racy(SystemTime::now()));
         assert!(!observed.is_racy(SystemTime::now() + RACY_MARGIN + Duration::from_secs(1)));

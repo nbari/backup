@@ -89,8 +89,10 @@ next run read a file the run left out. Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own
 kind (`Entries.kind`, `utils::stat::Special`), with no content; a query that
 goes by content (holding, verify, restore of files) takes `kind = 'file'`
-entries only, by their `file_id`. Restoring attributes and those entries,
-chunking and pruning are not there yet.
+entries only, by their `file_id`. A restore makes directories, links and
+pipes, and gives every entry its mode and mtime (its owner when root
+restores), a directory after what is in it; sockets and devices are left
+out. Hard links, chunking and pruning are not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a
@@ -237,8 +239,9 @@ is on record) into the temporary file of the first file that has its content,
 and that file is put in place only when the blob ended as it was sealed and
 the keyed digest of what came out is the content id; the other files with the
 content are copies of it, compared with the id again. Recorded copies are
-tried first, then any destination, without touching the records. Files are
-written only through `restore::output` (`Output::stage`, `Staged::publish`; a
+tried first, then any destination, without touching the records. Entries are
+written only through `restore::output` (`Output::stage`, `Staged::publish`,
+`make_directory`, `make_special`, `settle_directory`; a
 temporary file that is not published is removed), which works relative to the opened
 `--into` directory, never follows a link below it, never writes into a
 directory of the backup or replaces a link that leads to one (known by device

@@ -2490,7 +2490,7 @@ mod tests {
     struct ExpectedVersion {
         version: i64,
         label: &'static str,
-        entries: Vec<RestoreEntry>,
+        entries: Vec<(PathBuf, ContentId)>,
     }
 
     struct TestPaths {
@@ -2591,13 +2591,20 @@ mod tests {
         Ok(())
     }
 
-    fn snapshot_from_expected(expected: &BTreeMap<PathBuf, ContentId>) -> Vec<RestoreEntry> {
+    fn snapshot_from_expected(
+        expected: &BTreeMap<PathBuf, ContentId>,
+    ) -> Vec<(PathBuf, ContentId)> {
         expected
             .iter()
-            .map(|(path, hash)| RestoreEntry {
-                path: path.clone(),
-                hash: *hash,
-            })
+            .map(|(path, hash)| (path.clone(), *hash))
+            .collect()
+    }
+
+    /// The paths and contents of `entries`, without their attributes.
+    fn contents(entries: Vec<RestoreEntry>) -> Vec<(PathBuf, ContentId)> {
+        entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.hash))
             .collect()
     }
 
@@ -2644,18 +2651,18 @@ mod tests {
         Ok(())
     }
 
-    fn format_entries(root: &Path, entries: &[RestoreEntry]) -> String {
+    fn format_entries(root: &Path, entries: &[(PathBuf, ContentId)]) -> String {
         let mut output = String::new();
 
-        for entry in entries {
+        for (path, hash) in entries {
             if !output.is_empty() {
                 output.push('\n');
             }
 
-            let path = entry.path.strip_prefix(root).unwrap_or(&entry.path);
+            let path = path.strip_prefix(root).unwrap_or(path);
             output.push_str(&path.display().to_string());
             output.push(' ');
-            output.push_str(&entry.hash.to_hex());
+            output.push_str(&hash.to_hex());
         }
 
         output
@@ -2666,7 +2673,7 @@ mod tests {
         root: &Path,
         expected: &ExpectedVersion,
     ) -> Result<()> {
-        let actual = catalog.restore_entries(expected.version)?;
+        let actual = contents(catalog.restore_entries(expected.version)?);
 
         assert_eq!(
             format_entries(root, &actual),
@@ -2933,7 +2940,7 @@ mod tests {
         assert_eq!(catalog.count_file_entries()?, 10);
         assert_eq!(catalog.count_active_file_names()?, 3);
         assert_eq!(
-            catalog.restore_entries(10)?,
+            contents(catalog.restore_entries(10)?),
             snapshot_from_expected(&expected)
         );
 
@@ -3974,16 +3981,13 @@ mod tests {
         let id = blake3_keyed_bytes(b"only by file", &backup.naming_key);
         let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
         assert_eq!(
-            catalog.restore_entries(result.version)?,
+            contents(catalog.restore_entries(result.version)?),
             vec![
-                RestoreEntry {
-                    path: backup.configured_file.clone(),
-                    hash: id,
-                },
-                RestoreEntry {
-                    path: backup.src.join("a.txt"),
-                    hash: blake3_keyed_bytes(b"in the directory", &backup.naming_key),
-                },
+                (backup.configured_file.clone(), id),
+                (
+                    backup.src.join("a.txt"),
+                    blake3_keyed_bytes(b"in the directory", &backup.naming_key),
+                ),
             ]
         );
         assert!(Blobs::new(&backup.dest).exists(&id).await?);

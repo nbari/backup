@@ -50,8 +50,9 @@ use x25519_dalek::PublicKey;
 /// when it enrolled its first S3 destination, so that 0.4.0, which knew no
 /// S3, could not open it. Format 14 kept a content id as 64 hexadecimal
 /// characters of text, format 15 had no attributes of an entry and no
-/// stat cache, and format 16 recorded regular files only.
-pub(crate) const CATALOG_FORMAT: i64 = 17;
+/// stat cache, format 16 recorded regular files only, and format 17 kept the
+/// modification time of an entry in nanoseconds, which do not reach past 2262.
+pub(crate) const CATALOG_FORMAT: i64 = 18;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -400,10 +401,13 @@ pub struct ContentToCheck {
     pub sources: Vec<PathBuf>,
 }
 
+/// A regular file of a version: its path, its content and what a restore
+/// applies to it besides.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RestoreEntry {
     pub path: PathBuf,
     pub hash: ContentId,
+    pub attributes: Attributes,
 }
 
 /// A file entry for browsing: its stable id (`Entries.entry_id`) and full path.
@@ -2121,7 +2125,8 @@ impl SqliteCatalog {
         let mut stmt = conn.prepare(
             "SELECT Paths.path, Entries.name, Entries.kind, Entries.target,
                     Entries.rdev_major, Entries.rdev_minor,
-                    Entries.mode, Entries.uid, Entries.gid, Entries.mtime_ns
+                    Entries.mode, Entries.uid, Entries.gid,
+                    Entries.mtime_sec, Entries.mtime_nsec
              FROM Entries
              JOIN Paths ON Paths.path_id = Entries.path_id
              WHERE Entries.kind <> 'file'
@@ -2160,7 +2165,8 @@ impl SqliteCatalog {
                         mode: row.get(6)?,
                         uid: row.get(7)?,
                         gid: row.get(8)?,
-                        mtime_ns: row.get(9)?,
+                        mtime_sec: row.get(9)?,
+                        mtime_nsec: row.get(10)?,
                     },
                 })
             })?
@@ -2622,7 +2628,8 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             mode INTEGER NOT NULL CHECK (mode BETWEEN 0 AND 4095),
             uid INTEGER NOT NULL,
             gid INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL,
+            mtime_sec INTEGER NOT NULL,
+            mtime_nsec INTEGER NOT NULL CHECK (mtime_nsec BETWEEN 0 AND 999999999),
             torn INTEGER NOT NULL CHECK (torn IN (0, 1)),
 
             FOREIGN KEY (path_id) REFERENCES Paths(path_id),
@@ -3824,7 +3831,8 @@ impl NamesOf {
 /// (measured with `listing_a_long_history`).
 fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT Paths.path, Entries.name, Files.hash
+        "SELECT Paths.path, Entries.name, Files.hash,
+                Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec, Entries.mtime_nsec
          FROM Entries
          JOIN Paths ON Paths.path_id = Entries.path_id
          JOIN Files ON Files.file_id = Entries.file_id
@@ -3841,6 +3849,13 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
             Ok(RestoreEntry {
                 path: joined_path(row.get(0)?, row.get(1)?),
                 hash: row.get(2)?,
+                attributes: Attributes {
+                    mode: row.get(3)?,
+                    uid: row.get(4)?,
+                    gid: row.get(5)?,
+                    mtime_sec: row.get(6)?,
+                    mtime_nsec: row.get(7)?,
+                },
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3966,7 +3981,7 @@ fn upsert_scanned_file(
     let attributes = scanned_file.observed.attributes;
     let active: Option<(i64, Option<i64>, Attributes, bool)> = conn
         .prepare_cached(
-            "SELECT entry_id, file_id, mode, uid, gid, mtime_ns, torn
+            "SELECT entry_id, file_id, mode, uid, gid, mtime_sec, mtime_nsec, torn
              FROM Entries
              WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
         )?
@@ -3978,9 +3993,10 @@ fn upsert_scanned_file(
                     mode: row.get(2)?,
                     uid: row.get(3)?,
                     gid: row.get(4)?,
-                    mtime_ns: row.get(5)?,
+                    mtime_sec: row.get(5)?,
+                    mtime_nsec: row.get(6)?,
                 },
-                row.get(6)?,
+                row.get(7)?,
             ))
         })
         .optional()?;
@@ -4049,7 +4065,8 @@ fn upsert_scanned_entry(conn: &Connection, version: i64, scanned: &ScannedEntry)
              WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL
                AND kind = ?3 AND target IS ?4
                AND rdev_major IS ?5 AND rdev_minor IS ?6
-               AND mode = ?7 AND uid = ?8 AND gid = ?9 AND mtime_ns = ?10",
+               AND mode = ?7 AND uid = ?8 AND gid = ?9
+               AND mtime_sec = ?10 AND mtime_nsec = ?11",
         )?
         .query_row(
             params![
@@ -4062,7 +4079,8 @@ fn upsert_scanned_entry(conn: &Connection, version: i64, scanned: &ScannedEntry)
                 attributes.mode,
                 attributes.uid,
                 attributes.gid,
-                attributes.mtime_ns,
+                attributes.mtime_sec,
+                attributes.mtime_nsec,
             ],
             |row| row.get(0),
         )
@@ -4083,8 +4101,8 @@ fn upsert_scanned_entry(conn: &Connection, version: i64, scanned: &ScannedEntry)
     conn.prepare_cached(
         "INSERT INTO Entries
              (path_id, name, kind, target, rdev_major, rdev_minor, first_version,
-              mode, uid, gid, mtime_ns, torn)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+              mode, uid, gid, mtime_sec, mtime_nsec, torn)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
     )?
     .execute(params![
         path_id,
@@ -4097,7 +4115,8 @@ fn upsert_scanned_entry(conn: &Connection, version: i64, scanned: &ScannedEntry)
         attributes.mode,
         attributes.uid,
         attributes.gid,
-        attributes.mtime_ns,
+        attributes.mtime_sec,
+        attributes.mtime_nsec,
     ])?;
 
     Ok(())
@@ -4205,8 +4224,9 @@ fn insert_entry(
     let attributes = scanned_file.observed.attributes;
     conn.prepare_cached(
         "INSERT INTO Entries
-             (path_id, name, kind, file_id, first_version, mode, uid, gid, mtime_ns, torn)
-         VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (path_id, name, kind, file_id, first_version, mode, uid, gid, mtime_sec,
+              mtime_nsec, torn)
+         VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?
     .execute(params![
         path_id,
@@ -4216,7 +4236,8 @@ fn insert_entry(
         attributes.mode,
         attributes.uid,
         attributes.gid,
-        attributes.mtime_ns,
+        attributes.mtime_sec,
+        attributes.mtime_nsec,
         scanned_file.torn,
     ])?;
 
@@ -4861,8 +4882,8 @@ mod tests {
                 let last = (pick(3)? != 0).then_some(first + pick(4)?);
                 conn.execute(
                     "INSERT INTO Entries (path_id, name, kind, file_id, first_version, last_version,
-                                          mode, uid, gid, mtime_ns, torn)
-                     VALUES (1, ?1, 'file', ?2, ?3, ?4, 0, 0, 0, 0, 0)",
+                                          mode, uid, gid, mtime_sec, mtime_nsec, torn)
+                     VALUES (1, ?1, 'file', ?2, ?3, ?4, 0, 0, 0, 0, 0, 0)",
                     params![format!("{file}.{name}").into_bytes(), file, first, last],
                 )?;
             }
@@ -6182,8 +6203,8 @@ mod tests {
             )?;
             let mut name = tx.prepare(
                 "INSERT INTO Entries (path_id, name, kind, file_id, first_version,
-                                      mode, uid, gid, mtime_ns, torn)
-                 VALUES (?1, ?2, 'file', ?3, ?4, 0, 0, 0, 0, 0)",
+                                      mode, uid, gid, mtime_sec, mtime_nsec, torn)
+                 VALUES (?1, ?2, 'file', ?3, ?4, 0, 0, 0, 0, 0, 0)",
             )?;
             let mut end = tx.prepare(
                 "UPDATE Entries SET last_version = ?3
@@ -6452,8 +6473,8 @@ mod tests {
             "INSERT INTO Paths (path) VALUES ('/text')",
             "UPDATE Paths SET path = '/text'",
             "INSERT INTO Entries (path_id, name, kind, file_id, first_version,
-                                  mode, uid, gid, mtime_ns, torn)
-             VALUES (1, 'text', 'file', 1, 9, 0, 0, 0, 0, 0)",
+                                  mode, uid, gid, mtime_sec, mtime_nsec, torn)
+             VALUES (1, 'text', 'file', 1, 9, 0, 0, 0, 0, 0, 0)",
             "UPDATE Entries SET name = 'text'",
             "INSERT INTO config_directories (path) VALUES ('/text')",
             "INSERT INTO config_files (path) VALUES ('/text')",

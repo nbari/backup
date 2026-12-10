@@ -49,8 +49,8 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     };
     if !globals.quiet {
         println!(
-            "Restoring {} file(s) of version {} of \"{name}\" into {}.",
-            selection.file_count(),
+            "Restoring {} entries of version {} of \"{name}\" into {}.",
+            selection.entry_count(),
             selection.version(),
             escaped_path(&into)
         );
@@ -79,11 +79,22 @@ fn conclude(report: &RestoreReport) -> Result<()> {
     if report.is_complete() {
         Ok(())
     } else {
-        Err(anyhow!(
-            "{} of {} file(s) were not restored.",
+        let others = report
+            .others_selected
+            .saturating_sub(report.others_made + report.left_out.len());
+        let files = format!(
+            "{} of {} file(s)",
             report.selected - report.restored,
             report.selected
-        ))
+        );
+        Err(if others == 0 {
+            anyhow!("{files} were not restored.")
+        } else {
+            anyhow!(
+                "{files} and {others} of {} other entries were not restored.",
+                report.others_selected
+            )
+        })
     }
 }
 
@@ -119,6 +130,9 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
         .iter()
         .map(|(path, reason)| (path.as_path(), Some(reason.as_str())));
     let problems: Vec<(&Path, Option<&str>)> = failed.chain(existing).collect();
+    for (path, why) in report.left_out.iter().take(FAILURES_SHOWN) {
+        lines.push(format!("Left out: {}: {why}", escaped_path(path)));
+    }
     for (path, reason) in problems.iter().take(FAILURES_SHOWN) {
         let reason = reason.unwrap_or("exists and was left alone (see --overwrite)");
         lines.push(format!("Not restored: {}: {reason}", escaped_path(path)));
@@ -137,6 +151,18 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
         "Restored {} of {} file(s) of version {} ({} bytes).",
         report.restored, report.selected, report.version, report.bytes
     )];
+    if report.others_selected > 0 {
+        lines.push(format!(
+            "Made {} of {} directories, links and other entries.",
+            report.others_made, report.others_selected
+        ));
+    }
+    if !report.left_out.is_empty() {
+        lines.push(format!(
+            "{} socket(s), device(s) or pipe(s) were left out: they are recorded, not restored.",
+            report.left_out.len()
+        ));
+    }
     if !report.existing.is_empty() {
         lines.push(format!(
             "{} file(s) exist and were left alone. Use --overwrite to replace them.",
@@ -184,6 +210,7 @@ mod tests {
             ],
             unrecorded: 1,
             unread: vec!["S3 destination #2: it was never enrolled".to_string()],
+            ..RestoreReport::default()
         }
     }
 

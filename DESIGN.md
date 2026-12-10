@@ -112,7 +112,7 @@ Three choices define it:
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 17; 0.4.0 wrote 12,
+  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 18; 0.4.0 wrote 12,
   and 0.4.1 12, or 13 once an S3 destination was enrolled). A database is opened
   only if it carries both, and it is looked at through a read-only connection
   before anything is written, so a refused database is left exactly as it
@@ -901,9 +901,12 @@ A faithful restore needs more than bytes:
     not random, so a selected file with such a name fails. The tree below `DIR` has to
     be left alone meanwhile: a directory moved by someone else is not detected;
     a temporary file swapped by someone else is reported, not undone.
-  - Attributes are not recorded yet: new files are created with mode `0600`
-    and new directories with `0700` (the umask and the filesystem decide the
-    rest). The restore order above applies once they are (§6.8).
+  - Entries take their mode and modification time (and their owner, when
+    root restores): a file once it is whole, before it is put in place; a
+    link or a pipe under a temporary name, then put in place; a directory
+    last, what is in it first, deepest first. A directory that exists takes
+    them only with `--overwrite`. Sockets and devices are left out, and
+    reported apart.
   - A file that is not restored (its content cannot be had, something has its
     name, it cannot be written) is reported and the others go on; the command
     exits 0 only when every selected file is in place.
@@ -992,7 +995,8 @@ the least risk; nothing in a later phase blocks an earlier one.
       suite; `run` and `verify` use only the trait (§6.5)
 - [x] `restore` from filesystem and S3 destinations: fetch → decrypt →
       decompress → verify the keyed digest → write below `--into` (§8)
-- [ ] `restore`: re-apply attributes, links, empty directories (§6.8, §8)
+- [x] `restore`: re-apply attributes, links, empty directories, pipes (§6.8, §8);
+      hard links not yet
 - [x] Catalog lock against concurrent `run`/`verify --repair`/`edit`/`new`/`recover`
       (§8); `prune` takes it when it exists
 

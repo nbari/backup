@@ -45,9 +45,8 @@ Implemented:
 
 Not implemented yet:
 
-- restoring attributes and entries that are not files: modes, owners, times,
-  directories, links and special files are recorded but not restored yet (a
-  restore gives the files' content)
+- hard links (each name of a file is restored as a file of its own), access
+  control lists and extended attributes
 - chunking / pack files (a file's content is one blob: a large file that
   changes is stored again in full)
 - pruning: content that no version needs any more stays stored
@@ -666,12 +665,18 @@ What is in the way stays, unless you say otherwise:
 
 Current limits of `restore`:
 
-- **Content only.** Modes, owners, times, links, empty directories and special
-  files are not recorded yet, so they are not restored. Restored files are
-  created for whoever restores them and nobody else (mode `0600`), and
-  directories that are created likewise (`0700`); a stricter umask, or a
-  filesystem without modes, decides the rest. A directory that exists on the
-  way to a file keeps its mode, and has to be readable by whoever restores.
+- **Entries and their attributes.** Files, directories (empty ones too),
+  links (the bytes they hold, whatever they lead to) and pipes are made with
+  the mode and the modification time they had, to the nanosecond, and, when
+  root restores, their owner and group. A file is written for its owner alone
+  (`0600`) and takes its mode only once it is whole; a directory takes its
+  attributes after what is in it, so a read-only one is filled first.
+  Sockets and devices are recorded and listed as left out, not made (a
+  program makes its socket; and pipes are not made on macOS). A directory
+  that exists keeps its attributes unless `--overwrite` is given, and one
+  made on the way to the target that is not in the backup (such as `--into`
+  itself) is its owner's alone (`0700`). Hard links, access control lists and
+  extended attributes are not restored.
 - There is no restore to the original paths by default: `--into` is required.
   (`--into /` writes each file where it was, with the limits above.)
 - A file is written to a temporary name next to it
@@ -711,7 +716,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens its own format (17)
+The catalog carries a format number. This version opens its own format (18)
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random
@@ -750,7 +755,7 @@ link, with the bytes it holds; its target is not read or descended into. A path
 that an earlier version recorded as a file and that is a symlink now ends the
 file there and starts the link. Directories (empty ones too), pipes, sockets and
 devices are recorded the same way, with their mode, owner and modification time.
-A restore does not make them yet: it writes the files.
+A restore makes them again, with their attributes (see `restore` below).
 
 The directories and files you add with `-d` and `-f` are resolved once, when they
 are added (see `edit` above), and `run` checks that they still are what was

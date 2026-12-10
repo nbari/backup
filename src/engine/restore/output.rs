@@ -36,14 +36,17 @@
 //! and reported if it is not the file that was written, but the tree is the
 //! user's to keep unchanged while a restore runs.
 
-use crate::utils::format::escaped_path;
+use crate::utils::{
+    format::escaped_path,
+    stat::{Attributes, Special},
+};
 use anyhow::{Result, anyhow};
 use rand::Rng;
 use rustix::{
     fd::OwnedFd,
     fs::{
         AtFlags, FileType, Mode, OFlags, fstat, linkat, lstat, mkdirat, open, openat, renameat,
-        statat, unlinkat,
+        statat, symlinkat, unlinkat,
     },
     io::Errno,
 };
@@ -61,9 +64,9 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
-/// What a new file is asked to be: read and written by its owner (0600). The
-/// modes of the files that were backed up are not on record, and a backup can
-/// hold secrets. (The umask can take more away.)
+/// What a new file is asked to be until it is whole and takes its own mode:
+/// read and written by its owner (0600), since a backup can hold secrets.
+/// (The umask can take more away.)
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// What a new directory is asked to be: its owner's (0700).
@@ -142,6 +145,10 @@ struct Files {
     published: HashSet<Inode>,
     /// The temporary files that exist.
     staged: HashSet<Inode>,
+    /// The directories this restore made: they take the attributes on
+    /// record, where one that was there already keeps its own (unless
+    /// `overwrite`).
+    made: HashSet<Inode>,
 }
 
 impl Output {
@@ -235,28 +242,17 @@ impl Output {
             return Err(anyhow!("there is no file name"));
         };
 
-        let mut directory = self.root.try_clone()?;
-        let mut so_far = PathBuf::new();
-        for parent in parents {
-            so_far.push(parent);
-            may_have_name(&self.kept_free, &directory, parent)
-                .map_err(|err| anyhow!("{}: {err}", escaped_path(&so_far)))?;
-            directory = open_directory(&directory, parent)
-                .map_err(|err| anyhow!("{}: {err}", escaped_path(&so_far)))?;
-            if !self.kept_out.is_empty() && self.kept_out.contains(&inode_of(&fstat(&directory)?)) {
-                return Err(anyhow!(
-                    "{}: {BELONGS_TO_THE_BACKUP}",
-                    escaped_path(&so_far)
-                ));
-            }
-        }
-
+        let (directory, so_far) = self.open_parents(parents)?;
         may_have_name(&self.kept_free, &directory, name)?;
 
         // What has the name now is what would be found when the file is put
         // in place: told before its content is fetched for nothing. (The step
         // that puts the file in place looks again.)
-        if !self.overwrite && self.in_place(&directory, name, &self.files())?.is_some() {
+        if !self.overwrite
+            && self
+                .in_place(&directory, name, FileType::RegularFile, &self.files())?
+                .is_some()
+        {
             return Ok(Stage::Exists);
         }
 
@@ -273,6 +269,190 @@ impl Output {
             file: Arc::new(File::from(file)),
             settled: false,
         }))
+    }
+
+    /// Open the directories `parents` lead to from the root, one at a time,
+    /// and make those that are missing (they are known as made by this
+    /// restore). With the last one, and its path below the root.
+    fn open_parents(&self, parents: &[OsString]) -> Result<(OwnedFd, PathBuf)> {
+        let mut directory = self.root.try_clone()?;
+        let mut so_far = PathBuf::new();
+        for parent in parents {
+            so_far.push(parent);
+            may_have_name(&self.kept_free, &directory, parent)
+                .map_err(|err| anyhow!("{}: {err}", escaped_path(&so_far)))?;
+            let (next, made) = open_directory(&directory, parent)
+                .map_err(|err| anyhow!("{}: {err}", escaped_path(&so_far)))?;
+            directory = next;
+            let inode = inode_of(&fstat(&directory)?);
+            if self.kept_out.contains(&inode) {
+                return Err(anyhow!(
+                    "{}: {BELONGS_TO_THE_BACKUP}",
+                    escaped_path(&so_far)
+                ));
+            }
+            if made {
+                self.files().made.insert(inode);
+            }
+        }
+        Ok((directory, so_far))
+    }
+
+    /// Make the directory that `names` leads to from the root, and the
+    /// directories on the way that are missing. One that is there is used as
+    /// it is.
+    ///
+    /// # Errors
+    /// Returns an error if a name on the way, or the name itself, is
+    /// something else than a directory, or is a directory of the backup.
+    pub(super) fn make_directory(&self, names: &[OsString]) -> Result<()> {
+        let (directory, _) = self.open_parents(names)?;
+        // One that was there takes its attributes at the end with
+        // `overwrite`: until then its owner may write in it, so that what
+        // is restored into it can be (a restore again into a tree it made
+        // gave such a directory its mode, which may not let it).
+        let stat = fstat(&directory)?;
+        if self.overwrite && !self.files().made.contains(&inode_of(&stat)) {
+            let mode = Mode::from_raw_mode(stat.st_mode) | Mode::RWXU;
+            rustix::fs::fchmod(&directory, mode & Mode::from_bits_truncate(0o7777))
+                .map_err(|err| anyhow!("cannot write in it: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Give the directory that `names` leads to from the root its
+    /// `attributes`, if this restore made it, or with `overwrite`; `owner`:
+    /// its owner and group as well. Whether it took them.
+    ///
+    /// # Errors
+    /// Returns an error if it is not there, is not a directory, or does not
+    /// take them.
+    pub(super) fn settle_directory(
+        &self,
+        names: &[OsString],
+        attributes: &Attributes,
+        owner: bool,
+    ) -> Result<bool> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut directory = self.root.try_clone()?;
+        for name in names {
+            directory = openat(&directory, name.as_os_str(), flags, Mode::empty())
+                .map_err(|err| anyhow!("cannot open the directory: {err}"))?;
+        }
+        let inode = inode_of(&fstat(&directory)?);
+        if self.kept_out.contains(&inode) {
+            return Err(anyhow!("it {BELONGS_TO_THE_BACKUP}"));
+        }
+        if !self.overwrite && !self.files().made.contains(&inode) {
+            return Ok(false);
+        }
+        apply(&File::from(directory), attributes, owner)?;
+        Ok(true)
+    }
+
+    /// Make the link or the pipe `special` that `names` leads to from the
+    /// root, with `attributes` (`owner`: its owner and group as well). It is
+    /// made under a temporary name, given its attributes, and put in place
+    /// as a file is ([`Staged::publish`]): without `overwrite`, never over
+    /// anything; with it, over a file or a link only.
+    ///
+    /// # Errors
+    /// Returns an error if it cannot be made (a directory on the way is not
+    /// one, a pipe on a system where this restore makes none), or something
+    /// that is never replaced has its name.
+    pub(super) fn make_special(
+        &self,
+        names: &[OsString],
+        special: &Special,
+        attributes: &Attributes,
+        owner: bool,
+    ) -> Result<Written> {
+        let Some((name, parents)) = names.split_last() else {
+            return Err(anyhow!("there is no file name"));
+        };
+        let (directory, _) = self.open_parents(parents)?;
+        may_have_name(&self.kept_free, &directory, name)?;
+        let kind = match special {
+            Special::Symlink(_) => FileType::Symlink,
+            _ => FileType::Fifo,
+        };
+        if !self.overwrite
+            && self
+                .in_place(&directory, name, kind, &self.files())?
+                .is_some()
+        {
+            return Ok(Written::Exists);
+        }
+
+        let temporary = self.create_special(&directory, special)?;
+        let made = give_attributes(&directory, &temporary, special, attributes, owner).map(|()| {
+            let mut moved = false;
+            let placed = self.put_in_place(&directory, None, &temporary, name, kind, &mut moved);
+            (placed, moved)
+        });
+        let (placed, moved) = match made {
+            Ok(made) => made,
+            Err(err) => (Err(err), false),
+        };
+        let removed = if moved {
+            Ok(())
+        } else {
+            match unlinkat(&directory, &temporary.name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(err),
+            }
+        };
+        if removed.is_ok() {
+            self.files().staged.remove(&temporary.inode);
+        }
+        match (placed, removed) {
+            (Ok(Published::Taken), Ok(())) => Ok(Written::Exists),
+            (Ok(_), Ok(())) => Ok(Written::Restored(0)),
+            (Ok(_), Err(left)) => Err(anyhow!(
+                "its temporary name {} was not removed: {left}",
+                escaped_path(Path::new(&temporary.name))
+            )),
+            (Err(err), Ok(())) => Err(err),
+            (Err(err), Err(left)) => Err(anyhow!(
+                "{err} (and its temporary name {} was not removed: {left})",
+                escaped_path(Path::new(&temporary.name))
+            )),
+        }
+    }
+
+    /// Make `special` in `directory` under a name that nothing has, known as
+    /// a temporary file from now.
+    fn create_special(&self, directory: &OwnedFd, special: &Special) -> Result<Temporary> {
+        let mut files = self.files();
+        for _ in 0..TEMPORARY_NAMES_TRIED {
+            let name = self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed));
+            let made = match special {
+                Special::Symlink(target) => symlinkat(target.as_os_str(), directory, &name),
+                Special::Fifo => make_fifo(directory, &name),
+                _ => return Err(anyhow!("a {} is not restored", special.kind())),
+            };
+            match made {
+                Ok(()) => {}
+                Err(Errno::EXIST) => continue,
+                Err(err) => return Err(anyhow!("cannot make it: {err}")),
+            }
+            let inode = match statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => inode_of(&stat),
+                Err(err) => {
+                    return Err(match unlinkat(directory, &name, AtFlags::empty()) {
+                        Ok(()) => err.into(),
+                        Err(left) => anyhow!(
+                            "{err} (and the temporary name {} was not removed: {left})",
+                            escaped_path(Path::new(&name))
+                        ),
+                    });
+                }
+            };
+            files.staged.insert(inode);
+            return Ok(Temporary { name, inode });
+        }
+
+        Err(Errno::EXIST.into())
     }
 
     /// Whether what has the place that `names` leads to from the root is
@@ -320,7 +500,9 @@ impl Output {
         if self.overwrite {
             return Ok(false);
         }
-        Ok(self.in_place(&directory, name, &self.files())?.is_some())
+        Ok(self
+            .in_place(&directory, name, FileType::RegularFile, &self.files())?
+            .is_some())
     }
 
     /// Write `bytes` to the file that `names` leads to from the root.
@@ -344,6 +526,7 @@ impl Output {
         &self,
         directory: &OwnedFd,
         name: &OsStr,
+        kind: FileType,
         files: &Files,
     ) -> Result<Option<rustix::fs::Stat>> {
         let in_place = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -352,7 +535,7 @@ impl Output {
             Err(err) => return Err(err.into()),
         };
         if let Some(stat) = &in_place {
-            self.may_take_the_place_of(stat, files)?;
+            self.may_take_the_place_of(stat, kind, files)?;
         }
 
         Ok(in_place)
@@ -404,15 +587,18 @@ impl Output {
     fn put_in_place(
         &self,
         directory: &OwnedFd,
-        file: &File,
+        file: Option<&File>,
         temporary: &Temporary,
         name: &OsStr,
+        kind: FileType,
         moved: &mut bool,
     ) -> Result<Published> {
-        file.sync_all()?;
+        if let Some(file) = file {
+            file.sync_all()?;
+        }
 
         let mut files = self.files();
-        self.in_place(directory, name, &files)?;
+        self.in_place(directory, name, kind, &files)?;
 
         let outcome = if self.overwrite {
             renameat(directory, &temporary.name, directory, name)?;
@@ -454,9 +640,14 @@ impl Output {
         Ok(outcome)
     }
 
-    /// Whether a file may be put where `in_place` is, with or without
-    /// replacing it.
-    fn may_take_the_place_of(&self, in_place: &rustix::fs::Stat, files: &Files) -> Result<()> {
+    /// Whether an entry of `kind` may be put where `in_place` is, with or
+    /// without replacing it.
+    fn may_take_the_place_of(
+        &self,
+        in_place: &rustix::fs::Stat,
+        kind: FileType,
+        files: &Files,
+    ) -> Result<()> {
         let identity = inode_of(in_place);
         if files.published.contains(&identity) {
             return Err(anyhow!(
@@ -476,6 +667,8 @@ impl Output {
             // Never replaced, and not something that `--overwrite` is for.
             FileType::Directory => Err(anyhow!("a directory has its name")),
             FileType::RegularFile | FileType::Symlink => Ok(()),
+            // A pipe in the place of a pipe.
+            in_place if in_place == kind => Ok(()),
             // A device, a pipe, a socket: left alone like anything else
             // without `overwrite`, and not replaced with it.
             _ if self.overwrite => Err(anyhow!(
@@ -541,6 +734,16 @@ impl Staged {
         Ok(())
     }
 
+    /// Give the file its `attributes` (`owner`: its owner and group as well),
+    /// once it has its content: before it is put in place, so it never has
+    /// its name without them.
+    ///
+    /// # Errors
+    /// Returns an error if the file does not take them.
+    pub(super) fn apply(&self, attributes: &Attributes, owner: bool) -> Result<()> {
+        apply(&self.file, attributes, owner)
+    }
+
     /// Put the file in place: it has its content, `len` bytes of it.
     ///
     /// # Errors
@@ -553,9 +756,10 @@ impl Staged {
         let mut moved = false;
         let placed = output.put_in_place(
             &self.directory,
-            &self.file,
+            Some(&self.file),
             &self.temporary,
             &self.name,
+            FileType::RegularFile,
             &mut moved,
         );
         if let Err(err) = self.remove_temporary(moved) {
@@ -780,6 +984,7 @@ fn open_root(
     for name in missing.iter().rev() {
         directory = may_have_name(kept_free, &directory, name)
             .and_then(|()| open_directory(&directory, name))
+            .map(|(directory, _)| directory)
             .map_err(|err| anyhow!("{}: {err}", escaped_path(Path::new(name))))?;
     }
 
@@ -821,15 +1026,18 @@ fn is_inside(directory: &OwnedFd, kept_out: &HashSet<Inode>) -> Result<bool> {
 
 /// Open the directory `name` in `parent`, and make it if nothing has the name.
 /// A link is not followed: what is there has to be a directory itself.
-fn open_directory(parent: &OwnedFd, name: &OsStr) -> Result<OwnedFd> {
+/// Whether it was made here.
+fn open_directory(parent: &OwnedFd, name: &OsStr) -> Result<(OwnedFd, bool)> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut made = false;
     // Twice: a directory that is missing is made and then opened. Another
     // restore may make it at the same moment.
     for _ in 0..2 {
         match openat(parent, name, flags, Mode::empty()) {
-            Ok(directory) => return Ok(directory),
+            Ok(directory) => return Ok((directory, made)),
             Err(Errno::NOENT) => match mkdirat(parent, name, DIRECTORY_MODE) {
-                Ok(()) | Err(Errno::EXIST) => {}
+                Ok(()) => made = true,
+                Err(Errno::EXIST) => {}
                 Err(err) => return Err(anyhow!("cannot create the directory: {err}")),
             },
             // What a system answers for a link, or for a file.
@@ -841,6 +1049,107 @@ fn open_directory(parent: &OwnedFd, name: &OsStr) -> Result<OwnedFd> {
     }
 
     Err(anyhow!("the directory was removed while it was opened"))
+}
+
+/// Give the file or directory open as `file` its `attributes`: its owner
+/// and group first when `owner` (a change of owner takes the set-id bits
+/// away), then its mode, then its modification time (its access time is
+/// left as it is).
+fn apply(file: &File, attributes: &Attributes, owner: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if owner {
+        std::os::unix::fs::fchown(file, Some(attributes.uid), Some(attributes.gid))
+            .map_err(|err| anyhow!("cannot give it its owner: {err}"))?;
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(attributes.mode))
+        .map_err(|err| anyhow!("cannot give it its mode: {err}"))?;
+    file.set_times(std::fs::FileTimes::new().set_modified(modified(attributes)?))
+        .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
+    Ok(())
+}
+
+/// Give the link or the pipe `special`, made as `temporary` in `directory`,
+/// its `attributes`. A link is never followed: it takes its owner and its
+/// time, and has no mode of its own on most systems. A pipe is opened (for
+/// reading, without waiting for a writer) to be given them as a file is.
+fn give_attributes(
+    directory: &OwnedFd,
+    temporary: &Temporary,
+    special: &Special,
+    attributes: &Attributes,
+    owner: bool,
+) -> Result<()> {
+    if let Special::Symlink(_) = special {
+        if owner {
+            rustix::fs::chownat(
+                directory,
+                &temporary.name,
+                Some(rustix::fs::Uid::from_raw(attributes.uid)),
+                Some(rustix::fs::Gid::from_raw(attributes.gid)),
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|err| anyhow!("cannot give it its owner: {err}"))?;
+        }
+        let modified = rustix::fs::Timespec {
+            tv_sec: attributes.mtime_sec,
+            tv_nsec: attributes.mtime_nsec.into(),
+        };
+        let omitted = rustix::fs::Timespec {
+            tv_sec: 0,
+            tv_nsec: rustix::fs::UTIME_OMIT,
+        };
+        rustix::fs::utimensat(
+            directory,
+            &temporary.name,
+            &rustix::fs::Timestamps {
+                last_access: omitted,
+                last_modification: modified,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
+        return Ok(());
+    }
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = openat(directory, &temporary.name, flags, Mode::empty())?;
+    if inode_of(&fstat(&opened)?) != temporary.inode {
+        return Err(anyhow!(
+            "its temporary name names something else: its directory was changed during \
+         the restore"
+        ));
+    }
+    apply(&File::from(opened), attributes, owner)
+}
+
+/// The modification time on record, as the system takes it.
+fn modified(attributes: &Attributes) -> Result<std::time::SystemTime> {
+    let since = std::time::Duration::new(attributes.mtime_sec.unsigned_abs(), 0);
+    let at = if attributes.mtime_sec >= 0 {
+        std::time::UNIX_EPOCH.checked_add(since)
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(since)
+    };
+    at.and_then(|at| {
+        at.checked_add(std::time::Duration::from_nanos(
+            attributes.mtime_nsec.into(),
+        ))
+    })
+    .ok_or_else(|| anyhow!("its modification time is out of range"))
+}
+
+/// Make a pipe named `name` in `directory`, for its owner alone until it is
+/// given its mode.
+#[cfg(not(target_vendor = "apple"))]
+fn make_fifo(directory: &OwnedFd, name: &OsStr) -> std::result::Result<(), Errno> {
+    rustix::fs::mknodat(directory, name, FileType::Fifo, FILE_MODE, 0)
+}
+
+/// Pipes are not made on macOS, where this restore has no call that makes
+/// one in a directory it holds open.
+#[cfg(target_vendor = "apple")]
+fn make_fifo(_directory: &OwnedFd, _name: &OsStr) -> std::result::Result<(), Errno> {
+    Err(Errno::NOSYS)
 }
 
 /// The names that lead to a file from the root of a restore: those of its
@@ -1628,7 +1937,7 @@ mod tests {
             std::fs::create_dir(top)?;
             let mut directory = open(top, false)?.root.try_clone()?;
             for _ in 0..levels {
-                directory = open_directory(&directory, OsStr::new("d"))?;
+                directory = open_directory(&directory, OsStr::new("d"))?.0;
             }
 
             assert_eq!(
