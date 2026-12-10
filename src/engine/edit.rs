@@ -152,7 +152,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             .map(|target| shown_removal(target)),
     );
     no_move_onto_a_destination(
-        &existing,
+        &catalog.destinations()?,
         &request.add_destinations,
         &request.remove_destinations,
     )?;
@@ -339,21 +339,23 @@ fn canonical_or_exact(value: &str) -> Option<String> {
 /// already is not where it moves, and taking it as added would let the one
 /// given up go with its records.
 fn no_move_onto_a_destination(
-    existing: &[String],
+    on_record: &[crate::db::sqlite::Destination],
     add: &[String],
     remove: &[String],
 ) -> Result<()> {
-    if remove.is_empty() {
+    let removed = |target: &String| remove.contains(target);
+    if !on_record.iter().any(|row| removed(&row.target)) {
         return Ok(());
     }
-    let taken = add
+    let taken = on_record
         .iter()
-        .find(|target| existing.contains(target) && !remove.contains(target));
+        .find(|row| add.contains(&row.target) && !removed(&row.target));
     match taken {
+        // Named as a message names it: its spelling on record may not be shown.
         Some(taken) => Err(anyhow!(
             "{} is a destination already: a destination given up in the same edit is not \
              moved there. Give it up in an edit of its own, or add a path that is not one",
-            shown_removal(taken)
+            taken.label()
         )),
         None => Ok(()),
     }
@@ -1044,6 +1046,36 @@ mod tests {
             format!("{error:#}").contains("is a destination already"),
             "{error:#}"
         );
+        assert_eq!(SqliteCatalog::open_to_read(&db)?.destinations()?, before);
+
+        // The one in the way is named as a message names it: an S3 row whose
+        // spelling looks local is not shown by it.
+        let set_kind = |kind: &str| {
+            let raw = rusqlite::Connection::open(&db)?;
+            raw.pragma_update(None, "user_version", crate::db::sqlite::CATALOG_FORMAT)?;
+            raw.execute(
+                "UPDATE Destinations SET kind = ?1 WHERE target = ?2",
+                [kind, other.as_str()],
+            )
+        };
+        set_kind("s3")?;
+        let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
+        req.remove_destination_ids = vec![was.id];
+        req.add_destinations = vec![other.clone()];
+        let shown = edit(req)
+            .err()
+            .map(|error| format!("{error:#}"))
+            .ok_or_else(|| anyhow!("a disk was moved onto another"))?;
+        set_kind("filesystem")?;
+        assert!(shown.contains("is a destination already"), "{shown}");
+        assert!(!shown.contains(&other), "{shown}");
+        assert_eq!(SqliteCatalog::open_to_read(&db)?.destinations()?, before);
+
+        // A removal that names nothing on record gives nothing up.
+        let mut req = request(temp_dir.path(), "demo", &["/more"], &[], &[], &[]);
+        req.remove_destinations = vec![temp_dir.path().join("none").to_string_lossy().into_owned()];
+        req.add_destinations = vec![other.clone()];
+        assert!(edit(req)?.directories.contains(&PathBuf::from("/more")));
         assert_eq!(SqliteCatalog::open_to_read(&db)?.destinations()?, before);
 
         let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
