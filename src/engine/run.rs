@@ -1648,12 +1648,7 @@ async fn record_other(
         return Ok(());
     }
     let looked = path.to_path_buf();
-    let found = tokio::task::spawn_blocking(move || {
-        let metadata = std::fs::symlink_metadata(&looked)?;
-        let special = Special::of(&looked, &metadata)?;
-        Ok::<_, io::Error>(special.map(|special| (special, Observed::of(&metadata).attributes)))
-    })
-    .await?;
+    let found = tokio::task::spawn_blocking(move || observe_other(&looked)).await?;
     match found {
         Ok(Some((special, attributes))) => queued.others.push(ScannedEntry {
             path: path.to_path_buf(),
@@ -1673,6 +1668,40 @@ async fn record_other(
     }
     Ok(())
 }
+
+/// What the entry at `path` is, with its attributes, all of one
+/// observation: a link's bytes are read between two looks at it that agree
+/// (the same file, unchanged), so they are not those of a link that took its
+/// place. `None` for a regular file.
+fn observe_other(path: &Path) -> io::Result<Option<(Special, crate::utils::stat::Attributes)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let identity = |metadata: &std::fs::Metadata| {
+        (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+            metadata.size(),
+        )
+    };
+    for _ in 0..OBSERVATIONS_OF_A_LINK {
+        let metadata = std::fs::symlink_metadata(path)?;
+        let special = Special::of(path, &metadata)?;
+        if !matches!(special, Some(Special::Symlink(_))) {
+            return Ok(special.map(|special| (special, Observed::of(&metadata).attributes)));
+        }
+        let after = std::fs::symlink_metadata(path)?;
+        if identity(&after) == identity(&metadata) {
+            return Ok(special.map(|special| (special, Observed::of(&after).attributes)));
+        }
+    }
+    Err(io::Error::other("the link changed each time it was read"))
+}
+
+/// How many times a link is looked at before it is taken for one that keeps
+/// changing.
+const OBSERVATIONS_OF_A_LINK: usize = 3;
 
 /// The key caches of the configuration directory ([`wkey`]), which a run
 /// never stores, not even sealed: they hold the keys a run needs.

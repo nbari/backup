@@ -667,16 +667,30 @@ Current limits of `restore`:
 
 - **Entries and their attributes.** Files, directories (empty ones too),
   links (the bytes they hold, whatever they lead to) and pipes are made with
-  the mode and the modification time they had, to the nanosecond, and, when
-  root restores, their owner and group. A file is written for its owner alone
-  (`0600`) and takes its mode only once it is whole; a directory takes its
-  attributes after what is in it, so a read-only one is filled first.
-  Sockets and devices are recorded and listed as left out, not made (a
-  program makes its socket; and pipes are not made on macOS). A directory
-  that exists keeps its attributes unless `--overwrite` is given, and one
-  made on the way to the target that is not in the backup (such as `--into`
-  itself) is its owner's alone (`0700`). Hard links, access control lists and
-  extended attributes are not restored.
+  the mode and the modification time they had, as precisely as the
+  filesystem keeps a time (a volume with whole seconds keeps whole seconds).
+  A file is written for its owner alone (`0600`) and takes its mode only once
+  it is whole; a link or a pipe is made in a directory of the restore's own
+  next to its place (`.backup-restore.<random>.<n>.tmp`, mode `0700`), given
+  its attributes there and moved into place; a directory takes its attributes
+  after what is in it, so a read-only one is filled first.
+- **Owners.** Owners and groups are given back when root restores. Anyone
+  else gets their own entries, with the recorded group where they are one of
+  it; the bits on record are for those on record, so an entry that is not
+  its recorded owner's has no set-user-id bit, one that is not its recorded
+  group's has no set-group-id bit, and that group gets no more access than
+  everyone else. The summary counts such entries.
+- **What is left as it is.** Sockets and devices are recorded and listed as
+  left out, not made (a program makes its socket), and pipes are not made on
+  macOS. A directory that exists keeps its attributes unless `--overwrite` is
+  given, and is reported when its mode (or, for root, its owner) is not the
+  one on record. With `--overwrite` it gives nobody but its owner more than
+  the recorded mode while it is filled, and takes that mode at the end; a
+  restore that is stopped can leave it writable by its owner. A directory
+  made on the way to what is selected that is not selected itself (the
+  directories above a single file, `--into` itself) is its owner's alone
+  (`0700`). Hard links, access control lists and extended attributes are not
+  restored.
 - There is no restore to the original paths by default: `--into` is required.
   (`--into /` writes each file where it was, with the limits above.)
 - A file is written to a temporary name next to it

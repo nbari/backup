@@ -7,10 +7,16 @@ pub fn command() -> Command {
         .about("Restore files from a backup into a directory")
         .long_about(
             "Restore files from a backup into a directory.\n\n\
-             Each file is written below the directory at its whole original path, with the \
-             content it had in the version. Nothing that exists is replaced unless \
-             --overwrite is given. Modes, owners and times are not restored yet: a restore \
-             requests mode 0600 for files and 0700 for directories.\n\n\
+             Each entry is written below the directory at its whole original path: files \
+             with the content they had in the version, directories (empty ones too), links \
+             and pipes, each with its mode and modification time. Owners and groups are \
+             given back when root restores; otherwise an entry is the restorer's, its group \
+             where the restorer is one of it, without set-id bits, and a group other than \
+             the recorded one gets no more access than everyone else. Sockets and devices \
+             are left out, and pipes on macOS. Nothing that exists is replaced unless \
+             --overwrite is given: then a file, a link or a pipe is replaced, and a \
+             directory that exists takes the mode, owner and time on record. A directory \
+             made on the way that is not restored itself is mode 0700.\n\n\
              The recovery mnemonic is asked for.",
         )
         .arg(
@@ -54,7 +60,7 @@ pub fn command() -> Command {
         .arg(
             Arg::new("overwrite")
                 .long("overwrite")
-                .help("Replace files that exist where a file is restored")
+                .help("Replace what exists where an entry is restored, and give directories that exist their attributes")
                 .action(ArgAction::SetTrue),
         )
 }

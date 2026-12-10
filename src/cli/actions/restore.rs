@@ -139,10 +139,19 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
     }
     let more = problems.len().saturating_sub(FAILURES_SHOWN);
     if more > 0 {
-        lines.push(format!("(and {more} more file(s) that were not restored)"));
+        lines.push(format!("(and {more} more that were not restored)"));
     }
 
     lines
+}
+
+/// `count` entries, in words.
+fn entries(count: usize) -> String {
+    if count == 1 {
+        "1 entry".to_string()
+    } else {
+        format!("{count} entries")
+    }
 }
 
 /// What the restore did, in a few lines.
@@ -165,14 +174,27 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
     }
     if !report.existing.is_empty() {
         lines.push(format!(
-            "{} file(s) exist and were left alone. Use --overwrite to replace them.",
-            report.existing.len()
+            "{} left alone. Use --overwrite to replace them.",
+            match report.existing.len() {
+                1 => "1 entry exists and was".to_string(),
+                n => format!("{n} entries exist and were"),
+            }
         ));
     }
     if !report.failed.is_empty() {
         lines.push(format!(
-            "{} file(s) could not be restored.",
-            report.failed.len()
+            "{} could not be restored.",
+            entries(report.failed.len())
+        ));
+    }
+    if report.not_owned > 0 {
+        lines.push(format!(
+            "{} not the recorded owner's or group's (only root gives them back): \
+             without set-id bits, and with no more access for their group than for everyone.",
+            match report.not_owned {
+                1 => "1 entry is".to_string(),
+                n => format!("{n} entries are"),
+            }
         ));
     }
     if report.unrecorded > 0 {
@@ -281,7 +303,7 @@ mod tests {
         assert_eq!(lines.len(), FAILURES_SHOWN + 1);
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("(and 7 more file(s) that were not restored)")
+            Some("(and 7 more that were not restored)")
         );
     }
 
@@ -311,8 +333,8 @@ mod tests {
             summary_lines(&report()),
             vec![
                 "Restored 2 of 5 file(s) of version 3 (1234 bytes).",
-                "1 file(s) exist and were left alone. Use --overwrite to replace them.",
-                "2 file(s) could not be restored.",
+                "1 entry exists and was left alone. Use --overwrite to replace them.",
+                "2 entries could not be restored.",
                 "1 content object(s) came from a destination that is not recorded to hold them, \
                  because no recorded copy could be used. `backup verify --repair --deep` on this \
                  backup checks the recorded copies and tries to restore them from those.",

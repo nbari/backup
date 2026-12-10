@@ -47,7 +47,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
-use output::{Output, OutputOptions, Stage, Staged, Written, names_of};
+use output::{Inode, Output, OutputOptions, Settled, Stage, Staged, Written, names_of};
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
@@ -204,6 +204,11 @@ pub struct RestoreReport {
     pub others_selected: usize,
     /// Those of them that are in place now, with their attributes.
     pub others_made: usize,
+    /// The entries in place that are not their recorded owner's or group's
+    /// (a restore that is not root's, or that the system did not let give
+    /// them): they have no set-id bit of another, and their group no more
+    /// access than everyone else.
+    pub not_owned: usize,
     /// The entries that were not written because something has their name.
     pub existing: Vec<PathBuf>,
     /// The entries that could not be restored, each with the reason.
@@ -258,6 +263,7 @@ struct Context<'a> {
 struct ContentOutcome {
     restored: usize,
     bytes: u64,
+    not_owned: usize,
     existing: Vec<PathBuf>,
     failed: Vec<(PathBuf, String)>,
     unrecorded: bool,
@@ -317,14 +323,14 @@ pub async fn restore(
     let (sources, unread) = sources(&destinations, &Namespace::of(&catalog.public_key()?));
     report.unread = unread;
     if sources.is_empty() {
-        // Each file is told, like one whose content no destination gives; and
-        // nothing is made for a restore that restores nothing.
-        // A restore of directories and links alone needs no destination.
+        // Each file is told, like one whose content no destination gives;
+        // the other entries need none. Nothing is made for a restore that
+        // makes nothing.
         report.failed = std::mem::take(&mut files)
             .into_iter()
             .map(|file| (file.path, NO_DESTINATION.to_string()))
             .collect();
-        if !report.failed.is_empty() || others.is_empty() {
+        if others.is_empty() {
             report.failed.sort();
             return Ok(report);
         }
@@ -365,7 +371,7 @@ pub async fn restore(
         .partition(|other| other.special == Special::Directory);
     // By components: a directory before anything below it.
     directories.sort_by(|a, b| a.path.cmp(&b.path));
-    make_directories(&context, &directories, &mut report).await;
+    let prepared = make_directories(&context, &directories, &mut report).await;
 
     let mut contents = by_content.iter();
     let mut restores = FuturesUnordered::new();
@@ -382,6 +388,7 @@ pub async fn restore(
         };
         report.restored += outcome.restored;
         report.bytes += outcome.bytes;
+        report.not_owned += outcome.not_owned;
         report.existing.extend(outcome.existing);
         report.failed.extend(outcome.failed);
         report.unrecorded += usize::from(outcome.unrecorded);
@@ -392,7 +399,7 @@ pub async fn restore(
     // in a directory changes its time, and its mode may keep anything from
     // being made in it.
     make_specials(&context, &specials, &mut report).await;
-    settle_directories(&context, &directories, &mut report).await;
+    settle_directories(&context, prepared, &mut report).await;
 
     report.existing.sort();
     report.failed.sort();
@@ -413,29 +420,36 @@ fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<(PathBuf, Att
     by_content
 }
 
-/// Make each of `directories`, sorted by path.
-async fn make_directories(
+/// Make each of `directories`, sorted by path: with what each one that is
+/// there is, to settle it as that. One that cannot be made is told, and is
+/// not settled.
+async fn make_directories<'a>(
     context: &Context<'_>,
-    directories: &[ScannedEntry],
+    directories: &'a [ScannedEntry],
     report: &mut RestoreReport,
-) {
+) -> Vec<(&'a ScannedEntry, Vec<OsString>, Inode)> {
+    let mut prepared = Vec::with_capacity(directories.len());
     for directory in directories {
-        let outcome = match place_of(context, &directory.path) {
+        let made = match place_of(context, &directory.path) {
             Ok(names) => {
-                let output = context.output.clone();
-                match tokio::task::spawn_blocking(move || output.make_directory(&names)).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(err)) => Some(format!("{err:#}")),
-                    Err(err) => Some(format!("{err:#}")),
+                let (output, attributes) = (context.output.clone(), directory.attributes);
+                let at = names.clone();
+                match tokio::task::spawn_blocking(move || output.make_directory(&at, &attributes))
+                    .await
+                {
+                    Ok(Ok(inode)) => Ok((names, inode)),
+                    Ok(Err(err)) => Err(format!("{err:#}")),
+                    Err(err) => Err(format!("{err:#}")),
                 }
             }
-            Err(err) => Some(format!("{err:#}")),
+            Err(err) => Err(format!("{err:#}")),
         };
-        match outcome {
-            None => report.others_made += 1,
-            Some(reason) => report.failed.push((directory.path.clone(), reason)),
+        match made {
+            Ok((names, inode)) => prepared.push((directory, names, inode)),
+            Err(reason) => report.failed.push((directory.path.clone(), reason)),
         }
     }
+    prepared
 }
 
 /// Make each of the links and pipes of `specials`; leave out the sockets and
@@ -487,8 +501,11 @@ async fn make_specials(
         })
         .await;
         match outcome {
-            Ok(Ok(Written::Restored(_))) => report.others_made += 1,
-            Ok(Ok(Written::Exists)) => report.existing.push(special.path.clone()),
+            Ok(Ok((Written::Restored(_), as_recorded))) => {
+                report.others_made += 1;
+                report.not_owned += usize::from(!as_recorded);
+            }
+            Ok(Ok((Written::Exists, _))) => report.existing.push(special.path.clone()),
             Ok(Err(err)) => report
                 .failed
                 .push((special.path.clone(), format!("{err:#}"))),
@@ -499,35 +516,33 @@ async fn make_specials(
     }
 }
 
-/// Give each of `directories` its attributes, the deepest first.
+/// Give each of the directories that were `prepared` its attributes, the
+/// deepest first.
 async fn settle_directories(
     context: &Context<'_>,
-    directories: &[ScannedEntry],
+    prepared: Vec<(&ScannedEntry, Vec<OsString>, Inode)>,
     report: &mut RestoreReport,
 ) {
-    for directory in directories.iter().rev() {
-        let Ok(names) = place_of(context, &directory.path) else {
-            // Told when it was to be made.
-            continue;
-        };
+    for (directory, names, made) in prepared.into_iter().rev() {
         let output = context.output.clone();
         let (attributes, owner) = (directory.attributes, context.owner);
         let settled = tokio::task::spawn_blocking(move || {
-            output.settle_directory(&names, &attributes, owner)
+            output.settle_directory(&names, made, &attributes, owner)
         })
         .await;
-        let failed = match settled {
-            Ok(Ok(_)) => continue,
-            Ok(Err(err)) => format!("{err:#}"),
-            Err(err) => format!("{err:#}"),
-        };
-        if !report
-            .failed
-            .iter()
-            .any(|(path, _)| *path == directory.path)
-        {
-            report.others_made = report.others_made.saturating_sub(1);
-            report.failed.push((directory.path.clone(), failed));
+        match settled {
+            Ok(Ok(Settled::Applied(as_recorded))) => {
+                report.others_made += 1;
+                report.not_owned += usize::from(!as_recorded);
+            }
+            Ok(Ok(Settled::Kept)) => report.others_made += 1,
+            Ok(Ok(Settled::Differs)) => report.existing.push(directory.path.clone()),
+            Ok(Err(err)) => report
+                .failed
+                .push((directory.path.clone(), format!("{err:#}"))),
+            Err(err) => report
+                .failed
+                .push((directory.path.clone(), format!("{err:#}"))),
         }
     }
 }
@@ -808,15 +823,16 @@ async fn restore_content(
         let file = staged.file();
         let (attributes, owner) = (*attributes, context.owner);
         let published = tokio::task::spawn_blocking(move || {
-            staged.apply(&attributes, owner)?;
-            staged.publish(len)
+            let as_recorded = staged.apply(&attributes, owner)?;
+            Ok::<_, anyhow::Error>((staged.publish(len)?, as_recorded))
         });
         match published.await {
-            Ok(Ok(Written::Restored(bytes))) => {
+            Ok(Ok((Written::Restored(bytes), as_recorded))) => {
                 outcome.restored += 1;
                 outcome.bytes += bytes;
+                outcome.not_owned += usize::from(!as_recorded);
             }
-            Ok(Ok(Written::Exists)) => outcome.existing.push(path.clone()),
+            Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
             Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
             Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         }
@@ -1406,6 +1422,21 @@ mod tests {
         Ok(())
     }
 
+    /// Assert that nothing in `directories` has the name of a temporary
+    /// file or directory of a restore.
+    fn no_temporary_names(directories: &[&Path]) -> Result<()> {
+        for directory in directories {
+            for entry in fs::read_dir(directory)? {
+                let name = entry?.file_name();
+                assert!(
+                    !name.as_encoded_bytes().starts_with(b".backup-restore."),
+                    "{name:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A restore gives back what was backed up as it was: empty directories,
     /// links (never followed, whatever they lead to), pipes, and the mode and
     /// the modification time of each, to the nanosecond, a read-only
@@ -1496,7 +1527,8 @@ mod tests {
         assert_eq!(fs::read_dir(restored.join("empty/and/deeper"))?.count(), 0);
 
         // Nothing that is there is changed without `--overwrite`: a directory
-        // keeps its mode, a link stays the link it was.
+        // keeps its mode (and is told, its mode not being the one on record),
+        // a link stays the link it was.
         let again = fx.out("again");
         let there = fx.restored(&again, "empty");
         fs::create_dir_all(&there)?;
@@ -1504,7 +1536,10 @@ mod tests {
         let link = fx.restored(&again, "relative-link");
         symlink("elsewhere", &link)?;
         let report = fx.restore_all(&again).await?;
-        assert_eq!(report.existing, vec![fx.src.join("relative-link")]);
+        assert_eq!(
+            report.existing,
+            vec![fx.src.join("empty"), fx.src.join("relative-link")]
+        );
         assert_eq!(look(&there)?.1, 0o700);
         assert_eq!(look(&link)?.0, "link to elsewhere");
         // With it, both are as they were backed up.
@@ -1512,6 +1547,11 @@ mod tests {
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(look(&there)?, look(&fx.src.join("empty"))?);
         assert_eq!(look(&link)?.0, "link to run.sh");
+        // Their own: what the restorer is given back is its own.
+        assert_eq!(report.not_owned, 0);
+        // Nothing is left of the directories that links and pipes were
+        // made in.
+        no_temporary_names(&[&restored, &fx.restored(&again, "")])?;
 
         for directory in [&restored, &fx.restored(&again, "")] {
             fs::set_permissions(directory.join("locked"), fs::Permissions::from_mode(0o755))?;
@@ -1764,7 +1804,19 @@ mod tests {
                 (fx.src.join("sub/b.txt"), NO_DESTINATION.to_string()),
             ]
         );
-        assert!(!out.exists());
+        // The directories need no destination, and are made.
+        assert_eq!((report.others_selected, report.others_made), (2, 2));
+        assert_eq!(tree(&fx.restored(&out, ""))?.len(), 0);
+        assert!(fx.restored(&out, "sub").is_dir());
+
+        // A file alone makes nothing.
+        let alone = fx.out("alone");
+        let target = fx.src.join("a.txt");
+        let report = fx
+            .restore(&alone, Some(target.as_os_str()), None, false)
+            .await?;
+        assert_eq!(report.failed.len(), 1);
+        assert!(!alone.exists());
 
         Ok(())
     }
