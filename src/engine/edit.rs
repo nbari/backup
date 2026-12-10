@@ -133,6 +133,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         .filter(|file| !directories.iter().any(|dir| file.starts_with(dir)))
         .collect::<Vec<_>>();
 
+    not_added_if_given_up(&mut request.add_destinations, &request.remove_destinations);
     request.remove_destinations = destination_removals(
         &catalog,
         std::mem::take(&mut request.remove_destinations),
@@ -280,6 +281,16 @@ fn labels(catalog: &SqliteCatalog) -> Result<Vec<String>> {
 /// cannot be given (a row of an earlier release that may name S3); one
 /// shown by its target is removed by it: a number given earlier may name
 /// another destination now, since a removed row's number can be reused.
+/// An S3 target given up and added in one edit is not added, in any
+/// spelling of it: the removal wins, as for any destination.
+fn not_added_if_given_up(add: &mut Vec<String>, remove: &[String]) {
+    let given_up: Vec<String> = remove
+        .iter()
+        .filter_map(|value| canonical_or_exact(value))
+        .collect();
+    add.retain(|target| canonical_or_exact(target).is_none_or(|it| !given_up.contains(&it)));
+}
+
 fn destination_removals(
     catalog: &SqliteCatalog,
     given: Vec<String>,
@@ -289,27 +300,29 @@ fn destination_removals(
     let on_record = catalog.destinations()?;
     let mut removals = Vec::new();
     for value in given {
-        if on_record
+        let mut named: Vec<String> = on_record
             .iter()
-            .any(|destination| destination.target == value)
-        {
-            removals.push(value);
-            continue;
-        }
-        // An S3 target names the rows on record in any spelling of it, as
-        // their labels show them.
-        let canonical = canonical_or_exact(&value);
-        let spelled: Vec<String> = on_record
-            .iter()
-            .filter(|destination| {
-                canonical.is_some() && canonical_or_exact(&destination.target) == canonical
-            })
+            .filter(|destination| destination.target == value)
             .map(|destination| destination.target.clone())
             .collect();
-        if spelled.is_empty() {
+        // An S3 target names, besides, every S3 destination on record in any
+        // spelling of it, as their labels show them; a row of another kind
+        // is named only as it is on record.
+        let canonical = canonical_or_exact(&value);
+        if let Some(canonical) = &canonical {
+            for destination in &on_record {
+                if destination.kind == DestinationKind::S3
+                    && canonical_or_exact(&destination.target).as_ref() == Some(canonical)
+                    && !named.contains(&destination.target)
+                {
+                    named.push(destination.target.clone());
+                }
+            }
+        }
+        if named.is_empty() {
             removals.push(canonical.unwrap_or(value));
         } else {
-            removals.extend(spelled);
+            removals.extend(named);
         }
     }
     for id in ids {
@@ -1096,12 +1109,10 @@ mod tests {
         Ok(())
     }
 
-    /// A target on record in a spelling an earlier release kept is removed
-    /// by that spelling.
     /// A destination given up and added in the same edit is not one the
-    /// edit moves onto: it stays.
+    /// edit moves onto (no refusal): the removal wins, as in any edit.
     #[test]
-    fn a_destination_given_up_and_added_again_stays() -> Result<()> {
+    fn a_destination_given_up_and_added_in_one_edit_is_given_up() -> Result<()> {
         let (temp_dir, name) = setup(&["/data/a"], &[])?;
         let disk = temp_dir.path().join("disk");
         std::fs::create_dir_all(&disk)?;
@@ -1114,9 +1125,12 @@ mod tests {
         req.remove_destinations = vec![disk.clone()];
         let result = edit(req)?;
         assert_eq!(result.unmatched_removals, Vec::<String>::new());
+        assert_eq!(result.destinations, Vec::<String>::new());
         Ok(())
     }
 
+    /// A target on record in a spelling an earlier release kept is removed
+    /// by that spelling.
     #[test]
     fn a_target_is_removed_as_it_is_on_record() -> Result<()> {
         let (temp_dir, name) = setup(&["/data/a"], &[])?;
@@ -1147,6 +1161,64 @@ mod tests {
         let result = edit(req)?;
         assert_eq!(result.destinations, Vec::<String>::new());
         assert_eq!(result.unmatched_removals, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// An S3 target given up names every S3 destination on record in any
+    /// spelling of it, and only those: a row of another kind at such a
+    /// spelling stays. Given up and added at once, it is given up and nothing
+    /// is added, as for any destination.
+    #[test]
+    fn an_s3_target_given_up_names_every_s3_row_of_it() -> Result<()> {
+        use crate::db::sqlite::{Idents, SqliteCatalog};
+        let shown = |db: &std::path::Path| -> Result<Vec<(String, String)>> {
+            Ok(SqliteCatalog::open(db)?
+                .destinations()?
+                .into_iter()
+                .map(|row| (row.kind.tag().to_string(), row.target))
+                .collect())
+        };
+        let (temp_dir, name) = setup(&["/data/a"], &[])?;
+        let db = temp_dir.path().join(format!("{name}.db"));
+        let spellings = [
+            "s3://foo/bucket".to_string(),
+            "s3://foo/bucket/".to_string(),
+        ];
+
+        // Both spellings on record: either removes both.
+        for given in &spellings {
+            SqliteCatalog::open(&db)?.set_destinations(&spellings, &Idents::new())?;
+            let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+            req.remove_destinations = vec![given.clone()];
+            let result = edit(req)?;
+            assert_eq!(result.unmatched_removals, Vec::<String>::new(), "{given}");
+            assert_eq!(shown(&db)?, Vec::<(String, String)>::new(), "{given}");
+        }
+
+        // Given up and added at once, in another spelling: nothing is added
+        // (and nothing is enrolled: the host is not configured).
+        SqliteCatalog::open(&db)?
+            .set_destinations(std::slice::from_ref(&spellings[1]), &Idents::new())?;
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destinations = vec![spellings[0].clone()];
+        req.add_destinations = vec![spellings[0].clone()];
+        let result = edit(req)?;
+        assert_eq!(result.unmatched_removals, Vec::<String>::new());
+        assert_eq!(shown(&db)?, Vec::<(String, String)>::new());
+
+        // A row of another kind at a spelling of it is not named by it.
+        let raw = rusqlite::Connection::open(&db)?;
+        raw.execute(
+            "INSERT INTO Destinations (kind, target, ident) VALUES ('filesystem', ?1, ?2)",
+            rusqlite::params![&spellings[1], [1_u8; 16].as_slice()],
+        )?;
+        drop(raw);
+        let before = shown(&db)?;
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        req.remove_destinations = vec![spellings[0].clone()];
+        let result = edit(req)?;
+        assert_eq!(result.unmatched_removals.len(), 1);
+        assert_eq!(shown(&db)?, before);
         Ok(())
     }
 
