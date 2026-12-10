@@ -63,7 +63,7 @@ rusqlite = { version = "0.43", features = ["backup", "bundled", "unlock_notify"]
 # The S3 client, pinned to a reviewed commit of s3m's sandbox until the
 # release that has what S3 destinations need (s3m 0.27.0). Without its
 # `stream` feature: the client and the host configuration alone.
-s3m-core = { git = "https://github.com/s3m/s3m", rev = "8f66196cda40d3a2d396160b5a8c0f9b736b6581", default-features = false }
+s3m-core = { git = "https://github.com/s3m/s3m", rev = "9d84313b2d75ae1fa8f81a405de7dfad23ff9461", default-features = false }
 scheduled-thread-pool = "0.2.8"
 sha2 = "0.11.3"
 tokio = { version = "1", features = ["full"] }
