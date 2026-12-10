@@ -43,7 +43,7 @@ fn user_version(db: &std::path::Path) -> Result<i64> {
 /// finds it all.
 #[tokio::test]
 async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&cfg)?;
@@ -105,7 +105,7 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
 /// may name S3 and is not a target is refused without being shown.
 #[test]
 fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::testing::TempRoot::new()?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     created(CreateBackupRequest {
@@ -184,7 +184,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     use crate::engine::recover::Recovery;
     use zeroize::Zeroizing;
 
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&cfg)?;
@@ -300,7 +300,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
     };
     use zeroize::Zeroizing;
 
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     std::fs::create_dir_all(&cfg)?;
     std::fs::create_dir_all(tmp.path().join("src"))?;
@@ -397,7 +397,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
 /// added.
 #[tokio::test]
 async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&cfg)?;
@@ -485,7 +485,7 @@ async fn restore_all(cfg: &std::path::Path, phrase: &str, out: &std::path::Path)
 /// phrase of the one that was not made.
 #[test]
 fn a_new_that_fails_leaves_no_marker() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::testing::TempRoot::new()?;
     let (ok, refused) = (prefix(), prefix());
     // Only for the requests under `refused`: the shared bucket serves the
     // other tests meanwhile.
@@ -531,7 +531,7 @@ fn a_new_that_fails_leaves_no_marker() -> Result<()> {
 /// label.
 #[test]
 fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::testing::TempRoot::new()?;
     created(CreateBackupRequest {
         name: "t".to_string(),
         config_dir: tmp.path().to_path_buf(),
