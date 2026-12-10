@@ -48,7 +48,7 @@ use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
 use output::{
-    Given, Inode, Output, OutputOptions, Settled, Stage, Staged, Taken, Written, names_of,
+    Found, Given, Inode, Output, OutputOptions, Settled, Stage, Staged, Taken, Written, names_of,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -401,13 +401,12 @@ pub async fn restore(
             .into_iter()
             .map(|file| (file.path, NO_DESTINATION.to_string()))
             .collect();
-        if others.is_empty() {
-            report.others_selected = 0;
-            report.failed.sort();
-            return Ok(report);
-        }
     }
-    let above_paths = with_the_directories_above(files.is_empty(), &mut others, above, &mut report);
+    let Some(above_paths) =
+        with_the_directories_above(files.is_empty(), &mut others, above, &mut report)
+    else {
+        return Ok(report);
+    };
     let holders = catalog.recorded_copies_of_versions()?;
     let Place {
         output,
@@ -442,9 +441,8 @@ pub async fn restore(
         .partition(|other| other.special == Special::Directory);
     // By components: a directory before anything below it.
     directories.sort_by(|a, b| a.path.cmp(&b.path));
-    let (prepared, unprepared) =
-        make_directories(&context, &directories, &above_paths, &mut report).await;
-    let (files, specials) = below_the_unprepared(&unprepared, files, specials, &mut report);
+    let made = make_directories(&context, &directories, &above_paths, &mut report).await;
+    let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
 
     // Each content once, for all the files that have it.
     let by_content = by_content(files);
@@ -476,7 +474,7 @@ pub async fn restore(
     // in a directory changes its time, and its mode may keep anything from
     // being made in it.
     make_specials(&context, &specials, &mut report).await;
-    settle_directories(&context, prepared, &mut report).await;
+    settle_directories(&context, made, &mut report).await;
 
     report.existing.sort();
     report.failed.sort();
@@ -567,11 +565,9 @@ async fn make_directories<'a>(
     directories: &'a [ScannedEntry],
     above: &HashSet<PathBuf>,
     report: &mut RestoreReport,
-) -> (
-    Vec<(&'a ScannedEntry, Vec<OsString>, Inode)>,
-    HashMap<PathBuf, String>,
-) {
+) -> Directories<'a> {
     let mut prepared = Vec::with_capacity(directories.len());
+    let mut opened = Vec::new();
     let mut unprepared = HashMap::new();
     for directory in directories {
         if let Some(reason) = below_one_of(&unprepared, &directory.path) {
@@ -589,8 +585,18 @@ async fn make_directories<'a>(
                 })
                 .await
                 {
-                    Ok(Ok((_, false))) if !selected => {
+                    Ok(Ok((_, Found::Existing))) if !selected => {
                         report.others_made += 1;
+                        continue;
+                    }
+                    Ok(Ok((_, Found::Wider(taken)))) => {
+                        report.others_made += 1;
+                        report.tally(&directory.path, Given::Wider(taken), &directory.attributes);
+                        continue;
+                    }
+                    Ok(Ok((inode, Found::Opened(before)))) => {
+                        report.others_made += 1;
+                        opened.push((directory.path.clone(), names, inode, before));
                         continue;
                     }
                     Ok(Ok((inode, _))) => Ok((names, inode)),
@@ -614,29 +620,70 @@ async fn make_directories<'a>(
             }
         }
     }
-    (prepared, unprepared)
+    Directories {
+        prepared,
+        opened,
+        unprepared,
+    }
+}
+
+/// What [`make_directories`] made of the directories of a restore.
+struct Directories<'a> {
+    /// Those to settle: each with its names below the root and its inode.
+    prepared: Vec<(&'a ScannedEntry, Vec<OsString>, Inode)>,
+    /// Those above what is selected that were opened to their owner, with
+    /// the mode to give them back.
+    opened: Vec<(PathBuf, Vec<OsString>, Inode, u32)>,
+    /// Those that could not be made, with why.
+    unprepared: HashMap<PathBuf, String>,
+}
+
+/// Give each directory that was `opened` to its owner the mode it had, the
+/// deepest first.
+async fn put_back_modes(
+    context: &Context<'_>,
+    opened: Vec<(PathBuf, Vec<OsString>, Inode, u32)>,
+    report: &mut RestoreReport,
+) {
+    for (path, names, made, before) in opened.into_iter().rev() {
+        let output = context.output.clone();
+        let put_back =
+            tokio::task::spawn_blocking(move || output.put_back_mode(&names, made, before)).await;
+        let failed = match put_back {
+            Ok(Ok(())) => continue,
+            Ok(Err(err)) => format!("{err:#}"),
+            Err(err) => format!("{err:#}"),
+        };
+        report.failed.push((path, failed));
+    }
 }
 
 /// Add to `others` the directories `above` what is selected, and give their
-/// paths: only when something is written below them (`no_files`, and every
-/// one of `others` left out, writes nothing).
+/// paths; or, when nothing is written (`no_files`, and every one of
+/// `others`, if any, is left out), tell what is left out and give `None`:
+/// nothing is made, the directory restored into included.
 fn with_the_directories_above(
     no_files: bool,
     others: &mut Vec<ScannedEntry>,
     above: Vec<ScannedEntry>,
     report: &mut RestoreReport,
-) -> HashSet<PathBuf> {
-    if no_files
-        && others
-            .iter()
-            .all(|other| left_out(&other.special).is_some())
-    {
+) -> Option<HashSet<PathBuf>> {
+    let left: Vec<(PathBuf, String)> = others
+        .iter()
+        .filter_map(|other| {
+            left_out(&other.special).map(|why| (other.path.clone(), why.to_string()))
+        })
+        .collect();
+    if no_files && left.len() == others.len() {
         report.others_selected -= above.len();
-        return HashSet::new();
+        report.left_out = left;
+        report.left_out.sort();
+        report.failed.sort();
+        return None;
     }
     let paths = above.iter().map(|entry| entry.path.clone()).collect();
     others.extend(above);
-    paths
+    Some(paths)
 }
 
 /// Why an entry of the kind `special` is left out of a restore, if it is.
@@ -697,13 +744,16 @@ async fn make_specials(
     }
 }
 
-/// Give each of the directories that were `prepared` its attributes, the
-/// deepest first.
+/// Give each of the directories that were `made` ready its attributes, the
+/// deepest first, then each that was opened to its owner the mode it had.
 async fn settle_directories(
     context: &Context<'_>,
-    prepared: Vec<(&ScannedEntry, Vec<OsString>, Inode)>,
+    made: Directories<'_>,
     report: &mut RestoreReport,
 ) {
+    let Directories {
+        prepared, opened, ..
+    } = made;
     for (directory, names, made) in prepared.into_iter().rev() {
         let output = context.output.clone();
         let (attributes, owner) = (directory.attributes, context.owner);
@@ -725,6 +775,7 @@ async fn settle_directories(
                 .push((directory.path.clone(), format!("{err:#}"))),
         }
     }
+    put_back_modes(context, opened, report).await;
 }
 
 /// A store for each destination at a place, in configured order, and why
@@ -1004,7 +1055,16 @@ async fn restore_content(
         let file = staged.file();
         let (attributes, owner) = (*attributes, context.owner);
         let published = tokio::task::spawn_blocking(move || {
-            let as_recorded = staged.apply(&attributes, owner)?;
+            let as_recorded = match staged.apply(&attributes, owner) {
+                Ok(as_recorded) => as_recorded,
+                // Told with what is left of it.
+                Err(err) => {
+                    return Err(match staged.discard() {
+                        Ok(()) => err,
+                        Err(left) => anyhow!("{err:#} (and {left:#})"),
+                    });
+                }
+            };
             Ok::<_, anyhow::Error>((staged.publish(len)?, as_recorded))
         });
         match published.await {
@@ -1631,7 +1691,7 @@ mod tests {
             .await?;
         assert_eq!(report.left_out.len(), 1, "{report:?}");
         assert_eq!(report.others_selected, 1);
-        assert!(!fx.restored(&none, "private").exists());
+        assert!(!none.exists());
 
         let out = fx.out("out");
         let report = fx
@@ -1675,6 +1735,20 @@ mod tests {
             assert_eq!(mode(&private)?, 0o700);
             assert_eq!(fs::read(private.join("notes.txt"))?, b"mine");
         }
+
+        // One its owner may not write in takes the file with --overwrite,
+        // and keeps the mode it had.
+        let shut = fx.out("shut");
+        let private = fx.restored(&shut, "private");
+        fs::create_dir_all(&private)?;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o500))?;
+        let report = fx
+            .restore(&shut, Some(target.as_os_str()), None, true)
+            .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(mode(&private)?, 0o500);
+        assert_eq!(fs::read(private.join("notes.txt"))?, b"mine");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
 
         Ok(())
     }
