@@ -5147,6 +5147,39 @@ mod tests {
         Ok(())
     }
 
+    /// Only a disk at a path that may name S3 is kept from an edit that adds
+    /// a destination: an ordinary disk, or an S3 destination, with records
+    /// is given up there as in any edit.
+    #[test]
+    fn only_a_disk_that_may_name_s3_is_kept_with_its_records() -> Result<()> {
+        for (kind, target) in [("filesystem", "/mnt/plain"), ("s3", "s3://foo/bucket")] {
+            let (dir, catalog) = catalog()?;
+            let raw = Connection::open(dir.path().join("t.db"))?;
+            raw.pragma_update(None, "foreign_keys", false)?;
+            raw.execute(
+                "INSERT INTO Destinations (kind, target, ident) VALUES (?1, ?2, ?3)",
+                params![kind, target, [1_u8; 16].as_slice()],
+            )?;
+            let id = raw.last_insert_rowid();
+            raw.execute(
+                "INSERT INTO BlobCopies (file_id, dest_id, state) VALUES (1, ?1, 'verified')",
+                params![id],
+            )?;
+            let new = "/mnt/new".to_string();
+            catalog.set_destinations(
+                std::slice::from_ref(&new),
+                &Idents::from([(new.clone(), [9; 16])]),
+            )?;
+            let given_up: bool = raw.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1 AND target = ?2)",
+                params![id, target],
+                |row| row.get(0),
+            )?;
+            assert!(given_up, "{kind} {target}");
+        }
+        Ok(())
+    }
+
     /// A detached S3 destination is taken back at an S3 target with its
     /// marker, as an S3 destination, and never at a disk: its records name
     /// objects in an S3 destination's layout.

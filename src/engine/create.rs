@@ -87,17 +87,6 @@ impl Created {
     }
 }
 
-/// Put the catalog in `staging` in place as the catalog of its backup, at
-/// `db_path`, then write its key cache with `keys`, under the backup's lock.
-/// From then on it is a backup that commands take. A command that stops
-/// before leaves only its staging directory, which the next `new` or
-/// `recover` of the name removes; one that fails before removes it.
-///
-/// # Errors
-/// Returns an error if something came to be where the catalog goes, or if a
-/// file cannot be moved: nothing is in place then. Once the catalog is in
-/// place the backup is one: an error after that says so, and leaves only the
-/// key cache out, which the phrase gives again.
 /// The catalog of a backup was not put in place: nothing of it is a backup.
 #[derive(Debug)]
 pub(crate) struct NotPlaced(anyhow::Error);
@@ -110,6 +99,17 @@ impl std::fmt::Display for NotPlaced {
 
 impl std::error::Error for NotPlaced {}
 
+/// Put the catalog in `staging` in place as the catalog of its backup, at
+/// `db_path`, then write its key cache with `keys`, under the backup's lock.
+/// From then on it is a backup that commands take. A command that stops
+/// before leaves only its staging directory, which the next `new` or
+/// `recover` of the name removes; one that fails before removes it.
+///
+/// # Errors
+/// Returns an error if something came to be where the catalog goes, or if a
+/// file cannot be moved: nothing is in place then. Once the catalog is in
+/// place the backup is one: an error after that says so, and leaves only the
+/// key cache out, which the phrase gives again.
 pub(crate) fn put_in_place(
     staging: &Staging,
     db_path: &Path,
