@@ -66,8 +66,12 @@ impl Created {
     /// one: an error after that leaves only the key cache out, which the
     /// phrase gives again.
     pub fn finish(self) -> Result<CreateBackupResult> {
-        put_in_place(&self.staging, &self.result.db_path, &self.keys)?;
-        Ok(self.result)
+        match put_in_place(&self.staging, &self.result.db_path, &self.keys) {
+            Ok(()) => Ok(self.result),
+            // Not in place: the markers are of no backup.
+            Err(err) if err.is::<NotPlaced>() => Err(self.written.taken_back(err)),
+            Err(err) => Err(err),
+        }
     }
 
     /// Give the backup up before it is finished, for `err`: the markers
@@ -94,6 +98,18 @@ impl Created {
 /// file cannot be moved: nothing is in place then. Once the catalog is in
 /// place the backup is one: an error after that says so, and leaves only the
 /// key cache out, which the phrase gives again.
+/// The catalog of a backup was not put in place: nothing of it is a backup.
+#[derive(Debug)]
+pub(crate) struct NotPlaced(anyhow::Error);
+
+impl std::fmt::Display for NotPlaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for NotPlaced {}
+
 pub(crate) fn put_in_place(
     staging: &Staging,
     db_path: &Path,
@@ -109,6 +125,7 @@ pub(crate) fn put_in_place(
             .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))
     });
     if let Err(err) = placed {
+        let err = anyhow::Error::new(NotPlaced(err));
         return match staging.remove() {
             Ok(()) => Err(err),
             Err(left) => Err(err.context(format!("and it was not removed: {left:#}"))),
@@ -939,7 +956,8 @@ mod tests {
     }
 
     /// A catalog that cannot be put in place leaves nothing: its staging
-    /// directory goes, and what was in the way stays as it was.
+    /// directory goes, the markers it wrote go, and what was in the way
+    /// stays as it was.
     #[test]
     fn a_catalog_that_cannot_be_put_in_place_leaves_nothing() -> Result<()> {
         let tmp = crate::engine::testing::TempRoot::new()?;
@@ -954,9 +972,14 @@ mod tests {
             destinations: vec![tmp.path().join("dest").to_string_lossy().into_owned()],
         })?;
         std::fs::write(cfg.join("t.db"), b"in the way")?;
+        let markers: Vec<PathBuf> = std::fs::read_dir(tmp.path().join("dest"))?
+            .map(|entry| Ok(entry?.path().join("destination")))
+            .collect::<Result<_>>()?;
+        assert!(!markers.is_empty() && markers.iter().all(|marker| marker.exists()));
         assert!(made.finish().is_err());
         assert_eq!(entries(&cfg)?, ["t.db", "t.lock"]);
         assert_eq!(std::fs::read(cfg.join("t.db"))?, b"in the way");
+        assert!(markers.iter().all(|marker| !marker.exists()), "{markers:?}");
         Ok(())
     }
 

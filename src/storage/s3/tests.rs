@@ -600,6 +600,9 @@ fn places_nest_by_the_whole_path() -> anyhow::Result<()> {
     assert!(here.has_segment("path"));
     assert!(!here.has_segment("pat"));
     assert!(!at("http://ns:9000/bucket", Some("nsx"))?.has_segment("ns"));
+    // As the server reads it.
+    assert!(at("http://x:9000/b%75cket/%6Es", None)?.has_segment("ns"));
+    assert!(at("http://x:9000/b%75cket/%6Es", None)?.nests(&at("http://x:9000/bucket/ns", None)?));
     Ok(())
 }
 

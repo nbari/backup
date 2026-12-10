@@ -133,6 +133,30 @@ pub struct Place {
     path: Vec<String>,
 }
 
+/// `segment` with each `%` and two hex digits as the byte they name (as a
+/// server reads a path); bytes that are not text are kept as the escapes
+/// they were.
+fn percent_decoded(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let hex = |offset: usize| {
+            bytes
+                .get(at + offset)
+                .and_then(|digit| char::from(*digit).to_digit(16))
+        };
+        if let (b'%', Some(high), Some(low)) = (byte, hex(1), hex(2)) {
+            out.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
+            at += 3;
+        } else {
+            out.push(byte);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| segment.to_string())
+}
+
 impl Place {
     /// The place of `target`, through the host in the s3m config `config`.
     ///
@@ -151,10 +175,11 @@ impl Place {
 
     /// The place of the objects under `prefix` at the URL `url`.
     fn at(url: &url::Url, prefix: Option<&str>) -> Self {
+        // Compared as the server reads them: `%62` is `b`.
         let mut path: Vec<String> = url.path_segments().map_or_else(Vec::new, |segments| {
             segments
                 .filter(|segment| !segment.is_empty())
-                .map(str::to_string)
+                .map(percent_decoded)
                 .collect()
         });
         if let Some(prefix) = prefix {

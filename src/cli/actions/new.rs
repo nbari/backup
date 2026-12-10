@@ -36,7 +36,10 @@ fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
 
         // The backup is finished only once the phrase was given: without it,
         // nothing stored under its keys could ever be recovered.
-        if let Err(err) = print_recovery_phrase(&mut out(), created.recovery_phrase()) {
+        // The output is let go before anything else: what is taken back may log
+        // there, from a thread of its own.
+        let given = print_recovery_phrase(&mut out(), created.recovery_phrase());
+        if let Err(err) = given {
             return Err(created.abandon(anyhow!(
                 "The recovery phrase could not be shown ({err}): the backup was not \
                  finished. Run `backup new` again"

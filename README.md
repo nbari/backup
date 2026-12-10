@@ -272,7 +272,12 @@ What backup assumes of a bucket, and what to set on it:
 - **Versioned buckets.** backup never replaces or deletes a blob, a head or a
   catalog, so versioning keeps nothing more of them; what a repair writes again
   is a new object. Objects that no catalog records (a run stopped before it
-  recorded them) stay until they are removed by hand.
+  recorded them) stay until they are removed by hand. Each run, repair and enrollment
+  writes a small probe under `.tmp/probe-` in the backup's objects and
+  deletes it; in a versioned bucket every probe leaves a noncurrent version
+  and a delete marker. A lifecycle rule for that prefix (`<prefix>/<namespace>/.tmp/`)
+  that expires noncurrent versions and expired delete markers keeps them
+  from adding up.
 
 ### Recovering a backup
 

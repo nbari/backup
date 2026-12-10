@@ -3124,30 +3124,32 @@ fn set_paths_in(tx: &Connection, table: &str, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Whether any of `destinations` is not on record as it is: the edit adds
+/// a destination (a new one, or one taken back from detached).
+fn adds_any(tx: &Connection, destinations: &[String]) -> Result<bool> {
+    let on_record: Vec<String> = configured_destinations(tx)?
+        .into_iter()
+        .map(|row| row.target)
+        .collect();
+    Ok(destinations
+        .iter()
+        .any(|target| !on_record.contains(target)))
+}
+
 /// Refuse to give up a disk on record at a path that cannot be used (an
-/// earlier release took it; it may name S3) that holds records, while a
-/// disk is added that does not have its marker: that is the move
-/// `edit --rm-id N --to <path>` makes, to a path that is not where the disk
-/// is, and the records would be lost with it. Given up in an edit of its
-/// own, it goes with its records.
-fn unmoved_disk(tx: &Connection, destinations: &[&String]) -> Result<()> {
-    let adds_a_disk = destinations.iter().try_fold(false, |found, target| {
-        if found || DestinationKind::of_target(target) != DestinationKind::Filesystem {
-            return Ok::<_, anyhow::Error>(found);
-        }
-        let on_record: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM Destinations WHERE target = ?1)",
-            params![target],
-            |row| row.get(0),
-        )?;
-        Ok(!on_record)
-    })?;
-    if !adds_a_disk {
+/// earlier release took it; it may name S3) that holds records of any kind
+/// (a copy, a held version, a write intended, a publication, a floor or a
+/// credit), in an edit that adds a destination (`adding`, as it was asked,
+/// before any row changed): it moves only to a path added where its marker
+/// is, and the move `edit --rm-id N --to <path>` to any other path would
+/// lose its records. Given up in an edit that adds nothing, it goes with its
+/// records.
+fn unmoved_disk(tx: &Connection, destinations: &[&String], adding: bool) -> Result<()> {
+    if !adding {
         return Ok(());
     }
     for row in configured_destinations(tx)? {
         if row.kind != DestinationKind::Filesystem
-            || row.ident.is_none()
             || destinations.contains(&&row.target)
             || !DestinationKind::may_name_s3(row.target.as_bytes())
         {
@@ -3156,16 +3158,19 @@ fn unmoved_disk(tx: &Connection, destinations: &[&String]) -> Result<()> {
         let records: bool = tx.query_row(
             "SELECT floor_gen > 0 OR acked_gen > 0
                  OR EXISTS (SELECT 1 FROM BlobCopies WHERE dest_id = ?1)
+                 OR EXISTS (SELECT 1 FROM HeldVersions WHERE dest_id = ?1)
+                 OR EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1)
+                 OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1)
              FROM Destinations WHERE dest_id = ?1",
             params![row.id],
             |found| found.get(0),
         )?;
         if records {
             return Err(anyhow!(
-                "Cannot give up the destination {} while a disk is added: no disk added has \
-                 its marker, so none is where it is, and its records would be lost. Add the \
-                 path where its disk is, or give it up in an edit of its own to let its \
-                 records go",
+                "Cannot give up the destination {} while a destination is added: no path \
+                 added has its marker, so none is where its disk is, and its records would \
+                 be lost. Add the path where its disk is, or give it up in an edit that adds \
+                 nothing to let its records go",
                 row.label()
             ));
         }
@@ -3179,6 +3184,7 @@ fn set_destinations_in(
     destinations: &[String],
     idents: &Idents,
 ) -> Result<Vec<(String, String)>> {
+    let adding = adds_any(tx, destinations)?;
     let mut reattached = Vec::new();
     for detached in configured_destinations(tx)? {
         let found = detached.ident.filter(|_| {
@@ -3252,7 +3258,7 @@ fn set_destinations_in(
         }
     }
 
-    unmoved_disk(tx, &destinations)?;
+    unmoved_disk(tx, &destinations, adding)?;
 
     let mut changed = !reattached.is_empty() || moved;
     for destination in configured_destinations(tx)? {
@@ -5038,6 +5044,81 @@ mod tests {
         catalog.set_destinations(&kept, &Idents::new())?;
         assert_eq!(generations(&catalog)?, (2, 0, 3));
 
+        Ok(())
+    }
+
+    /// A disk on record at a path that cannot be used, with records of any
+    /// one kind, is not given up in an edit that adds a destination, unless
+    /// one added has its marker: not for a new disk, nor for another disk
+    /// taken back from detached. An edit that adds nothing lets it go.
+    #[test]
+    fn a_disk_with_any_record_moves_only_to_its_marker() -> Result<()> {
+        let records = [
+            "UPDATE Destinations SET floor_gen = 1, floor_head = zeroblob(32) WHERE dest_id = ?1",
+            "INSERT INTO BlobCopies (file_id, dest_id, state) VALUES (1, ?1, 'verified')",
+            "INSERT INTO HeldVersions (version_id, dest_id) VALUES (1, ?1)",
+            "INSERT INTO WriteIntents (file_id, dest_id, blob_len, blob_hash, state, attempt)
+             VALUES (1, ?1, 1, zeroblob(32), 'intended', 1)",
+            "INSERT INTO PublicationHeads (gen, dest_id, head_digest, state)
+             VALUES (1, ?1, zeroblob(32), 'pending')",
+        ];
+        for record in records {
+            let (dir, catalog) = catalog()?;
+            let raw = Connection::open(dir.path().join("t.db"))?;
+            // A record alone, without the rows it names.
+            raw.pragma_update(None, "foreign_keys", false)?;
+            let legacy = "S3:legacy".to_string();
+            let detached =
+                DestinationKind::detached_target_of(DestinationKind::Filesystem, &[2; 16]);
+            raw.execute(
+                "INSERT INTO Destinations (kind, target, ident) VALUES ('filesystem', ?1, ?2)",
+                params![legacy, [1_u8; 16].as_slice()],
+            )?;
+            let id = raw.last_insert_rowid();
+            raw.execute(
+                "INSERT INTO Destinations (kind, target, ident) VALUES ('detached', ?1, ?2)",
+                params![detached, [2_u8; 16].as_slice()],
+            )?;
+            raw.execute(record, params![id])?;
+            let before: i64 = raw.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+
+            let other = "/mnt/other".to_string();
+            let new = "/mnt/new".to_string();
+            for (targets, idents) in [
+                (
+                    vec![detached.clone(), other.clone()],
+                    Idents::from([(other.clone(), [2; 16])]),
+                ),
+                (
+                    vec![detached.clone(), new.clone()],
+                    Idents::from([(new.clone(), [9; 16])]),
+                ),
+            ] {
+                let Err(refused) = catalog.set_destinations(&targets, &idents) else {
+                    return Err(anyhow!("{record}: the disk was given up with its records"));
+                };
+                assert!(
+                    format!("{refused:#}").contains("its records would be lost"),
+                    "{record}: {refused:#}"
+                );
+                let kept: bool = raw.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1 AND target = ?2)",
+                    params![id, legacy],
+                    |row| row.get(0),
+                )?;
+                assert!(kept, "{record}");
+            }
+            let after: i64 = raw.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+            assert_eq!(before, after, "{record}");
+
+            catalog.set_destinations(std::slice::from_ref(&detached), &Idents::new())?;
+            let gone: bool = raw.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )?;
+            assert!(gone, "{record}");
+        }
         Ok(())
     }
 
