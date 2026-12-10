@@ -40,13 +40,15 @@ pub fn command() -> Command {
         .arg(
             Arg::new("rehash")
                 .long("rehash")
-                .help("Read every file, also one whose size, times and inode are as the last run saw them")
+                .help("Read every file, also one whose size, times, inode and device are as the last run saw them")
                 .long_help(
                     "Read every file for its content, also one whose size, modification and \
-                     change times and inode are as the last run saw them, which a run otherwise \
-                     takes as unchanged without reading it. Use it for a source whose times \
-                     cannot be trusted: a network filesystem with a clock of its own, or a \
-                     file changed through a mapping that does not move its times.",
+                     change times, inode and device are as the last run saw them, which a run \
+                     otherwise takes as unchanged without reading it. Use it for a source whose \
+                     times cannot be trusted: a filesystem without a change time of its own \
+                     (FAT, exFAT), a network filesystem with a clock of its own, a file changed \
+                     through a mapping that does not move its times, or after the clock was \
+                     set back.",
                 )
                 .action(ArgAction::SetTrue),
         )

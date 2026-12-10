@@ -19,7 +19,7 @@ use scheduled_thread_pool::{OnPoolDropBehavior, ScheduledThreadPool};
 use std::{
     cmp,
     collections::{BTreeMap, BTreeSet, HashMap},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -74,6 +74,24 @@ const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 
 /// A source file as a scan found it: its path, and the id of its content (the
 /// keyed hash of its bytes).
+/// What the stat cache has of the files of one directory that a scan may
+/// trust ([`SqliteCatalog::cached_directory`]), by name.
+#[derive(Debug, Default)]
+pub struct CachedFiles(HashMap<OsString, (ContentId, Signature)>);
+
+impl CachedFiles {
+    /// The content on record of the file `name`, when the cache has it seen
+    /// with `signature`: the file is the one that was read, and is not read
+    /// again.
+    #[must_use]
+    pub fn unchanged(&self, name: &OsStr, signature: &Signature) -> Option<ContentId> {
+        self.0
+            .get(name)
+            .filter(|(_, cached)| signature.matches(cached))
+            .map(|(id, _)| *id)
+    }
+}
+
 /// An entry a scan found that is not a regular file: a directory, a link, a
 /// pipe, a socket or a device. It has no content.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2025,11 +2043,8 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// The content of the file at `path` that the latest version has, when the
-    /// file is the one seen then: its signature matches the one kept for it
-    /// ([`Signature::matches`]), and that observation was not racy and the
-    /// file did not change while it was read. `None` means that the file has
-    /// to be read.
+    /// The content on record of the file at `path`, when the stat cache has it
+    /// seen with `signature` (see [`CachedFiles::unchanged`]).
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
@@ -2041,37 +2056,50 @@ impl SqliteCatalog {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(None);
         };
-        let conn = self.pool.get()?;
-        let cached: Option<(ContentId, Signature)> = conn
-            .prepare_cached(
-                "SELECT Files.hash, StatCache.size, StatCache.mtime_ns, StatCache.ctime_ns,
-                        StatCache.ino, StatCache.dev, StatCache.nlink
-                 FROM Paths
-                 JOIN Entries ON Entries.path_id = Paths.path_id
-                 JOIN StatCache ON StatCache.entry_id = Entries.entry_id
-                 JOIN Files ON Files.file_id = Entries.file_id
-                 WHERE Paths.path = ?1 AND Entries.name = ?2
-                   AND Entries.last_version IS NULL
-                   AND Entries.torn = 0 AND StatCache.racy = 0",
-            )?
-            .query_row(params![path_bytes(parent), name.as_bytes()], |row| {
-                Ok((
-                    row.get(0)?,
-                    Signature {
-                        size: from_stored(row.get(1)?),
-                        mtime_ns: row.get(2)?,
-                        ctime_ns: row.get(3)?,
-                        ino: from_stored(row.get(4)?),
-                        dev: from_stored(row.get(5)?),
-                        nlink: from_stored(row.get(6)?),
-                    },
-                ))
-            })
-            .optional()?;
+        Ok(self.cached_directory(parent)?.unchanged(name, signature))
+    }
 
-        Ok(cached
-            .filter(|(_, cached)| signature.matches(cached))
-            .map(|(id, _)| id))
+    /// What the stat cache has of the files of `directory` that the next
+    /// scan may trust: the active entries that are not torn, whose
+    /// observation is not racy, with their content. One query for a whole
+    /// directory: a scan looks its files up in memory, not each in a read
+    /// transaction of its own (those contend for the database's shared
+    /// lock, and cost more than hashing a small file).
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn cached_directory(&self, directory: &Path) -> Result<CachedFiles> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT Entries.name, Files.hash, StatCache.size, StatCache.mtime_ns,
+                    StatCache.ctime_ns, StatCache.ino, StatCache.dev, StatCache.nlink
+             FROM Paths
+             JOIN Entries ON Entries.path_id = Paths.path_id
+             JOIN StatCache ON StatCache.entry_id = Entries.entry_id
+             JOIN Files ON Files.file_id = Entries.file_id
+             WHERE Paths.path = ?1
+               AND Entries.last_version IS NULL
+               AND Entries.torn = 0 AND StatCache.racy = 0",
+        )?;
+        let files = stmt
+            .query_map(params![path_bytes(directory)], |row| {
+                Ok((
+                    OsString::from_vec(row.get(0)?),
+                    (
+                        row.get(1)?,
+                        Signature {
+                            size: from_stored(row.get(2)?),
+                            mtime_ns: row.get(3)?,
+                            ctime_ns: row.get(4)?,
+                            ino: from_stored(row.get(5)?),
+                            dev: from_stored(row.get(6)?),
+                            nlink: from_stored(row.get(7)?),
+                        },
+                    ),
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(CachedFiles(files))
     }
 
     /// Query restorable path/hash entries for a version.
@@ -6490,17 +6518,28 @@ mod tests {
             mtime_ns: 10,
             ctime_ns: 20,
             ino: u64::MAX,
-            dev: 8,
+            dev: 7,
             nlink: 2,
         };
         let path = raw(b"/b/a");
 
         record(seen(0o644, 5, false, false))?;
         assert_eq!(catalog.count_rows("Entries")?, 1);
-        // Seen again as it was: another device and link count are the same file.
+        // Seen again as it was: another link count is the same file; another
+        // device is not (another volume at the same place).
         assert_eq!(
             catalog.unchanged_content(&path, &signature(5))?,
             Some(id("h"))
+        );
+        assert_eq!(
+            catalog.unchanged_content(
+                &path,
+                &Signature {
+                    dev: 8,
+                    ..signature(5)
+                }
+            )?,
+            None
         );
         assert_eq!(catalog.unchanged_content(&path, &signature(6))?, None);
         assert_eq!(

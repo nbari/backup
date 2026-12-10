@@ -144,11 +144,19 @@ impl RunProgressRenderer {
             "Scanned {} files ({} read, the others unchanged).",
             result.scanned_files, result.read_files
         );
+        if result.torn_files > 0 {
+            println!(
+                "{} files changed while they were read: each is recorded as it was read, and \
+                 the next run reads it again. See log: {}",
+                result.torn_files,
+                escaped_path(&result.skipped_files_log)
+            );
+        }
         if result.skipped_entries > 0 {
             println!(
                 "Skipped {} entries. See log: {}",
                 result.skipped_entries,
-                result.skipped_files_log.display()
+                escaped_path(&result.skipped_files_log)
             );
         }
     }

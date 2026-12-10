@@ -79,10 +79,11 @@ content, tracks versions, stores each content as an encrypted blob at the
 filesystem destinations, verifies and repairs those copies, and restores the
 files of a version. A version's `Entries` record each file's content with its
 mode, owner and mtime; `StatCache` keeps the latest observation of each, and
-a file whose signature (`utils::stat::Signature`: size, mtime, ctime, inode)
-matches one that was not racy and not torn is not read
-(`SqliteCatalog::unchanged_content`); the observation is the `fstat` of the
-open descriptor from before the read, and it is written in the transaction
+a file whose signature (`utils::stat::Signature`: size, mtime, ctime, inode,
+device) matches one that was not racy and not torn is not read (the cache is
+read a directory at a time, `SqliteCatalog::cached_directory`); the
+observation is the `fstat` of the open descriptor from before the read, and a
+file whose path names another file by the end of the read is torn, and it is written in the transaction
 that records the version (`record_scan`), as is `read_again`, which makes the
 next run read a file the run left out. Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own

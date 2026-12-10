@@ -1,4 +1,4 @@
-use crate::utils::stat::Observed;
+use crate::utils::stat::{Observed, Signature};
 use anyhow::{Result, anyhow};
 use std::{
     fmt,
@@ -87,8 +87,10 @@ pub struct Hashed {
     /// Whether it may change again without its signature showing it (see
     /// [`Observed::is_racy`]).
     pub racy: bool,
-    /// Whether it changed while it was read: its size or times moved, or what
-    /// was read is not the size it had. What was read is no snapshot of it.
+    /// Whether it changed while it was read: its size or times moved, what
+    /// was read is not the size it had, or its path names another file by
+    /// the end of the read (a directory on the way was replaced). What was
+    /// read is no snapshot of the file at that path.
     pub torn: bool,
 }
 
@@ -108,11 +110,12 @@ pub fn hash_observed(file_path: &Path, key: &[u8; 32]) -> Result<Hashed> {
     let mut hasher = blake3::Hasher::new_keyed(key);
     let read = hash_from(&mut file, &mut hasher)?;
     let after = Observed::of(&file.metadata()?).signature;
-    let seen = before.signature;
-    let torn = read != seen.size
-        || after.size != seen.size
-        || after.mtime_ns != seen.mtime_ns
-        || after.ctime_ns != seen.ctime_ns;
+    // The descriptor stays the file it opened, whatever happens to the path:
+    // the path is looked up again, without following a link.
+    let at_path = std::fs::symlink_metadata(file_path)
+        .ok()
+        .map(|now| Observed::of(&now).signature);
+    let torn = is_torn(&before.signature, read, &after, at_path.as_ref());
 
     Ok(Hashed {
         id: ContentId(*hasher.finalize().as_bytes()),
@@ -120,6 +123,17 @@ pub fn hash_observed(file_path: &Path, key: &[u8; 32]) -> Result<Hashed> {
         racy: before.is_racy(clock),
         torn,
     })
+}
+
+/// Whether a file `seen` before a read of `read` bytes changed while it was
+/// read: by its descriptor `after` the read, or by what its path names then
+/// (`at_path`, `None` when nothing).
+fn is_torn(seen: &Signature, read: u64, after: &Signature, at_path: Option<&Signature>) -> bool {
+    read != seen.size
+        || after.size != seen.size
+        || after.mtime_ns != seen.mtime_ns
+        || after.ctime_ns != seen.ctime_ns
+        || !at_path.is_some_and(|now| now.dev == seen.dev && now.ino == seen.ino)
 }
 
 /// Keyed BLAKE3 content identifier of an in-memory buffer (same keying as
@@ -290,6 +304,50 @@ mod tests {
     /// A content id is spelled as it was when the catalog kept it as text:
     /// the name of its blob at a destination and the associated data of its
     /// wrapped key are the same bytes as before.
+    #[test]
+    fn a_file_that_moved_while_it_was_read_is_torn() {
+        let seen = Signature {
+            size: 4,
+            mtime_ns: 1,
+            ctime_ns: 2,
+            ino: 3,
+            dev: 4,
+            nlink: 1,
+        };
+        assert!(!is_torn(&seen, 4, &seen, Some(&seen)));
+        // Read short or long, grown, written to.
+        assert!(is_torn(&seen, 3, &seen, Some(&seen)));
+        assert!(is_torn(
+            &seen,
+            4,
+            &Signature { size: 5, ..seen },
+            Some(&seen)
+        ));
+        assert!(is_torn(
+            &seen,
+            4,
+            &Signature {
+                ctime_ns: 9,
+                ..seen
+            },
+            Some(&seen)
+        ));
+        // The path names another file by the end, or none.
+        assert!(is_torn(
+            &seen,
+            4,
+            &seen,
+            Some(&Signature { ino: 9, ..seen })
+        ));
+        assert!(is_torn(
+            &seen,
+            4,
+            &seen,
+            Some(&Signature { dev: 9, ..seen })
+        ));
+        assert!(is_torn(&seen, 4, &seen, None));
+    }
+
     #[test]
     fn a_content_id_is_spelled_as_the_hex_it_was() {
         let key = [3_u8; 32];

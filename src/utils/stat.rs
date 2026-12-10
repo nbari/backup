@@ -105,8 +105,11 @@ impl Special {
 }
 
 /// What a scan compares to tell a file that may have changed from one that has
-/// not. `dev` is kept and not compared: it changes when a filesystem is
-/// mounted again.
+/// not: all of it but `nlink`. A volume that is mounted where another was
+/// (a clone of a disk, a snapshot) can show a file with the same number, size
+/// and times, to the nanosecond, and other bytes: the device tells it apart.
+/// A filesystem mounted again under another device number is read again,
+/// once.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Signature {
     pub size: u64,
@@ -125,6 +128,7 @@ impl Signature {
             && self.mtime_ns == cached.mtime_ns
             && self.ctime_ns == cached.ctime_ns
             && self.ino == cached.ino
+            && self.dev == cached.dev
     }
 }
 
@@ -272,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_matches_on_size_times_and_inode() {
+    fn a_signature_matches_on_size_times_inode_and_device() {
         let cached = Signature {
             size: 1,
             mtime_ns: 2,
@@ -282,15 +286,8 @@ mod tests {
             nlink: 1,
         };
         assert!(cached.matches(&cached));
-        // Another device or link count is the same file seen again.
-        assert!(
-            Signature {
-                dev: 9,
-                nlink: 2,
-                ..cached
-            }
-            .matches(&cached)
-        );
+        // Another link count is the same file seen again.
+        assert!(Signature { nlink: 2, ..cached }.matches(&cached));
         for changed in [
             Signature { size: 9, ..cached },
             Signature {
@@ -302,6 +299,7 @@ mod tests {
                 ..cached
             },
             Signature { ino: 9, ..cached },
+            Signature { dev: 9, ..cached },
         ] {
             assert!(!changed.matches(&cached));
         }

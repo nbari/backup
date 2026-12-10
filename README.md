@@ -106,15 +106,21 @@ no destination set it records metadata only. Current limit: one blob per
 file content.
 
 A file is read only when it may have changed. The catalog keeps, for each file
-of the latest version, its size, modification and change times and inode as
-the last run saw them; a file that has them all as they were is taken with the
-content on record, and is not read. A file seen less than two seconds after it
-last changed (or dated later than the clock) is read again by the next run,
-since another change in the same tick of its filesystem's clock may not show.
-The change time moves with any write, also one that puts the modification
-time back, so a file has to be read when either time moved. Where those times
-cannot be trusted (a network filesystem whose server has a clock of its own, a
-file changed through a mapping that does not move them), read every file:
+of the latest version, its size, modification and change times, inode and
+device as the last run saw them; a file that has them all as they were is taken
+with the content on record, and is not read. A file seen less than three
+seconds after it last changed (or dated later than the clock), or that changed
+while it was read, is read again by the next run, since another change in the
+same tick of its filesystem's clock may not show. The change time moves with
+any write, also one that puts the modification time back, so a file has to be
+read when either time moved. The device tells another volume mounted at the
+same place (a clone of a disk, a snapshot) from the one that was read; a
+volume that is mounted again under another device number is read in full,
+once. Where those times cannot be trusted, read every file: on a filesystem
+without a change time of its own (FAT, exFAT), where putting the modification
+time back puts both back; on a network filesystem whose server has a clock of
+its own; for a file changed through a mapping that does not move its times;
+and after the clock was set back:
 
 ```bash
 backup run mybackup --rehash
