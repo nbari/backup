@@ -143,7 +143,7 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
     // record.
     for (path, how) in report.wider.iter().take(FAILURES_SHOWN) {
         lines.push(format!(
-            "More access than on record: {}: {how} (the volume keeps no modes)",
+            "More access than on record: {}: {how}",
             escaped_path(path)
         ));
     }
@@ -156,10 +156,7 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
         lines.push(format!("(and {more} more with more access than on record)"));
     }
     for (path, how) in report.not_owned.iter().take(FAILURES_SHOWN) {
-        lines.push(format!(
-            "Not as on record: {}: {how} (nobody gains access by it)",
-            escaped_path(path)
-        ));
+        lines.push(format!("Not as on record: {}: {how}", escaped_path(path)));
     }
     if let Some(more) = report
         .not_owned

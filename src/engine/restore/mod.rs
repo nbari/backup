@@ -567,7 +567,7 @@ async fn make_directories<'a>(
     report: &mut RestoreReport,
 ) -> Directories<'a> {
     let mut prepared = Vec::with_capacity(directories.len());
-    let mut opened = Vec::new();
+    let mut opened_ones = Vec::new();
     let mut unprepared = HashMap::new();
     for directory in directories {
         if let Some(reason) = below_one_of(&unprepared, &directory.path) {
@@ -585,18 +585,20 @@ async fn make_directories<'a>(
                 })
                 .await
                 {
-                    Ok(Ok((_, Found::Existing))) if !selected => {
-                        report.others_made += 1;
-                        continue;
-                    }
-                    Ok(Ok((_, Found::Wider(taken)))) => {
-                        report.others_made += 1;
-                        report.tally(&directory.path, Given::Wider(taken), &directory.attributes);
-                        continue;
-                    }
-                    Ok(Ok((inode, Found::Opened(before)))) => {
-                        report.others_made += 1;
-                        opened.push((directory.path.clone(), names, inode, before));
+                    Ok(Ok((inode, Found::Existing { wider, opened }))) if !selected => {
+                        if let Some(taken) = wider {
+                            report.tally(
+                                &directory.path,
+                                Given::Wider(taken),
+                                &directory.attributes,
+                            );
+                        }
+                        match opened {
+                            Some(before) => {
+                                opened_ones.push((directory.path.clone(), names, inode, before));
+                            }
+                            None => report.others_made += 1,
+                        }
                         continue;
                     }
                     Ok(Ok((inode, _))) => Ok((names, inode)),
@@ -622,7 +624,7 @@ async fn make_directories<'a>(
     }
     Directories {
         prepared,
-        opened,
+        opened: opened_ones,
         unprepared,
     }
 }
@@ -650,7 +652,10 @@ async fn put_back_modes(
         let put_back =
             tokio::task::spawn_blocking(move || output.put_back_mode(&names, made, before)).await;
         let failed = match put_back {
-            Ok(Ok(())) => continue,
+            Ok(Ok(())) => {
+                report.others_made += 1;
+                continue;
+            }
             Ok(Err(err)) => format!("{err:#}"),
             Err(err) => format!("{err:#}"),
         };

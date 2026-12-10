@@ -140,6 +140,9 @@ pub(super) struct Output {
     /// where it is not the restorer (NFS that squashes owners, a volume
     /// mounted with an owner of its own): learnt when first needed.
     volume_owners: Mutex<HashMap<i128, u32>>,
+    /// The volumes, by device, on which a change of mode was found to give
+    /// a file no more than asked ([`Output::keeps_modes`]).
+    keeping_modes: Mutex<HashSet<i128>>,
 }
 
 /// The files of a restore, by what they are. Looked at and changed under one
@@ -218,14 +221,22 @@ fn given(stat: &rustix::fs::Stat, mode: u32, wanted: (u32, u32)) -> Given {
 pub(super) enum Found {
     /// Made by this restore.
     Made,
-    /// There, and left as it is.
-    Existing,
-    /// There, and opened to its owner for the restore: it had this mode,
-    /// which it gets back ([`Output::put_back_mode`]).
-    Opened(u32),
-    /// There, above what is selected, with more access than on record, and
-    /// taken as it is (`wider_modes`).
-    Wider(Taken),
+    /// There.
+    Existing {
+        /// Above what is selected, with more access than on record, and
+        /// taken as it is (`wider_modes`): what it has.
+        wider: Option<Taken>,
+        /// Opened to its owner for the restore: the mode it had, which it
+        /// gets back ([`Output::put_back_mode`]).
+        opened: Option<u32>,
+    },
+}
+
+/// Whether the restorer is of the group `gid`.
+fn is_of_group(gid: u32) -> bool {
+    rustix::process::getegid().as_raw() == gid
+        || rustix::process::getgroups()
+            .is_ok_and(|groups| groups.iter().any(|group| group.as_raw() == gid))
 }
 
 /// What a directory of the backup was found to be when it was settled.
@@ -307,6 +318,7 @@ impl Output {
             sequence: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
             volume_owners: Mutex::new(HashMap::new()),
+            keeping_modes: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -462,16 +474,10 @@ impl Output {
         if !self.overwrite || !selected {
             // Kept as it is, it has to keep what is restored into it from
             // those it was kept from.
-            if gives_more(now, recorded) && !selected && self.wider_modes {
-                return Ok((
-                    inode,
-                    Found::Wider(Taken {
-                        mode: now,
-                        owner: (stat.st_uid, stat.st_gid),
-                    }),
-                ));
-            }
-            if gives_more(now, recorded) {
+            // Above what is selected, with `wider_modes`, it is taken as it
+            // is, and told.
+            let wider = gives_more(now, recorded);
+            if wider && (selected || !self.wider_modes) {
                 let remedy = if selected {
                     "--overwrite gives it its own"
                 } else {
@@ -482,15 +488,21 @@ impl Output {
                      {recorded:04o}), so nothing is restored into it; {remedy}"
                 ));
             }
-            // Above what is selected, with `overwrite`: its owner may write
-            // in it while it is filled, and it gets back the mode it had.
-            let root = rustix::process::geteuid().is_root();
-            if self.overwrite && !root && now & 0o700 != 0o700 {
-                rustix::fs::fchmod(&directory, as_mode(now | 0o700))
-                    .map_err(|err| anyhow!("cannot write in it: {err}"))?;
-                return Ok((inode, Found::Opened(now)));
-            }
-            return Ok((inode, Found::Existing));
+            let opened = if selected {
+                None
+            } else {
+                self.open_to_owner(&directory, &stat)?
+            };
+            return Ok((
+                inode,
+                Found::Existing {
+                    wider: wider.then_some(Taken {
+                        mode: now,
+                        owner: (stat.st_uid, stat.st_gid),
+                    }),
+                    opened,
+                },
+            ));
         }
         // With `overwrite` it takes its attributes at the end. Until then it
         // gives nobody but its owner more than the mode on record, with the
@@ -521,7 +533,79 @@ impl Output {
                 ));
             }
         }
-        Ok((inode, Found::Existing))
+        Ok((
+            inode,
+            Found::Existing {
+                wider: None,
+                opened: None,
+            },
+        ))
+    }
+
+    /// Whether a change of mode on the volume of `file` (`device`), a
+    /// temporary file of this restore that is its owner's alone, gives it no
+    /// more than asked: tried once a volume, by asking that mode again,
+    /// before a file there is given its own (which is then given under its
+    /// temporary name).
+    ///
+    /// # Errors
+    /// Returns an error if the mode cannot be asked or read.
+    fn keeps_modes(&self, file: &File, device: i128) -> Result<bool> {
+        let lock = || {
+            self.keeping_modes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if self.wider_modes || lock().contains(&device) {
+            return Ok(true);
+        }
+        rustix::fs::fchmod(file, FILE_MODE)
+            .map_err(|err| anyhow!("cannot give it a mode: {err}"))?;
+        let kept = !gives_more(permissions_of(&fstat(file)?), 0o600);
+        if kept {
+            lock().insert(device);
+        }
+        Ok(kept)
+    }
+
+    /// Open `directory`, which `stat` tells of, above what is selected, to
+    /// its owner for the restore, with `overwrite`, when the restorer is its
+    /// owner and may not write in it: with the mode it had, to give back
+    /// ([`Output::put_back_mode`]).
+    ///
+    /// # Errors
+    /// Returns an error if it cannot be opened, or not without losing a bit
+    /// it has for good.
+    fn open_to_owner(&self, directory: &OwnedFd, stat: &rustix::fs::Stat) -> Result<Option<u32>> {
+        let now = permissions_of(stat);
+        let me = rustix::process::geteuid();
+        // Root needs no mode to write; only its owner may change its mode,
+        // and for another the write itself tells.
+        if !self.overwrite || me.is_root() || stat.st_uid != me.as_raw() || now & 0o700 == 0o700 {
+            return Ok(None);
+        }
+        // A change of mode by an owner who is not of its group takes its
+        // set-group-id bit away, and the mode given back would not have it.
+        if now & 0o2000 != 0 && !is_of_group(stat.st_gid) {
+            return Err(anyhow!(
+                "its owner may not write in it, and it cannot be opened without losing its \
+                 set-group-id bit (the restorer is not of its group)"
+            ));
+        }
+        rustix::fs::fchmod(directory, as_mode(now | 0o700))
+            .map_err(|err| anyhow!("cannot write in it: {err}"))?;
+        let opened = permissions_of(&fstat(directory)?);
+        if opened != now | 0o700 {
+            let back = rustix::fs::fchmod(directory, as_mode(now)).map_or_else(
+                |err| format!(" (and it was not given it back: {err})"),
+                |()| String::new(),
+            );
+            return Err(anyhow!(
+                "it cannot be opened to its owner without losing its mode {now:04o} (it took \
+                 {opened:04o}){back}"
+            ));
+        }
+        Ok(Some(now))
     }
 
     /// Give the directory that `names` leads to, which
@@ -591,15 +675,25 @@ impl Output {
             // A step after its mode may have failed: it is left no wider
             // than it was while it was filled.
             Err(err) => {
-                if !self.wider_modes
-                    && fstat(&directory).is_ok_and(|now| gives_more(permissions_of(&now), 0o700))
-                    && let Err(left) = rustix::fs::fchmod(&directory, DIRECTORY_MODE)
-                {
-                    return Err(anyhow!(
-                        "{err:#} (and it could not be left to its owner alone: {left})"
-                    ));
+                let wider = fstat(&directory).is_ok_and(|now| {
+                    let asked = mode_for(attributes, now.st_uid, now.st_gid);
+                    matches!(
+                        given(&now, asked, (attributes.uid, attributes.gid)),
+                        Given::Wider(_)
+                    )
+                });
+                if self.wider_modes || !wider {
+                    return Err(err);
                 }
-                return Err(err);
+                return Err(match rustix::fs::fchmod(&directory, DIRECTORY_MODE) {
+                    Ok(()) => {
+                        anyhow!("{err:#} (it had a wider mode, and was left to its owner alone)")
+                    }
+                    Err(left) => anyhow!(
+                        "{err:#} (and it had a wider mode, and could not be left to its owner \
+                         alone: {left})"
+                    ),
+                });
             }
         };
         if let Given::Wider(taken) = applied
@@ -1012,26 +1106,29 @@ impl Output {
                 Ok(file) => {
                     // Asked to be its owner's alone, it is that before a byte
                     // is written, or the volume keeps no modes.
-                    let checked = fstat(&file).map_err(anyhow::Error::from).and_then(|stat| {
-                        if !self.wider_modes && gives_more(permissions_of(&stat), 0o600) {
-                            Err(anyhow!("{WIDER}"))
-                        } else {
-                            Ok(inode_of(&stat))
-                        }
-                    });
-                    let inode = match checked {
-                        Ok(inode) => inode,
+                    // Nobody else knows its name to remove it: by the name
+                    // alone when it cannot be told.
+                    let left =
+                        |err: anyhow::Error, removed: std::result::Result<(), Errno>| match removed
+                        {
+                            Ok(()) => err,
+                            Err(left) => anyhow!(
+                                "{err} (and the temporary file {} was not removed: {left})",
+                                escaped_path(Path::new(&name))
+                            ),
+                        };
+                    let stat = match fstat(&file) {
+                        Ok(stat) => stat,
                         Err(err) => {
-                            // Nobody else knows its name to remove it.
-                            return Err(match unlinkat(directory, &name, AtFlags::empty()) {
-                                Ok(()) => err,
-                                Err(left) => anyhow!(
-                                    "{err} (and the temporary file {} was not removed: {left})",
-                                    escaped_path(Path::new(&name))
-                                ),
-                            });
+                            let removed = unlinkat(directory, &name, AtFlags::empty());
+                            return Err(left(err.into(), removed));
                         }
                     };
+                    let inode = inode_of(&stat);
+                    if !self.wider_modes && gives_more(permissions_of(&stat), 0o600) {
+                        let removed = remove_own(directory, &name, inode, AtFlags::empty());
+                        return Err(left(anyhow!("{WIDER}"), removed));
+                    }
                     files.staged.insert(inode);
                     return Ok((Temporary { name, inode }, file));
                 }
@@ -1251,6 +1348,14 @@ impl Staged {
     /// # Errors
     /// Returns an error if the file does not take them.
     pub(super) fn apply(&self, attributes: &Attributes, owner: bool) -> Result<Given> {
+        if !self
+            .output
+            .keeps_modes(&self.file, self.temporary.inode.0)?
+        {
+            return Err(anyhow!(
+                "a change of its mode gives it more access: {WIDER}"
+            ));
+        }
         let applied = apply(&self.file, attributes, owner)?;
         if let Given::Wider(taken) = applied
             && !self.output.wider_modes
@@ -1319,7 +1424,12 @@ impl Staged {
             Ok(())
         } else {
             // Still there: the link left it, or a step before the move failed.
-            match unlinkat(&self.directory, &self.temporary.name, AtFlags::empty()) {
+            match remove_own(
+                &self.directory,
+                &self.temporary.name,
+                self.temporary.inode,
+                AtFlags::empty(),
+            ) {
                 Ok(()) | Err(Errno::NOENT) => Ok(()),
                 Err(err) => Err(err),
             }
@@ -2260,8 +2370,39 @@ mod tests {
             },
         )?;
         let (_, found) = wider.make_directory(&names(&["wide"]), &attributes, false)?;
-        assert!(matches!(found, Found::Wider(Taken { mode: 0o755, .. })));
+        assert!(matches!(
+            found,
+            Found::Existing {
+                wider: Some(Taken { mode: 0o755, .. }),
+                opened: None
+            }
+        ));
         assert_eq!(mode(&wide)?, 0o755);
+
+        // One its owner may not write in is also opened, with --overwrite.
+        if !rustix::process::geteuid().is_root() {
+            std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o555))?;
+            let both = Output::open(
+                dir.path(),
+                OutputOptions {
+                    wider_modes: true,
+                    overwrite: true,
+                    ..OutputOptions::default()
+                },
+            )?;
+            let (made, found) = both.make_directory(&names(&["wide"]), &attributes, false)?;
+            assert!(matches!(
+                found,
+                Found::Existing {
+                    wider: Some(Taken { mode: 0o555, .. }),
+                    opened: Some(0o555)
+                }
+            ));
+            assert_eq!(mode(&wide)?, 0o755);
+            both.put_back_mode(&names(&["wide"]), made, 0o555)?;
+            assert_eq!(mode(&wide)?, 0o555);
+            std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755))?;
+        }
 
         Ok(())
     }
