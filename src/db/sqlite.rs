@@ -4,6 +4,7 @@ use crate::{
         crypto::{content_key_aad, encrypt, generate_file_key},
         format::escaped_path,
         hash::{BlobDigest, ContentId},
+        stat::{Attributes, Observed, Signature, from_stored, to_stored},
     },
 };
 use anyhow::{Result, anyhow};
@@ -48,8 +49,9 @@ use x25519_dalek::PublicKey;
 /// same tables as this one) were one format in two numbers: a catalog took 13
 /// when it enrolled its first S3 destination, so that 0.4.0, which knew no
 /// S3, could not open it. Format 14 kept a content id as 64 hexadecimal
-/// characters of text.
-pub(crate) const CATALOG_FORMAT: i64 = 15;
+/// characters of text, and format 15 had no attributes of an entry and no
+/// stat cache.
+pub(crate) const CATALOG_FORMAT: i64 = 16;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -76,6 +78,27 @@ const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 pub struct ScannedFile {
     pub path: PathBuf,
     pub hash: ContentId,
+    /// The file as it was when its content was read, or found unchanged.
+    pub observed: Observed,
+    /// Whether the next scan has to read it whatever it finds.
+    pub racy: bool,
+    /// Whether it changed while it was read.
+    pub torn: bool,
+}
+
+impl ScannedFile {
+    /// A file a test records: nothing observed, and to be read again.
+    #[cfg(test)]
+    #[must_use]
+    pub fn of(path: impl Into<PathBuf>, hash: ContentId) -> Self {
+        Self {
+            path: path.into(),
+            hash,
+            observed: Observed::default(),
+            racy: true,
+            torn: false,
+        }
+    }
 }
 
 /// A content id is bound and read as its 32 bytes, the one place the catalog
@@ -319,6 +342,11 @@ pub struct ScanRecord<'a> {
     /// Close the files that the scan did not find. Only a scan that read
     /// everything can tell that a file is gone.
     pub close_missing_files: bool,
+    /// Files whose entries the next scan reads whatever it finds: the run
+    /// left them out of the version (a read of them did not give the content
+    /// they were scanned with, or failed), so what is kept of them is not to
+    /// be trusted.
+    pub read_again: &'a [PathBuf],
     /// The destinations whose records the run took as they are (admitted):
     /// only there does a version come to be held. A destination that was
     /// refused keeps what it held, and no more, until it is admitted again.
@@ -349,7 +377,7 @@ pub struct RestoreEntry {
     pub hash: ContentId,
 }
 
-/// A file entry for browsing: its stable id (`FileNames.name_id`) and full path.
+/// A file entry for browsing: its stable id (`Entries.entry_id`) and full path.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ViewEntry {
     pub id: i64,
@@ -625,7 +653,7 @@ impl SqliteCatalog {
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT file_id, hash, blob_len, blob_hash,
-                        EXISTS (SELECT 1 FROM FileNames WHERE FileNames.file_id = Files.file_id)
+                        EXISTS (SELECT 1 FROM Entries WHERE Entries.file_id = Files.file_id)
                  FROM Files
                  WHERE file_id > ?1
                  ORDER BY file_id
@@ -667,12 +695,12 @@ impl SqliteCatalog {
         }
         if let Some(version) = sources_at {
             let mut stmt = conn.prepare_cached(
-                "SELECT FileNames.file_id, Paths.path, FileNames.name
-                 FROM FileNames
-                 JOIN Paths ON Paths.path_id = FileNames.path_id
-                 WHERE FileNames.file_id BETWEEN ?1 AND ?2
-                   AND FileNames.first_version <= ?3
-                   AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?3)",
+                "SELECT Entries.file_id, Paths.path, Entries.name
+                 FROM Entries
+                 JOIN Paths ON Paths.path_id = Entries.path_id
+                 WHERE Entries.file_id BETWEEN ?1 AND ?2
+                   AND Entries.first_version <= ?3
+                   AND (Entries.last_version IS NULL OR Entries.last_version >= ?3)",
             )?;
             let mut rows = stmt.query(params![first, last, version])?;
             while let Some(row) = rows.next()? {
@@ -1331,6 +1359,12 @@ impl SqliteCatalog {
     /// written.
     pub fn fold_into_file(db_path: &Path) -> Result<()> {
         let db_path = &catalog_file(db_path)?;
+        // Looked at first, as `open` does: a database that is not a catalog in
+        // this format is not changed, its journal mode included.
+        {
+            let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+            check_catalog_format(&conn)?;
+        }
         let beside = |suffix: &str| {
             let mut path = db_path.as_os_str().to_owned();
             path.push(suffix);
@@ -1886,6 +1920,7 @@ impl SqliteCatalog {
             version,
             scanned_files,
             close_missing_files,
+            read_again,
             admitted,
         } = *record;
         let mut conn = self.pool.get()?;
@@ -1939,6 +1974,21 @@ impl SqliteCatalog {
         if close_missing_files {
             close_deleted_files(&tx, version)?;
         }
+        for path in read_again {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            tx.prepare_cached(
+                "UPDATE StatCache SET racy = 1
+                 WHERE entry_id = (
+                     SELECT Entries.entry_id FROM Entries
+                     JOIN Paths ON Paths.path_id = Entries.path_id
+                     WHERE Paths.path = ?1 AND Entries.name = ?2
+                       AND Entries.last_version IS NULL
+                 )",
+            )?
+            .execute(params![path_bytes(parent), name.as_bytes()])?;
+        }
 
         // Mark the version complete in the same transaction as its metadata:
         // "complete" means the file set is committed. Whether its blobs are
@@ -1957,6 +2007,55 @@ impl SqliteCatalog {
         tx.commit()?;
 
         Ok(())
+    }
+
+    /// The content of the file at `path` that the latest version has, when the
+    /// file is the one seen then: its signature matches the one kept for it
+    /// ([`Signature::matches`]), and that observation was not racy and the
+    /// file did not change while it was read. `None` means that the file has
+    /// to be read.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn unchanged_content(
+        &self,
+        path: &Path,
+        signature: &Signature,
+    ) -> Result<Option<ContentId>> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(None);
+        };
+        let conn = self.pool.get()?;
+        let cached: Option<(ContentId, Signature)> = conn
+            .prepare_cached(
+                "SELECT Files.hash, StatCache.size, StatCache.mtime_ns, StatCache.ctime_ns,
+                        StatCache.ino, StatCache.dev, StatCache.nlink
+                 FROM Paths
+                 JOIN Entries ON Entries.path_id = Paths.path_id
+                 JOIN StatCache ON StatCache.entry_id = Entries.entry_id
+                 JOIN Files ON Files.file_id = Entries.file_id
+                 WHERE Paths.path = ?1 AND Entries.name = ?2
+                   AND Entries.last_version IS NULL
+                   AND Entries.torn = 0 AND StatCache.racy = 0",
+            )?
+            .query_row(params![path_bytes(parent), name.as_bytes()], |row| {
+                Ok((
+                    row.get(0)?,
+                    Signature {
+                        size: from_stored(row.get(1)?),
+                        mtime_ns: row.get(2)?,
+                        ctime_ns: row.get(3)?,
+                        ino: from_stored(row.get(4)?),
+                        dev: from_stored(row.get(5)?),
+                        nlink: from_stored(row.get(6)?),
+                    },
+                ))
+            })
+            .optional()?;
+
+        Ok(cached
+            .filter(|(_, cached)| signature.matches(cached))
+            .map(|(id, _)| id))
     }
 
     /// Query restorable path/hash entries for a version.
@@ -1978,23 +2077,23 @@ impl SqliteCatalog {
         view_entries(&conn, version, root)
     }
 
-    /// Resolve a file id (`FileNames.name_id`) to its full path, if it is active
+    /// Resolve a file id (`Entries.entry_id`) to its full path, if it is active
     /// at the given version.
     ///
     /// # Errors
     /// Returns an error if the metadata cannot be read.
-    pub fn file_path_at_version(&self, name_id: i64, version: i64) -> Result<Option<PathBuf>> {
+    pub fn file_path_at_version(&self, entry_id: i64, version: i64) -> Result<Option<PathBuf>> {
         let conn = self.pool.get()?;
 
         let row = conn
             .query_row(
-                "SELECT Paths.path, FileNames.name
-                 FROM FileNames
-                 JOIN Paths ON Paths.path_id = FileNames.path_id
-                 WHERE FileNames.name_id = ?1
-                   AND FileNames.first_version <= ?2
-                   AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?2)",
-                params![name_id, version],
+                "SELECT Paths.path, Entries.name
+                 FROM Entries
+                 JOIN Paths ON Paths.path_id = Entries.path_id
+                 WHERE Entries.entry_id = ?1
+                   AND Entries.first_version <= ?2
+                   AND (Entries.last_version IS NULL OR Entries.last_version >= ?2)",
+                params![entry_id, version],
                 |row| Ok(joined_path(row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -2057,7 +2156,7 @@ impl SqliteCatalog {
     /// Returns an error if the table cannot be queried.
     #[cfg(test)]
     pub(crate) fn count_rows(&self, table: &str) -> Result<i64> {
-        if !matches!(table, "Files" | "FileNames") {
+        if !matches!(table, "Files" | "Entries" | "StatCache") {
             return Err(anyhow!("Unsupported count table"));
         }
 
@@ -2091,7 +2190,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
 
         Ok(conn.query_row(
-            "SELECT COUNT(*) FROM FileNames WHERE last_version IS NULL",
+            "SELECT COUNT(*) FROM Entries WHERE last_version IS NULL",
             [],
             |row| row.get(0),
         )?)
@@ -2136,6 +2235,25 @@ impl SqliteCatalog {
         Ok((hash, encrypted_key, ephemeral_public_key))
     }
 }
+
+/// The stat cache: the latest observation of each file the latest version has.
+const STAT_CACHE_SCHEMA: &str = "
+        -- The latest observation of the file an entry that no version has
+        -- ended names: what the next scan compares to tell whether it has
+        -- to read the file. Unsigned values (size, ino, dev, nlink) are kept
+        -- with their bits. racy: the next scan reads the file whatever it
+        -- finds (it changed too close to when it was seen, or while it was
+        -- read).
+        CREATE TABLE StatCache (
+            entry_id INTEGER PRIMARY KEY REFERENCES Entries(entry_id),
+            size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            ctime_ns INTEGER NOT NULL,
+            ino INTEGER NOT NULL,
+            dev INTEGER NOT NULL,
+            nlink INTEGER NOT NULL,
+            racy INTEGER NOT NULL CHECK (racy IN (0, 1))
+        ) STRICT;";
 
 /// The tables that say where the blobs and the catalogs are: the
 /// destinations, the copy of each blob that a destination holds, the versions
@@ -2367,13 +2485,21 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             path BLOB NOT NULL UNIQUE
         ) STRICT;
 
-        CREATE TABLE FileNames (
-            name_id INTEGER PRIMARY KEY,
+        -- A name in a directory over the versions that have it as it is:
+        -- its content and what a restore applies besides (mode, owner,
+        -- mtime in nanoseconds). torn: it changed while it was read.
+        CREATE TABLE Entries (
+            entry_id INTEGER PRIMARY KEY,
             path_id INTEGER NOT NULL,
             name BLOB NOT NULL,
             file_id INTEGER NOT NULL,
             first_version INTEGER NOT NULL,
             last_version INTEGER,
+            mode INTEGER NOT NULL,
+            uid INTEGER NOT NULL,
+            gid INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            torn INTEGER NOT NULL CHECK (torn IN (0, 1)),
 
             FOREIGN KEY (path_id) REFERENCES Paths(path_id),
             FOREIGN KEY (file_id) REFERENCES Files(file_id),
@@ -2403,20 +2529,21 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         ) STRICT;
 
         CREATE INDEX idx_files_version
-            ON FileNames(first_version, last_version);
+            ON Entries(first_version, last_version);
 
-        CREATE UNIQUE INDEX idx_filenames_one_active
-            ON FileNames(path_id, name)
+        CREATE UNIQUE INDEX idx_entries_one_active
+            ON Entries(path_id, name)
             WHERE last_version IS NULL;
 
-        CREATE INDEX idx_filenames_path_history
-            ON FileNames(path_id, name, first_version, last_version);
+        CREATE INDEX idx_entries_path_history
+            ON Entries(path_id, name, first_version, last_version);
 
         -- Whether a content is in any version, asked when its first blob is
         -- recorded.
-        CREATE INDEX idx_filenames_file
-            ON FileNames(file_id);",
+        CREATE INDEX idx_entries_file
+            ON Entries(file_id);",
     )?;
+    tx.execute_batch(STAT_CACHE_SCHEMA)?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
@@ -2880,7 +3007,7 @@ fn recorded_copies(conn: &Connection, in_versions: bool) -> Result<HashMap<Conte
     // A file name is recorded only with the version it belongs to, so content
     // that has one is content that a completed version has.
     let scope_sql = if in_versions {
-        "WHERE EXISTS (SELECT 1 FROM FileNames WHERE FileNames.file_id = Files.file_id)"
+        "WHERE EXISTS (SELECT 1 FROM Entries WHERE Entries.file_id = Files.file_id)"
     } else {
         ""
     };
@@ -3025,7 +3152,7 @@ fn promote(conn: &Connection, file_id: i64, hash: &ContentId, digest: BlobDigest
     // without a key for it (it was stored nowhere then): such a catalog is
     // no seal for the version, any more than one with an older key.
     let in_a_version: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM FileNames WHERE file_id = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM Entries WHERE file_id = ?1)",
         params![file_id],
         |row| row.get(0),
     )?;
@@ -3410,14 +3537,14 @@ fn hold_versions(conn: &Connection, at: Option<&[i64]>) -> Result<()> {
            )",
     )?;
     let mut lacking = conn.prepare(
-        "SELECT FileNames.first_version, FileNames.last_version
-         FROM FileNames
-         WHERE FileNames.first_version <= ?2
-           AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?1)
+        "SELECT Entries.first_version, Entries.last_version
+         FROM Entries
+         WHERE Entries.first_version <= ?2
+           AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)
            AND NOT EXISTS (
                SELECT 1
                FROM BlobCopies
-               WHERE BlobCopies.file_id = FileNames.file_id
+               WHERE BlobCopies.file_id = Entries.file_id
                  AND BlobCopies.dest_id = ?3
                  AND BlobCopies.state IN ('uploaded', 'verified')
            )",
@@ -3480,7 +3607,7 @@ fn release_versions_with(conn: &Connection, file_id: i64, dest_id: i64) -> Resul
     // Many names can have the content over the same versions: each stretch of
     // versions once.
     let versions = conn
-        .prepare_cached("SELECT first_version, last_version FROM FileNames WHERE file_id = ?1")?
+        .prepare_cached("SELECT first_version, last_version FROM Entries WHERE file_id = ?1")?
         .query_map(params![file_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<BTreeSet<(i64, Option<i64>)>>>()?;
     // Both ends are bounds of one search in what the destination holds.
@@ -3499,8 +3626,8 @@ fn release_versions_with(conn: &Connection, file_id: i64, dest_id: i64) -> Resul
 }
 
 /// How `view` tells the names of `version` among all the names on record, as
-/// a condition on `FileNames`: the names that no version has ended, which the
-/// partial index `idx_filenames_one_active` holds, when it is the latest
+/// a condition on `Entries`: the names that no version has ended, which the
+/// partial index `idx_entries_one_active` holds, when it is the latest
 /// completed version (a version's names are recorded in the transaction that
 /// completes it, so these are its names), else the names whose versions span
 /// it, bound as `?1`.
@@ -3529,13 +3656,13 @@ enum NamesOf {
 }
 
 impl NamesOf {
-    /// The condition on `FileNames`; [`NamesOf::At`] binds its version as `?1`.
+    /// The condition on `Entries`; [`NamesOf::At`] binds its version as `?1`.
     const fn condition(self) -> &'static str {
         match self {
-            Self::Latest => "FileNames.last_version IS NULL",
+            Self::Latest => "Entries.last_version IS NULL",
             Self::At(_) => {
-                "FileNames.first_version <= ?1
-                 AND (FileNames.last_version IS NULL OR FileNames.last_version >= ?1)"
+                "Entries.first_version <= ?1
+                 AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)"
             }
         }
     }
@@ -3546,8 +3673,8 @@ impl NamesOf {
     /// history for a directory, which reads all of it.
     const fn table(self) -> &'static str {
         match self {
-            Self::Latest => "FileNames INDEXED BY idx_filenames_one_active",
-            Self::At(_) => "FileNames",
+            Self::Latest => "Entries INDEXED BY idx_entries_one_active",
+            Self::At(_) => "Entries",
         }
     }
 
@@ -3567,16 +3694,16 @@ impl NamesOf {
 /// (measured with `listing_a_long_history`).
 fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT Paths.path, FileNames.name, Files.hash
-         FROM FileNames
-         JOIN Paths ON Paths.path_id = FileNames.path_id
-         JOIN Files ON Files.file_id = FileNames.file_id
-         WHERE FileNames.first_version <= ?1
+        "SELECT Paths.path, Entries.name, Files.hash
+         FROM Entries
+         JOIN Paths ON Paths.path_id = Entries.path_id
+         JOIN Files ON Files.file_id = Entries.file_id
+         WHERE Entries.first_version <= ?1
            AND (
-               FileNames.last_version IS NULL
-               OR FileNames.last_version >= ?1
+               Entries.last_version IS NULL
+               OR Entries.last_version >= ?1
            )
-         ORDER BY Paths.path, FileNames.name",
+         ORDER BY Paths.path, Entries.name",
     )?;
 
     let mut entries = stmt
@@ -3612,12 +3739,12 @@ fn view_sql(names: NamesOf, scoped: bool) -> String {
         ""
     };
     format!(
-        "SELECT FileNames.name_id, Paths.path, FileNames.name
+        "SELECT Entries.entry_id, Paths.path, Entries.name
          FROM {}
-         JOIN Paths ON Paths.path_id = FileNames.path_id
+         JOIN Paths ON Paths.path_id = Entries.path_id
          WHERE {}
            {scope_sql}
-         ORDER BY Paths.path, FileNames.name",
+         ORDER BY Paths.path, Entries.name",
         names.table(),
         names.condition()
     )
@@ -3705,24 +3832,79 @@ fn upsert_scanned_file(
         params![path_id, file_name],
     )?;
 
-    let active_file_id = get_active_file_id(conn, path_id, file_name)?;
+    let attributes = scanned_file.observed.attributes;
+    let active: Option<(i64, i64, Attributes, bool)> = conn
+        .prepare_cached(
+            "SELECT entry_id, file_id, mode, uid, gid, mtime_ns, torn
+             FROM Entries
+             WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
+        )?
+        .query_row(params![path_id, file_name], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                Attributes {
+                    mode: row.get(2)?,
+                    uid: row.get(3)?,
+                    gid: row.get(4)?,
+                    mtime_ns: row.get(5)?,
+                },
+                row.get(6)?,
+            ))
+        })
+        .optional()?;
 
-    match active_file_id {
-        Some(active_file_id) if active_file_id == file_id => {}
-        Some(_) => {
-            conn.execute(
-                "UPDATE FileNames
-                 SET last_version = ?1 - 1
-                 WHERE path_id = ?2
-                   AND name = ?3
-                   AND last_version IS NULL",
-                params![version, path_id, file_name],
-            )?;
-
-            insert_file_name(conn, path_id, file_name, file_id, version)?;
+    // The entry goes on while the file has the same content and the same
+    // attributes; anything a restore applies that changed starts a new one.
+    let entry_id = match active {
+        Some((entry_id, active_file, active_attributes, torn))
+            if active_file == file_id
+                && active_attributes == attributes
+                && torn == scanned_file.torn =>
+        {
+            entry_id
         }
-        None => insert_file_name(conn, path_id, file_name, file_id, version)?,
-    }
+        Some((entry_id, ..)) => {
+            conn.execute(
+                "UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2",
+                params![version, entry_id],
+            )?;
+            conn.execute(
+                "DELETE FROM StatCache WHERE entry_id = ?1",
+                params![entry_id],
+            )?;
+            insert_entry(conn, path_id, file_name, file_id, version, scanned_file)?
+        }
+        None => insert_entry(conn, path_id, file_name, file_id, version, scanned_file)?,
+    };
+    observe(conn, entry_id, scanned_file)
+}
+
+/// Keep what the scan saw of the file of `entry_id` for the next scan to
+/// compare; the row is written only when it changes.
+fn observe(conn: &Connection, entry_id: i64, scanned_file: &ScannedFile) -> Result<()> {
+    let seen = scanned_file.observed.signature;
+    conn.prepare_cached(
+        "INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (entry_id) DO UPDATE SET
+             size = excluded.size, mtime_ns = excluded.mtime_ns,
+             ctime_ns = excluded.ctime_ns, ino = excluded.ino, dev = excluded.dev,
+             nlink = excluded.nlink, racy = excluded.racy
+         WHERE (size, mtime_ns, ctime_ns, ino, dev, nlink, racy)
+               IS NOT (excluded.size, excluded.mtime_ns, excluded.ctime_ns, excluded.ino,
+                       excluded.dev, excluded.nlink, excluded.racy)",
+    )?
+    .execute(params![
+        entry_id,
+        to_stored(seen.size),
+        seen.mtime_ns,
+        seen.ctime_ns,
+        to_stored(seen.ino),
+        to_stored(seen.dev),
+        to_stored(seen.nlink),
+        scanned_file.racy || scanned_file.torn,
+    ])?;
 
     Ok(())
 }
@@ -3789,47 +3971,61 @@ fn encrypted_file_key(public_key: PublicKey, hash: &ContentId) -> Result<(Vec<u8
     encrypt(&file_key, &public_key, &content_key_aad(&hash.to_hex()))
 }
 
-fn get_active_file_id(conn: &Connection, path_id: i64, file_name: &[u8]) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT file_id
-         FROM FileNames
-         WHERE path_id = ?1
-           AND name = ?2
-           AND last_version IS NULL",
-    )?;
-
-    let mut rows = stmt.query(params![path_id, file_name])?;
-
-    rows.next()?.map_or(Ok(None), |row| Ok(Some(row.get(0)?)))
-}
-
-fn insert_file_name(
+fn insert_entry(
     conn: &Connection,
     path_id: i64,
     file_name: &[u8],
     file_id: i64,
     version: i64,
-) -> Result<()> {
-    conn.execute(
-        "INSERT INTO FileNames (path_id, name, file_id, first_version)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![path_id, file_name, file_id, version],
-    )?;
+    scanned_file: &ScannedFile,
+) -> Result<i64> {
+    let attributes = scanned_file.observed.attributes;
+    conn.prepare_cached(
+        "INSERT INTO Entries
+             (path_id, name, file_id, first_version, mode, uid, gid, mtime_ns, torn)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        path_id,
+        file_name,
+        file_id,
+        version,
+        attributes.mode,
+        attributes.uid,
+        attributes.gid,
+        attributes.mtime_ns,
+        scanned_file.torn,
+    ])?;
 
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 fn close_deleted_files(conn: &Connection, version: i64) -> Result<()> {
     conn.execute(
-        "UPDATE FileNames
+        "DELETE FROM StatCache
+         WHERE entry_id IN (
+             SELECT entry_id FROM Entries
+             WHERE last_version IS NULL
+               AND first_version < ?1
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM seen_files
+                   WHERE seen_files.path_id = Entries.path_id
+                     AND seen_files.name = Entries.name
+               )
+         )",
+        params![version],
+    )?;
+    conn.execute(
+        "UPDATE Entries
          SET last_version = ?1 - 1
          WHERE last_version IS NULL
            AND first_version < ?1
            AND NOT EXISTS (
                SELECT 1
                FROM seen_files
-               WHERE seen_files.path_id = FileNames.path_id
-                 AND seen_files.name = FileNames.name
+               WHERE seen_files.path_id = Entries.path_id
+                 AND seen_files.name = Entries.name
            )",
         params![version],
     )?;
@@ -3914,10 +4110,7 @@ mod tests {
         }
         let scanned: Vec<ScannedFile> = files
             .iter()
-            .map(|(path, label)| ScannedFile {
-                path: raw(path),
-                hash: id(label),
-            })
+            .map(|(path, label)| ScannedFile::of(raw(path), id(label)))
             .collect();
         catalog.record_scan(
             &ScanRecord {
@@ -3925,6 +4118,7 @@ mod tests {
                 version,
                 scanned_files: &scanned,
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,
@@ -4442,8 +4636,9 @@ mod tests {
                 let first = 1 + pick(8)?;
                 let last = (pick(3)? != 0).then_some(first + pick(4)?);
                 conn.execute(
-                    "INSERT INTO FileNames (path_id, name, file_id, first_version, last_version)
-                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    "INSERT INTO Entries (path_id, name, file_id, first_version, last_version,
+                                          mode, uid, gid, mtime_ns, torn)
+                     VALUES (1, ?1, ?2, ?3, ?4, 0, 0, 0, 0, 0)",
                     params![format!("{file}.{name}").into_bytes(), file, first, last],
                 )?;
             }
@@ -4477,16 +4672,16 @@ mod tests {
             WHERE Versions.completed_at IS NOT NULL
               AND NOT EXISTS (
                   SELECT 1
-                  FROM FileNames
-                  WHERE FileNames.first_version <= Versions.version_id
+                  FROM Entries
+                  WHERE Entries.first_version <= Versions.version_id
                     AND (
-                        FileNames.last_version IS NULL
-                        OR FileNames.last_version >= Versions.version_id
+                        Entries.last_version IS NULL
+                        OR Entries.last_version >= Versions.version_id
                     )
                     AND NOT EXISTS (
                         SELECT 1
                         FROM BlobCopies
-                        WHERE BlobCopies.file_id = FileNames.file_id
+                        WHERE BlobCopies.file_id = Entries.file_id
                           AND BlobCopies.dest_id = Destinations.dest_id
                           AND BlobCopies.state IN ('uploaded', 'verified')
                     )
@@ -4558,12 +4753,12 @@ mod tests {
             WHERE dest_id <> ?2
                OR NOT EXISTS (
                    SELECT 1
-                   FROM FileNames
-                   WHERE FileNames.file_id = ?1
-                     AND FileNames.first_version <= HeldVersions.version_id
+                   FROM Entries
+                   WHERE Entries.file_id = ?1
+                     AND Entries.first_version <= HeldVersions.version_id
                      AND (
-                         FileNames.last_version IS NULL
-                         OR FileNames.last_version >= HeldVersions.version_id
+                         Entries.last_version IS NULL
+                         OR Entries.last_version >= HeldVersions.version_id
                      )
                )
             ORDER BY 1, 2";
@@ -5296,6 +5491,24 @@ mod tests {
         let missing = dir.path().join("missing");
         assert!(SqliteCatalog::fold_into_file(&missing).is_err());
         assert!(!missing.exists());
+
+        // A catalog in another format is not folded: not a byte of it, nor
+        // of its log, changes.
+        let other = dir.path().join("other");
+        let catalog = SqliteCatalog::initialize(&other)?;
+        catalog.save_definition(&PublicKey::from([7; 32]), &[], &[], &[], &Idents::new())?;
+        let raw = Connection::open(&other)?;
+        raw.pragma_update(None, "wal_autocheckpoint", 0)?;
+        raw.pragma_update(None, "user_version", CATALOG_FORMAT - 1)?;
+        drop(catalog);
+        let log = dir.path().join("other-wal");
+        let before = (std::fs::read(&other)?, std::fs::read(&log)?);
+        let Err(err) = SqliteCatalog::fold_into_file(&other) else {
+            return Err(anyhow!("a catalog in another format was folded"));
+        };
+        assert!(err.to_string().contains("is not supported"), "{err:#}");
+        assert_eq!((std::fs::read(&other)?, std::fs::read(&log)?), before);
+        drop(raw);
         Ok(())
     }
 
@@ -5633,16 +5846,14 @@ mod tests {
         let v = scan(&catalog, &[(b"/b/old", "h1")])?;
         assert!(v > stopped);
         let record = |version: i64| {
-            let scanned = [ScannedFile {
-                path: raw(b"/b/new"),
-                hash: id("h2"),
-            }];
+            let scanned = [ScannedFile::of(raw(b"/b/new"), id("h2"))];
             catalog.record_scan(
                 &ScanRecord {
                     public_key: public_key(),
                     version,
                     scanned_files: &scanned,
                     close_missing_files: true,
+                    read_again: &[],
                     admitted: None,
                 },
                 None,
@@ -5679,7 +5890,7 @@ mod tests {
         catalog
             .pool
             .get()?
-            .execute_batch("DROP INDEX idx_filenames_one_active")?;
+            .execute_batch("DROP INDEX idx_entries_one_active")?;
         assert_eq!(catalog.view_entries(older, None)?.len(), 1);
         let refused = catalog.view_entries(latest, None);
         assert!(
@@ -5713,7 +5924,7 @@ mod tests {
             view_sql(NamesOf::Latest, true),
         ] {
             let plan = plan(&sql)?;
-            assert!(plan.contains("idx_filenames_one_active"), "{plan}");
+            assert!(plan.contains("idx_entries_one_active"), "{plan}");
         }
         Ok(())
     }
@@ -5744,11 +5955,12 @@ mod tests {
                  VALUES (?1, ?2, x'00', x'00')",
             )?;
             let mut name = tx.prepare(
-                "INSERT INTO FileNames (path_id, name, file_id, first_version)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO Entries (path_id, name, file_id, first_version,
+                                      mode, uid, gid, mtime_ns, torn)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 0)",
             )?;
             let mut end = tx.prepare(
-                "UPDATE FileNames SET last_version = ?3
+                "UPDATE Entries SET last_version = ?3
                  WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
             )?;
             for directory in 0..1000_i64 {
@@ -5780,7 +5992,7 @@ mod tests {
             }
         }
         tx.commit()?;
-        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM FileNames", [], |row| row.get(0))?;
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM Entries", [], |row| row.get(0))?;
 
         // Each listing takes its connection when it runs and gives it back,
         // as `view` does: with a pool of one, nothing waits for another.
@@ -5894,7 +6106,7 @@ mod tests {
         let conn = Connection::open(catalog.db_path())?;
         let not_blobs: i64 = conn.query_row(
             "SELECT (SELECT COUNT(*) FROM Paths WHERE typeof(path) <> 'blob')
-                  + (SELECT COUNT(*) FROM FileNames WHERE typeof(name) <> 'blob')",
+                  + (SELECT COUNT(*) FROM Entries WHERE typeof(name) <> 'blob')",
             [],
             |row| row.get(0),
         )?;
@@ -5926,7 +6138,7 @@ mod tests {
             expected(&[(fe, "h1"), (kept, "h3")])
         );
         // fe: h1, h4, h1 again; ff: one closed interval; kept: one open interval.
-        assert_eq!(catalog.count_rows("FileNames")?, 5);
+        assert_eq!(catalog.count_rows("Entries")?, 5);
         assert_eq!(catalog.count_active_file_names()?, 2);
         assert_eq!(catalog.count_unique_hashes()?, 4);
 
@@ -6013,9 +6225,10 @@ mod tests {
         for statement in [
             "INSERT INTO Paths (path) VALUES ('/text')",
             "UPDATE Paths SET path = '/text'",
-            "INSERT INTO FileNames (path_id, name, file_id, first_version)
-             VALUES (1, 'text', 1, 9)",
-            "UPDATE FileNames SET name = 'text'",
+            "INSERT INTO Entries (path_id, name, file_id, first_version,
+                                  mode, uid, gid, mtime_ns, torn)
+             VALUES (1, 'text', 1, 9, 0, 0, 0, 0, 0)",
+            "UPDATE Entries SET name = 'text'",
             "INSERT INTO config_directories (path) VALUES ('/text')",
             "INSERT INTO config_files (path) VALUES ('/text')",
             "CREATE TEMP TABLE seen_files (path_id INTEGER NOT NULL, name BLOB NOT NULL) STRICT;
@@ -6032,6 +6245,150 @@ mod tests {
                 "{statement}: {error}"
             );
         }
+
+        Ok(())
+    }
+
+    /// An entry goes on while its file keeps its content and its attributes;
+    /// a change of either starts a new one, which the stat cache follows. The
+    /// cache is written only when what was seen changed, and gives a content
+    /// only for a file seen as it is now, not racy, not torn.
+    #[test]
+    fn entries_and_the_stat_cache_follow_what_is_seen() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let seen = |mode: u32, size: u64, racy: bool, torn: bool| -> ScannedFile {
+            let mut file = ScannedFile::of(raw(b"/b/a"), id("h"));
+            file.observed.attributes.mode = mode;
+            file.observed.signature = Signature {
+                size,
+                mtime_ns: 10,
+                ctime_ns: 20,
+                ino: u64::MAX,
+                dev: 7,
+                nlink: 1,
+            };
+            file.racy = racy;
+            file.torn = torn;
+            file
+        };
+        let record = |file: ScannedFile| -> Result<i64> {
+            let version = catalog.create_version()?;
+            catalog.record_scan(
+                &ScanRecord {
+                    public_key: public_key(),
+                    version,
+                    scanned_files: &[file],
+                    close_missing_files: true,
+                    read_again: &[],
+                    admitted: None,
+                },
+                None,
+            )?;
+            Ok(version)
+        };
+        let signature = |size| Signature {
+            size,
+            mtime_ns: 10,
+            ctime_ns: 20,
+            ino: u64::MAX,
+            dev: 8,
+            nlink: 2,
+        };
+        let path = raw(b"/b/a");
+
+        record(seen(0o644, 5, false, false))?;
+        assert_eq!(catalog.count_rows("Entries")?, 1);
+        // Seen again as it was: another device and link count are the same file.
+        assert_eq!(
+            catalog.unchanged_content(&path, &signature(5))?,
+            Some(id("h"))
+        );
+        assert_eq!(catalog.unchanged_content(&path, &signature(6))?, None);
+        assert_eq!(
+            catalog.unchanged_content(&raw(b"/b/other"), &signature(5))?,
+            None
+        );
+
+        // The same file seen again changes no row of the cache.
+        let cached = |catalog: &SqliteCatalog| -> Result<Vec<(i64, i64)>> {
+            Ok(catalog
+                .pool
+                .get()?
+                .prepare("SELECT entry_id, size FROM StatCache")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let before = cached(&catalog)?;
+        record(seen(0o644, 5, false, false))?;
+        assert_eq!(cached(&catalog)?, before);
+
+        // Another mode is a new entry, with its own cache row.
+        record(seen(0o600, 5, false, false))?;
+        assert_eq!(catalog.count_rows("Entries")?, 2);
+        let rows = cached(&catalog)?;
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows, before);
+
+        // Racy or torn: the file is read again, whatever it looks like.
+        record(seen(0o600, 5, true, false))?;
+        assert_eq!(catalog.unchanged_content(&path, &signature(5))?, None);
+        record(seen(0o600, 5, false, true))?;
+        assert_eq!(catalog.unchanged_content(&path, &signature(5))?, None);
+        record(seen(0o600, 5, false, false))?;
+        assert_eq!(
+            catalog.unchanged_content(&path, &signature(5))?,
+            Some(id("h"))
+        );
+
+        Ok(())
+    }
+
+    /// A file left out of a version is read by the next scan whatever it
+    /// finds; one that is gone takes its cache row with its entry.
+    #[test]
+    fn the_stat_cache_forgets_what_a_version_does_not_vouch_for() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let path = raw(b"/b/a");
+        let signature = Signature {
+            size: 5,
+            mtime_ns: 10,
+            ctime_ns: 20,
+            ino: 3,
+            dev: 1,
+            nlink: 1,
+        };
+        let mut file = ScannedFile::of(path.clone(), id("h"));
+        file.observed.signature = signature;
+        file.racy = false;
+        let record = |files: &[ScannedFile], close: bool, read_again: &[PathBuf]| {
+            let version = catalog.create_version()?;
+            catalog.record_scan(
+                &ScanRecord {
+                    public_key: public_key(),
+                    version,
+                    scanned_files: files,
+                    close_missing_files: close,
+                    read_again,
+                    admitted: None,
+                },
+                None,
+            )
+        };
+        let cached = || -> Result<i64> { catalog.count_rows("StatCache") };
+
+        record(std::slice::from_ref(&file), true, &[])?;
+        assert_eq!(catalog.unchanged_content(&path, &signature)?, Some(id("h")));
+
+        // Left out of a version: its cache says to read it.
+        record(&[], false, std::slice::from_ref(&path))?;
+        assert_eq!(catalog.unchanged_content(&path, &signature)?, None);
+
+        // Gone: its entry ends, and its cache row with it.
+        record(std::slice::from_ref(&file), true, &[])?;
+        assert_eq!(cached()?, 1);
+        record(&[], true, &[])?;
+        assert_eq!(cached()?, 0);
+        assert_eq!(catalog.unchanged_content(&path, &signature)?, None);
 
         Ok(())
     }

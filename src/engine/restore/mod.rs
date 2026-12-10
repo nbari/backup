@@ -1001,6 +1001,7 @@ mod tests {
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
+                rehash: false,
                 temp_dir: None,
                 progress: None,
                 naming_key: self.naming_key.clone(),
@@ -1334,10 +1335,8 @@ mod tests {
         let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
         let public_key = PublicKey::from(&StaticSecret::from([7u8; 32]));
         catalog.save_public_key(&public_key)?;
-        let scanned = |path: &str, hash: &str| ScannedFile {
-            path: PathBuf::from(path),
-            hash: ContentId::named(hash),
-        };
+        let scanned =
+            |path: &str, hash: &str| ScannedFile::of(PathBuf::from(path), ContentId::named(hash));
         let first = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
@@ -1345,6 +1344,7 @@ mod tests {
                 version: first,
                 scanned_files: &[scanned("/src/x", "h1"), scanned("/src/y", "h2")],
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,
@@ -1358,6 +1358,7 @@ mod tests {
                 version: second,
                 scanned_files: &[scanned("/src/x/child", "h3")],
                 close_missing_files: false,
+                read_again: &[],
                 admitted: None,
             },
             None,

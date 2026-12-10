@@ -57,6 +57,8 @@ pub enum Action {
         gitignore: bool,
         no_ignore: bool,
         dry_run: bool,
+        /// Read every file, also one that is as the last scan saw it.
+        rehash: bool,
         /// Where a blob that is too long for memory is kept while it is
         /// stored: the configuration directory when there is none.
         temp_dir: Option<PathBuf>,

@@ -1041,6 +1041,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,

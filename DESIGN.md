@@ -112,7 +112,7 @@ Three choices define it:
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 15; 0.4.0 wrote 12,
+  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 16; 0.4.0 wrote 12,
   and 0.4.1 12, or 13 once an S3 destination was enrolled). A database is opened
   only if it carries both, and it is looked at through a read-only connection
   before anything is written, so a refused database is left exactly as it

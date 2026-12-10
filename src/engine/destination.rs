@@ -950,10 +950,8 @@ mod tests {
         assert!(copied.success());
         rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute_batch(&format!(
             "UPDATE Destinations SET kind = 's3', target = 's3://bad/bucket?CANARY'
-             WHERE target = '{}';
-             PRAGMA user_version = {};",
+             WHERE target = '{}';",
             one.to_string_lossy(),
-            crate::db::sqlite::CATALOG_FORMAT
         ))?;
         let Err(err) = fx.edit(&[&copy], None) else {
             return Err(anyhow!("a copy of a destination was added"));

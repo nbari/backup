@@ -77,7 +77,15 @@ reverted content, deduplication, and ignore-rule behavior.
 SQLite metadata correctness is the priority. The project scans files, hashes
 content, tracks versions, stores each content as an encrypted blob at the
 filesystem destinations, verifies and repairs those copies, and restores the
-files of a version. File attributes, chunking and pruning are not there yet.
+files of a version. A version's `Entries` record each file's content with its
+mode, owner and mtime; `StatCache` keeps the latest observation of each, and
+a file whose signature (`utils::stat::Signature`: size, mtime, ctime, inode)
+matches one that was not racy and not torn is not read
+(`SqliteCatalog::unchanged_content`); the observation is the `fstat` of the
+open descriptor from before the read, and it is written in the transaction
+that records the version (`record_scan`), as is `read_again`, which makes the
+next run read a file the run left out. Restoring attributes, directories,
+links, chunking and pruning are not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a

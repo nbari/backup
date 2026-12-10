@@ -1875,6 +1875,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: naming_key.clone(),
@@ -2470,6 +2471,7 @@ mod tests {
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),
@@ -2955,6 +2957,7 @@ mod tests {
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: true,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),
@@ -3619,6 +3622,7 @@ mod tests {
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),
@@ -4276,14 +4280,11 @@ mod tests {
             .into_iter()
             .find(|destination| destination.kind == crate::storage::DestinationKind::S3)
             .ok_or_else(|| anyhow!("no bucket"))?;
-        // Enrolled, as a catalog of the format with S3 has it, at a host
-        // s3m's config does not give.
-        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute_batch(&format!(
-            "UPDATE Destinations SET ident = randomblob(16) WHERE dest_id = {};
-             PRAGMA user_version = {};",
-            bucket.id,
-            crate::db::sqlite::CATALOG_FORMAT
-        ))?;
+        // Enrolled, at a host s3m's config does not give.
+        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute(
+            "UPDATE Destinations SET ident = randomblob(16) WHERE dest_id = ?1",
+            [bucket.id],
+        )?;
         catalog.record_copy_states(&[(id, bucket.id, CopyState::Uploaded)])?;
         fx.store(0)?.remove(&id).await?;
         let key = catalog.wrapped_content_key(&id)?;
@@ -4463,6 +4464,7 @@ mod tests {
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),
@@ -4582,6 +4584,7 @@ mod tests {
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: fx.naming_key.clone(),

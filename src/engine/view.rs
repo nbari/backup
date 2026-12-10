@@ -2,7 +2,7 @@
 //!
 //! Surfaces the versioned metadata (`SqliteCatalog::view_entries`) as a
 //! directory tree so a user can browse what a backup contains before restoring.
-//! Files carry their stable id (`FileNames.name_id`) for addressing; directories
+//! Files carry their stable id (`Entries.entry_id`) for addressing; directories
 //! are navigated by path. Tree construction is pure and unit-tested here; the
 //! CLI action only prints.
 
@@ -33,7 +33,7 @@ pub struct Snapshot {
 /// How a `view` target addresses the snapshot.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ViewTarget {
-    /// A file id (`FileNames.name_id`).
+    /// A file id (`Entries.entry_id`).
     Id(i64),
     /// A directory path to drill into.
     Path(PathBuf),
@@ -47,7 +47,7 @@ pub enum ViewTarget {
 pub struct TreeNode {
     children: BTreeMap<OsString, TreeNode>,
     is_file: bool,
-    /// File id (`name_id`) for leaf files; `None` for directories.
+    /// File id (`entry_id`) for leaf files; `None` for directories.
     id: Option<i64>,
     /// Number of file leaves contained anywhere beneath this node.
     file_count: usize,
@@ -662,10 +662,10 @@ mod tests {
     }
 
     fn scanned(path: &str, hash: &str) -> ScannedFile {
-        ScannedFile {
-            path: PathBuf::from(path),
-            hash: crate::utils::hash::ContentId::named(hash),
-        }
+        ScannedFile::of(
+            PathBuf::from(path),
+            crate::utils::hash::ContentId::named(hash),
+        )
     }
 
     #[test]
@@ -685,6 +685,7 @@ mod tests {
                     scanned("/srv/b/z.txt", "h3"),
                 ],
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,
@@ -715,6 +716,7 @@ mod tests {
                 version,
                 scanned_files: &[scanned("/srv/a/x.txt", "h1")],
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,
@@ -744,6 +746,7 @@ mod tests {
                 version: v1,
                 scanned_files: &[scanned("/srv/a/x.txt", "h1")],
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,
@@ -763,6 +766,7 @@ mod tests {
                 version: v2,
                 scanned_files: &[],
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,
@@ -792,6 +796,7 @@ mod tests {
                 version: v1,
                 scanned_files: &[scanned("/srv/a/x.txt", "h1")],
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,

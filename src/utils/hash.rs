@@ -1,3 +1,4 @@
+use crate::utils::stat::Observed;
 use anyhow::{Result, anyhow};
 use std::{
     fmt,
@@ -5,6 +6,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    time::SystemTime,
 };
 use zeroize::Zeroizing;
 
@@ -72,8 +74,52 @@ impl fmt::Display for ContentId {
 /// # Errors
 /// Returns an error if the file cannot be opened or read.
 pub fn blake3_keyed(file_path: &Path, key: &[u8; 32]) -> Result<ContentId> {
-    let hash = hash_file(file_path, &mut blake3::Hasher::new_keyed(key))?;
-    Ok(ContentId(*hash.as_bytes()))
+    Ok(hash_observed(file_path, key)?.id)
+}
+
+/// A file read for its content id, and what it was when it was read.
+#[derive(Clone, Copy, Debug)]
+pub struct Hashed {
+    /// The keyed id of the bytes read.
+    pub id: ContentId,
+    /// The file as its open descriptor said before it was read.
+    pub observed: Observed,
+    /// Whether it may change again without its signature showing it (see
+    /// [`Observed::is_racy`]).
+    pub racy: bool,
+    /// Whether it changed while it was read: its size or times moved, or what
+    /// was read is not the size it had. What was read is no snapshot of it.
+    pub torn: bool,
+}
+
+/// Read the regular file at `file_path` for its keyed content id, with the
+/// signature of its open descriptor from before the read, the one a later scan
+/// is to compare. The file is opened as [`open_plain`] opens it.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened or read, or what is there is
+/// not a regular file.
+pub fn hash_observed(file_path: &Path, key: &[u8; 32]) -> Result<Hashed> {
+    let Some(mut file) = open_plain(file_path)? else {
+        return Err(anyhow!("not a regular file any more"));
+    };
+    let clock = SystemTime::now();
+    let before = Observed::of(&file.metadata()?);
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    let read = hash_from(&mut file, &mut hasher)?;
+    let after = Observed::of(&file.metadata()?).signature;
+    let seen = before.signature;
+    let torn = read != seen.size
+        || after.size != seen.size
+        || after.mtime_ns != seen.mtime_ns
+        || after.ctime_ns != seen.ctime_ns;
+
+    Ok(Hashed {
+        id: ContentId(*hasher.finalize().as_bytes()),
+        observed: before,
+        racy: before.is_racy(clock),
+        torn,
+    })
 }
 
 /// Keyed BLAKE3 content identifier of an in-memory buffer (same keying as
@@ -154,9 +200,20 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<blake3::Ha
     let Some(mut file) = open_plain(file_path)? else {
         return Err(anyhow!("not a regular file any more"));
     };
+    hash_from(&mut file, hasher)?;
+    Ok(hasher.finalize())
+}
+
+/// Feed what `file` has left to `hasher`; the number of bytes read.
+fn hash_from(file: &mut File, hasher: &mut blake3::Hasher) -> Result<u64> {
     let mut buf = Zeroizing::new(vec![0_u8; 65_536]);
+    let mut read = 0_u64;
     loop {
-        let size = file.read(&mut buf)?;
+        let size = match file.read(&mut buf) {
+            Ok(size) => size,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
         if size == 0 {
             break;
         }
@@ -164,8 +221,9 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<blake3::Ha
             .get(..size)
             .ok_or_else(|| anyhow::anyhow!("Invalid read buffer size"))?;
         hasher.update(chunk);
+        read = read.saturating_add(length(chunk));
     }
-    Ok(hasher.finalize())
+    Ok(read)
 }
 
 /// Open the regular file at `path` to read it: `None` when what is there is

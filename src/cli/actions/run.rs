@@ -6,7 +6,7 @@ use crate::{
     engine::{
         run::{
             DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback, RunBackupRequest,
-            RunProgress, run, scan_worker_count,
+            RunBackupResult, RunProgress, run, scan_worker_count,
         },
         wkey::{self, Keys},
     },
@@ -130,7 +130,7 @@ impl RunProgressRenderer {
         })
     }
 
-    fn finish(&self, scanned_files: usize, skipped_entries: usize, skipped_files_log: &Path) {
+    fn finish(&self, result: &RunBackupResult) {
         self.spinner.finish_and_clear();
         for worker in &*self.workers {
             worker.finish_and_clear();
@@ -140,11 +140,15 @@ impl RunProgressRenderer {
             tracing::debug!("Failed to clear progress output: {err}");
         }
 
-        println!("Scanned {scanned_files} files.");
-        if skipped_entries > 0 {
+        println!(
+            "Scanned {} files ({} read, the others unchanged).",
+            result.scanned_files, result.read_files
+        );
+        if result.skipped_entries > 0 {
             println!(
-                "Skipped {skipped_entries} entries. See log: {}",
-                skipped_files_log.display()
+                "Skipped {} entries. See log: {}",
+                result.skipped_entries,
+                result.skipped_files_log.display()
             );
         }
     }
@@ -268,6 +272,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         gitignore,
         no_ignore,
         dry_run,
+        rehash,
         temp_dir,
         wait,
     } = action
@@ -298,6 +303,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             config_dir: globals.home,
             ignore_rules,
             dry_run,
+            rehash,
             temp_dir,
             progress: progress_callback,
             naming_key: keys.naming_key,
@@ -307,11 +313,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         .await?;
 
         if let Some(progress) = progress {
-            progress.finish(
-                result.scanned_files,
-                result.skipped_entries,
-                &result.skipped_files_log,
-            );
+            progress.finish(&result);
         } else if !globals.quiet && result.skipped_entries > 0 {
             println!(
                 "Skipped {} entries. See log: {}",
@@ -461,6 +463,7 @@ mod tests {
             gitignore: false,
             no_ignore: false,
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             wait,
         }

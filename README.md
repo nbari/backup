@@ -20,7 +20,9 @@ Implemented:
 - scan the filesystem
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
 - a random key for each file content, wrapped (sealed) to the backup public key
-- detect new, changed, unchanged, and deleted files
+- detect new, changed, unchanged, and deleted files; a file whose size, times
+  and inode are as the last run saw them is not read again (see `--rehash`)
+- record each file's mode, owner and modification time with its content
 - store version history in SQLite
 - keep enough metadata to query historical snapshots
 - compress (zstd) + encrypt (ChaCha20-Poly1305) each new file's content and write
@@ -41,8 +43,9 @@ Implemented:
 
 Not implemented yet:
 
-- file attributes: modes, owners, times, links, empty directories and special
-  files are neither recorded nor restored (a restore gives the content)
+- restoring file attributes: modes, owners and times are recorded but not
+  restored yet; links, empty directories and special files are neither
+  recorded nor restored (a restore gives the content)
 - chunking / pack files (a file's content is one blob: a large file that
   changes is stored again in full)
 - pruning: content that no version needs any more stays stored
@@ -99,6 +102,21 @@ backup run mybackup
 destination, keyed by its content id (so identical content is stored once). With
 no destination set it records metadata only. Current limit: one blob per
 file content.
+
+A file is read only when it may have changed. The catalog keeps, for each file
+of the latest version, its size, modification and change times and inode as
+the last run saw them; a file that has them all as they were is taken with the
+content on record, and is not read. A file seen less than two seconds after it
+last changed (or dated later than the clock) is read again by the next run,
+since another change in the same tick of its filesystem's clock may not show.
+The change time moves with any write, also one that puts the modification
+time back, so a file has to be read when either time moved. Where those times
+cannot be trusted (a network filesystem whose server has a clock of its own, a
+file changed through a mapping that does not move them), read every file:
+
+```bash
+backup run mybackup --rehash
+```
 
 A file is sealed as it is read, 64 KiB at a time, so the memory a run takes
 does not grow with the size of the files. The sealed blob of a file is kept
@@ -685,7 +703,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens its own format (15)
+The catalog carries a format number. This version opens its own format (16)
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random

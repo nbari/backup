@@ -38,6 +38,19 @@ pub fn command() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("rehash")
+                .long("rehash")
+                .help("Read every file, also one whose size, times and inode are as the last run saw them")
+                .long_help(
+                    "Read every file for its content, also one whose size, modification and \
+                     change times and inode are as the last run saw them, which a run otherwise \
+                     takes as unchanged without reading it. Use it for a source whose times \
+                     cannot be trusted: a network filesystem with a clock of its own, or a \
+                     file changed through a mapping that does not move its times.",
+                )
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")
@@ -71,6 +84,7 @@ mod tests {
         assert_eq!(matches.get_one::<bool>("gitignore").copied(), Some(false));
         assert_eq!(matches.get_one::<bool>("no-ignore").copied(), Some(false));
         assert_eq!(matches.get_one::<bool>("dry-run").copied(), Some(false));
+        assert!(!matches.get_flag("rehash"));
         assert!(!matches.get_flag("wait"));
         assert_eq!(matches.get_one::<std::path::PathBuf>("temp-dir"), None);
         Ok(())

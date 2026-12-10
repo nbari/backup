@@ -487,6 +487,7 @@ mod tests {
             gitignore: false,
             no_ignore: false,
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             wait: false,
         };
@@ -544,6 +545,7 @@ mod tests {
                 gitignore: false,
                 no_ignore: false,
                 dry_run: false,
+                rehash: false,
                 temp_dir: None,
                 wait: false,
             };

@@ -14,7 +14,8 @@ use crate::{
     },
     utils::{
         format::escaped_path,
-        hash::{BlobDigest, ContentId, blake3_keyed, open_plain},
+        hash::{BlobDigest, ContentId, Hashed, hash_observed, open_plain},
+        stat::Observed,
         tag::CatalogKey,
     },
 };
@@ -100,6 +101,9 @@ pub struct RunBackupRequest {
     pub config_dir: PathBuf,
     pub ignore_rules: IgnoreRules,
     pub dry_run: bool,
+    /// Read every file for its content, also one that is as the last scan saw
+    /// it.
+    pub rehash: bool,
     /// Where a blob that is too long for memory is kept while it is stored:
     /// the configuration directory when there is none.
     pub temp_dir: Option<PathBuf>,
@@ -122,6 +126,9 @@ type LockShare = Arc<CatalogLock>;
 pub struct RunBackupResult {
     pub version: i64,
     pub scanned_files: usize,
+    /// How many of them were read for their content: the others were found
+    /// as the last scan saw them (see `--rehash`).
+    pub read_files: usize,
     pub skipped_entries: usize,
     pub skipped_files_log: PathBuf,
     /// Number of content blobs written this run; one that went to several
@@ -245,9 +252,9 @@ struct UploadOutcome {
     storable: Vec<ScannedFile>,
     /// Number of distinct contents written to at least one destination.
     stored_blobs: usize,
-    /// Number of scanned files left out because they changed or could not be
-    /// read when their content was to be stored.
-    skipped: usize,
+    /// The scanned files left out because they changed or could not be read
+    /// when their content was to be stored: the next run reads them.
+    read_again: Vec<PathBuf>,
 }
 
 /// What [`store_and_record`] did.
@@ -259,14 +266,14 @@ struct Recorded {
     destinations: Vec<DestinationReport>,
 }
 
-type ScanTask = tokio::task::JoinHandle<Result<Option<ScannedFile>>>;
+type ScanTask = tokio::task::JoinHandle<Result<Option<Scanned>>>;
 
 /// The tasks one phase of a run has started.
 type Tasks<T> = FuturesUnordered<tokio::task::JoinHandle<T>>;
 
 /// The hashing tasks of the scan: each returns the file it scanned, unless it
 /// was skipped.
-type ScanTasks = Tasks<Result<Option<ScannedFile>>>;
+type ScanTasks = Tasks<Result<Option<Scanned>>>;
 
 /// The tasks of the upload phase: each returns what became of one blob.
 type UploadTasks = Tasks<Result<Supplied>>;
@@ -299,6 +306,14 @@ struct QueuedScan {
 struct ScanResults {
     files: Vec<ScannedFile>,
     skipped_entries: usize,
+    /// How many of `files` were read for their content.
+    read_files: usize,
+}
+
+/// A file as the scan has it, and whether it was read for that.
+struct Scanned {
+    file: ScannedFile,
+    read: bool,
 }
 
 /// Run a backup metadata scan.
@@ -378,6 +393,8 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     let scanned = scan_sources(
         &mut scan_tasks,
         ScanCtx {
+            catalog: &catalog,
+            rehash: request.rehash,
             directories: &directories,
             files: &files,
             ignore_rules: request.ignore_rules,
@@ -434,6 +451,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     Ok(RunBackupResult {
         version: backup_version,
         scanned_files: scanned_file_count,
+        read_files: scan_results.read_files,
         skipped_entries,
         skipped_files_log,
         stored_blobs: recorded.stored_blobs,
@@ -444,6 +462,9 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
 
 /// Inputs to [`scan_sources`].
 struct ScanCtx<'a> {
+    /// What the last scan saw of each file, so as not to read it again.
+    catalog: &'a SqliteCatalog,
+    rehash: bool,
     directories: &'a [PathBuf],
     files: &'a [PathBuf],
     ignore_rules: IgnoreRules,
@@ -544,7 +565,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
             copies: Vec::new(),
             storable: files.to_vec(),
             stored_blobs: 0,
-            skipped: 0,
+            read_again: Vec::new(),
         }
     } else {
         let mut upload_tasks = Tasks::new();
@@ -558,7 +579,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         }
     };
     let stored_blobs = upload.stored_blobs;
-    let upload_skipped = upload.skipped;
+    let upload_skipped = upload.read_again.len();
 
     let progress = progress.cloned();
     if let Some(progress) = &progress {
@@ -575,6 +596,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
             version,
             scanned_files: upload.storable,
             close_missing_files: scan_skipped == 0 && upload_skipped == 0,
+            read_again: upload.read_again,
             admitted: admitted.clone(),
         },
     )
@@ -678,6 +700,7 @@ struct ScanRecordOwned {
     version: i64,
     scanned_files: Vec<ScannedFile>,
     close_missing_files: bool,
+    read_again: Vec<PathBuf>,
     admitted: Vec<i64>,
 }
 
@@ -705,6 +728,7 @@ async fn record_version(
                 version: record.version,
                 scanned_files: &record.scanned_files,
                 close_missing_files: record.close_missing_files,
+                read_again: &record.read_again,
                 admitted: Some(&record.admitted),
             },
             progress_callback.as_deref(),
@@ -1069,11 +1093,11 @@ async fn supply_destinations(
         .filter(|file| !skipped.contains(file.path.as_path()))
         .cloned()
         .collect();
-    let skipped = skipped.len();
+    let read_again: Vec<PathBuf> = skipped.into_iter().map(Path::to_path_buf).collect();
 
     // A run that skipped something keeps the files it did not read: their blobs
     // belong to the version as well.
-    if scan_skipped > 0 || skipped > 0 {
+    if scan_skipped > 0 || !read_again.is_empty() {
         let kept = plan_kept_uploads(catalog, &storable, targets, failures)?;
         supplied.extend(run_uploads(tasks, ctx, targets, failures, kept, None).await?);
     }
@@ -1093,7 +1117,7 @@ async fn supply_destinations(
         copies,
         storable,
         stored_blobs,
-        skipped,
+        read_again,
     })
 }
 
@@ -1433,6 +1457,8 @@ impl Supplier {
 
 /// Spawns one hashing task per file, bounded by the scan worker count.
 struct ScanSpawner {
+    catalog: SqliteCatalog,
+    rehash: bool,
     semaphore: Arc<Semaphore>,
     available_workers: WorkerPool,
     skipped_files_log: PathBuf,
@@ -1451,6 +1477,7 @@ impl ScanSpawner {
         let naming_key = self.naming_key.clone();
         let stop = self.stop.clone();
         let lock = self.lock.clone();
+        let cache = (!self.rehash).then(|| self.catalog.clone());
 
         tokio::spawn(async move {
             // It appends to the skipped-files log.
@@ -1461,7 +1488,15 @@ impl ScanSpawner {
             }
             // `worker` releases its id on drop (incl. on panic/error).
             let worker = acquire_worker_id(&available_workers)?;
-            process_file(file_path, log_file, progress, worker.id(), &naming_key).await
+            process_file(
+                file_path,
+                log_file,
+                progress,
+                worker.id(),
+                &naming_key,
+                cache,
+            )
+            .await
         })
     }
 }
@@ -1482,6 +1517,8 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     } = *ctx;
     let worker_count = scan_worker_count();
     let spawner = ScanSpawner {
+        catalog: ctx.catalog.clone(),
+        rehash: ctx.rehash,
         semaphore: Arc::new(Semaphore::new(worker_count)),
         available_workers: new_worker_pool(worker_count),
         skipped_files_log: skipped_files_log.to_path_buf(),
@@ -1985,11 +2022,13 @@ async fn collect_scan_results(
     let mut errors = Vec::new();
     let mut scanned_files = Vec::new();
     let mut skipped_entries = initial_skipped_entries;
+    let mut read_files = 0;
 
     while let Some(result) = tasks.next().await {
         match result? {
-            Ok(Some(scanned_file)) => {
-                scanned_files.push(scanned_file);
+            Ok(Some(scanned)) => {
+                read_files += usize::from(scanned.read);
+                scanned_files.push(scanned.file);
                 if let Some(progress) = progress {
                     progress(RunProgress::FileFinished);
                 }
@@ -2015,6 +2054,7 @@ async fn collect_scan_results(
     Ok(ScanResults {
         files: scanned_files,
         skipped_entries,
+        read_files,
     })
 }
 
@@ -2096,13 +2136,17 @@ fn walk_directory(
     })
 }
 
+/// Scan one file: its content id, and what it is. A file that is as the last
+/// scan saw it (by the catalog in `cache`) is not read: its content is the one
+/// on record. With no cache (`--rehash`) every file is read.
 async fn process_file(
     file_path: PathBuf,
     skipped_files_log: PathBuf,
     progress: Option<ProgressCallback>,
     worker_id: usize,
     naming_key: &NamingKey,
-) -> Result<Option<ScannedFile>> {
+    cache: Option<SqliteCatalog>,
+) -> Result<Option<Scanned>> {
     if let Some(progress) = &progress {
         progress(RunProgress::ProcessingFile {
             worker_id,
@@ -2110,6 +2154,60 @@ async fn process_file(
         });
     }
 
+    let scanned = match unchanged(cache, file_path.clone()).await {
+        Some(file) => Some(Scanned { file, read: false }),
+        None => read_file(file_path, &skipped_files_log, naming_key).await?,
+    };
+
+    if let Some(progress) = &progress {
+        progress(RunProgress::WorkerFinished(worker_id));
+    }
+
+    Ok(scanned)
+}
+
+/// The file at `path` as the last scan saw it, with the content on record,
+/// when its signature says that it is the same file (see
+/// [`SqliteCatalog::unchanged_content`]). Anything that cannot be told is
+/// `None`: the file is read.
+async fn unchanged(cache: Option<SqliteCatalog>, path: PathBuf) -> Option<ScannedFile> {
+    let catalog = cache?;
+    let found = tokio::task::spawn_blocking(move || -> Result<Option<ScannedFile>> {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let observed = Observed::of(&metadata);
+        let Some(hash) = catalog.unchanged_content(&path, &observed.signature)? else {
+            return Ok(None);
+        };
+        Ok(Some(ScannedFile {
+            path,
+            hash,
+            observed,
+            racy: false,
+            torn: false,
+        }))
+    })
+    .await;
+
+    match found {
+        Ok(Ok(file)) => file,
+        Ok(Err(err)) => {
+            debug!("the stat cache could not be used, the file is read: {err:#}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Read the file at `file_path` for its content id. One that is not a regular
+/// file any more, or cannot be read, is logged and left out (`None`).
+async fn read_file(
+    file_path: PathBuf,
+    skipped_files_log: &Path,
+    naming_key: &NamingKey,
+) -> Result<Option<Scanned>> {
     // The walk saw a regular file; make sure it still is one just before reading
     // it, so a path that became a symlink meanwhile is not read through.
     let hashed = if is_regular_file(&file_path).await {
@@ -2122,31 +2220,30 @@ async fn process_file(
             escaped_path(&file_path)
         ))
     };
-    let hash = match hashed {
-        Ok(hash) => hash,
+    let hashed = match hashed {
+        Ok(hashed) => hashed,
         Err(message) => {
-            log_skipped_entry(&skipped_files_log, &message).await?;
-            if let Some(progress) = &progress {
-                progress(RunProgress::WorkerFinished(worker_id));
-            }
+            log_skipped_entry(skipped_files_log, &message).await?;
             return Ok(None);
         }
     };
 
-    if let Some(progress) = &progress {
-        progress(RunProgress::WorkerFinished(worker_id));
-    }
-
-    Ok(Some(ScannedFile {
-        path: file_path,
-        hash,
+    Ok(Some(Scanned {
+        file: ScannedFile {
+            path: file_path,
+            hash: hashed.id,
+            observed: hashed.observed,
+            racy: hashed.racy,
+            torn: hashed.torn,
+        },
+        read: true,
     }))
 }
 
-async fn calculate_hash(file_path: PathBuf, naming_key: &NamingKey) -> Result<ContentId> {
+async fn calculate_hash(file_path: PathBuf, naming_key: &NamingKey) -> Result<Hashed> {
     let file_path_clone = file_path.clone();
     let naming_key = naming_key.clone();
-    tokio::task::spawn_blocking(move || blake3_keyed(&file_path, &naming_key))
+    tokio::task::spawn_blocking(move || hash_observed(&file_path, &naming_key))
         .await?
         .map_err(|err| {
             let path = escaped_path(&file_path_clone);
@@ -2210,7 +2307,10 @@ mod tests {
         log: &Path,
         naming_key: &NamingKey,
     ) -> Result<QueuedScan> {
+        let catalog = SqliteCatalog::initialize(&log.with_extension("db"))?;
         let ctx = ScanCtx {
+            catalog: &catalog,
+            rehash: false,
             directories,
             files,
             ignore_rules,
@@ -2354,6 +2454,7 @@ mod tests {
             config_dir: config_dir.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(config_dir, name)?,
             progress: None,
@@ -2669,7 +2770,7 @@ mod tests {
 
         assert_eq!(catalog.count_rows("Files")?, 6);
         assert_eq!(catalog.count_unique_hashes()?, 6);
-        assert_eq!(catalog.count_rows("FileNames")?, 10);
+        assert_eq!(catalog.count_rows("Entries")?, 10);
         assert_eq!(catalog.count_active_file_names()?, 3);
         assert_eq!(
             catalog.restore_entries(10)?,
@@ -2696,9 +2797,11 @@ mod tests {
         assert_eq!(catalog.create_version()?, version);
         let scanned_files = files
             .iter()
-            .map(|(name, hash)| ScannedFile {
-                path: PathBuf::from(format!("/backup/{name}")),
-                hash: ContentId::named(hash),
+            .map(|(name, hash)| {
+                ScannedFile::of(
+                    PathBuf::from(format!("/backup/{name}")),
+                    ContentId::named(hash),
+                )
             })
             .collect::<Vec<_>>();
 
@@ -2708,6 +2811,7 @@ mod tests {
                 version,
                 scanned_files: &scanned_files,
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,
@@ -2827,7 +2931,7 @@ mod tests {
         scan_files(&catalog, 1, &[("file.txt", "hash-a")])?;
         scan_files(&catalog, 2, &[("file.txt", "hash-a")])?;
 
-        assert_eq!(catalog.count_rows("FileNames")?, 1);
+        assert_eq!(catalog.count_rows("Entries")?, 1);
         assert_eq!(catalog.count_active_file_names()?, 1);
         assert_eq!(
             restore_hashes(&catalog, 2)?,
@@ -2880,7 +2984,7 @@ mod tests {
         scan_files(&catalog, 2, &[("file.txt", "hash-b")])?;
         scan_files(&catalog, 3, &[("file.txt", "hash-a")])?;
 
-        assert_eq!(catalog.count_rows("FileNames")?, 3);
+        assert_eq!(catalog.count_rows("Entries")?, 3);
         assert_eq!(
             restore_hashes(&catalog, 1)?,
             vec![ContentId::named("hash-a")]
@@ -2893,6 +2997,225 @@ mod tests {
             restore_hashes(&catalog, 3)?,
             vec![ContentId::named("hash-a")]
         );
+
+        Ok(())
+    }
+
+    /// A run over a tree that is as the last run saw it reads no file: each
+    /// keeps the content on record. A file seen too close to its last change
+    /// is read once more; one rewritten with its size and mtime kept is read
+    /// (its ctime moved); `--rehash` reads every file.
+    #[tokio::test]
+    async fn an_unchanged_file_is_not_read_again() -> Result<()> {
+        use crate::{
+            engine::{
+                create::{CreateBackupRequest, created as create},
+                wkey,
+            },
+            utils::stat::RACY_MARGIN,
+        };
+
+        let tmp = TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("a.txt"), b"first")?;
+        fs::write(src.join("b.txt"), b"second")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+        let naming_key: NamingKey =
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let read = |rehash: bool| {
+            let (cfg, naming_key) = (cfg.clone(), naming_key.clone());
+            async move {
+                let result = run(RunBackupRequest {
+                    name: "t".to_string(),
+                    config_dir: cfg.clone(),
+                    ignore_rules: IgnoreRules::backupignore_only(),
+                    dry_run: false,
+                    rehash,
+                    temp_dir: None,
+                    lock: CatalogLock::try_acquire(&cfg, "t")?,
+                    progress: None,
+                    naming_key,
+                    catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
+                })
+                .await?;
+                anyhow::Ok((result.scanned_files, result.read_files))
+            }
+        };
+        let settle = || std::thread::sleep(RACY_MARGIN + std::time::Duration::from_millis(50));
+        let content_of = |name: &str| -> Result<Option<ContentId>> {
+            let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+            let version = catalog
+                .latest_version()?
+                .ok_or_else(|| anyhow!("no version"))?;
+            Ok(catalog
+                .restore_entries(version)?
+                .into_iter()
+                .find(|entry| entry.path.ends_with(name))
+                .map(|entry| entry.hash))
+        };
+
+        settle();
+        assert_eq!(read(false).await?, (2, 2));
+        assert_eq!(read(false).await?, (2, 0));
+        assert_eq!(
+            content_of("a.txt")?,
+            Some(blake3_keyed_bytes(b"first", &naming_key))
+        );
+
+        // Dated later than the clock: never to be trusted, read every run.
+        // Dated back, it is read once more (the cache says it was racy), and
+        // not after that.
+        let c = src.join("c.txt");
+        fs::write(&c, b"third")?;
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&c)?
+            .set_modified(later)?;
+        assert_eq!(read(false).await?, (3, 1));
+        assert_eq!(read(false).await?, (3, 1));
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&c)?
+            .set_modified(earlier)?;
+        settle();
+        assert_eq!(read(false).await?, (3, 1));
+        assert_eq!(read(false).await?, (3, 0));
+
+        // Other bytes, the same size, the mtime put back: the ctime tells.
+        let a = src.join("a.txt");
+        let mtime = fs::metadata(&a)?.modified()?;
+        fs::write(&a, b"FIRST")?;
+        fs::File::options()
+            .write(true)
+            .open(&a)?
+            .set_modified(mtime)?;
+        settle();
+        assert_eq!(read(false).await?, (3, 1));
+        assert_eq!(
+            content_of("a.txt")?,
+            Some(blake3_keyed_bytes(b"FIRST", &naming_key))
+        );
+
+        assert_eq!(read(true).await?, (3, 3));
+        assert_eq!(read(false).await?, (3, 0));
+
+        Ok(())
+    }
+
+    /// A file that the stat cache takes as unchanged, but whose bytes are not
+    /// the content on record when the run has to seal it (a filesystem whose
+    /// times did not move), is left out of that version and read by the next
+    /// run, which records what it has: it is not taken as unchanged forever.
+    #[tokio::test]
+    async fn a_file_that_contradicts_its_cache_is_read_by_the_next_run() -> Result<()> {
+        use crate::{
+            engine::{
+                create::{CreateBackupRequest, created as create},
+                testing::Blobs,
+                wkey,
+            },
+            utils::stat::RACY_MARGIN,
+        };
+
+        let tmp = TempRoot::new()?;
+        let (cfg, src, dest) = (
+            tmp.path().join("cfg"),
+            tmp.path().join("src"),
+            tmp.path().join("dest"),
+        );
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        let a = src.join("a.txt");
+        fs::write(&a, b"first")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: vec![dest.to_string_lossy().into_owned()],
+        })?;
+        let naming_key: NamingKey =
+            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let once = || {
+            let (cfg, naming_key) = (cfg.clone(), naming_key.clone());
+            async move {
+                run(RunBackupRequest {
+                    name: "t".to_string(),
+                    config_dir: cfg.clone(),
+                    ignore_rules: IgnoreRules::backupignore_only(),
+                    dry_run: false,
+                    rehash: false,
+                    temp_dir: None,
+                    lock: CatalogLock::try_acquire(&cfg, "t")?,
+                    progress: None,
+                    naming_key,
+                    catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
+                })
+                .await
+            }
+        };
+        let settle = || std::thread::sleep(RACY_MARGIN + std::time::Duration::from_millis(50));
+        let db = cfg.join("t.db");
+        let content = || -> Result<Vec<ContentId>> {
+            let catalog = SqliteCatalog::open(&db)?;
+            let version = catalog
+                .latest_version()?
+                .ok_or_else(|| anyhow!("no version"))?;
+            Ok(catalog
+                .restore_entries(version)?
+                .into_iter()
+                .map(|entry| entry.hash)
+                .collect())
+        };
+
+        settle();
+        once().await?;
+        let first = blake3_keyed_bytes(b"first", &naming_key);
+        assert_eq!(content()?, vec![first]);
+
+        // Other bytes of the same size; the cache is made to match the file
+        // as it is now, as a filesystem whose times did not move would leave
+        // it; and the only copy of the first content is gone.
+        fs::write(&a, b"FIRST")?;
+        settle();
+        let now = crate::utils::stat::Observed::of(&fs::symlink_metadata(&a)?).signature;
+        let catalog = SqliteCatalog::open(&db)?;
+        rusqlite::Connection::open(&db)?.execute(
+            "UPDATE StatCache SET size = ?1, mtime_ns = ?2, ctime_ns = ?3, ino = ?4",
+            rusqlite::params![
+                crate::utils::stat::to_stored(now.size),
+                now.mtime_ns,
+                now.ctime_ns,
+                crate::utils::stat::to_stored(now.ino)
+            ],
+        )?;
+        let dest_id = catalog
+            .destinations()?
+            .first()
+            .map(|destination| destination.id)
+            .ok_or_else(|| anyhow!("no destination"))?;
+        Blobs::new(&dest).remove(&first).await?;
+        catalog.record_copy_states(&[(first, dest_id, CopyState::Lost)])?;
+
+        let contradicted = once().await?;
+        assert_eq!(contradicted.read_files, 0);
+        assert_eq!(contradicted.skipped_entries, 1);
+        assert_eq!(content()?, vec![first]);
+
+        let next = once().await?;
+        assert_eq!(next.read_files, 1);
+        assert_eq!(next.skipped_entries, 0);
+        assert_eq!(content()?, vec![blake3_keyed_bytes(b"FIRST", &naming_key)]);
 
         Ok(())
     }
@@ -2936,6 +3259,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -2973,6 +3297,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -3027,6 +3352,7 @@ mod tests {
                 config_dir: cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
+                rehash: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
                 progress: None,
@@ -3141,6 +3467,7 @@ mod tests {
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
+                rehash: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress,
@@ -3349,6 +3676,7 @@ mod tests {
             config_dir: backup.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: Some(progress),
             naming_key: backup.naming_key.clone(),
@@ -3392,6 +3720,7 @@ mod tests {
             config_dir: backup.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: backup.naming_key.clone(),
@@ -3683,6 +4012,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -3759,6 +4089,7 @@ mod tests {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -5365,11 +5696,12 @@ mod tests {
             &ScanRecord {
                 public_key: public_key(),
                 version,
-                scanned_files: &[ScannedFile {
-                    path: PathBuf::from("/backup/a.txt"),
-                    hash: ContentId::named("hash-a"),
-                }],
+                scanned_files: &[ScannedFile::of(
+                    PathBuf::from("/backup/a.txt"),
+                    ContentId::named("hash-a"),
+                )],
                 close_missing_files: true,
+                read_again: &[],
                 admitted: None,
             },
             None,

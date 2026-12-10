@@ -1094,7 +1094,6 @@ mod tests {
         // spelling looks local is not shown by it.
         let set_kind = |kind: &str| {
             let raw = rusqlite::Connection::open(&db)?;
-            raw.pragma_update(None, "user_version", crate::db::sqlite::CATALOG_FORMAT)?;
             raw.execute(
                 "UPDATE Destinations SET kind = ?1 WHERE target = ?2",
                 [kind, other.as_str()],

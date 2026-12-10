@@ -763,6 +763,7 @@ mod tests {
             config_dir: cfg.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key.clone(),

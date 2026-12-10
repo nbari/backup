@@ -38,9 +38,8 @@ fn user_version(db: &std::path::Path) -> Result<i64> {
 
 /// `new` enrolls an S3 destination as it does a disk: the provider proves
 /// that it refuses a second create, the marker is written, the catalog
-/// records the identity under the target's canonical spelling, and takes
-/// the format with S3. A run stores and publishes there, and `verify`
-/// finds it all.
+/// records the identity under the target's canonical spelling, and keeps
+/// its format. A run stores and publishes there, and `verify` finds it all.
 #[tokio::test]
 async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
@@ -80,6 +79,7 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
         dry_run: false,
+        rehash: false,
         temp_dir: None,
         progress: None,
         naming_key: keys.naming_key.clone(),
@@ -236,6 +236,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key.clone(),
@@ -321,6 +322,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
         dry_run: false,
+        rehash: false,
         temp_dir: None,
         progress: None,
         naming_key: keys.naming_key.clone(),
@@ -419,6 +421,7 @@ async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
+            rehash: false,
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key.clone(),
