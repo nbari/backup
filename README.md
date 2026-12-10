@@ -22,7 +22,9 @@ Implemented:
 - a random key for each file content, wrapped (sealed) to the backup public key
 - detect new, changed, unchanged, and deleted files; a file whose size, times
   and inode are as the last run saw them is not read again (see `--rehash`)
-- record each file's mode, owner and modification time with its content
+- record each file's mode, owner and modification time with its content, and
+  directories (empty ones too), symlinks (not followed), pipes, sockets and
+  devices as what they are
 - store version history in SQLite
 - keep enough metadata to query historical snapshots
 - compress (zstd) + encrypt (ChaCha20-Poly1305) each new file's content and write
@@ -43,9 +45,9 @@ Implemented:
 
 Not implemented yet:
 
-- restoring file attributes: modes, owners and times are recorded but not
-  restored yet; links, empty directories and special files are neither
-  recorded nor restored (a restore gives the content)
+- restoring attributes and entries that are not files: modes, owners, times,
+  directories, links and special files are recorded but not restored yet (a
+  restore gives the files' content)
 - chunking / pack files (a file's content is one blob: a large file that
   changes is stored again in full)
 - pruning: content that no version needs any more stays stored
@@ -703,7 +705,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens its own format (16)
+The catalog carries a format number. This version opens its own format (17)
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random
@@ -737,13 +739,12 @@ no longer exists, the run still completes and lists it in the skipped log:
 Remove the file from the backup with `edit --rm-file` to stop the report.
 
 **Symlinks are not followed.** A symlink found during the scan, whether it points
-to a file or a directory, inside or outside the backed-up tree, is listed in the
-skipped log as `Symlink not followed`. Its target is not read or descended into,
-and the link is not part of the version yet (recording the link itself, with its
-target, comes with file attributes). A path that an earlier version recorded as
-a file and that is a symlink now is recorded as deleted, under the same condition
-as a missing configured file above. Symlinks in the log do not stop the run from
-recording deleted files. A symlink that the ignore rules exclude is not listed.
+to a file or a directory, inside or outside the backed-up tree, is recorded as a
+link, with the bytes it holds; its target is not read or descended into. A path
+that an earlier version recorded as a file and that is a symlink now ends the
+file there and starts the link. Directories (empty ones too), pipes, sockets and
+devices are recorded the same way, with their mode, owner and modification time.
+A restore does not make them yet: it writes the files.
 
 The directories and files you add with `-d` and `-f` are resolved once, when they
 are added (see `edit` above), and `run` checks that they still are what was

@@ -112,7 +112,7 @@ Three choices define it:
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 16; 0.4.0 wrote 12,
+  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 17; 0.4.0 wrote 12,
   and 0.4.1 12, or 13 once an S3 destination was enrolled). A database is opened
   only if it carries both, and it is looked at through a read-only connection
   before anything is written, so a refused database is left exactly as it
@@ -515,9 +515,7 @@ in one command (§10 note). What is built is marked "Today".*
   manifest/chunks — not re-read.
 - **New/changed** files are recorded with their signature and marked **pending**,
   along with their **type and attributes** (§6.8); **symlinks are recorded, not
-  followed**. (Today the scan already does not follow them, but there is no entry
-  type to record them with yet: a symlink is written to the skipped log and left
-  out of the version until the `Entries` table exists.)
+  followed** (built: `Entries.kind`, `target`).
 The version's *file set* is pinned the instant `run` finishes; the first run
 treats everything as new (a full backup).
 
@@ -681,10 +679,9 @@ A faithful restore needs more than bytes:
 - **Directories**, including **empty** ones, are recorded with their mode/owner,
   so the tree is reproduced exactly (the model is no longer file-only).
 - **Symlinks** are stored as the link itself (the target as bytes, like any
-  path); the scan does **not** follow them — avoiding duplicated data and loops. Not following is
-  implemented; storing the link is not yet, so a symlink is only reported in the
-  skipped log. A source directory or file is resolved to its canonical path once,
-  when it is configured.
+  path); the scan does **not** follow them — avoiding duplicated data and loops.
+  A source directory or file is resolved to its canonical path once, when it is
+  configured.
 - **Special files** (device/fifo/socket) are recorded as metadata only (no
   content); **sparse files** restore their holes where the OS supports it.
 - **Hardlinks** are detected by (device, inode) and re-created as links on

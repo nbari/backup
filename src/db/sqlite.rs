@@ -4,7 +4,7 @@ use crate::{
         crypto::{content_key_aad, encrypt, generate_file_key},
         format::escaped_path,
         hash::{BlobDigest, ContentId},
-        stat::{Attributes, Observed, Signature, from_stored, to_stored},
+        stat::{Attributes, Observed, Signature, Special, from_stored, to_stored},
     },
 };
 use anyhow::{Result, anyhow};
@@ -49,9 +49,9 @@ use x25519_dalek::PublicKey;
 /// same tables as this one) were one format in two numbers: a catalog took 13
 /// when it enrolled its first S3 destination, so that 0.4.0, which knew no
 /// S3, could not open it. Format 14 kept a content id as 64 hexadecimal
-/// characters of text, and format 15 had no attributes of an entry and no
-/// stat cache.
-pub(crate) const CATALOG_FORMAT: i64 = 16;
+/// characters of text, format 15 had no attributes of an entry and no
+/// stat cache, and format 16 recorded regular files only.
+pub(crate) const CATALOG_FORMAT: i64 = 17;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -74,6 +74,15 @@ const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 
 /// A source file as a scan found it: its path, and the id of its content (the
 /// keyed hash of its bytes).
+/// An entry a scan found that is not a regular file: a directory, a link, a
+/// pipe, a socket or a device. It has no content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScannedEntry {
+    pub path: PathBuf,
+    pub special: Special,
+    pub attributes: Attributes,
+}
+
 #[derive(Clone, Debug)]
 pub struct ScannedFile {
     pub path: PathBuf,
@@ -339,6 +348,8 @@ pub struct ScanRecord<'a> {
     pub public_key: PublicKey,
     pub version: i64,
     pub scanned_files: &'a [ScannedFile],
+    /// The entries that are not regular files.
+    pub others: &'a [ScannedEntry],
     /// Close the files that the scan did not find. Only a scan that read
     /// everything can tell that a file is gone.
     pub close_missing_files: bool,
@@ -1919,6 +1930,7 @@ impl SqliteCatalog {
             public_key,
             version,
             scanned_files,
+            others,
             close_missing_files,
             read_again,
             admitted,
@@ -1969,6 +1981,10 @@ impl SqliteCatalog {
                     progress(written_files);
                 }
             }
+        }
+
+        for other in others {
+            upsert_scanned_entry(&tx, version, other)?;
         }
 
         if close_missing_files {
@@ -2067,6 +2083,64 @@ impl SqliteCatalog {
         restore_entries(&conn, version)
     }
 
+    /// The entries of `version` that are not regular files, sorted by path.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read, or holds an entry it
+    /// cannot have written.
+    pub fn other_entries(&self, version: i64) -> Result<Vec<ScannedEntry>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT Paths.path, Entries.name, Entries.kind, Entries.target,
+                    Entries.rdev_major, Entries.rdev_minor,
+                    Entries.mode, Entries.uid, Entries.gid, Entries.mtime_ns
+             FROM Entries
+             JOIN Paths ON Paths.path_id = Entries.path_id
+             WHERE Entries.kind <> 'file'
+               AND Entries.first_version <= ?1
+               AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)",
+        )?;
+        let mut entries = stmt
+            .query_map(params![version], |row| {
+                let kind: String = row.get(2)?;
+                let target: Option<Vec<u8>> = row.get(3)?;
+                let device: Option<(u32, u32)> = match (row.get(4)?, row.get(5)?) {
+                    (Some(major), Some(minor)) => Some((major, minor)),
+                    _ => None,
+                };
+                let special = match (kind.as_str(), target, device) {
+                    ("dir", None, None) => Special::Directory,
+                    ("symlink", Some(target), None) => {
+                        Special::Symlink(PathBuf::from(OsString::from_vec(target)))
+                    }
+                    ("fifo", None, None) => Special::Fifo,
+                    ("socket", None, None) => Special::Socket,
+                    ("char", None, Some((major, minor))) => Special::CharDevice { major, minor },
+                    ("block", None, Some((major, minor))) => Special::BlockDevice { major, minor },
+                    _ => {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            format!("an entry of kind {kind:?} as no catalog records one").into(),
+                        ));
+                    }
+                };
+                Ok(ScannedEntry {
+                    path: joined_path(row.get(0)?, row.get(1)?),
+                    special,
+                    attributes: Attributes {
+                        mode: row.get(6)?,
+                        uid: row.get(7)?,
+                        gid: row.get(8)?,
+                        mtime_ns: row.get(9)?,
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
+    }
+
     /// List browsable file entries active at a version, optionally scoped to a
     /// directory subtree.
     ///
@@ -2091,6 +2165,7 @@ impl SqliteCatalog {
                  FROM Entries
                  JOIN Paths ON Paths.path_id = Entries.path_id
                  WHERE Entries.entry_id = ?1
+                   AND Entries.kind = 'file'
                    AND Entries.first_version <= ?2
                    AND (Entries.last_version IS NULL OR Entries.last_version >= ?2)",
                 params![entry_id, version],
@@ -2181,6 +2256,20 @@ impl SqliteCatalog {
         )
     }
 
+    /// Count the entries of regular files, of every version.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    #[cfg(test)]
+    pub(crate) fn count_file_entries(&self) -> Result<i64> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM Entries WHERE kind = 'file'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Count active filename rows.
     ///
     /// # Errors
@@ -2190,7 +2279,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
 
         Ok(conn.query_row(
-            "SELECT COUNT(*) FROM Entries WHERE last_version IS NULL",
+            "SELECT COUNT(*) FROM Entries WHERE last_version IS NULL AND kind = 'file'",
             [],
             |row| row.get(0),
         )?)
@@ -2486,16 +2575,23 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         ) STRICT;
 
         -- A name in a directory over the versions that have it as it is:
-        -- its content and what a restore applies besides (mode, owner,
-        -- mtime in nanoseconds). torn: it changed while it was read.
+        -- its kind, its content (a regular file's), the bytes of a link,
+        -- the numbers of a device, and what a restore applies besides
+        -- (permission bits, owner, mtime in nanoseconds). torn: a file that
+        -- changed while it was read.
         CREATE TABLE Entries (
             entry_id INTEGER PRIMARY KEY,
             path_id INTEGER NOT NULL,
             name BLOB NOT NULL,
-            file_id INTEGER NOT NULL,
+            kind TEXT NOT NULL
+                CHECK (kind IN ('file', 'dir', 'symlink', 'fifo', 'socket', 'char', 'block')),
+            file_id INTEGER,
+            target BLOB,
+            rdev_major INTEGER,
+            rdev_minor INTEGER,
             first_version INTEGER NOT NULL,
             last_version INTEGER,
-            mode INTEGER NOT NULL,
+            mode INTEGER NOT NULL CHECK (mode BETWEEN 0 AND 4095),
             uid INTEGER NOT NULL,
             gid INTEGER NOT NULL,
             mtime_ns INTEGER NOT NULL,
@@ -2504,6 +2600,11 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             FOREIGN KEY (path_id) REFERENCES Paths(path_id),
             FOREIGN KEY (file_id) REFERENCES Files(file_id),
             CHECK(last_version IS NULL OR last_version >= first_version),
+            CHECK ((kind = 'file') = (file_id IS NOT NULL)),
+            CHECK ((kind = 'symlink') = (target IS NOT NULL)),
+            CHECK ((kind IN ('char', 'block')) = (rdev_major IS NOT NULL)),
+            CHECK ((rdev_major IS NULL) = (rdev_minor IS NULL)),
+            CHECK (torn = 0 OR kind = 'file'),
 
             UNIQUE(path_id, name, first_version)
         ) STRICT;
@@ -3541,6 +3642,7 @@ fn hold_versions(conn: &Connection, at: Option<&[i64]>) -> Result<()> {
          FROM Entries
          WHERE Entries.first_version <= ?2
            AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)
+           AND Entries.file_id IS NOT NULL
            AND NOT EXISTS (
                SELECT 1
                FROM BlobCopies
@@ -3743,6 +3845,7 @@ fn view_sql(names: NamesOf, scoped: bool) -> String {
          FROM {}
          JOIN Paths ON Paths.path_id = Entries.path_id
          WHERE {}
+           AND Entries.kind = 'file'
            {scope_sql}
          ORDER BY Paths.path, Entries.name",
         names.table(),
@@ -3833,7 +3936,7 @@ fn upsert_scanned_file(
     )?;
 
     let attributes = scanned_file.observed.attributes;
-    let active: Option<(i64, i64, Attributes, bool)> = conn
+    let active: Option<(i64, Option<i64>, Attributes, bool)> = conn
         .prepare_cached(
             "SELECT entry_id, file_id, mode, uid, gid, mtime_ns, torn
              FROM Entries
@@ -3858,7 +3961,7 @@ fn upsert_scanned_file(
     // attributes; anything a restore applies that changed starts a new one.
     let entry_id = match active {
         Some((entry_id, active_file, active_attributes, torn))
-            if active_file == file_id
+            if active_file == Some(file_id)
                 && active_attributes == attributes
                 && torn == scanned_file.torn =>
         {
@@ -3878,6 +3981,98 @@ fn upsert_scanned_file(
         None => insert_entry(conn, path_id, file_name, file_id, version, scanned_file)?,
     };
     observe(conn, entry_id, scanned_file)
+}
+
+/// Record an entry that is not a regular file in `version`: the one that is
+/// active goes on while it is of the same kind, with the same link bytes or
+/// device numbers and the same attributes; otherwise it ends (with the cache
+/// of the file it may have been) and a new one starts.
+fn upsert_scanned_entry(conn: &Connection, version: i64, scanned: &ScannedEntry) -> Result<()> {
+    let (Some(parent), Some(name)) = (scanned.path.parent(), scanned.path.file_name()) else {
+        return Err(anyhow!("{} names no entry", escaped_path(&scanned.path)));
+    };
+    let name = name.as_bytes();
+    let path_id = get_or_insert_path(conn, path_bytes(parent))?;
+    conn.prepare_cached("INSERT OR IGNORE INTO seen_files (path_id, name) VALUES (?1, ?2)")?
+        .execute(params![path_id, name])?;
+
+    let kind = scanned.special.kind();
+    let target = match &scanned.special {
+        Special::Symlink(target) => Some(target.as_os_str().as_bytes()),
+        _ => None,
+    };
+    let device = match scanned.special {
+        Special::CharDevice { major, minor } | Special::BlockDevice { major, minor } => {
+            Some((major, minor))
+        }
+        _ => None,
+    };
+    let attributes = scanned.attributes;
+    let active: Option<i64> = conn
+        .prepare_cached(
+            "SELECT entry_id FROM Entries
+             WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
+        )?
+        .query_row(params![path_id, name], |row| row.get(0))
+        .optional()?;
+    let unchanged: Option<i64> = conn
+        .prepare_cached(
+            "SELECT entry_id FROM Entries
+             WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL
+               AND kind = ?3 AND target IS ?4
+               AND rdev_major IS ?5 AND rdev_minor IS ?6
+               AND mode = ?7 AND uid = ?8 AND gid = ?9 AND mtime_ns = ?10",
+        )?
+        .query_row(
+            params![
+                path_id,
+                name,
+                kind,
+                target,
+                device.map(|(major, _)| major),
+                device.map(|(_, minor)| minor),
+                attributes.mode,
+                attributes.uid,
+                attributes.gid,
+                attributes.mtime_ns,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if unchanged.is_some() {
+        return Ok(());
+    }
+    if let Some(entry_id) = active {
+        conn.execute(
+            "UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2",
+            params![version, entry_id],
+        )?;
+        conn.execute(
+            "DELETE FROM StatCache WHERE entry_id = ?1",
+            params![entry_id],
+        )?;
+    }
+    conn.prepare_cached(
+        "INSERT INTO Entries
+             (path_id, name, kind, target, rdev_major, rdev_minor, first_version,
+              mode, uid, gid, mtime_ns, torn)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+    )?
+    .execute(params![
+        path_id,
+        name,
+        kind,
+        target,
+        device.map(|(major, _)| major),
+        device.map(|(_, minor)| minor),
+        version,
+        attributes.mode,
+        attributes.uid,
+        attributes.gid,
+        attributes.mtime_ns,
+    ])?;
+
+    Ok(())
 }
 
 /// Keep what the scan saw of the file of `entry_id` for the next scan to
@@ -3982,8 +4177,8 @@ fn insert_entry(
     let attributes = scanned_file.observed.attributes;
     conn.prepare_cached(
         "INSERT INTO Entries
-             (path_id, name, file_id, first_version, mode, uid, gid, mtime_ns, torn)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (path_id, name, kind, file_id, first_version, mode, uid, gid, mtime_ns, torn)
+         VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         path_id,
@@ -4117,6 +4312,7 @@ mod tests {
                 public_key: public_key(),
                 version,
                 scanned_files: &scanned,
+                others: &[],
                 close_missing_files: true,
                 read_again: &[],
                 admitted: None,
@@ -4636,9 +4832,9 @@ mod tests {
                 let first = 1 + pick(8)?;
                 let last = (pick(3)? != 0).then_some(first + pick(4)?);
                 conn.execute(
-                    "INSERT INTO Entries (path_id, name, file_id, first_version, last_version,
+                    "INSERT INTO Entries (path_id, name, kind, file_id, first_version, last_version,
                                           mode, uid, gid, mtime_ns, torn)
-                     VALUES (1, ?1, ?2, ?3, ?4, 0, 0, 0, 0, 0)",
+                     VALUES (1, ?1, 'file', ?2, ?3, ?4, 0, 0, 0, 0, 0)",
                     params![format!("{file}.{name}").into_bytes(), file, first, last],
                 )?;
             }
@@ -4678,6 +4874,7 @@ mod tests {
                         Entries.last_version IS NULL
                         OR Entries.last_version >= Versions.version_id
                     )
+                    AND Entries.file_id IS NOT NULL
                     AND NOT EXISTS (
                         SELECT 1
                         FROM BlobCopies
@@ -5852,6 +6049,7 @@ mod tests {
                     public_key: public_key(),
                     version,
                     scanned_files: &scanned,
+                    others: &[],
                     close_missing_files: true,
                     read_again: &[],
                     admitted: None,
@@ -5955,9 +6153,9 @@ mod tests {
                  VALUES (?1, ?2, x'00', x'00')",
             )?;
             let mut name = tx.prepare(
-                "INSERT INTO Entries (path_id, name, file_id, first_version,
+                "INSERT INTO Entries (path_id, name, kind, file_id, first_version,
                                       mode, uid, gid, mtime_ns, torn)
-                 VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 0)",
+                 VALUES (?1, ?2, 'file', ?3, ?4, 0, 0, 0, 0, 0)",
             )?;
             let mut end = tx.prepare(
                 "UPDATE Entries SET last_version = ?3
@@ -6225,9 +6423,9 @@ mod tests {
         for statement in [
             "INSERT INTO Paths (path) VALUES ('/text')",
             "UPDATE Paths SET path = '/text'",
-            "INSERT INTO Entries (path_id, name, file_id, first_version,
+            "INSERT INTO Entries (path_id, name, kind, file_id, first_version,
                                   mode, uid, gid, mtime_ns, torn)
-             VALUES (1, 'text', 1, 9, 0, 0, 0, 0, 0)",
+             VALUES (1, 'text', 'file', 1, 9, 0, 0, 0, 0, 0)",
             "UPDATE Entries SET name = 'text'",
             "INSERT INTO config_directories (path) VALUES ('/text')",
             "INSERT INTO config_files (path) VALUES ('/text')",
@@ -6278,6 +6476,7 @@ mod tests {
                     public_key: public_key(),
                     version,
                     scanned_files: &[file],
+                    others: &[],
                     close_missing_files: true,
                     read_again: &[],
                     admitted: None,
@@ -6367,6 +6566,7 @@ mod tests {
                     public_key: public_key(),
                     version,
                     scanned_files: files,
+                    others: &[],
                     close_missing_files: close,
                     read_again,
                     admitted: None,

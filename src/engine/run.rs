@@ -1,5 +1,7 @@
 use crate::{
-    db::sqlite::{Destination, DestinationSeal, ScanRecord, ScannedFile, SqliteCatalog},
+    db::sqlite::{
+        Destination, DestinationSeal, ScanRecord, ScannedEntry, ScannedFile, SqliteCatalog,
+    },
     engine::{
         destination,
         lock::CatalogLock,
@@ -15,7 +17,7 @@ use crate::{
     utils::{
         format::escaped_path,
         hash::{BlobDigest, ContentId, Hashed, hash_observed, open_plain},
-        stat::Observed,
+        stat::{Observed, Special},
         tag::CatalogKey,
     },
 };
@@ -294,17 +296,20 @@ async fn settle<T>(stop: &Stop, tasks: &mut Tasks<T>) {
 
 struct QueuedScan {
     queued_files: usize,
+    /// The entries that are not regular files, recorded as they were found.
+    others: Vec<ScannedEntry>,
     /// Entries that could not be read. Their state is unknown, so the run must
     /// not record anything as deleted.
     skipped_entries: usize,
     /// Entries that are reported in the skipped log although their state is known:
-    /// symlinks, which are not followed, and configured files (`-f/--file`) that
-    /// were deleted. They do not stop the run from closing deleted files.
+    /// configured files (`-f/--file`) that were deleted, and files of the
+    /// configuration directory that are never stored. They do not stop the run from closing deleted files.
     reported_entries: usize,
 }
 
 struct ScanResults {
     files: Vec<ScannedFile>,
+    others: Vec<ScannedEntry>,
     skipped_entries: usize,
     /// How many of `files` were read for their content.
     read_files: usize,
@@ -429,6 +434,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
             catalog_key: &request.catalog_key,
             scratch: &scratch,
             files: &scan_results.files,
+            others: &scan_results.others,
             version: backup_version,
             scan_skipped: skipped_entries,
             skipped_files_log: &skipped_files_log,
@@ -487,13 +493,14 @@ async fn scan_sources(tasks: &mut ScanTasks, ctx: ScanCtx<'_>) -> Result<(ScanRe
         progress(RunProgress::FilesDiscovered(queued_scan.queued_files));
     }
 
-    let scan_results = collect_scan_results(
+    let mut scan_results = collect_scan_results(
         tasks,
         ctx.progress,
         ctx.skipped_files_log,
         queued_scan.skipped_entries,
     )
     .await?;
+    scan_results.others = queued_scan.others;
 
     Ok((scan_results, queued_scan.reported_entries))
 }
@@ -508,6 +515,7 @@ struct UploadCtx<'a> {
     catalog_key: &'a Arc<CatalogKey>,
     scratch: &'a Scratch,
     files: &'a [ScannedFile],
+    others: &'a [ScannedEntry],
     version: i64,
     scan_skipped: usize,
     skipped_files_log: &'a Path,
@@ -595,6 +603,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
             public_key,
             version,
             scanned_files: upload.storable,
+            others: ctx.others.to_vec(),
             close_missing_files: scan_skipped == 0 && upload_skipped == 0,
             read_again: upload.read_again,
             admitted: admitted.clone(),
@@ -699,6 +708,7 @@ struct ScanRecordOwned {
     public_key: PublicKey,
     version: i64,
     scanned_files: Vec<ScannedFile>,
+    others: Vec<ScannedEntry>,
     close_missing_files: bool,
     read_again: Vec<PathBuf>,
     admitted: Vec<i64>,
@@ -727,6 +737,7 @@ async fn record_version(
                 public_key: record.public_key,
                 version: record.version,
                 scanned_files: &record.scanned_files,
+                others: &record.others,
                 close_missing_files: record.close_missing_files,
                 read_again: &record.read_again,
                 admitted: Some(&record.admitted),
@@ -1529,6 +1540,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     };
     let mut queued = QueuedScan {
         queued_files: 0,
+        others: Vec::new(),
         skipped_entries: 0,
         reported_entries: 0,
     };
@@ -1545,11 +1557,11 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
 
         for file_result in walk_directory(directory, ignore_rules) {
             match file_result {
-                Ok(Walked::Symlink(link)) => {
-                    pending_files.remove(link.as_path());
-                    let message = format!("Symlink not followed: {}", escaped_path(&link));
-                    log_skipped_entry(skipped_files_log, &message).await?;
-                    queued.reported_entries += 1;
+                Ok(Walked::Other(path)) => {
+                    pending_files.remove(path.as_path());
+                    if !key_caches.is_publication_directory(&path) {
+                        record_other(&path, skipped_files_log, &mut queued).await?;
+                    }
                 }
                 Ok(Walked::File(file_path)) => {
                     // Reached by the walk: whatever happens to it is reported here.
@@ -1602,10 +1614,8 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                 log_skipped_entry(skipped_files_log, &message).await?;
                 queued.reported_entries += 1;
             }
-            ConfiguredFile::Symlink => {
-                let message = format!("Symlink not followed: {}", escaped_path(file));
-                log_skipped_entry(skipped_files_log, &message).await?;
-                queued.reported_entries += 1;
+            ConfiguredFile::Special => {
+                record_other(file, skipped_files_log, &mut queued).await?;
             }
             ConfiguredFile::Unknown(message) => {
                 log_skipped_entry(skipped_files_log, &message).await?;
@@ -1615,6 +1625,46 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     }
 
     Ok(queued)
+}
+
+/// Record the entry at `path` that is not a regular file, as it is now. One
+/// that cannot be told (gone, or a link replaced as it was read) is skipped,
+/// and logged: its state is unknown. One that is a regular file by now is
+/// skipped as well, as a change during the backup. The root of the
+/// filesystem has no name to record.
+async fn record_other(
+    path: &Path,
+    skipped_files_log: &Path,
+    queued: &mut QueuedScan,
+) -> Result<()> {
+    if path.file_name().is_none() {
+        return Ok(());
+    }
+    let looked = path.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || {
+        let metadata = std::fs::symlink_metadata(&looked)?;
+        let special = Special::of(&looked, &metadata)?;
+        Ok::<_, io::Error>(special.map(|special| (special, Observed::of(&metadata).attributes)))
+    })
+    .await?;
+    match found {
+        Ok(Some((special, attributes))) => queued.others.push(ScannedEntry {
+            path: path.to_path_buf(),
+            special,
+            attributes,
+        }),
+        Ok(None) => {
+            let message = format!("Changed during backup, skipped: {}", escaped_path(path));
+            log_skipped_entry(skipped_files_log, &message).await?;
+            queued.skipped_entries += 1;
+        }
+        Err(err) => {
+            let message = format!("Cannot record {}: {err}", escaped_path(path));
+            log_skipped_entry(skipped_files_log, &message).await?;
+            queued.skipped_entries += 1;
+        }
+    }
+    Ok(())
 }
 
 /// The key caches of the configuration directory ([`wkey`]), which a run
@@ -1687,15 +1737,20 @@ impl KeyCaches {
     /// configuration directory: a catalog that is being sealed, or a sealed
     /// one that is kept until it is published.
     fn in_publication_directory(&self, path: &Path) -> bool {
+        path.parent()
+            .is_some_and(|parent| self.is_publication_directory(parent))
+    }
+
+    /// Whether `path` is the publication directory of a backup of the
+    /// configuration directory, which is not recorded either.
+    fn is_publication_directory(&self, path: &Path) -> bool {
         use std::os::unix::ffi::OsStrExt;
 
-        path.parent().is_some_and(|parent| {
-            parent.parent() == Some(self.directory.as_path())
-                && parent.file_name().is_some_and(|name| {
-                    let name = name.as_bytes();
-                    name.starts_with(b".") && name.ends_with(b".publish")
-                })
-        })
+        path.parent() == Some(self.directory.as_path())
+            && path.file_name().is_some_and(|name| {
+                let name = name.as_bytes();
+                name.starts_with(b".") && name.ends_with(b".publish")
+            })
     }
 
     /// Whether a configured file is in the publication directory of a backup
@@ -1864,8 +1919,10 @@ pub(crate) async fn is_plain_source_file(path: &Path) -> bool {
 enum ConfiguredFile {
     /// A regular file: scan it.
     Regular,
-    /// A symlink, which is not followed.
-    Symlink,
+    /// A symlink (not followed), a pipe, a socket or a device: recorded as it
+    /// is. A directory is not one: its files are not walked, so what it holds
+    /// is unknown.
+    Special,
     /// Gone, while the directory that held it is still there.
     Deleted,
     /// It cannot be scanned and cannot be told to be deleted either; the message
@@ -1953,7 +2010,7 @@ async fn directory_lists(file: &Path) -> Option<bool> {
 async fn found_configured_file(file: &Path) -> Option<ConfiguredFile> {
     match tokio::fs::symlink_metadata(file).await {
         Ok(metadata) if metadata.is_file() => Some(ConfiguredFile::Regular),
-        Ok(metadata) if metadata.is_symlink() => Some(ConfiguredFile::Symlink),
+        Ok(metadata) if !metadata.is_dir() => Some(ConfiguredFile::Special),
         Ok(_) => Some(ConfiguredFile::Unknown(format!(
             "Not a regular file: {}",
             escaped_path(file)
@@ -2053,6 +2110,7 @@ async fn collect_scan_results(
 
     Ok(ScanResults {
         files: scanned_files,
+        others: Vec::new(),
         skipped_entries,
         read_files,
     })
@@ -2089,15 +2147,17 @@ fn walk_error_message(error: &ignore::Error) -> String {
 enum Walked {
     /// A regular file to scan.
     File(PathBuf),
-    /// A symlink. It is not followed: its target is neither read nor descended
-    /// into, whether it lies inside or outside the backed-up directory.
-    Symlink(PathBuf),
+    /// Anything else: a directory (the one walked included), a symlink, a
+    /// pipe, a socket or a device. It is recorded as it is; a symlink is not
+    /// followed: its target is neither read nor descended into, whether it
+    /// lies inside or outside the backed-up directory.
+    Other(PathBuf),
 }
 
 /// Walk a directory with the backup's ignore rules (`.backupignore` by default),
-/// yielding its regular files and its symlinks. Directories are descended into
-/// and special files (sockets, devices, pipes) are left out. An entry that the
-/// ignore rules exclude is not reported at all, symlink or not.
+/// yielding every entry, the directory itself first. Directories are
+/// descended into; links are not. An entry that the ignore rules exclude is
+/// not reported at all, whatever it is.
 fn walk_directory(
     base_dir: &Path,
     ignore_rules: IgnoreRules,
@@ -2126,10 +2186,8 @@ fn walk_directory(
             let file_type = entry.file_type()?;
             if file_type.is_file() {
                 Some(Ok(Walked::File(entry.into_path())))
-            } else if file_type.is_symlink() {
-                Some(Ok(Walked::Symlink(entry.into_path())))
             } else {
-                None
+                Some(Ok(Walked::Other(entry.into_path())))
             }
         }
         Err(err) => Some(Err(err)),
@@ -2770,7 +2828,7 @@ mod tests {
 
         assert_eq!(catalog.count_rows("Files")?, 6);
         assert_eq!(catalog.count_unique_hashes()?, 6);
-        assert_eq!(catalog.count_rows("Entries")?, 10);
+        assert_eq!(catalog.count_file_entries()?, 10);
         assert_eq!(catalog.count_active_file_names()?, 3);
         assert_eq!(
             catalog.restore_entries(10)?,
@@ -2810,6 +2868,7 @@ mod tests {
                 public_key: public_key(),
                 version,
                 scanned_files: &scanned_files,
+                others: &[],
                 close_missing_files: true,
                 read_again: &[],
                 admitted: None,
@@ -2832,7 +2891,7 @@ mod tests {
             .into_iter()
             .filter_map(|walked| match walked {
                 Walked::File(path) => Some(path),
-                Walked::Symlink(_) => None,
+                Walked::Other(_) => None,
             })
             .map(|path| {
                 path.strip_prefix(root)
@@ -3611,6 +3670,119 @@ mod tests {
                 .map(|entry| entry.path)
                 .collect())
         }
+
+        /// The links of `version`, with what each holds.
+        fn links(&self, version: i64) -> Result<Vec<(PathBuf, PathBuf)>> {
+            let catalog = SqliteCatalog::open(&self.cfg.join("t.db"))?;
+            Ok(catalog
+                .other_entries(version)?
+                .into_iter()
+                .filter_map(|entry| match entry.special {
+                    Special::Symlink(target) => Some((entry.path, target)),
+                    _ => None,
+                })
+                .collect())
+        }
+    }
+
+    /// Directories (an empty one too), links, pipes and devices are recorded
+    /// as what they are, with their attributes; a tree that did not change
+    /// starts no entry; a change of mode, of kind or of a link's bytes ends
+    /// the entry and starts another; a directory that is gone ends.
+    #[tokio::test]
+    async fn entries_that_are_not_files_are_recorded_as_they_are() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let backup = FileBackup::new()?;
+        let empty = backup.src.join("empty");
+        fs::create_dir(&empty)?;
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o750))?;
+        let link = backup.src.join("link");
+        symlink("a.txt", &link)?;
+        let pipe = backup.src.join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &pipe,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o640),
+            0,
+        )?;
+        fs::set_permissions(&pipe, fs::Permissions::from_mode(0o640))?;
+        let catalog = || SqliteCatalog::open(&backup.cfg.join("t.db"));
+        let kinds = |version| -> Result<Vec<(PathBuf, Special, u32)>> {
+            Ok(catalog()?
+                .other_entries(version)?
+                .into_iter()
+                .map(|entry| (entry.path, entry.special, entry.attributes.mode))
+                .collect())
+        };
+        let mode_of = |path: &Path| -> Result<u32> {
+            Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
+        };
+
+        let first = backup.run().await?;
+        assert_eq!(first.skipped_entries, 0);
+        assert_eq!(
+            kinds(first.version)?,
+            vec![
+                (
+                    backup.src.clone(),
+                    Special::Directory,
+                    mode_of(&backup.src)?
+                ),
+                (empty.clone(), Special::Directory, 0o750),
+                (
+                    link.clone(),
+                    Special::Symlink("a.txt".into()),
+                    mode_of(&link)?
+                ),
+                (pipe.clone(), Special::Fifo, 0o640),
+            ]
+        );
+        let metadata = fs::symlink_metadata(&empty)?;
+        let recorded = catalog()?.other_entries(first.version)?;
+        let empty_entry = recorded
+            .iter()
+            .find(|entry| entry.path == empty)
+            .ok_or_else(|| anyhow!("no entry for the empty directory"))?;
+        assert_eq!(empty_entry.attributes, Observed::of(&metadata).attributes);
+
+        // Nothing changed: no entry starts.
+        let rows = |catalog: &SqliteCatalog| catalog.count_rows("Entries");
+        let before = rows(&catalog()?)?;
+        let second = backup.run().await?;
+        assert_eq!(rows(&catalog()?)?, before);
+        assert_eq!(kinds(second.version)?, kinds(first.version)?);
+
+        // Another mode, another link, a pipe that is a file now, a directory gone.
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o700))?;
+        fs::remove_file(&link)?;
+        symlink("elsewhere", &link)?;
+        fs::remove_file(&pipe)?;
+        fs::write(&pipe, b"a file now")?;
+        let gone = backup.src.join("gone");
+        fs::create_dir(&gone)?;
+        let third = backup.run().await?;
+        fs::remove_dir(&gone)?;
+        let fourth = backup.run().await?;
+        assert!(
+            kinds(third.version)?
+                .iter()
+                .any(|(path, kind, _)| *path == gone && *kind == Special::Directory)
+        );
+        let now = kinds(fourth.version)?;
+        assert!(now.iter().all(|(path, ..)| *path != gone && *path != pipe));
+        assert!(now.contains(&(empty.clone(), Special::Directory, 0o700)));
+        assert!(now.contains(&(
+            link.clone(),
+            Special::Symlink("elsewhere".into()),
+            mode_of(&link)?
+        )));
+        assert!(backup.restored_paths(fourth.version)?.contains(&pipe));
+        // The first version keeps what it had.
+        assert!(kinds(first.version)?.contains(&(pipe, Special::Fifo, 0o640)));
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -5100,14 +5272,13 @@ mod tests {
 
         let result = backup.run().await?;
 
-        // The link is reported; only the two regular files are scanned and stored.
+        // The link is recorded as a link; only the two regular files are
+        // scanned and stored.
         assert_eq!(result.scanned_files, 2);
         assert_eq!(result.stored_blobs, 2);
-        assert_eq!(result.skipped_entries, 1);
-        assert_eq!(
-            fs::read_to_string(&result.skipped_files_log)?,
-            format!("Symlink not followed: {}\n", link.display())
-        );
+        assert_eq!(result.skipped_entries, 0);
+        assert!(!result.skipped_files_log.exists());
+        assert_eq!(backup.links(result.version)?, vec![(link, outside.clone())]);
         assert_eq!(
             backup.restored_paths(result.version)?,
             vec![backup.configured_file.clone(), backup.src.join("a.txt")]
@@ -5136,15 +5307,12 @@ mod tests {
         let result = backup.run().await?;
 
         assert_eq!(result.scanned_files, 2);
-        assert_eq!(result.skipped_entries, 2);
-        let logged = fs::read_to_string(&result.skipped_files_log)?;
-        let mut lines: Vec<&str> = logged.lines().collect();
-        lines.sort_unstable();
+        assert_eq!(result.skipped_entries, 0);
         assert_eq!(
-            lines,
+            backup.links(result.version)?,
             vec![
-                format!("Symlink not followed: {}", loops.display()),
-                format!("Symlink not followed: {}", leaves.display()),
+                (loops, backup.src.clone()),
+                (leaves, outside_dir.to_path_buf()),
             ]
         );
         assert_eq!(
@@ -5158,14 +5326,15 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn file_replaced_by_a_symlink_is_closed_like_a_deleted_file() -> Result<()> {
+    async fn file_replaced_by_a_symlink_becomes_a_link() -> Result<()> {
         use std::os::unix::fs::symlink;
 
         let backup = FileBackup::new()?;
         let first = backup.run().await?;
 
         // Both the directory file and the configured file become symlinks, and a
-        // third file is deleted outright: the links must not keep it open.
+        // third file is deleted outright: each link ends its file and is
+        // recorded as a link, and the deleted file ends.
         let outside = backup.outside_file(b"outside the backup")?;
         fs::write(backup.src.join("b.txt"), b"second")?;
         let second = backup.run().await?;
@@ -5177,16 +5346,14 @@ mod tests {
         let third = backup.run().await?;
 
         assert_eq!(third.scanned_files, 0);
-        assert_eq!(third.skipped_entries, 2);
-        assert_eq!(
-            fs::read_to_string(&third.skipped_files_log)?,
-            format!(
-                "Symlink not followed: {}\nSymlink not followed: {}\n",
-                backup.src.join("a.txt").display(),
-                backup.configured_file.display()
-            )
-        );
+        assert_eq!(third.skipped_entries, 0);
         assert_eq!(backup.restored_paths(third.version)?, Vec::<PathBuf>::new());
+        let mut links = vec![
+            (backup.configured_file.clone(), outside.clone()),
+            (backup.src.join("a.txt"), outside.clone()),
+        ];
+        links.sort();
+        assert_eq!(backup.links(third.version)?, links);
         assert!(!backup.is_stored(b"outside the backup").await?);
 
         // Earlier versions keep what they recorded.
@@ -5229,15 +5396,15 @@ mod tests {
         )?;
 
         let mut files = Vec::new();
-        let mut links = Vec::new();
+        let mut others = Vec::new();
         for walked in walk_directory(&root, IgnoreRules::backupignore_only()) {
             match walked? {
                 Walked::File(path) => files.push(path),
-                Walked::Symlink(path) => links.push(path),
+                Walked::Other(path) => others.push(path),
             }
         }
         files.sort();
-        links.sort();
+        others.sort();
 
         assert_eq!(
             files,
@@ -5248,12 +5415,15 @@ mod tests {
                 root.join("sub").join("g.txt"),
             ]
         );
+        // The directory walked, its directories and its links (not followed).
         assert_eq!(
-            links,
+            others,
             vec![
+                root.clone(),
                 root.join("dangling"),
                 root.join("link-to-dir"),
                 root.join("link-to-file"),
+                root.join("sub"),
             ]
         );
 
@@ -5402,11 +5572,11 @@ mod tests {
 
         assert_eq!(result.scanned_files, 6);
         assert_eq!(result.stored_blobs, 6);
-        // Only the symlink is reported, with its bytes spelled out.
-        assert_eq!(result.skipped_entries, 1);
+        // The link is recorded under its own bytes, with the bytes it holds.
+        assert_eq!(result.skipped_entries, 0);
         assert_eq!(
-            fs::read_to_string(&result.skipped_files_log)?,
-            format!("Symlink not followed: {}/l\\xFF\n", backup.src.display())
+            backup.links(result.version)?,
+            vec![(link.clone(), first.clone())]
         );
         let mut expected = vec![
             backup.configured_file.clone(),
@@ -5619,8 +5789,9 @@ mod tests {
         let naming_key: NamingKey = Arc::new(generate_file_key());
 
         // kept.txt is reached by the walk as well, ignored.txt is listed twice, src
-        // is a directory, absent.txt was deleted from a directory that still exists,
-        // and the last two cannot be scanned or told to be deleted.
+        // is the directory walked (recorded as one), absent.txt was deleted from a
+        // directory that still exists, and the last two cannot be scanned or
+        // told to be deleted.
         let files = [
             src.join("kept.txt"),
             src.join("ignored.txt"),
@@ -5642,8 +5813,16 @@ mod tests {
         .await?;
 
         assert_eq!(queued.queued_files, 3);
-        assert_eq!(queued.skipped_entries, 3);
+        assert_eq!(queued.skipped_entries, 2);
         assert_eq!(queued.reported_entries, 1);
+        assert_eq!(
+            queued
+                .others
+                .iter()
+                .map(|other| (other.path.clone(), other.special.clone()))
+                .collect::<Vec<_>>(),
+            vec![(src.clone(), Special::Directory)]
+        );
 
         let scanned = collect_scan_results(&mut tasks, None, &log, 0).await?;
         let mut paths: Vec<PathBuf> = scanned.files.into_iter().map(|file| file.path).collect();
@@ -5659,10 +5838,6 @@ mod tests {
 
         let logged = fs::read_to_string(&log)?;
         let mut lines = logged.lines();
-        assert_eq!(
-            lines.next(),
-            Some(format!("Not a regular file: {}", src.display()).as_str())
-        );
         assert_eq!(
             lines.next(),
             Some(format!("Missing configured file: {}", absent.display()).as_str())
@@ -5700,6 +5875,7 @@ mod tests {
                     PathBuf::from("/backup/a.txt"),
                     ContentId::named("hash-a"),
                 )],
+                others: &[],
                 close_missing_files: true,
                 read_again: &[],
                 admitted: None,

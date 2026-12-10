@@ -84,8 +84,12 @@ matches one that was not racy and not torn is not read
 (`SqliteCatalog::unchanged_content`); the observation is the `fstat` of the
 open descriptor from before the read, and it is written in the transaction
 that records the version (`record_scan`), as is `read_again`, which makes the
-next run read a file the run left out. Restoring attributes, directories,
-links, chunking and pruning are not there yet.
+next run read a file the run left out. Directories, symlinks (the bytes they
+hold, never followed), pipes, sockets and devices are entries of their own
+kind (`Entries.kind`, `utils::stat::Special`), with no content; a query that
+goes by content (holding, verify, restore of files) takes `kind = 'file'`
+entries only, by their `file_id`. Restoring attributes and those entries,
+chunking and pruning are not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a

@@ -4,16 +4,19 @@
 
 use std::{
     fs::Metadata,
-    os::unix::fs::MetadataExt,
+    io,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// How close to the clock a file's mtime or ctime may be for its observation
 /// to be trusted by the next scan. A file changed again within the same tick
-/// of its filesystem's clock can keep its size and both times: 2 s covers FAT,
-/// HFS+, UFS and the coarse Linux clock. Tests wait for a shorter one.
+/// of its filesystem's clock can keep its size and both times: 3 s covers
+/// FAT's 2 s, HFS+, UFS and the coarse Linux clock, with room for the lag of
+/// the clock that stamps the file. Tests wait for a shorter one.
 #[cfg(not(test))]
-pub const RACY_MARGIN: Duration = Duration::from_secs(2);
+pub const RACY_MARGIN: Duration = Duration::from_secs(3);
 #[cfg(test)]
 pub const RACY_MARGIN: Duration = Duration::from_millis(100);
 
@@ -27,6 +30,78 @@ pub struct Attributes {
     pub gid: u32,
     /// Nanoseconds since the Unix epoch.
     pub mtime_ns: i64,
+}
+
+/// An entry that is not a regular file, with what a restore needs to make it
+/// again. It has no content, and nothing of it is read but its link target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Special {
+    Directory,
+    /// A symbolic link and the bytes it holds. It is never followed.
+    Symlink(PathBuf),
+    Fifo,
+    Socket,
+    CharDevice {
+        major: u32,
+        minor: u32,
+    },
+    BlockDevice {
+        major: u32,
+        minor: u32,
+    },
+}
+
+impl Special {
+    /// What the entry at `path`, whose `lstat` is `metadata`, is; `None` for a
+    /// regular file.
+    ///
+    /// # Errors
+    /// Returns an error if a link's target cannot be read (the link was
+    /// replaced since `metadata` was taken, for one).
+    pub fn of(path: &Path, metadata: &Metadata) -> io::Result<Option<Self>> {
+        let file_type = metadata.file_type();
+        let device = || {
+            let rdev = rustix::fs::Dev::try_from(metadata.rdev()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "a device number out of range")
+            })?;
+            Ok::<_, io::Error>((rustix::fs::major(rdev), rustix::fs::minor(rdev)))
+        };
+        Ok(Some(if file_type.is_file() {
+            return Ok(None);
+        } else if file_type.is_dir() {
+            Self::Directory
+        } else if file_type.is_symlink() {
+            Self::Symlink(std::fs::read_link(path)?)
+        } else if file_type.is_fifo() {
+            Self::Fifo
+        } else if file_type.is_socket() {
+            Self::Socket
+        } else if file_type.is_char_device() {
+            let (major, minor) = device()?;
+            Self::CharDevice { major, minor }
+        } else if file_type.is_block_device() {
+            let (major, minor) = device()?;
+            Self::BlockDevice { major, minor }
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "an entry of a kind this system does not name",
+            ));
+        }))
+    }
+
+    /// The catalog's word for its kind (`Entries.kind`).
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Directory => "dir",
+            Self::Symlink(_) => "symlink",
+            Self::Fifo => "fifo",
+            Self::Socket => "socket",
+            Self::CharDevice { .. } => "char",
+            Self::BlockDevice { .. } => "block",
+        }
+    }
 }
 
 /// What a scan compares to tell a file that may have changed from one that has
@@ -122,6 +197,7 @@ pub const fn from_stored(stored: i64) -> u64 {
 mod tests {
     use super::*;
     use anyhow::Result;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn a_signature_is_what_a_stat_says() -> Result<()> {
@@ -147,6 +223,35 @@ mod tests {
         // Its ctime is now: racy now, not once the margin has passed.
         assert!(observed.is_racy(SystemTime::now()));
         assert!(!observed.is_racy(SystemTime::now() + RACY_MARGIN + Duration::from_secs(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_is_known_by_its_kind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x")?;
+        let link = dir.path().join("l");
+        let target = PathBuf::from(std::ffi::OsStr::from_bytes(b"../where\nthe link\xff leads"));
+        std::os::unix::fs::symlink(&target, &link)?;
+        let fifo = dir.path().join("p");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
+        let of = |path: &Path| Special::of(path, &std::fs::symlink_metadata(path)?);
+
+        assert_eq!(of(&file)?, None);
+        assert_eq!(of(dir.path())?, Some(Special::Directory));
+        assert_eq!(of(&link)?, Some(Special::Symlink(target)));
+        assert_eq!(of(&fifo)?, Some(Special::Fifo));
+        match of(Path::new("/dev/null"))? {
+            Some(null @ Special::CharDevice { .. }) => assert_eq!(null.kind(), "char"),
+            other => return Err(anyhow::anyhow!("/dev/null is {other:?}")),
+        }
         Ok(())
     }
 
