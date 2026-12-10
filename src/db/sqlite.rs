@@ -5047,6 +5047,32 @@ mod tests {
         Ok(())
     }
 
+    /// Every row of the destinations and of what they hold, as text.
+    fn rows(raw: &Connection) -> Result<Vec<String>> {
+        use std::fmt::Write as _;
+        let mut all = Vec::new();
+        for table in [
+            "Destinations",
+            "BlobCopies",
+            "HeldVersions",
+            "WriteIntents",
+            "PublicationHeads",
+        ] {
+            let mut statement = raw.prepare(&format!("SELECT * FROM {table}"))?;
+            let width = statement.column_count();
+            let mut found = statement.query([])?;
+            while let Some(row) = found.next()? {
+                let mut line = table.to_string();
+                for column in 0..width {
+                    write!(line, " {:?}", row.get_ref(column)?)?;
+                }
+                all.push(line);
+            }
+        }
+        all.sort();
+        Ok(all)
+    }
+
     /// A disk on record at a path that cannot be used, with records of any
     /// one kind, is not given up in an edit that adds a destination, unless
     /// one added has its marker: not for a new disk, nor for another disk
@@ -5080,7 +5106,7 @@ mod tests {
                 params![detached, [2_u8; 16].as_slice()],
             )?;
             raw.execute(record, params![id])?;
-            let before: i64 = raw.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+            let before = rows(&raw)?;
 
             let other = "/mnt/other".to_string();
             let new = "/mnt/new".to_string();
@@ -5108,8 +5134,7 @@ mod tests {
                 )?;
                 assert!(kept, "{record}");
             }
-            let after: i64 = raw.query_row("SELECT total_changes()", [], |row| row.get(0))?;
-            assert_eq!(before, after, "{record}");
+            assert_eq!(before, rows(&raw)?, "{record}");
 
             catalog.set_destinations(std::slice::from_ref(&detached), &Idents::new())?;
             let gone: bool = raw.query_row(

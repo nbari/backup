@@ -151,6 +151,11 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             })
             .map(|target| shown_removal(target)),
     );
+    no_move_onto_a_destination(
+        &existing,
+        &request.add_destinations,
+        &request.remove_destinations,
+    )?;
     let original = existing.clone();
     let mut destinations = merge_strings(
         existing,
@@ -329,6 +334,31 @@ fn canonical_or_exact(value: &str) -> Option<String> {
 
 /// How a removal that named nothing is shown: a value that may name S3 and
 /// is not an S3 target is not (it may carry keys).
+/// A destination given up in an edit that adds one may be moving there (a
+/// disk out of a path that cannot be used): a path that is a destination
+/// already is not where it moves, and taking it as added would let the one
+/// given up go with its records.
+fn no_move_onto_a_destination(
+    existing: &[String],
+    add: &[String],
+    remove: &[String],
+) -> Result<()> {
+    if remove.is_empty() {
+        return Ok(());
+    }
+    let taken = add
+        .iter()
+        .find(|target| existing.contains(target) && !remove.contains(target));
+    match taken {
+        Some(taken) => Err(anyhow!(
+            "{} is a destination already: a destination given up in the same edit is not \
+             moved there. Give it up in an edit of its own, or add a path that is not one",
+            shown_removal(taken)
+        )),
+        None => Ok(()),
+    }
+}
+
 fn shown_removal(value: &str) -> String {
     if DestinationKind::may_name_s3(value.as_bytes()) {
         canonical_or_exact(value)
@@ -969,12 +999,13 @@ mod tests {
         let temp_dir = tempfile::tempdir()?;
         let disk = temp_dir.path().join("disk");
         let disk_target = disk.to_string_lossy().into_owned();
+        let other = temp_dir.path().join("other").to_string_lossy().into_owned();
         create(CreateBackupRequest {
             name: "demo".to_string(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: vec![PathBuf::from("/data")],
             files: Vec::new(),
-            destinations: vec![disk_target.clone()],
+            destinations: vec![disk_target.clone(), other.clone()],
         })?;
         let legacy = temp_dir.path().join("S3:CANARY");
         std::os::unix::fs::symlink(&disk, &legacy)?;
@@ -985,9 +1016,10 @@ mod tests {
             [legacy.to_string_lossy().as_ref(), disk_target.as_str()],
         )?;
         let before = SqliteCatalog::open_to_read(&db)?.destinations()?;
-        let [was] = before.as_slice() else {
-            return Err(anyhow!("{before:?}"));
-        };
+        let was = before
+            .iter()
+            .find(|destination| destination.target != other)
+            .ok_or_else(|| anyhow!("{before:?}"))?;
 
         let empty = temp_dir.path().join("empty").to_string_lossy().into_owned();
         let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
@@ -999,15 +1031,24 @@ mod tests {
         let shown = format!("{error:#}");
         assert!(shown.contains("its records would be lost"), "{shown}");
         assert!(!shown.contains("CANARY"), "{shown}");
-        let after = SqliteCatalog::open_to_read(&db)?.destinations()?;
-        let [still] = after.as_slice() else {
-            return Err(anyhow!("{after:?}"));
-        };
-        assert_eq!((still.id, still.ident), (was.id, was.ident));
+        assert_eq!(SqliteCatalog::open_to_read(&db)?.destinations()?, before);
+
+        // Nor to a path that is a destination already.
+        let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
+        req.remove_destination_ids = vec![was.id];
+        req.add_destinations = vec![other.clone()];
+        let error = edit(req)
+            .err()
+            .ok_or_else(|| anyhow!("a disk with records was moved onto another"))?;
+        assert!(
+            format!("{error:#}").contains("is a destination already"),
+            "{error:#}"
+        );
+        assert_eq!(SqliteCatalog::open_to_read(&db)?.destinations()?, before);
 
         let mut req = request(temp_dir.path(), "demo", &[], &[], &[], &[]);
         req.remove_destination_ids = vec![was.id];
-        assert_eq!(edit(req)?.destinations, Vec::<String>::new());
+        assert_eq!(edit(req)?.destinations, vec![other]);
         Ok(())
     }
 

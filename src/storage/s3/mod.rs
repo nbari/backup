@@ -175,11 +175,17 @@ impl Place {
 
     /// The place of the objects under `prefix` at the URL `url`.
     fn at(url: &url::Url, prefix: Option<&str>) -> Self {
-        // Compared as the server reads them: `%62` is `b`.
+        // Compared as the server reads them: `%62` is `b`, and `%2F` is a
+        // separator.
         let mut path: Vec<String> = url.path_segments().map_or_else(Vec::new, |segments| {
             segments
-                .filter(|segment| !segment.is_empty())
-                .map(percent_decoded)
+                .flat_map(|segment| {
+                    percent_decoded(segment)
+                        .split('/')
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
                 .collect()
         });
         if let Some(prefix) = prefix {
