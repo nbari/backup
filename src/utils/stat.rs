@@ -235,13 +235,12 @@ mod tests {
         let target = PathBuf::from(std::ffi::OsStr::from_bytes(b"../where\nthe link\xff leads"));
         std::os::unix::fs::symlink(&target, &link)?;
         let fifo = dir.path().join("p");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            0,
-        )?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
         let of = |path: &Path| Special::of(path, &std::fs::symlink_metadata(path)?);
 
         assert_eq!(of(&file)?, None);

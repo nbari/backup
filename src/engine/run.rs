@@ -3700,13 +3700,12 @@ mod tests {
         let link = backup.src.join("link");
         symlink("a.txt", &link)?;
         let pipe = backup.src.join("pipe");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &pipe,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o640),
-            0,
-        )?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()?
+                .success()
+        );
         fs::set_permissions(&pipe, fs::Permissions::from_mode(0o640))?;
         let catalog = || SqliteCatalog::open(&backup.cfg.join("t.db"));
         let kinds = |version| -> Result<Vec<(PathBuf, Special, u32)>> {
