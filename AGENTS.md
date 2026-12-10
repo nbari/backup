@@ -170,7 +170,8 @@ looked up in s3m's `config.yml` (`open::config_file`; in tests the loopback
 bucket `mock::shared`). It is enrolled like a disk, after
 `prove_create_only` (the provider refuses a second create, by PUT and by
 completion; the probe is `<root>.tmp/probe-<hex>`, swept at admission with
-the uploads of stopped writes), and checked against the destinations on
+the uploads of stopped writes), proved so again when `run` or `verify
+--repair` admits it, before anything is written there, and checked against the destinations on
 record by its `Place` (the origin and the whole path its client sends to).
 A stored target is never printed: messages name a destination by
 `storage::label` (an S3 target by its canonical spelling, anything that may
@@ -208,7 +209,11 @@ rebound by identity, its head its floor, no credit; another destination at its
 directory is detached) in `new`'s staging, and installed as `new` installs one.
 It writes nothing at the destination. A detached destination is taken back, with
 its records, by `edit --to` of the disk with its marker
-(`SqliteCatalog::set_destinations`).
+(`SqliteCatalog::set_destinations`). A disk on record at a path that may name
+S3 (an earlier release took it) with records of any kind is not given up in an
+edit that adds a destination unless the path added has its marker
+(`unmoved_disk`), and an edit that gives one up never adds a destination on
+record (`no_move_onto_a_destination`).
 
 `restore` (`src/engine/restore`) reads: it takes no lock and records nothing. It
 resolves the version and the files before the mnemonic is asked for, and checks

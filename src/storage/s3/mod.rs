@@ -130,13 +130,13 @@ impl fmt::Debug for S3Store {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Place {
     origin: String,
-    path: Vec<String>,
+    /// Bytes, as the server reads them: an escape need not be of text.
+    path: Vec<Vec<u8>>,
 }
 
 /// `segment` with each `%` and two hex digits as the byte they name (as a
-/// server reads a path); bytes that are not text are kept as the escapes
-/// they were.
-fn percent_decoded(segment: &str) -> String {
+/// server reads a path), whether or not the bytes are text.
+fn percent_decoded(segment: &str) -> Vec<u8> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -154,7 +154,7 @@ fn percent_decoded(segment: &str) -> String {
             at += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|_| segment.to_string())
+    out
 }
 
 impl Place {
@@ -177,19 +177,19 @@ impl Place {
     fn at(url: &url::Url, prefix: Option<&str>) -> Self {
         // Compared as the server reads them: `%62` is `b`, and `%2F` is a
         // separator.
-        let mut path: Vec<String> = url.path_segments().map_or_else(Vec::new, |segments| {
+        let mut path: Vec<Vec<u8>> = url.path_segments().map_or_else(Vec::new, |segments| {
             segments
                 .flat_map(|segment| {
                     percent_decoded(segment)
-                        .split('/')
+                        .split(|byte| *byte == b'/')
                         .filter(|part| !part.is_empty())
-                        .map(str::to_string)
+                        .map(<[u8]>::to_vec)
                         .collect::<Vec<_>>()
                 })
                 .collect()
         });
         if let Some(prefix) = prefix {
-            path.extend(prefix.split('/').map(str::to_string));
+            path.extend(prefix.split('/').map(|part| part.as_bytes().to_vec()));
         }
         Self {
             origin: url.origin().ascii_serialization(),
@@ -201,7 +201,7 @@ impl Place {
     /// endpoint's, the bucket's when it is in the path, the prefix's).
     #[must_use]
     pub fn has_segment(&self, segment: &str) -> bool {
-        self.path.iter().any(|part| part == segment)
+        self.path.iter().any(|part| part == segment.as_bytes())
     }
 
     /// Whether one of `self` and `other` is in the other (or they are one).

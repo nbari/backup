@@ -605,6 +605,12 @@ fn places_nest_by_the_whole_path() -> anyhow::Result<()> {
     assert!(at("http://x:9000/bucket/p%2Fns", None)?.has_segment("ns"));
     assert!(at("http://x:9000/bucket%2fp/ns", None)?.nests(&at("http://x:9000/bucket/p", None)?));
     assert!(at("http://x:9000/b%75cket/%6Es", None)?.nests(&at("http://x:9000/bucket/ns", None)?));
+    // An escape of a byte that is not text is read too, in either case.
+    assert!(at("http://x:9000/bucket/ns%2Fb%FF", None)?.has_segment("ns"));
+    assert_eq!(
+        at("http://x:9000/bucket/a%ff", None)?,
+        at("http://x:9000/bucket/a%FF", None)?
+    );
     Ok(())
 }
 
