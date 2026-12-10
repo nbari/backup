@@ -1,8 +1,8 @@
 # Design
 
 This document defines the architecture and the data-plane logic for `backup`.
-It is the reference for implementation; the storage backends themselves are not
-built yet.
+It is the reference for implementation: what is built says so (and §10 keeps
+the list); the rest is the plan.
 
 ## 1. Goal & positioning
 
@@ -15,6 +15,9 @@ an **untrusted store / shared VM**, built for a specific workflow:
 > hours). The desired state is fixed the instant the snapshot completes; the
 > upload merely realizes it. SQLite is used precisely because a metadata-only
 > snapshot is fast, transactional, and queryable (§6.7).
+
+That split is the target. Today `run` hashes, seals and stores in one command,
+and a stopped run keeps what it stored (§6.7, §10).
 
 Three choices define it:
 
@@ -36,10 +39,12 @@ Three choices define it:
 - **Untrusted:** the remote store (S3 or a host you don't control) — it may read,
   tamper, reorder, roll back, truncate, or delete what it holds.
 - **Guarantees:** content is unreadable without the mnemonic; the store learns
-  only opaque blobs and their count/size distribution; tampering and rollback are
-  detectable (§7); and **malicious deletion / ransomware** is resisted by an
-  append-only credential + Object Lock, so a compromised backup runner can add
-  but cannot read or destroy history (§7).
+  opaque blobs and their count and sizes, and from the heads how many catalogs
+  were published and the latest version number (§7); tampering is detectable,
+  and a writer refuses a head below the floor it recorded (§6.5 Admission;
+  rollback seen by a reader is #41). **Malicious deletion / ransomware** is to
+  be resisted by an append-only credential + Object Lock (planned, #39), so a
+  compromised backup runner could add but not read or destroy history (§7).
 - **Out of scope:** an attacker with code execution on the trusted machine while
   a backup runs (can read the live naming key / mnemonic input). See the
   `.wkey` note in §3.
@@ -71,8 +76,8 @@ Three choices define it:
   sources. `restore` derives what it needs from the mnemonic and does not use
   the cache.
 - Per-unique-file: a random **content key** is generated and **wrapped** to the
-  public key (`encrypted_key` + `ephemeral_public_key` in `Files`). This already
-  exists; the data plane will use it to encrypt the file's bytes.
+  public key (`encrypted_key` + `ephemeral_public_key` in `Files`); the blob
+  of the content is sealed under it (§6.3).
 - Keys, and the program's own buffers that plaintext passes through while it
   is sealed, opened, hashed or copied, are wiped when they are dropped
   (`Zeroizing`, and the cipher's own `zeroize`); the buffers inside zstd, the
@@ -92,7 +97,7 @@ Three choices define it:
   track version intervals (`first_version`, `last_version`); `Versions`
   records runs.
 - Files carry a durable id (`FileNames.name_id`) used by `view <name> <id>` and
-  the future `restore`.
+  `restore`.
 - Paths/names are plaintext **by design** (browsable map); content ids are keyed
   so a leaked catalog can't confirm known files or correlate content.
 - Every source path and every name found under it (`Paths.path`,
@@ -104,11 +109,14 @@ Three choices define it:
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (currently 7). A database is opened only
-  if it carries both, and it is looked at through a read-only connection before
-  anything is written, so a refused database is left exactly as it was. There
-  are no migrations while no real backups exist; the ordered migration list
-  starts from this number when the format next changes. 0.1.x knew neither mark
+  is a number in `PRAGMA user_version`: 12 (`FORMAT_WITHOUT_S3`, which 0.4.0
+  opens too), and 13 from the transaction that enrolls the first S3
+  destination on (`CATALOG_FORMAT`, never to go back). A database is opened
+  only if it carries both, and it is looked at through a read-only connection
+  before anything is written, so a refused database is left exactly as it
+  was. There are no migrations while no real backups exist; the ordered
+  migration list (#25) starts from the format of the first release meant for
+  them. 0.1.x knew neither mark
   and called the versions table `BackupVersions`, so it fails when it opens a
   current catalog instead of writing to it.
 
@@ -125,9 +133,10 @@ Provides:
 - **Fast snapshot, deferred multi-destination upload** — point-in-time state in
   minutes; bytes moved later, resumably, to one or more targets (§6.7).
 - **Browsable local catalog** with restore selection by id / path / version (§4).
-- **Zero-knowledge store** — only opaque encrypted blobs and an encrypted catalog
-  leave the host (§7).
-- **Content-defined dedup + compress-then-encrypt** for changing files (§6).
+- **Zero-knowledge store** — only opaque encrypted blobs, the sealed catalog,
+  and the small tagged heads and marker leave the host (§7).
+- **Whole-file dedup + compress-then-encrypt** (content-defined chunking for
+  changing files is planned, §6.1, #42).
 
 Accepts (tradeoffs to keep in view):
 - **Per-backup dedup scope** (keyed by the naming key) — no cross-tenant
@@ -144,7 +153,7 @@ Accepts (tradeoffs to keep in view):
 - **Single mnemonic** is the only recovery root (loss = total loss).
 - The snapshot/upload split introduces a **consistency window** to manage (§6.7).
 
-## 6. Data-plane logic (to build)
+## 6. Data-plane logic (partly built)
 
 The unit of storage is a **content-defined chunk**. A file's content is a
 **manifest**: an ordered list of chunk ids. Whole-file storage is the degenerate
@@ -169,8 +178,8 @@ catalog + naming key); no round-trip to the store.
 ### 6.3 Per-chunk blob — compress then encrypt (#1)
 `compress(chunk)` then `encrypt(chunk)`, in that order:
 - **Compression (#5):** zstd ~3 by default, recorded with a **1-byte codec tag**
-  so codecs are pluggable (e.g. xz/lzma as a higher-ratio option) and
-  incompressible chunks can be stored raw.
+  so codecs are pluggable (e.g. xz/lzma as a higher-ratio option); a reader
+  takes raw (tag 0) too, but the writer always uses zstd.
 - **Encryption (#4).** A blob is sealed with ChaCha20-Poly1305 under a random
   content key that seals this one blob and nothing else (a re-seal of the same
   content draws a new key). The associated data is `content_id ‖ version ‖
@@ -242,17 +251,18 @@ of a single hash.
 
 ### 6.5 Storage trait, backends & packs (#3, #8)
 ```
-enum ObjectKey { Blob(BlobId), Catalog(generation), Head(generation), Marker }
-trait BlobStore { put(key,bytes); create(key,bytes); get(key[,range]); head(key);
-                  highest(heads|catalogs); list_blobs(); delete(key); }
+enum ObjectKey { Blob(BlobId, BlobDigest), Catalog(generation), Head(generation), Marker }
+trait BlobStore { put(key,bytes); put_spooled(key,spool); create_spooled(key,spool);
+                  get(key[,range]); get_whole_into(key,len,sink); head(key);
+                  highest(heads|catalogs); list_blobs(); sweep_exclusive(); delete(key); ... }
 ```
 The engine names an object by what it is, a typed key, and each backend maps
 the key to its own path or object name (`src/storage`). A `BlobId` can only be
-made from lowercase hex, so a key is a single name with no separator and no
-`..` in it. (What the filesystem makes of the resulting path is another matter,
-and intended: a directory store follows links, so it can be laid out with them,
-and on a filesystem that finds names in any case it finds a blob under a name
-spelled otherwise.) `run` and `verify` use nothing but the trait, through
+made from lowercase hex, so no name has `..` in it. A disk names a blob by its
+id (`<ab>/<cd>/<id>`), S3 by its id and the BLAKE3 of its encoding
+(`blobs/<id>.<hash>`). (On a filesystem that finds names in any case, a blob
+is found under a name spelled otherwise; below a destination's directory no
+link is followed, see below.) `run` and `verify` use nothing but the trait, through
 `Store`, the closed set of backends; `DestinationKind::of_target` is the one
 place that tells an `s3://` target from a path. Every backend passes the same
 contract tests (`storage::contract`).
@@ -260,7 +270,7 @@ contract tests (`storage::contract`).
 - `put` replaces an object that is there; no workflow writes a blob with it.
   `run` and `verify --repair` write a blob only through `store_blob`, which
   creates it only where nothing is at its name and takes one that is there with
-  exactly its bytes (`create_spooled`, #39): the catalog records what the
+  exactly its bytes (`create_spooled`): the catalog records what the
   sealed bytes are (`blob_len`, `blob_hash`).
 - `get` with a range gives exactly those bytes or fails; `head` tells "absent"
   from "could not tell", which is an error.
@@ -289,9 +299,10 @@ contract tests (`storage::contract`).
   filesystem backend compares an object that is there first; otherwise it
   writes to `.tmp/`, syncs and links the file to its name, or, where there are
   no hard links, renames it with no replacement (`RENAME_NOREPLACE`, Linux and
-  macOS). A filesystem with neither, or one that cannot sync a directory, cannot
-  have objects created on it: a name is never seen before its bytes are whole
-  and on disk. Heads, catalogs and markers are only ever created, never
+  macOS). A filesystem with neither cannot have objects created on it; one that
+  cannot sync a directory can have blobs (a repair finds one missing and writes
+  it again), never heads, catalogs or markers: their name is never seen before
+  their bytes are whole and on disk. Heads, catalogs and markers are only ever created, never
   replaced. A write that is stopped leaves its file in `.tmp/`; admission for a
   run or a repair, under the backup's lock, removes the temporary files there
   that were not written to for a day (`sweep_exclusive`): regular files with a
@@ -325,8 +336,11 @@ contract tests (`storage::contract`).
   through a link, so a path changed meanwhile does not lead it elsewhere.
   A stray entry in a destination's `heads/` makes the discovery of its tip
   fail, naming the entry (nothing is lost; the entry is removed by hand).
-- **Enrollment** (`new`, and `edit` for a local destination that is added)
-  gives a destination its identity: the marker `destination`, 16 random bytes
+- **Enrollment** (`new`, and `edit` for a destination that is added, a disk or
+  S3) gives a destination its identity; at S3 it first proves that the
+  provider refuses a second create, by PUT and by the completion of an upload
+  in parts (`prove_create_only`, on a probe `<root>.tmp/probe-<hex>`). The
+  identity is the marker `destination`, 16 random bytes
   tagged with the catalog key (so `edit` needs the key cache, or asks for the
   phrase, to add one). A marker that is there and is this backup's is
   adopted with its identity, after it is created again with the same bytes (a
@@ -337,9 +351,10 @@ contract tests (`storage::contract`).
   records the identity (`Destinations.ident`, unique; a local destination
   cannot be recorded without one).
 - **Admission** (`run`, `verify --repair`) comes before anything that is
-  recorded of a destination is trusted or anything is written there: the
-  destination's directory and the namespace are opened and held for the whole
-  command (`Store::pinned`), the marker is read whole (57 bytes), its tag
+  recorded of a destination is trusted or anything is written there: a
+  disk's directory and namespace are opened and held for the whole command
+  (`Store::pinned`; for S3 it holds nothing open), an S3 destination proves
+  create-only again, the marker is read whole (57 bytes), its tag
   checked and its identity compared with the one on record (another disk, or
   two disks swapped, is refused), and the highest head is fenced against what
   the catalog knows: never below the floor (`floor_gen`, `floor_head`), at the
@@ -382,7 +397,8 @@ contract tests (`storage::contract`).
   error that names it). No destination is made, by `new` or `edit`, at or
   below a name where the configuration directory keeps the files of any
   backup (catalog and journal files, key caches, locks, the list of skipped
-  files, staging directories, whatever the case of the letters), however the
+  files, staging and publication directories, whatever the case of the
+  letters), however the
   path leads there (the directory is known by its device and file number
   along the resolved path, so another mount of it counts too); a staging
   directory that this user cannot open is another user's and is left; and a
@@ -394,21 +410,24 @@ contract tests (`storage::contract`).
 
 A backup has one or more **destinations** (§6.7, #19), each one of two backends:
 
-- **Filesystem backend (a universal adapter).** Writes packs/blobs to a
-  configured path (sharded tree, temp-file + atomic rename) — the "distributed
-  tree" of #3. Because the target is just a path, this **transparently covers**
+- **Filesystem backend (a universal adapter, built).** Writes blobs to a
+  configured path (sharded tree, a temporary file in `.tmp/` linked to its
+  name, or renamed without replacing) — the "distributed tree" of #3. Because the target is just a path, this **transparently covers**
   NFS, external/removable drives, and any FUSE/userspace mount — `s3fs`, `rclone
   mount`, **Cryptomator**, Dropbox/Drive folders — with no backend-specific code.
-- **S3 backend via [`s3m`](https://github.com/s3m/s3m).** Depend on the `s3m`
-  crate's `s3` client (its own reqwest+rustls+ring-signed implementation) for a
-  **vendor-agnostic** native S3 path — AWS, MinIO, Backblaze B2, Wasabi, Ceph
-  RGW, Cloudflare R2, anything S3-compatible via a configurable endpoint/region —
-  with **resumable multipart** uploads. `backup` hands it **already
-  compressed+encrypted** packs, so `s3m` is the **transport only**; `backup` owns
-  the crypto (no double-encryption). Reuse `s3m`'s host/credentials config model
-  for destinations (§6.7). Integration is in-process via the library (same
-  author, dependency stack, lints, and edition → low friction); confirm the exact
-  `s3m::s3` API surface at implementation.
+- **S3 backend on [`s3m-core`](https://github.com/s3m/s3m) (built,
+  `storage::s3`).** `s3m-core` 0.27 without its `stream` feature: the S3 client
+  and s3m's host configuration, nothing of s3m's own upload pipeline. A
+  **vendor-agnostic** native S3 path — AWS, Backblaze B2, Wasabi, Ceph RGW,
+  Cloudflare R2, RustFS, anything S3-compatible via a configurable
+  endpoint/region. Everything of a backup is under `<prefix>/<namespace>/`:
+  `blobs/<id>.<hash>`, `catalog/<g>`, `heads/<g>` and the marker
+  `destination`, each created only where nothing is (`If-None-Match: *`). A
+  blob longer than 128 MiB goes up in parts, from its range of the spool; an
+  upload that is stopped is not resumed: the next admission aborts it, and
+  the blob is sent again. `backup` hands it **already compressed+encrypted**
+  blobs, so `s3m-core` is the **transport only**; `backup` owns the crypto (no
+  double-encryption). The hosts are those of s3m's `config.yml` (§6.7).
 
 - **Packs (object store):** chunks are aggregated into **pack objects**
   (~16–128 MiB) with an index, to avoid huge object counts (S3 request
@@ -425,7 +444,7 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   directory, not the system's temporary directory, which is often memory),
   with the digest of the blob taken while it is written. The directory is
   tried before any work: a file without a name is made there and dropped. A destination is
-  written from the spool (`put_spooled`), a copy is read into one or into a
+  written from the spool (`create_spooled`, through `store_blob`), a copy is read into one or into a
   digest (`get_whole_into`), and a restore opens a blob straight into the
   temporary file of its file. So the memory of `run`, `verify`, a repair and
   `restore` is bounded by the number of workers, not by the files. `verify`
@@ -484,6 +503,9 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
 - `Paths` / `Versions` otherwise unchanged.
 
 ### 6.7 Snapshot / upload split (#19, #8)
+*The target; today `run` reads, hashes and seals each changed file as it scans,
+in one command (§10 note). What is built is marked "Today".*
+
 `run` is a **fast, metadata-only snapshot**: walk the tree, `stat` each file
 (size, mtime, inode/ctime), and diff against the catalog's stored signatures —
 **no file contents are read**, so it completes in minutes even on large trees.
@@ -523,10 +545,12 @@ happen here, **not** at `run`.
   instead of trusting `stat`.
 - **Destinations & credentials (C):** each backup has one or more destinations
   (§6.5) — filesystem paths (mounts, drives, FUSE) and/or S3 targets — configured
-  per backup. Filesystem destinations are just paths; S3 destinations reuse
-  `s3m`'s host config (endpoint/region/bucket/prefix). **Credentials are never
-  stored in the catalog** — they come from the environment / `s3m`'s config /
-  profile / IAM role.
+  per backup. Filesystem destinations are just paths; an S3 destination is a
+  target `s3://host/bucket/prefix` whose host (endpoint, region, keys) is one
+  of s3m's `config.yml` (`$S3M_HOME`, otherwise `~/.config/s3m`). **Credentials
+  are never stored in the catalog**: static keys from that file, which
+  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` override when set; there is
+  no profile, session token or IAM role.
 - A **version is sealed per destination** — recoverable from a destination
   alone only once **all its chunks have landed there** and a catalog that has
   the version is published there. With several destinations, S3 may be sealed
@@ -629,8 +653,8 @@ a directory, pipe or device at its path is neither counted nor read. A catalog
 commit is synced to disk before it returns (`synchronous = FULL`, with
 `fullfsync` for macOS): the write of a blob is
 on record before the blob is put, and it counts only by the commit that
-records it. The store syncs a blob's file before the rename
-that puts it in place, and then the directory it is in, and once the name of
+records it. The store syncs a blob's file before it is linked to its name (or
+renamed there without replacing), and then the directory it is in, and once the name of
 each directory that leads to it from the root (and of what had to be made above
 the root): a copy is recorded only after the store returns, so a record does
 not outlast its blob in a power failure. A blob found in place is taken only
@@ -644,8 +668,8 @@ directory at a destination meanwhile can change a blob after it was looked at
 for the last time, as it can at any time after a copy is recorded, and only
 `verify --deep` tells. A filesystem that has no sync for a
 directory is taken at its word. `verified` means found in place with the recorded size; `verify --deep`
-reads every recorded copy and compares its bytes with the digest. A filesystem destination is its absolute path; nothing
-ties the record to the disk mounted there (a store identifier would). `run` backfills the current snapshot only; a file that only
+reads every recorded copy and compares its bytes with the digest. A filesystem destination is its absolute path; its marker
+ties the record to the disk mounted there (§6.5 Enrollment, Admission). `run` backfills the current snapshot only; a file that only
 earlier versions have is not copied to a destination added later.
 
 ### 6.8 File metadata, directories & special types (A)
@@ -666,23 +690,27 @@ A faithful restore needs more than bytes:
 
 ## 7. Zero-knowledge store & integrity
 
-- The store holds **only**: opaque pack/large-file objects, an **encrypted
-  catalog** (sealed to the public key and tagged with the catalog key) for
-  disaster recovery, and a tagged head that names the latest one. It never sees
-  plaintext paths/names.
+- The store holds **only**: opaque whole-file blobs (packs later), the
+  **encrypted catalogs** (sealed to the public key and tagged with the catalog
+  key) for disaster recovery, a tagged head for each that names it (in clear:
+  its generation, the latest version, the destination's identity, the
+  catalog's length and hash), and the destination's marker (its identity,
+  tagged). An S3 destination also holds, for a moment, the probe of a
+  create-only check. It never sees plaintext paths/names.
 - The local plaintext catalog is the browsable map; the encrypted copy on the
   store is what a fresh machine restores from (mnemonic + store → rebuild).
 - **Catalog upload is automatic and needs no prompt.** The catalog is a *critical
   dependency* — blobs are unrecoverable without it — so at the end of every
-  successful run/upload the `<name>.db` is **sealed to the public key and pushed
-  automatically to every configured destination** (no separate command, no
-  operator action to forget) — so the catalog inherits the multi-destination
+  run, and of a repair, the `<name>.db` is **sealed to the public key and
+  published automatically at every admitted destination that is owed it**
+  (Publication, below; no separate command, no operator action to forget) — so the catalog inherits the multi-destination
   redundancy of #19 for free. Sealing needs only the public key, and the tag the
   catalog key cached in `.wkey`, so a cron host can do both; only **pulling it
   back** for DR needs the mnemonic. The local `.wkey` is **never** uploaded. **At scale, don't re-upload the whole `.db`
   every run** (it holds every chunk id and can grow large): ship the delta
   (changed SQLite pages / WAL), or split a small **per-run manifest** (pushed
-  every run) from the large **chunk index** (synced incrementally).
+  every run) from the large **chunk index** (synced incrementally). Today the
+  whole catalog is sealed each time (#46).
 - **Publication (implemented, #35).** At the end of a run, and of a repair, the
   catalog is published at every admitted destination when one of them is
   owed it: its credit (`acked_gen`) is below the generation of a replaced
@@ -715,9 +743,11 @@ A faithful restore needs more than bytes:
   version, fails a check (a catalog that is only older in what it records of
   the copies does not), and a repair takes the credit off (the
   floor stays) and publishes there again.
-- **Store layout:** well-known keys so a fresh client can bootstrap — the sealed
-  catalog object, the latest manifest, and a `packs/` prefix. DR = fetch manifest
-  + sealed catalog → decrypt with the mnemonic → restore.
+- **Store layout:** well-known names under the backup's namespace so a fresh
+  client can bootstrap: the marker `destination`, `heads/<g>`, `catalog/<g>`,
+  and the blobs (`<ab>/<cd>/<id>` on a disk, `blobs/<id>.<hash>` at S3). DR =
+  `recover`: marker → highest head → sealed catalog, each checked with the
+  catalog key → unseal with the mnemonic → restore (§8).
 - Because the uploaded `<name>.db` is **sealed to the public key**, it can live on
   any untrusted third party (not just the blob store) without exposing data —
   useful for off-site/redundant copies, with no change to the trust model.
@@ -742,9 +772,11 @@ A faithful restore needs more than bytes:
   tagged as a stream, its length first (`utils::tag`). The tags come with the
   catalog upload and recovery of #35. A tag gives **authenticity** only: an
   older genuine catalog still verifies, so **rollback/truncation** detection
-  comes from **locally remembered trusted state** (the client keeps the latest
-  version it saw and refuses an older one, #41); a fresh client has none, and
-  trusts the latest genuine catalog it is given on first use. Whoever holds the
+  comes from **locally remembered trusted state**. Today a writer keeps, for
+  each destination, the floor it recorded (`floor_gen`, `floor_head`) and
+  refuses a head below it at admission (§6.5); a reader (`restore`) and a
+  fresh client have none, and the latter trusts the latest genuine catalog it
+  is given on first use (#41). Whoever holds the
   `.wkey` of a backup can tag catalogs for it (it can already add anything a run
   adds), but cannot decrypt any content.
 - **Append-only / immutability (ransomware defense).** The data model is
@@ -757,14 +789,18 @@ A faithful restore needs more than bytes:
   even overwrites are blocked until a retention period expires. This pairs with
   the write-only host: a compromised cron host can then neither **read** (public
   key only) nor **delete** — it can only add. Deletion is therefore *not* a
-  routine-client capability (see `prune`, §8).
-- Inherent leak (all dedup tools): the store sees **chunk count and size
-  distribution**.
+  routine-client capability (see `prune`, §8): a run deletes only its own
+  temporary objects (a create-only probe, an upload in parts that stopped, a
+  stale temporary file), best effort, and works without delete permission
+  (what it could not remove is left). The credential and Object Lock are #39.
+- Inherent leak (all dedup tools): the store sees **blob (later chunk) count
+  and size distribution**, and from the heads how many catalogs were published
+  and the number of the latest version.
 
 ## 8. Restore, verify, prune & operations
 
-- **Recover** (`engine::recover`, `backup recover NAME --from PATH
-  [--generation N]`): under the backup's lock and only where nothing of a
+- **Recover** (`engine::recover`, `backup recover NAME --from
+  PATH|s3://host/bucket/prefix [--generation N]`): under the backup's lock and only where nothing of a
   backup of the name is (the checks of `new`). The phrase gives the keys and
   the namespace. At the destination the marker, then the head (the highest, or
   `N`) are read and checked with the catalog key, and the head must name the
@@ -777,7 +813,11 @@ A faithful restore needs more than bytes:
   to the same directory (device and number, or links followed); every other
   destination on record at that directory is detached (kind `detached`, target
   `detached:<identity>`, no store, its records kept; `edit --to` of a disk with
-  its marker takes the row back, records and floor included); publication `N`, which the catalog it seals could
+  its marker takes the row back, records and floor included). From S3 the
+  destination is bound by its canonical target, and every other S3 row on
+  record is probed by its marker: one with the source's marker is that
+  destination under another name and is detached as `detached-s3:<identity>`;
+  a detached row is taken back only at a place of the kind it was. Publication `N`, which the catalog it seals could
   not hold, is recorded, the head acknowledged at the source and made its
   floor, its credit 0 (the next run or repair publishes there again before a
   version is sealed there), and `catalog_gen` at least `N`. A peer that got the
@@ -804,7 +844,7 @@ A faithful restore needs more than bytes:
   from it work. That is what the fence is for: a catalog older than a
   destination does not write there.
 
-- **Restore** (fills the current placeholder): resolve the target (file id /
+- **Restore**: resolve the target (file id /
   path / whole snapshot at a version) → read each file's manifest (ordered chunk
   ids) → fetch each chunk (pack range or object) → unwrap its content key with
   the mnemonic → decrypt → decompress → concatenate in order → verify the
@@ -814,8 +854,9 @@ A faithful restore needs more than bytes:
   already-restored targets → apply **mode/owner** → set **mtime last** (writing
   resets it). Selection by id/path/version already exists in `view`.
 
-  **What is in place** (whole-file blobs, filesystem destinations): `restore
-  NAME [TARGET] --into DIR [--version N] [--overwrite]`.
+  **What is in place** (whole-file blobs, filesystem and S3 destinations; an S3
+  row that was never enrolled is not read): `restore NAME [TARGET] --into DIR
+  [--version N] [--overwrite] [--literal]`.
   - The version and the files are resolved before the mnemonic is asked for.
     The keypair is derived from the mnemonic once and compared with the public
     key of the catalog before a blob is fetched or anything is created in the
@@ -883,8 +924,8 @@ A faithful restore needs more than bytes:
   Lock retention expiry. The routine, always-exposed backup runner never deletes.
 - **Locking (B):** a catalog lock prevents concurrent `run`/`prune` on the same
   backup from corrupting state. *Implemented:* every command that writes to a
-  backup (`run`, `verify --repair`, an `edit` that changes something, `new`)
-  holds an exclusive `flock` on `<name>.lock` in the config directory; `prune`
+  backup (`run`, `verify --repair`, an `edit` that changes something, `new`,
+  `recover`) holds an exclusive `flock` on `<name>.lock` in the config directory; `prune`
   will take the same lock. A second process fails at once with exit status 75
   (`EX_TEMPFAIL`), before it asks for the mnemonic; `run` and `verify --repair`
   can wait with `--wait`. The kernel drops the lock when the holder exits, so
@@ -894,8 +935,8 @@ A faithful restore needs more than bytes:
   and a run that fails waits for its workers before it returns, so the lock is
   not free while something of a failed or abandoned run still writes to the
   catalog or puts a blob in place (the skipped-files log, a diagnostics file,
-  is outside this guarantee). Read-only commands (`show`, `view`, a `verify`
-  without `--repair`) take no lock.
+  is outside this guarantee). Read-only commands (`show`, `view`, `restore`, a
+  `verify` without `--repair`) take no lock.
 
 ## 9. Future / deferred
 
@@ -908,15 +949,14 @@ A faithful restore needs more than bytes:
   **metadata-only view key** — a capability that unlocks the *map* (paths/names)
   without granting content access (content stays mnemonic-only) — and for an
   opt-in plaintext catalog where a remote browse UI is wanted.
-  **Forward-compatibility (avoid a breaking change):** keep the uploaded catalog
-  in a **versioned, tagged envelope** (its own envelope version, §6.6), and
+  **Forward-compatibility (avoid a breaking change):** the uploaded catalog
+  is in a **versioned, tagged envelope** (`backupc\0 ‖ 1 ‖ …`, built), and
   make any view key a new **HKDF-labeled** subkey of the mnemonic seed (like the
   naming key). Then encrypted / view-key / plaintext modes are interchangeable
   later with no on-disk or wire-format break.
 - **Nice-to-have (later):** snapshot tags/labels (name a version "pre-upgrade")
   alongside numeric versions; upload throttling, retry/backoff and parallelism
-  knobs; S3 storage-class / lifecycle (cold tiers); and fixing the pre-existing
-  `-c/--config` bug (`run`/`view`/`edit` ignore it and always use `~/.backup`).
+  knobs; S3 storage-class / lifecycle (cold tiers).
 - **Known limitation — key rotation:** the asymmetric model makes rotating the
   keypair expensive (re-wrap every chunk key); multi-recipient (§6.3) covers the
   "more than one keyholder" need without rotation.
@@ -941,51 +981,59 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [x] `restore` command wired as a placeholder (replaced by the real one below)
 
 ### Phase 1 — local content round-trip
-- [ ] `run` refactor: metadata-only, stat-based change detection (§6.7)
+- [ ] `run` refactor: metadata-only, stat-based change detection (§6.7, #37)
 - [ ] File metadata capture: mode/uid/gid/mtime, symlinks (not followed), empty
-      dirs, special files, hardlinks (§6.8)
+      dirs, special files, hardlinks (§6.8, #37)
 - [x] Compression: zstd + codec tag (§6.3)
 - [x] Per-content encryption: ChaCha20-Poly1305, content id + codec bound as AAD,
       per-content key wrapped to the public key (whole-file blobs; per-chunk later) (§6.3)
-- [x] Local `Storage` backend (sharded blobs, temp+rename) (§6.5)
+- [x] Local `Storage` backend (sharded blobs, temp + link, or rename without
+      replacing) (§6.5)
 - [x] Storage backend trait with typed object keys and a backend contract test
       suite; `run` and `verify` use only the trait (§6.5)
-- [x] `restore` from filesystem destinations: fetch → decrypt → decompress →
-      verify the keyed digest → write below `--into` (§8)
+- [x] `restore` from filesystem and S3 destinations: fetch → decrypt →
+      decompress → verify the keyed digest → write below `--into` (§8)
 - [ ] `restore`: re-apply attributes, links, empty directories (§6.8, §8)
-- [x] Catalog lock against concurrent `run`/`verify --repair`/`edit`/`new` (§8);
-      `prune` takes it when it exists
+- [x] Catalog lock against concurrent `run`/`verify --repair`/`edit`/`new`/`recover`
+      (§8); `prune` takes it when it exists
 
-### Phase 2 — chunking & packs
-- [ ] FastCDC chunking + file manifests (`FileChunks`) (§6.1, §6.4)
-- [ ] Schema migration: `Chunks` / `ChunkKeys` / manifest `Files` / `Entries` table (§6.6)
-- [ ] Pack files + index (§6.5)
-
-### Phase 3 — remote & redundancy
+### Phase 2 — remote & redundancy
 - [x] Filesystem backend (any path/mount/FUSE: NFS, drives, s3fs, Cryptomator) (§6.5)
-- [ ] S3 backend via `s3m` (vendor-agnostic, resumable multipart) (§6.5)
-- [x] Multi-destination upload (filesystem, parallel), per-destination upload
-      state + sealing, and resuming an interrupted run (§6.7, #19)
+- [x] S3 backend on `s3m-core` (vendor-agnostic; blobs above 128 MiB in parts,
+      created only where nothing is; a stopped upload is sent again, not
+      resumed) (§6.5, #34)
+- [x] Multi-destination upload (filesystem and S3, parallel), per-destination
+      upload state + sealing, and resuming an interrupted run (§6.7, #19)
 - [~] Streaming + scratch/buffer dir (§6.5, #8): files are sealed, checked,
       copied and restored as streams (blob version 2), with a spool in the
       temporary directory (`--temp-dir`); packs later
-- [~] Destinations config via `-t/--to` done; S3 credential sourcing later (§6.7)
-- [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7)
-- [ ] `status` command (§8)
-- [ ] Automatic sealed-catalog upload (incremental, not whole-`.db`) + store layout / DR pull (§7)
+- [x] Destinations config via `-t/--to`; S3 hosts and keys from s3m's
+      `config.yml`, overridden by `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (§6.7)
+- [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7, #39)
+- [ ] `status` command (§8, #40)
+- [x] Automatic sealed-catalog upload + store layout + DR pull (`recover`) (§7, #35)
+- [ ] Incremental catalog sync, not the whole `.db` each time (§7, #46)
 
-### Phase 4 — integrity & lifecycle
+### Phase 3 — integrity & lifecycle
 - [x] Catalog and head tags with the mnemonic-derived catalog key (§7, #32)
-- [ ] Tag the uploaded catalogs and check them at recovery (#35); local rollback
-      state (#41) (§7)
+- [x] Tag the uploaded catalogs and check them at recovery (#35)
+- [~] Rollback state: a writer fences each destination's heads against the
+      floor it recorded (§6.5); a reader's check is #41 (§7)
 - [x] `verify`/`check` `--repair` — existence and size check + repair (copy from a
       healthy destination after comparing it with the recorded digest, else work
       from an unrecorded copy that matches, else re-seal from source); `--deep` reads
       and re-hashes every recorded copy (§8)
-- [ ] `prune` + GFS retention policy, on a separate delete-capable credential (§8)
+- [ ] Ordered catalog migrations, before the first release meant for real
+      backups (§4, #25)
+- [ ] `prune` + GFS retention policy, on a separate delete-capable credential (§8, #44)
+
+### Phase 4 — chunking & packs
+- [ ] FastCDC chunking + file manifests (`FileChunks`) (§6.1, §6.4, #42)
+- [ ] Schema migration: `Chunks` / `ChunkKeys` / manifest `Files` / `Entries` table (§6.6)
+- [ ] Pack files + index (§6.5, #43)
 
 ### Phase 5 — nice-to-have / later
-- [ ] Multi-recipient encryption (§6.3)
+- [ ] Multi-recipient encryption (§6.3, #45)
 - [ ] Async `watch` mode (§9, #6)
 - [ ] Snapshot tags/labels (§9)
 - [ ] Upload throttling / retry-backoff / parallelism; S3 storage classes (§9)
@@ -994,7 +1042,7 @@ the least risk; nothing in a later phase blocks an earlier one.
       once in `start` and threaded through `GlobalArgs`) (§9)
 
 > Note — behavior change in Phase 1: today's `run` hashes file content during the
-> scan. The target (§6.7) makes `run` metadata-only and moves
+> scan, and seals and stores it in the same command. The target (§6.7) makes `run` metadata-only and moves
 > hashing/CDC/dedup into the upload phase, so each changed file is read once.
 
 ## 11. Issue backlog mapping
@@ -1003,11 +1051,11 @@ This document consolidates the early design issues; each maps to a section here.
 
 | Issue | Topic | Section | Status |
 |---|---|---|---|
-| #1 | compress then encrypt | §6.3 | decided |
-| #3 | backup layout / restore-to-root / distributed tree | §6.5, §8 | decided |
-| #4 | ChaCha20-Poly1305 default, AES-256 fallback, chunk encrypt | §6.3 | decided |
-| #5 | zstd compression (xz optional) | §6.3 | decided |
-| #6 | async change tracking (watch mode) | §9 | future |
-| #8 | streaming to S3, buffer dir, split size | §6.5, §6.7 | designed |
+| #1 | compress then encrypt | §6.3 | implemented |
+| #3 | backup layout / restore-to-root / distributed tree | §6.5, §8 | implemented (restore to a directory) |
+| #4 | ChaCha20-Poly1305 default, AES-256 fallback, chunk encrypt | §6.3 | implemented (ChaCha20-Poly1305) |
+| #5 | zstd compression (xz optional) | §6.3 | implemented (zstd) |
+| #6 | async change tracking (watch mode) | §9 | future (issue closed) |
+| #8 | streaming to S3, buffer dir, split size | §6.5, §6.7 | implemented (whole-file blobs) |
 | #18 | list files with id to restore | `view`/`browse` | **implemented** |
-| #19 | back up to multiple locations (S3 + mount) | §6.7 | designed |
+| #19 | back up to multiple locations (S3 + mount) | §6.7 | **implemented** |

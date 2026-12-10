@@ -3,8 +3,8 @@
 `backup` is an early-stage Rust CLI for building a secure, content-addressable
 backup system.
 
-The implementation covers the metadata engine, key management, and the local
-write path: scanning files, computing keyed content identifiers, detecting
+The implementation covers the metadata engine, key management, and the write
+path: scanning files, computing keyed content identifiers, detecting
 changes, tracking versions, and **compressing, encrypting, and writing
 content-addressed blobs** to one or more destinations (local directories and
 S3-compatible buckets), and restoring the files of a version from them.
@@ -19,7 +19,7 @@ Implemented:
 - track configured files and directories
 - scan the filesystem
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
-- per-file content keys, wrapped (sealed) to the backup public key
+- a random key for each file content, wrapped (sealed) to the backup public key
 - detect new, changed, unchanged, and deleted files
 - store version history in SQLite
 - keep enough metadata to query historical snapshots
@@ -35,7 +35,7 @@ Implemented:
 - verify stored blobs against the catalog and repair missing copies
   (copy from a healthy destination, or re-seal from the source file)
 - lock a backup while a command changes it (`run`, `verify --repair`, `edit`,
-  `new`), so overlapping runs cannot interleave
+  `new`, `recover`), so overlapping runs cannot interleave
 - restore the files of a version (all of them, a directory or one file) into a
   directory, with their content checked against the catalog
 
@@ -45,6 +45,7 @@ Not implemented yet:
   files are neither recorded nor restored (a restore gives the content)
 - chunking / pack files (a file's content is one blob: a large file that
   changes is stored again in full)
+- pruning: content that no version needs any more stays stored
 
 ## Usage
 
@@ -157,7 +158,7 @@ Stored 2 object(s).
 
 Every run publishes the catalog at each destination it could use, once the
 version is recorded: the catalog is sealed to the backup's public key and
-stored in the backup's directory there (`catalog/<n>`), with a small signed
+stored in the backup's directory there (`catalog/<n>`), with a small tagged
 head that names it (`heads/<n>`); `<n>` grows with each publication. A
 `verify --repair` that changed something publishes too. Nothing that is
 there is written over. A publication that did not reach a destination (a disk
@@ -187,7 +188,7 @@ A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
 `run` is started from. `new` and `edit` make the directory when the destination
 is added, with the backup's own directory in it (see below); a run never does.
-They also write a small marker there that names the destination, signed with a
+They also write a small marker there that names the destination, tagged with a
 key of the backup: `edit` takes it from the key cache, or asks for the recovery
 phrase when the cache is not there (and fails where it cannot ask). A disk that
 holds the marker of a destination of the backup (a copy of one) is not added as
@@ -228,8 +229,9 @@ backup edit mybackup --to s3://rustfs/backups
 
 `aws` and `rustfs` are hosts of s3m's configuration (`config.yml` in
 `$S3M_HOME`, otherwise `~/.config/s3m`): the endpoint or region, and the access
-key and secret key (or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`). Keys
-are never part of a target. An endpoint is reached over `https`; `http` is
+key and secret key. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, when they
+are set, take the place of the keys of every host. Keys are never part of a
+target. An endpoint is reached over `https`; `http` is
 taken only for a loopback address. A target is kept in one spelling (no
 trailing `/`), and its prefix has only letters, digits, `.`, `_`, `-` and `/`.
 
@@ -253,8 +255,9 @@ target is not used: mount or link it at another path and move it there with
 its records, `backup edit mybackup --rm-id 3 --to /mnt/disk-a` (the marker on
 the disk says it is that destination).
 
-A catalog with an S3 destination is in a format that releases without S3
-cannot open; one without stays in the format they open.
+A catalog takes a new format when its first S3 destination is added, and keeps
+it after that destination is removed: a release without S3 (0.4.0) cannot open
+it. A catalog that never had one stays in the format 0.4.0 opens.
 
 What backup assumes of a bucket, and what to set on it:
 
@@ -292,7 +295,7 @@ backup recover mybackup --from s3://aws/my-bucket/backups   # needs the host in 
 
 `recover` asks for the recovery mnemonic on the terminal, reads the catalog
 that the last run (or repair) published at that destination, and checks it
-before it uses it: the destination's marker and the head are signed with a key
+before it uses it: the destination's marker and the head are tagged with a key
 that only the phrase gives, and the head names the sealed catalog by its
 length and hash. A catalog that is damaged, cut short, of another backup or of
 another destination is refused, and nothing is installed. The recovered
@@ -356,7 +359,8 @@ never stores a `.wkey` file of the configuration directory, even when that
 directory is below a source: the skipped-files log says "Key cache left out".
 
 **One command at a time.** Every command that changes a backup (`run`,
-`verify --repair`, an `edit` that adds or removes something, `new`) locks it
+`verify --repair`, an `edit` that adds or removes something, `new`,
+`recover`) locks it
 while it works (an advisory lock on `~/.backup/<name>.lock`), so two of them can
 never write to the same catalog or mix their work. If you start one while another
 is still at work on the same backup, it changes nothing, asks for nothing, and
@@ -379,8 +383,8 @@ overlapped the previous one from a run that failed. The lock is released when
 the process that holds it exits, however it ends, so a crashed or killed run
 never leaves a backup locked and there is nothing to clean up: leave the
 `.lock` file where it is. Different backups do not block each other, and
-commands that only read (`show`, `view`, `verify` without `--repair`, `edit`
-without changes) do not take the lock.
+commands that only read (`show`, `view`, `restore`, `verify` without
+`--repair`, `edit` without changes) do not take the lock.
 
 Runs show scan progress by default, including active hashing workers and the
 SQLite metadata write phase. Use `-q` or `--quiet` to suppress progress and
@@ -678,7 +682,6 @@ Current limits of `restore`:
 - A file that exists is left alone (without `--overwrite`) before its content
   is fetched, so a restore that is run again into the same directory reads
   only what is still missing.
-- Filesystem destinations only.
 
 Metadata is stored in SQLite under `~/.backup/<name>.db`, with the naming-key
 cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries
@@ -686,16 +689,17 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. A catalog in another format is refused with
-a message and left untouched; that includes catalogs made by earlier versions
-(0.1.x stored names as text, 0.2.0 did not record what each destination holds).
+The catalog carries a format number. This version opens the catalogs of 0.4.0
+(format 12) and its own (format 13, which a catalog takes when its first S3
+destination is added). A catalog in another format is refused with a message
+and left untouched: that includes the catalogs of 0.3.0 and earlier (0.1.x
+stored names as text, 0.2.0 did not record what each destination holds, 0.3.0
+kept a random naming key and wrote its objects at the top of a destination).
 There are no migrations yet: remove `~/.backup/<name>.db` and
-`~/.backup/<name>.wkey` and create the backup again with `backup new` (format 6
-derives the naming key from the recovery mnemonic, where earlier formats kept a
-random one; format 7 keeps a backup's objects in a directory of its own at each
-destination, so the objects that earlier formats wrote at its top are not
-read, and can be removed once the backup is made again). A 0.1.x
-binary cannot open a catalog made by this version either.
+`~/.backup/<name>.wkey` and create the backup again with `backup new`. The
+objects that 0.3.0 and earlier wrote at a destination are not read, and can be
+removed once the backup is made again. A release before 0.4.0 cannot open a
+catalog made by this version.
 
 Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:
@@ -783,7 +787,9 @@ UTF-8.
 By default, `backup run` reads `.backupignore` files using **gitignore-style
 patterns** to exclude paths from the scan. Put a `.backupignore` in a backed-up
 directory; like `.gitignore`, it applies to that directory and everything below
-it (nested `.backupignore` files in subdirectories also apply). Ignore rules
+it (nested `.backupignore` files in subdirectories also apply). One in a
+directory above a backed-up directory applies to it too (and, with
+`--gitignore`, a `.gitignore` there). Ignore rules
 apply to directory scans only: a file added with `-f/--file` that lies outside
 every configured directory is always backed up. A file inside a configured
 directory is not kept as a separate entry (see `edit` above), so that
@@ -858,8 +864,8 @@ content-decryption (private) key.
   catalog are opaque to anyone without it (no known-file confirmation, no
   cross-backup correlation).
 - **Catalog key:** tags the catalogs of the backup, so that a new machine with
-  only the mnemonic can tell a genuine catalog from one made by the store or by
-  anyone who holds the public key (the upload of the catalog comes later).
+  only the mnemonic can tell a genuine catalog published at a destination from
+  one made by the store or by anyone who holds the public key.
 - **Key cache:** the naming key and the catalog key are cached in
   `<name>.wkey` (owner-only, never uploaded) so routine runs stay unattended.
   It is bound to the backup's public key, so the cache of another backup is
@@ -883,7 +889,7 @@ and the state of the keyed hash are not.
 
 The goal is to support:
 
-- per-file encryption with unique file keys
+- encryption with a key of its own for each file content
 - content-addressable encrypted blobs
 - deduplication by keyed content identifier
 - complete version history
@@ -897,8 +903,8 @@ blob repositories only; metadata should remain the source of truth.
 ## Platform support
 
 `backup` targets **unix only — Linux, macOS, and FreeBSD**. It relies on unix file
-semantics (owner-only mode bits for the key cache, and the mode/uid/gid metadata the
-data model is built around), so Windows is not supported and the build fails there by
+semantics (owner-only mode bits for the key cache and the sealed catalogs kept for
+publication, and unix file and directory handling at the destinations and in a restore), so Windows is not supported and the build fails there by
 design. Windows users can run it under WSL.
 
 ## Development
