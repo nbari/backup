@@ -1915,8 +1915,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "s3m-core"
-version = "0.26.0"
-source = "git+https://github.com/s3m/s3m?rev=9d84313b2d75ae1fa8f81a405de7dfad23ff9461#9d84313b2d75ae1fa8f81a405de7dfad23ff9461"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37f17eb58ffe3f1cccb06b0faeb381aa81773cf3a1510d655926e15445570349"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
