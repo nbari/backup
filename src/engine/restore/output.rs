@@ -1690,6 +1690,13 @@ pub(super) struct Staged {
     settled: bool,
 }
 
+impl Origin {
+    /// The device the file is on: a link to it is made on that one alone.
+    pub(super) fn device(&self) -> i128 {
+        self.inode.0
+    }
+}
+
 impl Staged {
     /// The file, to give another name once it is in place.
     ///

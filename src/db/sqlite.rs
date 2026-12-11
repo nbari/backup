@@ -52,7 +52,7 @@ use x25519_dalek::PublicKey;
 /// characters of text, format 15 had no attributes of an entry and no
 /// stat cache, format 16 recorded regular files only, and format 17 kept the
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
-pub(crate) const CATALOG_FORMAT: i64 = 21;
+pub(crate) const CATALOG_FORMAT: i64 = 22;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -2572,6 +2572,11 @@ const LINK_SCHEMA: &str = "
         link_group INTEGER PRIMARY KEY AUTOINCREMENT,
         first_version INTEGER NOT NULL
     ) STRICT;
+
+    -- The names a set has now, asked for each set a scan finds.
+    CREATE INDEX idx_entries_link_group
+        ON Entries(link_group)
+        WHERE link_group IS NOT NULL AND last_version IS NULL;
 ";
 
 const UNREAD_SCHEMA: &str = "
@@ -4531,7 +4536,7 @@ fn link_groups<'a>(
         let mut kept = None;
         for (_, group) in had {
             // None: a carried name of another file has it.
-            if let Some(carried) = carried_names(conn, group, file, &set, &scanned, carried)?
+            if let Some(carried) = carried_names(conn, group, file, &scanned, carried)?
                 && set.len() + carried > 1
             {
                 kept = Some(group);
@@ -4587,13 +4592,12 @@ fn previous_groups(conn: &Connection, set: &[&Path]) -> Result<Vec<(usize, i64)>
 /// How many names that are `carried` have the number `group` and were last
 /// seen as `file` (its device and file number); `None` when one of them was
 /// last seen as another file, or cannot be told: the number is not given
-/// to `set` then. A name that was read is not counted (it is in a set of
+/// to the set of `file` then. A name that was read is not counted (it is in a set of
 /// its own, or none), nor one that ends.
 fn carried_names(
     conn: &Connection,
     group: i64,
     file: (u64, u64),
-    set: &[&Path],
     scanned: &HashSet<&Path>,
     carried: &Carried,
 ) -> Result<Option<usize>> {
@@ -4614,7 +4618,8 @@ fn carried_names(
     let mut count = 0;
     for (parent, name, dev, ino) in names {
         let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
-        if set.contains(&path.as_path()) || scanned.contains(path.as_path()) {
+        // The names of `set` were read as well.
+        if scanned.contains(path.as_path()) {
             continue;
         }
         if !carried.carries(&path) {

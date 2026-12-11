@@ -1053,8 +1053,8 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
     let mut kept: Option<Kept> = None;
     // Why no destination gave the content, once that is known.
     let mut not_had: Option<String> = None;
-    // The set of names of one file that is being restored, and the first of
-    // its files put in place on each volume (a link does not go across).
+    // The set of names of one file that is being restored, and the file of
+    // it put in place last on each volume (a link does not go across).
     let mut set: (Option<i64>, Vec<Placed>) = (None, Vec::new());
 
     for (path, attributes, group) in paths {
@@ -1111,7 +1111,7 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
         // What was written stays at hand in this file, in place or not.
         let file = staged.file();
         // Without it the other names are written apart.
-        let origin = group.and_then(|_| staged.origin().ok().map(Arc::new));
+        let mut origin = group.and_then(|_| staged.origin().ok().map(Arc::new));
         let (attributes, owner) = (*attributes, context.owner);
         let published = tokio::task::spawn_blocking(move || {
             let as_recorded = match staged.apply(&attributes, owner) {
@@ -1131,7 +1131,11 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
                 outcome.restored += 1;
                 outcome.bytes += bytes;
                 outcome.tally(path, as_recorded, &attributes);
-                if let Some(origin) = origin {
+                if let Some(origin) = origin.take() {
+                    // One for each volume: where no link is made, the last
+                    // file written apart there.
+                    set.1
+                        .retain(|placed| placed.origin.device() != origin.device());
                     set.1.push(Placed {
                         origin,
                         attributes,
@@ -1143,6 +1147,8 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
             Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
             Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         }
+        // Not in place: closed before its staging is left.
+        drop(origin);
         if kept.is_some() {
             close(file).await;
         } else {
