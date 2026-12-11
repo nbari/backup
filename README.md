@@ -710,14 +710,18 @@ Current limits of `restore`:
   selected come with it (a single file is restored with the directories it
   was in, made with their attributes, or checked when they exist); one made
   on the way that is not in the backup (`--into` itself, the directories
-  above a source) is its owner's alone (`0700`). Hard links, access control lists and extended attributes are not
-  restored.
+  above a source) is its owner's alone (`0700`). A directory that exists and
+  that its owner may not read (`0300`) is not restored into, even with
+  `--overwrite`: give it `u+r` first. Hard links, access control lists and
+  extended attributes are not restored.
 - There is no restore to the original paths by default: `--into` is required.
   (`--into /` writes each file where it was, with the limits above.)
-- A file is written to a temporary name next to it
-  (`.backup-restore.<random>.<n>.tmp`) and then put in place, so under its own
-  name a file is whole or absent. A restore that is killed can leave such a
-  temporary file behind. One exception: a filesystem that gives every file a
+- A file is written, and given its mode, owner and time, in a directory of
+  the restore that only the restorer may open, made in the directory the file
+  goes to (`.backup-restore.<random>.<n>.tmp`), and then put in place, so
+  under its own name a file is whole or absent, and nobody else can open it
+  before it has its own mode. A restore that is killed can leave such a
+  directory behind. One exception: a filesystem that gives every file a
   second, short name, as FAT does. There a temporary file can be opened under
   its short name while it is written, and a file of the backup that is named
   like that short name is reported and not restored.

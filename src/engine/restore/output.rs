@@ -140,9 +140,21 @@ pub(super) struct Output {
     /// where it is not the restorer (NFS that squashes owners, a volume
     /// mounted with an owner of its own): learnt when first needed.
     volume_owners: Mutex<HashMap<i128, u32>>,
-    /// The volumes, by device, on which a change of mode was found to give
-    /// a file no more than asked ([`Output::keeps_modes`]).
-    keeping_modes: Mutex<HashSet<i128>>,
+    /// The directory each file is made, filled and given its attributes in
+    /// before it is put in place, by the directory it is put in: one for
+    /// each, made when first needed, that nobody but the restorer may open
+    /// ([`Output::staging_in`]).
+    stagings: Mutex<HashMap<Inode, Arc<Staging>>>,
+}
+
+/// A directory of the restore in a directory files are put in (see
+/// [`Output::staging_in`]).
+struct Staging {
+    /// The directory it is in.
+    parent: OwnedFd,
+    /// The path of that directory below the root, for what is said of it.
+    so_far: PathBuf,
+    private: Private,
 }
 
 /// The files of a restore, by what they are. Looked at and changed under one
@@ -232,6 +244,16 @@ pub(super) enum Found {
     },
 }
 
+/// What is said, after `err`, of a directory that could not be opened: one
+/// its owner may not read is not opened, even to be written in.
+fn unreadable(err: Errno) -> &'static str {
+    if err == Errno::ACCESS {
+        " (a directory is opened to be restored into: its owner has to be allowed to read it)"
+    } else {
+        ""
+    }
+}
+
 /// Whether the restorer is of the group `gid`.
 fn is_of_group(gid: u32) -> bool {
     rustix::process::getegid().as_raw() == gid
@@ -318,7 +340,7 @@ impl Output {
             sequence: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
             volume_owners: Mutex::new(HashMap::new()),
-            keeping_modes: Mutex::new(HashSet::new()),
+            stagings: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -362,13 +384,17 @@ impl Output {
             return Ok(Stage::Exists);
         }
 
+        let staging = self
+            .staging_in(&directory, &so_far)
+            .map_err(|err| anyhow!("cannot create a file in its directory: {err:#}"))?;
         let (temporary, file) = self
-            .create_temporary(&directory)
+            .create_temporary(&staging.private.fd)
             .map_err(|err| anyhow!("cannot create a file in its directory: {err}"))?;
 
         Ok(Stage::At(Staged {
             output: self.clone(),
             directory,
+            staging,
             so_far,
             name: name.clone(),
             temporary,
@@ -400,8 +426,14 @@ impl Output {
                 open_directory(&directory, parent).map_err(at)?
             } else {
                 let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                let opened = openat(&directory, parent.as_os_str(), flags, Mode::empty())
-                    .map_err(|err| at(anyhow!("cannot open the directory: {err}")))?;
+                let opened = openat(&directory, parent.as_os_str(), flags, Mode::empty()).map_err(
+                    |err| {
+                        at(anyhow!(
+                            "cannot open the directory: {err}{}",
+                            unreadable(err)
+                        ))
+                    },
+                )?;
                 (opened, false)
             };
             let stat = fstat(&next)?;
@@ -457,12 +489,16 @@ impl Output {
     /// Returns an error if a name on the way, or the name itself, is
     /// something else than a directory, or is a directory of the backup.
     /// What it is, to settle it as that and nothing else.
+    ///
+    /// `above`: it is not selected, but above what is, and this is the name
+    /// below it on the way.
     pub(super) fn make_directory(
         &self,
         names: &[OsString],
         attributes: &Attributes,
-        selected: bool,
+        above: Option<&OsStr>,
     ) -> Result<(Inode, Found)> {
+        let selected = above.is_none();
         let (directory, _) = self.open_parents(names)?;
         let stat = fstat(&directory)?;
         let inode = inode_of(&stat);
@@ -488,10 +524,9 @@ impl Output {
                      {recorded:04o}), so nothing is restored into it; {remedy}"
                 ));
             }
-            let opened = if selected {
-                None
-            } else {
-                self.open_to_owner(&directory, &stat)?
+            let opened = match above {
+                Some(next) => self.open_to_owner(&directory, &stat, next)?,
+                None => None,
             };
             return Ok((
                 inode,
@@ -542,30 +577,49 @@ impl Output {
         ))
     }
 
-    /// Whether a change of mode on the volume of `file` (`device`), a
-    /// temporary file of this restore that is its owner's alone, gives it no
-    /// more than asked: tried once a volume, by asking that mode again,
-    /// before a file there is given its own (which is then given under its
-    /// temporary name).
+    /// The directory files that are put in `directory` (at `so_far` below
+    /// the root) are made in: nobody else may open what is in it, so a file
+    /// is out of reach until it has its content and its attributes, whatever
+    /// a change of mode gives on the volume. Made in `directory`, it is on
+    /// its volume, and a file is moved out of it without a copy.
     ///
     /// # Errors
-    /// Returns an error if the mode cannot be asked or read.
-    fn keeps_modes(&self, file: &File, device: i128) -> Result<bool> {
-        let lock = || {
-            self.keeping_modes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        if self.wider_modes || lock().contains(&device) {
-            return Ok(true);
+    /// Returns an error if it cannot be made, or made the restore's alone.
+    fn staging_in(&self, directory: &OwnedFd, so_far: &Path) -> Result<Arc<Staging>> {
+        let inode = inode_of(&fstat(directory)?);
+        let mut stagings = self.stagings.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(staging) = stagings.get(&inode) {
+            return Ok(staging.clone());
         }
-        rustix::fs::fchmod(file, FILE_MODE)
-            .map_err(|err| anyhow!("cannot give it a mode: {err}"))?;
-        let kept = !gives_more(permissions_of(&fstat(file)?), 0o600);
-        if kept {
-            lock().insert(device);
-        }
-        Ok(kept)
+        let staging = Arc::new(Staging {
+            parent: directory.try_clone()?,
+            so_far: so_far.to_path_buf(),
+            private: self.create_private(directory)?,
+        });
+        stagings.insert(inode, staging.clone());
+        Ok(staging)
+    }
+
+    /// Remove the directories files were made in ([`Output::staging_in`]),
+    /// before the directories they are in are given their times. With each
+    /// that could not be removed: the path of its directory below the root,
+    /// and why.
+    pub(super) fn remove_stagings(&self) -> Vec<(PathBuf, String)> {
+        let stagings: Vec<Arc<Staging>> = self
+            .stagings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, staging)| staging)
+            .collect();
+        stagings
+            .iter()
+            .filter_map(|staging| {
+                self.remove_private(&staging.parent, &staging.private)
+                    .err()
+                    .map(|err| (staging.so_far.clone(), format!("{err:#}")))
+            })
+            .collect()
     }
 
     /// Open `directory`, which `stat` tells of, above what is selected, to
@@ -576,12 +630,23 @@ impl Output {
     /// # Errors
     /// Returns an error if it cannot be opened, or not without losing a bit
     /// it has for good.
-    fn open_to_owner(&self, directory: &OwnedFd, stat: &rustix::fs::Stat) -> Result<Option<u32>> {
+    fn open_to_owner(
+        &self,
+        directory: &OwnedFd,
+        stat: &rustix::fs::Stat,
+        next: &OsStr,
+    ) -> Result<Option<u32>> {
         let now = permissions_of(stat);
         let me = rustix::process::geteuid();
         // Root needs no mode to write; only its owner may change its mode,
         // and for another the write itself tells.
         if !self.overwrite || me.is_root() || stat.st_uid != me.as_raw() || now & 0o700 == 0o700 {
+            return Ok(None);
+        }
+        // Gone through to a directory that is there, it is only searched.
+        if statat(directory, next, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|below| FileType::from_raw_mode(below.st_mode) == FileType::Directory)
+        {
             return Ok(None);
         }
         // A change of mode by an owner who is not of its group takes its
@@ -594,18 +659,27 @@ impl Output {
         }
         rustix::fs::fchmod(directory, as_mode(now | 0o700))
             .map_err(|err| anyhow!("cannot write in it: {err}"))?;
-        let opened = permissions_of(&fstat(directory)?);
-        if opened != now | 0o700 {
-            let back = rustix::fs::fchmod(directory, as_mode(now)).map_or_else(
-                |err| format!(" (and it was not given it back: {err})"),
-                |()| String::new(),
-            );
-            return Err(anyhow!(
-                "it cannot be opened to its owner without losing its mode {now:04o} (it took \
-                 {opened:04o}){back}"
-            ));
+        let opened = fstat(directory).map(|stat| permissions_of(&stat));
+        if opened == Ok(now | 0o700) {
+            return Ok(Some(now));
         }
-        Ok(Some(now))
+        // Whatever went wrong, it is given back the mode it had, and what it
+        // has then is told.
+        let back = rustix::fs::fchmod(directory, as_mode(now))
+            .and_then(|()| fstat(directory))
+            .map(|stat| permissions_of(&stat));
+        let why = match opened {
+            Ok(took) => format!("it took {took:04o}"),
+            Err(err) => format!("its mode could not be read: {err}"),
+        };
+        let back = match back {
+            Ok(has) if has == now => String::new(),
+            Ok(has) => format!(" (and it has {has:04o} now)"),
+            Err(err) => format!(" (and it was not given it back: {err})"),
+        };
+        Err(anyhow!(
+            "it cannot be opened to its owner without losing its mode {now:04o} ({why}){back}"
+        ))
     }
 
     /// Give the directory that `names` leads to, which
@@ -788,7 +862,7 @@ impl Output {
             _ => return Err(anyhow!("a {} is not restored", special.kind())),
         }
         .map_err(|err| anyhow!("cannot make it: {err}"))?;
-        private.made_entry.set(true);
+        private.made_entry.store(true, Ordering::Relaxed);
         let inode = inode_of(&statat(&private.fd, entry, AtFlags::SYMLINK_NOFOLLOW)?);
         let whole = give_attributes(&private.fd, entry, special, attributes, owner)?;
         if let Given::Wider(taken) = whole
@@ -949,7 +1023,9 @@ impl Output {
                         }
                     })
             };
-            if let Err(why) = made_alone {
+            if let Err(why) = made_alone
+                && !self.wider_modes
+            {
                 let left = match remove_own(directory, &name, inode, AtFlags::REMOVEDIR) {
                     Ok(()) => String::new(),
                     Err(err) => format!(
@@ -958,8 +1034,8 @@ impl Output {
                     ),
                 };
                 return Err(anyhow!(
-                    "the directory made for it cannot be made the restore's alone{why} (a volume \
-                     without modes takes no link or pipe){left}"
+                    "the directory made for it cannot be made the restore's alone{why}: \
+                     {WIDER}{left}"
                 ));
             }
             files.staged.insert(inode);
@@ -967,7 +1043,7 @@ impl Output {
                 name,
                 inode,
                 fd,
-                made_entry: std::cell::Cell::new(false),
+                made_entry: std::sync::atomic::AtomicBool::new(false),
             });
         }
 
@@ -979,7 +1055,7 @@ impl Output {
     fn remove_private(&self, directory: &OwnedFd, private: &Private) -> Result<()> {
         // What it made in it, if anything, and the directory while its name
         // names it: what took the name is not the restore's to remove.
-        let inside = if private.made_entry.get() {
+        let inside = if private.made_entry.load(Ordering::Relaxed) {
             match unlinkat(&private.fd, PRIVATE_ENTRY, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => Ok(()),
                 Err(err) => Err(err),
@@ -1051,9 +1127,22 @@ impl Output {
             .is_some())
     }
 
-    /// Write `bytes` to the file that `names` leads to from the root.
+    /// Write `bytes` to the file that `names` leads to from the root, as a
+    /// restore of that file alone does: its staging directory is removed
+    /// after.
     #[cfg(test)]
     fn write(self: &Arc<Self>, names: &[OsString], bytes: &[u8]) -> Result<Written> {
+        let written = self.write_staged(names, bytes);
+        if let Some((at, why)) = self.remove_stagings().into_iter().next() {
+            return Err(anyhow!("{}: {why}", escaped_path(&at)));
+        }
+        written
+    }
+
+    /// Write `bytes` to the file that `names` leads to from the root, and
+    /// leave its staging directory, as one of many writers does.
+    #[cfg(test)]
+    fn write_staged(self: &Arc<Self>, names: &[OsString], bytes: &[u8]) -> Result<Written> {
         use std::io::Write;
 
         match self.stage(names)? {
@@ -1257,7 +1346,7 @@ struct Private {
     inode: Inode,
     fd: OwnedFd,
     /// Whether the link or the pipe was made in it.
-    made_entry: std::cell::Cell<bool>,
+    made_entry: std::sync::atomic::AtomicBool,
 }
 
 /// Remove `name` from `directory` while it is `inode`: what took the name
@@ -1312,6 +1401,8 @@ pub(super) struct Staged {
     output: Arc<Output>,
     /// The directory of the file.
     directory: OwnedFd,
+    /// Where its temporary file is, in that directory.
+    staging: Arc<Staging>,
     /// The path of that directory below the root, for what is said of it.
     so_far: PathBuf,
     /// The name of the file.
@@ -1348,14 +1439,6 @@ impl Staged {
     /// # Errors
     /// Returns an error if the file does not take them.
     pub(super) fn apply(&self, attributes: &Attributes, owner: bool) -> Result<Given> {
-        if !self
-            .output
-            .keeps_modes(&self.file, self.temporary.inode.0)?
-        {
-            return Err(anyhow!(
-                "a change of its mode gives it more access: {WIDER}"
-            ));
-        }
         let applied = apply(&self.file, attributes, owner)?;
         if let Given::Wider(taken) = applied
             && !self.output.wider_modes
@@ -1379,7 +1462,7 @@ impl Staged {
         // Whether the temporary name is the file's no more: it was moved.
         let mut moved = false;
         let placed = output.put_in_place(
-            &self.directory,
+            &self.staging.private.fd,
             &self.directory,
             Some(&self.file),
             &self.temporary,
@@ -1388,7 +1471,7 @@ impl Staged {
             &mut moved,
         );
         if let Err(err) = self.remove_temporary(moved) {
-            let left = escaped_path(&self.so_far.join(&self.temporary.name));
+            let left = escaped_path(&self.temporary_path());
             return Err(match placed {
                 Ok(_) => anyhow!("its temporary file {left} was not removed: {err}"),
                 Err(cause) => anyhow!("{cause} (and {left} was not removed: {err})"),
@@ -1408,7 +1491,7 @@ impl Staged {
     /// removed.
     pub(super) fn discard(mut self) -> Result<()> {
         self.remove_temporary(false).map_err(|err| {
-            let left = escaped_path(&self.so_far.join(&self.temporary.name));
+            let left = escaped_path(&self.temporary_path());
             anyhow!("its temporary file {left} was not removed: {err}")
         })
     }
@@ -1420,19 +1503,17 @@ impl Staged {
     fn remove_temporary(&mut self, moved: bool) -> std::result::Result<(), Errno> {
         self.settled = true;
         let mut files = self.output.files();
-        let removed = if moved {
-            Ok(())
-        } else {
-            // Still there: the link left it, or a step before the move failed.
-            match remove_own(
-                &self.directory,
-                &self.temporary.name,
-                self.temporary.inode,
-                AtFlags::empty(),
-            ) {
-                Ok(()) | Err(Errno::NOENT) => Ok(()),
-                Err(err) => Err(err),
-            }
+        // Still there: the link left it, or a step before the move failed, or
+        // the move was onto another name of the same file, which leaves it.
+        let removed = match remove_own(
+            &self.staging.private.fd,
+            &self.temporary.name,
+            self.temporary.inode,
+            AtFlags::empty(),
+        ) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(Errno::EXIST) if moved => Ok(()),
+            Err(err) => Err(err),
         };
         // One that could not be removed is still a temporary file.
         if removed.is_ok() {
@@ -1440,6 +1521,15 @@ impl Staged {
         }
 
         removed
+    }
+}
+
+impl Staged {
+    /// Where its temporary file is below the root.
+    fn temporary_path(&self) -> PathBuf {
+        self.so_far
+            .join(&self.staging.private.name)
+            .join(&self.temporary.name)
     }
 }
 
@@ -1687,7 +1777,12 @@ fn open_directory(parent: &OwnedFd, name: &OsStr) -> Result<(OwnedFd, bool)> {
             Err(Errno::LOOP | Errno::NOTDIR | Errno::MLINK) => {
                 return Err(anyhow!("is not a directory (a link is not followed)"));
             }
-            Err(err) => return Err(anyhow!("cannot open the directory: {err}")),
+            Err(err) => {
+                return Err(anyhow!(
+                    "cannot open the directory: {err}{}",
+                    unreadable(err)
+                ));
+            }
         }
     }
 
@@ -2258,7 +2353,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let output = open(dir.path(), false)?;
         let attributes = recorded(0o750, 0, 0);
-        let made = output.make_directory(&names(&["d"]), &attributes, true)?.0;
+        let made = output.make_directory(&names(&["d"]), &attributes, None)?.0;
         std::fs::rename(dir.path().join("d"), dir.path().join("moved"))?;
         std::fs::create_dir(dir.path().join("d"))?;
         let Err(err) = output.settle_directory(&names(&["d"]), made, &attributes, false) else {
@@ -2270,9 +2365,9 @@ mod tests {
         );
 
         // `e` as a volume that ignores case would give it to `E` as well.
-        let made = output.make_directory(&names(&["e"]), &attributes, true)?.0;
+        let made = output.make_directory(&names(&["e"]), &attributes, None)?.0;
         output.files().directories.insert(made, PathBuf::from("E"));
-        let Err(err) = output.make_directory(&names(&["e"]), &attributes, true) else {
+        let Err(err) = output.make_directory(&names(&["e"]), &attributes, None) else {
             return Err(anyhow!("merged two directories"));
         };
         assert!(
@@ -2297,7 +2392,7 @@ mod tests {
         let me = std::fs::metadata(&open_one)?;
         let attributes = recorded(0o710, me.uid(), me.gid());
         let made = output
-            .make_directory(&names(&["open"]), &attributes, true)?
+            .make_directory(&names(&["open"]), &attributes, None)?
             .0;
         // The sticky bit it had stays while it is filled.
         assert_eq!(mode(&open_one)? & 0o1077, 0o1010);
@@ -2322,7 +2417,7 @@ mod tests {
         // Of another group: its members would get only what everyone does.
         let attributes = recorded(0o750, me.uid(), me.gid().wrapping_add(1));
         let made = output
-            .make_directory(&names(&["there"]), &attributes, true)?
+            .make_directory(&names(&["there"]), &attributes, None)?
             .0;
         let settled = output.settle_directory(&names(&["there"]), made, &attributes, false)?;
         assert!(matches!(settled, Settled::Kept(Given::Less(_))));
@@ -2346,7 +2441,7 @@ mod tests {
         let me = std::fs::metadata(&wide)?;
         let attributes = recorded(0o1700, me.uid(), me.gid());
         let Err(err) =
-            open(dir.path(), false)?.make_directory(&names(&["wide"]), &attributes, true)
+            open(dir.path(), false)?.make_directory(&names(&["wide"]), &attributes, None)
         else {
             return Err(anyhow!("restored into a directory wider than on record"));
         };
@@ -2354,7 +2449,7 @@ mod tests {
         assert_eq!(mode(&wide)?, 0o777);
 
         // Nobody else may write in it: the sticky bit is left to the settle.
-        open(dir.path(), true)?.make_directory(&names(&["wide"]), &attributes, true)?;
+        open(dir.path(), true)?.make_directory(&names(&["wide"]), &attributes, None)?;
         assert_eq!(mode(&wide)?, 0o0700);
         assert!(!gives_more(0o1700, 0o1777) && gives_more(0o0777, 0o1777));
         assert!(gives_more(0o0750, 0o0700) && !gives_more(0o0700, 0o0750));
@@ -2369,7 +2464,8 @@ mod tests {
                 ..OutputOptions::default()
             },
         )?;
-        let (_, found) = wider.make_directory(&names(&["wide"]), &attributes, false)?;
+        let (_, found) =
+            wider.make_directory(&names(&["wide"]), &attributes, Some(OsStr::new("below")))?;
         assert!(matches!(
             found,
             Found::Existing {
@@ -2390,7 +2486,8 @@ mod tests {
                     ..OutputOptions::default()
                 },
             )?;
-            let (made, found) = both.make_directory(&names(&["wide"]), &attributes, false)?;
+            let (made, found) =
+                both.make_directory(&names(&["wide"]), &attributes, Some(OsStr::new("below")))?;
             assert!(matches!(
                 found,
                 Found::Existing {
@@ -2619,7 +2716,8 @@ mod tests {
                 // All of them at work before the first is waited for.
                 let mut writers = Vec::new();
                 for content in &contents {
-                    writers.push(scope.spawn(|| output.write(&names(&["d", "file"]), content)));
+                    writers
+                        .push(scope.spawn(|| output.write_staged(&names(&["d", "file"]), content)));
                 }
                 writers
                     .into_iter()
@@ -2634,6 +2732,7 @@ mod tests {
             assert_eq!(restored, 1, "{written:?}");
             let in_place = std::fs::read(dir.path().join("d").join("file"))?;
             assert!(contents.contains(&in_place));
+            assert_eq!(output.remove_stagings(), Vec::new());
             assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
         }
 
@@ -2678,6 +2777,69 @@ mod tests {
         assert_eq!(name.len(), ".backup-restore.".len() + 32 + ".7.tmp".len());
         assert!(name.starts_with(".backup-restore.") && name.ends_with(".7.tmp"));
 
+        Ok(())
+    }
+
+    /// A directory above what is selected is opened to its owner only when
+    /// something is made in it, not when it is only gone through.
+    #[test]
+    fn a_directory_gone_through_is_not_opened() -> Result<()> {
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let shut = dir.path().join("shut");
+        std::fs::create_dir_all(shut.join("there"))?;
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o555))?;
+        let me = std::fs::metadata(&shut)?;
+        let attributes = recorded(0o755, me.uid(), me.gid());
+        let output = open(dir.path(), true)?;
+
+        let (_, found) =
+            output.make_directory(&names(&["shut"]), &attributes, Some(OsStr::new("there")))?;
+        assert!(matches!(found, Found::Existing { opened: None, .. }));
+        assert_eq!(mode(&shut)?, 0o555);
+
+        let (made, found) =
+            output.make_directory(&names(&["shut"]), &attributes, Some(OsStr::new("missing")))?;
+        assert!(matches!(
+            found,
+            Found::Existing {
+                opened: Some(0o555),
+                ..
+            }
+        ));
+        assert_eq!(mode(&shut)?, 0o755);
+        output.put_back_mode(&names(&["shut"]), made, 0o555)?;
+        assert_eq!(mode(&shut)?, 0o555);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    /// A file is made, filled and given its attributes in a directory of
+    /// the restore that nobody else may open, in the directory it is put in;
+    /// nothing is left of it after.
+    #[test]
+    fn a_file_is_made_out_of_reach() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+        let Stage::At(staged) = output.stage(&names(&["d", "f"]))? else {
+            return Err(anyhow!("nothing was staged"));
+        };
+        let inside: Vec<std::fs::DirEntry> =
+            std::fs::read_dir(dir.path().join("d"))?.collect::<std::io::Result<_>>()?;
+        let [staging] = inside.as_slice() else {
+            return Err(anyhow!("{} entries beside the file", inside.len()));
+        };
+        assert!(staging.file_type()?.is_dir());
+        assert_eq!(mode(&staging.path())?, 0o700);
+        assert_eq!(std::fs::read_dir(staging.path())?.count(), 1);
+        staged.publish(0)?;
+        assert_eq!(output.remove_stagings(), Vec::new());
+        let left: Vec<OsString> = std::fs::read_dir(dir.path().join("d"))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<_>>()?;
+        assert_eq!(left, vec![OsString::from("f")]);
         Ok(())
     }
 

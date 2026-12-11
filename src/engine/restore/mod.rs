@@ -51,7 +51,7 @@ use output::{
     Found, Given, Inode, Output, OutputOptions, Settled, Stage, Staged, Taken, Written, names_of,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, ErrorKind, Write},
@@ -402,8 +402,7 @@ pub async fn restore(
             .map(|file| (file.path, NO_DESTINATION.to_string()))
             .collect();
     }
-    let Some(above_paths) =
-        with_the_directories_above(files.is_empty(), &mut others, above, &mut report)
+    let Some(above_paths) = with_the_directories_above(&files, &mut others, above, &mut report)
     else {
         return Ok(report);
     };
@@ -563,7 +562,7 @@ fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<(PathBuf, Att
 async fn make_directories<'a>(
     context: &Context<'_>,
     directories: &'a [ScannedEntry],
-    above: &HashSet<PathBuf>,
+    above: &HashMap<PathBuf, OsString>,
     report: &mut RestoreReport,
 ) -> Directories<'a> {
     let mut prepared = Vec::with_capacity(directories.len());
@@ -579,9 +578,10 @@ async fn make_directories<'a>(
             Ok(names) => {
                 let (output, attributes) = (context.output.clone(), directory.attributes);
                 let at = names.clone();
-                let selected = !above.contains(&directory.path);
+                let next = above.get(&directory.path).cloned();
+                let selected = next.is_none();
                 match tokio::task::spawn_blocking(move || {
-                    output.make_directory(&at, &attributes, selected)
+                    output.make_directory(&at, &attributes, next.as_deref())
                 })
                 .await
                 {
@@ -664,29 +664,47 @@ async fn put_back_modes(
 }
 
 /// Add to `others` the directories `above` what is selected, and give their
-/// paths; or, when nothing is written (`no_files`, and every one of
+/// paths, each with the name below it on the way to what is selected; or, when nothing is written (`no_files`, and every one of
 /// `others`, if any, is left out), tell what is left out and give `None`:
 /// nothing is made, the directory restored into included.
 fn with_the_directories_above(
-    no_files: bool,
+    files: &[RestoreEntry],
     others: &mut Vec<ScannedEntry>,
     above: Vec<ScannedEntry>,
     report: &mut RestoreReport,
-) -> Option<HashSet<PathBuf>> {
+) -> Option<HashMap<PathBuf, OsString>> {
     let left: Vec<(PathBuf, String)> = others
         .iter()
         .filter_map(|other| {
             left_out(&other.special).map(|why| (other.path.clone(), why.to_string()))
         })
         .collect();
-    if no_files && left.len() == others.len() {
+    if files.is_empty() && left.len() == others.len() {
         report.others_selected -= above.len();
         report.left_out = left;
         report.left_out.sort();
         report.failed.sort();
         return None;
     }
-    let paths = above.iter().map(|entry| entry.path.clone()).collect();
+    // Each is above everything selected: the name below it on the way to
+    // any one of them is the one on the way to all.
+    let below = files
+        .first()
+        .map(|file| &file.path)
+        .or_else(|| others.first().map(|other| &other.path))
+        .cloned();
+    let paths = above
+        .iter()
+        .filter_map(|entry| {
+            let next = below
+                .as_ref()?
+                .strip_prefix(&entry.path)
+                .ok()?
+                .iter()
+                .next()?;
+            Some((entry.path.clone(), next.to_os_string()))
+        })
+        .collect();
     others.extend(above);
     Some(paths)
 }
@@ -749,8 +767,9 @@ async fn make_specials(
     }
 }
 
-/// Give each of the directories that were `made` ready its attributes, the
-/// deepest first, then each that was opened to its owner the mode it had.
+/// Remove the directories files were made in, then give each of the
+/// directories that were `made` ready its attributes, the deepest first, then
+/// each that was opened to its owner the mode it had.
 async fn settle_directories(
     context: &Context<'_>,
     made: Directories<'_>,
@@ -759,6 +778,11 @@ async fn settle_directories(
     let Directories {
         prepared, opened, ..
     } = made;
+    // The directories files were made in go first: their removal changes the
+    // time of the directory they are in.
+    for (so_far, why) in context.output.remove_stagings() {
+        report.failed.push((Path::new("/").join(so_far), why));
+    }
     for (directory, names, made) in prepared.into_iter().rev() {
         let output = context.output.clone();
         let (attributes, owner) = (directory.attributes, context.owner);

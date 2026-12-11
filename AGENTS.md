@@ -241,8 +241,10 @@ the keyed digest of what came out is the content id; the other files with the
 content are copies of it, compared with the id again. Recorded copies are
 tried first, then any destination, without touching the records. Entries are
 written only through `restore::output` (`Output::stage`, `Staged::publish`,
-`make_directory`, `make_special`, `settle_directory`; a
-temporary file that is not published is removed), which works relative to the opened
+`make_directory`, `make_special`, `settle_directory`; a file is made,
+filled and given its attributes in a private directory of the restore in its
+own directory (`Output::staging_in`, removed before directories are settled),
+and a temporary file that is not published is removed), which works relative to the opened
 `--into` directory, never follows a link below it, never writes into a
 directory of the backup or replaces a link that leads to one (known by device
 and file number), and never replaces what exists unless `--overwrite` is given
