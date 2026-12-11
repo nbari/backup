@@ -148,6 +148,46 @@ pub(super) struct Output {
     /// open, and leaves if it is killed, no more of them than files on the
     /// way.
     stagings: Mutex<HashMap<Inode, (Arc<Staging>, usize)>>,
+    /// The stagings that could not be removed when their last file was
+    /// closed: the path of the directory they are in below the root, and why.
+    left_behind: Mutex<Vec<(PathBuf, String)>>,
+}
+
+/// A temporary file of the restore, open. Its staging is left only once it
+/// is closed, the last handle to it dropped: a volume that keeps a file
+/// that is open and unlinked under another name in its directory (NFS)
+/// empties the staging only then.
+pub(super) struct OpenFile {
+    // Closed before the staging is left: fields are dropped in order.
+    file: File,
+    _staging: StagingUse,
+}
+
+impl std::ops::Deref for OpenFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+/// One file's use of a staging, left when it is dropped (see
+/// [`Output::leave_staging`]).
+struct StagingUse {
+    output: Arc<Output>,
+    staging: Arc<Staging>,
+}
+
+impl Drop for StagingUse {
+    fn drop(&mut self) {
+        if let Err(err) = self.output.leave_staging(&self.staging) {
+            self.output
+                .left_behind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((self.staging.so_far.clone(), format!("{err:#}")));
+        }
+    }
 }
 
 /// A directory of the restore in a directory files are put in (see
@@ -361,6 +401,7 @@ impl Output {
             files: Mutex::new(Files::default()),
             volume_owners: Mutex::new(HashMap::new()),
             stagings: Mutex::new(HashMap::new()),
+            left_behind: Mutex::new(Vec::new()),
         }))
     }
 
@@ -408,6 +449,13 @@ impl Output {
             .staged_in(&directory, &so_far)
             .map_err(|err| anyhow!("cannot create a file in its directory: {err:#}"))?;
 
+        let file = Arc::new(OpenFile {
+            file: File::from(file),
+            _staging: StagingUse {
+                output: self.clone(),
+                staging: staging.clone(),
+            },
+        });
         Ok(Stage::At(Staged {
             output: self.clone(),
             directory,
@@ -415,9 +463,8 @@ impl Output {
             so_far,
             name: name.clone(),
             temporary,
-            file: Arc::new(File::from(file)),
+            file,
             settled: false,
-            left: false,
         }))
     }
 
@@ -689,13 +736,16 @@ impl Output {
             .is_some_and(|(held, _)| Arc::ptr_eq(held, staging))
         {
             stagings.remove(&staging.at);
+            // Unlinked: nothing reaches it by name, and its number may be
+            // another directory's next.
+            self.files().staged.remove(&staging.private.inode);
         }
     }
 
     /// Remove what is left of the directories files were made in
-    /// ([`Output::staging_in`]): none, unless a file was not done with.
-    /// With each that could not be removed: the path of its directory below
-    /// the root, and why.
+    /// ([`Output::staging_in`]): none, unless a file was not closed. With
+    /// each that could not be removed, then or when its last file was
+    /// closed: the path of its directory below the root, and why.
     pub(super) fn remove_stagings(&self) -> Vec<(PathBuf, String)> {
         let stagings: Vec<Arc<Staging>> = self
             .stagings
@@ -704,14 +754,18 @@ impl Output {
             .drain()
             .map(|(_, (staging, _))| staging)
             .collect();
-        stagings
-            .iter()
-            .filter_map(|staging| {
-                self.remove_private(&staging.parent, &staging.private)
-                    .err()
-                    .map(|err| (staging.so_far.clone(), format!("{err:#}")))
-            })
-            .collect()
+        let mut left = std::mem::take(
+            &mut *self
+                .left_behind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        left.extend(stagings.iter().filter_map(|staging| {
+            self.remove_private(&staging.parent, &staging.private)
+                .err()
+                .map(|err| (staging.so_far.clone(), format!("{err:#}")))
+        }));
+        left
     }
 
     /// Open `directory`, which `stat` tells of, above what is selected, to
@@ -1224,7 +1278,7 @@ impl Output {
         match self.stage(names)? {
             Stage::Exists => Ok(Written::Exists),
             Stage::At(staged) => {
-                (&*staged.file()).write_all(bytes)?;
+                (&**staged.file()).write_all(bytes)?;
                 staged.publish(u64::try_from(bytes.len())?)
             }
         }
@@ -1484,17 +1538,15 @@ pub(super) struct Staged {
     /// The name of the file.
     name: OsString,
     temporary: Temporary,
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     /// The temporary name is dealt with: gone, or told that it is not.
     settled: bool,
-    /// Done with its staging.
-    left: bool,
 }
 
 impl Staged {
     /// The temporary file, to write the content to and to read it again. It
     /// stays what was written also after the file is in place or removed.
-    pub(super) fn file(&self) -> Arc<File> {
+    pub(super) fn file(&self) -> Arc<OpenFile> {
         self.file.clone()
     }
 
@@ -1505,7 +1557,7 @@ impl Staged {
     /// Returns an error if the file cannot be emptied.
     pub(super) fn reset(&self) -> io::Result<()> {
         self.file.set_len(0)?;
-        (&*self.file).seek(SeekFrom::Start(0))?;
+        (&**self.file).seek(SeekFrom::Start(0))?;
         Ok(())
     }
 
@@ -1548,22 +1600,13 @@ impl Staged {
             FileType::RegularFile,
             &mut moved,
         );
-        let removed = self.remove_temporary(moved);
-        let staging = self.leave_staging();
-        if let Err(err) = removed {
+        if let Err(err) = self.remove_temporary(moved) {
             let left = escaped_path(&self.temporary_path());
             return Err(match placed {
                 Ok(_) => anyhow!("its temporary file {left} was not removed: {err}"),
                 Err(cause) => anyhow!("{cause} (and {left} was not removed: {err})"),
             });
         }
-        if let Err(err) = staging {
-            return Err(match placed {
-                Ok(_) => err,
-                Err(cause) => anyhow!("{cause} (and {err:#})"),
-            });
-        }
-
         match placed? {
             Published::Linked | Published::Renamed => Ok(Written::Restored(len)),
             Published::Taken => Ok(Written::Exists),
@@ -1576,13 +1619,10 @@ impl Staged {
     /// Returns an error, which says where the file is, if it could not be
     /// removed.
     pub(super) fn discard(mut self) -> Result<()> {
-        let removed = self.remove_temporary(false);
-        let staging = self.leave_staging();
-        removed.map_err(|err| {
+        self.remove_temporary(false).map_err(|err| {
             let left = escaped_path(&self.temporary_path());
             anyhow!("its temporary file {left} was not removed: {err}")
-        })?;
-        staging
+        })
     }
 
     /// Take the temporary name away, unless it was `moved` to be the name of
@@ -1614,14 +1654,6 @@ impl Staged {
 }
 
 impl Staged {
-    /// Done with its staging (see [`Output::leave_staging`]), once.
-    fn leave_staging(&mut self) -> Result<()> {
-        if std::mem::replace(&mut self.left, true) {
-            return Ok(());
-        }
-        self.output.leave_staging(&self.staging)
-    }
-
     /// Where its temporary file is below the root.
     fn temporary_path(&self) -> PathBuf {
         self.so_far
@@ -1637,7 +1669,6 @@ impl Drop for Staged {
             // as a temporary file.
             let _ = self.remove_temporary(false);
         }
-        let _ = self.leave_staging();
     }
 }
 
@@ -2897,6 +2928,45 @@ mod tests {
             );
         }
         assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    /// A staging is left when its file is closed, not when the file is put
+    /// in place: a volume that keeps an open, unlinked file under another
+    /// name in its directory (NFS) empties it only then. One that cannot be
+    /// removed is told at the end, and the file is restored.
+    #[test]
+    fn a_staging_is_left_when_its_file_is_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+        let staging_of = |staged: &Staged| dir.path().join("d").join(&staged.staging.private.name);
+
+        let Stage::At(staged) = output.stage(&names(&["d", "kept-open"]))? else {
+            return Err(anyhow!("nothing was staged"));
+        };
+        let staging = staging_of(&staged);
+        let open_file = staged.file();
+        assert_eq!(staged.publish(0)?, Written::Restored(0));
+        assert!(staging.exists());
+        drop(open_file);
+        assert!(!staging.exists());
+
+        // What a volume keeps there until the file is closed, and never
+        // lets go of here.
+        let Stage::At(staged) = output.stage(&names(&["d", "with-a-stranger"]))? else {
+            return Err(anyhow!("nothing was staged"));
+        };
+        let staging = staging_of(&staged);
+        std::fs::write(staging.join(".nfs0000"), b"")?;
+        assert_eq!(staged.publish(0)?, Written::Restored(0));
+        let left = output.remove_stagings();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(
+            left.first().map(|(at, _)| at.as_path()),
+            Some(Path::new("d"))
+        );
+        std::fs::remove_file(staging.join(".nfs0000"))?;
+        std::fs::remove_dir(&staging)?;
         Ok(())
     }
 

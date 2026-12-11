@@ -48,7 +48,8 @@ use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
 use output::{
-    Found, Given, Inode, Output, OutputOptions, Settled, Stage, Staged, Taken, Written, names_of,
+    Found, Given, Inode, OpenFile, Output, OutputOptions, Settled, Stage, Staged, Taken, Written,
+    names_of,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -1011,7 +1012,7 @@ const COPY_LEN: usize = 64 * 1024;
 /// A content that is at hand: the file it was written to, which is in place
 /// or was removed, and how long it is.
 struct Kept {
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     len: u64,
 }
 
@@ -1161,7 +1162,7 @@ async fn taken(context: &Context<'_>, path: &Path) -> Result<bool> {
 /// Where the content of a blob goes as the blob is opened: to the file, and
 /// to the digest that says whether it is the content.
 struct Content {
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     hasher: blake3::Hasher,
     len: u64,
     /// Why the file did not take what was written, when it did not: that is
@@ -1171,7 +1172,7 @@ struct Content {
 
 impl Write for Content {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Err(err) = (&*self.file).write_all(bytes) {
+        if let Err(err) = (&**self.file).write_all(bytes) {
             let mut unwritten = self
                 .unwritten
                 .lock()

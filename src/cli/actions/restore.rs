@@ -94,17 +94,26 @@ fn conclude(report: &RestoreReport) -> Result<()> {
             report.selected
         );
         let left = match report.left_behind.len() {
-            0 => String::new(),
-            1 => " A temporary directory of the restore was left behind.".to_string(),
-            n => format!(" {n} temporary directories of the restore were left behind."),
+            0 => None,
+            1 => Some("a temporary directory of the restore was left behind".to_string()),
+            n => Some(format!(
+                "{n} temporary directories of the restore were left behind"
+            )),
         };
-        Err(if others == 0 {
-            anyhow!("{files} were not restored.{left}")
-        } else {
-            anyhow!(
-                "{files} and {others} of {} other entries were not restored.{left}",
-                report.others_selected
-            )
+        let unrestored = report.selected - report.restored;
+        Err(match (others, unrestored, left) {
+            (0, 0, Some(left)) if report.existing.is_empty() => {
+                anyhow!("Every entry is in place, but {left}.")
+            }
+            (0, _, left) => anyhow!(
+                "{files} were not restored.{}",
+                left.map_or_else(String::new, |left| format!(" Also, {left}."))
+            ),
+            (_, _, left) => anyhow!(
+                "{files} and {others} of {} other entries were not restored.{}",
+                report.others_selected,
+                left.map_or_else(String::new, |left| format!(" Also, {left}."))
+            ),
         })
     }
 }
