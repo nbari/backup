@@ -89,7 +89,11 @@ next run read a file the run left out. What a scan could not read (a file, or
 a directory it could not list, with what is below it) is an unread root of
 the version (`UnreadRoots`): the entries it covers are carried as they were,
 and an entry ends only when it was confirmed absent (`close_absent`: not seen,
-and no unread root covers it). Directories, symlinks (the bytes they
+and no unread root covers it). The walk (`engine::walk`) opens each directory from the one
+it is in, never through a link, checks it is the directory its listing named
+(device and file number), reads its files of rules once and matches what is
+below it against what it read; whatever it cannot tell is a
+`Walked::Unread`. Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own
 kind (`Entries.kind`, `utils::stat::Special`), with no content; a query that
 goes by content (holding, verify, restore of files) takes `kind = 'file'`

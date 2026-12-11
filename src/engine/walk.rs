@@ -1,0 +1,520 @@
+//! The walk of a source directory: what it holds, by the backup's ignore
+//! rules, and what of it could not be read.
+//!
+//! Each directory is opened from the one it is in, never through a link, and
+//! is the directory its listing named (by device and file number); its files
+//! of rules are read once, and the entries below it are matched against
+//! what was read. Whatever cannot be told (a directory that cannot be opened
+//! or listed to its end, a file of rules that cannot be read or does not
+//! parse, an entry that is gone or changed as it is looked at) is told as
+//! [`Walked::Unread`], so that what the version before had there is carried
+//! and never taken for deleted.
+
+use crate::utils::format::escaped_path;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use rustix::{
+    fd::OwnedFd,
+    fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat},
+    io::Errno,
+};
+use std::{
+    collections::VecDeque,
+    ffi::{OsStr, OsString},
+    io::Read,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// The name of the backup's own files of rules.
+pub(crate) const BACKUP_IGNORE_FILE: &str = ".backupignore";
+
+/// Which files of rules a walk reads.
+#[derive(Clone, Copy, Debug)]
+pub struct IgnoreRules {
+    pub backupignore: bool,
+    pub gitignore: bool,
+}
+
+impl IgnoreRules {
+    #[must_use]
+    pub const fn backupignore_only() -> Self {
+        Self {
+            backupignore: true,
+            gitignore: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            backupignore: false,
+            gitignore: false,
+        }
+    }
+}
+
+/// What a walk finds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Walked {
+    /// A regular file to scan.
+    File(PathBuf),
+    /// A directory, the one walked included (at depth 0).
+    Directory(PathBuf),
+    /// Anything else: a symlink (never followed), a pipe, a socket or a
+    /// device.
+    Other(PathBuf),
+    /// What could not be read, nor told absent: the entry at `path`, and
+    /// everything below it when `subtree`; `reason` is why.
+    Unread {
+        path: PathBuf,
+        subtree: bool,
+        reason: String,
+    },
+}
+
+/// Walk the directory `root`, which is the canonical path of a directory,
+/// with `rules` (and those of the directories above it). Every entry comes
+/// after the directory it is in, the directory walked first.
+pub(crate) fn walk(root: &Path, rules: IgnoreRules) -> Walk {
+    let mut walk = Walk {
+        rules,
+        stack: Vec::new(),
+        out: VecDeque::new(),
+    };
+    walk.start(root);
+    walk
+}
+
+/// A walk in progress (see [`walk`]).
+pub(crate) struct Walk {
+    rules: IgnoreRules,
+    /// The directories being gone through, the deepest last.
+    stack: Vec<Frame>,
+    /// What is found and not yet given.
+    out: VecDeque<Walked>,
+}
+
+/// A directory being gone through: the descriptor its entries are opened
+/// from, its rules, and what is left of its listing.
+struct Frame {
+    fd: OwnedFd,
+    path: PathBuf,
+    rules: Arc<Chain>,
+    entries: std::vec::IntoIter<(OsString, FileType)>,
+}
+
+/// The rules that apply in a directory: its own, then those of the
+/// directories above it.
+#[derive(Default)]
+struct Chain {
+    above: Option<Arc<Chain>>,
+    backup: Option<Gitignore>,
+    git: Option<Gitignore>,
+    /// The directory holds `.git`: the `.gitignore` files above it do not
+    /// apply below it.
+    repository: bool,
+}
+
+impl Chain {
+    /// Whether the entry at `path` is left out: by the nearest
+    /// `.backupignore` rule that names it, or else by the nearest
+    /// `.gitignore` rule, up to the repository it is in.
+    fn excludes(&self, path: &Path, is_dir: bool) -> bool {
+        let (mut backup, mut git) = (None, None);
+        let mut past_repository = false;
+        let mut chain = Some(self);
+        while let Some(at) = chain {
+            if backup.is_none()
+                && let Some(rules) = &at.backup
+            {
+                let found = rules.matched(path, is_dir);
+                if !found.is_none() {
+                    backup = Some(found.is_ignore());
+                }
+            }
+            if git.is_none()
+                && !past_repository
+                && let Some(rules) = &at.git
+            {
+                let found = rules.matched(path, is_dir);
+                if !found.is_none() {
+                    git = Some(found.is_ignore());
+                }
+            }
+            past_repository |= at.repository;
+            chain = at.above.as_deref();
+        }
+        backup.or(git).unwrap_or(false)
+    }
+}
+
+impl Iterator for Walk {
+    type Item = Walked;
+
+    fn next(&mut self) -> Option<Walked> {
+        loop {
+            if let Some(found) = self.out.pop_front() {
+                return Some(found);
+            }
+            let frame = self.stack.last_mut()?;
+            let Some((name, listed)) = frame.entries.next() else {
+                self.stack.pop();
+                continue;
+            };
+            self.step(&name, listed);
+        }
+    }
+}
+
+impl Walk {
+    /// Begin with `root`: the rules above it, then the directory itself.
+    fn start(&mut self, root: &Path) {
+        let mut chain = Arc::new(Chain::default());
+        let mut above: Vec<&Path> = root.ancestors().skip(1).collect();
+        above.reverse();
+        for directory in above {
+            let read = open_directory_at(None, directory)
+                .and_then(|fd| self.chain_of(&fd, directory, chain.clone()));
+            match read {
+                Ok(next) => chain = next,
+                Err(reason) => {
+                    // The rules above cannot be told: what they leave out
+                    // of the whole source is carried.
+                    self.out.push_back(Walked::Unread {
+                        path: root.to_path_buf(),
+                        subtree: true,
+                        reason,
+                    });
+                    break;
+                }
+            }
+        }
+        let stat = match statat(CWD, root, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => stat,
+            Ok(_) => {
+                self.unread(root, true, "it is not a directory".to_string());
+                return;
+            }
+            Err(err) => {
+                self.unread(root, true, err.to_string());
+                return;
+            }
+        };
+        self.out.push_back(Walked::Directory(root.to_path_buf()));
+        self.enter(open_directory_at(None, root), root, &stat, chain);
+    }
+
+    /// Tell `path` as unread.
+    fn unread(&mut self, path: &Path, subtree: bool, reason: String) {
+        self.out.push_back(Walked::Unread {
+            path: path.to_path_buf(),
+            subtree,
+            reason,
+        });
+    }
+
+    /// Go into the directory `path`, `opened`, which was seen as `seen`:
+    /// check it is still that directory, read its rules and its listing.
+    /// Whatever fails leaves it, and all below it, unread.
+    fn enter(
+        &mut self,
+        opened: Result<OwnedFd, String>,
+        path: &Path,
+        seen: &Stat,
+        above: Arc<Chain>,
+    ) {
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(reason) => return self.unread(path, true, reason),
+        };
+        match fstat(&fd) {
+            Ok(opened) if opened.st_dev == seen.st_dev && opened.st_ino == seen.st_ino => {}
+            Ok(_) => {
+                return self.unread(path, true, "it was replaced as it was listed".to_string());
+            }
+            Err(err) => return self.unread(path, true, err.to_string()),
+        }
+        let rules = match self.chain_of(&fd, path, above) {
+            Ok(rules) => rules,
+            Err(reason) => {
+                // Its rules cannot be told: nothing below it is matched
+                // against a part of them.
+                return self.unread(path, true, format!("its ignore rules: {reason}"));
+            }
+        };
+        let (entries, incomplete) = listing(&fd);
+        if let Some(reason) = incomplete {
+            self.unread(path, true, reason);
+        }
+        self.stack.push(Frame {
+            fd,
+            path: path.to_path_buf(),
+            rules,
+            entries: entries.into_iter(),
+        });
+    }
+
+    /// The entry `name` of the directory on top of the stack, listed as
+    /// `listed`.
+    fn step(&mut self, name: &OsStr, listed: FileType) {
+        let Some(frame) = self.stack.last() else {
+            return;
+        };
+        let path = frame.path.join(name);
+        // A directory is looked at whatever the listing says, for what it
+        // is opened as is checked against it.
+        let stat = if listed == FileType::Directory || listed == FileType::Unknown {
+            match statat(&frame.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => Some(stat),
+                Err(err) => {
+                    let reason = if err == Errno::NOENT {
+                        "it was gone when it was looked at".to_string()
+                    } else {
+                        err.to_string()
+                    };
+                    return self.unread(&path, false, reason);
+                }
+            }
+        } else {
+            None
+        };
+        let kind = stat.map_or(listed, |stat| FileType::from_raw_mode(stat.st_mode));
+        let is_dir = kind == FileType::Directory;
+        if frame.rules.excludes(&path, is_dir) {
+            return;
+        }
+        match (kind, stat) {
+            (FileType::RegularFile, _) => self.out.push_back(Walked::File(path)),
+            (FileType::Directory, Some(stat)) => {
+                let opened = open_directory_at(Some(&frame.fd), Path::new(name));
+                let rules = frame.rules.clone();
+                self.out.push_back(Walked::Directory(path.clone()));
+                self.enter(opened, &path, &stat, rules);
+            }
+            _ => self.out.push_back(Walked::Other(path)),
+        }
+    }
+
+    /// The rules of the directory `fd` (at `path`), over those `above`.
+    fn chain_of(&self, fd: &OwnedFd, path: &Path, above: Arc<Chain>) -> Result<Arc<Chain>, String> {
+        let backup = if self.rules.backupignore {
+            rules_in(fd, path, BACKUP_IGNORE_FILE)?
+        } else {
+            None
+        };
+        let (git, repository) = if self.rules.gitignore {
+            let repository = match statat(fd, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => true,
+                Err(Errno::NOENT) => false,
+                Err(err) => return Err(format!("{}: {err}", escaped_path(&path.join(".git")))),
+            };
+            (rules_in(fd, path, ".gitignore")?, repository)
+        } else {
+            (None, false)
+        };
+        if backup.is_none() && git.is_none() && !repository {
+            return Ok(above);
+        }
+        Ok(Arc::new(Chain {
+            above: Some(above),
+            backup,
+            git,
+            repository,
+        }))
+    }
+}
+
+/// Open the directory `name` in `parent` (or `name` itself, a whole path,
+/// without one), never through a link at its last component.
+fn open_directory_at(parent: Option<&OwnedFd>, name: &Path) -> Result<OwnedFd, String> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = match parent {
+        Some(parent) => openat(parent, name, flags, Mode::empty()),
+        None => openat(CWD, name, flags, Mode::empty()),
+    };
+    opened.map_err(|err| match err {
+        Errno::LOOP | Errno::NOTDIR => "it was replaced as it was listed".to_string(),
+        err => err.to_string(),
+    })
+}
+
+/// The rules of the file `name` in the directory `fd` (at `path`), if it
+/// has one; why they cannot be told, if they cannot: the file is there and
+/// cannot be read (a link to nothing included), or does not parse.
+fn rules_in(fd: &OwnedFd, path: &Path, name: &str) -> Result<Option<Gitignore>, String> {
+    let file = path.join(name);
+    let trouble = |err: &dyn std::fmt::Display| format!("{}: {err}", escaped_path(&file));
+    let opened = match openat(fd, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(opened) => opened,
+        Err(Errno::NOENT) => {
+            // Absent, unless its name is there: a link to nothing.
+            return match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => Ok(None),
+                Ok(_) => Err(trouble(&"it leads to nothing")),
+                Err(err) => Err(trouble(&err)),
+            };
+        }
+        Err(err) => return Err(trouble(&err)),
+    };
+    let mut bytes = Vec::new();
+    std::fs::File::from(opened)
+        .read_to_end(&mut bytes)
+        .map_err(|err| trouble(&err))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| trouble(&"it is not UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut builder = GitignoreBuilder::new(path);
+    for line in text.lines() {
+        builder
+            .add_line(Some(file.clone()), line)
+            .map_err(|err| trouble(&err))?;
+    }
+    builder.build().map(Some).map_err(|err| trouble(&err))
+}
+
+/// The entries of the directory `fd`, with the type the listing gives each
+/// (`Unknown` where it gives none), and why the listing did not run to its
+/// end, if it did not.
+fn listing(fd: &OwnedFd) -> (Vec<(OsString, FileType)>, Option<String>) {
+    let mut entries = Vec::new();
+    let dir = match Dir::read_from(fd) {
+        Ok(dir) => dir,
+        Err(err) => return (entries, Some(err.to_string())),
+    };
+    for entry in dir {
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name().to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                entries.push((OsStr::from_bytes(name).to_os_string(), entry.file_type()));
+            }
+            Err(err) => return (entries, Some(err.to_string())),
+        }
+    }
+    (entries, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use std::fs;
+
+    fn found(root: &Path, rules: IgnoreRules) -> Vec<Walked> {
+        let mut found: Vec<Walked> = walk(root, rules).collect();
+        found.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        found
+    }
+
+    /// The nearest rule wins, `.backupignore` over `.gitignore`, rules above
+    /// the root apply, and a `.gitignore` above a repository does not.
+    #[test]
+    fn the_nearest_rule_decides() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let top = tmp.path().canonicalize()?;
+        let root = top.join("root");
+        fs::create_dir_all(root.join("sub/repo/.git"))?;
+        fs::write(top.join(BACKUP_IGNORE_FILE), "*.log\n")?;
+        fs::write(root.join(".gitignore"), "*.tmp\n")?;
+        fs::write(root.join("sub").join(BACKUP_IGNORE_FILE), "!keep.log\n")?;
+        for name in [
+            "a.log",
+            "a.tmp",
+            "sub/keep.log",
+            "sub/b.log",
+            "sub/repo/c.tmp",
+        ] {
+            fs::write(root.join(name), b"x")?;
+        }
+        let files = |rules| -> Vec<PathBuf> {
+            found(&root, rules)
+                .into_iter()
+                .filter_map(|walked| match walked {
+                    Walked::File(path) => path.strip_prefix(&root).ok().map(Path::to_path_buf),
+                    _ => None,
+                })
+                .filter(|path| !path.ends_with(BACKUP_IGNORE_FILE) && !path.ends_with(".gitignore"))
+                .collect()
+        };
+        let both = IgnoreRules {
+            backupignore: true,
+            gitignore: true,
+        };
+        assert_eq!(
+            files(both),
+            vec![
+                PathBuf::from("sub/keep.log"),
+                PathBuf::from("sub/repo/c.tmp")
+            ]
+        );
+        assert_eq!(
+            files(IgnoreRules::backupignore_only()),
+            vec![
+                PathBuf::from("a.tmp"),
+                PathBuf::from("sub/keep.log"),
+                PathBuf::from("sub/repo/c.tmp")
+            ]
+        );
+        assert_eq!(files(IgnoreRules::none()).len(), 5);
+        Ok(())
+    }
+
+    /// Rules that cannot be told leave their directory unread, and nothing
+    /// below it is left out by a part of them: a file that does not parse,
+    /// one that is not UTF-8, a link to nothing.
+    #[test]
+    fn rules_that_cannot_be_told_leave_their_directory_unread() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let cases: [(&str, &[u8]); 2] = [("glob", b"[z-a]\n"), ("bytes", b"!keep\xff\n")];
+        for (name, rules) in cases {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join(BACKUP_IGNORE_FILE), rules)?;
+            fs::write(root.join(name).join("keep"), b"x")?;
+        }
+        fs::create_dir(root.join("link"))?;
+        std::os::unix::fs::symlink("nowhere", root.join("link").join(BACKUP_IGNORE_FILE))?;
+        let unread: Vec<PathBuf> = found(&root, IgnoreRules::backupignore_only())
+            .into_iter()
+            .filter_map(|walked| match walked {
+                Walked::Unread {
+                    path,
+                    subtree: true,
+                    ..
+                } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            unread,
+            vec![root.join("bytes"), root.join("glob"), root.join("link")]
+        );
+        Ok(())
+    }
+
+    /// Links are told, never followed; a directory is walked into from its
+    /// parent.
+    #[test]
+    fn links_are_not_followed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?.join("root");
+        let outside = tmp.path().canonicalize()?.join("outside");
+        fs::create_dir_all(root.join("d"))?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("f"), b"x")?;
+        fs::write(root.join("d/g"), b"x")?;
+        std::os::unix::fs::symlink(&outside, root.join("link"))?;
+        assert_eq!(
+            found(&root, IgnoreRules::none()),
+            vec![
+                Walked::Directory(root.clone()),
+                Walked::Directory(root.join("d")),
+                Walked::File(root.join("d/g")),
+                Walked::Other(root.join("link")),
+            ]
+        );
+        Ok(())
+    }
+}

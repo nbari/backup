@@ -15,5 +15,6 @@ pub mod show;
 pub(crate) mod testing;
 pub mod verify;
 pub mod view;
+pub(crate) mod walk;
 pub mod wkey;
 pub(crate) mod write;

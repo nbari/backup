@@ -8,6 +8,7 @@ use crate::{
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
+        walk::{Walked, walk},
         wkey,
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
     },
@@ -24,7 +25,6 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use futures::stream::{FuturesUnordered, StreamExt};
-use ignore::WalkBuilder;
 use std::{
     cmp,
     collections::{HashMap, HashSet},
@@ -46,8 +46,6 @@ use zeroize::Zeroizing;
 /// Per-backup naming key shared across scan workers to key content identifiers.
 pub type NamingKey = Arc<Zeroizing<[u8; 32]>>;
 
-const BACKUP_IGNORE_FILE: &str = ".backupignore";
-
 pub type ProgressCallback = Arc<dyn Fn(RunProgress) + Send + Sync>;
 
 #[derive(Clone, Debug)]
@@ -65,29 +63,7 @@ pub enum RunProgress {
     StorePhaseStarted(usize),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct IgnoreRules {
-    pub backupignore: bool,
-    pub gitignore: bool,
-}
-
-impl IgnoreRules {
-    #[must_use]
-    pub const fn backupignore_only() -> Self {
-        Self {
-            backupignore: true,
-            gitignore: false,
-        }
-    }
-
-    #[must_use]
-    pub const fn none() -> Self {
-        Self {
-            backupignore: false,
-            gitignore: false,
-        }
-    }
-}
+pub use crate::engine::walk::IgnoreRules;
 
 #[must_use]
 pub fn scan_worker_count() -> usize {
@@ -1659,52 +1635,16 @@ async fn walk_source(
         ..
     } = *ctx;
     check_source_directory(directory).await?;
-    // The rules of the directories above apply to it as well.
-    if let Some(trouble) = rules_above(directory, ignore_rules) {
-        log_skipped_entry(skipped_files_log, &format!("Ignore rules: {trouble}")).await?;
-        queued.unread(directory.to_path_buf(), true, trouble);
-    }
-    // The directories being listed, by depth: a failure that names no
-    // path is one of the directory listed at the depth above it.
-    let mut listing: Vec<(usize, PathBuf)> = Vec::new();
 
-    for file_result in walk_directory(directory, ignore_rules) {
-        match file_result {
-            Ok(Walked::Directory { path, depth, rules }) => {
-                listing.retain(|(at, _)| *at < depth);
-                listing.push((depth, path.clone()));
-                // What its rules leave out cannot be told: what it had
-                // is carried.
-                if let Some(trouble) = rules {
-                    log_skipped_entry(skipped_files_log, &format!("Ignore rules: {trouble}"))
-                        .await?;
-                    queued.unread(path.clone(), true, trouble);
-                } else if let Some(trouble) = rule_trouble(&path, ignore_rules) {
-                    let root = UnreadRoot {
-                        path: path.clone(),
-                        subtree: true,
-                        reason: trouble.clone(),
-                    };
-                    // A directory that cannot be listed is told by the walk.
-                    if std::fs::read_dir(&path).is_ok() {
-                        log_skipped_entry(skipped_files_log, &format!("Ignore rules: {trouble}"))
-                            .await?;
-                        queued.skipped_entries += 1;
-                    }
-                    queued.unread.push(root);
-                }
+    for walked in walk(directory, ignore_rules) {
+        match walked {
+            Walked::Directory(path) | Walked::Other(path) => {
                 pending_files.remove(path.as_path());
                 if !key_caches.is_publication_directory(&path) {
                     record_other(&path, skipped_files_log, queued).await?;
                 }
             }
-            Ok(Walked::Other(path)) => {
-                pending_files.remove(path.as_path());
-                if !key_caches.is_publication_directory(&path) {
-                    record_other(&path, skipped_files_log, queued).await?;
-                }
-            }
-            Ok(Walked::File(file_path)) => {
+            Walked::File(file_path) => {
                 // Reached by the walk: whatever happens to it is reported here.
                 pending_files.remove(file_path.as_path());
                 let metadata = std::fs::metadata(&file_path);
@@ -1728,23 +1668,17 @@ async fn walk_source(
                     queued.unread(file_path, false, reason);
                 }
             }
-            Err(err) => {
-                let cause = walk_error_message(&err);
-                log_skipped_entry(skipped_files_log, &format!("Walk error: {cause}")).await?;
-                // Where the walk failed, and all below it: a failure
-                // that names no path is one of the directory it was
-                // listing; one it cannot place leaves the whole source.
-                let at = walk_error_path(&err)
-                    .or_else(|| {
-                        let depth = walk_error_depth(&err)?.checked_sub(1)?;
-                        listing
-                            .iter()
-                            .find(|(at, _)| *at == depth)
-                            .map(|(_, path)| path.as_path())
-                    })
-                    .unwrap_or(directory)
-                    .to_path_buf();
-                queued.unread(at, true, cause);
+            // What could not be read, nor told absent: what it had is
+            // carried.
+            Walked::Unread {
+                path,
+                subtree,
+                reason,
+            } => {
+                let message = format!("Walk error: {}: {reason}", escaped_path(&path));
+                log_skipped_entry(skipped_files_log, &message).await?;
+                pending_files.remove(path.as_path());
+                queued.unread(path, subtree, reason);
             }
         }
     }
@@ -2283,166 +2217,6 @@ async fn collect_scan_results(
     })
 }
 
-/// A walk error as text. The walker formats the path it failed on lossily, more
-/// than once, so the path is taken out and spelled like every other one (see
-/// [`escaped_path`]) and only the cause is kept of the rest.
-fn walk_error_message(error: &ignore::Error) -> String {
-    match error {
-        ignore::Error::WithPath { path, err } => {
-            format!("{}: {}", escaped_path(path), walk_error_message(err))
-        }
-        ignore::Error::WithDepth { err, .. } => walk_error_message(err),
-        ignore::Error::Io(err) => {
-            // The walker wraps the operating system's error in one of its own
-            // that names the path again: go down to what actually failed.
-            let mut cause: &dyn std::error::Error = err;
-            while let Some(source) = cause.source() {
-                cause = source;
-            }
-            cause.to_string()
-        }
-        ignore::Error::Loop { ancestor, child } => format!(
-            "File system loop found: {} points to an ancestor {}",
-            escaped_path(child),
-            escaped_path(ancestor)
-        ),
-        other => other.to_string(),
-    }
-}
-
-/// The path a walk error is about, if it names one: a directory that could
-/// not be listed, or an entry that could not be looked at.
-fn walk_error_path(error: &ignore::Error) -> Option<&Path> {
-    match error {
-        ignore::Error::WithPath { path, .. } => Some(path),
-        ignore::Error::WithDepth { err, .. } => walk_error_path(err),
-        ignore::Error::Loop { child, .. } => Some(child),
-        _ => None,
-    }
-}
-
-/// The depth of the entries a walk error is about, if it tells.
-fn walk_error_depth(error: &ignore::Error) -> Option<usize> {
-    match error {
-        ignore::Error::WithDepth { depth, .. } => Some(*depth),
-        ignore::Error::WithPath { err, .. } => walk_error_depth(err),
-        _ => None,
-    }
-}
-
-/// The names of the files of rules a directory may have, by `rules`.
-fn rule_files(rules: IgnoreRules) -> impl Iterator<Item = &'static str> {
-    [
-        rules.backupignore.then_some(BACKUP_IGNORE_FILE),
-        rules.gitignore.then_some(".gitignore"),
-    ]
-    .into_iter()
-    .flatten()
-}
-
-/// Why the rules that `directory` has could not be read, if they could not:
-/// one of its files of rules is there and cannot be read, or does not
-/// parse. The walk leaves out such a file, or what does not parse in it,
-/// without a word.
-fn rule_trouble(directory: &Path, rules: IgnoreRules) -> Option<String> {
-    for name in rule_files(rules) {
-        let path = directory.join(name);
-        match std::fs::metadata(&path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Some(format!("{}: {err}", escaped_path(&path))),
-            Ok(_) => {}
-        }
-        let mut builder = ignore::gitignore::GitignoreBuilder::new(directory);
-        if let Some(err) = builder.add(&path) {
-            return Some(walk_error_message(&err));
-        }
-        if let Err(err) = builder.build() {
-            return Some(walk_error_message(&err));
-        }
-    }
-    None
-}
-
-/// Why the rules of the directories above `directory` could not be read, if
-/// they could not (see [`rule_trouble`]).
-fn rules_above(directory: &Path, rules: IgnoreRules) -> Option<String> {
-    // No rules: nothing to read.
-    rule_files(rules).next()?;
-    let canonical = match directory.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(err) => return Some(format!("{}: {err}", escaped_path(directory))),
-    };
-    canonical
-        .ancestors()
-        .skip(1)
-        .find_map(|above| rule_trouble(above, rules))
-}
-
-/// An entry the directory walk reports.
-enum Walked {
-    /// A regular file to scan.
-    File(PathBuf),
-    /// A directory, the one walked included (at depth 0), and why its rules
-    /// could not be read, when the walk says so.
-    Directory {
-        path: PathBuf,
-        depth: usize,
-        rules: Option<String>,
-    },
-    /// Anything else: a directory (the one walked included), a symlink, a
-    /// pipe, a socket or a device. It is recorded as it is; a symlink is not
-    /// followed: its target is neither read nor descended into, whether it
-    /// lies inside or outside the backed-up directory.
-    Other(PathBuf),
-}
-
-/// Walk a directory with the backup's ignore rules (`.backupignore` by default),
-/// yielding every entry, the directory itself first. Directories are
-/// descended into; links are not. An entry that the ignore rules exclude is
-/// not reported at all, whatever it is.
-fn walk_directory(
-    base_dir: &Path,
-    ignore_rules: IgnoreRules,
-) -> impl Iterator<Item = Result<Walked, ignore::Error>> {
-    let mut builder = WalkBuilder::new(base_dir);
-
-    builder
-        .follow_links(false)
-        .hidden(false)
-        // `.ignore` files are another tool's convention: only the rules that the
-        // options name are read.
-        .ignore(false)
-        .git_exclude(false)
-        .git_global(false)
-        .git_ignore(ignore_rules.gitignore)
-        .require_git(false)
-        .parents(true);
-
-    if ignore_rules.backupignore {
-        builder.add_custom_ignore_filename(BACKUP_IGNORE_FILE);
-    }
-
-    builder.build().filter_map(|entry| match entry {
-        Ok(entry) => {
-            // The type of the entry itself: the walk does not follow links.
-            let file_type = entry.file_type()?;
-            if file_type.is_file() {
-                Some(Ok(Walked::File(entry.into_path())))
-            } else if file_type.is_dir() {
-                let rules = entry.error().map(walk_error_message);
-                Some(Ok(Walked::Directory {
-                    depth: entry.depth(),
-                    path: entry.into_path(),
-                    rules,
-                }))
-            } else {
-                Some(Ok(Walked::Other(entry.into_path())))
-            }
-        }
-        Err(err) => Some(Err(err)),
-    })
-}
-
 /// Scan one file: its content id, and what it is. A file that is as the last
 /// scan saw it (by the catalog in `cache`) is not read: its content is the one
 /// on record. With no cache (`--rehash`) every file is read.
@@ -2684,6 +2458,7 @@ async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::walk::BACKUP_IGNORE_FILE;
     use crate::{
         db::sqlite::{CopyState, RestoreEntry, SqliteCatalog},
         engine::testing::{Blobs, TempRoot},
@@ -3308,12 +3083,10 @@ mod tests {
     }
 
     fn relative_walked_files(root: &Path, ignore_rules: IgnoreRules) -> Result<Vec<PathBuf>> {
-        let mut files = walk_directory(root, ignore_rules)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
+        let mut files = walk(root, ignore_rules)
             .filter_map(|walked| match walked {
                 Walked::File(path) => Some(path),
-                Walked::Other(_) | Walked::Directory { .. } => None,
+                _ => None,
             })
             .map(|path| {
                 path.strip_prefix(root)
@@ -5833,10 +5606,13 @@ mod tests {
 
         let mut files = Vec::new();
         let mut others = Vec::new();
-        for walked in walk_directory(&root, IgnoreRules::backupignore_only()) {
-            match walked? {
+        for walked in walk(&root, IgnoreRules::backupignore_only()) {
+            match walked {
                 Walked::File(path) => files.push(path),
-                Walked::Other(path) | Walked::Directory { path, .. } => others.push(path),
+                Walked::Other(path) | Walked::Directory(path) => others.push(path),
+                Walked::Unread { path, reason, .. } => {
+                    return Err(anyhow!("{} was not read: {reason}", path.display()));
+                }
             }
         }
         files.sort();
@@ -6066,36 +5842,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn walk_error_spells_out_the_path_it_is_about() {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-
-        let denied = |bytes: &[u8]| ignore::Error::WithDepth {
-            depth: 1,
-            err: Box::new(ignore::Error::WithPath {
-                path: PathBuf::from(OsStr::from_bytes(bytes)),
-                err: Box::new(ignore::Error::Io(io::Error::other("denied"))),
-            }),
-        };
-
-        assert_eq!(
-            walk_error_message(&denied(b"/src/bad\xFE")),
-            "/src/bad\\xFE: denied"
-        );
-        assert_eq!(
-            walk_error_message(&denied(b"/src/bad\xFF")),
-            "/src/bad\\xFF: denied"
-        );
-        assert_eq!(
-            walk_error_message(&ignore::Error::Loop {
-                ancestor: PathBuf::from("/src"),
-                child: PathBuf::from(OsStr::from_bytes(b"/src/l\xFF")),
-            }),
-            "File system loop found: /src/l\\xFF points to an ancestor /src"
-        );
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn unreadable_directories_are_logged_with_their_own_bytes() -> Result<()> {
@@ -6247,7 +5993,7 @@ mod tests {
             .collect();
         if unreadable {
             assert!(paths.contains(&sub.join("retained")));
-            assert_eq!(unread, vec![bad.clone(), sub.clone(), rules.clone()]);
+            assert_eq!(unread, vec![bad.clone(), sub.clone()]);
         } else {
             assert_eq!(unread, vec![bad.clone()]);
         }
