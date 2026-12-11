@@ -363,6 +363,8 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     debug!("Skipped files log: {}", escaped_path(&skipped_files_log));
 
     let catalog = open_catalog(&request.config_dir, &request.name)?;
+    // A walk holds a descriptor for each level of the directory it is in.
+    crate::engine::walk::raise_descriptor_limit();
 
     // Blobs that are too long for memory are kept in the temporary directory
     // while they are on their way. One that cannot be used is told before

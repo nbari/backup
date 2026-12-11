@@ -13,7 +13,7 @@
 use crate::utils::format::escaped_path;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustix::{
-    fd::OwnedFd,
+    fd::{AsFd, BorrowedFd, OwnedFd},
     fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat},
     io::Errno,
 };
@@ -131,18 +131,14 @@ struct Chain {
     above: Option<Arc<Chain>>,
     backup: Option<Gitignore>,
     git: Option<Gitignore>,
-    /// The directory holds `.git`: the `.gitignore` files above it do not
-    /// apply below it.
-    repository: bool,
 }
 
 impl Chain {
     /// Whether the entry at `path` is left out: by the nearest
     /// `.backupignore` rule that names it, or else by the nearest
-    /// `.gitignore` rule, up to the repository it is in.
+    /// `.gitignore` rule.
     fn excludes(&self, path: &Path, is_dir: bool) -> bool {
         let (mut backup, mut git) = (None, None);
-        let mut past_repository = false;
         let mut chain = Some(self);
         while let Some(at) = chain {
             if backup.is_none()
@@ -154,7 +150,6 @@ impl Chain {
                 }
             }
             if git.is_none()
-                && !past_repository
                 && let Some(rules) = &at.git
             {
                 let found = rules.matched(path, is_dir);
@@ -162,7 +157,6 @@ impl Chain {
                     git = Some(found.is_ignore());
                 }
             }
-            past_repository |= at.repository;
             chain = at.above.as_deref();
         }
         backup.or(git).unwrap_or(false)
@@ -193,10 +187,11 @@ impl Walk {
         let mut chain = Arc::new(Chain::default());
         let mut above: Vec<&Path> = root.ancestors().skip(1).collect();
         above.reverse();
-        for directory in above {
-            let read = open_directory_at(None, directory)
-                .and_then(|fd| self.chain_of(&fd, directory, chain.clone()));
-            match read {
+        // Read by path: a directory above may be one that can be gone
+        // through and not listed.
+        let reads_rules = self.rules.backupignore || self.rules.gitignore;
+        for directory in above.into_iter().filter(|_| reads_rules) {
+            match self.chain_of(CWD, directory, true, chain.clone()) {
                 Ok(next) => chain = next,
                 Err(reason) => {
                     // The rules above cannot be told: what they leave out
@@ -227,7 +222,7 @@ impl Walk {
             .and_then(|parent| statat(CWD, parent, AtFlags::empty()).ok())
             .map(|stat| device_of(&stat));
         self.out.push_back(Walked::Directory(root.to_path_buf()));
-        self.enter(open_directory_at(None, root), root, &stat, above, chain);
+        self.enter(open_checked(CWD, root, &stat), root, above, chain);
     }
 
     /// Tell `path` as unread.
@@ -239,31 +234,22 @@ impl Walk {
         });
     }
 
-    /// Go into the directory `path`, `opened`, which was seen as `seen` in
-    /// a directory on the device `parent` (`None`: none is known): check it
-    /// is still that directory, tell whether it is a mount point, read its
-    /// rules and its listing. Whatever fails leaves it, and all below it,
-    /// unread.
+    /// Go into the directory `path`, `opened` (see [`open_checked`]), in a
+    /// directory on the device `parent` (`None`: none is known): tell
+    /// whether it is a mount point, read its rules and its listing.
+    /// Whatever fails leaves it, and all below it, unread.
     fn enter(
         &mut self,
-        opened: Result<OwnedFd, String>,
+        opened: Result<(OwnedFd, Stat), String>,
         path: &Path,
-        seen: &Stat,
         parent: Option<u64>,
         above: Arc<Chain>,
     ) {
-        let fd = match opened {
-            Ok(fd) => fd,
+        let (fd, stat) = match opened {
+            Ok(opened) => opened,
             Err(reason) => return self.unread(path, true, reason),
         };
-        match fstat(&fd) {
-            Ok(opened) if opened.st_dev == seen.st_dev && opened.st_ino == seen.st_ino => {}
-            Ok(_) => {
-                return self.unread(path, true, "it was replaced as it was listed".to_string());
-            }
-            Err(err) => return self.unread(path, true, err.to_string()),
-        }
-        let dev = device_of(seen);
+        let dev = device_of(&stat);
         if parent != Some(dev) || is_mount_root(&fd, path) {
             self.out.push_back(Walked::Mount {
                 path: path.to_path_buf(),
@@ -282,7 +268,7 @@ impl Walk {
                 ),
             );
         }
-        let rules = match self.chain_of(&fd, path, above) {
+        let rules = match self.chain_of(fd.as_fd(), path, false, above) {
             Ok(rules) => rules,
             Err(reason) => {
                 // Its rules cannot be told: nothing below it is matched
@@ -321,7 +307,8 @@ impl Walk {
                     } else {
                         err.to_string()
                     };
-                    return self.unread(&path, false, reason);
+                    // It may be a directory: what is below it too.
+                    return self.unread(&path, true, reason);
                 }
             }
         } else {
@@ -335,40 +322,50 @@ impl Walk {
         match (kind, stat) {
             (FileType::RegularFile, _) => self.out.push_back(Walked::File(path)),
             (FileType::Directory, Some(stat)) => {
-                let opened = open_directory_at(Some(&frame.fd), Path::new(name));
+                let opened = open_checked(frame.fd.as_fd(), Path::new(name), &stat);
                 let (rules, parent) = (frame.rules.clone(), frame.dev);
                 self.out.push_back(Walked::Directory(path.clone()));
-                self.enter(opened, &path, &stat, Some(parent), rules);
+                self.enter(opened, &path, Some(parent), rules);
             }
             _ => self.out.push_back(Walked::Other(path)),
         }
     }
 
-    /// The rules of the directory `fd` (at `path`), over those `above`.
-    fn chain_of(&self, fd: &OwnedFd, path: &Path, above: Arc<Chain>) -> Result<Arc<Chain>, String> {
+    /// The rules of the directory at `path`, over those `above`: its files
+    /// of rules are opened from `at`, the directory itself, or by their
+    /// whole paths (`by_path`).
+    fn chain_of(
+        &self,
+        at: BorrowedFd<'_>,
+        path: &Path,
+        by_path: bool,
+        above: Arc<Chain>,
+    ) -> Result<Arc<Chain>, String> {
+        let read = |name: &str| {
+            let named = if by_path {
+                path.join(name)
+            } else {
+                PathBuf::from(name)
+            };
+            rules_in(at, &named, path, name)
+        };
         let backup = if self.rules.backupignore {
-            rules_in(fd, path, BACKUP_IGNORE_FILE)?
+            read(BACKUP_IGNORE_FILE)?
         } else {
             None
         };
-        let (git, repository) = if self.rules.gitignore {
-            let repository = match statat(fd, ".git", AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(_) => true,
-                Err(Errno::NOENT) => false,
-                Err(err) => return Err(format!("{}: {err}", escaped_path(&path.join(".git")))),
-            };
-            (rules_in(fd, path, ".gitignore")?, repository)
+        let git = if self.rules.gitignore {
+            read(".gitignore")?
         } else {
-            (None, false)
+            None
         };
-        if backup.is_none() && git.is_none() && !repository {
+        if backup.is_none() && git.is_none() {
             return Ok(above);
         }
         Ok(Arc::new(Chain {
             above: Some(above),
             backup,
             git,
-            repository,
         }))
     }
 }
@@ -419,42 +416,100 @@ fn is_mount_root(_fd: &OwnedFd, _path: &Path) -> bool {
     false
 }
 
-/// Open the directory `name` in `parent` (or `name` itself, a whole path,
-/// without one), never through a link at its last component.
-fn open_directory_at(parent: Option<&OwnedFd>, name: &Path) -> Result<OwnedFd, String> {
+/// Open the directory `name` in `parent`, never through a link at its last
+/// component, and check that it is the directory that was `seen` there (by
+/// device and file number), or else the one its name leads to once it is
+/// open (an automount, which only an open sets off).
+fn open_checked(
+    parent: BorrowedFd<'_>,
+    name: &Path,
+    seen: &Stat,
+) -> Result<(OwnedFd, Stat), String> {
+    const REPLACED: &str = "it was replaced as it was listed";
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let opened = match parent {
-        Some(parent) => openat(parent, name, flags, Mode::empty()),
-        None => openat(CWD, name, flags, Mode::empty()),
-    };
-    opened.map_err(|err| match err {
-        Errno::LOOP | Errno::NOTDIR => "it was replaced as it was listed".to_string(),
+    let fd = openat(parent, name, flags, Mode::empty()).map_err(|err| match err {
+        // FreeBSD tells a link that is not followed by EMLINK.
+        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => REPLACED.to_string(),
         err => err.to_string(),
-    })
+    })?;
+    let opened = fstat(&fd).map_err(|err| err.to_string())?;
+    let same = |stat: &Stat| stat.st_dev == opened.st_dev && stat.st_ino == opened.st_ino;
+    if same(seen) || statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|now| same(&now)) {
+        Ok((fd, opened))
+    } else {
+        Err(REPLACED.to_string())
+    }
 }
 
-/// The rules of the file `name` in the directory `fd` (at `path`), if it
-/// has one; why they cannot be told, if they cannot: the file is there and
-/// cannot be read (a link to nothing included), or does not parse.
-fn rules_in(fd: &OwnedFd, path: &Path, name: &str) -> Result<Option<Gitignore>, String> {
+/// The most a file of rules may hold.
+const RULES_MAX: u64 = 1 << 20;
+
+/// Raise the soft limit of open descriptors to the hard one: a walk holds
+/// one for each level of the directory it is in.
+pub(crate) fn raise_descriptor_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    // What macOS takes at most, whatever its hard limit says.
+    const OPEN_MAX: u64 = 10240;
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.unwrap_or(OPEN_MAX);
+    if limit.current.is_some_and(|current| current >= wanted) {
+        return;
+    }
+    for wanted in [wanted, OPEN_MAX.min(wanted)] {
+        let raised = rustix::process::Rlimit {
+            current: Some(wanted),
+            maximum: limit.maximum,
+        };
+        if setrlimit(Resource::Nofile, raised).is_ok() {
+            return;
+        }
+    }
+}
+
+/// The rules of the file `name` of the directory at `path`, opened from `at`
+/// as `named`, if there is one: a regular file, or a link to one (anything
+/// else is not a file of rules). Why they cannot be told, if they cannot:
+/// the file cannot be read, is a link to nothing, is longer than any file
+/// of rules, or does not parse.
+fn rules_in(
+    at: BorrowedFd<'_>,
+    named: &Path,
+    path: &Path,
+    name: &str,
+) -> Result<Option<Gitignore>, String> {
     let file = path.join(name);
     let trouble = |err: &dyn std::fmt::Display| format!("{}: {err}", escaped_path(&file));
-    let opened = match openat(fd, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
-        Ok(opened) => opened,
+    let is_rules = |stat: &Stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
+    match statat(at, named, AtFlags::empty()) {
+        Ok(stat) if !is_rules(&stat) => return Ok(None),
+        Ok(stat) if u64::try_from(stat.st_size).map_or(true, |size| size > RULES_MAX) => {
+            return Err(trouble(&"it is longer than any file of rules"));
+        }
+        Ok(_) => {}
         Err(Errno::NOENT) => {
             // Absent, unless its name is there: a link to nothing.
-            return match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            return match statat(at, named, AtFlags::SYMLINK_NOFOLLOW) {
                 Err(Errno::NOENT) => Ok(None),
                 Ok(_) => Err(trouble(&"it leads to nothing")),
                 Err(err) => Err(trouble(&err)),
             };
         }
         Err(err) => return Err(trouble(&err)),
-    };
+    }
+    // Never left waiting by what took its place since.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let opened = openat(at, named, flags, Mode::empty()).map_err(|err| trouble(&err))?;
+    if !fstat(&opened).is_ok_and(|stat| is_rules(&stat)) {
+        return Err(trouble(&"it was replaced as it was read"));
+    }
     let mut bytes = Vec::new();
     std::fs::File::from(opened)
+        .take(RULES_MAX + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| trouble(&err))?;
+    if u64::try_from(bytes.len()).map_or(true, |len| len > RULES_MAX) {
+        return Err(trouble(&"it is longer than any file of rules"));
+    }
     let text = std::str::from_utf8(&bytes).map_err(|_| trouble(&"it is not UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut builder = GitignoreBuilder::new(path);
@@ -504,8 +559,8 @@ mod tests {
         found
     }
 
-    /// The nearest rule wins, `.backupignore` over `.gitignore`, rules above
-    /// the root apply, and a `.gitignore` above a repository does not.
+    /// The nearest rule wins, `.backupignore` over `.gitignore`, and rules
+    /// above the root apply, a `.gitignore` above a repository too.
     #[test]
     fn the_nearest_rule_decides() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -538,13 +593,7 @@ mod tests {
             backupignore: true,
             gitignore: true,
         };
-        assert_eq!(
-            files(both),
-            vec![
-                PathBuf::from("sub/keep.log"),
-                PathBuf::from("sub/repo/c.tmp")
-            ]
-        );
+        assert_eq!(files(both), vec![PathBuf::from("sub/keep.log")]);
         assert_eq!(
             files(IgnoreRules::backupignore_only()),
             vec![
@@ -587,6 +636,44 @@ mod tests {
             unread,
             vec![root.join("bytes"), root.join("glob"), root.join("link")]
         );
+        Ok(())
+    }
+
+    /// A source below a directory that can be gone through and not listed
+    /// is walked, its rules above it read by path; an entry named like a
+    /// file of rules that is no regular file is no file of rules, and a
+    /// pipe never holds the walk up.
+    #[test]
+    fn what_is_above_or_named_like_rules_does_not_stop_a_walk() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let top = tmp.path().canonicalize()?;
+        let closed = top.join("closed");
+        let root = closed.join("root");
+        fs::create_dir_all(root.join("dir").join(BACKUP_IGNORE_FILE))?;
+        fs::create_dir_all(root.join("pipe"))?;
+        rustix::fs::mknodat(
+            CWD,
+            root.join("pipe").join(BACKUP_IGNORE_FILE),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )?;
+        fs::write(root.join("dir/kept"), b"x")?;
+        fs::write(root.join("pipe/kept"), b"x")?;
+        fs::write(closed.join(BACKUP_IGNORE_FILE), "kept\n!root/dir/kept\n")?;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o311))?;
+        let found = found(&root, IgnoreRules::backupignore_only());
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755))?;
+
+        let unread: Vec<&Walked> = found
+            .iter()
+            .filter(|walked| matches!(walked, Walked::Unread { .. }))
+            .collect();
+        assert_eq!(unread, Vec::<&Walked>::new());
+        assert!(found.contains(&Walked::File(root.join("dir/kept"))));
+        assert!(!found.contains(&Walked::File(root.join("pipe/kept"))));
         Ok(())
     }
 
