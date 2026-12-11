@@ -85,7 +85,11 @@ read a directory at a time, `SqliteCatalog::cached_directory`); the
 observation is the `fstat` of the open descriptor from before the read, and a
 file whose path names another file by the end of the read is torn, and it is written in the transaction
 that records the version (`record_scan`), as is `read_again`, which makes the
-next run read a file the run left out. Directories, symlinks (the bytes they
+next run read a file the run left out. What a scan could not read (a file, or
+a directory it could not list, with what is below it) is an unread root of
+the version (`UnreadRoots`): the entries it covers are carried as they were,
+and an entry ends only when it was confirmed absent (`close_absent`: not seen,
+and no unread root covers it). Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own
 kind (`Entries.kind`, `utils::stat::Special`), with no content; a query that
 goes by content (holding, verify, restore of files) takes `kind = 'file'`

@@ -1,7 +1,7 @@
 use crate::{
     db::sqlite::{
         CachedFiles, Destination, DestinationSeal, ScanRecord, ScannedEntry, ScannedFile,
-        SqliteCatalog,
+        SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
@@ -273,14 +273,16 @@ struct Recorded {
     destinations: Vec<DestinationReport>,
 }
 
-type ScanTask = tokio::task::JoinHandle<Result<Option<Scanned>>>;
+type ScanTask = tokio::task::JoinHandle<Result<Result<Scanned, PathBuf>>>;
 
 /// The tasks one phase of a run has started.
 type Tasks<T> = FuturesUnordered<tokio::task::JoinHandle<T>>;
 
 /// The hashing tasks of the scan: each returns the file it scanned, unless it
 /// was skipped.
-type ScanTasks = Tasks<Result<Option<Scanned>>>;
+/// The tasks of the scan: each gives what it found of one file, or the file
+/// when it could not be read.
+type ScanTasks = Tasks<Result<Result<Scanned, PathBuf>>>;
 
 /// The tasks of the upload phase: each returns what became of one blob.
 type UploadTasks = Tasks<Result<Supplied>>;
@@ -303,19 +305,35 @@ struct QueuedScan {
     queued_files: usize,
     /// The entries that are not regular files, recorded as they were found.
     others: Vec<ScannedEntry>,
-    /// Entries that could not be read. Their state is unknown, so the run must
-    /// not record anything as deleted.
+    /// Entries that could not be read. Their state is unknown: what the
+    /// version before had there is carried (`unread`).
     skipped_entries: usize,
+    /// What could not be read, nor told absent.
+    unread: Vec<UnreadRoot>,
     /// Entries that are reported in the skipped log although their state is known:
     /// configured files (`-f/--file`) that were deleted, and files of the
     /// configuration directory that are never stored. They do not stop the run from closing deleted files.
     reported_entries: usize,
 }
 
+impl QueuedScan {
+    /// Count `path` as skipped, and what it had as carried.
+    fn unread(&mut self, path: PathBuf, subtree: bool, reason: String) {
+        self.skipped_entries += 1;
+        self.unread.push(UnreadRoot {
+            path,
+            subtree,
+            reason,
+        });
+    }
+}
+
 struct ScanResults {
     files: Vec<ScannedFile>,
     others: Vec<ScannedEntry>,
     skipped_entries: usize,
+    /// What could not be read, nor told absent.
+    unread: Vec<UnreadRoot>,
     /// How many of `files` were read for their content.
     read_files: usize,
     /// How many of `files` changed while they were read.
@@ -433,7 +451,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
             files: &scan_results.files,
             others: &scan_results.others,
             version: backup_version,
-            scan_skipped: skipped_entries,
+            unread: &scan_results.unread,
             skipped_files_log: &skipped_files_log,
             progress: request.progress.as_ref(),
             stop: &stop,
@@ -506,6 +524,7 @@ async fn scan_sources(tasks: &mut ScanTasks, ctx: ScanCtx<'_>) -> Result<(ScanRe
         ctx.progress,
         ctx.skipped_files_log,
         queued_scan.skipped_entries,
+        queued_scan.unread,
     )
     .await?;
     scan_results.others = queued_scan.others;
@@ -525,7 +544,8 @@ struct UploadCtx<'a> {
     files: &'a [ScannedFile],
     others: &'a [ScannedEntry],
     version: i64,
-    scan_skipped: usize,
+    /// What the scan could not read.
+    unread: &'a [UnreadRoot],
     skipped_files_log: &'a Path,
     progress: Option<&'a ProgressCallback>,
     stop: &'a Stop,
@@ -551,7 +571,6 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         scratch,
         files,
         version,
-        scan_skipped,
         progress,
         stop,
         lock,
@@ -612,7 +631,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
             version,
             scanned_files: upload.storable,
             others: ctx.others.to_vec(),
-            close_missing_files: scan_skipped == 0 && upload_skipped == 0,
+            unread: ctx.unread.to_vec(),
             read_again: upload.read_again,
             admitted: admitted.clone(),
         },
@@ -717,7 +736,7 @@ struct ScanRecordOwned {
     version: i64,
     scanned_files: Vec<ScannedFile>,
     others: Vec<ScannedEntry>,
-    close_missing_files: bool,
+    unread: Vec<UnreadRoot>,
     read_again: Vec<PathBuf>,
     admitted: Vec<i64>,
 }
@@ -746,7 +765,7 @@ async fn record_version(
                 version: record.version,
                 scanned_files: &record.scanned_files,
                 others: &record.others,
-                close_missing_files: record.close_missing_files,
+                unread: &record.unread,
                 read_again: &record.read_again,
                 admitted: Some(&record.admitted),
             },
@@ -934,6 +953,7 @@ fn plan_uploads(
 fn plan_kept_uploads(
     catalog: &SqliteCatalog,
     storable: &[ScannedFile],
+    carried: &[UnreadRoot],
     targets: &[Target],
     failures: &Failures,
 ) -> Result<Vec<Upload>> {
@@ -941,13 +961,13 @@ fn plan_kept_uploads(
         return Ok(Vec::new());
     };
     let recorded = catalog.recorded_copies()?;
-    let scanned_paths: HashSet<&Path> = storable.iter().map(|file| file.path.as_path()).collect();
+    // What the scan has is planned already.
     let mut seen: HashSet<ContentId> = storable.iter().map(|file| file.hash).collect();
     let entries = catalog.restore_entries(version)?;
     let mut uploads = Vec::new();
 
     for entry in &entries {
-        if scanned_paths.contains(entry.path.as_path()) || !seen.insert(entry.hash) {
+        if !carried.iter().any(|root| root.covers(&entry.path)) || !seen.insert(entry.hash) {
             continue;
         }
         let Some(holders) = recorded.get(&entry.hash) else {
@@ -1089,7 +1109,7 @@ async fn supply_destinations(
     let UploadCtx {
         catalog,
         files,
-        scan_skipped,
+        unread,
         progress,
         ..
     } = *ctx;
@@ -1116,8 +1136,14 @@ async fn supply_destinations(
 
     // A run that skipped something keeps the files it did not read: their blobs
     // belong to the version as well.
-    if scan_skipped > 0 || !read_again.is_empty() {
-        let kept = plan_kept_uploads(catalog, &storable, targets, failures)?;
+    if !unread.is_empty() || !read_again.is_empty() {
+        let mut carried = unread.to_vec();
+        carried.extend(read_again.iter().map(|path| UnreadRoot {
+            path: path.clone(),
+            subtree: false,
+            reason: String::new(),
+        }));
+        let kept = plan_kept_uploads(catalog, &storable, &carried, targets, failures)?;
         supplied.extend(run_uploads(tasks, ctx, targets, failures, kept, None).await?);
     }
 
@@ -1503,19 +1529,20 @@ impl ScanSpawner {
             let _lock = lock;
             let _permit = semaphore.acquire_owned().await?;
             if stop.load(Ordering::Relaxed) {
-                return Ok(None);
+                return Ok(Err(file_path));
             }
             // `worker` releases its id on drop (incl. on panic/error).
             let worker = acquire_worker_id(&available_workers)?;
-            process_file(
-                file_path,
+            let scanned = process_file(
+                file_path.clone(),
                 log_file,
                 progress,
                 worker.id(),
                 &naming_key,
                 cache,
             )
-            .await
+            .await?;
+            Ok(scanned.ok_or(file_path))
         })
     }
 }
@@ -1549,6 +1576,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         queued_files: 0,
         others: Vec::new(),
         skipped_entries: 0,
+        unread: Vec::new(),
         reported_entries: 0,
     };
     // Configured files not queued yet; a directory walk that reaches one takes it
@@ -1584,18 +1612,23 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                         queued.queued_files += 1;
                         tasks.push(spawner.spawn(file_path));
                     } else {
+                        // Listed, and gone by the look at it: not told absent.
                         log_skipped_entry(
                             skipped_files_log,
                             &format!("Missing file: {}", escaped_path(&file_path)),
                         )
                         .await?;
-                        queued.skipped_entries += 1;
+                        let reason = "it was gone when it was looked at".to_string();
+                        queued.unread(file_path, false, reason);
                     }
                 }
                 Err(err) => {
-                    let message = format!("Walk error: {}", walk_error_message(&err));
-                    log_skipped_entry(skipped_files_log, &message).await?;
-                    queued.skipped_entries += 1;
+                    let cause = walk_error_message(&err);
+                    log_skipped_entry(skipped_files_log, &format!("Walk error: {cause}")).await?;
+                    // Where the walk failed, and all below it; a failure it
+                    // cannot place leaves the whole directory unread.
+                    let at = walk_error_path(&err).unwrap_or(directory).to_path_buf();
+                    queued.unread(at, true, cause);
                 }
             }
         }
@@ -1626,7 +1659,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
             }
             ConfiguredFile::Unknown(message) => {
                 log_skipped_entry(skipped_files_log, &message).await?;
-                queued.skipped_entries += 1;
+                queued.unread(file.clone(), false, message);
             }
         }
     }
@@ -1658,12 +1691,16 @@ async fn record_other(
         Ok(None) => {
             let message = format!("Changed during backup, skipped: {}", escaped_path(path));
             log_skipped_entry(skipped_files_log, &message).await?;
-            queued.skipped_entries += 1;
+            let reason = "it changed as it was looked at".to_string();
+            queued.unread(path.to_path_buf(), false, reason);
         }
         Err(err) => {
-            let message = format!("Cannot record {}: {err}", escaped_path(path));
-            log_skipped_entry(skipped_files_log, &message).await?;
-            queued.skipped_entries += 1;
+            log_skipped_entry(
+                skipped_files_log,
+                &format!("Cannot record {}: {err}", escaped_path(path)),
+            )
+            .await?;
+            queued.unread(path.to_path_buf(), false, err.to_string());
         }
     }
     Ok(())
@@ -2111,6 +2148,7 @@ async fn collect_scan_results(
     progress: Option<&ProgressCallback>,
     skipped_files_log: &Path,
     initial_skipped_entries: usize,
+    mut unread: Vec<UnreadRoot>,
 ) -> Result<ScanResults> {
     let mut errors = Vec::new();
     let mut scanned_files = Vec::new();
@@ -2120,7 +2158,7 @@ async fn collect_scan_results(
 
     while let Some(result) = tasks.next().await {
         match result? {
-            Ok(Some(scanned)) => {
+            Ok(Ok(scanned)) => {
                 read_files += usize::from(scanned.read);
                 torn_files += usize::from(scanned.file.torn);
                 scanned_files.push(scanned.file);
@@ -2128,8 +2166,13 @@ async fn collect_scan_results(
                     progress(RunProgress::FileFinished);
                 }
             }
-            Ok(None) => {
+            Ok(Err(path)) => {
                 skipped_entries += 1;
+                unread.push(UnreadRoot {
+                    path,
+                    subtree: false,
+                    reason: "it could not be read".to_string(),
+                });
                 if let Some(progress) = progress {
                     progress(RunProgress::FileFinished);
                 }
@@ -2150,6 +2193,7 @@ async fn collect_scan_results(
         files: scanned_files,
         others: Vec::new(),
         skipped_entries,
+        unread,
         read_files,
         torn_files,
     })
@@ -2179,6 +2223,17 @@ fn walk_error_message(error: &ignore::Error) -> String {
             escaped_path(ancestor)
         ),
         other => other.to_string(),
+    }
+}
+
+/// The path a walk error is about, if it names one: a directory that could
+/// not be listed, or an entry that could not be looked at.
+fn walk_error_path(error: &ignore::Error) -> Option<&Path> {
+    match error {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } => walk_error_path(err),
+        ignore::Error::Loop { child, .. } => Some(child),
+        _ => None,
     }
 }
 
@@ -3007,7 +3062,7 @@ mod tests {
                 version,
                 scanned_files: &scanned_files,
                 others: &[],
-                close_missing_files: true,
+                unread: &[],
                 read_again: &[],
                 admitted: None,
             },
@@ -3049,7 +3104,7 @@ mod tests {
                 version,
                 scanned_files: &files,
                 others: &[],
-                close_missing_files: true,
+                unread: &[],
                 read_again: &[],
                 admitted: None,
             },
@@ -5410,12 +5465,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_configured_file_keeps_deleted_files_open() -> Result<()> {
+    async fn an_unreadable_configured_file_is_carried_and_a_deleted_file_ends() -> Result<()> {
         let backup = FileBackup::new()?;
         let first = backup.run().await?;
 
         // The configured path is now a directory: it exists but cannot be backed up
-        // as a file, so its state is unknown and nothing may be recorded as deleted.
+        // as a file, so its state is unknown and it is not recorded as deleted.
         fs::remove_file(&backup.configured_file)?;
         fs::create_dir(&backup.configured_file)?;
         fs::remove_file(backup.src.join("a.txt"))?;
@@ -5427,21 +5482,30 @@ mod tests {
             fs::read_to_string(&second.skipped_files_log)?,
             format!("Not a regular file: {}\n", backup.configured_file.display())
         );
+        // What could not be read is carried; a.txt, gone from a directory
+        // that was listed in full, is not.
+        let mut expected = backup.restored_paths(first.version)?;
+        expected.retain(|path| *path != backup.src.join("a.txt"));
+        assert_eq!(backup.restored_paths(second.version)?, expected);
+        let unread = SqliteCatalog::open(&backup.cfg.join("t.db"))?.unread_roots(second.version)?;
         assert_eq!(
-            backup.restored_paths(second.version)?,
-            backup.restored_paths(first.version)?
+            unread
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            vec![backup.configured_file.clone()]
         );
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn unreachable_configured_file_keeps_deleted_files_open() -> Result<()> {
+    async fn an_unreachable_configured_file_is_carried_and_a_deleted_file_ends() -> Result<()> {
         let backup = FileBackup::new()?;
         let first = backup.run().await?;
 
         // The directory that held the configured file is gone as well (as with a
-        // volume that is not mounted): the file may still exist, so nothing may be
+        // volume that is not mounted): the file may still exist, so it is not
         // recorded as deleted.
         let parent = backup
             .configured_file
@@ -5460,9 +5524,18 @@ mod tests {
                 backup.configured_file.display()
             )
         );
+        // What could not be read is carried; a.txt, gone from a directory
+        // that was listed in full, is not.
+        let mut expected = backup.restored_paths(first.version)?;
+        expected.retain(|path| *path != backup.src.join("a.txt"));
+        assert_eq!(backup.restored_paths(second.version)?, expected);
+        let unread = SqliteCatalog::open(&backup.cfg.join("t.db"))?.unread_roots(second.version)?;
         assert_eq!(
-            backup.restored_paths(second.version)?,
-            backup.restored_paths(first.version)?
+            unread
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            vec![backup.configured_file.clone()]
         );
 
         Ok(())
@@ -5699,7 +5772,7 @@ mod tests {
         )
         .await?;
         assert_eq!(queued.queued_files, 1);
-        collect_scan_results(&mut tasks, None, &log, 0).await?;
+        collect_scan_results(&mut tasks, None, &log, 0, Vec::new()).await?;
 
         Ok(())
     }
@@ -5737,10 +5810,19 @@ mod tests {
                 backup.configured_file.display()
             )
         );
-        // Its state is unknown: nothing is recorded as deleted, nothing is read.
+        // Nothing is read through the link.
+        // What could not be read is carried; a.txt, gone from a directory
+        // that was listed in full, is not.
+        let mut expected = backup.restored_paths(first.version)?;
+        expected.retain(|path| *path != backup.src.join("a.txt"));
+        assert_eq!(backup.restored_paths(second.version)?, expected);
+        let unread = SqliteCatalog::open(&backup.cfg.join("t.db"))?.unread_roots(second.version)?;
         assert_eq!(
-            backup.restored_paths(second.version)?,
-            backup.restored_paths(first.version)?
+            unread
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            vec![backup.configured_file.clone()]
         );
         assert!(!backup.is_stored(b"outside the backup").await?);
 
@@ -5901,6 +5983,75 @@ mod tests {
         Ok(())
     }
 
+    /// A directory that cannot be listed keeps what it had, below it too,
+    /// and a file that cannot be read keeps its content on record; a file
+    /// gone from a directory that was listed in full ends. Once they can be
+    /// read again, what is gone from them ends as well.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_cannot_be_read_is_carried_and_only_what_is_gone_ends() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let backup = FileBackup::new()?;
+        let closed = backup.src.join("closed");
+        fs::create_dir_all(closed.join("deep"))?;
+        fs::write(closed.join("deep/kept.txt"), b"kept below")?;
+        fs::write(closed.join("gone-later.txt"), b"gone later")?;
+        let locked = backup.src.join("locked.txt");
+        fs::write(&locked, b"first content")?;
+        fs::write(backup.src.join("gone.txt"), b"gone now")?;
+        let first = backup.run().await?;
+
+        fs::remove_file(backup.src.join("gone.txt"))?;
+        fs::write(&locked, b"second content")?;
+        let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        mode(&closed, 0o000)?;
+        mode(&locked, 0o000)?;
+        // Permissions do not stop a privileged user: nothing to test then.
+        let readable = fs::read_dir(&closed).is_ok();
+        let second = backup.run().await;
+        mode(&closed, 0o755)?;
+        mode(&locked, 0o644)?;
+        let second = second?;
+        if readable {
+            return Ok(());
+        }
+
+        let mut expected = backup.restored_paths(first.version)?;
+        expected.retain(|path| *path != backup.src.join("gone.txt"));
+        assert_eq!(backup.restored_paths(second.version)?, expected);
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        let unread: Vec<(PathBuf, bool)> = catalog
+            .unread_roots(second.version)?
+            .into_iter()
+            .map(|root| (root.path, root.subtree))
+            .collect();
+        assert_eq!(
+            unread,
+            vec![(closed.clone(), true), (locked.clone(), false)]
+        );
+        // The content on record, not the one it could not be read with.
+        let content = |version| -> Result<Option<ContentId>> {
+            Ok(catalog
+                .restore_entries(version)?
+                .into_iter()
+                .find(|entry| entry.path == locked)
+                .map(|entry| entry.hash))
+        };
+        assert_eq!(content(second.version)?, content(first.version)?);
+
+        fs::remove_file(closed.join("gone-later.txt"))?;
+        let third = backup.run().await?;
+        assert_eq!(third.skipped_entries, 0);
+        assert_eq!(catalog.unread_roots(third.version)?, Vec::new());
+        let paths = backup.restored_paths(third.version)?;
+        assert!(!paths.contains(&closed.join("gone-later.txt")));
+        assert!(paths.contains(&closed.join("deep/kept.txt")));
+        assert_ne!(content(third.version)?, content(first.version)?);
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn refused_catalog_keeps_the_previous_skipped_log() -> Result<()> {
         let backup = FileBackup::new()?;
@@ -5950,12 +6101,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_configured_file_stays_open_when_another_entry_is_skipped() -> Result<()> {
+    async fn a_deleted_configured_file_ends_beside_one_that_cannot_be_read() -> Result<()> {
         let backup = FileBackup::new()?;
         let first = backup.run().await?;
 
         // A second configured path that cannot be backed up (a directory) is an
-        // unknown: with it in the same run, even a deleted file stays open.
+        // unknown, which covers itself alone.
         SqliteCatalog::open(&backup.cfg.join("t.db"))?
             .set_files(&[backup.configured_file.clone(), backup.dest.clone()])?;
         fs::remove_file(&backup.configured_file)?;
@@ -5971,10 +6122,11 @@ mod tests {
                 backup.dest.display()
             )
         );
-        assert_eq!(
-            backup.restored_paths(second.version)?,
-            backup.restored_paths(first.version)?
-        );
+        // The deleted file was told absent: it ends, whatever else could
+        // not be read.
+        let mut expected = backup.restored_paths(first.version)?;
+        expected.retain(|path| *path != backup.configured_file);
+        assert_eq!(backup.restored_paths(second.version)?, expected);
 
         Ok(())
     }
@@ -6032,7 +6184,7 @@ mod tests {
             vec![(src.clone(), Special::Directory)]
         );
 
-        let scanned = collect_scan_results(&mut tasks, None, &log, 0).await?;
+        let scanned = collect_scan_results(&mut tasks, None, &log, 0, Vec::new()).await?;
         let mut paths: Vec<PathBuf> = scanned.files.into_iter().map(|file| file.path).collect();
         paths.sort();
         assert_eq!(
@@ -6084,7 +6236,7 @@ mod tests {
                     ContentId::named("hash-a"),
                 )],
                 others: &[],
-                close_missing_files: true,
+                unread: &[],
                 read_again: &[],
                 admitted: None,
             },

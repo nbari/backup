@@ -164,7 +164,10 @@ blobs of the current files that it does not hold yet:
   missing. The same goes for a destination that did not get a blob because no
   copy of it could be read.
 - A file that could not be read stays in the version as it was backed up last,
-  and its blob is copied to a destination that lacks it like any other. If no
+  and so does a directory that could not be listed, with everything below it.
+  An entry is recorded as deleted only when the listing of its directory ran to
+  its end without it, whatever else could not be read in that run. Its blob is
+  copied to a destination that lacks it like any other. If no
   destination holds that blob (it was recorded while the backup had none), there
   is nothing to store it from: the destination is reported as not supplied and
   the run exits with status 1, until the file can be read again.
@@ -772,20 +775,18 @@ Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:
 
 - `Missing configured file`: the file is gone and its directory is still there.
-  It is recorded as deleted in the new version, unless another entry in that run
-  was left in an unknown state (unreadable, changed during the backup, or one of
-  the cases below).
+  It is recorded as deleted in the new version.
 - `Configured file not reachable`: its directory is gone too (for example a
   volume that is not mounted). The file may still exist, so, as with any entry
-  that could not be read, the run records nothing as deleted.
+  that could not be read, it stays in the version as it was.
 - `Configured file is reached through a symlink`: a directory on the way to the
   file has been replaced by a symlink, so what is there now is not the file that
-  was added. It is not read and the run records nothing as deleted; add the file
+  was added. It is not read and stays in the version as it was; add the file
   again with `edit -f` and remove the old entry.
 - `Relative configured file skipped`: a relative path stored by an earlier
   version, which would name a different file in every working directory. It is
-  not scanned and the run records nothing as deleted; add the file again with
-  `edit -f` and remove the relative entry with `edit --rm-file`.
+  not scanned; add the file again with `edit -f` and remove the relative entry
+  with `edit --rm-file`.
 
 Remove the file from the backup with `edit --rm-file` to stop the report.
 

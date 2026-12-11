@@ -52,7 +52,7 @@ use x25519_dalek::PublicKey;
 /// characters of text, format 15 had no attributes of an entry and no
 /// stat cache, format 16 recorded regular files only, and format 17 kept the
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
-pub(crate) const CATALOG_FORMAT: i64 = 18;
+pub(crate) const CATALOG_FORMAT: i64 = 19;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -369,9 +369,10 @@ pub struct ScanRecord<'a> {
     pub scanned_files: &'a [ScannedFile],
     /// The entries that are not regular files.
     pub others: &'a [ScannedEntry],
-    /// Close the files that the scan did not find. Only a scan that read
-    /// everything can tell that a file is gone.
-    pub close_missing_files: bool,
+    /// What the scan could not read. An entry the scan did not find ends
+    /// only where it was confirmed absent: unless one of these covers it,
+    /// its entry is carried into the version as it was.
+    pub unread: &'a [UnreadRoot],
     /// Files whose entries the next scan reads whatever it finds: the run
     /// left them out of the version (a read of them did not give the content
     /// they were scanned with, or failed), so what is kept of them is not to
@@ -382,6 +383,25 @@ pub struct ScanRecord<'a> {
     /// refused keeps what it held, and no more, until it is admitted again.
     /// `None`: every destination (a catalog that is tested alone).
     pub admitted: Option<&'a [i64]>,
+}
+
+/// A path a scan could not read, nor tell absent: a file it could not read,
+/// or a directory it could not list or go through (`subtree`: then also
+/// everything below it). What a version had there is carried into the next
+/// one as it was.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnreadRoot {
+    pub path: PathBuf,
+    pub subtree: bool,
+    pub reason: String,
+}
+
+impl UnreadRoot {
+    /// Whether the entry at `path` is among what was not read.
+    #[must_use]
+    pub fn covers(&self, path: &Path) -> bool {
+        path == self.path || (self.subtree && path.starts_with(&self.path))
+    }
 }
 
 /// A content as a check goes through it ([`SqliteCatalog::contents_page`]).
@@ -1953,7 +1973,7 @@ impl SqliteCatalog {
             version,
             scanned_files,
             others,
-            close_missing_files,
+            unread,
             read_again,
             admitted,
         } = *record;
@@ -2009,9 +2029,17 @@ impl SqliteCatalog {
             upsert_scanned_entry(&tx, version, other)?;
         }
 
-        if close_missing_files {
-            close_deleted_files(&tx, version)?;
-        }
+        // A file left out of the version was not read either.
+        let left_out: Vec<UnreadRoot> = read_again
+            .iter()
+            .map(|path| UnreadRoot {
+                path: path.clone(),
+                subtree: false,
+                reason: "left out: it was not the content scanned".to_string(),
+            })
+            .collect();
+        close_absent(&tx, version, &[unread, &left_out])?;
+        record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 continue;
@@ -2045,6 +2073,29 @@ impl SqliteCatalog {
         tx.commit()?;
 
         Ok(())
+    }
+
+    /// What the scan of `version` could not read.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn unread_roots(&self, version: i64) -> Result<Vec<UnreadRoot>> {
+        let conn = self.pool.get()?;
+        let mut statement = conn.prepare(
+            "SELECT path, subtree, reason FROM UnreadRoots
+             WHERE version_id = ?1 ORDER BY path",
+        )?;
+        let roots = statement
+            .query_map(params![version], |row| {
+                let path: Vec<u8> = row.get(0)?;
+                Ok(UnreadRoot {
+                    path: PathBuf::from(OsString::from_vec(path)),
+                    subtree: row.get(1)?,
+                    reason: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(roots)
     }
 
     /// The content on record of the file at `path`, when the stat cache has it
@@ -2378,6 +2429,19 @@ const STAT_CACHE_SCHEMA: &str = "
             racy INTEGER NOT NULL CHECK (racy IN (0, 1))
         ) STRICT;";
 
+/// What the scan of each version could not read.
+const UNREAD_SCHEMA: &str = "
+        -- What the scan of a version could not read, nor tell absent: a
+        -- file, or a directory (subtree: and all that is below it). What
+        -- the version before had there is carried into the version.
+        CREATE TABLE UnreadRoots (
+            version_id INTEGER NOT NULL REFERENCES Versions(version_id),
+            path BLOB NOT NULL,
+            subtree INTEGER NOT NULL CHECK (subtree IN (0, 1)),
+            reason TEXT NOT NULL,
+            PRIMARY KEY (version_id, path)
+        ) STRICT;";
+
 /// The tables that say where the blobs and the catalogs are: the
 /// destinations, the copy of each blob that a destination holds, the versions
 /// a destination holds in full and those it has sealed, the catalogs published
@@ -2679,7 +2743,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         CREATE INDEX idx_entries_file
             ON Entries(file_id);",
     )?;
-    tx.execute_batch(STAT_CACHE_SCHEMA)?;
+    tx.execute_batch(&[STAT_CACHE_SCHEMA, UNREAD_SCHEMA].concat())?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
@@ -4244,36 +4308,63 @@ fn insert_entry(
     Ok(conn.last_insert_rowid())
 }
 
-fn close_deleted_files(conn: &Connection, version: i64) -> Result<()> {
-    conn.execute(
-        "DELETE FROM StatCache
-         WHERE entry_id IN (
-             SELECT entry_id FROM Entries
-             WHERE last_version IS NULL
-               AND first_version < ?1
+/// End the entries of the version before `version` that the scan of
+/// `version` did not see and that no root of what it could not read covers:
+/// they were confirmed absent. Each takes its cache row with it.
+fn close_absent(conn: &Connection, version: i64, unread: &[&[UnreadRoot]]) -> Result<()> {
+    let candidates: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT Entries.entry_id, Paths.path, Entries.name
+             FROM Entries JOIN Paths ON Paths.path_id = Entries.path_id
+             WHERE Entries.last_version IS NULL
+               AND Entries.first_version < ?1
                AND NOT EXISTS (
-                   SELECT 1
-                   FROM seen_files
+                   SELECT 1 FROM seen_files
                    WHERE seen_files.path_id = Entries.path_id
                      AND seen_files.name = Entries.name
-               )
-         )",
-        params![version],
-    )?;
-    conn.execute(
-        "UPDATE Entries
-         SET last_version = ?1 - 1
-         WHERE last_version IS NULL
-           AND first_version < ?1
-           AND NOT EXISTS (
-               SELECT 1
-               FROM seen_files
-               WHERE seen_files.path_id = Entries.path_id
-                 AND seen_files.name = Entries.name
-           )",
-        params![version],
-    )?;
+               )",
+        )?
+        .query_map(params![version], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (entry_id, parent, name) in candidates {
+        let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
+        if unread
+            .iter()
+            .flat_map(|roots| roots.iter())
+            .any(|root| root.covers(&path))
+        {
+            continue;
+        }
+        conn.prepare_cached("DELETE FROM StatCache WHERE entry_id = ?1")?
+            .execute(params![entry_id])?;
+        conn.prepare_cached("UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2")?
+            .execute(params![version, entry_id])?;
+    }
+    Ok(())
+}
 
+/// Keep what the scan of `version` could not read, with the version.
+fn record_unread<'a>(
+    conn: &Connection,
+    version: i64,
+    unread: impl Iterator<Item = &'a UnreadRoot>,
+) -> Result<()> {
+    for root in unread {
+        conn.prepare_cached(
+            "INSERT INTO UnreadRoots (version_id, path, subtree, reason)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (version_id, path) DO UPDATE
+             SET subtree = MAX(subtree, excluded.subtree)",
+        )?
+        .execute(params![
+            version,
+            path_bytes(&root.path),
+            root.subtree,
+            root.reason
+        ])?;
+    }
     Ok(())
 }
 
@@ -4362,7 +4453,7 @@ mod tests {
                 version,
                 scanned_files: &scanned,
                 others: &[],
-                close_missing_files: true,
+                unread: &[],
                 read_again: &[],
                 admitted: None,
             },
@@ -6099,7 +6190,7 @@ mod tests {
                     version,
                     scanned_files: &scanned,
                     others: &[],
-                    close_missing_files: true,
+                    unread: &[],
                     read_again: &[],
                     admitted: None,
                 },
@@ -6526,7 +6617,7 @@ mod tests {
                     version,
                     scanned_files: &[file],
                     others: &[],
-                    close_missing_files: true,
+                    unread: &[],
                     read_again: &[],
                     admitted: None,
                 },
@@ -6602,6 +6693,24 @@ mod tests {
         Ok(())
     }
 
+    /// A root covers its own path, and what is below it only as a subtree,
+    /// component by component.
+    #[test]
+    fn an_unread_root_covers_its_path_and_below_it_its_subtree() {
+        let root = |path: &str, subtree| UnreadRoot {
+            path: PathBuf::from(path),
+            subtree,
+            reason: String::new(),
+        };
+        let covers = |root: &UnreadRoot, path: &str| root.covers(Path::new(path));
+        assert!(covers(&root("/a/b", false), "/a/b"));
+        assert!(!covers(&root("/a/b", false), "/a/b/c"));
+        assert!(covers(&root("/a/b", true), "/a/b/c/d"));
+        assert!(!covers(&root("/a/b", true), "/a/bc"));
+        assert!(!covers(&root("/a/b", true), "/a"));
+        assert!(covers(&root("/", true), "/x"));
+    }
+
     /// A file left out of a version is read by the next scan whatever it
     /// finds; one that is gone takes its cache row with its entry.
     #[test]
@@ -6620,6 +6729,12 @@ mod tests {
         file.observed.signature = signature;
         file.racy = false;
         let record = |files: &[ScannedFile], close: bool, read_again: &[PathBuf]| {
+            let everything = [UnreadRoot {
+                path: PathBuf::from("/"),
+                subtree: true,
+                reason: "not read".to_string(),
+            }];
+            let unread: &[UnreadRoot] = if close { &[] } else { &everything };
             let version = catalog.create_version()?;
             catalog.record_scan(
                 &ScanRecord {
@@ -6627,7 +6742,7 @@ mod tests {
                     version,
                     scanned_files: files,
                     others: &[],
-                    close_missing_files: close,
+                    unread,
                     read_again,
                     admitted: None,
                 },
