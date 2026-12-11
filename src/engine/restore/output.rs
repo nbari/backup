@@ -95,6 +95,25 @@ pub(super) enum Written {
     Exists,
 }
 
+/// A file this restore put in place, to give another name: the directory
+/// it is in, its name there, and what it is.
+pub(super) struct Origin {
+    directory: OwnedFd,
+    name: OsString,
+    inode: Inode,
+}
+
+/// What became of another name of a file that is in place.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Linked {
+    /// The name is the file's now.
+    Restored,
+    /// Something has the name, and was left alone.
+    Exists,
+    /// No link was made, for this reason: the file is to be written apart.
+    Apart(String),
+}
+
 /// A file by the device it is on and its number there. (The two are numbers of
 /// different widths on different systems; this holds any of them.)
 pub(super) type Inode = (i128, i128);
@@ -466,6 +485,105 @@ impl Output {
             file,
             settled: false,
         }))
+    }
+
+    /// Give the file `origin` the name `names` as well (a hard link), the way
+    /// [`Output::stage`] and [`Staged::publish`] give a file its name: the
+    /// link is made in the staging of its directory, checked to be `origin`,
+    /// and put in place from there.
+    ///
+    /// # Errors
+    /// Returns an error if the place of the name cannot be used, or if the
+    /// link that was made could not be put in place or removed.
+    pub(super) fn link(self: &Arc<Self>, names: &[OsString], origin: &Origin) -> Result<Linked> {
+        let Some((name, parents)) = names.split_last() else {
+            return Err(anyhow!("there is no file name"));
+        };
+        let (directory, so_far) = self.open_parents(parents)?;
+        may_have_name(&self.kept_free, &directory, name)?;
+        if !self.overwrite
+            && self
+                .in_place(&directory, name, FileType::RegularFile, &self.files())?
+                .is_some()
+        {
+            return Ok(Linked::Exists);
+        }
+
+        let staging = match self.staging_in(&directory, &so_far) {
+            Ok(staging) => staging,
+            Err(err) => return Ok(Linked::Apart(format!("{err:#}"))),
+        };
+        let _use = StagingUse {
+            output: self.clone(),
+            staging: staging.clone(),
+        };
+        let temporary = Temporary {
+            name: self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed)),
+            inode: origin.inode,
+        };
+        let private = &staging.private.fd;
+        // Not across volumes, nor past the links a file takes: written apart.
+        if let Err(err) = linkat(
+            &origin.directory,
+            &origin.name,
+            private,
+            &temporary.name,
+            AtFlags::empty(),
+        ) {
+            return Ok(Linked::Apart(format!("cannot link it: {err}")));
+        }
+        // The name of the file may have been given to another since.
+        match statat(private, &temporary.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if inode_of(&stat) == origin.inode => {}
+            looked => {
+                let removed = match looked {
+                    Ok(stat) => {
+                        remove_own(private, &temporary.name, inode_of(&stat), AtFlags::empty())
+                    }
+                    Err(err) => Err(err),
+                };
+                let left = removed.err().map_or_else(String::new, |err| {
+                    let path = so_far.join(&staging.private.name).join(&temporary.name);
+                    format!(" (and {} was not removed: {err})", escaped_path(&path))
+                });
+                return Ok(Linked::Apart(format!(
+                    "the file it is another name of was changed during the restore{left}"
+                )));
+            }
+        }
+
+        let mut moved = false;
+        let placed = self.put_in_place(
+            private,
+            &directory,
+            None,
+            &temporary,
+            name,
+            FileType::RegularFile,
+            &mut moved,
+        );
+        // Still there unless it was moved: a rename onto another name of the
+        // file leaves it, and it is removed.
+        let removed = {
+            let _files = self.files();
+            match remove_own(private, &temporary.name, temporary.inode, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(Errno::EXIST) if moved => Ok(()),
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = removed {
+            let left = escaped_path(&so_far.join(&staging.private.name).join(&temporary.name));
+            let cause = match placed {
+                Ok(_) => "it is in place".to_string(),
+                Err(cause) => format!("{cause:#}"),
+            };
+            return Err(anyhow!("{cause} (and {left} was not removed: {err})"));
+        }
+        Ok(match placed? {
+            Published::Linked | Published::Renamed => Linked::Restored,
+            Published::Taken => Linked::Exists,
+        })
     }
 
     /// A temporary file in the staging of `directory` (at `so_far`): in
@@ -1570,6 +1688,18 @@ pub(super) struct Staged {
 }
 
 impl Staged {
+    /// The file, to give another name once it is in place.
+    ///
+    /// # Errors
+    /// Returns an error if its directory cannot be held open again.
+    pub(super) fn origin(&self) -> io::Result<Origin> {
+        Ok(Origin {
+            directory: self.directory.try_clone()?,
+            name: self.name.clone(),
+            inode: self.temporary.inode,
+        })
+    }
+
     /// The temporary file, to write the content to and to read it again. It
     /// stays what was written also after the file is in place or removed.
     pub(super) fn file(&self) -> Arc<OpenFile> {
@@ -2276,6 +2406,72 @@ mod tests {
             }
         }
         Ok(left)
+    }
+
+    /// Another name of a file in place is that file, made in its staging
+    /// and put in place like a file; a name taken is left alone, and one
+    /// whose file is no longer where it was put is not linked to what is
+    /// there now: it is to be written apart, and nothing is left of it.
+    #[test]
+    fn another_name_is_the_file_put_in_place_or_none() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let output = open(root.path(), false)?;
+        let Stage::At(staged) = output.stage(&names(&["d", "first"]))? else {
+            return Err(anyhow!("nothing was staged"));
+        };
+        std::io::Write::write_all(&mut &**staged.file(), b"content")?;
+        let origin = staged.origin()?;
+        assert_eq!(staged.publish(7)?, Written::Restored(7));
+
+        let first = root.path().join("d/first");
+        assert_eq!(
+            output.link(&names(&["d", "e", "second"]), &origin)?,
+            Linked::Restored
+        );
+        let second = root.path().join("d/e/second");
+        assert_eq!(
+            std::fs::metadata(&second)?.ino(),
+            std::fs::metadata(&first)?.ino()
+        );
+        assert_eq!(std::fs::metadata(&first)?.nlink(), 2);
+        std::fs::write(root.path().join("d/taken"), b"other")?;
+        assert_eq!(
+            output.link(&names(&["d", "taken"]), &origin)?,
+            Linked::Exists
+        );
+        assert_eq!(std::fs::read(root.path().join("d/taken"))?, b"other");
+
+        // Another file has the first name now; then none.
+        std::fs::rename(&first, root.path().join("moved"))?;
+        std::fs::write(&first, b"swapped")?;
+        let swapped = output.link(&names(&["d", "third"]), &origin)?;
+        assert!(matches!(swapped, Linked::Apart(_)), "{swapped:?}");
+        std::fs::remove_file(&first)?;
+        let gone = output.link(&names(&["d", "fourth"]), &origin)?;
+        assert!(matches!(gone, Linked::Apart(_)), "{gone:?}");
+        for name in ["d/third", "d/fourth"] {
+            assert!(!root.path().join(name).exists());
+        }
+        assert_eq!(leftovers(root.path())?, Vec::<PathBuf>::new());
+        assert_eq!(output.remove_stagings(), Vec::new());
+
+        // With `overwrite`, a file that has the name is replaced.
+        let output = open(root.path(), true)?;
+        let Stage::At(staged) = output.stage(&names(&["again"]))? else {
+            return Err(anyhow!("nothing was staged"));
+        };
+        let origin = staged.origin()?;
+        assert_eq!(staged.publish(0)?, Written::Restored(0));
+        assert_eq!(
+            output.link(&names(&["d", "taken"]), &origin)?,
+            Linked::Restored
+        );
+        assert_eq!(
+            std::fs::metadata(root.path().join("d/taken"))?.ino(),
+            std::fs::metadata(root.path().join("again"))?.ino()
+        );
+        assert_eq!(leftovers(root.path())?, Vec::<PathBuf>::new());
+        Ok(())
     }
 
     #[test]

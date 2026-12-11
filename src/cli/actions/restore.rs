@@ -216,6 +216,12 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
         "Restored {} of {} file(s) of version {} ({} bytes).",
         report.restored, report.selected, report.version, report.bytes
     )];
+    if report.linked > 0 {
+        lines.push(format!(
+            "{} of them are other names of a file restored (hard links).",
+            report.linked
+        ));
+    }
     if report.others_selected > 0 {
         lines.push(format!(
             "{} of {} directories, links and other entries are in place.",

@@ -48,8 +48,8 @@ use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
 use output::{
-    Found, Given, Inode, OpenFile, Output, OutputOptions, Settled, Stage, Staged, Taken, Written,
-    names_of,
+    Found, Given, Inode, Linked, OpenFile, Origin, Output, OutputOptions, Settled, Stage, Staged,
+    Taken, Written, names_of,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -220,7 +220,10 @@ pub struct RestoreReport {
     pub selected: usize,
     /// The files that are in place now.
     pub restored: usize,
-    /// The bytes of those files.
+    /// Those of them that are another name of a file restored before them
+    /// (a hard link), as they were in the backup.
+    pub linked: usize,
+    /// The bytes written to those files: once for the names of one file.
     pub bytes: u64,
     /// The other entries that were to be restored: directories, links,
     /// pipes, sockets and devices.
@@ -294,6 +297,7 @@ struct Context<'a> {
 #[derive(Default)]
 struct ContentOutcome {
     restored: usize,
+    linked: usize,
     bytes: u64,
     not_owned: Vec<(PathBuf, String)>,
     wider: Vec<(PathBuf, String)>,
@@ -465,6 +469,7 @@ pub async fn restore(
             break;
         };
         report.restored += outcome.restored;
+        report.linked += outcome.linked;
         report.bytes += outcome.bytes;
         report.not_owned.extend(outcome.not_owned);
         report.wider.extend(outcome.wider);
@@ -546,13 +551,18 @@ fn below_one_of(directories: &HashMap<PathBuf, String>, path: &Path) -> Option<S
 }
 
 /// The files to restore by their content, each with its attributes.
-fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<(PathBuf, Attributes)>> {
-    let mut by_content: BTreeMap<ContentId, Vec<(PathBuf, Attributes)>> = BTreeMap::new();
+/// A file to restore with a content: where it was, its attributes, and the
+/// set of names of one file it is in (see [`RestoreEntry::link_group`]).
+type Named = (PathBuf, Attributes, Option<i64>);
+
+fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<Named>> {
+    let mut by_content: BTreeMap<ContentId, Vec<Named>> = BTreeMap::new();
     for file in files {
-        by_content
-            .entry(file.hash)
-            .or_default()
-            .push((file.path, file.attributes));
+        by_content.entry(file.hash).or_default().push((
+            file.path,
+            file.attributes,
+            file.link_group,
+        ));
     }
     by_content
 }
@@ -1030,17 +1040,15 @@ enum NotFilled {
 /// The content is fetched once, into the first of the files that can take it,
 /// and the others are copies of that one. A file whose place cannot be used,
 /// or that exists, does not keep the others from getting the content.
-async fn restore_content(
-    context: &Context<'_>,
-    id: &ContentId,
-    paths: &[(PathBuf, Attributes)],
-) -> ContentOutcome {
+async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named]) -> ContentOutcome {
     let mut outcome = ContentOutcome::default();
     let mut kept: Option<Kept> = None;
     // Why no destination gave the content, once that is known.
     let mut not_had: Option<String> = None;
+    // The first file of each set of names of one file that is in place.
+    let mut origins: HashMap<i64, Placed> = HashMap::new();
 
-    for (path, attributes) in paths {
+    for (path, attributes, group) in paths {
         if let Some(reason) = &not_had {
             // Nothing is made for a file whose content no destination gave:
             // its place is only looked at, to tell one that exists.
@@ -1049,6 +1057,12 @@ async fn restore_content(
                 Ok(false) => outcome.failed.push((path.clone(), reason.clone())),
                 Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
             }
+            continue;
+        }
+        if let Some(placed) = group.and_then(|group| origins.get(&group))
+            && placed.attributes == *attributes
+            && another_name(context, path, placed, &mut outcome).await
+        {
             continue;
         }
         let staged = match stage(context, path).await {
@@ -1087,6 +1101,9 @@ async fn restore_content(
 
         // What was written stays at hand in this file, in place or not.
         let file = staged.file();
+        let origin = group
+            .filter(|group| !origins.contains_key(group))
+            .and_then(|group| Some((group, Arc::new(staged.origin().ok()?))));
         let (attributes, owner) = (*attributes, context.owner);
         let published = tokio::task::spawn_blocking(move || {
             let as_recorded = match staged.apply(&attributes, owner) {
@@ -1106,6 +1123,16 @@ async fn restore_content(
                 outcome.restored += 1;
                 outcome.bytes += bytes;
                 outcome.tally(path, as_recorded, &attributes);
+                if let Some((group, origin)) = origin {
+                    origins.insert(
+                        group,
+                        Placed {
+                            origin,
+                            attributes,
+                            given: as_recorded,
+                        },
+                    );
+                }
             }
             Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
             Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
@@ -1122,6 +1149,47 @@ async fn restore_content(
     }
 
     outcome
+}
+
+/// A file in place that the other names of its file are given.
+struct Placed {
+    origin: Arc<Origin>,
+    attributes: Attributes,
+    given: Given,
+}
+
+/// Give the file at `path` its place as another name of `placed`: whether
+/// that told what became of it. One that could not be linked is not: it is
+/// written apart.
+async fn another_name(
+    context: &Context<'_>,
+    path: &Path,
+    placed: &Placed,
+    outcome: &mut ContentOutcome,
+) -> bool {
+    let linked = match place_of(context, path) {
+        Ok(names) => {
+            let (output, origin) = (context.output.clone(), placed.origin.clone());
+            tokio::task::spawn_blocking(move || output.link(&names, &origin))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|linked| linked)
+        }
+        Err(err) => Err(err),
+    };
+    match linked {
+        Ok(Linked::Restored) => {
+            outcome.restored += 1;
+            outcome.linked += 1;
+            outcome.tally(path, placed.given, &placed.attributes);
+        }
+        Ok(Linked::Exists) => outcome.existing.push(path.to_path_buf()),
+        Ok(Linked::Apart(_)) => return false,
+        Err(err) => outcome
+            .failed
+            .push((path.to_path_buf(), format!("{err:#}"))),
+    }
+    true
 }
 
 /// Close `file`, a handle to a temporary file, off the threads that run the
@@ -2295,6 +2363,116 @@ mod tests {
         let inode = |name: &str| fs::metadata(fx.restored(&out, name)).map(|file| file.ino());
         assert_ne!(inode("one")?, inode("two")?);
 
+        Ok(())
+    }
+
+    /// The names of one file in the source (hard links) are one file again
+    /// when restored, also over what a restore before left; a file with the
+    /// same content that was a file of its own stays one.
+    #[tokio::test]
+    async fn the_names_of_one_file_are_restored_as_one_file() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let fx = backup(1)?;
+        fx.put("one", b"linked")?;
+        fx.put("apart", b"linked")?;
+        fs::create_dir_all(fx.src.join("sub"))?;
+        fs::hard_link(fx.src.join("one"), fx.src.join("sub/two"))?;
+        fs::hard_link(fx.src.join("one"), fx.src.join("three"))?;
+        fx.run().await?;
+
+        let out = fx.out("out");
+        let inode = |name: &str| fs::metadata(fx.restored(&out, name)).map(|file| file.ino());
+        for overwrite in [false, true] {
+            let report = fx.restore(&out, None, None, overwrite).await?;
+            assert!(report.is_complete(), "{report:?}");
+            assert_eq!(
+                (report.restored, report.linked, report.bytes),
+                (4, 2, 2 * 6)
+            );
+            assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
+            assert_eq!(inode("one")?, inode("sub/two")?);
+            assert_eq!(inode("one")?, inode("three")?);
+            assert_ne!(inode("one")?, inode("apart")?);
+            assert_eq!(fs::metadata(fx.restored(&out, "one"))?.nlink(), 3);
+            no_temporary_names(&[&fx.restored(&out, ""), &fx.restored(&out, "sub")])?;
+        }
+        Ok(())
+    }
+
+    /// The rows of the names of one file stay as they are while the file
+    /// keeps them; a name that leaves the file starts a row of its own, and
+    /// one name left alone is no set.
+    #[tokio::test]
+    async fn the_names_of_one_file_keep_their_rows_while_they_are_one() -> Result<()> {
+        // A file's name, entry and set of names.
+        type Row = (Vec<u8>, i64, Option<i64>);
+
+        let fx = backup(1)?;
+        fx.put("one", b"linked")?;
+        fx.put("apart", b"other")?;
+        for name in ["two", "three"] {
+            fs::hard_link(fx.src.join("one"), fx.src.join(name))?;
+        }
+        let rows = || -> Result<Vec<Row>> {
+            let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+            let rows = conn
+                .prepare(
+                    "SELECT name, entry_id, link_group FROM Entries
+                     WHERE last_version IS NULL AND kind = 'file' ORDER BY name",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+        let group_of = |rows: &[Row], name: &str| {
+            rows.iter()
+                .find(|(row, ..)| row.as_slice() == name.as_bytes())
+                .and_then(|(_, _, group)| *group)
+        };
+
+        fx.run().await?;
+        let first = rows()?;
+        let group = group_of(&first, "one");
+        assert!(group.is_some());
+        assert_eq!(group_of(&first, "two"), group);
+        assert_eq!(group_of(&first, "three"), group);
+        assert_eq!(group_of(&first, "apart"), None);
+
+        fx.run().await?;
+        assert_eq!(rows()?, first);
+
+        // Two names are still one file: the same set, and their rows.
+        fs::remove_file(fx.src.join("three"))?;
+        fx.run().await?;
+        let second = rows()?;
+        assert_eq!(group_of(&second, "one"), group);
+        assert_eq!(group_of(&second, "two"), group);
+        assert_eq!(
+            second
+                .iter()
+                .filter(|(name, ..)| name.as_slice() != b"three")
+                .count(),
+            3
+        );
+        assert!(
+            first
+                .iter()
+                .all(|row| second.contains(row) || row.0 == b"three")
+        );
+
+        // One name alone is no set; the name that was given another file is
+        // in a set with its new name, under the number it had (no other set
+        // of the version claims it).
+        fs::remove_file(fx.src.join("two"))?;
+        fs::write(fx.src.join("two"), b"linked")?;
+        fs::hard_link(fx.src.join("two"), fx.src.join("four"))?;
+        fx.run().await?;
+        let third = rows()?;
+        assert_eq!(group_of(&third, "one"), None);
+        let other = group_of(&third, "two");
+        assert_eq!(other, group);
+        assert_eq!(group_of(&third, "four"), other);
         Ok(())
     }
 

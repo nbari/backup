@@ -117,7 +117,14 @@ goes by content (holding, verify, restore of files) takes `kind = 'file'`
 entries only, by their `file_id`. A restore makes directories, links and
 pipes, and gives every entry its mode and mtime (its owner when root
 restores), a directory after what is in it; sockets and devices are left
-out. Hard links, chunking and pruning are not there yet.
+out. The names of one file (hard links: one device and file number, more
+than one link, the same content and attributes, not torn) are a set of the
+version (`Entries.link_group`, numbered in `LinkGroups` and never numbered
+again, kept from the version before while the set is as it was;
+`link_groups` in `src/db/sqlite.rs`); a restore gives a name the file of the
+first name of its set it put in place (`Output::link`: linked in the
+staging, checked to be that file, put in place like a file), and writes it
+apart where it cannot. Chunking and pruning are not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a

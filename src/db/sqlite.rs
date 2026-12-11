@@ -52,7 +52,7 @@ use x25519_dalek::PublicKey;
 /// characters of text, format 15 had no attributes of an entry and no
 /// stat cache, format 16 recorded regular files only, and format 17 kept the
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
-pub(crate) const CATALOG_FORMAT: i64 = 20;
+pub(crate) const CATALOG_FORMAT: i64 = 21;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -508,6 +508,8 @@ pub struct RestoreEntry {
     pub path: PathBuf,
     pub hash: ContentId,
     pub attributes: Attributes,
+    /// The set of names of one file (hard links) it is in, in its version.
+    pub link_group: Option<i64>,
 }
 
 /// A file entry for browsing: its stable id (`Entries.entry_id`) and full path.
@@ -2096,9 +2098,11 @@ impl SqliteCatalog {
         tx.execute("DELETE FROM seen_files", [])?;
 
         let scanned_file_count = scanned_files.len();
+        let groups = link_groups(&tx, version, scanned_files)?;
 
         for (index, scanned_file) in scanned_files.iter().enumerate() {
-            upsert_scanned_file(&tx, public_key, version, scanned_file)?;
+            let group = groups.get(scanned_file.path.as_path()).copied();
+            upsert_scanned_file(&tx, public_key, version, scanned_file, group)?;
             if let Some(progress) = progress {
                 let written_files = index + 1;
                 if written_files == scanned_file_count || written_files % 100 == 0 {
@@ -2543,6 +2547,33 @@ const STAT_CACHE_SCHEMA: &str = "
         ) STRICT;";
 
 /// What the scan of each version could not read.
+/// A number for the names of one file, given once and never again: in any
+/// version it names one set of names, of one file (`Entries.link_group`).
+/// The ways `Entries` is looked up.
+const ENTRY_INDEXES: &str = "
+    CREATE INDEX idx_files_version
+        ON Entries(first_version, last_version);
+
+    CREATE UNIQUE INDEX idx_entries_one_active
+        ON Entries(path_id, name)
+        WHERE last_version IS NULL;
+
+    CREATE INDEX idx_entries_path_history
+        ON Entries(path_id, name, first_version, last_version);
+
+    -- Whether a content is in any version, asked when its first blob is
+    -- recorded.
+    CREATE INDEX idx_entries_file
+        ON Entries(file_id);
+";
+
+const LINK_SCHEMA: &str = "
+    CREATE TABLE LinkGroups (
+        link_group INTEGER PRIMARY KEY AUTOINCREMENT,
+        first_version INTEGER NOT NULL
+    ) STRICT;
+";
+
 const UNREAD_SCHEMA: &str = "
         -- What the scan of a version could not read, nor tell absent: a
         -- file, or a directory (subtree: and all that is below it). What
@@ -2800,7 +2831,8 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         -- its kind, its content (a regular file's), the bytes of a link,
         -- the numbers of a device, and what a restore applies besides
         -- (permission bits, owner, mtime in nanoseconds). torn: a file that
-        -- changed while it was read.
+        -- changed while it was read. link_group: the names of one file
+        -- (hard links) in the version, which a restore makes one file again.
         CREATE TABLE Entries (
             entry_id INTEGER PRIMARY KEY,
             path_id INTEGER NOT NULL,
@@ -2819,15 +2851,18 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             mtime_sec INTEGER NOT NULL,
             mtime_nsec INTEGER NOT NULL CHECK (mtime_nsec BETWEEN 0 AND 999999999),
             torn INTEGER NOT NULL CHECK (torn IN (0, 1)),
+            link_group INTEGER,
 
             FOREIGN KEY (path_id) REFERENCES Paths(path_id),
             FOREIGN KEY (file_id) REFERENCES Files(file_id),
+            FOREIGN KEY (link_group) REFERENCES LinkGroups(link_group),
             CHECK(last_version IS NULL OR last_version >= first_version),
             CHECK ((kind = 'file') = (file_id IS NOT NULL)),
             CHECK ((kind = 'symlink') = (target IS NOT NULL)),
             CHECK ((kind IN ('char', 'block')) = (rdev_major IS NOT NULL)),
             CHECK ((rdev_major IS NULL) = (rdev_minor IS NULL)),
             CHECK (torn = 0 OR kind = 'file'),
+            CHECK (link_group IS NULL OR kind = 'file'),
 
             UNIQUE(path_id, name, first_version)
         ) STRICT;
@@ -2851,23 +2886,9 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             id INTEGER PRIMARY KEY,
             path BLOB NOT NULL UNIQUE
         ) STRICT;
-
-        CREATE INDEX idx_files_version
-            ON Entries(first_version, last_version);
-
-        CREATE UNIQUE INDEX idx_entries_one_active
-            ON Entries(path_id, name)
-            WHERE last_version IS NULL;
-
-        CREATE INDEX idx_entries_path_history
-            ON Entries(path_id, name, first_version, last_version);
-
-        -- Whether a content is in any version, asked when its first blob is
-        -- recorded.
-        CREATE INDEX idx_entries_file
-            ON Entries(file_id);",
+",
     )?;
-    tx.execute_batch(&[STAT_CACHE_SCHEMA, UNREAD_SCHEMA].concat())?;
+    tx.execute_batch(&[ENTRY_INDEXES, STAT_CACHE_SCHEMA, LINK_SCHEMA, UNREAD_SCHEMA].concat())?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
@@ -4020,7 +4041,8 @@ impl NamesOf {
 fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>> {
     let mut stmt = conn.prepare(
         "SELECT Paths.path, Entries.name, Files.hash,
-                Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec, Entries.mtime_nsec
+                Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec, Entries.mtime_nsec,
+                Entries.link_group
          FROM Entries
          JOIN Paths ON Paths.path_id = Entries.path_id
          JOIN Files ON Files.file_id = Entries.file_id
@@ -4044,6 +4066,7 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
                     mtime_sec: row.get(6)?,
                     mtime_nsec: row.get(7)?,
                 },
+                link_group: row.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4138,11 +4161,16 @@ fn subtree_bounds(root: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 /// Record one scanned file in `version`.
+/// The active entry of a name, as a scanned file is compared with it: its
+/// id, content, attributes, whether it was torn, and its link group.
+type ActiveFile = (i64, Option<i64>, Attributes, bool, Option<i64>);
+
 fn upsert_scanned_file(
     conn: &Connection,
     public_key: PublicKey,
     version: i64,
     scanned_file: &ScannedFile,
+    group: Option<i64>,
 ) -> Result<()> {
     let path = path_bytes(
         scanned_file
@@ -4167,9 +4195,9 @@ fn upsert_scanned_file(
     )?;
 
     let attributes = scanned_file.observed.attributes;
-    let active: Option<(i64, Option<i64>, Attributes, bool)> = conn
+    let active: Option<ActiveFile> = conn
         .prepare_cached(
-            "SELECT entry_id, file_id, mode, uid, gid, mtime_sec, mtime_nsec, torn
+            "SELECT entry_id, file_id, mode, uid, gid, mtime_sec, mtime_nsec, torn, link_group
              FROM Entries
              WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
         )?
@@ -4185,17 +4213,20 @@ fn upsert_scanned_file(
                     mtime_nsec: row.get(6)?,
                 },
                 row.get(7)?,
+                row.get(8)?,
             ))
         })
         .optional()?;
 
-    // The entry goes on while the file has the same content and the same
-    // attributes; anything a restore applies that changed starts a new one.
+    // The entry goes on while the file has the same content, the same
+    // attributes and the same other names; anything a restore applies that
+    // changed starts a new one.
     let entry_id = match active {
-        Some((entry_id, active_file, active_attributes, torn))
+        Some((entry_id, active_file, active_attributes, torn, active_group))
             if active_file == Some(file_id)
                 && active_attributes == attributes
-                && torn == scanned_file.torn =>
+                && torn == scanned_file.torn
+                && active_group == group =>
         {
             entry_id
         }
@@ -4208,9 +4239,23 @@ fn upsert_scanned_file(
                 "DELETE FROM StatCache WHERE entry_id = ?1",
                 params![entry_id],
             )?;
-            insert_entry(conn, path_id, file_name, file_id, version, scanned_file)?
+            insert_entry(
+                conn,
+                path_id,
+                file_name,
+                (file_id, group),
+                version,
+                scanned_file,
+            )?
         }
-        None => insert_entry(conn, path_id, file_name, file_id, version, scanned_file)?,
+        None => insert_entry(
+            conn,
+            path_id,
+            file_name,
+            (file_id, group),
+            version,
+            scanned_file,
+        )?,
     };
     observe(conn, entry_id, scanned_file)
 }
@@ -4405,7 +4450,7 @@ fn insert_entry(
     conn: &Connection,
     path_id: i64,
     file_name: &[u8],
-    file_id: i64,
+    (file_id, group): (i64, Option<i64>),
     version: i64,
     scanned_file: &ScannedFile,
 ) -> Result<i64> {
@@ -4413,8 +4458,8 @@ fn insert_entry(
     conn.prepare_cached(
         "INSERT INTO Entries
              (path_id, name, kind, file_id, first_version, mode, uid, gid, mtime_sec,
-              mtime_nsec, torn)
-         VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              mtime_nsec, torn, link_group)
+         VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
         path_id,
@@ -4427,9 +4472,87 @@ fn insert_entry(
         attributes.mtime_sec,
         attributes.mtime_nsec,
         scanned_file.torn,
+        group,
     ])?;
 
     Ok(conn.last_insert_rowid())
+}
+
+/// The names of `files` that are names of one file, by the number of the
+/// set they are in: those with one device and file number and more than one
+/// link, read with the same content and attributes and not torn. Names of
+/// one file read otherwise (on either side of a change, or a number given
+/// to another file during the scan) are split into sets that agree. A set
+/// needs two names; the file's other names outside the scan come and go.
+///
+/// A set keeps the number most of its names had in the version before,
+/// unless a set before it in path order took it: so the rows of a set that
+/// is as it was do not change. Any other set gets a new number.
+fn link_groups<'a>(
+    conn: &Connection,
+    version: i64,
+    files: &'a [ScannedFile],
+) -> Result<HashMap<&'a Path, i64>> {
+    let mut sets: HashMap<(u64, u64, ContentId, Attributes), Vec<&'a Path>> = HashMap::new();
+    for file in files {
+        let signature = file.observed.signature;
+        if signature.nlink > 1 && !file.torn {
+            sets.entry((
+                signature.dev,
+                signature.ino,
+                file.hash,
+                file.observed.attributes,
+            ))
+            .or_default()
+            .push(&file.path);
+        }
+    }
+    let mut sets: Vec<Vec<&Path>> = sets.into_values().filter(|set| set.len() > 1).collect();
+    for set in &mut sets {
+        set.sort_unstable();
+    }
+    sets.sort_unstable();
+
+    let mut groups = HashMap::new();
+    let mut taken = HashSet::new();
+    for set in sets {
+        let mut had: HashMap<i64, usize> = HashMap::new();
+        for path in &set {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let group: Option<i64> = conn
+                .prepare_cached(
+                    "SELECT Entries.link_group FROM Entries
+                     JOIN Paths ON Paths.path_id = Entries.path_id
+                     WHERE Paths.path = ?1 AND Entries.name = ?2
+                       AND Entries.last_version IS NULL",
+                )?
+                .query_row(params![path_bytes(parent), name.as_bytes()], |row| {
+                    row.get(0)
+                })
+                .optional()?
+                .flatten();
+            if let Some(group) = group {
+                *had.entry(group).or_default() += 1;
+            }
+        }
+        let mut kept: Vec<(i64, usize)> = had
+            .into_iter()
+            .filter(|(group, _)| !taken.contains(group))
+            .collect();
+        kept.sort_unstable_by_key(|&(group, count)| (std::cmp::Reverse(count), group));
+        let group = if let Some(&(group, _)) = kept.first() {
+            group
+        } else {
+            conn.prepare_cached("INSERT INTO LinkGroups (first_version) VALUES (?1)")?
+                .execute(params![version])?;
+            conn.last_insert_rowid()
+        };
+        taken.insert(group);
+        groups.extend(set.into_iter().map(|path| (path, group)));
+    }
+    Ok(groups)
 }
 
 /// End the entries of the version before `version` that the scan of

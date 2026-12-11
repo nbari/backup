@@ -42,11 +42,12 @@ Implemented:
   `new`, `recover`), so overlapping runs cannot interleave
 - restore the files of a version (all of them, a directory or one file) into a
   directory, with their content checked against the catalog
+- keep hard links: the names of one file in the backup are restored as one
+  file again (see below)
 
 Not implemented yet:
 
-- hard links (each name of a file is restored as a file of its own), access
-  control lists and extended attributes
+- access control lists and extended attributes
 - chunking / pack files (a file's content is one blob: a large file that
   changes is stored again in full)
 - pruning: content that no version needs any more stays stored
@@ -729,8 +730,17 @@ Current limits of `restore`:
   on the way that is not in the backup (`--into` itself, the directories
   above a source) is its owner's alone (`0700`). A directory that exists and
   that the restoring user may not read (`0300` for its owner) is not restored
-  into, even with `--overwrite`: give that user read access first. Hard links, access control lists and
-  extended attributes are not restored.
+  into, even with `--overwrite`: give that user read access first. Access
+  control lists and extended attributes are not restored.
+- Hard links: the names in the backup of one file (one device and file
+  number, read with the same content and attributes) are recorded as a set,
+  and a restore gives the second and later names of a set as links to the
+  first one it put in place. A name whose other names are not in the backup
+  (outside the sources, or ignored) is a file of its own, as is one restored
+  alone. Where a link cannot be made (another volume, a filesystem without
+  hard links, too many links), or the file in place is no longer the one
+  restored, the name is written as a file of its own; the summary tells how
+  many names were linked.
 - There is no restore to the original paths by default: `--into` is required.
   (`--into /` writes each file where it was, with the limits above.)
 - A file is written, and given its mode, owner and time, in a directory of
