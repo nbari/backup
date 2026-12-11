@@ -281,6 +281,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         no_ignore,
         dry_run,
         rehash,
+        accept_unmounted,
         temp_dir,
         wait,
     } = action
@@ -312,6 +313,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             ignore_rules,
             dry_run,
             rehash,
+            accept_unmounted,
             temp_dir,
             progress: progress_callback,
             naming_key: keys.naming_key,
@@ -472,6 +474,7 @@ mod tests {
             no_ignore: false,
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             wait,
         }

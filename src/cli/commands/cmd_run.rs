@@ -53,6 +53,21 @@ pub fn command() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("accept-unmounted")
+                .long("accept-unmounted")
+                .value_name("PATH")
+                .help("A mount point whose volume is gone for good: walk the directory as it is, and end what was below it")
+                .long_help(
+                    "A directory that a volume was mounted on in the last version and that \
+                     nothing is mounted on now is not taken for empty: what was below it is \
+                     kept in the version, and the run reports it. Give its path here once the \
+                     volume is gone for good: the directory is then walked as it is, and what \
+                     was below it and is not there now ends. Can be given more than once.",
+                )
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+                .action(ArgAction::Append),
+        )
+        .arg(
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")

@@ -12,6 +12,9 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         no_ignore: matches.get_one("no-ignore").copied().unwrap_or(false),
         dry_run: matches.get_one("dry-run").copied().unwrap_or(false),
         rehash: matches.get_flag("rehash"),
+        accept_unmounted: matches
+            .get_many::<std::path::PathBuf>("accept-unmounted")
+            .map_or_else(Vec::new, |paths| paths.cloned().collect()),
         temp_dir: matches.get_one("temp-dir").cloned(),
         wait: matches.get_flag("wait"),
     })

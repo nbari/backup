@@ -167,7 +167,13 @@ blobs of the current files that it does not hold yet:
   and so does a directory that could not be listed, or whose ignore rules could
   not be read, with everything below it.
   An entry is recorded as deleted only when the listing of its directory ran to
-  its end without it, whatever else could not be read in that run. Its blob is
+  its end without it, whatever else could not be read in that run.
+- A directory that a volume was mounted on (another device, or a bind or null
+  mount) is remembered as a mount point. When nothing is mounted there in a
+  later run, it is not taken for an empty directory: what was below it stays
+  in the version, and the skipped-files log says so. Once the volume is gone
+  for good, `backup run <name> --accept-unmounted <path>` walks the directory
+  as it is, and what was below it ends. Its blob is
   copied to a destination that lacks it like any other. If no
   destination holds that blob (it was recorded while the backup had none), there
   is nothing to store it from: the destination is reported as not supplied and

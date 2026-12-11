@@ -8,7 +8,7 @@ use crate::{
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
-        walk::{Walked, walk},
+        walk::{Mounts, Walked, walk},
         wkey,
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
     },
@@ -83,6 +83,10 @@ pub struct RunBackupRequest {
     /// Read every file for its content, also one that is as the last scan saw
     /// it.
     pub rehash: bool,
+    /// Mount points of the version before that nothing is mounted on any
+    /// more, for good: the directories are walked as they are, and what was
+    /// below them and is not there now ends.
+    pub accept_unmounted: Vec<PathBuf>,
     /// Where a blob that is too long for memory is kept while it is stored:
     /// the configuration directory when there is none.
     pub temp_dir: Option<PathBuf>,
@@ -286,6 +290,8 @@ struct QueuedScan {
     skipped_entries: usize,
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
+    /// The mount points found, with the device mounted on each.
+    mounts: Vec<(PathBuf, u64)>,
     /// Entries that are reported in the skipped log although their state is known:
     /// configured files (`-f/--file`) that were deleted, and files of the
     /// configuration directory that are never stored. They do not stop the run from closing deleted files.
@@ -310,6 +316,8 @@ struct ScanResults {
     skipped_entries: usize,
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
+    /// The mount points found, with the device mounted on each.
+    mounts: Vec<(PathBuf, u64)>,
     /// How many of `files` were read for their content.
     read_files: usize,
     /// How many of `files` changed while they were read.
@@ -391,6 +399,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         ScanCtx {
             catalog: &catalog,
             rehash: request.rehash,
+            accept_unmounted: &request.accept_unmounted,
             directories: &directories,
             files: &files,
             ignore_rules: request.ignore_rules,
@@ -428,6 +437,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
             others: &scan_results.others,
             version: backup_version,
             unread: &scan_results.unread,
+            mounts: &scan_results.mounts,
             skipped_files_log: &skipped_files_log,
             progress: request.progress.as_ref(),
             stop: &stop,
@@ -473,6 +483,8 @@ struct ScanCtx<'a> {
     /// What the last scan saw of each file, so as not to read it again.
     catalog: &'a SqliteCatalog,
     rehash: bool,
+    /// The mount points of the version before that are gone for good.
+    accept_unmounted: &'a [PathBuf],
     directories: &'a [PathBuf],
     files: &'a [PathBuf],
     ignore_rules: IgnoreRules,
@@ -504,6 +516,7 @@ async fn scan_sources(tasks: &mut ScanTasks, ctx: ScanCtx<'_>) -> Result<(ScanRe
     )
     .await?;
     scan_results.others = queued_scan.others;
+    scan_results.mounts = queued_scan.mounts;
 
     Ok((scan_results, queued_scan.reported_entries))
 }
@@ -522,6 +535,8 @@ struct UploadCtx<'a> {
     version: i64,
     /// What the scan could not read.
     unread: &'a [UnreadRoot],
+    /// The mount points the scan found.
+    mounts: &'a [(PathBuf, u64)],
     skipped_files_log: &'a Path,
     progress: Option<&'a ProgressCallback>,
     stop: &'a Stop,
@@ -608,6 +623,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
             scanned_files: upload.storable,
             others: ctx.others.to_vec(),
             unread: ctx.unread.to_vec(),
+            mounts: ctx.mounts.to_vec(),
             read_again: upload.read_again,
             admitted: admitted.clone(),
         },
@@ -713,6 +729,7 @@ struct ScanRecordOwned {
     scanned_files: Vec<ScannedFile>,
     others: Vec<ScannedEntry>,
     unread: Vec<UnreadRoot>,
+    mounts: Vec<(PathBuf, u64)>,
     read_again: Vec<PathBuf>,
     admitted: Vec<i64>,
 }
@@ -742,6 +759,7 @@ async fn record_version(
                 scanned_files: &record.scanned_files,
                 others: &record.others,
                 unread: &record.unread,
+                mounts: &record.mounts,
                 read_again: &record.read_again,
                 admitted: Some(&record.admitted),
             },
@@ -1563,6 +1581,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         others: Vec::new(),
         skipped_entries: 0,
         unread: Vec::new(),
+        mounts: Vec::new(),
         reported_entries: 0,
     };
     // Configured files not queued yet; a directory walk that reaches one takes it
@@ -1573,9 +1592,16 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         .filter(|file| file.is_absolute())
         .collect();
 
+    // A mount point of the version before that nothing is mounted on now is
+    // not taken for an empty directory, unless it was let go.
+    let mounts = Mounts {
+        before: ctx.catalog.mount_points()?.into_keys().collect(),
+        accepted: ctx.accept_unmounted.iter().cloned().collect(),
+    };
     for directory in directories {
         walk_source(
             directory,
+            &mounts,
             ctx,
             &spawner,
             tasks,
@@ -1622,6 +1648,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
 /// [`queue_scan_tasks`]), and count what it could not read.
 async fn walk_source(
     directory: &Path,
+    mounts: &Mounts,
     ctx: &ScanCtx<'_>,
     spawner: &ScanSpawner,
     tasks: &mut ScanTasks,
@@ -1636,8 +1663,9 @@ async fn walk_source(
     } = *ctx;
     check_source_directory(directory).await?;
 
-    for walked in walk(directory, ignore_rules) {
+    for walked in walk(directory, ignore_rules, mounts.clone()) {
         match walked {
+            Walked::Mount { path, dev } => queued.mounts.push((path, dev)),
             Walked::Directory(path) | Walked::Other(path) => {
                 pending_files.remove(path.as_path());
                 if !key_caches.is_publication_directory(&path) {
@@ -2212,6 +2240,7 @@ async fn collect_scan_results(
         others: Vec::new(),
         skipped_entries,
         unread,
+        mounts: Vec::new(),
         read_files,
         torn_files,
     })
@@ -2485,6 +2514,7 @@ mod tests {
         let ctx = ScanCtx {
             catalog: &catalog,
             rehash: false,
+            accept_unmounted: &[],
             directories,
             files,
             ignore_rules,
@@ -2636,6 +2666,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(config_dir, name)?,
             progress: None,
@@ -2993,6 +3024,7 @@ mod tests {
                 scanned_files: &scanned_files,
                 others: &[],
                 unread: &[],
+                mounts: &[],
                 read_again: &[],
                 admitted: None,
             },
@@ -3035,6 +3067,7 @@ mod tests {
                 scanned_files: &files,
                 others: &[],
                 unread: &[],
+                mounts: &[],
                 read_again: &[],
                 admitted: None,
             },
@@ -3083,7 +3116,7 @@ mod tests {
     }
 
     fn relative_walked_files(root: &Path, ignore_rules: IgnoreRules) -> Result<Vec<PathBuf>> {
-        let mut files = walk(root, ignore_rules)
+        let mut files = walk(root, ignore_rules, Mounts::default())
             .filter_map(|walked| match walked {
                 Walked::File(path) => Some(path),
                 _ => None,
@@ -3293,6 +3326,7 @@ mod tests {
                     ignore_rules: IgnoreRules::backupignore_only(),
                     dry_run: false,
                     rehash,
+                    accept_unmounted: Vec::new(),
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
                     progress: None,
@@ -3409,6 +3443,7 @@ mod tests {
                     ignore_rules: IgnoreRules::backupignore_only(),
                     dry_run: false,
                     rehash: false,
+                    accept_unmounted: Vec::new(),
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
                     progress: None,
@@ -3514,6 +3549,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -3552,6 +3588,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -3607,6 +3644,7 @@ mod tests {
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
                 rehash: false,
+                accept_unmounted: Vec::new(),
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
                 progress: None,
@@ -3722,6 +3760,7 @@ mod tests {
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
                 rehash: false,
+                accept_unmounted: Vec::new(),
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress,
@@ -4040,6 +4079,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             progress: Some(progress),
             naming_key: backup.naming_key.clone(),
@@ -4084,6 +4124,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             progress: None,
             naming_key: backup.naming_key.clone(),
@@ -4376,6 +4417,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -4453,6 +4495,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -5606,10 +5649,11 @@ mod tests {
 
         let mut files = Vec::new();
         let mut others = Vec::new();
-        for walked in walk(&root, IgnoreRules::backupignore_only()) {
+        for walked in walk(&root, IgnoreRules::backupignore_only(), Mounts::default()) {
             match walked {
                 Walked::File(path) => files.push(path),
                 Walked::Other(path) | Walked::Directory(path) => others.push(path),
+                Walked::Mount { .. } => {}
                 Walked::Unread { path, reason, .. } => {
                     return Err(anyhow!("{} was not read: {reason}", path.display()));
                 }
@@ -6001,6 +6045,60 @@ mod tests {
         Ok(())
     }
 
+    /// A directory that a volume was mounted on, and that nothing is
+    /// mounted on now, is not taken for empty: what was below it is carried,
+    /// and so is the mount point, until it is let go.
+    #[tokio::test]
+    async fn an_unmounted_volume_is_carried_until_it_is_let_go() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let mount = backup.src.join("mnt");
+        fs::create_dir(&mount)?;
+        fs::write(mount.join("on-the-volume"), b"on the volume")?;
+        let first = backup.run().await?;
+        // As if a volume had been mounted there when the version was made.
+        let db = rusqlite::Connection::open(backup.cfg.join("t.db"))?;
+        db.execute(
+            "INSERT INTO MountPoints (version_id, path, dev) VALUES (?1, ?2, 7)",
+            rusqlite::params![first.version, mount.as_os_str().as_encoded_bytes()],
+        )?;
+        drop(db);
+        fs::remove_file(mount.join("on-the-volume"))?;
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+
+        let second = backup.run().await?;
+        assert_eq!(
+            backup.restored_paths(second.version)?,
+            backup.restored_paths(first.version)?
+        );
+        let unread = catalog.unread_roots(second.version)?;
+        assert_eq!(
+            unread
+                .iter()
+                .map(|root| (root.path.clone(), root.subtree))
+                .collect::<Vec<_>>(),
+            vec![(mount.clone(), true)]
+        );
+        assert!(
+            unread
+                .iter()
+                .all(|root| root.reason.contains("--accept-unmounted"))
+        );
+        assert_eq!(catalog.mount_points()?.get(&mount), Some(&7));
+
+        let mut request = backup.request(None)?;
+        request.accept_unmounted = vec![mount.clone()];
+        let third = run(request).await?;
+        assert_eq!(third.skipped_entries, 0);
+        assert!(
+            !backup
+                .restored_paths(third.version)?
+                .contains(&mount.join("on-the-volume"))
+        );
+        assert_eq!(catalog.mount_points()?.get(&mount), None);
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn refused_catalog_keeps_the_previous_skipped_log() -> Result<()> {
         let backup = FileBackup::new()?;
@@ -6186,6 +6284,7 @@ mod tests {
                 )],
                 others: &[],
                 unread: &[],
+                mounts: &[],
                 read_again: &[],
                 admitted: None,
             },

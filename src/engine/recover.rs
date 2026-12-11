@@ -764,6 +764,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key.clone(),

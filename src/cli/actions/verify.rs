@@ -488,6 +488,7 @@ mod tests {
             no_ignore: false,
             dry_run: false,
             rehash: false,
+            accept_unmounted: Vec::new(),
             temp_dir: None,
             wait: false,
         };
@@ -546,6 +547,7 @@ mod tests {
                 no_ignore: false,
                 dry_run: false,
                 rehash: false,
+                accept_unmounted: Vec::new(),
                 temp_dir: None,
                 wait: false,
             };

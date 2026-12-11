@@ -59,6 +59,8 @@ pub enum Action {
         dry_run: bool,
         /// Read every file, also one that is as the last scan saw it.
         rehash: bool,
+        /// Mount points whose volumes are gone for good.
+        accept_unmounted: Vec<PathBuf>,
         /// Where a blob that is too long for memory is kept while it is
         /// stored: the configuration directory when there is none.
         temp_dir: Option<PathBuf>,

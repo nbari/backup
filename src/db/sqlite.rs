@@ -373,6 +373,11 @@ pub struct ScanRecord<'a> {
     /// only where it was confirmed absent: unless one of these covers it,
     /// its entry is carried into the version as it was.
     pub unread: &'a [UnreadRoot],
+    /// The mount points the scan found, with the device of what is mounted
+    /// on each. Those of the version before that the scan carries (they
+    /// were not found as they are under what it could not read, or nothing
+    /// is mounted there now) stay mount points of the version.
+    pub mounts: &'a [(PathBuf, u64)],
     /// Files whose entries the next scan reads whatever it finds: the run
     /// left them out of the version (a read of them did not give the content
     /// they were scanned with, or failed), so what is kept of them is not to
@@ -2038,6 +2043,7 @@ impl SqliteCatalog {
             scanned_files,
             others,
             unread,
+            mounts,
             read_again,
             admitted,
         } = *record;
@@ -2104,6 +2110,7 @@ impl SqliteCatalog {
             .collect();
         let carried = Carried::new(unread.iter().chain(&left_out), scanned_files, others);
         close_absent(&tx, version, &carried)?;
+        record_mounts(&tx, version, mounts, &carried)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -2138,6 +2145,32 @@ impl SqliteCatalog {
         tx.commit()?;
 
         Ok(())
+    }
+
+    /// The mount points of the latest completed version, with the device
+    /// mounted on each.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn mount_points(&self) -> Result<HashMap<PathBuf, u64>> {
+        let conn = self.pool.get()?;
+        let mut statement = conn.prepare(
+            "SELECT path, dev FROM MountPoints
+             WHERE version_id = (
+                 SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL
+             )",
+        )?;
+        let mounts = statement
+            .query_map([], |row| {
+                let path: Vec<u8> = row.get(0)?;
+                let dev: i64 = row.get(1)?;
+                Ok((
+                    PathBuf::from(OsString::from_vec(path)),
+                    u64::from_ne_bytes(dev.to_ne_bytes()),
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(mounts)
     }
 
     /// What the scan of `version` could not read.
@@ -2504,6 +2537,17 @@ const UNREAD_SCHEMA: &str = "
             path BLOB NOT NULL,
             subtree INTEGER NOT NULL CHECK (subtree IN (0, 1)),
             reason TEXT NOT NULL,
+            PRIMARY KEY (version_id, path)
+        ) STRICT;
+
+        -- The mount points of a version: the directories that something
+        -- other than the directory they are in was mounted on (another
+        -- device, or a mount of the same one), with the device mounted
+        -- there, its bits kept.
+        CREATE TABLE MountPoints (
+            version_id INTEGER NOT NULL REFERENCES Versions(version_id),
+            path BLOB NOT NULL,
+            dev INTEGER NOT NULL,
             PRIMARY KEY (version_id, path)
         ) STRICT;";
 
@@ -4408,6 +4452,44 @@ fn close_absent(conn: &Connection, version: i64, carried: &Carried) -> Result<()
     Ok(())
 }
 
+/// Keep the mount points the scan of `version` found, and those of the
+/// version before that it carries.
+fn record_mounts(
+    conn: &Connection,
+    version: i64,
+    mounts: &[(PathBuf, u64)],
+    carried: &Carried,
+) -> Result<()> {
+    let before: Vec<(Vec<u8>, i64)> = conn
+        .prepare_cached(
+            "SELECT path, dev FROM MountPoints
+             WHERE version_id = (
+                 SELECT MAX(version_id) FROM Versions
+                 WHERE completed_at IS NOT NULL AND version_id < ?1
+             )",
+        )?
+        .query_map(params![version], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let found: HashSet<&Path> = mounts.iter().map(|(path, _)| path.as_path()).collect();
+    let kept = before.into_iter().filter_map(|(path, dev)| {
+        let path = PathBuf::from(OsString::from_vec(path));
+        (!found.contains(path.as_path()) && carried.carries(&path))
+            .then_some((path, u64::from_ne_bytes(dev.to_ne_bytes())))
+    });
+    let mounts: Vec<(PathBuf, u64)> = mounts.iter().cloned().chain(kept).collect();
+    for (path, dev) in &mounts {
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO MountPoints (version_id, path, dev) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![
+            version,
+            path_bytes(path),
+            i64::from_ne_bytes(dev.to_ne_bytes())
+        ])?;
+    }
+    Ok(())
+}
+
 /// Keep what the scan of `version` could not read, with the version.
 fn record_unread<'a>(
     conn: &Connection,
@@ -4517,6 +4599,7 @@ mod tests {
                 scanned_files: &scanned,
                 others: &[],
                 unread: &[],
+                mounts: &[],
                 read_again: &[],
                 admitted: None,
             },
@@ -6254,6 +6337,7 @@ mod tests {
                     scanned_files: &scanned,
                     others: &[],
                     unread: &[],
+                    mounts: &[],
                     read_again: &[],
                     admitted: None,
                 },
@@ -6681,6 +6765,7 @@ mod tests {
                     scanned_files: &[file],
                     others: &[],
                     unread: &[],
+                    mounts: &[],
                     read_again: &[],
                     admitted: None,
                 },
@@ -6837,6 +6922,7 @@ mod tests {
                     scanned_files: files,
                     others: &[],
                     unread,
+                    mounts: &[],
                     read_again,
                     admitted: None,
                 },
