@@ -169,7 +169,11 @@ pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Vec<(PathBuf, u64
             if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
                 return true;
             }
-            let mounted = mount_root_at(mount).unwrap_or_else(|| {
+            // A look that fails tells nothing: what was on it is carried.
+            let Ok(told) = mount_root_at(mount) else {
+                return true;
+            };
+            let mounted = told.unwrap_or_else(|| {
                 mount.parent().is_none_or(|parent| {
                     statat(CWD, parent, AtFlags::empty())
                         .is_ok_and(|above| device_of(&above) != device_of(&stat))
@@ -241,12 +245,13 @@ fn search_only() -> OFlags {
     return OFlags::RDONLY;
 }
 
-/// What tells one mount from another: the device, and the mount's own
-/// number where the system gives one (two mounts of one device, a bind
-/// mount, are told apart by it alone).
+/// What tells a directory, and the mount it is on, from another: its device
+/// and file number, and the mount's own number where the system gives one
+/// (two mounts of one device, a bind mount, are told apart by it alone).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MountIdentity {
     dev: u64,
+    ino: u64,
     mount: Option<u64>,
 }
 
@@ -257,10 +262,11 @@ impl MountIdentity {
         fstat(fd).is_ok_and(|stat| self.same_as(mount_identity_of(fd, &stat)))
     }
 
-    /// Whether `other` is the same mount. Where one look gave the mount's
-    /// number and the other did not, that is not told: not the same.
+    /// Whether `other` is the same directory on the same mount. Where one
+    /// look gave the mount's number and the other did not, that is not
+    /// told: not the same.
     fn same_as(self, other: Self) -> bool {
-        self.dev == other.dev && self.mount == other.mount
+        self == other
     }
 }
 
@@ -278,6 +284,7 @@ pub(crate) fn mount_identity(path: &Path) -> Option<MountIdentity> {
 fn mount_identity_of(fd: &OwnedFd, stat: &Stat) -> MountIdentity {
     MountIdentity {
         dev: device_of(stat),
+        ino: file_number_of(stat),
         mount: mount_number(fd),
     }
 }
@@ -309,11 +316,14 @@ pub(crate) fn is_mounted(path: &Path) -> Option<bool> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return Some(false);
     }
-    mount_root_at(path).or_else(|| match path.parent() {
+    // A look that fails tells nothing; where the system does not tell, the
+    // device tells only that something is mounted (a mount of the same
+    // device cannot be ruled out).
+    mount_root_at(path).ok()?.or_else(|| match path.parent() {
         None => Some(true),
         Some(parent) => statat(CWD, parent, AtFlags::empty())
             .ok()
-            .map(|above| device_of(&above) != device_of(&stat)),
+            .and_then(|above| (device_of(&above) != device_of(&stat)).then_some(true)),
     })
 }
 
@@ -325,10 +335,14 @@ pub(crate) fn volume_of(path: &Path) -> Option<(PathBuf, u64, u64)> {
         let Ok(stat) = statat(CWD, at, AtFlags::empty()) else {
             continue;
         };
-        let mounted = mount_root_at(at).unwrap_or_else(|| {
-            at.parent().is_none_or(|parent| {
-                statat(CWD, parent, AtFlags::empty())
-                    .is_ok_and(|above| device_of(&above) != device_of(&stat))
+        // One that cannot be told is taken for the volume: recorded as a
+        // mount point, it is still the same directory next time.
+        let mounted = mount_root_at(at).map_or(true, |told| {
+            told.unwrap_or_else(|| {
+                at.parent().is_none_or(|parent| {
+                    statat(CWD, parent, AtFlags::empty())
+                        .is_ok_and(|above| device_of(&above) != device_of(&stat))
+                })
             })
         });
         if mounted {
@@ -742,28 +756,34 @@ fn is_mount_root(fd: &OwnedFd, path: &Path) -> Option<bool> {
 
 /// Whether the directory at `path` is the root of a mount (see
 /// [`is_mount_root`]).
+/// `Ok(None)`: the system does not tell; an error: the look failed.
 #[cfg(target_os = "linux")]
-fn mount_root_at(path: &Path) -> Option<bool> {
+fn mount_root_at(path: &Path) -> rustix::io::Result<Option<bool>> {
     use rustix::fs::{StatxAttributes, StatxFlags, statx};
-    let stat = statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS).ok()?;
-    stat.stx_attributes_mask
+    let stat = statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS)?;
+    Ok(stat
+        .stx_attributes_mask
         .contains(StatxAttributes::MOUNT_ROOT)
-        .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+        .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)))
 }
 
 /// Whether the directory at `path` is the root of a mount (see
 /// [`is_mount_root`]).
+/// An error: the look failed.
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-fn mount_root_at(path: &Path) -> Option<bool> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let fd = openat(CWD, path, flags, Mode::empty()).ok()?;
-    is_mount_root(&fd, path)
+fn mount_root_at(path: &Path) -> rustix::io::Result<Option<bool>> {
+    let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = match openat(CWD, path, OFlags::RDONLY | flags, Mode::empty()) {
+        Err(Errno::ACCESS) => openat(CWD, path, search_only() | flags, Mode::empty())?,
+        opened => opened?,
+    };
+    is_mount_root(&fd, path).ok_or(Errno::IO).map(Some)
 }
 
 /// Whether the directory at `path` is the root of a mount: not told here.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
-fn mount_root_at(_path: &Path) -> Option<bool> {
-    None
+fn mount_root_at(_path: &Path) -> rustix::io::Result<Option<bool>> {
+    Ok(None)
 }
 
 /// Whether the directory `fd` is the root of a mount: not told here.
@@ -1124,6 +1144,7 @@ mod tests {
         let elsewhere = Mounts {
             root_mount: Some(MountIdentity {
                 dev: device_of(&now).wrapping_add(1),
+                ino: file_number_of(&now),
                 mount: None,
             }),
             ..Mounts::default()

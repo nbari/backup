@@ -1840,25 +1840,18 @@ async fn walk_source(
                 // Reached by the walk: whatever happens to it is reported here.
                 pending_files.remove(file_path.as_path());
                 // Looked at where the walk listed it, as it is read.
-                let (there, identity) = look_listed(&directory, &file_path);
-                if key_caches.holds(&file_path, identity) {
+                let looked = look_listed(&directory, &file_path);
+                if key_caches.holds(&file_path, looked.unwrap_or_default()) {
                     log_key_cache(skipped_files_log, &file_path).await?;
                     queued.reported_entries += 1;
                 } else if key_caches.in_publication_directory(&file_path) {
                     log_publication_file(skipped_files_log, &file_path).await?;
                     queued.reported_entries += 1;
-                } else if there {
+                } else if let Err(err) = looked {
+                    not_looked_at(file_path, err, skipped_files_log, queued).await?;
+                } else {
                     queued.queued_files += 1;
                     tasks.push(spawner.spawn(file_path, Some(directory)).await?);
-                } else {
-                    // Listed, and gone by the look at it: not told absent.
-                    log_skipped_entry(
-                        skipped_files_log,
-                        &format!("Missing file: {}", escaped_path(&file_path)),
-                    )
-                    .await?;
-                    let reason = "it was gone when it was looked at".to_string();
-                    queued.unread(file_path, false, reason);
                 }
             }
             // What could not be read, nor told absent: what it had is
@@ -2153,20 +2146,42 @@ async fn gone_with_its_volume(mounts: &Mounts, directory: &Path) -> bool {
             .is_err_and(absent)
 }
 
-/// Whether the file `path`, listed in the open `directory`, is still there,
-/// with its device and file number when it is a regular file.
-fn look_listed(directory: &OwnedFd, path: &Path) -> (bool, Option<(u64, u64)>) {
+/// The file `path`, listed in the open `directory`, looked at there: its
+/// device and file number when it is a regular file, or why it could not be
+/// looked at.
+fn look_listed(directory: &OwnedFd, path: &Path) -> Result<Option<(u64, u64)>, Errno> {
     use rustix::fs::{AtFlags, FileType, statat};
 
-    let Some(Ok(stat)) = path
-        .file_name()
-        .map(|name| statat(directory.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW))
-    else {
-        return (false, None);
-    };
+    let name = path.file_name().ok_or(Errno::INVAL)?;
+    let stat = statat(directory.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)?;
     let signature = Observed::of_stat(&stat).signature;
     let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
-    (true, regular.then_some((signature.dev, signature.ino)))
+    Ok(regular.then_some((signature.dev, signature.ino)))
+}
+
+/// A file listed that could not be looked at, for `err`: not told absent.
+/// One gone by the look is carried alone; one that cannot be told may be a
+/// directory by now, and what may be below it is carried too.
+async fn not_looked_at(
+    path: PathBuf,
+    err: Errno,
+    skipped_files_log: &Path,
+    queued: &mut QueuedScan,
+) -> Result<()> {
+    let gone = err == Errno::NOENT;
+    let message = if gone {
+        format!("Missing file: {}", escaped_path(&path))
+    } else {
+        format!("Cannot look at {}: {err}", escaped_path(&path))
+    };
+    log_skipped_entry(skipped_files_log, &message).await?;
+    let reason = if gone {
+        "it was gone when it was looked at".to_string()
+    } else {
+        err.to_string()
+    };
+    queued.unread(path, !gone, reason);
+    Ok(())
 }
 
 /// The device and file number of a regular file, `None` for anything else.
@@ -6706,6 +6721,36 @@ mod tests {
             .map(|root| root.path)
             .collect();
         assert_eq!(unread, vec![backup.configured_file.clone()]);
+        Ok(())
+    }
+
+    /// A mount point above what a run could not read stays on record, even
+    /// when the run did not find it again: what may be on it is not told.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mount_point_above_what_was_not_read_stays_on_record() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+        let above = backup.tmp.path().to_path_buf();
+        let stat = fs::metadata(&above)?;
+        rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
+            "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                first.version,
+                above.as_os_str().as_encoded_bytes(),
+                i64::from_ne_bytes(stat.dev().to_ne_bytes()),
+                i64::from_ne_bytes(stat.ino().to_ne_bytes())
+            ],
+        )?;
+        fs::set_permissions(&backup.src, fs::Permissions::from_mode(0o000))?;
+        let second = backup.run().await;
+        fs::set_permissions(&backup.src, fs::Permissions::from_mode(0o755))?;
+        let second = second?;
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        assert_ne!(catalog.unread_roots(second.version)?, Vec::new());
+        assert!(catalog.mount_points()?.contains_key(&above));
         Ok(())
     }
 

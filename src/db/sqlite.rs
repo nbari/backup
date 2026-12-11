@@ -425,6 +425,14 @@ pub struct Carried {
 }
 
 impl Carried {
+    /// Whether something at or below `path` was not read.
+    fn unread_at_or_below(&self, path: &Path) -> bool {
+        self.exact
+            .iter()
+            .chain(&self.subtrees)
+            .any(|root| root.starts_with(path))
+    }
+
     /// What `unread` covers, given what the scan saw: its regular files,
     /// and its other entries.
     pub fn new<'a>(
@@ -4483,12 +4491,14 @@ fn record_mounts(
     let found: HashSet<&Path> = mounts.iter().map(|(path, ..)| path.as_path()).collect();
     let kept = before.into_iter().filter_map(|(path, dev, ino)| {
         let path = PathBuf::from(OsString::from_vec(path));
-        (!found.contains(path.as_path()) && !let_go.contains(&path) && carried.carries(&path))
-            .then_some((
-                path,
-                u64::from_ne_bytes(dev.to_ne_bytes()),
-                u64::from_ne_bytes(ino.to_ne_bytes()),
-            ))
+        // Carried, or above what was not read: what may be on it is not
+        // told by this run (a volume that went away as it was looked at).
+        let kept = carried.carries(&path) || carried.unread_at_or_below(&path);
+        (!found.contains(path.as_path()) && !let_go.contains(&path) && kept).then_some((
+            path,
+            u64::from_ne_bytes(dev.to_ne_bytes()),
+            u64::from_ne_bytes(ino.to_ne_bytes()),
+        ))
     });
     let mounts: Vec<(PathBuf, u64, u64)> = mounts.iter().cloned().chain(kept).collect();
     for (path, dev, ino) in &mounts {
