@@ -257,13 +257,10 @@ impl MountIdentity {
         fstat(fd).is_ok_and(|stat| self.same_as(mount_identity_of(fd, &stat)))
     }
 
-    /// Whether `other` is the same mount, as far as both tell.
+    /// Whether `other` is the same mount. Where one look gave the mount's
+    /// number and the other did not, that is not told: not the same.
     fn same_as(self, other: Self) -> bool {
-        self.dev == other.dev
-            && match (self.mount, other.mount) {
-                (Some(this), Some(that)) => this == that,
-                _ => true,
-            }
+        self.dev == other.dev && self.mount == other.mount
     }
 }
 
