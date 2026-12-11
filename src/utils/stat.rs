@@ -93,6 +93,42 @@ impl Special {
         }))
     }
 
+    /// What the entry whose `statat` (not following a link) is `stat` is,
+    /// as [`Special::of`] tells it; `read_link` reads a link's bytes. `None`
+    /// for a regular file.
+    ///
+    /// # Errors
+    /// Returns an error if a link's target cannot be read.
+    pub fn of_stat(
+        stat: &rustix::fs::Stat,
+        read_link: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<Option<Self>> {
+        use rustix::fs::{FileType, major, minor};
+        #[allow(clippy::useless_conversion)]
+        let rdev = rustix::fs::Dev::from(stat.st_rdev);
+        Ok(Some(match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => return Ok(None),
+            FileType::Directory => Self::Directory,
+            FileType::Symlink => Self::Symlink(read_link()?),
+            FileType::Fifo => Self::Fifo,
+            FileType::Socket => Self::Socket,
+            FileType::CharacterDevice => Self::CharDevice {
+                major: major(rdev),
+                minor: minor(rdev),
+            },
+            FileType::BlockDevice => Self::BlockDevice {
+                major: major(rdev),
+                minor: minor(rdev),
+            },
+            FileType::Unknown => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an entry of a kind this system does not name",
+                ));
+            }
+        }))
+    }
+
     /// The catalog's word for its kind (`Entries.kind`).
     #[must_use]
     pub const fn kind(&self) -> &'static str {
@@ -161,6 +197,37 @@ impl Observed {
                 ino: metadata.ino(),
                 dev: metadata.dev(),
                 nlink: metadata.nlink(),
+            },
+        }
+    }
+
+    /// What `stat` (of a `statat` or an `fstat`) says, as [`Observed::of`]
+    /// tells it of the same file.
+    #[must_use]
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+        clippy::unnecessary_cast,
+        clippy::useless_conversion
+    )]
+    pub fn of_stat(stat: &rustix::fs::Stat) -> Self {
+        let (mtime, mtime_nsec) = (stat.st_mtime as i64, stat.st_mtime_nsec as i64);
+        Self {
+            attributes: Attributes {
+                mode: (stat.st_mode as u32) & 0o7777,
+                uid: stat.st_uid,
+                gid: stat.st_gid,
+                mtime_sec: mtime,
+                mtime_nsec: u32::try_from(mtime_nsec).unwrap_or_default(),
+            },
+            signature: Signature {
+                size: stat.st_size as u64,
+                mtime_ns: nanos(mtime, mtime_nsec),
+                ctime_ns: nanos(stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+                ino: stat.st_ino as u64,
+                dev: stat.st_dev as u64,
+                nlink: stat.st_nlink as u64,
             },
         }
     }

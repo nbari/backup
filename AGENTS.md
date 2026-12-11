@@ -93,7 +93,13 @@ and no unread root covers it). The walk (`engine::walk`) opens each directory fr
 it is in, never through a link, checks it is the directory its listing named
 (device and file number), reads its files of rules once and matches what is
 below it against what it read; whatever it cannot tell is a
-`Walked::Unread`. Each version records its mount points (`MountPoints`: the
+`Walked::Unread`. A directory is told only once it is opened and checked,
+with the attributes of what was opened; a file or another entry is told with
+the descriptor of the directory it was listed in (`walk::Listed`), and the
+scan looks at it, opens it and checks it from there (`hash_observed_at`,
+`observe_other_at`), never through its path again. A file takes a worker's
+place before its task is spawned, so what waits to be scanned, and the
+directories it holds open, stay as few as the workers. Each version records its mount points (`MountPoints`: the
 root of a mount where the system tells, a directory on another device than
 its parent where it does not, with the device and file number of the root;
 and the mount point each source and configured file is on, `volume_of`).

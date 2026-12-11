@@ -8,7 +8,7 @@ use crate::{
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
-        walk::{Mounts, Walked, unmounted_above, unmounted_at, volume_of, walk},
+        walk::{Listed, Mounts, Walked, unmounted_above, unmounted_at, volume_of, walk},
         wkey,
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
     },
@@ -18,7 +18,7 @@ use crate::{
     },
     utils::{
         format::escaped_path,
-        hash::{BlobDigest, ContentId, Hashed, hash_observed, open_plain},
+        hash::{BlobDigest, ContentId, Hashed, hash_observed, hash_observed_at, open_plain},
         stat::{Observed, Special},
         tag::CatalogKey,
     },
@@ -28,6 +28,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use std::{
     cmp,
     collections::{HashMap, HashSet},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -1560,8 +1561,12 @@ struct ScanSpawner {
 }
 
 impl ScanSpawner {
-    fn spawn(&self, file_path: PathBuf) -> ScanTask {
-        let semaphore = self.semaphore.clone();
+    /// Scan the file at `file_path`, from the directory it was listed in when
+    /// the walk found it. A place among the workers is taken first: what is
+    /// waiting to be scanned, and the directories it holds open, stay as few
+    /// as the workers.
+    async fn spawn(&self, file_path: PathBuf, directory: Option<Arc<OwnedFd>>) -> Result<ScanTask> {
+        let permit = self.semaphore.clone().acquire_owned().await?;
         let log_file = self.skipped_files_log.clone();
         let progress = self.progress.clone();
         let available_workers = self.available_workers.clone();
@@ -1570,10 +1575,10 @@ impl ScanSpawner {
         let lock = self.lock.clone();
         let cache = self.cache.clone();
 
-        tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
             // It appends to the skipped-files log.
             let _lock = lock;
-            let _permit = semaphore.acquire_owned().await?;
+            let _permit = permit;
             if stop.load(Ordering::Relaxed) {
                 return Ok(Err(file_path));
             }
@@ -1581,6 +1586,7 @@ impl ScanSpawner {
             let worker = acquire_worker_id(&available_workers)?;
             let scanned = process_file(
                 file_path.clone(),
+                directory,
                 log_file,
                 progress,
                 worker.id(),
@@ -1589,7 +1595,7 @@ impl ScanSpawner {
             )
             .await?;
             Ok(scanned.ok_or(file_path))
-        })
+        }))
     }
 }
 
@@ -1659,12 +1665,13 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
             continue;
         }
         if let Some(directory) = file.parent().filter(|_| file.is_absolute()) {
-            if let Some((mount, (dev, ino))) = unmounted_above(&mounts, directory) {
-                let reason = unmounted_at(&mount);
+            let gone = unmounted_above(&mounts, directory);
+            if let Some((outermost, ..)) = gone.first() {
+                let reason = unmounted_at(outermost);
                 let message = format!("Configured file {}: {reason}", escaped_path(file));
                 log_skipped_entry(skipped_files_log, &message).await?;
                 queued.unread(file.clone(), false, reason);
-                queued.mounts.push((mount, dev, ino));
+                queued.mounts.extend(gone);
                 continue;
             }
             queued.mounts.extend(volume_of(directory));
@@ -1675,7 +1682,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
             ConfiguredFile::Regular => {
                 if !leave_out_configured(key_caches, file, skipped_files_log, &mut queued).await? {
                     queued.queued_files += 1;
-                    tasks.push(spawner.spawn(file.clone()));
+                    tasks.push(spawner.spawn(file.clone(), None).await?);
                 }
             }
             ConfiguredFile::Deleted => {
@@ -1684,7 +1691,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                 queued.reported_entries += 1;
             }
             ConfiguredFile::Special => {
-                record_other(file, skipped_files_log, &mut queued).await?;
+                record_other(file, None, skipped_files_log, &mut queued).await?;
             }
             ConfiguredFile::Unknown(message) => {
                 log_skipped_entry(skipped_files_log, &message).await?;
@@ -1715,12 +1722,27 @@ async fn walk_source(
     } = *ctx;
     // On a volume that is not mounted: what it had is carried, and the
     // mount point stays on record.
-    if let Some((mount, (dev, ino))) = unmounted_above(mounts, directory) {
-        let reason = unmounted_at(&mount);
+    let gone = unmounted_above(mounts, directory);
+    if let Some((outermost, ..)) = gone.first() {
+        let reason = unmounted_at(outermost);
         let message = format!("Walk error: {}: {reason}", escaped_path(directory));
         log_skipped_entry(skipped_files_log, &message).await?;
         queued.unread(directory.to_path_buf(), true, reason);
-        queued.mounts.push((mount, dev, ino));
+        queued.mounts.extend(gone);
+        return Ok(());
+    }
+    // On a volume let go in this run, and not there: nothing of it is left.
+    let let_go = mounts
+        .accepted
+        .iter()
+        .any(|mount| directory.starts_with(mount));
+    if let_go && tokio::fs::symlink_metadata(directory).await.is_err() {
+        let message = format!(
+            "Gone with the volume it was on, let go: {}",
+            escaped_path(directory)
+        );
+        log_skipped_entry(skipped_files_log, &message).await?;
+        queued.reported_entries += 1;
         return Ok(());
     }
     check_source_directory(directory).await?;
@@ -1730,13 +1752,27 @@ async fn walk_source(
     for walked in walk(directory, ignore_rules, mounts.clone()) {
         match walked {
             Walked::Mount { path, dev, ino } => queued.mounts.push((path, dev, ino)),
-            Walked::Directory(path) | Walked::Other(path) => {
+            Walked::Directory { path, attributes } => {
                 pending_files.remove(path.as_path());
-                if !key_caches.is_publication_directory(&path) {
-                    record_other(&path, skipped_files_log, queued).await?;
+                // The root of the system has no name to record it by.
+                if !key_caches.is_publication_directory(&path) && path.file_name().is_some() {
+                    queued.others.push(ScannedEntry {
+                        path,
+                        special: Special::Directory,
+                        attributes,
+                    });
                 }
             }
-            Walked::File(file_path) => {
+            Walked::Other(Listed { path, directory }) => {
+                pending_files.remove(path.as_path());
+                if !key_caches.is_publication_directory(&path) {
+                    record_other(&path, Some(directory), skipped_files_log, queued).await?;
+                }
+            }
+            Walked::File(Listed {
+                path: file_path,
+                directory,
+            }) => {
                 // Reached by the walk: whatever happens to it is reported here.
                 pending_files.remove(file_path.as_path());
                 let metadata = std::fs::metadata(&file_path);
@@ -1748,7 +1784,7 @@ async fn walk_source(
                     queued.reported_entries += 1;
                 } else if metadata.is_ok() {
                     queued.queued_files += 1;
-                    tasks.push(spawner.spawn(file_path));
+                    tasks.push(spawner.spawn(file_path, Some(directory)).await?);
                 } else {
                     // Listed, and gone by the look at it: not told absent.
                     log_skipped_entry(
@@ -1784,14 +1820,19 @@ async fn walk_source(
 /// filesystem has no name to record.
 async fn record_other(
     path: &Path,
+    directory: Option<Arc<OwnedFd>>,
     skipped_files_log: &Path,
     queued: &mut QueuedScan,
 ) -> Result<()> {
-    if path.file_name().is_none() {
+    let Some(name) = path.file_name().map(std::ffi::OsStr::to_os_string) else {
         return Ok(());
-    }
+    };
     let looked = path.to_path_buf();
-    let found = tokio::task::spawn_blocking(move || observe_other(&looked)).await?;
+    let found = tokio::task::spawn_blocking(move || match &directory {
+        Some(directory) => observe_other_at(directory.as_fd(), &name),
+        None => observe_other(&looked),
+    })
+    .await?;
     match found {
         Ok(Some((special, attributes))) => queued.others.push(ScannedEntry {
             path: path.to_path_buf(),
@@ -1841,6 +1882,39 @@ fn observe_other(path: &Path) -> io::Result<Option<(Special, crate::utils::stat:
         let after = std::fs::symlink_metadata(path)?;
         if identity(&after) == identity(&metadata) {
             return Ok(special.map(|special| (special, Observed::of(&after).attributes)));
+        }
+    }
+    Err(io::Error::other("the link changed each time it was read"))
+}
+
+/// What the entry `name` of the open `directory` is, as [`observe_other`]
+/// tells one at a path: looked at from the directory, never through a link.
+fn observe_other_at(
+    directory: BorrowedFd<'_>,
+    name: &std::ffi::OsStr,
+) -> io::Result<Option<(Special, crate::utils::stat::Attributes)>> {
+    use rustix::fs::{AtFlags, readlinkat, statat};
+    use std::os::unix::ffi::OsStringExt;
+
+    let look = || statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from);
+    let identity = |stat: &rustix::fs::Stat| {
+        let observed = Observed::of_stat(stat).signature;
+        (observed.dev, observed.ino, observed.ctime_ns, observed.size)
+    };
+    let read_link = || {
+        readlinkat(directory, name, Vec::new())
+            .map(|target| PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes())))
+            .map_err(io::Error::from)
+    };
+    for _ in 0..OBSERVATIONS_OF_A_LINK {
+        let stat = look()?;
+        let special = Special::of_stat(&stat, read_link)?;
+        if !matches!(special, Some(Special::Symlink(_))) {
+            return Ok(special.map(|special| (special, Observed::of_stat(&stat).attributes)));
+        }
+        let after = look()?;
+        if identity(&after) == identity(&stat) {
+            return Ok(special.map(|special| (special, Observed::of_stat(&after).attributes)));
         }
     }
     Err(io::Error::other("the link changed each time it was read"))
@@ -2315,6 +2389,7 @@ async fn collect_scan_results(
 /// on record. With no cache (`--rehash`) every file is read.
 async fn process_file(
     file_path: PathBuf,
+    directory: Option<Arc<OwnedFd>>,
     skipped_files_log: PathBuf,
     progress: Option<ProgressCallback>,
     worker_id: usize,
@@ -2328,9 +2403,9 @@ async fn process_file(
         });
     }
 
-    let scanned = match unchanged(cache, file_path.clone()).await {
+    let scanned = match unchanged(cache, file_path.clone(), directory.clone()).await {
         Some(file) => Some(Scanned { file, read: false }),
-        None => read_file(file_path, &skipped_files_log, naming_key).await?,
+        None => read_file(file_path, directory, &skipped_files_log, naming_key).await?,
     };
 
     if let Some(progress) = &progress {
@@ -2343,18 +2418,33 @@ async fn process_file(
 /// The file at `path` as the last scan saw it, with the content on record,
 /// when its signature says that it is the same file (see
 /// [`SqliteCatalog::unchanged_content`]). Anything that cannot be told is
-/// `None`: the file is read.
-async fn unchanged(cache: Option<Arc<StatCacheReader>>, path: PathBuf) -> Option<ScannedFile> {
+/// `None`: the file is read. It is looked at in `opened`, the directory it
+/// was listed in, when there is one.
+async fn unchanged(
+    cache: Option<Arc<StatCacheReader>>,
+    path: PathBuf,
+    opened: Option<Arc<OwnedFd>>,
+) -> Option<ScannedFile> {
+    use rustix::fs::{AtFlags, FileType, statat};
+
     let cache = cache?;
     let found = tokio::task::spawn_blocking(move || -> Result<Option<ScannedFile>> {
         let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(None);
         };
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if !metadata.is_file() {
-            return Ok(None);
-        }
-        let observed = Observed::of(&metadata);
+        let observed = if let Some(opened) = &opened {
+            let stat = statat(opened.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Ok(None);
+            }
+            Observed::of_stat(&stat)
+        } else {
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if !metadata.is_file() {
+                return Ok(None);
+            }
+            Observed::of(&metadata)
+        };
         let Some(hash) = cache
             .directory(directory)?
             .unchanged(name, &observed.signature)
@@ -2464,13 +2554,15 @@ impl StatCacheReader {
 /// file any more, or cannot be read, is logged and left out (`None`).
 async fn read_file(
     file_path: PathBuf,
+    directory: Option<Arc<OwnedFd>>,
     skipped_files_log: &Path,
     naming_key: &NamingKey,
 ) -> Result<Option<Scanned>> {
     // The walk saw a regular file; make sure it still is one just before reading
-    // it, so a path that became a symlink meanwhile is not read through.
-    let hashed = if is_regular_file(&file_path).await {
-        calculate_hash(file_path.clone(), naming_key)
+    // it, so a path that became a symlink meanwhile is not read through (one
+    // opened from its directory is told as it is opened).
+    let hashed = if directory.is_some() || is_regular_file(&file_path).await {
+        calculate_hash(file_path.clone(), directory, naming_key)
             .await
             .map_err(|err| format!("Hash error for {}: {err}", escaped_path(&file_path)))
     } else {
@@ -2506,15 +2598,22 @@ async fn read_file(
     }))
 }
 
-async fn calculate_hash(file_path: PathBuf, naming_key: &NamingKey) -> Result<Hashed> {
+async fn calculate_hash(
+    file_path: PathBuf,
+    directory: Option<Arc<OwnedFd>>,
+    naming_key: &NamingKey,
+) -> Result<Hashed> {
     let file_path_clone = file_path.clone();
     let naming_key = naming_key.clone();
-    tokio::task::spawn_blocking(move || hash_observed(&file_path, &naming_key))
-        .await?
-        .map_err(|err| {
-            let path = escaped_path(&file_path_clone);
-            anyhow!("Hash computation for: {path} failed: {err}")
-        })
+    tokio::task::spawn_blocking(move || match (&directory, file_path.file_name()) {
+        (Some(directory), Some(name)) => hash_observed_at(directory.as_fd(), name, &naming_key),
+        _ => hash_observed(&file_path, &naming_key),
+    })
+    .await?
+    .map_err(|err| {
+        let path = escaped_path(&file_path_clone);
+        anyhow!("Hash computation for: {path} failed: {err}")
+    })
 }
 
 // Check if the log file is empty
@@ -3182,7 +3281,7 @@ mod tests {
     fn relative_walked_files(root: &Path, ignore_rules: IgnoreRules) -> Result<Vec<PathBuf>> {
         let mut files = walk(root, ignore_rules, Mounts::default())
             .filter_map(|walked| match walked {
-                Walked::File(path) => Some(path),
+                Walked::File(file) => Some(file.path),
                 _ => None,
             })
             .map(|path| {
@@ -5715,8 +5814,10 @@ mod tests {
         let mut others = Vec::new();
         for walked in walk(&root, IgnoreRules::backupignore_only(), Mounts::default()) {
             match walked {
-                Walked::File(path) => files.push(path),
-                Walked::Other(path) | Walked::Directory(path) => others.push(path),
+                Walked::File(file) => files.push(file.path),
+                Walked::Other(Listed { path, .. }) | Walked::Directory { path, .. } => {
+                    others.push(path);
+                }
                 Walked::Mount { .. } => {}
                 Walked::Unread { path, reason, .. } => {
                     return Err(anyhow!("{} was not read: {reason}", path.display()));
@@ -6310,6 +6411,33 @@ mod tests {
         expected.sort();
         assert_eq!(unread, expected);
         assert!(catalog.mount_points()?.contains_key(&above));
+
+        // Two volumes, one in the other, both gone: both stay on record.
+        record_mount_point(&backup, fourth.version, &backup.src)?;
+        let fifth = backup.run().await?;
+        let mounts = catalog.mount_points()?;
+        assert!(mounts.contains_key(&above) && mounts.contains_key(&backup.src));
+        assert!(
+            backup
+                .restored_paths(fifth.version)?
+                .contains(&backup.src.join("a.txt"))
+        );
+
+        // Let go, with the source no longer there: what was on it ends, and
+        // the run goes on.
+        fs::remove_dir_all(&backup.src)?;
+        let mut request = backup.request(None)?;
+        request.accept_unmounted = vec![above.clone()];
+        let sixth = run(request).await?;
+        assert!(
+            !backup
+                .restored_paths(sixth.version)?
+                .contains(&backup.src.join("a.txt"))
+        );
+        assert!(
+            fs::read_to_string(&sixth.skipped_files_log)?.contains("Gone with the volume"),
+            "the log says why"
+        );
         Ok(())
     }
 

@@ -10,7 +10,10 @@
 //! [`Walked::Unread`], so that what the version before had there is carried
 //! and never taken for deleted.
 
-use crate::utils::format::escaped_path;
+use crate::utils::{
+    format::escaped_path,
+    stat::{Attributes, Observed},
+};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustix::{
     fd::{AsFd, BorrowedFd, OwnedFd},
@@ -54,16 +57,39 @@ impl IgnoreRules {
     }
 }
 
+/// A regular file the walk found, with the directory it was listed in, as
+/// the walk opened it: whoever reads the file opens it from there, never
+/// through its path again (a directory on the way may be replaced by then).
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub path: PathBuf,
+    pub directory: Arc<OwnedFd>,
+}
+
+/// Two files listed are the same entry when they are at the same path.
+impl PartialEq for Listed {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for Listed {}
+
 /// What a walk finds.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Walked {
     /// A regular file to scan.
-    File(PathBuf),
-    /// A directory, the one walked included (at depth 0).
-    Directory(PathBuf),
+    File(Listed),
+    /// A directory, the one walked included (at depth 0), as the walk
+    /// opened it and checked it was the one listed: told once it is, with
+    /// the attributes of what was opened.
+    Directory {
+        path: PathBuf,
+        attributes: Attributes,
+    },
     /// Anything else: a symlink (never followed), a pipe, a socket or a
-    /// device.
-    Other(PathBuf),
+    /// device, with the directory it was listed in.
+    Other(Listed),
     /// A directory that a volume is mounted on, with the device and the
     /// file number of the root of what is mounted there (it comes after the
     /// directory itself).
@@ -124,15 +150,15 @@ fn unmounted_below(path: &Path) -> String {
     )
 }
 
-/// The mount point held at or above `path` that is gone now, with what was
-/// on record of it: nothing is mounted on it, and it is not the directory
-/// that was there (or it is not there at all).
-pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Option<(PathBuf, (u64, u64))> {
-    mounts
+/// The mount points held at or above `path` that are gone now, with what
+/// was on record of each, the outermost first: nothing is mounted on one,
+/// and it is not the directory that was there (or it is not there at all).
+pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Vec<(PathBuf, u64, u64)> {
+    let mut gone: Vec<(PathBuf, u64, u64)> = mounts
         .before
         .iter()
         .filter(|(mount, _)| path.starts_with(mount) && mounts.held(mount))
-        .find(|(mount, recorded)| {
+        .filter(|(mount, recorded)| {
             let Ok(stat) = statat(CWD, mount.as_path(), AtFlags::SYMLINK_NOFOLLOW) else {
                 return true;
             };
@@ -147,14 +173,20 @@ pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Option<(PathBuf, 
             });
             !mounted && **recorded != (device_of(&stat), file_number_of(&stat))
         })
-        .map(|(mount, recorded)| (mount.clone(), *recorded))
+        .map(|(mount, &(dev, ino))| (mount.clone(), dev, ino))
+        .collect();
+    gone.sort_by_key(|(mount, ..)| mount.components().count());
+    gone
 }
 
-/// The nearest mount point at or above the directory `path`, with the
-/// device and the file number of its root: what a source there is on.
+/// The nearest mount point at or above the directory `path` (or the
+/// nearest directory above it that is there), with the device and the file
+/// number of its root: what a source there is on.
 pub(crate) fn volume_of(path: &Path) -> Option<(PathBuf, u64, u64)> {
     for at in path.ancestors() {
-        let stat = statat(CWD, at, AtFlags::empty()).ok()?;
+        let Ok(stat) = statat(CWD, at, AtFlags::empty()) else {
+            continue;
+        };
         let mounted = mount_root_at(at).unwrap_or_else(|| {
             at.parent().is_none_or(|parent| {
                 statat(CWD, parent, AtFlags::empty())
@@ -222,7 +254,7 @@ pub(crate) struct Walk {
 /// A directory being gone through: the descriptor its entries are opened
 /// from, its rules, and what is left of its listing.
 struct Frame {
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     /// The device it is on.
     dev: u64,
     path: PathBuf,
@@ -328,7 +360,6 @@ impl Walk {
             statat(CWD, parent, AtFlags::empty())
                 .map_or_else(|_| device_of(&stat), |above| device_of(&above))
         });
-        self.out.push_back(Walked::Directory(root.to_path_buf()));
         self.enter(open_checked(CWD, root, &stat), root, above, chain);
     }
 
@@ -356,6 +387,11 @@ impl Walk {
             Ok(opened) => opened,
             Err(reason) => return self.unread(path, true, reason),
         };
+        // What was opened is the directory listed: it is told as it is.
+        self.out.push_back(Walked::Directory {
+            path: path.to_path_buf(),
+            attributes: Observed::of_stat(&stat).attributes,
+        });
         let (dev, ino) = (device_of(&stat), file_number_of(&stat));
         if is_mount_root(&fd, path).unwrap_or(parent != Some(dev)) {
             self.out.push_back(Walked::Mount {
@@ -398,7 +434,7 @@ impl Walk {
             }
         }
         self.stack.push(Frame {
-            fd,
+            fd: Arc::new(fd),
             dev,
             path: path.to_path_buf(),
             rules,
@@ -416,7 +452,7 @@ impl Walk {
         // A directory is looked at whatever the listing says, for what it
         // is opened as is checked against it.
         let stat = if listed == FileType::Directory || listed == FileType::Unknown {
-            match statat(&frame.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            match statat(frame.fd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => Some(stat),
                 Err(err) => {
                     let reason = if err == Errno::NOENT {
@@ -442,14 +478,20 @@ impl Walk {
             return;
         }
         match (kind, stat) {
-            (FileType::RegularFile, _) => self.out.push_back(Walked::File(path)),
+            (FileType::RegularFile, _) => {
+                let directory = frame.fd.clone();
+                self.out.push_back(Walked::File(Listed { path, directory }));
+            }
             (FileType::Directory, Some(stat)) => {
                 let opened = open_checked(frame.fd.as_fd(), Path::new(name), &stat);
                 let (rules, parent) = (frame.rules.clone(), frame.dev);
-                self.out.push_back(Walked::Directory(path.clone()));
                 self.enter(opened, &path, Some(parent), rules);
             }
-            _ => self.out.push_back(Walked::Other(path)),
+            _ => {
+                let directory = frame.fd.clone();
+                self.out
+                    .push_back(Walked::Other(Listed { path, directory }));
+            }
         }
     }
 
@@ -742,7 +784,7 @@ mod tests {
             found(&root, rules)
                 .into_iter()
                 .filter_map(|walked| match walked {
-                    Walked::File(path) => path.strip_prefix(&root).ok().map(Path::to_path_buf),
+                    Walked::File(file) => file.path.strip_prefix(&root).ok().map(Path::to_path_buf),
                     _ => None,
                 })
                 .filter(|path| !path.ends_with(BACKUP_IGNORE_FILE) && !path.ends_with(".gitignore"))
@@ -831,8 +873,54 @@ mod tests {
             .filter(|walked| matches!(walked, Walked::Unread { .. }))
             .collect();
         assert_eq!(unread, Vec::<&Walked>::new());
-        assert!(found.contains(&Walked::File(root.join("dir/kept"))));
-        assert!(!found.contains(&Walked::File(root.join("pipe/kept"))));
+        let files: Vec<&Path> = found
+            .iter()
+            .filter_map(|walked| match walked {
+                Walked::File(file) => Some(file.path.as_path()),
+                _ => None,
+            })
+            .collect();
+        assert!(files.contains(&root.join("dir/kept").as_path()));
+        assert!(!files.contains(&root.join("pipe/kept").as_path()));
+        Ok(())
+    }
+
+    /// A file listed is read from the directory the walk opened, whatever
+    /// takes the directory's path afterwards; what took the file's own name
+    /// in it is not read through.
+    #[test]
+    fn a_file_is_read_from_where_it_was_listed() -> Result<()> {
+        use crate::utils::hash::{blake3_keyed_bytes, hash_observed_at};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?.join("root");
+        let elsewhere = tmp.path().canonicalize()?.join("elsewhere");
+        fs::create_dir_all(root.join("d"))?;
+        fs::create_dir_all(&elsewhere)?;
+        fs::write(root.join("d/f"), b"listed")?;
+        fs::write(root.join("d/g"), b"listed too")?;
+        fs::write(elsewhere.join("f"), b"elsewhere")?;
+        let mut listed: Vec<Listed> = walk(&root, IgnoreRules::none(), Mounts::default())
+            .filter_map(|walked| match walked {
+                Walked::File(file) => Some(file),
+                _ => None,
+            })
+            .collect();
+        listed.sort_by(|a, b| a.path.cmp(&b.path));
+        let [f, g] = listed.as_slice() else {
+            return Err(anyhow::anyhow!("two files listed: {listed:?}"));
+        };
+
+        fs::rename(root.join("d"), tmp.path().join("moved"))?;
+        std::os::unix::fs::symlink(&elsewhere, root.join("d"))?;
+        let key = [3_u8; 32];
+        let read = hash_observed_at(f.directory.as_fd(), OsStr::new("f"), &key)?;
+        assert_eq!(read.id, blake3_keyed_bytes(b"listed", &key));
+        assert!(!read.torn);
+
+        fs::remove_file(tmp.path().join("moved/g"))?;
+        std::os::unix::fs::symlink(elsewhere.join("f"), tmp.path().join("moved/g"))?;
+        assert!(hash_observed_at(g.directory.as_fd(), OsStr::new("g"), &key).is_err());
         Ok(())
     }
 
@@ -848,13 +936,23 @@ mod tests {
         fs::write(outside.join("f"), b"x")?;
         fs::write(root.join("d/g"), b"x")?;
         std::os::unix::fs::symlink(&outside, root.join("link"))?;
+        let shapes: Vec<(&str, PathBuf)> = found(&root, IgnoreRules::none())
+            .into_iter()
+            .map(|walked| match walked {
+                Walked::Directory { path, .. } => ("directory", path),
+                Walked::File(file) => ("file", file.path),
+                Walked::Other(other) => ("other", other.path),
+                Walked::Mount { path, .. } => ("mount", path),
+                Walked::Unread { path, .. } => ("unread", path),
+            })
+            .collect();
         assert_eq!(
-            found(&root, IgnoreRules::none()),
+            shapes,
             vec![
-                Walked::Directory(root.clone()),
-                Walked::Directory(root.join("d")),
-                Walked::File(root.join("d/g")),
-                Walked::Other(root.join("link")),
+                ("directory", root.clone()),
+                ("directory", root.join("d")),
+                ("file", root.join("d/g")),
+                ("other", root.join("link")),
             ]
         );
         Ok(())

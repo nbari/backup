@@ -1,10 +1,11 @@
 use crate::utils::stat::{Observed, Signature};
 use anyhow::{Result, anyhow};
 use std::{
+    ffi::OsStr,
     fmt,
     fs::File,
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::{fd::BorrowedFd, unix::fs::OpenOptionsExt},
     path::Path,
     time::SystemTime,
 };
@@ -102,19 +103,51 @@ pub struct Hashed {
 /// Returns an error if the file cannot be opened or read, or what is there is
 /// not a regular file.
 pub fn hash_observed(file_path: &Path, key: &[u8; 32]) -> Result<Hashed> {
-    let Some(mut file) = open_plain(file_path)? else {
+    let Some(file) = open_plain(file_path)? else {
         return Err(anyhow!("not a regular file any more"));
     };
+    // The descriptor stays the file it opened, whatever happens to the path:
+    // the path is looked up again, without following a link.
+    hash_opened(file, key, || {
+        std::fs::symlink_metadata(file_path)
+            .ok()
+            .map(|now| Observed::of(&now).signature)
+    })
+}
+
+/// Read the regular file `name` of the open `directory`, as
+/// [`hash_observed`] reads a file at a path: opened from the directory, never
+/// through a link, and torn when `name` names another file there by the end
+/// of the read. A directory on the way that is replaced meanwhile changes
+/// nothing of what is read.
+///
+/// # Errors
+/// Returns an error if the file cannot be opened or read, or what is there is
+/// not a regular file.
+pub fn hash_observed_at(directory: BorrowedFd<'_>, name: &OsStr, key: &[u8; 32]) -> Result<Hashed> {
+    let Some(file) = open_plain_at(directory, name)? else {
+        return Err(anyhow!("not a regular file any more"));
+    };
+    hash_opened(file, key, || {
+        rustix::fs::statat(directory, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .ok()
+            .map(|now| Observed::of_stat(&now).signature)
+    })
+}
+
+/// Read the open `file` for its keyed content id; `at_path` tells what the
+/// file's name names by the end of the read.
+fn hash_opened(
+    mut file: File,
+    key: &[u8; 32],
+    at_path: impl FnOnce() -> Option<Signature>,
+) -> Result<Hashed> {
     let clock = SystemTime::now();
     let before = Observed::of(&file.metadata()?);
     let mut hasher = blake3::Hasher::new_keyed(key);
     let read = hash_from(&mut file, &mut hasher)?;
     let after = Observed::of(&file.metadata()?).signature;
-    // The descriptor stays the file it opened, whatever happens to the path:
-    // the path is looked up again, without following a link.
-    let at_path = std::fs::symlink_metadata(file_path)
-        .ok()
-        .map(|now| Observed::of(&now).signature);
+    let at_path = at_path();
     let torn = is_torn(&before.signature, read, &after, at_path.as_ref());
 
     Ok(Hashed {
@@ -238,6 +271,29 @@ fn hash_from(file: &mut File, hasher: &mut blake3::Hasher) -> Result<u64> {
         read = read.saturating_add(length(chunk));
     }
     Ok(read)
+}
+
+/// Open the regular file `name` of the open `directory` to read it, as
+/// [`open_plain`] opens one at a path.
+pub(crate) fn open_plain_at(directory: BorrowedFd<'_>, name: &OsStr) -> io::Result<Option<File>> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match openat(directory, name, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(err) => {
+            return match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
+                    Ok(None)
+                }
+                _ => Err(err.into()),
+            };
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+
+    Ok(Some(file))
 }
 
 /// Open the regular file at `path` to read it: `None` when what is there is
