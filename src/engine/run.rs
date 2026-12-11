@@ -1818,8 +1818,9 @@ async fn walk_source(
             Walked::Mount { path, dev, ino } => queued.mounts.push((path, dev, ino)),
             Walked::Directory { path, attributes } => {
                 pending_files.remove(path.as_path());
-                // The root of the system has no name to record it by.
-                if !key_caches.is_publication_directory(&path) && path.file_name().is_some() {
+                // The source itself too, `/` included: its entry is keyed by
+                // its own path (see `record_scan`).
+                if !key_caches.is_publication_directory(&path) {
                     queued.others.push(ScannedEntry {
                         path,
                         special: Special::Directory,

@@ -52,7 +52,7 @@ use x25519_dalek::PublicKey;
 /// characters of text, format 15 had no attributes of an entry and no
 /// stat cache, format 16 recorded regular files only, and format 17 kept the
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
-pub(crate) const CATALOG_FORMAT: i64 = 22;
+pub(crate) const CATALOG_FORMAT: i64 = 23;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -2121,11 +2121,14 @@ impl SqliteCatalog {
             }
         }
 
+        // The directories the scan was given: each one's own entry is keyed
+        // by its own path (see [`entry_key`]).
+        let roots: HashSet<PathBuf> = configured_directories(&tx)?.into_iter().collect();
         for other in others {
-            upsert_scanned_entry(&tx, version, other)?;
+            upsert_scanned_entry(&tx, version, other, &roots)?;
         }
 
-        close_absent(&tx, version, &carried)?;
+        close_absent(&tx, version, &carried, others)?;
         record_mounts(&tx, version, mounts, let_go, &carried)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
@@ -2838,6 +2841,8 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         -- (permission bits, owner, mtime in nanoseconds). torn: a file that
         -- changed while it was read. link_group: the names of one file
         -- (hard links) in the version, which a restore makes one file again.
+        -- A source root is keyed by its own path and the empty name: `/`,
+        -- which has no directory nor name, has a key too.
         CREATE TABLE Entries (
             entry_id INTEGER PRIMARY KEY,
             path_id INTEGER NOT NULL,
@@ -2868,6 +2873,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             CHECK ((rdev_major IS NULL) = (rdev_minor IS NULL)),
             CHECK (torn = 0 OR kind = 'file'),
             CHECK (link_group IS NULL OR kind = 'file'),
+            CHECK (name <> x'' OR kind = 'dir'),
 
             UNIQUE(path_id, name, first_version)
         ) STRICT;
@@ -3194,9 +3200,25 @@ fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes))
 }
 
-/// The full path of a file from its stored directory and name.
+/// The full path of an entry from its stored directory and name: the
+/// directory itself for the empty name, the entry of a source root.
 fn joined_path(directory: Vec<u8>, name: Vec<u8>) -> PathBuf {
+    if name.is_empty() {
+        return path_from_bytes(directory);
+    }
     path_from_bytes(directory).join(OsString::from_vec(name))
+}
+
+/// The key of the entry at `path` in `Entries`: the directory it is in and
+/// its name; for a source root (one of `roots`), its own path and the empty
+/// name, so that `/`, which has no directory nor name, has one, and a
+/// source's own entry is apart from those of the directory it is in.
+/// `None` for any other path without a name.
+fn entry_key<'a>(path: &'a Path, roots: &HashSet<PathBuf>) -> Option<(&'a [u8], &'a [u8])> {
+    if roots.contains(path) {
+        return Some((path_bytes(path), b""));
+    }
+    Some((path_bytes(path.parent()?), path.file_name()?.as_bytes()))
 }
 
 fn configured_directories(conn: &Connection) -> Result<Vec<PathBuf>> {
@@ -4268,13 +4290,18 @@ fn upsert_scanned_file(
 /// Record an entry that is not a regular file in `version`: the one that is
 /// active goes on while it is of the same kind, with the same link bytes or
 /// device numbers and the same attributes; otherwise it ends (with the cache
-/// of the file it may have been) and a new one starts.
-fn upsert_scanned_entry(conn: &Connection, version: i64, scanned: &ScannedEntry) -> Result<()> {
-    let (Some(parent), Some(name)) = (scanned.path.parent(), scanned.path.file_name()) else {
+/// of the file it may have been) and a new one starts. A source root, one of
+/// `roots`, is keyed by its own path (see [`entry_key`]).
+fn upsert_scanned_entry(
+    conn: &Connection,
+    version: i64,
+    scanned: &ScannedEntry,
+    roots: &HashSet<PathBuf>,
+) -> Result<()> {
+    let Some((directory, name)) = entry_key(&scanned.path, roots) else {
         return Err(anyhow!("{} names no entry", escaped_path(&scanned.path)));
     };
-    let name = name.as_bytes();
-    let path_id = get_or_insert_path(conn, path_bytes(parent))?;
+    let path_id = get_or_insert_path(conn, directory)?;
     conn.prepare_cached("INSERT OR IGNORE INTO seen_files (path_id, name) VALUES (?1, ?2)")?
         .execute(params![path_id, name])?;
 
@@ -4636,7 +4663,12 @@ fn carried_names(
 /// End the entries of the version before `version` that the scan of
 /// `version` did not see and does not carry: they were confirmed absent.
 /// Each takes its cache row with it.
-fn close_absent(conn: &Connection, version: i64, carried: &Carried) -> Result<()> {
+fn close_absent(
+    conn: &Connection,
+    version: i64,
+    carried: &Carried,
+    others: &[ScannedEntry],
+) -> Result<()> {
     let candidates: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
         .prepare_cached(
             "SELECT Entries.entry_id, Paths.path, Entries.name
@@ -4653,10 +4685,18 @@ fn close_absent(conn: &Connection, version: i64, carried: &Carried) -> Result<()
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    // What the scan saw under another key: a directory that became a source,
+    // or stopped being one, is not also carried under the key it had.
+    let seen: HashSet<&Path> = if carried.is_empty() {
+        HashSet::new()
+    } else {
+        others.iter().map(|other| other.path.as_path()).collect()
+    };
     for (entry_id, parent, name) in candidates {
         if !carried.is_empty() {
-            let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
-            if carried.carries(&path) {
+            // A source root's own entry is at its directory's path.
+            let path = joined_path(parent, name);
+            if carried.carries(&path) && !seen.contains(path.as_path()) {
                 continue;
             }
         }
@@ -7118,6 +7158,225 @@ mod tests {
         assert!(carried.carries(Path::new("/other/file")));
         assert!(!carried.carries(Path::new("/other/file2")));
         assert!(!carried.carries(Path::new("/elsewhere")));
+    }
+
+    /// A source root is keyed by its own path and the empty name, `/`
+    /// included; anything else by the directory it is in and its name.
+    #[test]
+    fn a_source_root_is_keyed_by_its_own_path() {
+        let roots: HashSet<PathBuf> = [raw(b"/"), raw(b"/a/x"), raw(b"/a/y")]
+            .into_iter()
+            .collect();
+        for (path, directory, name) in [
+            ("/", "/", ""),
+            ("/a/x", "/a/x", ""),
+            ("/a/y", "/a/y", ""),
+            ("/a/x/f", "/a/x", "f"),
+            ("/a", "/", "a"),
+        ] {
+            assert_eq!(
+                entry_key(Path::new(path), &roots),
+                Some((directory.as_bytes(), name.as_bytes())),
+                "{path}"
+            );
+        }
+        // Not a source: `/` has nothing to be keyed by.
+        assert_eq!(entry_key(Path::new("/"), &HashSet::new()), None);
+    }
+
+    /// A directory as a scan finds it, with `mode` and a fixed time.
+    fn directory(path: &[u8], mode: u32) -> ScannedEntry {
+        ScannedEntry {
+            path: raw(path),
+            special: Special::Directory,
+            attributes: Attributes {
+                mode,
+                uid: 1,
+                gid: 2,
+                mtime_sec: 1_700_000_000,
+                mtime_nsec: 5,
+            },
+        }
+    }
+
+    /// A directory entry on record: the stored directory, the name, the mode,
+    /// and whether no version has ended it.
+    type DirectoryRow = (Vec<u8>, Vec<u8>, u32, bool);
+
+    /// The directory entries on record, active or not.
+    fn directory_rows(catalog: &SqliteCatalog) -> Result<Vec<DirectoryRow>> {
+        let conn = catalog.pool.get()?;
+        let rows = conn
+            .prepare(
+                "SELECT Paths.path, Entries.name, Entries.mode, Entries.last_version IS NULL
+                 FROM Entries JOIN Paths ON Paths.path_id = Entries.path_id
+                 WHERE Entries.kind = 'dir'
+                 ORDER BY Paths.path, Entries.name, Entries.first_version",
+            )?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Record a scan of `others` and `files` as a new version, with what it
+    /// could not read.
+    fn scan_entries(
+        catalog: &SqliteCatalog,
+        others: &[ScannedEntry],
+        files: &[(&[u8], &str)],
+        unread: &[UnreadRoot],
+    ) -> Result<i64> {
+        let version = catalog.create_version()?;
+        let scanned: Vec<ScannedFile> = files
+            .iter()
+            .map(|(path, label)| ScannedFile::of(raw(path), id(label)))
+            .collect();
+        catalog.record_scan(
+            &ScanRecord {
+                public_key: public_key(),
+                version,
+                scanned_files: &scanned,
+                others,
+                unread,
+                mounts: &[],
+                let_go: &[],
+                read_again: &[],
+                admitted: None,
+            },
+            None,
+        )?;
+        Ok(version)
+    }
+
+    /// The directories of `version` with their modes, by path.
+    fn directories_of(catalog: &SqliteCatalog, version: i64) -> Result<Vec<(PathBuf, u32)>> {
+        Ok(catalog
+            .other_entries(version)?
+            .into_iter()
+            .map(|entry| (entry.path, entry.attributes.mode))
+            .collect())
+    }
+
+    /// Two sources in one directory have an entry each, keyed by its own path
+    /// and the empty name, with its attributes: each goes on or ends on its
+    /// own, one that was not read is carried, one no longer a source ends,
+    /// and a listing by path has them at their paths.
+    #[test]
+    fn sibling_sources_have_entries_of_their_own() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        catalog.set_directories(&[raw(b"/a/x"), raw(b"/a/y")])?;
+        let v1 = scan_entries(
+            &catalog,
+            &[directory(b"/a/x", 0o750), directory(b"/a/y", 0o700)],
+            &[(b"/a/x/f", "h1")],
+            &[],
+        )?;
+        assert_eq!(
+            directory_rows(&catalog)?,
+            vec![
+                (b"/a/x".to_vec(), Vec::new(), 0o750, true),
+                (b"/a/y".to_vec(), Vec::new(), 0o700, true),
+            ]
+        );
+        let recorded = catalog.other_entries(v1)?;
+        assert_eq!(
+            recorded,
+            vec![directory(b"/a/x", 0o750), directory(b"/a/y", 0o700)]
+        );
+        let listed: Vec<PathBuf> = catalog
+            .view_entries(v1, Some(Path::new("/a/x")))?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(listed, vec![raw(b"/a/x/f")]);
+
+        // Nothing changed: no entry starts.
+        let rows = catalog.count_rows("Entries")?;
+        scan_entries(
+            &catalog,
+            &[directory(b"/a/x", 0o750), directory(b"/a/y", 0o700)],
+            &[(b"/a/x/f", "h1")],
+            &[],
+        )?;
+        assert_eq!(catalog.count_rows("Entries")?, rows);
+
+        // One changes its mode, the other is not read: the one starts an
+        // entry, the other is carried with what is below it.
+        let unread = [UnreadRoot {
+            path: raw(b"/a/y"),
+            subtree: true,
+            reason: "not read".to_string(),
+        }];
+        let v3 = scan_entries(
+            &catalog,
+            &[directory(b"/a/x", 0o755)],
+            &[(b"/a/x/f", "h1")],
+            &unread,
+        )?;
+        assert_eq!(
+            directories_of(&catalog, v3)?,
+            vec![(raw(b"/a/x"), 0o755), (raw(b"/a/y"), 0o700)]
+        );
+        assert_eq!(
+            directories_of(&catalog, v1)?,
+            vec![(raw(b"/a/x"), 0o750), (raw(b"/a/y"), 0o700)]
+        );
+
+        // No longer a source, and not seen: its entry ends.
+        catalog.set_directories(&[raw(b"/a/x")])?;
+        let v4 = scan_entries(
+            &catalog,
+            &[directory(b"/a/x", 0o755)],
+            &[(b"/a/x/f", "h1")],
+            &[],
+        )?;
+        assert_eq!(directories_of(&catalog, v4)?, vec![(raw(b"/a/x"), 0o755)]);
+        assert_eq!(
+            directory_rows(&catalog)?,
+            vec![
+                (b"/a/x".to_vec(), Vec::new(), 0o750, false),
+                (b"/a/x".to_vec(), Vec::new(), 0o755, true),
+                (b"/a/y".to_vec(), Vec::new(), 0o700, false),
+            ]
+        );
+        Ok(())
+    }
+
+    /// `/` as a source is recorded under its own path and the empty name, and
+    /// a scan that could not read it carries it with everything below it.
+    #[test]
+    fn the_root_of_the_system_as_a_source_has_an_entry() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        catalog.set_directories(&[raw(b"/")])?;
+        let v1 = scan_entries(
+            &catalog,
+            &[directory(b"/", 0o755), directory(b"/etc", 0o750)],
+            &[(b"/etc/f", "h1")],
+            &[],
+        )?;
+        assert_eq!(
+            directory_rows(&catalog)?,
+            vec![
+                (b"/".to_vec(), Vec::new(), 0o755, true),
+                (b"/".to_vec(), b"etc".to_vec(), 0o750, true),
+            ]
+        );
+        let everything = [UnreadRoot {
+            path: raw(b"/"),
+            subtree: true,
+            reason: "not read".to_string(),
+        }];
+        let v2 = scan_entries(&catalog, &[], &[], &everything)?;
+        for version in [v1, v2] {
+            assert_eq!(
+                directories_of(&catalog, version)?,
+                vec![(raw(b"/"), 0o755), (raw(b"/etc"), 0o750)]
+            );
+            assert_eq!(restored(&catalog, version)?, expected(&[(b"/etc/f", "h1")]));
+        }
+        Ok(())
     }
 
     /// A file left out of a version is read by the next scan whatever it

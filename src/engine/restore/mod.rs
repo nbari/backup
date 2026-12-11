@@ -49,7 +49,7 @@ use bip39::Mnemonic;
 use futures::stream::{FuturesUnordered, StreamExt};
 use output::{
     Found, Given, Inode, Linked, OpenFile, Origin, Output, OutputOptions, Settled, Stage, Staged,
-    Taken, Written, names_of,
+    Taken, Written, directory_names_of, names_of,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -597,7 +597,16 @@ async fn make_directories<'a>(
             unprepared.insert(directory.path.clone(), reason);
             continue;
         }
-        let made = match place_of(context, &directory.path) {
+        // A source of `/` is the directory restored into: one that was there
+        // is the restorer's choice, left as it is, neither checked nor given
+        // the attributes on record.
+        if directory.path == Path::new("/") && !context.output.made_root() {
+            report.others_made += 1;
+            continue;
+        }
+        let made = match directory_names_of(&directory.path)
+            .and_then(|names| checked_place(context, names))
+        {
             Ok(names) => {
                 let (output, attributes) = (context.output.clone(), directory.attributes);
                 let at = names.clone();
@@ -1243,7 +1252,12 @@ async fn discarded(staged: Staged, reason: String) -> String {
 /// The names that lead to the file that was at `path` from the directory
 /// that is restored into, when its place is not one of the backup's.
 fn place_of(context: &Context<'_>, path: &Path) -> Result<Vec<OsString>> {
-    let names = names_of(path)?;
+    checked_place(context, names_of(path)?)
+}
+
+/// `names`, when the place they lead to from the directory that is restored
+/// into is not one of the backup's.
+fn checked_place(context: &Context<'_>, names: Vec<OsString>) -> Result<Vec<OsString>> {
     let place = names
         .iter()
         .fold(context.root.to_path_buf(), |place, name| place.join(name));
@@ -1809,6 +1823,34 @@ mod tests {
             },
             rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
         )?;
+        Ok(())
+    }
+
+    /// A file selected alone, deep below the source, comes with the source
+    /// directory itself: made with its mode and its modification time, after
+    /// what is in it.
+    #[tokio::test]
+    async fn a_file_alone_comes_with_the_source_and_its_attributes() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("sub/notes.txt", b"mine")?;
+        fs::set_permissions(&fx.src, fs::Permissions::from_mode(0o750))?;
+        fx.run().await?;
+        let target = fx.src.join("sub/notes.txt");
+
+        let out = fx.out("out");
+        let report = fx
+            .restore(&out, Some(target.as_os_str()), None, false)
+            .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.restored, 1);
+        let attributes = |path: &Path| -> Result<(u32, std::time::SystemTime)> {
+            let metadata = fs::symlink_metadata(path)?;
+            Ok((metadata.permissions().mode() & 0o7777, metadata.modified()?))
+        };
+        let root = fx.restored(&out, "");
+        assert_eq!(attributes(&root)?, attributes(&fx.src)?);
+        assert_eq!(attributes(&root)?.0, 0o750);
+        assert_eq!(fs::read(fx.restored(&out, "sub/notes.txt"))?, b"mine");
         Ok(())
     }
 
@@ -2583,6 +2625,65 @@ mod tests {
         assert!(other.is_some() && other != group, "{other:?}");
         assert_eq!(row("b")?.1, other);
         assert_eq!(row("c")?.1, group);
+        Ok(())
+    }
+
+    /// A source of `/` is the directory restored into: one this restore
+    /// makes takes the attributes of `/`; one that was there is left as it
+    /// is, neither checked nor changed, with `--overwrite` too, and nothing
+    /// is refused for it.
+    #[tokio::test]
+    async fn a_source_of_the_root_is_the_directory_restored_into() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = backed_up(&[("f", b"content")], 1).await?;
+        let version = fx
+            .catalog()?
+            .latest_version()?
+            .ok_or_else(|| anyhow!("no version"))?;
+        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        conn.execute("INSERT OR IGNORE INTO Paths (path) VALUES (x'2f')", [])?;
+        conn.execute(
+            "INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                  mtime_sec, mtime_nsec, torn)
+             SELECT path_id, x'', 'dir', ?1, ?2, ?3, ?4, 1700000000, 0, 0
+             FROM Paths WHERE path = x'2f'",
+            rusqlite::params![
+                version,
+                0o751,
+                rustix::process::getuid().as_raw(),
+                rustix::process::getgid().as_raw()
+            ],
+        )?;
+        drop(conn);
+        let mode =
+            |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o7777) };
+
+        let fresh = fx.out("fresh");
+        let report = fx.restore_all(&fresh).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(mode(&fresh)?, 0o751);
+
+        for (name, before, overwrite) in [("open", 0o775, false), ("shared", 0o1777, true)] {
+            let there = fx.out(name);
+            fs::create_dir(&there)?;
+            fs::set_permissions(&there, fs::Permissions::from_mode(before))?;
+            let report = fx.restore(&there, None, None, overwrite).await?;
+            assert!(report.is_complete(), "{name}: {report:?}");
+            assert_eq!(mode(&there)?, before, "{name}");
+            assert_eq!(fs::read(fx.restored(&there, "f"))?, b"content");
+        }
+
+        // One file alone, below `/` too.
+        let alone = fx.out("alone");
+        fs::create_dir(&alone)?;
+        fs::set_permissions(&alone, fs::Permissions::from_mode(0o775))?;
+        let target = fx.src.join("f");
+        let report = fx
+            .restore(&alone, Some(target.as_os_str()), None, false)
+            .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(mode(&alone)?, 0o775);
         Ok(())
     }
 

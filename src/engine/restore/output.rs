@@ -156,6 +156,8 @@ pub(super) struct Output {
     nonce: u128,
     /// Makes the names of the temporary files differ.
     sequence: AtomicU64,
+    /// Whether the directory restored into was made by this restore.
+    root_made: bool,
     files: Mutex<Files>,
     /// The owner each volume gives what this restore makes on it, by device,
     /// where it is not the restorer (NFS that squashes owners, a volume
@@ -406,8 +408,14 @@ impl Output {
             }
         }
 
-        let root = open_root(root, &identities, &kept_free, wider_modes)
+        let (root, root_made) = open_root(root, &identities, &kept_free, wider_modes)
             .map_err(|err| anyhow!("Cannot restore into {}: {err}", escaped_path(root)))?;
+        // Made here, it takes the attributes of a source of `/`; one that was
+        // there is the restorer's, and keeps its own.
+        let mut files = Files::default();
+        if root_made {
+            files.made.insert(inode_of(&fstat(&root)?));
+        }
         let mut nonce = [0; 16];
         rand::rng().fill_bytes(&mut nonce);
 
@@ -419,7 +427,8 @@ impl Output {
             kept_free,
             nonce: u128::from_le_bytes(nonce),
             sequence: AtomicU64::new(0),
-            files: Mutex::new(Files::default()),
+            root_made,
+            files: Mutex::new(files),
             volume_owners: Mutex::new(HashMap::new()),
             stagings: Mutex::new(HashMap::new()),
             left_behind: Mutex::new(Vec::new()),
@@ -487,6 +496,12 @@ impl Output {
             file,
             settled: false,
         }))
+    }
+
+    /// Whether the directory restored into was made by this restore: only
+    /// then does it take the attributes of a source of `/`.
+    pub(super) fn made_root(&self) -> bool {
+        self.root_made
     }
 
     /// Give the file `origin` the name `names` as well (a hard link), the way
@@ -1985,7 +2000,7 @@ fn open_root(
     kept_out: &HashSet<Inode>,
     kept_free: &[(Inode, OsString)],
     wider_modes: bool,
-) -> Result<OwnedFd> {
+) -> Result<(OwnedFd, bool)> {
     let path = std::path::absolute(root)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
 
@@ -2010,6 +2025,8 @@ fn open_root(
     if is_inside(&directory, kept_out)? {
         return Err(anyhow!("it {BELONGS_TO_THE_BACKUP}"));
     }
+    // Whether the root itself was made here: the last one made.
+    let mut root_made = false;
     for name in missing.iter().rev() {
         directory = may_have_name(kept_free, &directory, name)
             .and_then(|()| open_directory(&directory, name))
@@ -2024,12 +2041,13 @@ fn open_root(
                         },
                     );
                 }
+                root_made = made;
                 Ok(made_directory)
             })
             .map_err(|err| anyhow!("{}: {err}", escaped_path(Path::new(name))))?;
     }
 
-    Ok(directory)
+    Ok((directory, root_made))
 }
 
 /// Whether `directory` is one of `kept_out`, or is below one.
@@ -2369,6 +2387,19 @@ pub(super) fn names_of(path: &Path) -> Result<Vec<OsString>> {
     Ok(names)
 }
 
+/// The names that lead to a directory from the root of a restore: those of
+/// [`names_of`], and none for `/` (a source of the whole system), whose place
+/// is the directory restored into.
+///
+/// # Errors
+/// As [`names_of`], for any other path.
+pub(super) fn directory_names_of(path: &Path) -> Result<Vec<OsString>> {
+    if path.as_os_str().as_bytes() == b"/" {
+        return Ok(Vec::new());
+    }
+    names_of(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2527,6 +2558,18 @@ mod tests {
         }
         let nul = OsString::from_vec(b"/a/b\0c".to_vec());
         assert!(names_of(Path::new(&nul)).is_err());
+    }
+
+    /// `/`, a source of the whole system, is the directory restored into;
+    /// any other directory has the names of its path.
+    #[test]
+    fn the_root_of_the_system_is_the_directory_restored_into() -> Result<()> {
+        assert_eq!(directory_names_of(Path::new("/"))?, Vec::<OsString>::new());
+        assert_eq!(directory_names_of(Path::new("/a/b"))?, names(&["a", "b"]));
+        for path in ["", "//", "relative", "/a/.."] {
+            assert!(directory_names_of(Path::new(path)).is_err(), "{path:?}");
+        }
+        Ok(())
     }
 
     /// A file is written with its directories, for its owner alone, and no

@@ -112,7 +112,9 @@ way to it trusted when it is missing or no directory: an unread root (and
 still a mount point) until `run --accept-unmounted` lets go what is at or
 below the path. Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own
-kind (`Entries.kind`, `utils::stat::Special`), with no content; a query that
+kind (`Entries.kind`, `utils::stat::Special`), with no content (a source
+root's own entry is keyed by its own path and the empty name, `entry_key`
+in `src/db/sqlite.rs`, so `/` can be a source); a query that
 goes by content (holding, verify, restore of files) takes `kind = 'file'`
 entries only, by their `file_id`. A restore makes directories, links and
 pipes, and gives every entry its mode and mtime (its owner when root
