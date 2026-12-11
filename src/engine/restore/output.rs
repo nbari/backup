@@ -983,7 +983,13 @@ impl Output {
                 Ok(made)
             }
             (Err(err), Ok(())) => Err(err),
-            (Err(err), Err(left)) => Err(anyhow!("{err} (and {left})")),
+            (Err(err), Err(left)) => {
+                self.left_behind
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((parents.iter().collect(), format!("{left:#}")));
+                Err(err)
+            }
         }
     }
 
