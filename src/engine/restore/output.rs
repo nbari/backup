@@ -1144,13 +1144,18 @@ impl Output {
             let made_alone = if alone(&stat) {
                 Ok(())
             } else {
-                match rustix::fs::fchmod(&fd, DIRECTORY_MODE).and_then(|()| fstat(&fd)) {
-                    Ok(stat) if alone(&stat) => Ok(()),
-                    Ok(stat) => Err((
-                        true,
-                        format!(" (it keeps mode {:04o})", permissions_of(&stat)),
-                    )),
+                // Only the change itself may be refused; its mode is then
+                // read, or nothing is taken.
+                match rustix::fs::fchmod(&fd, DIRECTORY_MODE) {
                     Err(err) => Err((is_owner_not_given(err), format!(": {err}"))),
+                    Ok(()) => match fstat(&fd) {
+                        Ok(stat) if alone(&stat) => Ok(()),
+                        Ok(stat) => Err((
+                            true,
+                            format!(" (it keeps mode {:04o})", permissions_of(&stat)),
+                        )),
+                        Err(err) => Err((false, format!(": its mode cannot be read: {err}"))),
+                    },
                 }
             };
             if let Err((wide, why)) = made_alone
