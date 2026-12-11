@@ -123,7 +123,11 @@ version (`Entries.link_group`, numbered in `LinkGroups` and never numbered
 again, kept from the version before while the set is as it was;
 `link_groups` in `src/db/sqlite.rs`); a carried name of a set is a name of
 the file its cache row last saw, so it keeps a set of one name read, and
-keeps another file from taking the set's number. A restore goes through
+keeps another file from taking the set's number. Within a run, a name of
+a file of more than one name is given the content of another name without
+a read (`LinkedReads` in `src/engine/run.rs`, not with `--rehash`) only
+when both looks were not racy, the read was not torn, and the two agree
+(signature and attributes). A restore goes through
 the names of a content one set at a time, and gives a name the file of the
 first name of its set it put in place on that volume (`Output::link`: the
 file held open, linked in the staging, checked to be that file, put in

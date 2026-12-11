@@ -2564,9 +2564,16 @@ async fn process_file(
         });
     }
 
-    let scanned = match unchanged(cache, file_path.clone(), directory.clone()).await {
-        Some(file) => Some(Scanned { file, read: false }),
-        None => read_file(file_path.clone(), directory, &skipped_files_log, naming_key).await?,
+    let scanned = if let Some(file) =
+        unchanged(cache.clone(), file_path.clone(), directory.clone()).await
+    {
+        Some(Scanned { file, read: false })
+    } else {
+        let read = read_file(file_path.clone(), directory, &skipped_files_log, naming_key).await?;
+        if let (Some(cache), Some(read)) = (&cache, &read) {
+            cache.remember(&read.file);
+        }
+        read
     };
     // What was opened is a key cache, by whatever name it was reached: it is
     // not taken.
@@ -2607,6 +2614,8 @@ async fn unchanged(
         let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(None);
         };
+        // Before the look: a file changed since may not show it yet.
+        let clock = std::time::SystemTime::now();
         let observed = if let Some(opened) = &opened {
             let stat = statat(opened.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)?;
             if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
@@ -2620,19 +2629,27 @@ async fn unchanged(
             }
             Observed::of(&metadata)
         };
-        let Some(hash) = cache
+        let hash = match cache
             .directory(directory)?
             .unchanged(name, &observed.signature)
-        else {
-            return Ok(None);
+        {
+            Some(hash) => hash,
+            // Another name of a file this scan has seen, as it is now.
+            None if !observed.is_racy(clock) => match cache.linked_content(&observed) {
+                Some(hash) => hash,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
         };
-        Ok(Some(ScannedFile {
+        let file = ScannedFile {
             path,
             hash,
             observed,
             racy: false,
             torn: false,
-        }))
+        };
+        cache.remember(&file);
+        Ok(Some(file))
     })
     .await;
 
@@ -2657,6 +2674,50 @@ const CACHED_DIRECTORIES: usize = 256;
 struct StatCacheReader {
     catalog: SqliteCatalog,
     directories: Mutex<CachedDirectories>,
+    /// The content of the files of more than one name this scan has seen,
+    /// to give their other names without a read.
+    linked: Mutex<LinkedReads>,
+}
+
+/// How many files of more than one name a scan keeps the content of at
+/// most: each is let go once all its names were seen, and a tree whose
+/// other names are elsewhere fills it; past it, a name is read.
+const LINKED_READS: usize = 65_536;
+
+/// The files of more than one name a scan read, or found unchanged, with
+/// what they were seen as and how many of their names were seen.
+#[derive(Default)]
+struct LinkedReads(HashMap<(u64, u64), (Observed, ContentId, u64)>);
+
+impl LinkedReads {
+    /// Keep the content of `file`, when it has more than one name and it was
+    /// seen as it is, not changing and not changed while it was read.
+    fn remember(&mut self, file: &ScannedFile) {
+        let signature = file.observed.signature;
+        if signature.nlink > 1 && !file.racy && !file.torn && self.0.len() < LINKED_READS {
+            self.0
+                .entry((signature.dev, signature.ino))
+                .or_insert((file.observed, file.hash, 1));
+        }
+    }
+
+    /// The content of the file seen as `observed`, which is not changing,
+    /// under another name: when a name of it was seen as it is now, to the
+    /// nanosecond and with the same attributes.
+    fn content_of(&mut self, observed: &Observed) -> Option<ContentId> {
+        let signature = observed.signature;
+        let key = (signature.dev, signature.ino);
+        let (seen, hash, names) = self.0.get_mut(&key)?;
+        if !signature.matches(&seen.signature) || seen.attributes != observed.attributes {
+            return None;
+        }
+        let hash = *hash;
+        *names += 1;
+        if *names >= signature.nlink.max(seen.signature.nlink) {
+            self.0.remove(&key);
+        }
+        Some(hash)
+    }
 }
 
 /// What the cache has of one directory, once a worker has read it (`None`:
@@ -2675,7 +2736,26 @@ impl StatCacheReader {
         Self {
             catalog,
             directories: Mutex::new(CachedDirectories::default()),
+            linked: Mutex::new(LinkedReads::default()),
         }
+    }
+
+    /// Keep the content of `file` for its other names (see
+    /// [`LinkedReads::remember`]).
+    fn remember(&self, file: &ScannedFile) {
+        self.linked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remember(file);
+    }
+
+    /// The content of the file seen as `observed` under another name (see
+    /// [`LinkedReads::content_of`]).
+    fn linked_content(&self, observed: &Observed) -> Option<ContentId> {
+        self.linked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .content_of(observed)
     }
 
     /// What the cache has of the files of `directory`.
@@ -2909,6 +2989,87 @@ mod tests {
     fn public_key() -> PublicKey {
         let private_key = StaticSecret::from([7_u8; 32]);
         PublicKey::from(&private_key)
+    }
+
+    /// Another name of a file is given the content of a look at the file
+    /// only when that look and the file as it is now agree, neither changing
+    /// and the read not torn; once all its names were seen it is let go.
+    #[test]
+    fn another_name_takes_a_content_seen_as_the_file_is() {
+        use crate::utils::stat::{Attributes, Signature};
+
+        let observed = |nlink, mtime_ns| Observed {
+            attributes: Attributes {
+                mode: 0o644,
+                ..Attributes::default()
+            },
+            signature: Signature {
+                size: 5,
+                mtime_ns,
+                ctime_ns: 7,
+                ino: 11,
+                dev: 13,
+                nlink,
+            },
+        };
+        let file = |observed, racy, torn| ScannedFile {
+            path: PathBuf::from("/s/a"),
+            hash: ContentId::from_bytes([1; 32]),
+            observed,
+            racy,
+            torn,
+        };
+        let id = Some(ContentId::from_bytes([1; 32]));
+
+        let mut reads = LinkedReads::default();
+        // One name, changing, or torn: nothing kept.
+        reads.remember(&file(observed(1, 3), false, false));
+        reads.remember(&file(observed(2, 3), true, false));
+        reads.remember(&file(observed(2, 3), false, true));
+        assert_eq!(reads.content_of(&observed(2, 3)), None);
+
+        // Three names: the two others get it, then it is let go.
+        reads.remember(&file(observed(3, 3), false, false));
+        assert_eq!(reads.content_of(&observed(3, 4)), None);
+        let mut other = observed(3, 3);
+        other.attributes.mode = 0o600;
+        assert_eq!(reads.content_of(&other), None);
+        assert_eq!(reads.content_of(&observed(3, 3)), id);
+        assert_eq!(reads.content_of(&observed(3, 3)), id);
+        assert_eq!(reads.content_of(&observed(3, 3)), None);
+    }
+
+    /// Every name of a file a run reads is recorded with the file's content,
+    /// one set, whether it was read or given the content of another name.
+    #[tokio::test]
+    async fn the_names_of_a_file_read_once_have_its_content() -> Result<()> {
+        let backup = FileBackup::new()?;
+        fs::write(backup.src.join("a"), b"linked")?;
+        for index in 0..20 {
+            let directory = backup.src.join(format!("d{index}"));
+            fs::create_dir(&directory)?;
+            fs::hard_link(backup.src.join("a"), directory.join("b"))?;
+        }
+        std::thread::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50));
+        let result = backup.run().await?;
+        // With the fixture's two files.
+        assert_eq!(result.scanned_files, 23);
+        assert!(result.read_files >= 3, "{}", result.read_files);
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        let entries: Vec<RestoreEntry> = catalog
+            .restore_entries(result.version)?
+            .into_iter()
+            .filter(|entry| entry.path.starts_with(&backup.src) && !entry.path.ends_with("a.txt"))
+            .collect();
+        assert_eq!(entries.len(), 21);
+        let first = entries.first().ok_or_else(|| anyhow!("no entry"))?;
+        assert!(first.link_group.is_some());
+        assert!(
+            entries
+                .iter()
+                .all(|entry| (entry.hash, entry.link_group) == (first.hash, first.link_group))
+        );
+        Ok(())
     }
 
     #[test]
