@@ -93,11 +93,15 @@ and no unread root covers it). The walk (`engine::walk`) opens each directory fr
 it is in, never through a link, checks it is the directory its listing named
 (device and file number), reads its files of rules once and matches what is
 below it against what it read; whatever it cannot tell is a
-`Walked::Unread`. Each version records its mount points (`MountPoints`: a
-directory on another device than its parent, or the root of a mount where
-the system tells); one of the version before that nothing is mounted on now
-is not gone into, an unread root (and still a mount point) until `run
---accept-unmounted` lets it go. Directories, symlinks (the bytes they
+`Walked::Unread`. Each version records its mount points (`MountPoints`: the
+root of a mount where the system tells, a directory on another device than
+its parent where it does not, with the device and file number of the root;
+and the mount point each source and configured file is on, `volume_of`).
+One of the version before that nothing is mounted on now (`unmounted_above`;
+not the directory that was mounted on itself) is not gone into, nor is the
+way to it trusted when it is missing or no directory: an unread root (and
+still a mount point) until `run --accept-unmounted` lets go what is at or
+below the path. Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own
 kind (`Entries.kind`, `utils::stat::Special`), with no content; a query that
 goes by content (holding, verify, restore of files) takes `kind = 'file'`

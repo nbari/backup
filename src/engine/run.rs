@@ -8,7 +8,7 @@ use crate::{
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
-        walk::{Mounts, Walked, walk},
+        walk::{Mounts, Walked, unmounted_above, unmounted_at, volume_of, walk},
         wkey,
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
     },
@@ -363,7 +363,8 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     debug!("Skipped files log: {}", escaped_path(&skipped_files_log));
 
     let catalog = open_catalog(&request.config_dir, &request.name)?;
-    request.accept_unmounted = let_go(&catalog, &request.accept_unmounted)?;
+    let (let_go, nothing_to_let_go) = let_go(&catalog, &request.accept_unmounted)?;
+    request.accept_unmounted = let_go;
     // A walk holds a descriptor for each level of the directory it is in.
     crate::engine::walk::raise_descriptor_limit();
 
@@ -383,6 +384,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     // Start a new log only once there is a backup to run: a run that is refused
     // keeps the log of the last one.
     write(&skipped_files_log, "").await?;
+    tell_nothing_to_let_go(&skipped_files_log, &nothing_to_let_go).await?;
     let backup_version = if request.dry_run {
         0
     } else {
@@ -451,7 +453,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     }
 
     // Counted after the decision to close deleted files, which they must not block.
-    skipped_entries += reported_entries;
+    skipped_entries += reported_entries + nothing_to_let_go.len();
 
     if skipped_entries == 0 {
         cleanup_skipped_log(&skipped_files_log).await?;
@@ -470,34 +472,40 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     })
 }
 
-/// The mount points of the last version named by `paths`, absolute. A path
-/// that is none of them is refused, before anything is changed: what it
-/// would let go is told by name.
-fn let_go(catalog: &SqliteCatalog, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+/// The mount points of the last version at or below `paths`, made
+/// absolute, to let go; and the paths with none at or below them, which let
+/// nothing go (told, not refused: a command that is run again keeps them).
+fn let_go(catalog: &SqliteCatalog, paths: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     if paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mounts = catalog.mount_points()?;
-    paths
-        .iter()
-        .map(|path| {
-            let path = std::path::absolute(path)?;
-            if mounts.contains_key(&path) {
-                return Ok(path);
-            }
-            let mut known: Vec<String> = mounts.keys().map(|mount| escaped_path(mount)).collect();
-            known.sort();
-            Err(anyhow!(
-                "{} is not a mount point of the last version (those are: {})",
-                escaped_path(&path),
-                if known.is_empty() {
-                    "none".to_string()
-                } else {
-                    known.join(", ")
-                }
-            ))
-        })
-        .collect()
+    let (mut let_go, mut nothing) = (Vec::new(), Vec::new());
+    for path in paths {
+        let path = std::path::absolute(path)?;
+        let below: Vec<PathBuf> = mounts
+            .keys()
+            .filter(|mount| mount.starts_with(&path))
+            .cloned()
+            .collect();
+        if below.is_empty() {
+            nothing.push(path);
+        }
+        let_go.extend(below);
+    }
+    Ok((let_go, nothing))
+}
+
+/// Tell each path given to let go that had no mount point at or below it.
+async fn tell_nothing_to_let_go(log: &Path, paths: &[PathBuf]) -> Result<()> {
+    for path in paths {
+        let message = format!(
+            "No mount point of the last version to let go at or below {}",
+            escaped_path(path)
+        );
+        log_skipped_entry(log, &message).await?;
+    }
+    Ok(())
 }
 
 /// The catalog of the backup `name`, which has to be there.
@@ -1650,6 +1658,17 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         if file.is_absolute() && !pending_files.remove(file.as_path()) {
             continue;
         }
+        if let Some(directory) = file.parent().filter(|_| file.is_absolute()) {
+            if let Some((mount, (dev, ino))) = unmounted_above(&mounts, directory) {
+                let reason = unmounted_at(&mount);
+                let message = format!("Configured file {}: {reason}", escaped_path(file));
+                log_skipped_entry(skipped_files_log, &message).await?;
+                queued.unread(file.clone(), false, reason);
+                queued.mounts.push((mount, dev, ino));
+                continue;
+            }
+            queued.mounts.extend(volume_of(directory));
+        }
         match configured_file_state(file).await {
             // Known to be a regular file now: whether it is a key cache is
             // told from what is there now too.
@@ -1694,7 +1713,19 @@ async fn walk_source(
         key_caches,
         ..
     } = *ctx;
+    // On a volume that is not mounted: what it had is carried, and the
+    // mount point stays on record.
+    if let Some((mount, (dev, ino))) = unmounted_above(mounts, directory) {
+        let reason = unmounted_at(&mount);
+        let message = format!("Walk error: {}: {reason}", escaped_path(directory));
+        log_skipped_entry(skipped_files_log, &message).await?;
+        queued.unread(directory.to_path_buf(), true, reason);
+        queued.mounts.push((mount, dev, ino));
+        return Ok(());
+    }
     check_source_directory(directory).await?;
+    // What it is on, so as to tell next time that it is no longer there.
+    queued.mounts.extend(volume_of(directory));
 
     for walked in walk(directory, ignore_rules, mounts.clone()) {
         match walked {
@@ -6189,17 +6220,96 @@ mod tests {
             .collect();
         assert_eq!(unread, vec![gone.clone(), replaced.clone()]);
 
+        // A path with no mount point at or below it lets nothing go, and is
+        // told; the source lets both go.
         let mut request = backup.request(None)?;
         request.accept_unmounted = vec![backup.src.join("elsewhere")];
-        let Err(err) = run(request).await else {
-            return Err(anyhow!("a path that is no mount point was let go"));
-        };
+        let third = run(request).await?;
+        assert!(fs::read_to_string(&third.skipped_files_log)?.contains("No mount point"));
+        assert_eq!(catalog.unread_roots(third.version)?.len(), 2);
+        let mut request = backup.request(None)?;
+        request.accept_unmounted = vec![backup.src.clone()];
+        let fourth = run(request).await?;
+        assert_eq!(fourth.skipped_entries, 0);
         assert!(
-            err.to_string()
-                .contains("is not a mount point of the last version"),
-            "{err:#}"
+            !backup
+                .restored_paths(fourth.version)?
+                .contains(&gone.join("on-it"))
         );
 
+        Ok(())
+    }
+
+    /// Record `path` as a mount point of `version`, of a volume that is not
+    /// the directory there now.
+    fn record_mount_point(backup: &FileBackup, version: i64, path: &Path) -> Result<()> {
+        rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
+            "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, 7, 2)",
+            rusqlite::params![version, path.as_os_str().as_encoded_bytes()],
+        )?;
+        Ok(())
+    }
+
+    /// The way to a mount point that is gone keeps what was below it from
+    /// where the way ends, until a directory above it lets it go; a source
+    /// and a configured file on a volume mounted above them that is gone are
+    /// carried whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_on_a_volume_above_or_below_the_way_is_carried() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let way = backup.src.join("a");
+        let mount = way.join("b/vol");
+        fs::create_dir_all(&mount)?;
+        fs::write(mount.join("f"), b"on the volume")?;
+        let first = backup.run().await?;
+        record_mount_point(&backup, first.version, &mount)?;
+        fs::remove_dir_all(&way)?;
+
+        let second = backup.run().await?;
+        assert!(
+            backup
+                .restored_paths(second.version)?
+                .contains(&mount.join("f"))
+        );
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        let unread: Vec<PathBuf> = catalog
+            .unread_roots(second.version)?
+            .into_iter()
+            .map(|root| root.path)
+            .collect();
+        assert_eq!(unread, vec![way.clone()]);
+
+        let mut request = backup.request(None)?;
+        request.accept_unmounted = vec![way.clone()];
+        let third = run(request).await?;
+        assert!(
+            !backup
+                .restored_paths(third.version)?
+                .contains(&mount.join("f"))
+        );
+        assert_eq!(third.skipped_entries, 0);
+
+        // A volume above both the source and the configured file is gone,
+        // and directories of their names are left: nothing on it ends.
+        let above = backup.tmp.path().to_path_buf();
+        record_mount_point(&backup, third.version, &above)?;
+        fs::remove_file(backup.src.join("a.txt"))?;
+        fs::remove_file(&backup.configured_file)?;
+        let fourth = backup.run().await?;
+        let paths = backup.restored_paths(fourth.version)?;
+        assert!(paths.contains(&backup.src.join("a.txt")));
+        assert!(paths.contains(&backup.configured_file));
+        let mut unread: Vec<PathBuf> = catalog
+            .unread_roots(fourth.version)?
+            .into_iter()
+            .map(|root| root.path)
+            .collect();
+        unread.sort();
+        let mut expected = vec![backup.src.clone(), backup.configured_file.clone()];
+        expected.sort();
+        assert_eq!(unread, expected);
+        assert!(catalog.mount_points()?.contains_key(&above));
         Ok(())
     }
 

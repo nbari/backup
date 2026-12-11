@@ -167,17 +167,22 @@ blobs of the current files that it does not hold yet:
   and so does a directory that could not be listed, or whose ignore rules could
   not be read, with everything below it.
   An entry is recorded as deleted only when the listing of its directory ran to
-  its end without it, whatever else could not be read in that run.
-- A directory that a volume was mounted on (another device, or a bind or null
-  mount) is remembered as a mount point. When nothing is mounted there in a
-  later run, it is not taken for an empty directory: what was below it stays
-  in the version, and the skipped-files log says so. Once the volume is gone
-  for good, `backup run <name> --accept-unmounted <path>` walks the directory
-  as it is, and what was below it ends. Its blob is
-  copied to a destination that lacks it like any other. If no
-  destination holds that blob (it was recorded while the backup had none), there
-  is nothing to store it from: the destination is reported as not supplied and
-  the run exits with status 1, until the file can be read again.
+  its end without it, whatever else could not be read in that run. The blob of
+  a file that is carried is copied to a destination that lacks it like any
+  other. If no destination holds that blob (it was recorded while the backup had
+  none), there is nothing to store it from: the destination is reported as not
+  supplied and the run exits with status 1, until the file can be read again.
+- A directory that a volume is mounted on is remembered as a mount point, and
+  so is the mount point of the volume each source and each configured file is
+  on. When the volume is not mounted in a later run, what was on it stays in the
+  version, and the skipped-files log says so. That holds whether its mount point
+  is left as an empty directory, removed with it, or replaced, and whether a
+  directory on the way to it is. Once the volume is gone for good,
+  `backup run <name> --accept-unmounted <path>` lets go every mount point at or
+  below the path, and what was on them ends. A path with no mount point at or
+  below it is reported, and the run goes on.
+- Another volume mounted where one was is not told apart from it: the next run
+  backs up what is on the new one, and what was only on the old one ends.
 
 A version can be restored from a destination once that destination holds every
 blob of it. It can be recovered from that destination alone, without this

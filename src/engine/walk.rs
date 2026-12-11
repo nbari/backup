@@ -96,7 +96,7 @@ impl Mounts {
     }
 }
 
-/// Why what was below a mount point is carried.
+/// Why what was below the mount point `path` is carried.
 fn unmounted(path: &Path) -> String {
     format!(
         "a volume was mounted here and is not now; if it is gone for good, run with \
@@ -105,15 +105,98 @@ fn unmounted(path: &Path) -> String {
     )
 }
 
+/// Why what is on the volume mounted at `mount`, which is not mounted now,
+/// is carried.
+pub(crate) fn unmounted_at(mount: &Path) -> String {
+    format!(
+        "it is on the volume mounted at {mount}, which is not mounted now; if it is gone for \
+         good, run with --accept-unmounted {mount}",
+        mount = escaped_path(mount)
+    )
+}
+
+/// Why what was below `path`, on the way to a mount point, is carried.
+fn unmounted_below(path: &Path) -> String {
+    format!(
+        "a volume was mounted below it and is not now; if it is gone for good, run with \
+         --accept-unmounted {}",
+        escaped_path(path)
+    )
+}
+
+/// The mount point held at or above `path` that is gone now, with what was
+/// on record of it: nothing is mounted on it, and it is not the directory
+/// that was there (or it is not there at all).
+pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Option<(PathBuf, (u64, u64))> {
+    mounts
+        .before
+        .iter()
+        .filter(|(mount, _)| path.starts_with(mount) && mounts.held(mount))
+        .find(|(mount, recorded)| {
+            let Ok(stat) = statat(CWD, mount.as_path(), AtFlags::SYMLINK_NOFOLLOW) else {
+                return true;
+            };
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                return true;
+            }
+            let mounted = mount_root_at(mount).unwrap_or_else(|| {
+                mount.parent().is_none_or(|parent| {
+                    statat(CWD, parent, AtFlags::empty())
+                        .is_ok_and(|above| device_of(&above) != device_of(&stat))
+                })
+            });
+            !mounted && **recorded != (device_of(&stat), file_number_of(&stat))
+        })
+        .map(|(mount, recorded)| (mount.clone(), *recorded))
+}
+
+/// The nearest mount point at or above the directory `path`, with the
+/// device and the file number of its root: what a source there is on.
+pub(crate) fn volume_of(path: &Path) -> Option<(PathBuf, u64, u64)> {
+    for at in path.ancestors() {
+        let stat = statat(CWD, at, AtFlags::empty()).ok()?;
+        let mounted = mount_root_at(at).unwrap_or_else(|| {
+            at.parent().is_none_or(|parent| {
+                statat(CWD, parent, AtFlags::empty())
+                    .is_ok_and(|above| device_of(&above) != device_of(&stat))
+            })
+        });
+        if mounted {
+            return Some((at.to_path_buf(), device_of(&stat), file_number_of(&stat)));
+        }
+    }
+    None
+}
+
 /// Walk the directory `root`, which is the canonical path of a directory,
 /// with `rules` (and those of the directories above it). Every entry comes
 /// after the directory it is in, the directory walked first. A mount point
 /// of the version before that nothing is mounted on now is not gone into,
 /// unless it is `accepted`: what was below it is carried.
 pub(crate) fn walk(root: &Path, rules: IgnoreRules, mounts: Mounts) -> Walk {
+    // The way to each mount point held below the root: the names on it
+    // under each directory, and every path on it, the mount point included.
+    let mut on_the_way: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
+    let mut guarded = HashSet::new();
+    for mount in mounts.before.keys().filter(|mount| mounts.held(mount)) {
+        let mut at = mount.as_path();
+        while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
+            if !parent.starts_with(root) {
+                break;
+            }
+            on_the_way
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(name.to_os_string());
+            guarded.insert(at.to_path_buf());
+            at = parent;
+        }
+    }
     let mut walk = Walk {
         rules,
         mounts,
+        on_the_way,
+        guarded,
         stack: Vec::new(),
         out: VecDeque::new(),
     };
@@ -125,6 +208,11 @@ pub(crate) fn walk(root: &Path, rules: IgnoreRules, mounts: Mounts) -> Walk {
 pub(crate) struct Walk {
     rules: IgnoreRules,
     mounts: Mounts,
+    /// Below each directory, the names on the way to a mount point held.
+    on_the_way: HashMap<PathBuf, HashSet<OsString>>,
+    /// The paths on the way to a mount point held, the mount points
+    /// included.
+    guarded: HashSet<PathBuf>,
     /// The directories being gone through, the deepest last.
     stack: Vec<Frame>,
     /// What is found and not yet given.
@@ -293,24 +381,20 @@ impl Walk {
         if let Some(reason) = incomplete {
             self.unread(path, true, reason);
         } else {
-            // A mount point gone with what was mounted on it, as some
-            // systems remove it once nothing is mounted there.
+            // The way to a mount point gone with what was mounted on it
+            // (some systems remove a mount point once nothing is mounted
+            // there): what was below is carried from where the way ends.
             let gone: Vec<PathBuf> = self
-                .mounts
-                .before
-                .keys()
-                .filter(|mount| mount.parent() == Some(path) && self.mounts.held(mount))
-                .filter(|mount| {
-                    !entries
-                        .iter()
-                        .any(|(name, _)| mount.file_name() == Some(name.as_os_str()))
-                })
-                .filter(|mount| !rules.excludes(mount, true))
-                .cloned()
+                .on_the_way
+                .get(path)
+                .into_iter()
+                .flatten()
+                .filter(|name| !entries.iter().any(|(listed, _)| listed == *name))
+                .map(|name| path.join(name))
+                .filter(|gone| !rules.excludes(gone, true))
                 .collect();
-            for mount in gone {
-                let reason = unmounted(&mount);
-                self.unread(&mount, true, reason);
+            for gone in gone {
+                self.unread(&gone, true, unmounted_below(&gone));
             }
         }
         self.stack.push(Frame {
@@ -349,11 +433,10 @@ impl Walk {
         };
         let kind = stat.map_or(listed, |stat| FileType::from_raw_mode(stat.st_mode));
         let is_dir = kind == FileType::Directory;
-        // A mount point that is no directory any more: what was mounted on
-        // it is gone, and what took its name tells nothing of what was below.
-        if !is_dir && self.mounts.held(&path) && !frame.rules.excludes(&path, true) {
-            let reason = unmounted(&path);
-            return self.unread(&path, true, reason);
+        // On the way to a mount point, and no directory any more: what
+        // took its name tells nothing of what was below.
+        if !is_dir && self.guarded.contains(&path) && !frame.rules.excludes(&path, true) {
+            return self.unread(&path, true, unmounted_below(&path));
         }
         if frame.rules.excludes(&path, is_dir) {
             return;
@@ -457,6 +540,32 @@ fn is_mount_root(fd: &OwnedFd, path: &Path) -> Option<bool> {
             .collect();
         on == path.as_os_str().as_bytes()
     })
+}
+
+/// Whether the directory at `path` is the root of a mount (see
+/// [`is_mount_root`]).
+#[cfg(target_os = "linux")]
+fn mount_root_at(path: &Path) -> Option<bool> {
+    use rustix::fs::{StatxAttributes, StatxFlags, statx};
+    let stat = statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS).ok()?;
+    stat.stx_attributes_mask
+        .contains(StatxAttributes::MOUNT_ROOT)
+        .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+}
+
+/// Whether the directory at `path` is the root of a mount (see
+/// [`is_mount_root`]).
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn mount_root_at(path: &Path) -> Option<bool> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = openat(CWD, path, flags, Mode::empty()).ok()?;
+    is_mount_root(&fd, path)
+}
+
+/// Whether the directory at `path` is the root of a mount: not told here.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+fn mount_root_at(_path: &Path) -> Option<bool> {
+    None
 }
 
 /// Whether the directory `fd` is the root of a mount: not told here.
