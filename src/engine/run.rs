@@ -1925,7 +1925,9 @@ async fn record_other(
                 &format!("Cannot record {}: {err}", escaped_path(path)),
             )
             .await?;
-            queued.unread(path.to_path_buf(), false, err.to_string());
+            // What a look at something listed cannot tell may be a
+            // directory by now: what is below it too.
+            queued.unread(path.to_path_buf(), listed, err.to_string());
         }
     }
     Ok(())
@@ -2348,7 +2350,7 @@ fn configured_file_at(file: &Path, mount: Option<MountIdentity>) -> ConfiguredFi
     let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
         return unreachable();
     };
-    let directory = match open_plainly(parent) {
+    let directory = match open_plainly(parent, false) {
         Ok(directory) => Arc::new(directory),
         // A link on the way: what is there is not the configured file.
         Err(_)

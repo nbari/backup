@@ -187,45 +187,47 @@ pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Vec<(PathBuf, u64
 /// root, never through a link: what is opened is the directory the path
 /// names, reached the way it reads.
 ///
-/// The directories on the way are only gone through (a search-only
-/// descriptor, where the system has one), so one that can be gone through
-/// and not listed is no obstacle; the last one is opened to be listed, or
-/// only gone through when it cannot be listed.
-pub(crate) fn open_plainly(path: &Path) -> std::io::Result<OwnedFd> {
+/// The directories on the way, `/` included, are only gone through (a
+/// search-only descriptor, where the system has one), so one that can be
+/// gone through and not listed is no obstacle. The last one is opened to be
+/// listed; unless `must_list`, one that cannot be listed is opened to be
+/// gone through only.
+pub(crate) fn open_plainly(path: &Path, must_list: bool) -> std::io::Result<OwnedFd> {
     use std::path::Component;
     let plain = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let not_plain = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a plain absolute path",
+        )
+    };
+    if !path.has_root() {
+        return Err(not_plain());
+    }
     let names: Vec<&OsStr> = path
         .components()
         .filter(|component| *component != Component::RootDir)
         .map(|component| match component {
             Component::Normal(name) => Ok(name),
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "not a plain absolute path",
-            )),
+            _ => Err(not_plain()),
         })
         .collect::<std::io::Result<_>>()?;
-    if !path.has_root() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a plain absolute path",
-        ));
+    let open_last = |at: BorrowedFd<'_>, name: &OsStr| -> std::io::Result<OwnedFd> {
+        match openat(at, name, OFlags::RDONLY | plain, Mode::empty()) {
+            Err(Errno::ACCESS) if !must_list => {
+                Ok(openat(at, name, search_only() | plain, Mode::empty())?)
+            }
+            opened => Ok(opened?),
+        }
+    };
+    let Some((last, way)) = names.split_last() else {
+        return open_last(CWD, OsStr::new("/"));
+    };
+    let mut at = openat(CWD, "/", search_only() | plain, Mode::empty())?;
+    for name in way {
+        at = openat(&at, *name, search_only() | plain, Mode::empty())?;
     }
-    let mut at = openat(CWD, "/", OFlags::RDONLY | plain, Mode::empty())?;
-    for (index, name) in names.iter().enumerate() {
-        let last = index + 1 == names.len();
-        let listed = last
-            .then(|| openat(&at, *name, OFlags::RDONLY | plain, Mode::empty()))
-            .and_then(|opened| match opened {
-                Err(Errno::ACCESS) => None,
-                opened => Some(opened),
-            });
-        at = match listed {
-            Some(opened) => opened?,
-            None => openat(&at, *name, search_only() | plain, Mode::empty())?,
-        };
-    }
-    Ok(at)
+    open_last(at.as_fd(), last)
 }
 
 /// The flags of a descriptor that a directory is only gone through with.
@@ -267,9 +269,11 @@ impl MountIdentity {
 
 /// The mount the entry at `path` is on, its path followed; `None` when it
 /// cannot be looked at.
+/// A directory to be mounted on as it is opened is mounted on by this look.
 pub(crate) fn mount_identity(path: &Path) -> Option<MountIdentity> {
-    let stat = statat(CWD, path, AtFlags::empty()).ok()?;
-    let fd = openat(CWD, path, search_only() | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let flags = search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = openat(CWD, path, flags, Mode::empty()).ok()?;
+    let stat = fstat(&fd).ok()?;
     Some(mount_identity_of(&fd, &stat))
 }
 
@@ -482,7 +486,7 @@ impl Walk {
         }
         // Reached the way its path reads, never through a link put on the
         // way since it was added.
-        let (fd, stat) = match open_plainly(root).and_then(|fd| Ok((fstat(&fd)?, fd))) {
+        let (fd, stat) = match open_plainly(root, true).and_then(|fd| Ok((fstat(&fd)?, fd))) {
             Ok((stat, fd)) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
                 (fd, stat)
             }
@@ -795,7 +799,7 @@ fn open_checked(
     let same = |stat: &Stat| stat.st_dev == opened.st_dev && stat.st_ino == opened.st_ino;
     let mounted = || {
         opened.st_dev != seen.st_dev
-            && is_mount_root(&fd, path) == Some(true)
+            && is_mount_root(&fd, path) != Some(false)
             && statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|now| same(&now))
     };
     if same(seen) || mounted() {
@@ -1106,8 +1110,8 @@ mod tests {
         assert!(open_checked(CWD, &top.join("a"), &top.join("a"), &now).is_ok());
 
         std::os::unix::fs::symlink(top.join("a"), top.join("link"))?;
-        assert!(open_plainly(&top.join("a/g")).is_ok());
-        assert!(open_plainly(&top.join("link/g")).is_err());
+        assert!(open_plainly(&top.join("a/g"), true).is_ok());
+        assert!(open_plainly(&top.join("link/g"), true).is_err());
 
         // A root with a link on the way to it is not walked through it.
         let through: Vec<Walked> =
