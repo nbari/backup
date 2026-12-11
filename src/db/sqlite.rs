@@ -2098,7 +2098,17 @@ impl SqliteCatalog {
         tx.execute("DELETE FROM seen_files", [])?;
 
         let scanned_file_count = scanned_files.len();
-        let groups = link_groups(&tx, version, scanned_files)?;
+        // A file left out of the version was not read either.
+        let left_out: Vec<UnreadRoot> = read_again
+            .iter()
+            .map(|path| UnreadRoot {
+                path: path.clone(),
+                subtree: false,
+                reason: "left out: it was not the content scanned".to_string(),
+            })
+            .collect();
+        let carried = Carried::new(unread.iter().chain(&left_out), scanned_files, others);
+        let groups = link_groups(&tx, version, scanned_files, &carried)?;
 
         for (index, scanned_file) in scanned_files.iter().enumerate() {
             let group = groups.get(scanned_file.path.as_path()).copied();
@@ -2115,16 +2125,6 @@ impl SqliteCatalog {
             upsert_scanned_entry(&tx, version, other)?;
         }
 
-        // A file left out of the version was not read either.
-        let left_out: Vec<UnreadRoot> = read_again
-            .iter()
-            .map(|path| UnreadRoot {
-                path: path.clone(),
-                subtree: false,
-                reason: "left out: it was not the content scanned".to_string(),
-            })
-            .collect();
-        let carried = Carried::new(unread.iter().chain(&left_out), scanned_files, others);
         close_absent(&tx, version, &carried)?;
         record_mounts(&tx, version, mounts, let_go, &carried)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
@@ -4483,76 +4483,149 @@ fn insert_entry(
 /// link, read with the same content and attributes and not torn. Names of
 /// one file read otherwise (on either side of a change, or a number given
 /// to another file during the scan) are split into sets that agree. A set
-/// needs two names; the file's other names outside the scan come and go.
+/// needs two names in the version: two read, or one read and one `carried`
+/// that was last seen as that file.
 ///
-/// A set keeps the number most of its names had in the version before,
-/// unless a set before it in path order took it: so the rows of a set that
-/// is as it was do not change. Any other set gets a new number.
+/// A set takes a number its names had in the version before, the one most
+/// of them had, unless a set before it in path order took it, or a carried
+/// name still has it that was last seen as another file: so the rows of a
+/// set that is as it was do not change. Any other set gets a new number.
 fn link_groups<'a>(
     conn: &Connection,
     version: i64,
     files: &'a [ScannedFile],
+    carried: &Carried,
 ) -> Result<HashMap<&'a Path, i64>> {
-    let mut sets: HashMap<(u64, u64, ContentId, Attributes), Vec<&'a Path>> = HashMap::new();
+    type Key = (u64, u64, ContentId, Attributes);
+    let mut sets: HashMap<Key, Vec<&'a Path>> = HashMap::new();
     for file in files {
         let signature = file.observed.signature;
         if signature.nlink > 1 && !file.torn {
-            sets.entry((
+            let key = (
                 signature.dev,
                 signature.ino,
                 file.hash,
                 file.observed.attributes,
-            ))
-            .or_default()
-            .push(&file.path);
+            );
+            sets.entry(key).or_default().push(&file.path);
         }
     }
-    let mut sets: Vec<Vec<&Path>> = sets.into_values().filter(|set| set.len() > 1).collect();
-    for set in &mut sets {
-        set.sort_unstable();
-    }
-    sets.sort_unstable();
+    let scanned: HashSet<&Path> = files.iter().map(|file| file.path.as_path()).collect();
+    let mut sets: Vec<((u64, u64), Vec<&Path>)> = sets
+        .into_iter()
+        .map(|((dev, ino, ..), mut set)| {
+            set.sort_unstable();
+            ((dev, ino), set)
+        })
+        .collect();
+    sets.sort_unstable_by(|a, b| a.1.cmp(&b.1));
 
     let mut groups = HashMap::new();
     let mut taken = HashSet::new();
-    for set in sets {
-        let mut had: HashMap<i64, usize> = HashMap::new();
-        for path in &set {
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                continue;
-            };
-            let group: Option<i64> = conn
-                .prepare_cached(
-                    "SELECT Entries.link_group FROM Entries
-                     JOIN Paths ON Paths.path_id = Entries.path_id
-                     WHERE Paths.path = ?1 AND Entries.name = ?2
-                       AND Entries.last_version IS NULL",
-                )?
-                .query_row(params![path_bytes(parent), name.as_bytes()], |row| {
-                    row.get(0)
-                })
-                .optional()?
-                .flatten();
-            if let Some(group) = group {
-                *had.entry(group).or_default() += 1;
+    for (file, set) in sets {
+        let mut had: Vec<(usize, i64)> = previous_groups(conn, &set)?
+            .into_iter()
+            .filter(|(_, group)| !taken.contains(group))
+            .collect();
+        had.sort_unstable_by_key(|&(votes, group)| (std::cmp::Reverse(votes), group));
+        let mut kept = None;
+        for (_, group) in had {
+            // None: a carried name of another file has it.
+            if let Some(carried) = carried_names(conn, group, file, &set, &scanned, carried)?
+                && set.len() + carried > 1
+            {
+                kept = Some(group);
+                break;
             }
         }
-        let mut kept: Vec<(i64, usize)> = had
-            .into_iter()
-            .filter(|(group, _)| !taken.contains(group))
-            .collect();
-        kept.sort_unstable_by_key(|&(group, count)| (std::cmp::Reverse(count), group));
-        let group = if let Some(&(group, _)) = kept.first() {
-            group
-        } else {
-            conn.prepare_cached("INSERT INTO LinkGroups (first_version) VALUES (?1)")?
-                .execute(params![version])?;
-            conn.last_insert_rowid()
+        let group = match kept {
+            Some(group) => group,
+            None if set.len() > 1 => {
+                conn.prepare_cached("INSERT INTO LinkGroups (first_version) VALUES (?1)")?
+                    .execute(params![version])?;
+                conn.last_insert_rowid()
+            }
+            // One name alone, read: no set.
+            None => continue,
         };
         taken.insert(group);
         groups.extend(set.into_iter().map(|path| (path, group)));
     }
     Ok(groups)
+}
+
+/// The numbers the names `set` had in the version before, each with how
+/// many of them had it.
+fn previous_groups(conn: &Connection, set: &[&Path]) -> Result<Vec<(usize, i64)>> {
+    let mut votes: HashMap<i64, usize> = HashMap::new();
+    for path in set {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            continue;
+        };
+        let group: Option<i64> = conn
+            .prepare_cached(
+                "SELECT Entries.link_group FROM Entries
+                 JOIN Paths ON Paths.path_id = Entries.path_id
+                 WHERE Paths.path = ?1 AND Entries.name = ?2
+                   AND Entries.last_version IS NULL",
+            )?
+            .query_row(params![path_bytes(parent), name.as_bytes()], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        if let Some(group) = group {
+            *votes.entry(group).or_default() += 1;
+        }
+    }
+    Ok(votes
+        .into_iter()
+        .map(|(group, count)| (count, group))
+        .collect())
+}
+
+/// How many names that are `carried` have the number `group` and were last
+/// seen as `file` (its device and file number); `None` when one of them was
+/// last seen as another file, or cannot be told: the number is not given
+/// to `set` then. A name that was read is not counted (it is in a set of
+/// its own, or none), nor one that ends.
+fn carried_names(
+    conn: &Connection,
+    group: i64,
+    file: (u64, u64),
+    set: &[&Path],
+    scanned: &HashSet<&Path>,
+    carried: &Carried,
+) -> Result<Option<usize>> {
+    // Where each name is, and the device and file number it was last seen as.
+    type Seen = (Vec<u8>, Vec<u8>, Option<i64>, Option<i64>);
+    let names: Vec<Seen> = conn
+        .prepare_cached(
+            "SELECT Paths.path, Entries.name, StatCache.dev, StatCache.ino
+             FROM Entries
+             JOIN Paths ON Paths.path_id = Entries.path_id
+             LEFT JOIN StatCache ON StatCache.entry_id = Entries.entry_id
+             WHERE Entries.link_group = ?1 AND Entries.last_version IS NULL",
+        )?
+        .query_map(params![group], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut count = 0;
+    for (parent, name, dev, ino) in names {
+        let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
+        if set.contains(&path.as_path()) || scanned.contains(path.as_path()) {
+            continue;
+        }
+        if !carried.carries(&path) {
+            continue;
+        }
+        match (dev, ino) {
+            (Some(dev), Some(ino)) if (from_stored(dev), from_stored(ino)) == file => count += 1,
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(count))
 }
 
 /// End the entries of the version before `version` that the scan of

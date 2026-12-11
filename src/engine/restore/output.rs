@@ -96,11 +96,13 @@ pub(super) enum Written {
 }
 
 /// A file this restore put in place, to give another name: the directory
-/// it is in, its name there, and what it is.
+/// it is in, its name there, and what it is, held open so that no other
+/// file can be given its number while it is used.
 pub(super) struct Origin {
     directory: OwnedFd,
     name: OsString,
     inode: Inode,
+    _held: File,
 }
 
 /// What became of another name of a file that is in place.
@@ -532,7 +534,8 @@ impl Output {
         ) {
             return Ok(Linked::Apart(format!("cannot link it: {err}")));
         }
-        // The name of the file may have been given to another since.
+        // The name of the file may have been given to another since (not its
+        // number: the file is held open).
         match statat(private, &temporary.name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) if inode_of(&stat) == origin.inode => {}
             looked => {
@@ -1697,6 +1700,7 @@ impl Staged {
             directory: self.directory.try_clone()?,
             name: self.name.clone(),
             inode: self.temporary.inode,
+            _held: self.file.try_clone()?,
         })
     }
 

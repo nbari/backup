@@ -121,10 +121,14 @@ out. The names of one file (hard links: one device and file number, more
 than one link, the same content and attributes, not torn) are a set of the
 version (`Entries.link_group`, numbered in `LinkGroups` and never numbered
 again, kept from the version before while the set is as it was;
-`link_groups` in `src/db/sqlite.rs`); a restore gives a name the file of the
-first name of its set it put in place (`Output::link`: linked in the
-staging, checked to be that file, put in place like a file), and writes it
-apart where it cannot. Chunking and pruning are not there yet.
+`link_groups` in `src/db/sqlite.rs`); a carried name of a set is a name of
+the file its cache row last saw, so it keeps a set of one name read, and
+keeps another file from taking the set's number. A restore goes through
+the names of a content one set at a time, and gives a name the file of the
+first name of its set it put in place on that volume (`Output::link`: the
+file held open, linked in the staging, checked to be that file, put in
+place like a file), and writes it apart where it cannot. Chunking and
+pruning are not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a

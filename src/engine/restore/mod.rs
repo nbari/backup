@@ -384,6 +384,10 @@ pub async fn restore(
         above,
     } = selection;
 
+    // A set of names of one file holds its file and directory open on each
+    // volume, with the files the workers write.
+    crate::engine::walk::raise_descriptor_limit();
+
     // Derived once: every key of the backup is unwrapped with the private
     // key, and what is restored is checked with the naming key. Restore needs
     // no key cache.
@@ -563,6 +567,10 @@ fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<Named>> {
             file.attributes,
             file.link_group,
         ));
+    }
+    // The names of a set one after the other: one set at a time is held.
+    for names in by_content.values_mut() {
+        names.sort_by(|a, b| (a.2, &a.0).cmp(&(b.2, &b.0)));
     }
     by_content
 }
@@ -1045,10 +1053,14 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
     let mut kept: Option<Kept> = None;
     // Why no destination gave the content, once that is known.
     let mut not_had: Option<String> = None;
-    // The first file of each set of names of one file that is in place.
-    let mut origins: HashMap<i64, Placed> = HashMap::new();
+    // The set of names of one file that is being restored, and the first of
+    // its files put in place on each volume (a link does not go across).
+    let mut set: (Option<i64>, Vec<Placed>) = (None, Vec::new());
 
     for (path, attributes, group) in paths {
+        if *group != set.0 {
+            set = (*group, Vec::new());
+        }
         if let Some(reason) = &not_had {
             // Nothing is made for a file whose content no destination gave:
             // its place is only looked at, to tell one that exists.
@@ -1059,10 +1071,7 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
             }
             continue;
         }
-        if let Some(placed) = group.and_then(|group| origins.get(&group))
-            && placed.attributes == *attributes
-            && another_name(context, path, placed, &mut outcome).await
-        {
+        if linked_to_one_of(context, path, attributes, &set.1, &mut outcome).await {
             continue;
         }
         let staged = match stage(context, path).await {
@@ -1101,9 +1110,8 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
 
         // What was written stays at hand in this file, in place or not.
         let file = staged.file();
-        let origin = group
-            .filter(|group| !origins.contains_key(group))
-            .and_then(|group| Some((group, Arc::new(staged.origin().ok()?))));
+        // Without it the other names are written apart.
+        let origin = group.and_then(|_| staged.origin().ok().map(Arc::new));
         let (attributes, owner) = (*attributes, context.owner);
         let published = tokio::task::spawn_blocking(move || {
             let as_recorded = match staged.apply(&attributes, owner) {
@@ -1123,15 +1131,12 @@ async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named])
                 outcome.restored += 1;
                 outcome.bytes += bytes;
                 outcome.tally(path, as_recorded, &attributes);
-                if let Some((group, origin)) = origin {
-                    origins.insert(
-                        group,
-                        Placed {
-                            origin,
-                            attributes,
-                            given: as_recorded,
-                        },
-                    );
+                if let Some(origin) = origin {
+                    set.1.push(Placed {
+                        origin,
+                        attributes,
+                        given: as_recorded,
+                    });
                 }
             }
             Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
@@ -1156,6 +1161,27 @@ struct Placed {
     origin: Arc<Origin>,
     attributes: Attributes,
     given: Given,
+}
+
+/// Give the file at `path` its place as another name of the first of
+/// `placed` that has its `attributes` and that it can be linked to: whether
+/// that told what became of it.
+async fn linked_to_one_of(
+    context: &Context<'_>,
+    path: &Path,
+    attributes: &Attributes,
+    placed: &[Placed],
+    outcome: &mut ContentOutcome,
+) -> bool {
+    for placed in placed
+        .iter()
+        .filter(|placed| placed.attributes == *attributes)
+    {
+        if another_name(context, path, placed, outcome).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Give the file at `path` its place as another name of `placed`: whether
@@ -2473,6 +2499,84 @@ mod tests {
         let other = group_of(&third, "two");
         assert_eq!(other, group);
         assert_eq!(group_of(&third, "four"), other);
+        Ok(())
+    }
+
+    /// Many sets of names of one content are each one file again: a set is
+    /// restored after the other, each with its own file.
+    #[tokio::test]
+    async fn many_sets_of_one_content_are_each_one_file() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let fx = backup(1)?;
+        for index in 0..50 {
+            fx.put(&format!("{index}/a"), b"")?;
+            fs::hard_link(
+                fx.src.join(format!("{index}/a")),
+                fx.src.join(format!("{index}/b")),
+            )?;
+        }
+        fx.run().await?;
+        let out = fx.out("out");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!((report.restored, report.linked), (100, 50));
+        let inode = |name: String| fs::metadata(fx.restored(&out, &name)).map(|file| file.ino());
+        let mut files = std::collections::HashSet::new();
+        for index in 0..50 {
+            let a = inode(format!("{index}/a"))?;
+            assert_eq!(a, inode(format!("{index}/b"))?);
+            files.insert(a);
+        }
+        assert_eq!(files.len(), 50);
+        Ok(())
+    }
+
+    /// A name that is carried, in a directory that cannot be read, is a name
+    /// of the file it was last seen as: with it, the name read stays in its
+    /// set, and its row as it is; another file read under the other names
+    /// does not take the set's number.
+    #[tokio::test]
+    async fn a_carried_name_is_one_of_the_file_it_was_seen_as() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = backup(1)?;
+        fx.put("a", b"linked")?;
+        fs::create_dir_all(fx.src.join("d"))?;
+        fs::hard_link(fx.src.join("a"), fx.src.join("d/c"))?;
+        fx.run().await?;
+        let row = |name: &str| -> Result<(i64, Option<i64>)> {
+            let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+            Ok(conn.query_row(
+                "SELECT entry_id, link_group FROM Entries
+                 WHERE name = ?1 AND last_version IS NULL",
+                [name.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        let (a, group) = row("a")?;
+        assert!(group.is_some());
+        assert_eq!(row("c")?.1, group);
+
+        let closed = |mode| fs::set_permissions(fx.src.join("d"), fs::Permissions::from_mode(mode));
+        closed(0o000)?;
+        let unread = fx.run().await;
+        closed(0o755)?;
+        unread?;
+        assert_eq!(row("a")?, (a, group));
+
+        // Another file under the names read: a set of its own.
+        fs::remove_file(fx.src.join("a"))?;
+        fx.put("a", b"another")?;
+        fs::hard_link(fx.src.join("a"), fx.src.join("b"))?;
+        closed(0o000)?;
+        let unread = fx.run().await;
+        closed(0o755)?;
+        unread?;
+        let other = row("a")?.1;
+        assert!(other.is_some() && other != group, "{other:?}");
+        assert_eq!(row("b")?.1, other);
+        assert_eq!(row("c")?.1, group);
         Ok(())
     }
 
