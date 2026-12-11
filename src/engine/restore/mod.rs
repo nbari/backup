@@ -1110,10 +1110,23 @@ async fn restore_content(
             Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
             Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         }
-        kept.get_or_insert(Kept { file, len });
+        if kept.is_some() {
+            close(file).await;
+        } else {
+            kept = Some(Kept { file, len });
+        }
+    }
+    if let Some(kept) = kept {
+        close(kept.file).await;
     }
 
     outcome
+}
+
+/// Close `file`, a handle to a temporary file, off the threads that run the
+/// restore: the last one leaves its staging, which is removed then.
+async fn close(file: Arc<OpenFile>) {
+    let _ = tokio::task::spawn_blocking(move || drop(file)).await;
 }
 
 /// Why a file was not restored, `reason`, once its temporary file is removed:

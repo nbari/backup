@@ -103,7 +103,12 @@ fn conclude(report: &RestoreReport) -> Result<()> {
         let unrestored = report.selected - report.restored;
         Err(match (others, unrestored, left) {
             (0, 0, Some(left)) if report.existing.is_empty() => {
-                anyhow!("Every entry is in place, but {left}.")
+                let every = if report.left_out.is_empty() {
+                    "Every entry"
+                } else {
+                    "Every entry that is restored"
+                };
+                anyhow!("{every} is in place, but {left}.")
             }
             (0, _, left) => anyhow!(
                 "{files} were not restored.{}",

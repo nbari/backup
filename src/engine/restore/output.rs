@@ -483,7 +483,10 @@ impl Output {
                 Ok((temporary, file)) => return Ok((staging, temporary, file)),
                 Err(err) => {
                     tries -= 1;
-                    let gone = err.downcast_ref::<Errno>() == Some(&Errno::NOENT);
+                    // Gone only if its name no longer leads to it.
+                    let gone = err.downcast_ref::<Errno>() == Some(&Errno::NOENT)
+                        && statat(directory, &staging.private.name, AtFlags::SYMLINK_NOFOLLOW)
+                            .map_or(true, |stat| inode_of(&stat) != staging.private.inode);
                     if gone {
                         self.forget_staging(&staging);
                     } else if let Err(left) = self.leave_staging(&staging) {
@@ -1345,7 +1348,7 @@ impl Output {
                         Ok(stat) => stat,
                         Err(err) => {
                             let removed = unlinkat(directory, &name, AtFlags::empty());
-                            return Err(left(err.into(), removed));
+                            return Err(left(anyhow!("cannot tell what was made: {err}"), removed));
                         }
                     };
                     let inode = inode_of(&stat);
@@ -1607,10 +1610,22 @@ impl Staged {
         );
         if let Err(err) = self.remove_temporary(moved) {
             let left = escaped_path(&self.temporary_path());
-            return Err(match placed {
-                Ok(_) => anyhow!("its temporary file {left} was not removed: {err}"),
-                Err(cause) => anyhow!("{cause} (and {left} was not removed: {err})"),
-            });
+            let Err(cause) = placed else {
+                // The file is in place: what is left of it is told apart.
+                self.output
+                    .left_behind
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((
+                        self.so_far.clone(),
+                        format!("the temporary file {left} was not removed: {err}"),
+                    ));
+                return Ok(match placed? {
+                    Published::Linked | Published::Renamed => Written::Restored(len),
+                    Published::Taken => Written::Exists,
+                });
+            };
+            return Err(anyhow!("{cause} (and {left} was not removed: {err})"));
         }
         match placed? {
             Published::Linked | Published::Renamed => Ok(Written::Restored(len)),
