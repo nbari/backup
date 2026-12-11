@@ -52,7 +52,7 @@ use x25519_dalek::PublicKey;
 /// characters of text, format 15 had no attributes of an entry and no
 /// stat cache, format 16 recorded regular files only, and format 17 kept the
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
-pub(crate) const CATALOG_FORMAT: i64 = 19;
+pub(crate) const CATALOG_FORMAT: i64 = 20;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -373,11 +373,11 @@ pub struct ScanRecord<'a> {
     /// only where it was confirmed absent: unless one of these covers it,
     /// its entry is carried into the version as it was.
     pub unread: &'a [UnreadRoot],
-    /// The mount points the scan found, with the device of what is mounted
-    /// on each. Those of the version before that the scan carries (they
+    /// The mount points the scan found, with the device and the file number
+    /// of the root of what is mounted on each. Those of the version before that the scan carries (they
     /// were not found as they are under what it could not read, or nothing
     /// is mounted there now) stay mount points of the version.
-    pub mounts: &'a [(PathBuf, u64)],
+    pub mounts: &'a [(PathBuf, u64, u64)],
     /// Files whose entries the next scan reads whatever it finds: the run
     /// left them out of the version (a read of them did not give the content
     /// they were scanned with, or failed), so what is kept of them is not to
@@ -2148,14 +2148,14 @@ impl SqliteCatalog {
     }
 
     /// The mount points of the latest completed version, with the device
-    /// mounted on each.
+    /// and the file number of the root of what was mounted on each.
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
-    pub fn mount_points(&self) -> Result<HashMap<PathBuf, u64>> {
+    pub fn mount_points(&self) -> Result<HashMap<PathBuf, (u64, u64)>> {
         let conn = self.pool.get()?;
         let mut statement = conn.prepare(
-            "SELECT path, dev FROM MountPoints
+            "SELECT path, dev, ino FROM MountPoints
              WHERE version_id = (
                  SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL
              )",
@@ -2163,10 +2163,13 @@ impl SqliteCatalog {
         let mounts = statement
             .query_map([], |row| {
                 let path: Vec<u8> = row.get(0)?;
-                let dev: i64 = row.get(1)?;
+                let (dev, ino): (i64, i64) = (row.get(1)?, row.get(2)?);
                 Ok((
                     PathBuf::from(OsString::from_vec(path)),
-                    u64::from_ne_bytes(dev.to_ne_bytes()),
+                    (
+                        u64::from_ne_bytes(dev.to_ne_bytes()),
+                        u64::from_ne_bytes(ino.to_ne_bytes()),
+                    ),
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -2540,14 +2543,14 @@ const UNREAD_SCHEMA: &str = "
             PRIMARY KEY (version_id, path)
         ) STRICT;
 
-        -- The mount points of a version: the directories that something
-        -- other than the directory they are in was mounted on (another
-        -- device, or a mount of the same one), with the device mounted
-        -- there, its bits kept.
+        -- The mount points of a version: the directories that a volume
+        -- was mounted on, with the device and the file number of the root
+        -- of what was mounted there, their bits kept.
         CREATE TABLE MountPoints (
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
             path BLOB NOT NULL,
             dev INTEGER NOT NULL,
+            ino INTEGER NOT NULL,
             PRIMARY KEY (version_id, path)
         ) STRICT;";
 
@@ -4457,34 +4460,41 @@ fn close_absent(conn: &Connection, version: i64, carried: &Carried) -> Result<()
 fn record_mounts(
     conn: &Connection,
     version: i64,
-    mounts: &[(PathBuf, u64)],
+    mounts: &[(PathBuf, u64, u64)],
     carried: &Carried,
 ) -> Result<()> {
-    let before: Vec<(Vec<u8>, i64)> = conn
+    let before: Vec<(Vec<u8>, i64, i64)> = conn
         .prepare_cached(
-            "SELECT path, dev FROM MountPoints
+            "SELECT path, dev, ino FROM MountPoints
              WHERE version_id = (
                  SELECT MAX(version_id) FROM Versions
                  WHERE completed_at IS NOT NULL AND version_id < ?1
              )",
         )?
-        .query_map(params![version], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(params![version], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    let found: HashSet<&Path> = mounts.iter().map(|(path, _)| path.as_path()).collect();
-    let kept = before.into_iter().filter_map(|(path, dev)| {
+    let found: HashSet<&Path> = mounts.iter().map(|(path, ..)| path.as_path()).collect();
+    let kept = before.into_iter().filter_map(|(path, dev, ino)| {
         let path = PathBuf::from(OsString::from_vec(path));
-        (!found.contains(path.as_path()) && carried.carries(&path))
-            .then_some((path, u64::from_ne_bytes(dev.to_ne_bytes())))
+        (!found.contains(path.as_path()) && carried.carries(&path)).then_some((
+            path,
+            u64::from_ne_bytes(dev.to_ne_bytes()),
+            u64::from_ne_bytes(ino.to_ne_bytes()),
+        ))
     });
-    let mounts: Vec<(PathBuf, u64)> = mounts.iter().cloned().chain(kept).collect();
-    for (path, dev) in &mounts {
+    let mounts: Vec<(PathBuf, u64, u64)> = mounts.iter().cloned().chain(kept).collect();
+    for (path, dev, ino) in &mounts {
         conn.prepare_cached(
-            "INSERT OR REPLACE INTO MountPoints (version_id, path, dev) VALUES (?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO MountPoints (version_id, path, dev, ino)
+             VALUES (?1, ?2, ?3, ?4)",
         )?
         .execute(params![
             version,
             path_bytes(path),
-            i64::from_ne_bytes(dev.to_ne_bytes())
+            i64::from_ne_bytes(dev.to_ne_bytes()),
+            i64::from_ne_bytes(ino.to_ne_bytes())
         ])?;
     }
     Ok(())

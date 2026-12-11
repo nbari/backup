@@ -291,7 +291,7 @@ struct QueuedScan {
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
     /// The mount points found, with the device mounted on each.
-    mounts: Vec<(PathBuf, u64)>,
+    mounts: Vec<(PathBuf, u64, u64)>,
     /// Entries that are reported in the skipped log although their state is known:
     /// configured files (`-f/--file`) that were deleted, and files of the
     /// configuration directory that are never stored. They do not stop the run from closing deleted files.
@@ -317,7 +317,7 @@ struct ScanResults {
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
     /// The mount points found, with the device mounted on each.
-    mounts: Vec<(PathBuf, u64)>,
+    mounts: Vec<(PathBuf, u64, u64)>,
     /// How many of `files` were read for their content.
     read_files: usize,
     /// How many of `files` changed while they were read.
@@ -363,6 +363,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     debug!("Skipped files log: {}", escaped_path(&skipped_files_log));
 
     let catalog = open_catalog(&request.config_dir, &request.name)?;
+    request.accept_unmounted = let_go(&catalog, &request.accept_unmounted)?;
     // A walk holds a descriptor for each level of the directory it is in.
     crate::engine::walk::raise_descriptor_limit();
 
@@ -469,6 +470,36 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     })
 }
 
+/// The mount points of the last version named by `paths`, absolute. A path
+/// that is none of them is refused, before anything is changed: what it
+/// would let go is told by name.
+fn let_go(catalog: &SqliteCatalog, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mounts = catalog.mount_points()?;
+    paths
+        .iter()
+        .map(|path| {
+            let path = std::path::absolute(path)?;
+            if mounts.contains_key(&path) {
+                return Ok(path);
+            }
+            let mut known: Vec<String> = mounts.keys().map(|mount| escaped_path(mount)).collect();
+            known.sort();
+            Err(anyhow!(
+                "{} is not a mount point of the last version (those are: {})",
+                escaped_path(&path),
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ))
+        })
+        .collect()
+}
+
 /// The catalog of the backup `name`, which has to be there.
 fn open_catalog(config_dir: &Path, name: &str) -> Result<SqliteCatalog> {
     let db_file = config_dir.join(format!("{name}.db"));
@@ -538,7 +569,7 @@ struct UploadCtx<'a> {
     /// What the scan could not read.
     unread: &'a [UnreadRoot],
     /// The mount points the scan found.
-    mounts: &'a [(PathBuf, u64)],
+    mounts: &'a [(PathBuf, u64, u64)],
     skipped_files_log: &'a Path,
     progress: Option<&'a ProgressCallback>,
     stop: &'a Stop,
@@ -731,7 +762,7 @@ struct ScanRecordOwned {
     scanned_files: Vec<ScannedFile>,
     others: Vec<ScannedEntry>,
     unread: Vec<UnreadRoot>,
-    mounts: Vec<(PathBuf, u64)>,
+    mounts: Vec<(PathBuf, u64, u64)>,
     read_again: Vec<PathBuf>,
     admitted: Vec<i64>,
 }
@@ -1597,7 +1628,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     // A mount point of the version before that nothing is mounted on now is
     // not taken for an empty directory, unless it was let go.
     let mounts = Mounts {
-        before: ctx.catalog.mount_points()?.into_keys().collect(),
+        before: ctx.catalog.mount_points()?,
         accepted: ctx.accept_unmounted.iter().cloned().collect(),
     };
     for directory in directories {
@@ -1667,7 +1698,7 @@ async fn walk_source(
 
     for walked in walk(directory, ignore_rules, mounts.clone()) {
         match walked {
-            Walked::Mount { path, dev } => queued.mounts.push((path, dev)),
+            Walked::Mount { path, dev, ino } => queued.mounts.push((path, dev, ino)),
             Walked::Directory(path) | Walked::Other(path) => {
                 pending_files.remove(path.as_path());
                 if !key_caches.is_publication_directory(&path) {
@@ -6060,7 +6091,7 @@ mod tests {
         // As if a volume had been mounted there when the version was made.
         let db = rusqlite::Connection::open(backup.cfg.join("t.db"))?;
         db.execute(
-            "INSERT INTO MountPoints (version_id, path, dev) VALUES (?1, ?2, 7)",
+            "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, 7, 0)",
             rusqlite::params![first.version, mount.as_os_str().as_encoded_bytes()],
         )?;
         drop(db);
@@ -6085,7 +6116,7 @@ mod tests {
                 .iter()
                 .all(|root| root.reason.contains("--accept-unmounted"))
         );
-        assert_eq!(catalog.mount_points()?.get(&mount), Some(&7));
+        assert_eq!(catalog.mount_points()?.get(&mount), Some(&(7, 0)));
 
         let mut request = backup.request(None)?;
         request.accept_unmounted = vec![mount.clone()];
@@ -6097,6 +6128,77 @@ mod tests {
                 .contains(&mount.join("on-the-volume"))
         );
         assert_eq!(catalog.mount_points()?.get(&mount), None);
+
+        Ok(())
+    }
+
+    /// A mount point gone with its volume, or replaced by a file, keeps
+    /// what was below it too; a directory that was mounted on itself, and is
+    /// the same directory now, is walked as it is; and a path that is no
+    /// mount point on record cannot be let go.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mount_point_that_went_with_its_volume_is_carried() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let backup = FileBackup::new()?;
+        let (gone, replaced, itself) = (
+            backup.src.join("gone"),
+            backup.src.join("replaced"),
+            backup.src.join("itself"),
+        );
+        for directory in [&gone, &replaced, &itself] {
+            fs::create_dir(directory)?;
+            fs::write(directory.join("on-it"), b"on it")?;
+        }
+        let first = backup.run().await?;
+        let db = rusqlite::Connection::open(backup.cfg.join("t.db"))?;
+        let itself_stat = fs::metadata(&itself)?;
+        for (path, dev, ino) in [
+            (&gone, 7_u64, 2_u64),
+            (&replaced, 7, 2),
+            (&itself, itself_stat.dev(), itself_stat.ino()),
+        ] {
+            db.execute(
+                "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    first.version,
+                    path.as_os_str().as_encoded_bytes(),
+                    i64::from_ne_bytes(dev.to_ne_bytes()),
+                    i64::from_ne_bytes(ino.to_ne_bytes())
+                ],
+            )?;
+        }
+        drop(db);
+        fs::remove_dir_all(&gone)?;
+        fs::remove_dir_all(&replaced)?;
+        fs::write(&replaced, b"a file now")?;
+        fs::remove_file(itself.join("on-it"))?;
+
+        let second = backup.run().await?;
+        let paths = backup.restored_paths(second.version)?;
+        assert!(paths.contains(&gone.join("on-it")));
+        assert!(paths.contains(&replaced.join("on-it")));
+        assert!(!paths.contains(&replaced));
+        assert!(!paths.contains(&itself.join("on-it")));
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        let unread: Vec<PathBuf> = catalog
+            .unread_roots(second.version)?
+            .into_iter()
+            .map(|root| root.path)
+            .collect();
+        assert_eq!(unread, vec![gone.clone(), replaced.clone()]);
+
+        let mut request = backup.request(None)?;
+        request.accept_unmounted = vec![backup.src.join("elsewhere")];
+        let Err(err) = run(request).await else {
+            return Err(anyhow!("a path that is no mount point was let go"));
+        };
+        assert!(
+            err.to_string()
+                .contains("is not a mount point of the last version"),
+            "{err:#}"
+        );
 
         Ok(())
     }

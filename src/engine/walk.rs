@@ -18,7 +18,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     io::Read,
     os::unix::ffi::OsStrExt,
@@ -64,10 +64,10 @@ pub(crate) enum Walked {
     /// Anything else: a symlink (never followed), a pipe, a socket or a
     /// device.
     Other(PathBuf),
-    /// A directory that something other than the directory it is in is
-    /// mounted on, with the device mounted there (it comes after the
+    /// A directory that a volume is mounted on, with the device and the
+    /// file number of the root of what is mounted there (it comes after the
     /// directory itself).
-    Mount { path: PathBuf, dev: u64 },
+    Mount { path: PathBuf, dev: u64, ino: u64 },
     /// What could not be read, nor told absent: the entry at `path`, and
     /// everything below it when `subtree`; `reason` is why.
     Unread {
@@ -80,11 +80,29 @@ pub(crate) enum Walked {
 /// What a walk knows of the mount points.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Mounts {
-    /// The mount points of the version before.
-    pub before: HashSet<PathBuf>,
+    /// The mount points of the version before, with the device and the
+    /// file number of the root of what was mounted on each.
+    pub before: HashMap<PathBuf, (u64, u64)>,
     /// Those of them that are known to be gone for good: the directories
     /// they were mounted on are walked as they are.
     pub accepted: HashSet<PathBuf>,
+}
+
+impl Mounts {
+    /// Whether `path` is a mount point of the version before that is not
+    /// let go.
+    fn held(&self, path: &Path) -> bool {
+        self.before.contains_key(path) && !self.accepted.contains(path)
+    }
+}
+
+/// Why what was below a mount point is carried.
+fn unmounted(path: &Path) -> String {
+    format!(
+        "a volume was mounted here and is not now; if it is gone for good, run with \
+         --accept-unmounted {}",
+        escaped_path(path)
+    )
 }
 
 /// Walk the directory `root`, which is the canonical path of a directory,
@@ -216,11 +234,12 @@ impl Walk {
                 return;
             }
         };
-        // The root of a filesystem is a mount point whatever it is on.
-        let above = root
-            .parent()
-            .and_then(|parent| statat(CWD, parent, AtFlags::empty()).ok())
-            .map(|stat| device_of(&stat));
+        // The root of a filesystem is a mount point whatever it is on; a
+        // directory above that cannot be looked at tells nothing.
+        let above = root.parent().map(|parent| {
+            statat(CWD, parent, AtFlags::empty())
+                .map_or_else(|_| device_of(&stat), |above| device_of(&above))
+        });
         self.out.push_back(Walked::Directory(root.to_path_buf()));
         self.enter(open_checked(CWD, root, &stat), root, above, chain);
     }
@@ -249,24 +268,18 @@ impl Walk {
             Ok(opened) => opened,
             Err(reason) => return self.unread(path, true, reason),
         };
-        let dev = device_of(&stat);
-        if parent != Some(dev) || is_mount_root(&fd, path) {
+        let (dev, ino) = (device_of(&stat), file_number_of(&stat));
+        if is_mount_root(&fd, path).unwrap_or(parent != Some(dev)) {
             self.out.push_back(Walked::Mount {
                 path: path.to_path_buf(),
                 dev,
+                ino,
             });
-        } else if self.mounts.before.contains(path) && !self.mounts.accepted.contains(path) {
-            // What is there is the directory it was mounted on: what was
-            // below it is not told by it.
-            return self.unread(
-                path,
-                true,
-                format!(
-                    "something was mounted here and nothing is now; if it is gone for good, \
-                     run with --accept-unmounted {}",
-                    escaped_path(path)
-                ),
-            );
+        } else if self.mounts.held(path) && self.mounts.before.get(path) != Some(&(dev, ino)) {
+            // What is there is the directory it was mounted on (not the
+            // directory itself, mounted on itself): what was below it is not
+            // told by it.
+            return self.unread(path, true, unmounted(path));
         }
         let rules = match self.chain_of(fd.as_fd(), path, false, above) {
             Ok(rules) => rules,
@@ -279,6 +292,26 @@ impl Walk {
         let (entries, incomplete) = listing(&fd);
         if let Some(reason) = incomplete {
             self.unread(path, true, reason);
+        } else {
+            // A mount point gone with what was mounted on it, as some
+            // systems remove it once nothing is mounted there.
+            let gone: Vec<PathBuf> = self
+                .mounts
+                .before
+                .keys()
+                .filter(|mount| mount.parent() == Some(path) && self.mounts.held(mount))
+                .filter(|mount| {
+                    !entries
+                        .iter()
+                        .any(|(name, _)| mount.file_name() == Some(name.as_os_str()))
+                })
+                .filter(|mount| !rules.excludes(mount, true))
+                .cloned()
+                .collect();
+            for mount in gone {
+                let reason = unmounted(&mount);
+                self.unread(&mount, true, reason);
+            }
         }
         self.stack.push(Frame {
             fd,
@@ -316,6 +349,12 @@ impl Walk {
         };
         let kind = stat.map_or(listed, |stat| FileType::from_raw_mode(stat.st_mode));
         let is_dir = kind == FileType::Directory;
+        // A mount point that is no directory any more: what was mounted on
+        // it is gone, and what took its name tells nothing of what was below.
+        if !is_dir && self.mounts.held(&path) && !frame.rules.excludes(&path, true) {
+            let reason = unmounted(&path);
+            return self.unread(&path, true, reason);
+        }
         if frame.rules.excludes(&path, is_dir) {
             return;
         }
@@ -380,25 +419,35 @@ fn device_of(stat: &Stat) -> u64 {
     stat.st_dev as u64
 }
 
-/// Whether the directory `fd` (at `path`) is the root of a mount of the
-/// device it shares with the directory it is in (a bind mount), where the
-/// system tells.
-#[cfg(target_os = "linux")]
-fn is_mount_root(fd: &OwnedFd, _path: &Path) -> bool {
-    use rustix::fs::{StatxAttributes, StatxFlags, statx};
-    statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS).is_ok_and(|stat| {
-        stat.stx_attributes_mask
-            .contains(StatxAttributes::MOUNT_ROOT)
-            && stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)
-    })
+/// The file number of what `stat` tells of.
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    clippy::unnecessary_cast
+)]
+fn file_number_of(stat: &Stat) -> u64 {
+    stat.st_ino as u64
 }
 
-/// Whether the directory `fd` (at `path`) is the root of a mount of the
-/// device it shares with the directory it is in (a bind or null mount):
-/// the filesystem it is on is mounted at `path`.
+/// Whether the directory `fd` (at `path`) is the root of a mount, where
+/// the system tells: on Linux by the mount root flag (a btrfs subvolume
+/// has a device of its own and is no mount point). `None`: it does not
+/// tell, and another device than the parent's is taken for one.
+#[cfg(target_os = "linux")]
+fn is_mount_root(fd: &OwnedFd, _path: &Path) -> Option<bool> {
+    use rustix::fs::{StatxAttributes, StatxFlags, statx};
+    let stat = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS).ok()?;
+    stat.stx_attributes_mask
+        .contains(StatxAttributes::MOUNT_ROOT)
+        .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+}
+
+/// Whether the directory `fd` (at `path`) is the root of a mount: the
+/// filesystem it is on is mounted at `path` (a null mount included).
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-fn is_mount_root(fd: &OwnedFd, path: &Path) -> bool {
-    rustix::fs::fstatfs(fd).is_ok_and(|filesystem| {
+fn is_mount_root(fd: &OwnedFd, path: &Path) -> Option<bool> {
+    let filesystem = rustix::fs::fstatfs(fd).ok()?;
+    Some({
         #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
         let on: Vec<u8> = filesystem
             .f_mntonname
@@ -412,8 +461,8 @@ fn is_mount_root(fd: &OwnedFd, path: &Path) -> bool {
 
 /// Whether the directory `fd` is the root of a mount: not told here.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
-fn is_mount_root(_fd: &OwnedFd, _path: &Path) -> bool {
-    false
+fn is_mount_root(_fd: &OwnedFd, _path: &Path) -> Option<bool> {
+    None
 }
 
 /// Open the directory `name` in `parent`, never through a link at its last
@@ -452,7 +501,8 @@ pub(crate) fn raise_descriptor_limit() {
     const OPEN_MAX: u64 = 10240;
     let limit = getrlimit(Resource::Nofile);
     let wanted = limit.maximum.unwrap_or(OPEN_MAX);
-    if limit.current.is_some_and(|current| current >= wanted) {
+    // None: no limit.
+    if limit.current.is_none_or(|current| current >= wanted) {
         return;
     }
     for wanted in [wanted, OPEN_MAX.min(wanted)] {
