@@ -9,8 +9,8 @@ use crate::{
         publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
         walk::{
-            Listed, MountIdentity, Mounts, Walked, is_mounted, listing, mount_identity,
-            open_plainly, unmounted_above, unmounted_at, volume_of, walk,
+            Listed, MountIdentity, Mounts, Walked, listing, mount_identity, open_plainly,
+            unmounted_above, unmounted_at, volume_gone, volume_of, walk,
         },
         wkey,
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
@@ -2133,7 +2133,12 @@ async fn gone_with_its_volume(mounts: &Mounts, directory: &Path) -> bool {
         .iter()
         .filter(|mount| directory.starts_with(mount))
         .max_by_key(|mount| mount.components().count())
-        .is_some_and(|mount| is_mounted(mount) == Some(false));
+        .is_some_and(|mount| {
+            mounts
+                .before
+                .get(mount)
+                .is_some_and(|&recorded| volume_gone(mount, recorded) == Some(true))
+        });
     let absent = |err: io::Error| {
         matches!(
             err.kind(),
@@ -6663,7 +6668,9 @@ mod tests {
         let tmp = TempRoot::new()?;
         let vol = tmp.path().join("vol");
         fs::create_dir_all(vol.join("locked/data"))?;
+        // Each on record with a root that is not the directory there now.
         let mounts = |accepted: &Path| Mounts {
+            before: [(accepted.to_path_buf(), (7, 2))].into_iter().collect(),
             accepted: [accepted.to_path_buf()].into_iter().collect(),
             ..Mounts::default()
         };

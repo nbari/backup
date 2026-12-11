@@ -162,25 +162,9 @@ pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Vec<(PathBuf, u64
         .before
         .iter()
         .filter(|(mount, _)| path.starts_with(mount) && mounts.held(mount))
-        .filter(|(mount, recorded)| {
-            let Ok(stat) = statat(CWD, mount.as_path(), AtFlags::SYMLINK_NOFOLLOW) else {
-                return true;
-            };
-            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                return true;
-            }
-            // A look that fails tells nothing: what was on it is carried.
-            let Ok(told) = mount_root_at(mount) else {
-                return true;
-            };
-            let mounted = told.unwrap_or_else(|| {
-                mount.parent().is_none_or(|parent| {
-                    statat(CWD, parent, AtFlags::empty())
-                        .is_ok_and(|above| device_of(&above) != device_of(&stat))
-                })
-            });
-            !mounted && **recorded != (device_of(&stat), file_number_of(&stat))
-        })
+        // One that cannot be told is taken for gone: what was on it is
+        // carried.
+        .filter(|(mount, recorded)| volume_gone(mount, **recorded).unwrap_or(true))
         .map(|(mount, &(dev, ino))| (mount.clone(), dev, ino))
         .collect();
     gone.sort_by_key(|(mount, ..)| mount.components().count());
@@ -305,26 +289,34 @@ fn mount_number(_fd: &OwnedFd) -> Option<u64> {
     None
 }
 
-/// Whether a volume is mounted on the directory `path` now; `None` when
-/// that cannot be told.
-pub(crate) fn is_mounted(path: &Path) -> Option<bool> {
-    let stat = match statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+/// Whether the volume on record at the mount point `mount`, whose root had
+/// the device and file number `recorded`, is gone now: nothing is there, or
+/// something other than a directory, or a directory that is neither that
+/// root nor the root of a mount. `None` when that cannot be told.
+pub(crate) fn volume_gone(mount: &Path, recorded: (u64, u64)) -> Option<bool> {
+    let stat = match statat(CWD, mount, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
-        Err(Errno::NOENT | Errno::NOTDIR) => return Some(false),
+        Err(Errno::NOENT | Errno::NOTDIR) => return Some(true),
         Err(_) => return None,
     };
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Some(true);
+    }
+    // The root on record, mounted or the directory mounted on itself.
+    if recorded == (device_of(&stat), file_number_of(&stat)) {
         return Some(false);
     }
-    // A look that fails tells nothing; where the system does not tell, the
-    // device tells only that something is mounted (a mount of the same
-    // device cannot be ruled out).
-    mount_root_at(path).ok()?.or_else(|| match path.parent() {
-        None => Some(true),
-        Some(parent) => statat(CWD, parent, AtFlags::empty())
-            .ok()
-            .and_then(|above| (device_of(&above) != device_of(&stat)).then_some(true)),
-    })
+    let mounted = match mount_root_at(mount).ok()? {
+        Some(mounted) => mounted,
+        // Not told: another device than its parent's is a mount.
+        None => match mount.parent() {
+            None => true,
+            Some(parent) => {
+                device_of(&statat(CWD, parent, AtFlags::empty()).ok()?) != device_of(&stat)
+            }
+        },
+    };
+    Some(!mounted)
 }
 
 /// The nearest mount point at or above the directory `path` (or the
@@ -760,7 +752,11 @@ fn is_mount_root(fd: &OwnedFd, path: &Path) -> Option<bool> {
 #[cfg(target_os = "linux")]
 fn mount_root_at(path: &Path) -> rustix::io::Result<Option<bool>> {
     use rustix::fs::{StatxAttributes, StatxFlags, statx};
-    let stat = statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS)?;
+    // A system without the call does not tell.
+    let stat = match statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS) {
+        Err(Errno::NOSYS) => return Ok(None),
+        looked => looked?,
+    };
     Ok(stat
         .stx_attributes_mask
         .contains(StatxAttributes::MOUNT_ROOT)
@@ -1137,9 +1133,20 @@ mod tests {
             matches!(through.as_slice(), [Walked::Unread { subtree: true, .. }]),
             "{through:?}"
         );
-        assert_eq!(is_mounted(Path::new("/")), Some(true));
-        assert_eq!(is_mounted(&top.join("a")), Some(false));
-        assert_eq!(is_mounted(&top.join("nothing")), Some(false));
+        let root = statat(CWD, "/", AtFlags::empty())?;
+        let a = statat(CWD, top.join("a"), AtFlags::SYMLINK_NOFOLLOW)?;
+        let elsewhere = (device_of(&a).wrapping_add(1), 2);
+        assert_eq!(volume_gone(Path::new("/"), elsewhere), Some(false));
+        assert_eq!(
+            volume_gone(Path::new("/"), (device_of(&root), file_number_of(&root))),
+            Some(false)
+        );
+        assert_eq!(volume_gone(&top.join("a"), elsewhere), Some(true));
+        assert_eq!(
+            volume_gone(&top.join("a"), (device_of(&a), file_number_of(&a))),
+            Some(false)
+        );
+        assert_eq!(volume_gone(&top.join("nothing"), elsewhere), Some(true));
 
         let elsewhere = Mounts {
             root_mount: Some(MountIdentity {
