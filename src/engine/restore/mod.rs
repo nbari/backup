@@ -236,6 +236,9 @@ pub struct RestoreReport {
     /// restored into did not keep the mode they were given (one without
     /// modes, such as FAT).
     pub wider: Vec<(PathBuf, String)>,
+    /// The directories of the restore that could not be removed, below the
+    /// directory restored into, and why.
+    pub left_behind: Vec<(PathBuf, String)>,
     /// The entries that were not written because something has their name.
     pub existing: Vec<PathBuf>,
     /// The entries that could not be restored, each with the reason.
@@ -256,7 +259,7 @@ impl RestoreReport {
     /// Whether every selected entry is in place, but those left out.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.existing.is_empty() && self.failed.is_empty()
+        self.existing.is_empty() && self.failed.is_empty() && self.left_behind.is_empty()
     }
 }
 
@@ -781,7 +784,7 @@ async fn settle_directories(
     // The directories files were made in go first: their removal changes the
     // time of the directory they are in.
     for (so_far, why) in context.output.remove_stagings() {
-        report.failed.push((Path::new("/").join(so_far), why));
+        report.left_behind.push((context.root.join(so_far), why));
     }
     for (directory, names, made) in prepared.into_iter().rev() {
         let output = context.output.clone();

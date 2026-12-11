@@ -141,17 +141,21 @@ pub(super) struct Output {
     /// mounted with an owner of its own): learnt when first needed.
     volume_owners: Mutex<HashMap<i128, u32>>,
     /// The directory each file is made, filled and given its attributes in
-    /// before it is put in place, by the directory it is put in: one for
-    /// each, made when first needed, that nobody but the restorer may open
-    /// ([`Output::staging_in`]).
-    stagings: Mutex<HashMap<Inode, Arc<Staging>>>,
+    /// before it is put in place, by the directory it is put in, with the
+    /// count of the files that are in it: one for each, made when first
+    /// needed, that nobody but the restorer may open, and removed when the
+    /// last file in it is done ([`Output::staging_in`]). So a restore holds
+    /// open, and leaves if it is killed, no more of them than files on the
+    /// way.
+    stagings: Mutex<HashMap<Inode, (Arc<Staging>, usize)>>,
 }
 
 /// A directory of the restore in a directory files are put in (see
 /// [`Output::staging_in`]).
 struct Staging {
-    /// The directory it is in.
+    /// The directory it is in, and what that is.
     parent: OwnedFd,
+    at: Inode,
     /// The path of that directory below the root, for what is said of it.
     so_far: PathBuf,
     private: Private,
@@ -245,12 +249,28 @@ pub(super) enum Found {
 }
 
 /// What is said, after `err`, of a directory that could not be opened: one
-/// its owner may not read is not opened, even to be written in.
+/// the restorer may not read is not opened, even to be written in.
 fn unreadable(err: Errno) -> &'static str {
     if err == Errno::ACCESS {
-        " (a directory is opened to be restored into: its owner has to be allowed to read it)"
+        " (a directory is opened to be restored into: whoever restores has to be allowed to \
+         read it, and to search the directories on the way)"
     } else {
         ""
+    }
+}
+
+/// Leave `directory` to its owner alone, with `mode` (owner bits alone),
+/// and say what came of it, as the directory tells it after.
+fn narrow(directory: &File, mode: u32) -> String {
+    match rustix::fs::fchmod(directory, as_mode(mode))
+        .and_then(|()| fstat(directory))
+        .map(|stat| permissions_of(&stat))
+    {
+        Ok(now) if !gives_more(now, 0o700) => {
+            format!(", so it was left to its owner alone (mode {now:04o})")
+        }
+        Ok(now) => format!(", and it kept mode {now:04o}"),
+        Err(err) => format!(", and it could not be left to its owner alone: {err}"),
     }
 }
 
@@ -384,12 +404,9 @@ impl Output {
             return Ok(Stage::Exists);
         }
 
-        let staging = self
-            .staging_in(&directory, &so_far)
+        let (staging, temporary, file) = self
+            .staged_in(&directory, &so_far)
             .map_err(|err| anyhow!("cannot create a file in its directory: {err:#}"))?;
-        let (temporary, file) = self
-            .create_temporary(&staging.private.fd)
-            .map_err(|err| anyhow!("cannot create a file in its directory: {err}"))?;
 
         Ok(Stage::At(Staged {
             output: self.clone(),
@@ -400,7 +417,37 @@ impl Output {
             temporary,
             file: Arc::new(File::from(file)),
             settled: false,
+            left: false,
         }))
+    }
+
+    /// A temporary file in the staging of `directory` (at `so_far`): in
+    /// another one if that one is gone (removed by someone who may write in
+    /// `directory`).
+    fn staged_in(
+        &self,
+        directory: &OwnedFd,
+        so_far: &Path,
+    ) -> Result<(Arc<Staging>, Temporary, OwnedFd)> {
+        let mut tries = 2;
+        loop {
+            let staging = self.staging_in(directory, so_far)?;
+            match self.create_temporary(&staging.private.fd) {
+                Ok((temporary, file)) => return Ok((staging, temporary, file)),
+                Err(err) => {
+                    tries -= 1;
+                    let gone = err.downcast_ref::<Errno>() == Some(&Errno::NOENT);
+                    if gone {
+                        self.forget_staging(&staging);
+                    } else if let Err(left) = self.leave_staging(&staging) {
+                        return Err(anyhow!("{err:#} (and {left:#})"));
+                    }
+                    if !gone || tries == 0 {
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
 
     /// Open the directories `parents` lead to from the root, one at a time,
@@ -440,6 +487,14 @@ impl Output {
             let inode = inode_of(&stat);
             if self.kept_out.contains(&inode) {
                 return Err(at(anyhow!("{BELONGS_TO_THE_BACKUP}")));
+            }
+            // A volume with short names (FAT) may give a directory of the
+            // backup the name of one this restore makes its files in.
+            if self.files().staged.contains(&inode) {
+                return Err(at(anyhow!(
+                    "its name is, on this filesystem, the name of a temporary directory of this \
+                     restore"
+                )));
             }
             // Made here, it is the restore's: one of another owner is
             // something that took its name since.
@@ -586,31 +641,68 @@ impl Output {
     /// # Errors
     /// Returns an error if it cannot be made, or made the restore's alone.
     fn staging_in(&self, directory: &OwnedFd, so_far: &Path) -> Result<Arc<Staging>> {
-        let inode = inode_of(&fstat(directory)?);
+        let at = inode_of(&fstat(directory)?);
         let mut stagings = self.stagings.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(staging) = stagings.get(&inode) {
+        if let Some((staging, users)) = stagings.get_mut(&at) {
+            *users += 1;
             return Ok(staging.clone());
         }
         let staging = Arc::new(Staging {
             parent: directory.try_clone()?,
+            at,
             so_far: so_far.to_path_buf(),
             private: self.create_private(directory)?,
         });
-        stagings.insert(inode, staging.clone());
+        stagings.insert(at, (staging.clone(), 1));
         Ok(staging)
     }
 
-    /// Remove the directories files were made in ([`Output::staging_in`]),
-    /// before the directories they are in are given their times. With each
-    /// that could not be removed: the path of its directory below the root,
-    /// and why.
+    /// Done with `staging` for one file: removed when no other file is in
+    /// it.
+    ///
+    /// # Errors
+    /// Returns an error if it was the last, and could not be removed.
+    fn leave_staging(&self, staging: &Arc<Staging>) -> Result<()> {
+        {
+            let mut stagings = self.stagings.lock().unwrap_or_else(PoisonError::into_inner);
+            match stagings.get_mut(&staging.at) {
+                Some((held, users)) if Arc::ptr_eq(held, staging) => {
+                    *users -= 1;
+                    if *users > 0 {
+                        return Ok(());
+                    }
+                    stagings.remove(&staging.at);
+                }
+                // Forgotten already (see [`Output::forget_staging`]).
+                _ => return Ok(()),
+            }
+        }
+        self.remove_private(&staging.parent, &staging.private)
+    }
+
+    /// Forget `staging`, which is gone: the next file in its directory
+    /// makes another.
+    fn forget_staging(&self, staging: &Arc<Staging>) {
+        let mut stagings = self.stagings.lock().unwrap_or_else(PoisonError::into_inner);
+        if stagings
+            .get(&staging.at)
+            .is_some_and(|(held, _)| Arc::ptr_eq(held, staging))
+        {
+            stagings.remove(&staging.at);
+        }
+    }
+
+    /// Remove what is left of the directories files were made in
+    /// ([`Output::staging_in`]): none, unless a file was not done with.
+    /// With each that could not be removed: the path of its directory below
+    /// the root, and why.
     pub(super) fn remove_stagings(&self) -> Vec<(PathBuf, String)> {
         let stagings: Vec<Arc<Staging>> = self
             .stagings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
-            .map(|(_, staging)| staging)
+            .map(|(_, (staging, _))| staging)
             .collect();
         stagings
             .iter()
@@ -749,7 +841,8 @@ impl Output {
             // A step after its mode may have failed: it is left no wider
             // than it was while it was filled.
             Err(err) => {
-                let wider = fstat(&directory).is_ok_and(|now| {
+                // One whose mode cannot be read is taken as wider.
+                let wider = fstat(&directory).map_or(true, |now| {
                     let asked = mode_for(attributes, now.st_uid, now.st_gid);
                     matches!(
                         given(&now, asked, (attributes.uid, attributes.gid)),
@@ -759,37 +852,20 @@ impl Output {
                 if self.wider_modes || !wider {
                     return Err(err);
                 }
-                return Err(match rustix::fs::fchmod(&directory, DIRECTORY_MODE) {
-                    Ok(()) => {
-                        anyhow!("{err:#} (it had a wider mode, and was left to its owner alone)")
-                    }
-                    Err(left) => anyhow!(
-                        "{err:#} (and it had a wider mode, and could not be left to its owner \
-                         alone: {left})"
-                    ),
-                });
+                return Err(anyhow!(
+                    "{err:#} (it may give more than on record{})",
+                    narrow(&directory, 0o700)
+                ));
             }
         };
         if let Given::Wider(taken) = applied
             && !self.wider_modes
         {
             // Filled already: it is left to its owner alone, and told.
-            let narrowed = rustix::fs::fchmod(&directory, as_mode(taken.mode & 0o700))
-                .map_err(anyhow::Error::from)
-                .and_then(|()| Ok(permissions_of(&fstat(&directory)?)))
-                .map_or_else(
-                    |err| format!(" (and it could not be left to its owner alone: {err:#})"),
-                    |now| {
-                        if gives_more(now, 0o700) {
-                            format!(" (and it kept mode {now:04o}: the volume keeps no modes)")
-                        } else {
-                            format!(", so it was left to its owner alone (mode {now:04o})")
-                        }
-                    },
-                );
             return Err(anyhow!(
-                "it took a wider mode ({:04o}) than it was given{narrowed}: {WIDER}",
-                taken.mode
+                "it took a wider mode ({:04o}) than it was given{}: {WIDER}",
+                taken.mode,
+                narrow(&directory, taken.mode & 0o700)
             ));
         }
         Ok(Settled::Applied(applied))
@@ -1009,22 +1085,22 @@ impl Output {
             }
             // Nobody else may write in it, whatever a default ACL gave.
             let alone = |stat: &rustix::fs::Stat| !gives_more(permissions_of(stat), 0o700);
+            // A mode the volume does not keep, or a change of mode it
+            // refuses, is what `wider_modes` takes; anything else fails.
             let made_alone = if alone(&stat) {
                 Ok(())
             } else {
-                rustix::fs::fchmod(&fd, DIRECTORY_MODE)
-                    .and_then(|()| fstat(&fd))
-                    .map_err(|err| format!(": {err}"))
-                    .and_then(|stat| {
-                        if alone(&stat) {
-                            Ok(())
-                        } else {
-                            Err(format!(" (it keeps mode {:04o})", permissions_of(&stat)))
-                        }
-                    })
+                match rustix::fs::fchmod(&fd, DIRECTORY_MODE).and_then(|()| fstat(&fd)) {
+                    Ok(stat) if alone(&stat) => Ok(()),
+                    Ok(stat) => Err((
+                        true,
+                        format!(" (it keeps mode {:04o})", permissions_of(&stat)),
+                    )),
+                    Err(err) => Err((is_owner_not_given(err), format!(": {err}"))),
+                }
             };
-            if let Err(why) = made_alone
-                && !self.wider_modes
+            if let Err((wide, why)) = made_alone
+                && !(wide && self.wider_modes)
             {
                 let left = match remove_own(directory, &name, inode, AtFlags::REMOVEDIR) {
                     Ok(()) => String::new(),
@@ -1066,7 +1142,7 @@ impl Output {
         let removed = inside
             .and_then(|()| remove_own(directory, &private.name, private.inode, AtFlags::REMOVEDIR));
         match removed {
-            Ok(()) => {
+            Ok(()) | Err(Errno::NOENT) => {
                 self.files().staged.remove(&private.inode);
                 Ok(())
             }
@@ -1411,6 +1487,8 @@ pub(super) struct Staged {
     file: Arc<File>,
     /// The temporary name is dealt with: gone, or told that it is not.
     settled: bool,
+    /// Done with its staging.
+    left: bool,
 }
 
 impl Staged {
@@ -1470,11 +1548,19 @@ impl Staged {
             FileType::RegularFile,
             &mut moved,
         );
-        if let Err(err) = self.remove_temporary(moved) {
+        let removed = self.remove_temporary(moved);
+        let staging = self.leave_staging();
+        if let Err(err) = removed {
             let left = escaped_path(&self.temporary_path());
             return Err(match placed {
                 Ok(_) => anyhow!("its temporary file {left} was not removed: {err}"),
                 Err(cause) => anyhow!("{cause} (and {left} was not removed: {err})"),
+            });
+        }
+        if let Err(err) = staging {
+            return Err(match placed {
+                Ok(_) => err,
+                Err(cause) => anyhow!("{cause} (and {err:#})"),
             });
         }
 
@@ -1490,10 +1576,13 @@ impl Staged {
     /// Returns an error, which says where the file is, if it could not be
     /// removed.
     pub(super) fn discard(mut self) -> Result<()> {
-        self.remove_temporary(false).map_err(|err| {
+        let removed = self.remove_temporary(false);
+        let staging = self.leave_staging();
+        removed.map_err(|err| {
             let left = escaped_path(&self.temporary_path());
             anyhow!("its temporary file {left} was not removed: {err}")
-        })
+        })?;
+        staging
     }
 
     /// Take the temporary name away, unless it was `moved` to be the name of
@@ -1525,6 +1614,14 @@ impl Staged {
 }
 
 impl Staged {
+    /// Done with its staging (see [`Output::leave_staging`]), once.
+    fn leave_staging(&mut self) -> Result<()> {
+        if std::mem::replace(&mut self.left, true) {
+            return Ok(());
+        }
+        self.output.leave_staging(&self.staging)
+    }
+
     /// Where its temporary file is below the root.
     fn temporary_path(&self) -> PathBuf {
         self.so_far
@@ -1540,6 +1637,7 @@ impl Drop for Staged {
             // as a temporary file.
             let _ = self.remove_temporary(false);
         }
+        let _ = self.leave_staging();
     }
 }
 
@@ -2097,14 +2195,14 @@ mod tests {
         while let Some(directory) = directories.pop() {
             for entry in std::fs::read_dir(directory)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    directories.push(entry.path());
-                } else if entry
+                if entry
                     .file_name()
                     .to_string_lossy()
                     .contains(".backup-restore.")
                 {
                     left.push(entry.path());
+                } else if entry.file_type()?.is_dir() {
+                    directories.push(entry.path());
                 }
             }
         }
@@ -2780,6 +2878,50 @@ mod tests {
         Ok(())
     }
 
+    /// A staging is held only while a file is in it: files in many
+    /// directories, done one after another, hold none open after, and leave
+    /// nothing.
+    #[test]
+    fn a_staging_lives_while_a_file_is_in_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+        for n in 0..50 {
+            let name = format!("d{n}");
+            output.write_staged(&names(&[name.as_str(), "f"]), b"x")?;
+            assert!(
+                output
+                    .stagings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+            );
+        }
+        assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    /// A directory on the way whose name leads to a directory this restore
+    /// makes its files in (a short name on FAT) is refused, not gone into.
+    #[test]
+    fn a_staging_is_no_directory_on_the_way() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+        let short = dir.path().join("short");
+        std::fs::create_dir(&short)?;
+        let identity = inode_of(&lstat(&short)?);
+        output.files().staged.insert(identity);
+        let Err(err) = output.write(&names(&["short", "f"]), b"x") else {
+            return Err(anyhow!("wrote into a temporary directory of the restore"));
+        };
+        assert!(
+            err.to_string()
+                .contains("temporary directory of this restore"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_dir(&short)?.count(), 0);
+        Ok(())
+    }
+
     /// A directory above what is selected is opened to its owner only when
     /// something is made in it, not when it is only gone through.
     #[test]
@@ -2847,7 +2989,9 @@ mod tests {
     /// filesystem compares names, fails: the temporary file is not taken for a
     /// file that exists, and it is not replaced. Here the name is the one the
     /// file's own temporary file gets, and then that of the temporary file of
-    /// another writer.
+    /// another writer. (The name a restore takes next is the one of the
+    /// directory its file is made in, which is known as a temporary file of
+    /// the restore as well.)
     #[test]
     fn a_name_that_leads_to_a_temporary_file_fails() -> Result<()> {
         for overwrite in [false, true] {
