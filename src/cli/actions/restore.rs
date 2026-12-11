@@ -95,9 +95,9 @@ fn conclude(report: &RestoreReport) -> Result<()> {
         );
         let left = match report.left_behind.len() {
             0 => None,
-            1 => Some("a temporary directory of the restore was left behind".to_string()),
+            1 => Some("a temporary entry of the restore may be left behind".to_string()),
             n => Some(format!(
-                "{n} temporary directories of the restore were left behind"
+                "{n} temporary entries of the restore may be left behind"
             )),
         };
         let unrestored = report.selected - report.restored;
@@ -156,7 +156,7 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
         .map(|(path, reason)| (path.as_path(), Some(reason.as_str())));
     let problems: Vec<(&Path, Option<&str>)> = failed.chain(existing).collect();
     for (path, why) in &report.left_behind {
-        lines.push(format!("Left behind in {}: {why}", escaped_path(path)));
+        lines.push(format!("Not cleaned up in {}: {why}", escaped_path(path)));
     }
     for (path, why) in report.left_out.iter().take(FAILURES_SHOWN) {
         lines.push(format!("Left out: {}: {why}", escaped_path(path)));

@@ -484,9 +484,14 @@ impl Output {
                 Err(err) => {
                     tries -= 1;
                     // Gone only if its name no longer leads to it.
+                    // Gone only if its name is seen to lead nowhere, or
+                    // elsewhere: a look that fails tells nothing.
                     let gone = err.downcast_ref::<Errno>() == Some(&Errno::NOENT)
-                        && statat(directory, &staging.private.name, AtFlags::SYMLINK_NOFOLLOW)
-                            .map_or(true, |stat| inode_of(&stat) != staging.private.inode);
+                        && match statat(directory, &staging.private.name, AtFlags::SYMLINK_NOFOLLOW)
+                        {
+                            Ok(stat) => inode_of(&stat) != staging.private.inode,
+                            Err(look) => look == Errno::NOENT,
+                        };
                     if gone {
                         self.forget_staging(&staging);
                     } else if let Err(left) = self.leave_staging(&staging) {
@@ -969,7 +974,14 @@ impl Output {
         let removed = self.remove_private(&directory, &private);
         match (made, removed) {
             (Ok(made), Ok(())) => Ok(made),
-            (Ok(_), Err(left)) => Err(left),
+            // In place: what is left is told apart.
+            (Ok(made), Err(left)) => {
+                self.left_behind
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((parents.iter().collect(), format!("{left:#}")));
+                Ok(made)
+            }
             (Err(err), Ok(())) => Err(err),
             (Err(err), Err(left)) => Err(anyhow!("{err} (and {left})")),
         }

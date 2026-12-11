@@ -237,8 +237,9 @@ pub struct RestoreReport {
     /// restored into did not keep the mode they were given (one without
     /// modes, such as FAT).
     pub wider: Vec<(PathBuf, String)>,
-    /// The directories of the restore that could not be removed, below the
-    /// directory restored into, and why.
+    /// What the restore made for its own use and could not remove, or could
+    /// not tell it removed: the directory it is in, below the directory
+    /// restored into, and why.
     pub left_behind: Vec<(PathBuf, String)>,
     /// The entries that were not written because something has their name.
     pub existing: Vec<PathBuf>,
