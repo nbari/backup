@@ -112,10 +112,10 @@ pub(crate) struct Mounts {
     /// Those of them that are known to be gone for good: the directories
     /// they were mounted on are walked as they are.
     pub accepted: HashSet<PathBuf>,
-    /// The device the root was on when the volumes it is on were looked at:
-    /// a root on another one by the walk is not the root they told of (a
-    /// volume was unmounted or mounted in between).
-    pub root_device: Option<u64>,
+    /// The mount the root was on when the volumes it is on were looked at
+    /// ([`mount_identity`]): a root on another one by the walk is not the
+    /// root they told of (a volume was unmounted or mounted in between).
+    pub root_mount: Option<MountIdentity>,
 }
 
 impl Mounts {
@@ -186,37 +186,134 @@ pub(crate) fn unmounted_above(mounts: &Mounts, path: &Path) -> Vec<(PathBuf, u64
 /// Open the directory at the absolute `path` one name at a time from the
 /// root, never through a link: what is opened is the directory the path
 /// names, reached the way it reads.
+///
+/// The directories on the way are only gone through (a search-only
+/// descriptor, where the system has one), so one that can be gone through
+/// and not listed is no obstacle; the last one is opened to be listed, or
+/// only gone through when it cannot be listed.
 pub(crate) fn open_plainly(path: &Path) -> std::io::Result<OwnedFd> {
     use std::path::Component;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut at = openat(CWD, "/", flags, Mode::empty())?;
-    for component in path.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(name) => at = openat(&at, name, flags, Mode::empty())?,
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "not a plain absolute path",
-                ));
-            }
-        }
+    let plain = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let names: Vec<&OsStr> = path
+        .components()
+        .filter(|component| *component != Component::RootDir)
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a plain absolute path",
+            )),
+        })
+        .collect::<std::io::Result<_>>()?;
+    if !path.has_root() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a plain absolute path",
+        ));
+    }
+    let mut at = openat(CWD, "/", OFlags::RDONLY | plain, Mode::empty())?;
+    for (index, name) in names.iter().enumerate() {
+        let last = index + 1 == names.len();
+        let listed = last
+            .then(|| openat(&at, *name, OFlags::RDONLY | plain, Mode::empty()))
+            .and_then(|opened| match opened {
+                Err(Errno::ACCESS) => None,
+                opened => Some(opened),
+            });
+        at = match listed {
+            Some(opened) => opened?,
+            None => openat(&at, *name, search_only() | plain, Mode::empty())?,
+        };
     }
     Ok(at)
 }
 
-/// Whether a volume is mounted on the directory `path` now.
-pub(crate) fn is_mounted(path: &Path) -> bool {
-    let Ok(stat) = statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) else {
-        return false;
+/// The flags of a descriptor that a directory is only gone through with.
+fn search_only() -> OFlags {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    return OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::cast_sign_loss)]
+    return OFlags::from_bits_retain(libc::O_SEARCH as u32);
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+    return OFlags::RDONLY;
+}
+
+/// What tells one mount from another: the device, and the mount's own
+/// number where the system gives one (two mounts of one device, a bind
+/// mount, are told apart by it alone).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MountIdentity {
+    dev: u64,
+    mount: Option<u64>,
+}
+
+impl MountIdentity {
+    /// Whether the open `fd` is on this mount, as far as both tell; not
+    /// when `fd` cannot be looked at.
+    pub(crate) fn is_that_of(self, fd: &OwnedFd) -> bool {
+        fstat(fd).is_ok_and(|stat| self.same_as(mount_identity_of(fd, &stat)))
+    }
+
+    /// Whether `other` is the same mount, as far as both tell.
+    fn same_as(self, other: Self) -> bool {
+        self.dev == other.dev
+            && match (self.mount, other.mount) {
+                (Some(this), Some(that)) => this == that,
+                _ => true,
+            }
+    }
+}
+
+/// The mount the entry at `path` is on, its path followed; `None` when it
+/// cannot be looked at.
+pub(crate) fn mount_identity(path: &Path) -> Option<MountIdentity> {
+    let stat = statat(CWD, path, AtFlags::empty()).ok()?;
+    let fd = openat(CWD, path, search_only() | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    Some(mount_identity_of(&fd, &stat))
+}
+
+/// The mount of the open `fd`, whose `fstat` is `stat`.
+fn mount_identity_of(fd: &OwnedFd, stat: &Stat) -> MountIdentity {
+    MountIdentity {
+        dev: device_of(stat),
+        mount: mount_number(fd),
+    }
+}
+
+/// The number of the mount `fd` is on, where the system gives one.
+#[cfg(target_os = "linux")]
+fn mount_number(fd: &OwnedFd) -> Option<u64> {
+    use rustix::fs::{StatxFlags, statx};
+    let stat = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+    StatxFlags::from_bits_retain(stat.stx_mask)
+        .contains(StatxFlags::MNT_ID)
+        .then_some(stat.stx_mnt_id)
+}
+
+/// The number of the mount `fd` is on: not given here.
+#[cfg(not(target_os = "linux"))]
+fn mount_number(_fd: &OwnedFd) -> Option<u64> {
+    None
+}
+
+/// Whether a volume is mounted on the directory `path` now; `None` when
+/// that cannot be told.
+pub(crate) fn is_mounted(path: &Path) -> Option<bool> {
+    let stat = match statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::NOENT | Errno::NOTDIR) => return Some(false),
+        Err(_) => return None,
     };
-    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-        && mount_root_at(path).unwrap_or_else(|| {
-            path.parent().is_none_or(|parent| {
-                statat(CWD, parent, AtFlags::empty())
-                    .is_ok_and(|above| device_of(&above) != device_of(&stat))
-            })
-        })
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Some(false);
+    }
+    mount_root_at(path).or_else(|| match path.parent() {
+        None => Some(true),
+        Some(parent) => statat(CWD, parent, AtFlags::empty())
+            .ok()
+            .map(|above| device_of(&above) != device_of(&stat)),
+    })
 }
 
 /// The nearest mount point at or above the directory `path` (or the
@@ -383,15 +480,23 @@ impl Walk {
                 }
             }
         }
-        let stat = match statat(CWD, root, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => stat,
-            Ok(_) => {
-                self.unread(root, true, "it is not a directory".to_string());
-                return;
+        // Reached the way its path reads, never through a link put on the
+        // way since it was added.
+        let (fd, stat) = match open_plainly(root).and_then(|fd| Ok((fstat(&fd)?, fd))) {
+            Ok((stat, fd)) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+                (fd, stat)
             }
+            Ok(_) => return self.unread(root, true, "it is not a directory".to_string()),
             Err(err) => {
-                self.unread(root, true, err.to_string());
-                return;
+                let reason = if matches!(err.raw_os_error(), Some(code) if code == Errno::LOOP.raw_os_error() || code == Errno::NOTDIR.raw_os_error() || code == Errno::MLINK.raw_os_error())
+                {
+                    "something on the way to it is no directory now (a link, for one); add \
+                     the source again with `edit` if it moved"
+                        .to_string()
+                } else {
+                    err.to_string()
+                };
+                return self.unread(root, true, reason);
             }
         };
         // The root of a filesystem is a mount point whatever it is on; a
@@ -402,13 +507,13 @@ impl Walk {
         });
         if self
             .mounts
-            .root_device
-            .is_some_and(|expected| expected != device_of(&stat))
+            .root_mount
+            .is_some_and(|expected| !expected.same_as(mount_identity_of(&fd, &stat)))
         {
             let reason = "the volume it is on changed as it was walked".to_string();
             return self.unread(root, true, reason);
         }
-        self.enter(open_checked(CWD, root, &stat), root, above, chain);
+        self.enter(Ok((fd, stat)), root, above, chain);
     }
 
     /// Tell `path` as unread.
@@ -533,7 +638,7 @@ impl Walk {
                 self.out.push_back(Walked::File(Listed { path, directory }));
             }
             (FileType::Directory, Some(stat)) => {
-                let opened = open_checked(frame.fd.as_fd(), Path::new(name), &stat);
+                let opened = open_checked(frame.fd.as_fd(), Path::new(name), &path, &stat);
                 let (rules, parent) = (frame.rules.clone(), frame.dev);
                 self.enter(opened, &path, Some(parent), rules);
             }
@@ -666,15 +771,17 @@ fn is_mount_root(_fd: &OwnedFd, _path: &Path) -> Option<bool> {
     None
 }
 
-/// Open the directory `name` in `parent`, never through a link at its last
-/// component, and check that it is the directory that was `seen` there (by
-/// device and file number), or else a volume mounted on it as it was opened
-/// (an automount, which only an open sets off): another device than the one
-/// seen, which its name leads to once it is open. A directory of the same
-/// device moved into its place is not that.
+/// Open the directory `name` (at `path`) in `parent`, never through a link
+/// at its last component, and check that it is the directory that was
+/// `seen` there (by device and file number), or else a volume mounted on it
+/// as it was opened (an automount, which only an open sets off): the root of
+/// a mount, on another device than the one seen, which its name leads to
+/// once it is open. A directory moved into its place, or the one a volume
+/// that was unmounted leaves, is not that.
 fn open_checked(
     parent: BorrowedFd<'_>,
     name: &Path,
+    path: &Path,
     seen: &Stat,
 ) -> Result<(OwnedFd, Stat), String> {
     const REPLACED: &str = "it was replaced as it was listed";
@@ -688,6 +795,7 @@ fn open_checked(
     let same = |stat: &Stat| stat.st_dev == opened.st_dev && stat.st_ino == opened.st_ino;
     let mounted = || {
         opened.st_dev != seen.st_dev
+            && is_mount_root(&fd, path) == Some(true)
             && statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|now| same(&now))
     };
     if same(seen) || mounted() {
@@ -781,7 +889,7 @@ fn rules_in(
 /// The entries of the directory `fd`, with the type the listing gives each
 /// (`Unknown` where it gives none), and why the listing did not run to its
 /// end, if it did not.
-fn listing(fd: &OwnedFd) -> (Vec<(OsString, FileType)>, Option<String>) {
+pub(crate) fn listing(fd: &OwnedFd) -> (Vec<(OsString, FileType)>, Option<String>) {
     let mut entries = Vec::new();
     let dir = match Dir::read_from(fd) {
         Ok(dir) => dir,
@@ -993,16 +1101,30 @@ mod tests {
         let seen = statat(CWD, top.join("a"), AtFlags::SYMLINK_NOFOLLOW)?;
         fs::rename(top.join("a"), top.join("old"))?;
         fs::rename(top.join("b"), top.join("a"))?;
-        assert!(open_checked(CWD, &top.join("a"), &seen).is_err());
+        assert!(open_checked(CWD, &top.join("a"), &top.join("a"), &seen).is_err());
         let now = statat(CWD, top.join("a"), AtFlags::SYMLINK_NOFOLLOW)?;
-        assert!(open_checked(CWD, &top.join("a"), &now).is_ok());
+        assert!(open_checked(CWD, &top.join("a"), &top.join("a"), &now).is_ok());
 
         std::os::unix::fs::symlink(top.join("a"), top.join("link"))?;
         assert!(open_plainly(&top.join("a/g")).is_ok());
         assert!(open_plainly(&top.join("link/g")).is_err());
 
+        // A root with a link on the way to it is not walked through it.
+        let through: Vec<Walked> =
+            walk(&top.join("link"), IgnoreRules::none(), Mounts::default()).collect();
+        assert!(
+            matches!(through.as_slice(), [Walked::Unread { subtree: true, .. }]),
+            "{through:?}"
+        );
+        assert_eq!(is_mounted(Path::new("/")), Some(true));
+        assert_eq!(is_mounted(&top.join("a")), Some(false));
+        assert_eq!(is_mounted(&top.join("nothing")), Some(false));
+
         let elsewhere = Mounts {
-            root_device: Some(device_of(&now).wrapping_add(1)),
+            root_mount: Some(MountIdentity {
+                dev: device_of(&now).wrapping_add(1),
+                mount: None,
+            }),
             ..Mounts::default()
         };
         let found: Vec<Walked> = walk(&top.join("a"), IgnoreRules::none(), elsewhere).collect();

@@ -9,8 +9,8 @@ use crate::{
         publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
         walk::{
-            Listed, Mounts, Walked, is_mounted, open_plainly, unmounted_above, unmounted_at,
-            volume_of, walk,
+            Listed, MountIdentity, Mounts, Walked, is_mounted, listing, mount_identity,
+            open_plainly, unmounted_above, unmounted_at, volume_of, walk,
         },
         wkey,
         write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
@@ -28,6 +28,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use futures::stream::{FuturesUnordered, StreamExt};
+use rustix::io::Errno;
 use std::{
     cmp,
     collections::{HashMap, HashSet},
@@ -257,7 +258,7 @@ struct Recorded {
     destinations: Vec<DestinationReport>,
 }
 
-type ScanTask = tokio::task::JoinHandle<Result<Result<Scanned, PathBuf>>>;
+type ScanTask = tokio::task::JoinHandle<Result<Result<Scanned, Unscanned>>>;
 
 /// The tasks one phase of a run has started.
 type Tasks<T> = FuturesUnordered<tokio::task::JoinHandle<T>>;
@@ -266,7 +267,11 @@ type Tasks<T> = FuturesUnordered<tokio::task::JoinHandle<T>>;
 /// was skipped.
 /// The tasks of the scan: each gives what it found of one file, or the file
 /// when it could not be read.
-type ScanTasks = Tasks<Result<Result<Scanned, PathBuf>>>;
+type ScanTasks = Tasks<Result<Result<Scanned, Unscanned>>>;
+
+/// A file a scan task did not take: its path, and whether what is there now
+/// is a directory (what may be below it is not told either).
+type Unscanned = (PathBuf, bool);
 
 /// The tasks of the upload phase: each returns what became of one blob.
 type UploadTasks = Tasks<Result<Supplied>>;
@@ -1612,11 +1617,12 @@ impl ScanSpawner {
             let _lock = lock;
             let _permit = permit;
             if stop.load(Ordering::Relaxed) {
-                return Ok(Err(file_path));
+                return Ok(Err((file_path, false)));
             }
             // `worker` releases its id on drop (incl. on panic/error).
             let worker = acquire_worker_id(&available_workers)?;
             let finished = progress.clone();
+            let listed = directory.clone();
             let scanned = process_file(
                 file_path.clone(),
                 directory,
@@ -1630,7 +1636,19 @@ impl ScanSpawner {
             if let Some(finished) = finished {
                 finished(RunProgress::FileFinished);
             }
-            Ok(scanned.ok_or(file_path))
+            // Listed as a file, a directory by now: what is below it was not
+            // listed, nor told absent.
+            let directory_now = || {
+                let (Some(listed), Some(name)) = (&listed, file_path.file_name()) else {
+                    return false;
+                };
+                rustix::fs::statat(listed.as_fd(), name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|stat| {
+                        rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                            == rustix::fs::FileType::Directory
+                    })
+            };
+            Ok(scanned.ok_or_else(|| (file_path.clone(), directory_now())))
         }))
     }
 }
@@ -1682,7 +1700,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     let mounts = Mounts {
         before: ctx.catalog.mount_points()?,
         accepted: ctx.accept_unmounted.iter().cloned().collect(),
-        root_device: None,
+        root_mount: None,
     };
     for directory in directories {
         walk_source(
@@ -1703,7 +1721,11 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         if file.is_absolute() && !pending_files.remove(file.as_path()) {
             continue;
         }
+        let mut parent_mount = None;
         if let Some(directory) = file.parent().filter(|_| file.is_absolute()) {
+            // Taken first, as for a source (see `walk_source`).
+            queued.mounts.extend(volume_of(directory));
+            parent_mount = mount_identity(directory);
             let gone = unmounted_above(&mounts, directory);
             if let Some((outermost, ..)) = gone.first() {
                 let reason = unmounted_at(outermost);
@@ -1713,15 +1735,12 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                 queued.mounts.extend(gone);
                 continue;
             }
-            queued.mounts.extend(volume_of(directory));
         }
-        match configured_file_state(file).await {
+        match configured_file_state(file, parent_mount).await {
             // Known to be a regular file now: whether it is a key cache is
             // told from what is there now too.
-            ConfiguredFile::Regular => {
-                if !leave_out_configured(key_caches, file, skipped_files_log, &mut queued).await?
-                    && let Some(parent) = plain_parent(file, skipped_files_log, &mut queued).await?
-                {
+            ConfiguredFile::Regular(parent) => {
+                if !leave_out_configured(key_caches, file, skipped_files_log, &mut queued).await? {
                     queued.queued_files += 1;
                     tasks.push(spawner.spawn(file.clone(), Some(parent)).await?);
                 }
@@ -1731,10 +1750,8 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                 log_skipped_entry(skipped_files_log, &message).await?;
                 queued.reported_entries += 1;
             }
-            ConfiguredFile::Special => {
-                if let Some(parent) = plain_parent(file, skipped_files_log, &mut queued).await? {
-                    record_other(file, Some(parent), skipped_files_log, &mut queued).await?;
-                }
+            ConfiguredFile::Special(parent) => {
+                record_other(file, Some(parent), skipped_files_log, &mut queued).await?;
             }
             ConfiguredFile::Unknown(message) => {
                 log_skipped_entry(skipped_files_log, &message).await?;
@@ -1763,13 +1780,15 @@ async fn walk_source(
         key_caches,
         ..
     } = *ctx;
+    // What it is on, so as to tell next time that it is no longer there:
+    // taken first, so that a volume unmounted from here on is what is on
+    // record.
+    queued.mounts.extend(volume_of(directory));
+    // Looked at before its volumes are: the walk checks it is on the same
+    // mount still.
+    let root_mount = mount_identity(directory);
     // On a volume that is not mounted: what it had is carried, and the
     // mount point stays on record.
-    // Looked at before its volumes are: the walk checks it is on the same
-    // device still.
-    let root_device = rustix::fs::statat(rustix::fs::CWD, directory, rustix::fs::AtFlags::empty())
-        .ok()
-        .map(|stat| Observed::of_stat(&stat).signature.dev);
     let gone = unmounted_above(mounts, directory);
     if let Some((outermost, ..)) = gone.first() {
         let reason = unmounted_at(outermost);
@@ -1789,11 +1808,9 @@ async fn walk_source(
         return Ok(());
     }
     check_source_directory(directory).await?;
-    // What it is on, so as to tell next time that it is no longer there.
-    queued.mounts.extend(volume_of(directory));
 
     let mounts = Mounts {
-        root_device,
+        root_mount,
         ..mounts.clone()
     };
     for walked in walk(directory, ignore_rules, mounts) {
@@ -2112,29 +2129,6 @@ impl KeyCaches {
     }
 }
 
-/// The directory of the configured `file`, opened without going through a
-/// link (see [`open_plainly`]): the file is read and looked at from there.
-/// One that cannot be opened so leaves the file unread, and says why.
-async fn plain_parent(
-    file: &Path,
-    skipped_files_log: &Path,
-    queued: &mut QueuedScan,
-) -> Result<Option<Arc<OwnedFd>>> {
-    let parent = file.parent().map(Path::to_path_buf);
-    let opened =
-        tokio::task::spawn_blocking(move || parent.map(|parent| open_plainly(&parent))).await?;
-    match opened {
-        Some(Ok(parent)) => Ok(Some(Arc::new(parent))),
-        Some(Err(err)) => {
-            let message = format!("Cannot read configured file {}: {err}", escaped_path(file));
-            log_skipped_entry(skipped_files_log, &message).await?;
-            queued.unread(file.to_path_buf(), false, message);
-            Ok(None)
-        }
-        None => Ok(None),
-    }
-}
-
 /// Whether the source `directory` is on a volume let go in this run that is
 /// not mounted, and is not there: nothing of it is left. Whatever else keeps
 /// it from being looked at is no evidence of that.
@@ -2144,7 +2138,7 @@ async fn gone_with_its_volume(mounts: &Mounts, directory: &Path) -> bool {
         .iter()
         .filter(|mount| directory.starts_with(mount))
         .max_by_key(|mount| mount.components().count())
-        .is_some_and(|mount| !is_mounted(mount));
+        .is_some_and(|mount| is_mounted(mount) == Some(false));
     let absent = |err: io::Error| {
         matches!(
             err.kind(),
@@ -2299,12 +2293,12 @@ pub(crate) async fn is_plain_source_file(path: &Path) -> bool {
 
 /// What the scan found at a configured file's path.
 enum ConfiguredFile {
-    /// A regular file: scan it.
-    Regular,
+    /// A regular file: scan it, from its directory.
+    Regular(Arc<OwnedFd>),
     /// A symlink (not followed), a pipe, a socket or a device: recorded as it
-    /// is. A directory is not one: its files are not walked, so what it holds
-    /// is unknown.
-    Special,
+    /// is, looked at from its directory. A directory is not one: its files
+    /// are not walked, so what it holds is unknown.
+    Special(Arc<OwnedFd>),
     /// Gone, while the directory that held it is still there.
     Deleted,
     /// It cannot be scanned and cannot be told to be deleted either; the message
@@ -2321,83 +2315,105 @@ enum ConfiguredFile {
 /// its directory now leads through a symlink: what is there is not the configured
 /// file. A relative path, which only a catalog made by an earlier version can
 /// hold, names a different file in every working directory and is never looked up.
-async fn configured_file_state(file: &Path) -> ConfiguredFile {
+async fn configured_file_state(file: &Path, mount: Option<MountIdentity>) -> ConfiguredFile {
     if !file.is_absolute() {
         return ConfiguredFile::Unknown(format!(
             "Relative configured file skipped, add it again with `edit -f`: {}",
             escaped_path(file)
         ));
     }
+    let owned = file.to_path_buf();
+    tokio::task::spawn_blocking(move || configured_file_at(&owned, mount))
+        .await
+        .unwrap_or_else(|err| {
+            ConfiguredFile::Unknown(format!(
+                "Cannot read configured file {}: {err}",
+                escaped_path(file)
+            ))
+        })
+}
 
+/// What [`configured_file_state`] tells, from the directory of the absolute
+/// `file` opened the way its path reads (see [`open_plainly`]), on the mount
+/// `mount` it was on when its volumes were looked at.
+fn configured_file_at(file: &Path, mount: Option<MountIdentity>) -> ConfiguredFile {
     let unreachable = || {
         ConfiguredFile::Unknown(format!(
             "Configured file not reachable: {}",
             escaped_path(file)
         ))
     };
-
     // Nothing is concluded about the file, least of all that it was deleted,
-    // unless its directory is there and is still its own canonical path.
-    let Some(parent) = file.parent() else {
+    // unless its directory is there, reached the way its path reads.
+    let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
         return unreachable();
     };
-    match tokio::fs::canonicalize(parent).await {
-        Ok(canonical) if canonical == parent => {}
-        Ok(_) => {
+    let directory = match open_plainly(parent) {
+        Ok(directory) => Arc::new(directory),
+        // A link on the way: what is there is not the configured file.
+        Err(_)
+            if parent.ancestors().any(|on_the_way| {
+                std::fs::symlink_metadata(on_the_way).is_ok_and(|found| found.is_symlink())
+            }) =>
+        {
             return ConfiguredFile::Unknown(format!(
                 "Configured file is reached through a symlink, add it again with `edit -f`: {}",
                 escaped_path(file)
             ));
         }
+        Err(err) if err.raw_os_error() == Some(Errno::NOTDIR.raw_os_error()) => {
+            return ConfiguredFile::Unknown(format!(
+                "Cannot read configured file {}: {err}",
+                escaped_path(file)
+            ));
+        }
         Err(_) => return unreachable(),
+    };
+    if mount.is_some_and(|mount| !mount.is_that_of(&directory)) {
+        return ConfiguredFile::Unknown(format!(
+            "Configured file {}: the volume it is on changed as it was read",
+            escaped_path(file)
+        ));
     }
-
-    if let Some(state) = found_configured_file(file).await {
+    if let Some(state) = found_configured_file(&directory, name, file) {
         return state;
     }
-
-    // Not found by its path. That alone does not tell a deleted file from a
+    // Not found by its name. That alone does not tell a deleted file from a
     // directory that was away for a moment, so ask the directory itself.
-    let Some(listed) = directory_lists(file).await else {
+    let (entries, incomplete) = listing(&directory);
+    if incomplete.is_some() {
         return unreachable();
-    };
-
-    // The directory is there. Look the path up once more: the filesystem, not the
-    // byte comparison of the listing, decides which names are the same (on a
-    // case-insensitive one the entry may be spelled differently).
-    match found_configured_file(file).await {
+    }
+    let listed = entries.iter().any(|(entry, _)| entry == name);
+    // Look the name up once more: the filesystem, not the byte comparison of
+    // the listing, decides which names are the same (on a case-insensitive
+    // one the entry may be spelled differently).
+    match found_configured_file(&directory, name, file) {
         Some(state) => state,
-        // Listed, yet not found: the directory left again.
+        // Listed, yet not found: the directory changed again.
         None if listed => unreachable(),
         None => ConfiguredFile::Deleted,
     }
 }
 
-/// Whether the directory that holds `file` lists an entry with its name, read
-/// from one open handle on that directory. `None` if the directory cannot be read.
-async fn directory_lists(file: &Path) -> Option<bool> {
-    let name = file.file_name()?;
-    let mut entries = tokio::fs::read_dir(file.parent()?).await.ok()?;
-    loop {
-        match entries.next_entry().await {
-            Ok(Some(entry)) if entry.file_name() == name => return Some(true),
-            Ok(Some(_)) => {}
-            Ok(None) => return Some(false),
-            Err(_) => return None,
-        }
-    }
-}
+/// What is at `name` in `directory` (a symlink is not followed), or `None`
+/// when nothing is; `file` is its path, to tell of it.
+fn found_configured_file(
+    directory: &Arc<OwnedFd>,
+    name: &std::ffi::OsStr,
+    file: &Path,
+) -> Option<ConfiguredFile> {
+    use rustix::fs::{AtFlags, FileType, statat};
 
-/// What is at `file` itself (a symlink is not followed), or `None` when nothing is.
-async fn found_configured_file(file: &Path) -> Option<ConfiguredFile> {
-    match tokio::fs::symlink_metadata(file).await {
-        Ok(metadata) if metadata.is_file() => Some(ConfiguredFile::Regular),
-        Ok(metadata) if !metadata.is_dir() => Some(ConfiguredFile::Special),
-        Ok(_) => Some(ConfiguredFile::Unknown(format!(
-            "Not a regular file: {}",
-            escaped_path(file)
-        ))),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+    match statat(directory.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Some(match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => ConfiguredFile::Regular(directory.clone()),
+            FileType::Directory => {
+                ConfiguredFile::Unknown(format!("Not a regular file: {}", escaped_path(file)))
+            }
+            _ => ConfiguredFile::Special(directory.clone()),
+        }),
+        Err(Errno::NOENT) => None,
         Err(err) => Some(ConfiguredFile::Unknown(format!(
             "Cannot read configured file {}: {err}",
             escaped_path(file)
@@ -2471,12 +2487,17 @@ async fn collect_scan_results(
                 torn_files += usize::from(scanned.file.torn);
                 scanned_files.push(scanned.file);
             }
-            Ok(Err(path)) => {
+            Ok(Err((path, subtree))) => {
                 skipped_entries += 1;
+                let reason = if subtree {
+                    "it changed into a directory as it was read"
+                } else {
+                    "it could not be read"
+                };
                 unread.push(UnreadRoot {
                     path,
-                    subtree: false,
-                    reason: "it could not be read".to_string(),
+                    subtree,
+                    reason: reason.to_string(),
                 });
             }
             Err(err) => {
@@ -6637,6 +6658,52 @@ mod tests {
         fs::set_permissions(vol.join("locked"), fs::Permissions::from_mode(0o755))?;
         // Root reads through a directory it cannot list: then it is there.
         assert!(!locked);
+        Ok(())
+    }
+
+    /// A configured file is read through directories that can be gone
+    /// through and not listed; one whose directory was put elsewhere, a link
+    /// to another left in its place, is carried, not taken for deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_configured_file_is_looked_at_the_way_its_path_reads() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let backup = FileBackup::new()?;
+        let extra = backup
+            .configured_file
+            .parent()
+            .ok_or_else(|| anyhow!("no directory"))?
+            .to_path_buf();
+        fs::write(&backup.configured_file, b"changed")?;
+        fs::set_permissions(&extra, fs::Permissions::from_mode(0o311))?;
+        let first = backup.run().await;
+        fs::set_permissions(&extra, fs::Permissions::from_mode(0o755))?;
+        let first = first?;
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        assert_eq!(catalog.unread_roots(first.version)?, Vec::new());
+        assert!(
+            backup
+                .restored_paths(first.version)?
+                .contains(&backup.configured_file)
+        );
+
+        let empty = backup.tmp.path().join("empty");
+        fs::create_dir(&empty)?;
+        fs::rename(&extra, backup.tmp.path().join("moved"))?;
+        std::os::unix::fs::symlink(&empty, &extra)?;
+        let second = backup.run().await?;
+        assert!(
+            backup
+                .restored_paths(second.version)?
+                .contains(&backup.configured_file)
+        );
+        let unread: Vec<PathBuf> = catalog
+            .unread_roots(second.version)?
+            .into_iter()
+            .map(|root| root.path)
+            .collect();
+        assert_eq!(unread, vec![backup.configured_file.clone()]);
         Ok(())
     }
 
