@@ -91,9 +91,15 @@ pub(crate) enum Walked {
     /// device, with the directory it was listed in.
     Other(Listed),
     /// A directory that a volume is mounted on, with the device and the
-    /// file number of the root of what is mounted there (it comes after the
-    /// directory itself).
-    Mount { path: PathBuf, dev: u64, ino: u64 },
+    /// file number of the root of what is mounted there, and what the
+    /// filesystem there is (it comes after the directory itself, and
+    /// before anything in it).
+    Mount {
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+        volume: Volume,
+    },
     /// What could not be read, nor told absent: the entry at `path`, and
     /// everything below it when `subtree`; `reason` is why.
     Unread {
@@ -101,6 +107,104 @@ pub(crate) enum Walked {
         subtree: bool,
         reason: String,
     },
+}
+
+/// What a scan has to know of the filesystem of a mount point, looked at
+/// once for the mount point and not for each of its files.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Volume {
+    /// FAT or exFAT: they keep no change time of their own, so a ctime
+    /// there is no evidence that a file is unchanged.
+    pub no_ctime: bool,
+    /// The identity the system gives the filesystem (`f_fsid`); `None` when
+    /// it gives none (zero), cannot be asked, or was not asked: it is
+    /// asked only where a change time is no evidence (`identify`, or FAT
+    /// and exFAT), so that a mount point elsewhere costs one look, not two.
+    pub id: Option<u64>,
+}
+
+impl Volume {
+    /// The filesystem of the open `fd`; its identity too when `identify`.
+    fn of(fd: BorrowedFd<'_>, identify: bool) -> Self {
+        Self::told(rustix::fs::fstatfs(fd).ok().as_ref(), identify, || {
+            rustix::fs::fstatvfs(fd).ok()
+        })
+    }
+
+    /// The filesystem of what is at `path`, its path followed; its
+    /// identity too when `identify`.
+    fn at(path: &Path, identify: bool) -> Self {
+        Self::told(rustix::fs::statfs(path).ok().as_ref(), identify, || {
+            rustix::fs::statvfs(path).ok()
+        })
+    }
+
+    /// What a look at a filesystem tells, and the second look `posix` for
+    /// its identity when it is wanted; a look that failed tells nothing: a
+    /// change time is evidence then, and the identity unknown.
+    fn told(
+        filesystem: Option<&rustix::fs::StatFs>,
+        identify: bool,
+        posix: impl FnOnce() -> Option<rustix::fs::StatVfs>,
+    ) -> Self {
+        let no_ctime = filesystem.is_some_and(keeps_no_ctime);
+        Self {
+            no_ctime,
+            id: (identify || no_ctime)
+                .then(posix)
+                .flatten()
+                .map(|posix| posix.f_fsid)
+                .filter(|id| *id != 0),
+        }
+    }
+}
+
+/// Whether the filesystem `statfs` tells of keeps no change time: FAT
+/// (`MSDOS_SUPER_MAGIC`) and exFAT, by their magic numbers.
+#[cfg(target_os = "linux")]
+fn keeps_no_ctime(filesystem: &rustix::fs::StatFs) -> bool {
+    #[allow(
+        clippy::cast_lossless,
+        clippy::cast_possible_wrap,
+        clippy::unnecessary_cast
+    )]
+    is_fat_magic(filesystem.f_type as i64)
+}
+
+/// Whether `f_type` is the magic number of FAT or exFAT.
+#[cfg(target_os = "linux")]
+const fn is_fat_magic(f_type: i64) -> bool {
+    const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: i64 = 0x2011_BAB0;
+    matches!(f_type, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
+}
+
+/// Whether the filesystem `statfs` tells of keeps no change time: FAT
+/// and exFAT, by the name of their type.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn keeps_no_ctime(filesystem: &rustix::fs::StatFs) -> bool {
+    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+    let name: Vec<u8> = filesystem
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte as u8)
+        .collect();
+    is_fat_name(&name)
+}
+
+/// Whether `name` is the name of the type of FAT or exFAT (`msdos` on
+/// macOS, `msdosfs` on FreeBSD).
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn is_fat_name(name: &[u8]) -> bool {
+    matches!(name, b"msdos" | b"msdosfs" | b"exfat")
+}
+
+/// Whether the filesystem `statfs` tells of keeps no change time: not
+/// told on this system.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+fn keeps_no_ctime(_filesystem: &rustix::fs::StatFs) -> bool {
+    false
 }
 
 /// What a walk knows of the mount points.
@@ -116,6 +220,10 @@ pub(crate) struct Mounts {
     /// ([`mount_identity`]): a root on another one by the walk is not the
     /// root they told of (a volume was unmounted or mounted in between).
     pub root_mount: Option<MountIdentity>,
+    /// Whether the run leaves change times out (`--ignore-ctime`): the
+    /// identity of every volume found is looked at, not only that of FAT
+    /// and exFAT ([`Volume::id`]).
+    pub identify: bool,
 }
 
 impl Mounts {
@@ -321,8 +429,9 @@ pub(crate) fn volume_gone(mount: &Path, recorded: (u64, u64)) -> Option<bool> {
 
 /// The nearest mount point at or above the directory `path` (or the
 /// nearest directory above it that is there), with the device and the file
-/// number of its root: what a source there is on.
-pub(crate) fn volume_of(path: &Path) -> Option<(PathBuf, u64, u64)> {
+/// number of its root and its filesystem (its identity too when `identify`,
+/// see [`Volume::id`]): what a source there is on.
+pub(crate) fn volume_of(path: &Path, identify: bool) -> Option<(PathBuf, u64, u64, Volume)> {
     for at in path.ancestors() {
         let Ok(stat) = statat(CWD, at, AtFlags::empty()) else {
             continue;
@@ -338,7 +447,12 @@ pub(crate) fn volume_of(path: &Path) -> Option<(PathBuf, u64, u64)> {
             })
         });
         if mounted {
-            return Some((at.to_path_buf(), device_of(&stat), file_number_of(&stat)));
+            return Some((
+                at.to_path_buf(),
+                device_of(&stat),
+                file_number_of(&stat),
+                Volume::at(at, identify),
+            ));
         }
     }
     None
@@ -565,6 +679,7 @@ impl Walk {
                 path: path.to_path_buf(),
                 dev,
                 ino,
+                volume: Volume::of(fd.as_fd(), self.mounts.identify),
             });
         }
         let rules = match self.chain_of(fd.as_fd(), path, false, above) {
@@ -1195,6 +1310,54 @@ mod tests {
                 ("other", root.join("link")),
             ]
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fat_and_exfat_are_told_by_their_magic_numbers() {
+        assert!(is_fat_magic(0x4d44));
+        assert!(is_fat_magic(0x2011_BAB0));
+        // ext4, tmpfs, btrfs and xfs keep a change time.
+        for other in [0xEF53, 0x0102_1994, 0x9123_683E, 0x5846_5342] {
+            assert!(!is_fat_magic(other));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn fat_and_exfat_are_told_by_their_names() {
+        for fat in [&b"msdos"[..], b"msdosfs", b"exfat"] {
+            assert!(is_fat_name(fat));
+        }
+        for other in [&b"apfs"[..], b"hfs", b"ufs", b"zfs", b"msdo", b""] {
+            assert!(!is_fat_name(other));
+        }
+    }
+
+    /// A volume is the same looked at by a descriptor or by its path, the
+    /// one a temporary directory is on keeps a change time, and its
+    /// identity is asked only when it is wanted there.
+    #[test]
+    fn a_volume_is_told_alike_by_descriptor_and_by_path() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let fd = openat(
+            CWD,
+            tmp.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let volume = Volume::of(fd.as_fd(), false);
+        assert_eq!(volume, Volume::at(tmp.path(), false));
+        assert!(!volume.no_ctime);
+        assert_eq!(volume.id, None);
+        let identified = Volume::of(fd.as_fd(), true);
+        assert_eq!(identified, Volume::at(tmp.path(), true));
+        assert_ne!(identified.id, Some(0));
+        let (mount, .., on_it) =
+            volume_of(tmp.path(), true).ok_or_else(|| anyhow::anyhow!("none"))?;
+        assert!(tmp.path().starts_with(&mount));
+        assert!(!on_it.no_ctime);
         Ok(())
     }
 }

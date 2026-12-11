@@ -163,11 +163,71 @@ impl Signature {
     /// Whether a file with this signature is the file seen with `cached`.
     #[must_use]
     pub fn matches(&self, cached: &Self) -> bool {
+        self.matches_but(cached, Unchecked::NONE)
+    }
+
+    /// Whether a file with this signature is the file seen with `cached`,
+    /// the fields in `unchecked` left out of the comparison.
+    #[must_use]
+    pub fn matches_but(&self, cached: &Self, unchecked: Unchecked) -> bool {
         self.size == cached.size
             && self.mtime_ns == cached.mtime_ns
-            && self.ctime_ns == cached.ctime_ns
-            && self.ino == cached.ino
+            && (unchecked.has(Unchecked::CTIME) || self.ctime_ns == cached.ctime_ns)
+            && (unchecked.has(Unchecked::INO) || self.ino == cached.ino)
             && self.dev == cached.dev
+    }
+
+    /// The fields of `unchecked` in which this signature and `cached`
+    /// differ: what a match that left them out did not check.
+    #[must_use]
+    pub fn differing(&self, cached: &Self, unchecked: Unchecked) -> Unchecked {
+        let mut differing = Unchecked::NONE;
+        if unchecked.has(Unchecked::INO) && self.ino != cached.ino {
+            differing = differing.with(Unchecked::INO);
+        }
+        if unchecked.has(Unchecked::CTIME) && self.ctime_ns != cached.ctime_ns {
+            differing = differing.with(Unchecked::CTIME);
+        }
+        differing
+    }
+}
+
+/// Fields of a [`Signature`] that a comparison with the stat cache leaves
+/// out: the inode number (a filesystem that makes them up, `--ignore-inode`)
+/// and the change time (FAT and exFAT keep none, `--ignore-ctime`). A cache
+/// row keeps those its observation was not checked on (`StatCache.weak`,
+/// these bits), and a scan that compares one of them reads the file again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Unchecked(u8);
+
+impl Unchecked {
+    pub const NONE: Self = Self(0);
+    pub const INO: Self = Self(1);
+    pub const CTIME: Self = Self(2);
+
+    /// These fields and those of `other`.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every field of `other` is one of these.
+    #[must_use]
+    pub const fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The bits the catalog keeps.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The fields the catalog keeps as `bits`; a bit it does not name is
+    /// kept as it is, and so never left out by a scan.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
     }
 }
 
@@ -378,5 +438,49 @@ mod tests {
         ] {
             assert!(!changed.matches(&cached));
         }
+    }
+
+    #[test]
+    fn a_field_left_out_is_not_compared_and_is_told_when_it_differs() {
+        let cached = Signature {
+            size: 1,
+            mtime_ns: 2,
+            ctime_ns: 3,
+            ino: 4,
+            dev: 5,
+            nlink: 1,
+        };
+        let (ino, ctime) = (Unchecked::INO, Unchecked::CTIME);
+        let both = ino.with(ctime);
+        let other_ino = Signature { ino: 9, ..cached };
+        let other_ctime = Signature {
+            ctime_ns: 9,
+            ..cached
+        };
+
+        assert!(other_ino.matches_but(&cached, ino));
+        assert!(!other_ino.matches_but(&cached, ctime));
+        assert!(other_ctime.matches_but(&cached, ctime));
+        assert!(!other_ctime.matches_but(&cached, ino));
+        // Size, mtime and device are always compared.
+        for changed in [
+            Signature { size: 9, ..cached },
+            Signature {
+                mtime_ns: 9,
+                ..cached
+            },
+            Signature { dev: 9, ..cached },
+        ] {
+            assert!(!changed.matches_but(&cached, both));
+        }
+
+        assert_eq!(cached.differing(&cached, both), Unchecked::NONE);
+        assert_eq!(other_ino.differing(&cached, both), ino);
+        assert_eq!(other_ctime.differing(&cached, both), ctime);
+        // A field compared is never told as one left out.
+        assert_eq!(other_ino.differing(&cached, ctime), Unchecked::NONE);
+        assert!(both.has(ino) && both.has(ctime) && !ino.has(ctime));
+        assert!(ino.has(Unchecked::NONE));
+        assert_eq!(Unchecked::from_bits(both.bits()), both);
     }
 }

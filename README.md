@@ -126,6 +126,30 @@ and after the clock was set back:
 backup run mybackup --rehash
 ```
 
+The other way round, a run can compare less. `--ignore-inode` leaves the inode
+out, for a filesystem that makes inode numbers up (some network and FUSE
+filesystems give a file another one on each mount, and every file would be
+read). `--ignore-ctime` leaves the change time out, for a run after a
+`chown -R` or a `chmod -R`, which moves the change time of every file without
+touching what is in it:
+
+```bash
+backup run mybackup --ignore-ctime
+```
+
+The guarantee is weaker: a file replaced by another of the same size and
+modification time (with `--ignore-inode`), or rewritten with its modification
+time put back (with `--ignore-ctime`), is taken with the content on record, and
+the version has the old content. The mode, owner and times of a file are
+recorded as they are now either way. A file taken as unchanged without a field
+is marked so in the catalog, and the next run that compares that field reads
+it, so a run without the option does not take it as checked. A volume of FAT
+or exFAT, which keep no change time, is always compared without one. There,
+and with `--ignore-ctime`, the identity of each volume (`f_fsid`) is recorded
+with its mount point, and another volume found mounted at the same place has
+all its files read. An identity the system does not give is never taken for
+another volume.
+
 A file is sealed as it is read, 64 KiB at a time, so the memory a run takes
 does not grow with the size of the files. The sealed blob of a file is kept
 until every destination has it: in memory up to 4 MiB, and past that in a

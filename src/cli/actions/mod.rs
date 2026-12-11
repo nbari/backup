@@ -59,6 +59,10 @@ pub enum Action {
         dry_run: bool,
         /// Read every file, also one that is as the last scan saw it.
         rehash: bool,
+        /// Do not compare the inode number with the stat cache.
+        ignore_inode: bool,
+        /// Do not compare the change time with the stat cache.
+        ignore_ctime: bool,
         /// Mount points whose volumes are gone for good.
         accept_unmounted: Vec<PathBuf>,
         /// Where a blob that is too long for memory is kept while it is

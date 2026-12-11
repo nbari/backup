@@ -12,6 +12,8 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         no_ignore: matches.get_one("no-ignore").copied().unwrap_or(false),
         dry_run: matches.get_one("dry-run").copied().unwrap_or(false),
         rehash: matches.get_flag("rehash"),
+        ignore_inode: matches.get_flag("ignore-inode"),
+        ignore_ctime: matches.get_flag("ignore-ctime"),
         accept_unmounted: matches
             .get_many::<std::path::PathBuf>("accept-unmounted")
             .map_or_else(Vec::new, |paths| paths.cloned().collect()),

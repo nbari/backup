@@ -10,13 +10,31 @@ use crate::{
         },
         wkey::{self, Keys},
     },
-    utils::format::{escaped_path, format_duration},
+    utils::{
+        format::{escaped_path, format_duration},
+        stat::Unchecked,
+    },
 };
 use anyhow::{Result, anyhow};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::{path::Path, sync::Arc, time::Duration};
 use tracing::instrument;
 use zeroize::Zeroizing;
+
+/// What `--ignore-inode` and `--ignore-ctime` leave out of the comparison
+/// with the stat cache.
+const fn unchecked(ignore_inode: bool, ignore_ctime: bool) -> Unchecked {
+    let ino = if ignore_inode {
+        Unchecked::INO
+    } else {
+        Unchecked::NONE
+    };
+    if ignore_ctime {
+        ino.with(Unchecked::CTIME)
+    } else {
+        ino
+    }
+}
 
 struct RunProgressRenderer {
     multi: MultiProgress,
@@ -282,6 +300,8 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         no_ignore,
         dry_run,
         rehash,
+        ignore_inode,
+        ignore_ctime,
         accept_unmounted,
         temp_dir,
         wait,
@@ -314,6 +334,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             ignore_rules,
             dry_run,
             rehash,
+            unchecked: unchecked(ignore_inode, ignore_ctime),
             accept_unmounted,
             temp_dir,
             progress: progress_callback,
@@ -475,6 +496,8 @@ mod tests {
             no_ignore: false,
             dry_run: false,
             rehash: false,
+            ignore_inode: false,
+            ignore_ctime: false,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             wait,

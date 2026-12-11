@@ -4,7 +4,7 @@ use crate::{
         crypto::{content_key_aad, encrypt, generate_file_key},
         format::escaped_path,
         hash::{BlobDigest, ContentId},
-        stat::{Attributes, Observed, Signature, Special, from_stored, to_stored},
+        stat::{Attributes, Observed, Signature, Special, Unchecked, from_stored, to_stored},
     },
 };
 use anyhow::{Result, anyhow};
@@ -52,7 +52,9 @@ use x25519_dalek::PublicKey;
 /// characters of text, format 15 had no attributes of an entry and no
 /// stat cache, format 16 recorded regular files only, and format 17 kept the
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
-pub(crate) const CATALOG_FORMAT: i64 = 23;
+/// Format 23 had no fields left out of a cache row and no volume identity of
+/// a mount point.
+pub(crate) const CATALOG_FORMAT: i64 = 24;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -78,18 +80,36 @@ const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 /// What the stat cache has of the files of one directory that a scan may
 /// trust ([`SqliteCatalog::cached_directory`]), by name.
 #[derive(Debug, Default)]
-pub struct CachedFiles(HashMap<OsString, (ContentId, Signature)>);
+pub struct CachedFiles {
+    files: HashMap<OsString, (ContentId, Signature)>,
+    /// The fields the observation of a file was not checked on, for the
+    /// files that have any (`StatCache.weak`): apart, and empty unless a run
+    /// left a field out, so that a file costs no more memory without them.
+    weak: HashMap<OsString, Unchecked>,
+}
 
 impl CachedFiles {
     /// The content on record of the file `name`, when the cache has it seen
-    /// with `signature`: the file is the one that was read, and is not read
-    /// again.
+    /// with `signature`, the fields of `unchecked` left out: the file is the
+    /// one that was read, and is not read again. With it, the fields the
+    /// new observation was not checked on: those of the row, and those of
+    /// `unchecked` that differ now. A row that was not checked on a field
+    /// compared now is no evidence of it: the file is read.
     #[must_use]
-    pub fn unchanged(&self, name: &OsStr, signature: &Signature) -> Option<ContentId> {
-        self.0
-            .get(name)
-            .filter(|(_, cached)| signature.matches(cached))
-            .map(|(id, _)| *id)
+    pub fn unchanged(
+        &self,
+        name: &OsStr,
+        signature: &Signature,
+        unchecked: Unchecked,
+    ) -> Option<(ContentId, Unchecked)> {
+        let (id, cached) = self.files.get(name)?;
+        let weak = if self.weak.is_empty() {
+            Unchecked::NONE
+        } else {
+            self.weak.get(name).copied().unwrap_or(Unchecked::NONE)
+        };
+        (unchecked.has(weak) && signature.matches_but(cached, unchecked))
+            .then(|| (*id, weak.with(signature.differing(cached, unchecked))))
     }
 }
 
@@ -112,6 +132,9 @@ pub struct ScannedFile {
     pub racy: bool,
     /// Whether it changed while it was read.
     pub torn: bool,
+    /// The fields its content was not checked on (`StatCache.weak`): found
+    /// unchanged with them left out, and different from the row before.
+    pub weak: Unchecked,
 }
 
 impl ScannedFile {
@@ -125,6 +148,7 @@ impl ScannedFile {
             observed: Observed::default(),
             racy: true,
             torn: false,
+            weak: Unchecked::NONE,
         }
     }
 }
@@ -377,7 +401,7 @@ pub struct ScanRecord<'a> {
     /// of the root of what is mounted on each. Those of the version before that the scan carries (they
     /// were not found as they are under what it could not read, or nothing
     /// is mounted there now) stay mount points of the version.
-    pub mounts: &'a [(PathBuf, u64, u64)],
+    pub mounts: &'a [MountPoint],
     /// The mount points of the version before let go in this run: never
     /// carried, whatever covers them.
     pub let_go: &'a [PathBuf],
@@ -391,6 +415,20 @@ pub struct ScanRecord<'a> {
     /// refused keeps what it held, and no more, until it is admitted again.
     /// `None`: every destination (a catalog that is tested alone).
     pub admitted: Option<&'a [i64]>,
+}
+
+/// A directory a volume is mounted on, as a scan found it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountPoint {
+    pub path: PathBuf,
+    /// The device and the file number of the root of what is mounted there.
+    pub dev: u64,
+    pub ino: u64,
+    /// The identity of the volume (`f_fsid`), looked at only where a
+    /// change time is no evidence (`--ignore-ctime`, FAT and exFAT): a
+    /// scan that finds another one there does not trust the stat cache of
+    /// its files. `None`: not looked at, or unknown; it never invalidates.
+    pub volume_id: Option<u64>,
 }
 
 /// A path a scan could not read, nor tell absent: a file it could not read,
@@ -2195,6 +2233,32 @@ impl SqliteCatalog {
         Ok(mounts)
     }
 
+    /// The identities of the volumes on record with the mount points of the
+    /// latest completed version (those that have one, see
+    /// [`MountPoint::volume_id`]).
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn volume_ids(&self) -> Result<HashMap<PathBuf, u64>> {
+        let conn = self.pool.get()?;
+        let mut statement = conn.prepare(
+            "SELECT path, volume_id FROM MountPoints
+             WHERE volume_id IS NOT NULL AND version_id = (
+                 SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL
+             )",
+        )?;
+        let ids = statement
+            .query_map([], |row| {
+                let path: Vec<u8> = row.get(0)?;
+                Ok((
+                    PathBuf::from(OsString::from_vec(path)),
+                    from_stored(row.get(1)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     /// What the scan of `version` could not read.
     ///
     /// # Errors
@@ -2231,12 +2295,16 @@ impl SqliteCatalog {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(None);
         };
-        Ok(self.cached_directory(parent)?.unchanged(name, signature))
+        Ok(self
+            .cached_directory(parent)?
+            .unchanged(name, signature, Unchecked::NONE)
+            .map(|(id, _)| id))
     }
 
     /// What the stat cache has of the files of `directory` that the next
     /// scan may trust: the active entries that are not torn, whose
-    /// observation is not racy, with their content. One query for a whole
+    /// observation is not racy, with their content and the fields their
+    /// observation was not checked on. One query for a whole
     /// directory: a scan looks its files up in memory, not each in a read
     /// transaction of its own (those contend for the database's shared
     /// lock, and cost more than hashing a small file).
@@ -2247,7 +2315,8 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare_cached(
             "SELECT Entries.name, Files.hash, StatCache.size, StatCache.mtime_ns,
-                    StatCache.ctime_ns, StatCache.ino, StatCache.dev, StatCache.nlink
+                    StatCache.ctime_ns, StatCache.ino, StatCache.dev, StatCache.nlink,
+                    StatCache.weak
              FROM Paths
              JOIN Entries ON Entries.path_id = Paths.path_id
              JOIN StatCache ON StatCache.entry_id = Entries.entry_id
@@ -2256,25 +2325,30 @@ impl SqliteCatalog {
                AND Entries.last_version IS NULL
                AND Entries.torn = 0 AND StatCache.racy = 0",
         )?;
-        let files = stmt
-            .query_map(params![path_bytes(directory)], |row| {
-                Ok((
-                    OsString::from_vec(row.get(0)?),
-                    (
-                        row.get(1)?,
-                        Signature {
-                            size: from_stored(row.get(2)?),
-                            mtime_ns: row.get(3)?,
-                            ctime_ns: row.get(4)?,
-                            ino: from_stored(row.get(5)?),
-                            dev: from_stored(row.get(6)?),
-                            nlink: from_stored(row.get(7)?),
-                        },
-                    ),
-                ))
-            })?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-        Ok(CachedFiles(files))
+        let rows = stmt.query_map(params![path_bytes(directory)], |row| {
+            Ok((
+                OsString::from_vec(row.get(0)?),
+                row.get(1)?,
+                Signature {
+                    size: from_stored(row.get(2)?),
+                    mtime_ns: row.get(3)?,
+                    ctime_ns: row.get(4)?,
+                    ino: from_stored(row.get(5)?),
+                    dev: from_stored(row.get(6)?),
+                    nlink: from_stored(row.get(7)?),
+                },
+                Unchecked::from_bits(row.get(8)?),
+            ))
+        })?;
+        let mut cached = CachedFiles::default();
+        for row in rows {
+            let (name, id, signature, weak) = row?;
+            if weak != Unchecked::NONE {
+                cached.weak.insert(name.clone(), weak);
+            }
+            cached.files.insert(name, (id, signature));
+        }
+        Ok(cached)
     }
 
     /// Query restorable path/hash entries for a version.
@@ -2537,7 +2611,9 @@ const STAT_CACHE_SCHEMA: &str = "
         -- to read the file. Unsigned values (size, ino, dev, nlink) are kept
         -- with their bits. racy: the next scan reads the file whatever it
         -- finds (it changed too close to when it was seen, or while it was
-        -- read).
+        -- read). weak: the fields the observation was not checked on, by a
+        -- run that left them out (1: the inode, 2: the change time); a
+        -- scan that compares one of them reads the file.
         CREATE TABLE StatCache (
             entry_id INTEGER PRIMARY KEY REFERENCES Entries(entry_id),
             size INTEGER NOT NULL,
@@ -2546,7 +2622,8 @@ const STAT_CACHE_SCHEMA: &str = "
             ino INTEGER NOT NULL,
             dev INTEGER NOT NULL,
             nlink INTEGER NOT NULL,
-            racy INTEGER NOT NULL CHECK (racy IN (0, 1))
+            racy INTEGER NOT NULL CHECK (racy IN (0, 1)),
+            weak INTEGER NOT NULL CHECK (weak BETWEEN 0 AND 3)
         ) STRICT;";
 
 /// What the scan of each version could not read.
@@ -2596,12 +2673,15 @@ const UNREAD_SCHEMA: &str = "
 
         -- The mount points of a version: the directories that a volume
         -- was mounted on, with the device and the file number of the root
-        -- of what was mounted there, their bits kept.
+        -- of what was mounted there, their bits kept; and the identity of
+        -- the volume (f_fsid, its bits kept) where a change time is no
+        -- evidence, NULL where it was not looked at or is unknown.
         CREATE TABLE MountPoints (
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
             path BLOB NOT NULL,
             dev INTEGER NOT NULL,
             ino INTEGER NOT NULL,
+            volume_id INTEGER,
             PRIMARY KEY (version_id, path)
         ) STRICT;";
 
@@ -4392,15 +4472,15 @@ fn upsert_scanned_entry(
 fn observe(conn: &Connection, entry_id: i64, scanned_file: &ScannedFile) -> Result<()> {
     let seen = scanned_file.observed.signature;
     conn.prepare_cached(
-        "INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (entry_id) DO UPDATE SET
              size = excluded.size, mtime_ns = excluded.mtime_ns,
              ctime_ns = excluded.ctime_ns, ino = excluded.ino, dev = excluded.dev,
-             nlink = excluded.nlink, racy = excluded.racy
-         WHERE (size, mtime_ns, ctime_ns, ino, dev, nlink, racy)
+             nlink = excluded.nlink, racy = excluded.racy, weak = excluded.weak
+         WHERE (size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
                IS NOT (excluded.size, excluded.mtime_ns, excluded.ctime_ns, excluded.ino,
-                       excluded.dev, excluded.nlink, excluded.racy)",
+                       excluded.dev, excluded.nlink, excluded.racy, excluded.weak)",
     )?
     .execute(params![
         entry_id,
@@ -4411,6 +4491,7 @@ fn observe(conn: &Connection, entry_id: i64, scanned_file: &ScannedFile) -> Resu
         to_stored(seen.dev),
         to_stored(seen.nlink),
         scanned_file.racy || scanned_file.torn,
+        scanned_file.weak.bits(),
     ])?;
 
     Ok(())
@@ -4709,49 +4790,68 @@ fn close_absent(
 }
 
 /// Keep the mount points the scan of `version` found, and those of the
-/// version before that it carries.
+/// version before that it carries. The identity of a volume on record goes
+/// on with its mount point while the same root is mounted there and the
+/// scan did not look at it: a run that compares change times keeps it for
+/// one that does not.
 fn record_mounts(
     conn: &Connection,
     version: i64,
-    mounts: &[(PathBuf, u64, u64)],
+    mounts: &[MountPoint],
     let_go: &[PathBuf],
     carried: &Carried,
 ) -> Result<()> {
-    let before: Vec<(Vec<u8>, i64, i64)> = conn
+    let before: HashMap<PathBuf, MountPoint> = conn
         .prepare_cached(
-            "SELECT path, dev, ino FROM MountPoints
+            "SELECT path, dev, ino, volume_id FROM MountPoints
              WHERE version_id = (
                  SELECT MAX(version_id) FROM Versions
                  WHERE completed_at IS NOT NULL AND version_id < ?1
              )",
         )?
         .query_map(params![version], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            let path = PathBuf::from(OsString::from_vec(row.get(0)?));
+            let volume_id: Option<i64> = row.get(3)?;
+            Ok((
+                path.clone(),
+                MountPoint {
+                    path,
+                    dev: from_stored(row.get(1)?),
+                    ino: from_stored(row.get(2)?),
+                    volume_id: volume_id.map(from_stored),
+                },
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let found: HashSet<&Path> = mounts.iter().map(|(path, ..)| path.as_path()).collect();
-    let kept = before.into_iter().filter_map(|(path, dev, ino)| {
-        let path = PathBuf::from(OsString::from_vec(path));
+    let found: HashSet<&Path> = mounts.iter().map(|mount| mount.path.as_path()).collect();
+    let kept = before.values().filter(|mount| {
+        let path = &mount.path;
         // Carried, or above what was not read: what may be on it is not
         // told by this run (a volume that went away as it was looked at).
-        let kept = carried.carries(&path) || carried.unread_at_or_below(&path);
-        (!found.contains(path.as_path()) && !let_go.contains(&path) && kept).then_some((
-            path,
-            u64::from_ne_bytes(dev.to_ne_bytes()),
-            u64::from_ne_bytes(ino.to_ne_bytes()),
-        ))
+        let kept = carried.carries(path) || carried.unread_at_or_below(path);
+        !found.contains(path.as_path()) && !let_go.contains(path) && kept
     });
-    let mounts: Vec<(PathBuf, u64, u64)> = mounts.iter().cloned().chain(kept).collect();
-    for (path, dev, ino) in &mounts {
+    let now = mounts.iter().map(|mount| {
+        let volume_id = mount.volume_id.or_else(|| {
+            before
+                .get(&mount.path)
+                .filter(|was| (was.dev, was.ino) == (mount.dev, mount.ino))
+                .and_then(|was| was.volume_id)
+        });
+        (mount, volume_id)
+    });
+    let kept = kept.map(|mount| (mount, mount.volume_id));
+    for (mount, volume_id) in now.chain(kept) {
         conn.prepare_cached(
-            "INSERT OR REPLACE INTO MountPoints (version_id, path, dev, ino)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO MountPoints (version_id, path, dev, ino, volume_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
         .execute(params![
             version,
-            path_bytes(path),
-            i64::from_ne_bytes(dev.to_ne_bytes()),
-            i64::from_ne_bytes(ino.to_ne_bytes())
+            path_bytes(&mount.path),
+            to_stored(mount.dev),
+            to_stored(mount.ino),
+            volume_id.map(to_stored),
         ])?;
     }
     Ok(())

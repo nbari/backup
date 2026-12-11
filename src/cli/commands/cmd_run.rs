@@ -37,21 +37,7 @@ pub fn command() -> Command {
                 .help("Do not create the backup, only show what would be done")
                 .action(ArgAction::SetTrue),
         )
-        .arg(
-            Arg::new("rehash")
-                .long("rehash")
-                .help("Read every file, also one whose size, times, inode and device are as the last run saw them")
-                .long_help(
-                    "Read every file for its content, also one whose size, modification and \
-                     change times, inode and device are as the last run saw them, which a run \
-                     otherwise takes as unchanged without reading it. Use it for a source whose \
-                     times cannot be trusted: a filesystem without a change time of its own \
-                     (FAT, exFAT), a network filesystem with a clock of its own, a file changed \
-                     through a mapping that does not move its times, or after the clock was \
-                     set back.",
-                )
-                .action(ArgAction::SetTrue),
-        )
+        .args(cache_args())
         .arg(
             Arg::new("accept-unmounted")
                 .long("accept-unmounted")
@@ -82,6 +68,53 @@ pub fn command() -> Command {
         )
 }
 
+/// The options that say how a file is compared with what the last run saw
+/// of it, to tell whether it has to be read.
+fn cache_args() -> [Arg; 3] {
+    [
+        Arg::new("rehash")
+            .long("rehash")
+            .help("Read every file, also one whose size, times, inode and device are as the last run saw them")
+            .long_help(
+                "Read every file for its content, also one whose size, modification and \
+                 change times, inode and device are as the last run saw them, which a run \
+                 otherwise takes as unchanged without reading it. Use it for a source whose \
+                 times cannot be trusted: a filesystem without a change time of its own \
+                 (FAT, exFAT), a network filesystem with a clock of its own, a file changed \
+                 through a mapping that does not move its times, or after the clock was \
+                 set back.",
+            )
+            .action(ArgAction::SetTrue),
+        Arg::new("ignore-inode")
+            .long("ignore-inode")
+            .help("Take a file as unchanged without comparing its inode number, for a filesystem that makes them up")
+            .long_help(
+                "Take a file as unchanged without comparing its inode number with what the \
+                 last run saw, for a filesystem that makes inode numbers up (some network \
+                 and FUSE filesystems give a file another one on each mount). The guarantee \
+                 is weaker: a file replaced by another of the same size and times is not \
+                 read. A file taken as unchanged so is marked in the stat cache, and the \
+                 next run without this option reads it.",
+            )
+            .action(ArgAction::SetTrue),
+        Arg::new("ignore-ctime")
+            .long("ignore-ctime")
+            .help("Take a file as unchanged without comparing its change time, after a chown -R, say")
+            .long_help(
+                "Take a file as unchanged without comparing its change time with what the \
+                 last run saw: after a `chown -R` or a `chmod -R`, which moves the change \
+                 time of every file and would have the run read them all. The guarantee is \
+                 weaker: a file changed through a tool that sets its modification time back \
+                 is not read. A file taken as unchanged so is marked in the stat cache, and \
+                 the next run without this option reads it. Files on FAT and exFAT, which \
+                 keep no change time, are always compared so; there, and with this option, \
+                 a volume other than the one the last run saw at a mount point has all its \
+                 files read.",
+            )
+            .action(ArgAction::SetTrue),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +135,8 @@ mod tests {
         assert_eq!(matches.get_one::<bool>("no-ignore").copied(), Some(false));
         assert_eq!(matches.get_one::<bool>("dry-run").copied(), Some(false));
         assert!(!matches.get_flag("rehash"));
+        assert!(!matches.get_flag("ignore-inode"));
+        assert!(!matches.get_flag("ignore-ctime"));
         assert!(!matches.get_flag("wait"));
         assert_eq!(matches.get_one::<std::path::PathBuf>("temp-dir"), None);
         Ok(())
@@ -114,6 +149,17 @@ mod tests {
             matches.get_one::<std::path::PathBuf>("temp-dir"),
             Some(&std::path::PathBuf::from("/mnt/nfs/tmp"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_arguments_ignore_inode_and_ctime() -> Result<()> {
+        let matches = matches_for(&["run", "test", "--ignore-inode"])?;
+        assert!(matches.get_flag("ignore-inode"));
+        assert!(!matches.get_flag("ignore-ctime"));
+        let matches = matches_for(&["run", "test", "--ignore-ctime", "--ignore-inode"])?;
+        assert!(matches.get_flag("ignore-inode"));
+        assert!(matches.get_flag("ignore-ctime"));
         Ok(())
     }
 

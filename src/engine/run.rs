@@ -1,7 +1,7 @@
 use crate::{
     db::sqlite::{
-        CachedFiles, Carried, Destination, DestinationSeal, ScanRecord, ScannedEntry, ScannedFile,
-        SqliteCatalog, UnreadRoot,
+        CachedFiles, Carried, Destination, DestinationSeal, MountPoint, ScanRecord, ScannedEntry,
+        ScannedFile, SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
@@ -9,7 +9,7 @@ use crate::{
         publish::{Outlet, Publisher, Troubles, publish, resume},
         seal::{Sealed, Sealing, Source},
         walk::{
-            Listed, MountIdentity, Mounts, Walked, listing, mount_identity, open_plainly,
+            Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
             unmounted_above, unmounted_at, volume_gone, volume_of, walk,
         },
         wkey,
@@ -22,7 +22,7 @@ use crate::{
     utils::{
         format::escaped_path,
         hash::{BlobDigest, ContentId, Hashed, hash_observed, hash_observed_at, open_plain},
-        stat::{Observed, Special},
+        stat::{Observed, Special, Unchecked},
         tag::CatalogKey,
     },
 };
@@ -88,6 +88,11 @@ pub struct RunBackupRequest {
     /// Read every file for its content, also one that is as the last scan saw
     /// it.
     pub rehash: bool,
+    /// What a file is not compared on with the stat cache
+    /// (`--ignore-inode`, `--ignore-ctime`): the inode number, the change
+    /// time. A file found unchanged so is not known to be on those fields,
+    /// and a run that compares them reads it.
+    pub unchecked: Unchecked,
     /// Mount points of the version before that nothing is mounted on any
     /// more, for good: the directories are walked as they are, and what was
     /// below them and is not there now ends.
@@ -300,7 +305,7 @@ struct QueuedScan {
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
     /// The mount points found, with the device mounted on each.
-    mounts: Vec<(PathBuf, u64, u64)>,
+    mounts: Vec<MountPoint>,
     /// Entries that are reported in the skipped log although their state is known:
     /// configured files (`-f/--file`) that were deleted, and files of the
     /// configuration directory that are never stored. They do not stop the run from closing deleted files.
@@ -326,7 +331,7 @@ struct ScanResults {
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
     /// The mount points found, with the device mounted on each.
-    mounts: Vec<(PathBuf, u64, u64)>,
+    mounts: Vec<MountPoint>,
     /// How many of `files` were read for their content.
     read_files: usize,
     /// How many of `files` changed while they were read.
@@ -402,32 +407,22 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     let directories = catalog.configured_directories()?;
     let files = catalog.configured_files()?;
 
-    let mut scan_tasks = Tasks::new();
-    let scanned = scan_sources(
-        &mut scan_tasks,
-        ScanCtx {
-            catalog: &catalog,
-            rehash: request.rehash,
-            accept_unmounted: &request.accept_unmounted,
-            directories: &directories,
-            files: &files,
-            ignore_rules: request.ignore_rules,
-            progress: request.progress.as_ref(),
-            skipped_files_log: &skipped_files_log,
-            key_caches: &key_caches,
-            naming_key: &request.naming_key,
-            stop: &stop,
-            lock: &lock,
-        },
-    )
-    .await;
-    let (scan_results, reported_entries) = match scanned {
-        Ok(scanned) => scanned,
-        Err(err) => {
-            settle(&stop, &mut scan_tasks).await;
-            return Err(err);
-        }
-    };
+    let (scan_results, reported_entries) = scan(ScanCtx {
+        catalog: &catalog,
+        rehash: request.rehash,
+        unchecked: request.unchecked,
+        accept_unmounted: &request.accept_unmounted,
+        directories: &directories,
+        files: &files,
+        ignore_rules: request.ignore_rules,
+        progress: request.progress.as_ref(),
+        skipped_files_log: &skipped_files_log,
+        key_caches: &key_caches,
+        naming_key: &request.naming_key,
+        stop: &stop,
+        lock: &lock,
+    })
+    .await?;
     let mut skipped_entries = scan_results.skipped_entries;
     let scanned_file_count = scan_results.files.len();
 
@@ -540,6 +535,8 @@ struct ScanCtx<'a> {
     /// What the last scan saw of each file, so as not to read it again.
     catalog: &'a SqliteCatalog,
     rehash: bool,
+    /// What a file is not compared on with the stat cache, on any volume.
+    unchecked: Unchecked,
     /// The mount points of the version before that are gone for good.
     accept_unmounted: &'a [PathBuf],
     directories: &'a [PathBuf],
@@ -552,6 +549,19 @@ struct ScanCtx<'a> {
     naming_key: &'a NamingKey,
     stop: &'a Stop,
     lock: &'a LockShare,
+}
+
+/// Hash every source file ([`scan_sources`]); when that fails, the tasks
+/// still at work are waited for before the error is returned (see
+/// [`settle`]).
+async fn scan(ctx: ScanCtx<'_>) -> Result<(ScanResults, usize)> {
+    let stop = ctx.stop;
+    let mut tasks: ScanTasks = Tasks::new();
+    let scanned = scan_sources(&mut tasks, ctx).await;
+    if scanned.is_err() {
+        settle(stop, &mut tasks).await;
+    }
+    scanned
 }
 
 /// Hash every source file, with the tasks kept in `tasks`: when this fails, the
@@ -592,7 +602,7 @@ struct UploadCtx<'a> {
     /// What the scan could not read.
     unread: &'a [UnreadRoot],
     /// The mount points the scan found.
-    mounts: &'a [(PathBuf, u64, u64)],
+    mounts: &'a [MountPoint],
     /// The mount points let go in this run.
     let_go: &'a [PathBuf],
     skipped_files_log: &'a Path,
@@ -788,7 +798,7 @@ struct ScanRecordOwned {
     scanned_files: Vec<ScannedFile>,
     others: Vec<ScannedEntry>,
     unread: Vec<UnreadRoot>,
-    mounts: Vec<(PathBuf, u64, u64)>,
+    mounts: Vec<MountPoint>,
     let_go: Vec<PathBuf>,
     read_again: Vec<PathBuf>,
     admitted: Vec<i64>,
@@ -1570,6 +1580,8 @@ impl Supplier {
 struct ScanSpawner {
     /// What the last scan saw; `None` with `--rehash`, which reads every file.
     cache: Option<Arc<StatCacheReader>>,
+    /// What the volumes found ask of the comparison with the cache.
+    volumes: Arc<Volumes>,
     semaphore: Arc<Semaphore>,
     available_workers: WorkerPool,
     skipped_files_log: PathBuf,
@@ -1667,8 +1679,11 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         ..
     } = *ctx;
     let worker_count = scan_worker_count();
+    let volumes = Arc::new(Volumes::new(ctx.unchecked, ctx.catalog.volume_ids()?));
     let spawner = ScanSpawner {
-        cache: (!ctx.rehash).then(|| Arc::new(StatCacheReader::new(ctx.catalog.clone()))),
+        cache: (!ctx.rehash)
+            .then(|| Arc::new(StatCacheReader::new(ctx.catalog.clone(), volumes.clone()))),
+        volumes,
         semaphore: Arc::new(Semaphore::new(worker_count)),
         available_workers: new_worker_pool(worker_count),
         skipped_files_log: skipped_files_log.to_path_buf(),
@@ -1701,6 +1716,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         before: ctx.catalog.mount_points()?,
         accepted: ctx.accept_unmounted.iter().cloned().collect(),
         root_mount: None,
+        identify: ctx.unchecked.has(Unchecked::CTIME),
     };
     for directory in directories {
         walk_source(
@@ -1724,7 +1740,9 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         let mut parent_mount = None;
         if let Some(directory) = file.parent().filter(|_| file.is_absolute()) {
             // Taken first, as for a source (see `walk_source`).
-            queued.mounts.extend(volume_of(directory));
+            queued.mounts.extend(
+                volume_of(directory, mounts.identify).map(|found| spawner.volumes.found(found)),
+            );
             parent_mount = mount_identity(directory);
             let gone = unmounted_above(&mounts, directory);
             if let Some((outermost, ..)) = gone.first() {
@@ -1732,7 +1750,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                 let message = format!("Configured file {}: {reason}", escaped_path(file));
                 log_skipped_entry(skipped_files_log, &message).await?;
                 queued.unread(file.clone(), false, reason);
-                queued.mounts.extend(gone);
+                queued.mounts.extend(gone.into_iter().map(not_mounted));
                 continue;
             }
         }
@@ -1783,7 +1801,9 @@ async fn walk_source(
     // What it is on, so as to tell next time that it is no longer there:
     // taken first, so that a volume unmounted from here on is what is on
     // record.
-    queued.mounts.extend(volume_of(directory));
+    queued
+        .mounts
+        .extend(volume_of(directory, mounts.identify).map(|found| spawner.volumes.found(found)));
     // Looked at before its volumes are: the walk checks it is on the same
     // mount still.
     let root_mount = mount_identity(directory);
@@ -1795,7 +1815,7 @@ async fn walk_source(
         let message = format!("Walk error: {}: {reason}", escaped_path(directory));
         log_skipped_entry(skipped_files_log, &message).await?;
         queued.unread(directory.to_path_buf(), true, reason);
-        queued.mounts.extend(gone);
+        queued.mounts.extend(gone.into_iter().map(not_mounted));
         return Ok(());
     }
     if gone_with_its_volume(mounts, directory).await {
@@ -1815,7 +1835,16 @@ async fn walk_source(
     };
     for walked in walk(directory, ignore_rules, mounts) {
         match walked {
-            Walked::Mount { path, dev, ino } => queued.mounts.push((path, dev, ino)),
+            // Told before anything on it is: its files are compared with
+            // the cache as it asks.
+            Walked::Mount {
+                path,
+                dev,
+                ino,
+                volume,
+            } => queued
+                .mounts
+                .push(spawner.volumes.found((path, dev, ino, volume))),
             Walked::Directory { path, attributes } => {
                 pending_files.remove(path.as_path());
                 // The source itself too, `/` included: its entry is keyed by
@@ -2630,17 +2659,23 @@ async fn unchanged(
             }
             Observed::of(&metadata)
         };
-        let hash = match cache
-            .directory(directory)?
-            .unchanged(name, &observed.signature)
-        {
-            Some(hash) => hash,
+        let cached = match cache.volumes.unchecked_on(observed.signature.dev) {
+            Some(unchecked) => {
+                cache
+                    .directory(directory)?
+                    .unchanged(name, &observed.signature, unchecked)
+            }
+            // The volume is not the one on record: its cache tells nothing.
+            None => None,
+        };
+        let (hash, weak) = match cached {
+            Some(found) => found,
             // Another name of a file this scan read, as it is now (counted
             // there). The other names of a file found unchanged are found so
             // as well: such a file is not kept.
             None if observed.signature.nlink > 1 && !observed.is_racy(clock) => {
                 match cache.linked_content(&observed) {
-                    Some(hash) => hash,
+                    Some(found) => found,
                     None => return Ok(None),
                 }
             }
@@ -2652,6 +2687,7 @@ async fn unchanged(
             observed,
             racy: false,
             torn: false,
+            weak,
         }))
     })
     .await;
@@ -2676,6 +2712,8 @@ const CACHED_DIRECTORIES: usize = 256;
 /// last. Workers that need a directory at once wait for one read of it.
 struct StatCacheReader {
     catalog: SqliteCatalog,
+    /// What each volume leaves out of the comparison.
+    volumes: Arc<Volumes>,
     directories: Mutex<CachedDirectories>,
     /// The content of the files of more than one name this scan has seen,
     /// to give their other names without a read.
@@ -2688,9 +2726,10 @@ struct StatCacheReader {
 const LINKED_READS: usize = 65_536;
 
 /// The files of more than one name a scan read, or found unchanged, with
-/// what they were seen as and how many of their names were seen.
+/// what they were seen as, the fields their content was not checked on, and
+/// how many of their names were seen.
 #[derive(Default)]
-struct LinkedReads(HashMap<(u64, u64), (Observed, ContentId, u64)>);
+struct LinkedReads(HashMap<(u64, u64), (Observed, ContentId, Unchecked, u64)>);
 
 impl LinkedReads {
     /// Keep the content of `file`, a name read of a file with more than one
@@ -2702,7 +2741,7 @@ impl LinkedReads {
             return;
         }
         let key = (signature.dev, signature.ino);
-        if let Some((seen, _, names)) = self.0.get_mut(&key) {
+        if let Some((seen, _, _, names)) = self.0.get_mut(&key) {
             if seen.signature.matches(&signature) && seen.attributes == file.observed.attributes {
                 *names += 1;
                 if *names >= signature.nlink.max(seen.signature.nlink) {
@@ -2710,26 +2749,121 @@ impl LinkedReads {
                 }
             }
         } else if self.0.len() < LINKED_READS {
-            self.0.insert(key, (file.observed, file.hash, 1));
+            self.0.insert(key, (file.observed, file.hash, file.weak, 1));
         }
     }
 
     /// The content of the file seen as `observed`, which is not changing,
     /// under another name: when a name of it was seen as it is now, to the
-    /// nanosecond and with the same attributes.
-    fn content_of(&mut self, observed: &Observed) -> Option<ContentId> {
+    /// nanosecond and with the same attributes. It is known as well as it
+    /// was for that name.
+    fn content_of(&mut self, observed: &Observed) -> Option<(ContentId, Unchecked)> {
         let signature = observed.signature;
         let key = (signature.dev, signature.ino);
-        let (seen, hash, names) = self.0.get_mut(&key)?;
+        let (seen, hash, weak, names) = self.0.get_mut(&key)?;
         if !signature.matches(&seen.signature) || seen.attributes != observed.attributes {
             return None;
         }
-        let hash = *hash;
+        let found = (*hash, *weak);
         *names += 1;
         if *names >= signature.nlink.max(seen.signature.nlink) {
             self.0.remove(&key);
         }
-        Some(hash)
+        Some(found)
+    }
+}
+
+/// What a scan leaves out when it compares a file with the stat cache: what
+/// the run was asked to (`--ignore-inode`, `--ignore-ctime`) and, by device,
+/// what the volume of a file asks for besides (FAT and exFAT keep no change
+/// time), or that the cache of its files is not trusted at all (the volume
+/// is not the one on record at its mount point). Each volume is told once,
+/// as its mount point is found and before any file on it is looked at.
+struct Volumes {
+    /// What the run leaves out on every volume.
+    run: Unchecked,
+    /// The identities on record with the mount points of the last version.
+    recorded: HashMap<PathBuf, u64>,
+    /// Whether a volume asks for more than the run: until one does,
+    /// `by_device` is not looked at, and a file costs nothing more.
+    any: AtomicBool,
+    /// What each device that asks for more leaves out besides the run;
+    /// `None`: the cache of its files is not trusted.
+    by_device: Mutex<HashMap<u64, Option<Unchecked>>>,
+}
+
+impl Volumes {
+    fn new(run: Unchecked, recorded: HashMap<PathBuf, u64>) -> Self {
+        Self {
+            run,
+            recorded,
+            any: AtomicBool::new(false),
+            by_device: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Take in the mount point found at `path`, the root of what is
+    /// mounted there of the device `dev` (file number `ino`), whose
+    /// filesystem is `volume`. The identity of the volume is looked at only
+    /// where a change time is no evidence (the run leaves it out, or the
+    /// volume keeps none): there a volume other than the one on record
+    /// stands where it was, with files that may show the same size, mtime
+    /// and made-up inode. One that is not known, now or on record, never
+    /// tells it is another.
+    fn found(&self, (path, dev, ino, volume): (PathBuf, u64, u64, Volume)) -> MountPoint {
+        let no_ctime = self.run.has(Unchecked::CTIME) || volume.no_ctime;
+        let volume_id = volume.id.filter(|_| no_ctime);
+        let other = matches!(
+            (self.recorded.get(&path), volume_id),
+            (Some(was), Some(now)) if *was != now
+        );
+        let own = if volume.no_ctime {
+            Unchecked::CTIME
+        } else {
+            Unchecked::NONE
+        };
+        if other || own != Unchecked::NONE {
+            let mut by_device = self
+                .by_device
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let left_out = by_device.entry(dev).or_insert(Some(Unchecked::NONE));
+            *left_out = left_out.filter(|_| !other).map(|left| left.with(own));
+            self.any.store(true, Ordering::Release);
+        }
+        MountPoint {
+            path,
+            dev,
+            ino,
+            volume_id,
+        }
+    }
+
+    /// What a file on the device `dev` is not compared on; `None` when the
+    /// cache of it is not trusted.
+    fn unchecked_on(&self, dev: u64) -> Option<Unchecked> {
+        if !self.any.load(Ordering::Acquire) {
+            return Some(self.run);
+        }
+        let by_device = self
+            .by_device
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match by_device.get(&dev) {
+            Some(own) => own.map(|own| self.run.with(own)),
+            None => Some(self.run),
+        }
+    }
+}
+
+/// A mount point of the version before that is not mounted now, kept as it
+/// was (its identity too, see `record_mounts`).
+fn not_mounted((path, dev, ino): (PathBuf, u64, u64)) -> MountPoint {
+    MountPoint {
+        path,
+        dev,
+        ino,
+        volume_id: None,
     }
 }
 
@@ -2745,9 +2879,10 @@ struct CachedDirectories {
 }
 
 impl StatCacheReader {
-    fn new(catalog: SqliteCatalog) -> Self {
+    fn new(catalog: SqliteCatalog, volumes: Arc<Volumes>) -> Self {
         Self {
             catalog,
+            volumes,
             directories: Mutex::new(CachedDirectories::default()),
             linked: Mutex::new(LinkedReads::default()),
         }
@@ -2766,7 +2901,7 @@ impl StatCacheReader {
 
     /// The content of the file seen as `observed` under another name (see
     /// [`LinkedReads::content_of`]).
-    fn linked_content(&self, observed: &Observed) -> Option<ContentId> {
+    fn linked_content(&self, observed: &Observed) -> Option<(ContentId, Unchecked)> {
         self.linked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2863,6 +2998,8 @@ async fn read_file(
             observed: hashed.observed,
             racy: hashed.racy,
             torn: hashed.torn,
+            // Read: known on every field.
+            weak: Unchecked::NONE,
         },
         read: true,
     }))
@@ -2947,6 +3084,7 @@ mod tests {
         let ctx = ScanCtx {
             catalog: &catalog,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: &[],
             directories,
             files,
@@ -3033,8 +3171,9 @@ mod tests {
             observed,
             racy,
             torn,
+            weak: Unchecked::NONE,
         };
-        let id = Some(ContentId::from_bytes([1; 32]));
+        let id = Some((ContentId::from_bytes([1; 32]), Unchecked::NONE));
 
         let mut reads = LinkedReads::default();
         // One name, changing, or torn: nothing kept.
@@ -3064,6 +3203,18 @@ mod tests {
         reads.remember(&file(observed(2, 3), false, false));
         reads.remember(&file(observed(2, 4), false, false));
         assert_eq!(reads.0.len(), 1);
+
+        // A name read without its change time compared gives the others its
+        // content as weakly known.
+        let mut reads = LinkedReads::default();
+        reads.remember(&ScannedFile {
+            weak: Unchecked::CTIME,
+            ..file(observed(4, 2), false, false)
+        });
+        assert_eq!(
+            reads.content_of(&observed(4, 2)),
+            Some((ContentId::from_bytes([1; 32]), Unchecked::CTIME))
+        );
     }
 
     /// Every name of a file a run reads is recorded with the file's content,
@@ -3192,6 +3343,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(config_dir, name)?,
@@ -3602,21 +3754,26 @@ mod tests {
             None,
         )?;
 
-        let reader = StatCacheReader::new(catalog);
+        let reader = StatCacheReader::new(
+            catalog,
+            Arc::new(Volumes::new(Unchecked::NONE, HashMap::new())),
+        );
+        let unchanged =
+            |cached: &CachedFiles, name: &str, signature: crate::utils::stat::Signature| {
+                cached
+                    .unchanged(std::ffi::OsStr::new(name), &signature, Unchecked::NONE)
+                    .map(|(id, _)| id)
+            };
         for _ in 0..2 {
             for d in 0..directories {
                 let cached = reader.directory(Path::new(&format!("/b/d{d}")))?;
-                let f0 = std::ffi::OsStr::new("f0");
                 assert_eq!(
-                    cached.unchanged(f0, &signature(d)),
+                    unchanged(&cached, "f0", signature(d)),
                     Some(ContentId::named(&format!("{d}.0")))
                 );
-                assert_eq!(cached.unchanged(f0, &signature(d + 1)), None);
+                assert_eq!(unchanged(&cached, "f0", signature(d + 1)), None);
                 // Racy: never taken as unchanged.
-                assert_eq!(
-                    cached.unchanged(std::ffi::OsStr::new("f1"), &signature(d)),
-                    None
-                );
+                assert_eq!(unchanged(&cached, "f1", signature(d)), None);
             }
         }
         let kept = reader
@@ -3626,12 +3783,8 @@ mod tests {
             .by_path
             .len();
         assert_eq!(kept, CACHED_DIRECTORIES);
-        assert!(
-            reader
-                .directory(Path::new("/nowhere"))?
-                .unchanged(std::ffi::OsStr::new("f0"), &signature(0))
-                .is_none()
-        );
+        let nowhere = reader.directory(Path::new("/nowhere"))?;
+        assert!(unchanged(&nowhere, "f0", signature(0)).is_none());
         Ok(())
     }
 
@@ -3854,6 +4007,7 @@ mod tests {
                     ignore_rules: IgnoreRules::backupignore_only(),
                     dry_run: false,
                     rehash,
+                    unchecked: Unchecked::NONE,
                     accept_unmounted: Vec::new(),
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -3928,6 +4082,250 @@ mod tests {
         Ok(())
     }
 
+    /// A backup of `src` with no destination, and a run of it that leaves
+    /// `unchecked` out of the comparison with the stat cache, giving how
+    /// many files it scanned and how many it read.
+    struct CacheBackup {
+        _tmp: TempRoot,
+        cfg: PathBuf,
+        src: PathBuf,
+        naming_key: NamingKey,
+    }
+
+    impl CacheBackup {
+        fn new(files: &[(&str, &[u8])]) -> Result<Self> {
+            use crate::engine::create::{CreateBackupRequest, created as create};
+
+            let tmp = TempRoot::new()?;
+            let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+            fs::create_dir_all(&cfg)?;
+            fs::create_dir_all(&src)?;
+            for (name, content) in files {
+                fs::write(src.join(name), content)?;
+            }
+            create(CreateBackupRequest {
+                name: "t".to_string(),
+                config_dir: cfg.clone(),
+                directories: vec![src.clone()],
+                files: Vec::new(),
+                destinations: Vec::new(),
+            })?;
+            let naming_key: NamingKey = Arc::new(
+                wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?,
+            );
+            Ok(Self {
+                _tmp: tmp,
+                cfg,
+                src,
+                naming_key,
+            })
+        }
+
+        async fn read(&self, unchecked: Unchecked) -> Result<(usize, usize)> {
+            let result = run(RunBackupRequest {
+                name: "t".to_string(),
+                config_dir: self.cfg.clone(),
+                ignore_rules: IgnoreRules::backupignore_only(),
+                dry_run: false,
+                rehash: false,
+                unchecked,
+                accept_unmounted: Vec::new(),
+                temp_dir: None,
+                lock: CatalogLock::try_acquire(&self.cfg, "t")?,
+                progress: None,
+                naming_key: self.naming_key.clone(),
+                catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
+            })
+            .await?;
+            Ok((result.scanned_files, result.read_files))
+        }
+
+        /// Wait until what was just changed is no longer racy.
+        fn settle() {
+            std::thread::sleep(
+                crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50),
+            );
+        }
+
+        /// The fields the cache row of `name` was not checked on.
+        fn weak(&self, name: &str) -> Result<Unchecked> {
+            let bits: u8 = rusqlite::Connection::open(self.cfg.join("t.db"))?.query_row(
+                "SELECT StatCache.weak FROM StatCache
+                 JOIN Entries ON Entries.entry_id = StatCache.entry_id
+                 WHERE Entries.name = ?1 AND Entries.last_version IS NULL",
+                [name.as_bytes()],
+                |row| row.get(0),
+            )?;
+            Ok(Unchecked::from_bits(bits))
+        }
+
+        /// The content the latest version has of `name`.
+        fn content(&self, name: &str) -> Result<Option<ContentId>> {
+            let catalog = SqliteCatalog::open(&self.cfg.join("t.db"))?;
+            let version = catalog
+                .latest_version()?
+                .ok_or_else(|| anyhow!("no version"))?;
+            Ok(catalog
+                .restore_entries(version)?
+                .into_iter()
+                .find(|entry| entry.path.ends_with(name))
+                .map(|entry| entry.hash))
+        }
+
+        fn id(&self, content: &[u8]) -> ContentId {
+            blake3_keyed_bytes(content, &self.naming_key)
+        }
+    }
+
+    /// A run that leaves the change time or the inode out takes a file as
+    /// unchanged when only those moved, and marks its cache row weak on
+    /// them; a run that leaves them out too trusts the row, one that
+    /// compares them reads the file, and the row is whole again. A file
+    /// replaced with its size and mtime kept is missed while both are left
+    /// out (the weaker guarantee), and read by the next run that compares
+    /// either; one whose size changed is read whatever is left out.
+    #[tokio::test]
+    async fn a_weak_cache_row_is_read_by_a_run_that_compares_its_fields() -> Result<()> {
+        let (none, ino, ctime) = (Unchecked::NONE, Unchecked::INO, Unchecked::CTIME);
+        let both = ino.with(ctime);
+        let backup = CacheBackup::new(&[("a.txt", b"first"), ("b.txt", b"second")])?;
+        let (a, b) = (backup.src.join("a.txt"), backup.src.join("b.txt"));
+
+        CacheBackup::settle();
+        assert_eq!(backup.read(none).await?, (2, 2));
+
+        // A chmod moves the change time alone.
+        fs::set_permissions(&a, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        CacheBackup::settle();
+        assert_eq!(backup.read(ctime).await?, (2, 0));
+        assert_eq!(
+            (backup.weak("a.txt")?, backup.weak("b.txt")?),
+            (ctime, none)
+        );
+        assert_eq!(backup.read(both).await?, (2, 0));
+        assert_eq!(backup.weak("a.txt")?, ctime);
+        // Not checked on its change time: a run that compares it reads it.
+        assert_eq!(backup.read(ino).await?, (2, 1));
+        assert_eq!(backup.weak("a.txt")?, none);
+        assert_eq!(backup.read(none).await?, (2, 0));
+
+        // Another file at the name: another inode and change time, the
+        // size and the mtime of the one before.
+        let mtime = fs::metadata(&b)?.modified()?;
+        let replacement = backup.src.join("b.new");
+        fs::write(&replacement, b"SECOND")?;
+        fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(mtime)?;
+        fs::rename(&replacement, &b)?;
+        CacheBackup::settle();
+        assert_eq!(backup.read(both).await?, (2, 0));
+        assert_eq!(backup.weak("b.txt")?, both);
+        assert_eq!(backup.content("b.txt")?, Some(backup.id(b"second")));
+        assert_eq!(backup.read(ctime).await?, (2, 1));
+        assert_eq!(backup.content("b.txt")?, Some(backup.id(b"SECOND")));
+        assert_eq!(backup.weak("b.txt")?, none);
+
+        fs::write(&a, b"first, longer")?;
+        CacheBackup::settle();
+        assert_eq!(backup.read(both).await?, (2, 1));
+        assert_eq!(backup.content("a.txt")?, Some(backup.id(b"first, longer")));
+        Ok(())
+    }
+
+    /// Where the change time is left out, the identity of the volume a
+    /// source is on is recorded with its mount point; a volume found there
+    /// with another identity has every file read, and its identity
+    /// recorded. A run that compares change times does not look at it, and
+    /// keeps the one on record. An identity that cannot be told never has
+    /// a file read.
+    #[tokio::test]
+    async fn another_volume_at_a_mount_point_has_its_files_read() -> Result<()> {
+        use crate::utils::stat::to_stored;
+        use std::os::unix::ffi::OsStrExt;
+
+        let backup = CacheBackup::new(&[("a.txt", b"first"), ("b.txt", b"second")])?;
+        let (mount, .., volume) =
+            volume_of(&backup.src, true).ok_or_else(|| anyhow!("no volume"))?;
+        let db = backup.cfg.join("t.db");
+        let recorded = || -> Result<Option<i64>> {
+            Ok(rusqlite::Connection::open(&db)?.query_row(
+                "SELECT volume_id FROM MountPoints WHERE path = ?1 AND version_id = (
+                     SELECT MAX(version_id) FROM Versions)",
+                [mount.as_os_str().as_bytes()],
+                |row| row.get(0),
+            )?)
+        };
+        let forge = || -> Result<()> {
+            rusqlite::Connection::open(&db)?.execute(
+                "UPDATE MountPoints SET volume_id = ?1 WHERE path = ?2",
+                rusqlite::params![
+                    to_stored(volume.id.unwrap_or(1).wrapping_add(1)),
+                    mount.as_os_str().as_bytes()
+                ],
+            )?;
+            Ok(())
+        };
+
+        CacheBackup::settle();
+        assert_eq!(backup.read(Unchecked::NONE).await?, (2, 2));
+        // Not looked at where the change time is compared.
+        assert_eq!(recorded()?, None);
+        assert_eq!(backup.read(Unchecked::CTIME).await?, (2, 0));
+        assert_eq!(recorded()?, volume.id.map(to_stored));
+
+        forge()?;
+        let expected_reads = if volume.id.is_some() { 2 } else { 0 };
+        assert_eq!(backup.read(Unchecked::CTIME).await?, (2, expected_reads));
+        assert_eq!(recorded()?, volume.id.map(to_stored));
+        assert_eq!(backup.read(Unchecked::CTIME).await?, (2, 0));
+        assert_eq!(backup.read(Unchecked::NONE).await?, (2, 0));
+        assert_eq!(recorded()?, volume.id.map(to_stored));
+        Ok(())
+    }
+
+    /// What a scan leaves out on each volume: nothing more than the run on
+    /// a volume with a change time, whatever its identity; the change time
+    /// on FAT and exFAT; and the cache of a volume whose identity differs
+    /// from the one on record at its mount point is not trusted, unless
+    /// either is unknown.
+    #[test]
+    fn each_volume_is_compared_as_it_asks() {
+        let (none, ctime) = (Unchecked::NONE, Unchecked::CTIME);
+        let recorded: HashMap<PathBuf, u64> = [(PathBuf::from("/m"), 7)].into_iter().collect();
+        let at = |path: &str, dev: u64, no_ctime: bool, id: Option<u64>| {
+            (PathBuf::from(path), dev, 2, Volume { no_ctime, id })
+        };
+
+        // The default: another identity is not looked at, and nothing is
+        // kept by device.
+        let volumes = Volumes::new(none, recorded.clone());
+        assert_eq!(volumes.found(at("/m", 1, false, Some(8))).volume_id, None);
+        assert!(!volumes.any.load(Ordering::Acquire));
+        assert_eq!(volumes.unchecked_on(1), Some(none));
+
+        let volumes = Volumes::new(ctime, recorded.clone());
+        let found = volumes.found(at("/m", 1, false, Some(8)));
+        assert_eq!(found.volume_id, Some(8));
+        assert_eq!(volumes.unchecked_on(1), None);
+        assert_eq!(volumes.unchecked_on(3), Some(ctime));
+        volumes.found(at("/n", 4, false, Some(9)));
+        volumes.found(at("/m", 5, false, None));
+        assert_eq!(volumes.unchecked_on(4), Some(ctime));
+        assert_eq!(volumes.unchecked_on(5), Some(ctime));
+
+        let volumes = Volumes::new(Unchecked::INO, recorded);
+        volumes.found(at("/m", 1, true, Some(7)));
+        volumes.found(at("/f", 2, true, None));
+        volumes.found(at("/x", 3, false, Some(1)));
+        assert_eq!(volumes.unchecked_on(1), Some(Unchecked::INO.with(ctime)));
+        assert_eq!(volumes.unchecked_on(2), Some(Unchecked::INO.with(ctime)));
+        assert_eq!(volumes.unchecked_on(3), Some(Unchecked::INO));
+        volumes.found(at("/m", 6, true, Some(8)));
+        assert_eq!(volumes.unchecked_on(6), None);
+    }
+
     /// A file that the stat cache takes as unchanged, but whose bytes are not
     /// the content on record when the run has to seal it (a filesystem whose
     /// times did not move), is left out of that version and read by the next
@@ -3971,6 +4369,7 @@ mod tests {
                     ignore_rules: IgnoreRules::backupignore_only(),
                     dry_run: false,
                     rehash: false,
+                    unchecked: Unchecked::NONE,
                     accept_unmounted: Vec::new(),
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -4077,6 +4476,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -4116,6 +4516,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -4172,6 +4573,7 @@ mod tests {
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
                 rehash: false,
+                unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -4288,6 +4690,7 @@ mod tests {
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
                 rehash: false,
+                unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
@@ -4607,6 +5010,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             progress: Some(progress),
@@ -4652,6 +5056,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             progress: None,
@@ -4945,6 +5350,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -5023,6 +5429,7 @@ mod tests {
             ignore_rules: IgnoreRules::backupignore_only(),
             dry_run: false,
             rehash: false,
+            unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,

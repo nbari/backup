@@ -1502,6 +1502,7 @@ mod tests {
         utils::{
             crypto::seal_content,
             hash::{BlobDigest, blake3_keyed_bytes},
+            stat::{RACY_MARGIN, Unchecked},
         },
     };
     use bip39::Language;
@@ -1598,12 +1599,19 @@ mod tests {
         }
 
         async fn run(&self) -> Result<()> {
+            self.run_leaving_out(Unchecked::NONE).await
+        }
+
+        /// A run that leaves `unchecked` out of the comparison with the
+        /// stat cache.
+        async fn run_leaving_out(&self, unchecked: Unchecked) -> Result<()> {
             run(RunBackupRequest {
                 name: "t".to_string(),
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
                 rehash: false,
+                unchecked,
                 accept_unmounted: Vec::new(),
                 temp_dir: None,
                 progress: None,
@@ -1722,6 +1730,49 @@ mod tests {
     /// A run, then a restore into a directory that is not there yet, gives the
     /// tree of the source byte for byte: nested directories, an empty file,
     /// bytes that are no text, a name that is no text, files with one content.
+    /// A version recorded by a run that leaves the change time out restores
+    /// what that run saw of a file it did not read (the mode of a chmod),
+    /// and the content on record for a file rewritten with its size and
+    /// mtime kept: the weaker guarantee. The next run that compares change
+    /// times reads that file, and its version restores the new bytes.
+    #[tokio::test]
+    async fn a_version_recorded_without_change_times_restores_what_it_saw() -> Result<()> {
+        let settle = || std::thread::sleep(RACY_MARGIN + std::time::Duration::from_millis(50));
+        let backup = backup(1)?;
+        backup.put("a.txt", b"alpha")?;
+        backup.put("b.txt", b"bravo")?;
+        let (a, b) = (backup.src.join("a.txt"), backup.src.join("b.txt"));
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o644))?;
+        settle();
+        backup.run().await?;
+
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o600))?;
+        let mtime = fs::metadata(&b)?.modified()?;
+        fs::write(&b, b"BRAVO")?;
+        fs::File::options()
+            .write(true)
+            .open(&b)?
+            .set_modified(mtime)?;
+        settle();
+        backup.run_leaving_out(Unchecked::CTIME).await?;
+        let out = backup.out("without-ctime");
+        backup.restore_all(&out).await?;
+        let restored_a = backup.restored(&out, "a.txt");
+        assert_eq!(fs::read(&restored_a)?, b"alpha");
+        assert_eq!(
+            fs::metadata(&restored_a)?.permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(fs::read(backup.restored(&out, "b.txt"))?, b"bravo");
+
+        backup.run().await?;
+        let out = backup.out("with-ctime");
+        backup.restore_all(&out).await?;
+        assert_eq!(fs::read(backup.restored(&out, "a.txt"))?, b"alpha");
+        assert_eq!(fs::read(backup.restored(&out, "b.txt"))?, b"BRAVO");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_restore_gives_the_tree_that_was_backed_up() -> Result<()> {
         let binary: Vec<u8> = (0..=u8::MAX).cycle().take(100_000).collect();

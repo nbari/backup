@@ -85,7 +85,15 @@ read a directory at a time, `SqliteCatalog::cached_directory`); the
 observation is the `fstat` of the open descriptor from before the read, and a
 file whose path names another file by the end of the read is torn, and it is written in the transaction
 that records the version (`record_scan`), as is `read_again`, which makes the
-next run read a file the run left out. What a scan could not read (a file, or
+next run read a file the run left out. `run --ignore-inode` and
+`--ignore-ctime` leave that field out of the comparison
+(`Signature::matches_but`), as a FAT or exFAT volume does the change time
+(`walk::Volume`, told once per mount point, never per file); a row found so,
+with the field moved, is weak in it (`StatCache.weak`, `utils::stat::Unchecked`),
+and a run that compares the field reads the file. Only where the change time is
+left out is the identity of a volume (`f_fsid`) recorded with its mount point
+(`MountPoints.volume_id`), and another one there has its files read (`Volumes`
+in `src/engine/run.rs`); an unknown one never does. What a scan could not read (a file, or
 a directory it could not list, with what is below it) is an unread root of
 the version (`UnreadRoots`): the entries it covers are carried as they were,
 and an entry ends only when it was confirmed absent (`close_absent`: not seen,
