@@ -1,6 +1,6 @@
 use crate::{
     db::sqlite::{
-        CachedFiles, Destination, DestinationSeal, ScanRecord, ScannedEntry, ScannedFile,
+        CachedFiles, Carried, Destination, DestinationSeal, ScanRecord, ScannedEntry, ScannedFile,
         SqliteCatalog, UnreadRoot,
     },
     engine::{
@@ -953,7 +953,8 @@ fn plan_uploads(
 fn plan_kept_uploads(
     catalog: &SqliteCatalog,
     storable: &[ScannedFile],
-    carried: &[UnreadRoot],
+    others: &[ScannedEntry],
+    carried: &Carried,
     targets: &[Target],
     failures: &Failures,
 ) -> Result<Vec<Upload>> {
@@ -963,11 +964,20 @@ fn plan_kept_uploads(
     let recorded = catalog.recorded_copies()?;
     // What the scan has is planned already.
     let mut seen: HashSet<ContentId> = storable.iter().map(|file| file.hash).collect();
+    // What the scan saw is in the version as it saw it.
+    let scanned: HashSet<&Path> = storable
+        .iter()
+        .map(|file| file.path.as_path())
+        .chain(others.iter().map(|other| other.path.as_path()))
+        .collect();
     let entries = catalog.restore_entries(version)?;
     let mut uploads = Vec::new();
 
     for entry in &entries {
-        if !carried.iter().any(|root| root.covers(&entry.path)) || !seen.insert(entry.hash) {
+        if scanned.contains(entry.path.as_path())
+            || !carried.carries(&entry.path)
+            || !seen.insert(entry.hash)
+        {
             continue;
         }
         let Some(holders) = recorded.get(&entry.hash) else {
@@ -1143,7 +1153,8 @@ async fn supply_destinations(
             subtree: false,
             reason: String::new(),
         }));
-        let kept = plan_kept_uploads(catalog, &storable, &carried, targets, failures)?;
+        let carried = Carried::new(&carried, &storable, ctx.others);
+        let kept = plan_kept_uploads(catalog, &storable, ctx.others, &carried, targets, failures)?;
         supplied.extend(run_uploads(tasks, ctx, targets, failures, kept, None).await?);
     }
 
@@ -1556,7 +1567,6 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     let ScanCtx {
         directories,
         files,
-        ignore_rules,
         skipped_files_log,
         key_caches,
         ..
@@ -1588,50 +1598,15 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         .collect();
 
     for directory in directories {
-        check_source_directory(directory).await?;
-
-        for file_result in walk_directory(directory, ignore_rules) {
-            match file_result {
-                Ok(Walked::Other(path)) => {
-                    pending_files.remove(path.as_path());
-                    if !key_caches.is_publication_directory(&path) {
-                        record_other(&path, skipped_files_log, &mut queued).await?;
-                    }
-                }
-                Ok(Walked::File(file_path)) => {
-                    // Reached by the walk: whatever happens to it is reported here.
-                    pending_files.remove(file_path.as_path());
-                    let metadata = std::fs::metadata(&file_path);
-                    if key_caches.holds(&file_path, &metadata) {
-                        log_key_cache(skipped_files_log, &file_path).await?;
-                        queued.reported_entries += 1;
-                    } else if key_caches.in_publication_directory(&file_path) {
-                        log_publication_file(skipped_files_log, &file_path).await?;
-                        queued.reported_entries += 1;
-                    } else if metadata.is_ok() {
-                        queued.queued_files += 1;
-                        tasks.push(spawner.spawn(file_path));
-                    } else {
-                        // Listed, and gone by the look at it: not told absent.
-                        log_skipped_entry(
-                            skipped_files_log,
-                            &format!("Missing file: {}", escaped_path(&file_path)),
-                        )
-                        .await?;
-                        let reason = "it was gone when it was looked at".to_string();
-                        queued.unread(file_path, false, reason);
-                    }
-                }
-                Err(err) => {
-                    let cause = walk_error_message(&err);
-                    log_skipped_entry(skipped_files_log, &format!("Walk error: {cause}")).await?;
-                    // Where the walk failed, and all below it; a failure it
-                    // cannot place leaves the whole directory unread.
-                    let at = walk_error_path(&err).unwrap_or(directory).to_path_buf();
-                    queued.unread(at, true, cause);
-                }
-            }
-        }
+        walk_source(
+            directory,
+            ctx,
+            &spawner,
+            tasks,
+            &mut queued,
+            &mut pending_files,
+        )
+        .await?;
     }
 
     for file in files {
@@ -1665,6 +1640,115 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
     }
 
     Ok(queued)
+}
+
+/// Queue what the walk of the source `directory` finds (see
+/// [`queue_scan_tasks`]), and count what it could not read.
+async fn walk_source(
+    directory: &Path,
+    ctx: &ScanCtx<'_>,
+    spawner: &ScanSpawner,
+    tasks: &mut ScanTasks,
+    queued: &mut QueuedScan,
+    pending_files: &mut HashSet<&Path>,
+) -> Result<()> {
+    let ScanCtx {
+        ignore_rules,
+        skipped_files_log,
+        key_caches,
+        ..
+    } = *ctx;
+    check_source_directory(directory).await?;
+    // The rules of the directories above apply to it as well.
+    if let Some(trouble) = rules_above(directory, ignore_rules) {
+        log_skipped_entry(skipped_files_log, &format!("Ignore rules: {trouble}")).await?;
+        queued.unread(directory.to_path_buf(), true, trouble);
+    }
+    // The directories being listed, by depth: a failure that names no
+    // path is one of the directory listed at the depth above it.
+    let mut listing: Vec<(usize, PathBuf)> = Vec::new();
+
+    for file_result in walk_directory(directory, ignore_rules) {
+        match file_result {
+            Ok(Walked::Directory { path, depth, rules }) => {
+                listing.retain(|(at, _)| *at < depth);
+                listing.push((depth, path.clone()));
+                // What its rules leave out cannot be told: what it had
+                // is carried.
+                if let Some(trouble) = rules {
+                    log_skipped_entry(skipped_files_log, &format!("Ignore rules: {trouble}"))
+                        .await?;
+                    queued.unread(path.clone(), true, trouble);
+                } else if let Some(trouble) = rule_trouble(&path, ignore_rules) {
+                    let root = UnreadRoot {
+                        path: path.clone(),
+                        subtree: true,
+                        reason: trouble.clone(),
+                    };
+                    // A directory that cannot be listed is told by the walk.
+                    if std::fs::read_dir(&path).is_ok() {
+                        log_skipped_entry(skipped_files_log, &format!("Ignore rules: {trouble}"))
+                            .await?;
+                        queued.skipped_entries += 1;
+                    }
+                    queued.unread.push(root);
+                }
+                pending_files.remove(path.as_path());
+                if !key_caches.is_publication_directory(&path) {
+                    record_other(&path, skipped_files_log, queued).await?;
+                }
+            }
+            Ok(Walked::Other(path)) => {
+                pending_files.remove(path.as_path());
+                if !key_caches.is_publication_directory(&path) {
+                    record_other(&path, skipped_files_log, queued).await?;
+                }
+            }
+            Ok(Walked::File(file_path)) => {
+                // Reached by the walk: whatever happens to it is reported here.
+                pending_files.remove(file_path.as_path());
+                let metadata = std::fs::metadata(&file_path);
+                if key_caches.holds(&file_path, &metadata) {
+                    log_key_cache(skipped_files_log, &file_path).await?;
+                    queued.reported_entries += 1;
+                } else if key_caches.in_publication_directory(&file_path) {
+                    log_publication_file(skipped_files_log, &file_path).await?;
+                    queued.reported_entries += 1;
+                } else if metadata.is_ok() {
+                    queued.queued_files += 1;
+                    tasks.push(spawner.spawn(file_path));
+                } else {
+                    // Listed, and gone by the look at it: not told absent.
+                    log_skipped_entry(
+                        skipped_files_log,
+                        &format!("Missing file: {}", escaped_path(&file_path)),
+                    )
+                    .await?;
+                    let reason = "it was gone when it was looked at".to_string();
+                    queued.unread(file_path, false, reason);
+                }
+            }
+            Err(err) => {
+                let cause = walk_error_message(&err);
+                log_skipped_entry(skipped_files_log, &format!("Walk error: {cause}")).await?;
+                // Where the walk failed, and all below it: a failure
+                // that names no path is one of the directory it was
+                // listing; one it cannot place leaves the whole source.
+                let at = walk_error_path(&err)
+                    .or_else(|| {
+                        let depth = walk_error_depth(&err)?.checked_sub(1)?;
+                        listing
+                            .iter()
+                            .find(|(at, _)| *at == depth)
+                            .map(|(_, path)| path.as_path())
+                    })
+                    .unwrap_or(directory)
+                    .to_path_buf();
+                queued.unread(at, true, cause);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Record the entry at `path` that is not a regular file, as it is now. One
@@ -1900,7 +1984,7 @@ async fn leave_out_configured(
         }
         Err(message) => {
             log_skipped_entry(skipped_files_log, &message).await?;
-            queued.skipped_entries += 1;
+            queued.unread(file.to_path_buf(), false, message);
             return Ok(true);
         }
     }
@@ -1913,7 +1997,7 @@ async fn leave_out_configured(
         }
         Err(message) => {
             log_skipped_entry(skipped_files_log, &message).await?;
-            queued.skipped_entries += 1;
+            queued.unread(file.to_path_buf(), false, message);
             Ok(true)
         }
     }
@@ -2237,10 +2321,74 @@ fn walk_error_path(error: &ignore::Error) -> Option<&Path> {
     }
 }
 
+/// The depth of the entries a walk error is about, if it tells.
+fn walk_error_depth(error: &ignore::Error) -> Option<usize> {
+    match error {
+        ignore::Error::WithDepth { depth, .. } => Some(*depth),
+        ignore::Error::WithPath { err, .. } => walk_error_depth(err),
+        _ => None,
+    }
+}
+
+/// The names of the files of rules a directory may have, by `rules`.
+fn rule_files(rules: IgnoreRules) -> impl Iterator<Item = &'static str> {
+    [
+        rules.backupignore.then_some(BACKUP_IGNORE_FILE),
+        rules.gitignore.then_some(".gitignore"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Why the rules that `directory` has could not be read, if they could not:
+/// one of its files of rules is there and cannot be read, or does not
+/// parse. The walk leaves out such a file, or what does not parse in it,
+/// without a word.
+fn rule_trouble(directory: &Path, rules: IgnoreRules) -> Option<String> {
+    for name in rule_files(rules) {
+        let path = directory.join(name);
+        match std::fs::metadata(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Some(format!("{}: {err}", escaped_path(&path))),
+            Ok(_) => {}
+        }
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(directory);
+        if let Some(err) = builder.add(&path) {
+            return Some(walk_error_message(&err));
+        }
+        if let Err(err) = builder.build() {
+            return Some(walk_error_message(&err));
+        }
+    }
+    None
+}
+
+/// Why the rules of the directories above `directory` could not be read, if
+/// they could not (see [`rule_trouble`]).
+fn rules_above(directory: &Path, rules: IgnoreRules) -> Option<String> {
+    // No rules: nothing to read.
+    rule_files(rules).next()?;
+    let canonical = match directory.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(err) => return Some(format!("{}: {err}", escaped_path(directory))),
+    };
+    canonical
+        .ancestors()
+        .skip(1)
+        .find_map(|above| rule_trouble(above, rules))
+}
+
 /// An entry the directory walk reports.
 enum Walked {
     /// A regular file to scan.
     File(PathBuf),
+    /// A directory, the one walked included (at depth 0), and why its rules
+    /// could not be read, when the walk says so.
+    Directory {
+        path: PathBuf,
+        depth: usize,
+        rules: Option<String>,
+    },
     /// Anything else: a directory (the one walked included), a symlink, a
     /// pipe, a socket or a device. It is recorded as it is; a symlink is not
     /// followed: its target is neither read nor descended into, whether it
@@ -2280,6 +2428,13 @@ fn walk_directory(
             let file_type = entry.file_type()?;
             if file_type.is_file() {
                 Some(Ok(Walked::File(entry.into_path())))
+            } else if file_type.is_dir() {
+                let rules = entry.error().map(walk_error_message);
+                Some(Ok(Walked::Directory {
+                    depth: entry.depth(),
+                    path: entry.into_path(),
+                    rules,
+                }))
             } else {
                 Some(Ok(Walked::Other(entry.into_path())))
             }
@@ -3158,7 +3313,7 @@ mod tests {
             .into_iter()
             .filter_map(|walked| match walked {
                 Walked::File(path) => Some(path),
-                Walked::Other(_) => None,
+                Walked::Other(_) | Walked::Directory { .. } => None,
             })
             .map(|path| {
                 path.strip_prefix(root)
@@ -5681,7 +5836,7 @@ mod tests {
         for walked in walk_directory(&root, IgnoreRules::backupignore_only()) {
             match walked? {
                 Walked::File(path) => files.push(path),
-                Walked::Other(path) => others.push(path),
+                Walked::Other(path) | Walked::Directory { path, .. } => others.push(path),
             }
         }
         files.sort();
@@ -6048,6 +6203,54 @@ mod tests {
         assert!(!paths.contains(&closed.join("gone-later.txt")));
         assert!(paths.contains(&closed.join("deep/kept.txt")));
         assert_ne!(content(third.version)?, content(first.version)?);
+
+        Ok(())
+    }
+
+    /// Rules that cannot be read, or do not parse, leave out what they
+    /// leave out without a word from the walk: what is below them is
+    /// carried, never ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_unread_rules_may_leave_out_is_carried() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let backup = FileBackup::new()?;
+        let sub = backup.src.join("sub");
+        let bad = backup.src.join("bad");
+        fs::create_dir_all(&sub)?;
+        fs::create_dir_all(&bad)?;
+        fs::write(backup.src.join(".backupignore"), "retained\n")?;
+        fs::write(sub.join(".backupignore"), "!retained\n")?;
+        fs::write(sub.join("retained"), b"kept by its own rule")?;
+        fs::write(bad.join(".backupignore"), "!retained\n")?;
+        fs::write(bad.join("retained"), b"kept by a rule that breaks")?;
+        let first = backup.run().await?;
+        let paths = backup.restored_paths(first.version)?;
+        assert!(paths.contains(&sub.join("retained")));
+        assert!(paths.contains(&bad.join("retained")));
+
+        let rules = sub.join(".backupignore");
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o000))?;
+        fs::write(bad.join(".backupignore"), "[z-a]\n!retained\n")?;
+        let unreadable = fs::read(&rules).is_err();
+        let second = backup.run().await;
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o644))?;
+        let second = second?;
+
+        let paths = backup.restored_paths(second.version)?;
+        assert!(paths.contains(&bad.join("retained")));
+        let unread: Vec<PathBuf> = SqliteCatalog::open(&backup.cfg.join("t.db"))?
+            .unread_roots(second.version)?
+            .into_iter()
+            .map(|root| root.path)
+            .collect();
+        if unreadable {
+            assert!(paths.contains(&sub.join("retained")));
+            assert_eq!(unread, vec![bad.clone(), sub.clone(), rules.clone()]);
+        } else {
+            assert_eq!(unread, vec![bad.clone()]);
+        }
 
         Ok(())
     }

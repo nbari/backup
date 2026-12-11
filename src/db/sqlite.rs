@@ -18,7 +18,7 @@ use rusqlite::{
 use scheduled_thread_pool::{OnPoolDropBehavior, ScheduledThreadPool};
 use std::{
     cmp,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -401,6 +401,70 @@ impl UnreadRoot {
     #[must_use]
     pub fn covers(&self, path: &Path) -> bool {
         path == self.path || (self.subtree && path.starts_with(&self.path))
+    }
+}
+
+/// What a scan carries of the version before it: the entries that its
+/// unread roots cover, unless the scan found a path above one to be
+/// something other than a directory (then nothing can be below it). Whether
+/// the scan saw the entry itself is asked apart.
+#[derive(Debug, Default)]
+pub struct Carried {
+    exact: HashSet<PathBuf>,
+    subtrees: HashSet<PathBuf>,
+    /// The paths the scan found to be something other than a directory.
+    not_directories: HashSet<PathBuf>,
+}
+
+impl Carried {
+    /// What `unread` covers, given what the scan saw: its regular files,
+    /// and its other entries.
+    pub fn new<'a>(
+        unread: impl IntoIterator<Item = &'a UnreadRoot>,
+        files: &[ScannedFile],
+        others: &[ScannedEntry],
+    ) -> Self {
+        let mut carried = Self::default();
+        for root in unread {
+            let roots = if root.subtree {
+                &mut carried.subtrees
+            } else {
+                &mut carried.exact
+            };
+            roots.insert(root.path.clone());
+        }
+        if !carried.is_empty() {
+            carried.not_directories = files
+                .iter()
+                .map(|file| file.path.clone())
+                .chain(
+                    others
+                        .iter()
+                        .filter(|other| other.special != Special::Directory)
+                        .map(|other| other.path.clone()),
+                )
+                .collect();
+        }
+        carried
+    }
+
+    /// Whether nothing is carried.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.subtrees.is_empty()
+    }
+
+    /// Whether the entry at `path`, if the scan did not see it, is carried.
+    #[must_use]
+    pub fn carries(&self, path: &Path) -> bool {
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|above| self.not_directories.contains(above))
+        {
+            return false;
+        }
+        self.exact.contains(path) || path.ancestors().any(|at| self.subtrees.contains(at))
     }
 }
 
@@ -2038,7 +2102,8 @@ impl SqliteCatalog {
                 reason: "left out: it was not the content scanned".to_string(),
             })
             .collect();
-        close_absent(&tx, version, &[unread, &left_out])?;
+        let carried = Carried::new(unread.iter().chain(&left_out), scanned_files, others);
+        close_absent(&tx, version, &carried)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -4309,9 +4374,9 @@ fn insert_entry(
 }
 
 /// End the entries of the version before `version` that the scan of
-/// `version` did not see and that no root of what it could not read covers:
-/// they were confirmed absent. Each takes its cache row with it.
-fn close_absent(conn: &Connection, version: i64, unread: &[&[UnreadRoot]]) -> Result<()> {
+/// `version` did not see and does not carry: they were confirmed absent.
+/// Each takes its cache row with it.
+fn close_absent(conn: &Connection, version: i64, carried: &Carried) -> Result<()> {
     let candidates: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
         .prepare_cached(
             "SELECT Entries.entry_id, Paths.path, Entries.name
@@ -4329,13 +4394,11 @@ fn close_absent(conn: &Connection, version: i64, unread: &[&[UnreadRoot]]) -> Re
         })?
         .collect::<rusqlite::Result<_>>()?;
     for (entry_id, parent, name) in candidates {
-        let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
-        if unread
-            .iter()
-            .flat_map(|roots| roots.iter())
-            .any(|root| root.covers(&path))
-        {
-            continue;
+        if !carried.is_empty() {
+            let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
+            if carried.carries(&path) {
+                continue;
+            }
         }
         conn.prepare_cached("DELETE FROM StatCache WHERE entry_id = ?1")?
             .execute(params![entry_id])?;
@@ -6709,6 +6772,37 @@ mod tests {
         assert!(!covers(&root("/a/b", true), "/a/bc"));
         assert!(!covers(&root("/a/b", true), "/a"));
         assert!(covers(&root("/", true), "/x"));
+    }
+
+    /// What is carried: what a root covers, unless a path above it was
+    /// found to be something other than a directory.
+    #[test]
+    fn nothing_is_carried_below_what_is_no_directory_now() {
+        let unread = [
+            UnreadRoot {
+                path: PathBuf::from("/src"),
+                subtree: true,
+                reason: String::new(),
+            },
+            UnreadRoot {
+                path: PathBuf::from("/other/file"),
+                subtree: false,
+                reason: String::new(),
+            },
+        ];
+        let files = [ScannedFile::of(PathBuf::from("/src/now-a-file"), id("h"))];
+        let others = [ScannedEntry {
+            path: PathBuf::from("/src/still-a-directory"),
+            special: Special::Directory,
+            attributes: Attributes::default(),
+        }];
+        let carried = Carried::new(&unread, &files, &others);
+        assert!(carried.carries(Path::new("/src/a/b")));
+        assert!(carried.carries(Path::new("/src/still-a-directory/c")));
+        assert!(!carried.carries(Path::new("/src/now-a-file/c")));
+        assert!(carried.carries(Path::new("/other/file")));
+        assert!(!carried.carries(Path::new("/other/file2")));
+        assert!(!carried.carries(Path::new("/elsewhere")));
     }
 
     /// A file left out of a version is read by the next scan whatever it

@@ -164,7 +164,8 @@ blobs of the current files that it does not hold yet:
   missing. The same goes for a destination that did not get a blob because no
   copy of it could be read.
 - A file that could not be read stays in the version as it was backed up last,
-  and so does a directory that could not be listed, with everything below it.
+  and so does a directory that could not be listed, or whose ignore rules could
+  not be read, with everything below it.
   An entry is recorded as deleted only when the listing of its directory ran to
   its end without it, whatever else could not be read in that run. Its blob is
   copied to a destination that lacks it like any other. If no
