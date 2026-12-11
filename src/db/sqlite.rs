@@ -378,6 +378,9 @@ pub struct ScanRecord<'a> {
     /// were not found as they are under what it could not read, or nothing
     /// is mounted there now) stay mount points of the version.
     pub mounts: &'a [(PathBuf, u64, u64)],
+    /// The mount points of the version before let go in this run: never
+    /// carried, whatever covers them.
+    pub let_go: &'a [PathBuf],
     /// Files whose entries the next scan reads whatever it finds: the run
     /// left them out of the version (a read of them did not give the content
     /// they were scanned with, or failed), so what is kept of them is not to
@@ -2044,6 +2047,7 @@ impl SqliteCatalog {
             others,
             unread,
             mounts,
+            let_go,
             read_again,
             admitted,
         } = *record;
@@ -2110,7 +2114,7 @@ impl SqliteCatalog {
             .collect();
         let carried = Carried::new(unread.iter().chain(&left_out), scanned_files, others);
         close_absent(&tx, version, &carried)?;
-        record_mounts(&tx, version, mounts, &carried)?;
+        record_mounts(&tx, version, mounts, let_go, &carried)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -4461,6 +4465,7 @@ fn record_mounts(
     conn: &Connection,
     version: i64,
     mounts: &[(PathBuf, u64, u64)],
+    let_go: &[PathBuf],
     carried: &Carried,
 ) -> Result<()> {
     let before: Vec<(Vec<u8>, i64, i64)> = conn
@@ -4478,11 +4483,12 @@ fn record_mounts(
     let found: HashSet<&Path> = mounts.iter().map(|(path, ..)| path.as_path()).collect();
     let kept = before.into_iter().filter_map(|(path, dev, ino)| {
         let path = PathBuf::from(OsString::from_vec(path));
-        (!found.contains(path.as_path()) && carried.carries(&path)).then_some((
-            path,
-            u64::from_ne_bytes(dev.to_ne_bytes()),
-            u64::from_ne_bytes(ino.to_ne_bytes()),
-        ))
+        (!found.contains(path.as_path()) && !let_go.contains(&path) && carried.carries(&path))
+            .then_some((
+                path,
+                u64::from_ne_bytes(dev.to_ne_bytes()),
+                u64::from_ne_bytes(ino.to_ne_bytes()),
+            ))
     });
     let mounts: Vec<(PathBuf, u64, u64)> = mounts.iter().cloned().chain(kept).collect();
     for (path, dev, ino) in &mounts {
@@ -4610,6 +4616,7 @@ mod tests {
                 others: &[],
                 unread: &[],
                 mounts: &[],
+                let_go: &[],
                 read_again: &[],
                 admitted: None,
             },
@@ -6348,6 +6355,7 @@ mod tests {
                     others: &[],
                     unread: &[],
                     mounts: &[],
+                    let_go: &[],
                     read_again: &[],
                     admitted: None,
                 },
@@ -6776,6 +6784,7 @@ mod tests {
                     others: &[],
                     unread: &[],
                     mounts: &[],
+                    let_go: &[],
                     read_again: &[],
                     admitted: None,
                 },
@@ -6933,6 +6942,7 @@ mod tests {
                     others: &[],
                     unread,
                     mounts: &[],
+                    let_go: &[],
                     read_again,
                     admitted: None,
                 },

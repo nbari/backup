@@ -59,10 +59,11 @@ impl RunProgressRenderer {
         let workers = self.workers.clone();
 
         Arc::new(move |progress| match progress {
+            // Told as the walk goes, then once it is over: the files scanned
+            // meanwhile stay counted.
             RunProgress::FilesDiscovered(total_files) => match u64::try_from(total_files) {
                 Ok(total_files) => {
                     spinner.set_length(total_files);
-                    spinner.set_position(0);
                     if total_files == 0 {
                         spinner.set_message("No files to scan");
                     } else {

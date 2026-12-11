@@ -97,7 +97,10 @@ below it against what it read; whatever it cannot tell is a
 with the attributes of what was opened; a file or another entry is told with
 the descriptor of the directory it was listed in (`walk::Listed`), and the
 scan looks at it, opens it and checks it from there (`hash_observed_at`,
-`observe_other_at`), never through its path again. A file takes a worker's
+`observe_other_at`), never through its path again; a configured file is
+read from its directory opened one name at a time without a link
+(`walk::open_plainly`). The seal opens a source file by its path again,
+and drops what is not the content scanned. A file takes a worker's
 place before its task is spawned, so what waits to be scanned, and the
 directories it holds open, stay as few as the workers. Each version records its mount points (`MountPoints`: the
 root of a mount where the system tells, a directory on another device than

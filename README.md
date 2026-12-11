@@ -183,6 +183,8 @@ blobs of the current files that it does not hold yet:
   below it is reported, and the run goes on.
 - Another volume mounted where one was is not told apart from it: the next run
   backs up what is on the new one, and what was only on the old one ends.
+- A volume mounted on a single file (a bind mount of a file) is not remembered:
+  once it is unmounted, the file under it is backed up in its place.
 
 A version can be restored from a destination once that destination holds every
 blob of it. It can be recovered from that destination alone, without this
