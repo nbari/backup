@@ -2634,22 +2634,24 @@ async fn unchanged(
             .unchanged(name, &observed.signature)
         {
             Some(hash) => hash,
-            // Another name of a file this scan has seen, as it is now.
-            None if !observed.is_racy(clock) => match cache.linked_content(&observed) {
-                Some(hash) => hash,
-                None => return Ok(None),
-            },
+            // Another name of a file this scan read, as it is now (counted
+            // there). The other names of a file found unchanged are found so
+            // as well: such a file is not kept.
+            None if observed.signature.nlink > 1 && !observed.is_racy(clock) => {
+                match cache.linked_content(&observed) {
+                    Some(hash) => hash,
+                    None => return Ok(None),
+                }
+            }
             None => return Ok(None),
         };
-        let file = ScannedFile {
+        Ok(Some(ScannedFile {
             path,
             hash,
             observed,
             racy: false,
             torn: false,
-        };
-        cache.remember(&file);
-        Ok(Some(file))
+        }))
     })
     .await;
 
@@ -2690,14 +2692,24 @@ const LINKED_READS: usize = 65_536;
 struct LinkedReads(HashMap<(u64, u64), (Observed, ContentId, u64)>);
 
 impl LinkedReads {
-    /// Keep the content of `file`, when it has more than one name and it was
-    /// seen as it is, not changing and not changed while it was read.
+    /// Keep the content of `file`, a name read of a file with more than one
+    /// name, when it was not changing and not changed while it was read; a
+    /// name read of a file kept (by another worker at once) is counted.
     fn remember(&mut self, file: &ScannedFile) {
         let signature = file.observed.signature;
-        if signature.nlink > 1 && !file.racy && !file.torn && self.0.len() < LINKED_READS {
-            self.0
-                .entry((signature.dev, signature.ino))
-                .or_insert((file.observed, file.hash, 1));
+        if signature.nlink < 2 || file.racy || file.torn {
+            return;
+        }
+        let key = (signature.dev, signature.ino);
+        if let Some((seen, _, names)) = self.0.get_mut(&key) {
+            if seen.signature.matches(&signature) && seen.attributes == file.observed.attributes {
+                *names += 1;
+                if *names >= signature.nlink.max(seen.signature.nlink) {
+                    self.0.remove(&key);
+                }
+            }
+        } else if self.0.len() < LINKED_READS {
+            self.0.insert(key, (file.observed, file.hash, 1));
         }
     }
 
@@ -2743,10 +2755,12 @@ impl StatCacheReader {
     /// Keep the content of `file` for its other names (see
     /// [`LinkedReads::remember`]).
     fn remember(&self, file: &ScannedFile) {
-        self.linked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remember(file);
+        if file.observed.signature.nlink > 1 {
+            self.linked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remember(file);
+        }
     }
 
     /// The content of the file seen as `observed` under another name (see
@@ -3037,6 +3051,18 @@ mod tests {
         assert_eq!(reads.content_of(&observed(3, 3)), id);
         assert_eq!(reads.content_of(&observed(3, 3)), id);
         assert_eq!(reads.content_of(&observed(3, 3)), None);
+        assert!(reads.0.is_empty());
+
+        // Names read at once by other workers are counted as well: the file
+        // is let go once all its names were seen, one way or the other.
+        reads.remember(&file(observed(3, 3), false, false));
+        reads.remember(&file(observed(3, 3), false, false));
+        assert_eq!(reads.content_of(&observed(3, 3)), id);
+        assert!(reads.0.is_empty());
+        // A read of the file changed since is not counted.
+        reads.remember(&file(observed(2, 3), false, false));
+        reads.remember(&file(observed(2, 4), false, false));
+        assert_eq!(reads.0.len(), 1);
     }
 
     /// Every name of a file a run reads is recorded with the file's content,

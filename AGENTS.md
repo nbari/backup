@@ -127,7 +127,8 @@ keeps another file from taking the set's number. Within a run, a name of
 a file of more than one name is given the content of another name without
 a read (`LinkedReads` in `src/engine/run.rs`, not with `--rehash`) only
 when both looks were not racy, the read was not torn, and the two agree
-(signature and attributes). A restore goes through
+(signature and attributes); a file is kept from its first read until all
+its names were seen (read or given it), at most 65,536 at once. A restore goes through
 the names of a content one set at a time, and gives a name the file of the
 first name of its set it put in place on that volume (`Output::link`: the
 file held open, linked in the staging, checked to be that file, put in
