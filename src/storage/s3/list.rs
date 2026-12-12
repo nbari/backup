@@ -137,6 +137,14 @@ fn check(
         return Err("a page of a listing with a token that cannot be sent");
     }
     if !page.is_truncated {
+        // The last page gives no way on: one that does cannot be told.
+        if page
+            .next_continuation_token
+            .as_ref()
+            .is_some_and(|next| !next.trim().is_empty())
+        {
+            return Err("a last page of a listing with a way on");
+        }
         return Ok(None);
     }
     match &page.next_continuation_token {
@@ -231,6 +239,8 @@ mod tests {
             (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken> </NextContinuationToken>{}", contents(&["p/a"])), None),
             (FIRST, "<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t1</NextContinuationToken>".to_string(), None),
             (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>t\u{e9}</NextContinuationToken>{}", contents(&["p/a"])), None),
+            // A last page with a way on.
+            (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>t1</NextContinuationToken>{}", contents(&["p/a"])), None),
             // A token that cannot be sent, also on the last page.
             (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>t\u{e9}</NextContinuationToken>{}", contents(&["p/a"])), None),
         ];

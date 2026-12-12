@@ -1167,7 +1167,7 @@ fn sweep_in(root: &OwnedFd, path: &Path, idle: std::time::Duration) -> Result<us
     let mut removed = 0;
     for name in entries_at(&directory, path)? {
         // Only what `temporary_file` names: `.{name}.{pid}.{seq}.tmp`.
-        if !(name.starts_with(b".") && name.ends_with(b".tmp")) {
+        if !is_temporary_name(&name) {
             continue;
         }
         let Ok(name) = String::from_utf8(name) else {
@@ -1352,6 +1352,24 @@ fn names(directory: &OwnedFd, path: &Path) -> Result<Vec<String>> {
         .into_iter()
         .filter_map(|name| String::from_utf8(name).ok())
         .collect())
+}
+
+/// Whether `name` is one [`temporary_file`] gives: `.{name}.{pid}.{seq}.tmp`,
+/// with a name of an object that is not empty and the numbers in digits.
+fn is_temporary_name(name: &[u8]) -> bool {
+    let Some(inner) = name
+        .strip_prefix(b".")
+        .and_then(|name| name.strip_suffix(b".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = inner.rsplitn(3, |byte| *byte == b'.');
+    let number = |part: Option<&[u8]>| {
+        part.is_some_and(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit))
+    };
+    number(parts.next())
+        && number(parts.next())
+        && parts.next().is_some_and(|object| !object.is_empty())
 }
 
 /// How many names a temporary file is tried under before giving up.
@@ -2348,14 +2366,26 @@ mod tests {
         };
         let left = aged(".1.123.0.tmp")?;
         let other = aged("other")?;
+        // Named like no temporary file: no object, no number, or another
+        // name altogether.
+        let strays = [
+            aged(".notes.tmp")?,
+            aged("..1.2.tmp")?,
+            aged(".1.x.0.tmp")?,
+            aged(".1.123.tmp")?,
+        ];
+        let pack = aged(&format!(".{}.123.7.tmp", "ab".repeat(32)))?;
         let fresh = tmp.join(".1.123.1.tmp");
         std::fs::write(&fresh, b"still written")?;
         std::fs::create_dir(tmp.join(".dir.1.2.tmp"))?;
         std::os::unix::fs::symlink(&outside, tmp.join(".link.1.2.tmp"))?;
 
-        assert_eq!(store.sweep_exclusive(Duration::from_hours(1)).await?, 1);
-        assert!(!left.exists());
-        for kept in [&other, &fresh, &tmp.join(".dir.1.2.tmp"), &outside] {
+        assert_eq!(store.sweep_exclusive(Duration::from_hours(1)).await?, 2);
+        assert!(!left.exists() && !pack.exists());
+        for kept in strays
+            .iter()
+            .chain([&other, &fresh, &tmp.join(".dir.1.2.tmp"), &outside])
+        {
             assert!(kept.exists(), "{}", kept.display());
         }
         assert!(tmp.join(".link.1.2.tmp").symlink_metadata().is_ok());
