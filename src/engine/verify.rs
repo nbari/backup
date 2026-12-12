@@ -2485,6 +2485,73 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn run_and_repair_settle_pack_writes_alongside_blob_versions() -> Result<()> {
+        use crate::engine::{pack::PackBuilder, restore};
+        use crate::storage::{local::LocalStore, store_pack};
+
+        let fx = setup(1).await?;
+        let catalog = fx.catalog()?;
+        let destinations = catalog.destinations()?;
+        let [dest] = destinations.as_slice() else {
+            return Err(anyhow!("expected one destination"));
+        };
+        let disk = fx.dests.first().ok_or_else(|| anyhow!("missing disk"))?;
+        let store = LocalStore::new(crate::engine::testing::namespace_dir(disk)?);
+        let scratch = Scratch::new(&fx.cfg);
+        for by_run in [true, false] {
+            let lock = fx.lock()?;
+            let mut builder = PackBuilder::new(&scratch)?;
+            builder.push(b"a chunk left by a stopped write", &fx.naming_key)?;
+            let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+            catalog.propose_pack(&proposal, &[dest.id])?;
+            store_pack(&store, &pack).await?;
+            if by_run {
+                drop(lock);
+                assert_eq!(run_again(&fx).await?.stored_blobs, 0);
+            } else {
+                let report = verify(&fx.cfg, "t", Some(lock), Some(fx.keys.clone())).await?;
+                assert_eq!(report.troubles, Vec::<String>::new());
+                assert_eq!(report.unrecoverable, Vec::<String>::new());
+            }
+            assert_eq!(catalog.pack_intents(&[dest.id])?, []);
+        }
+        let raw = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        assert_eq!(
+            raw.query_row("SELECT count(*) FROM PackCopies", [], |row| row
+                .get::<_, i64>(0))?,
+            2
+        );
+        let original = fx.src.join("a.txt");
+        fs::write(&original, b"changed bytes")?;
+        let changed = run_again(&fx).await?;
+        assert_eq!(changed.stored_blobs, 1);
+        for (version, contents) in [
+            (1, b"hello world".as_slice()),
+            (changed.version, b"changed bytes".as_slice()),
+        ] {
+            let selection = restore::select(&fx.cfg, "t", None, Some(version))?
+                .ok_or_else(|| anyhow!("missing version {version}"))?;
+            let into = tempfile::tempdir()?;
+            let report = restore::restore(
+                selection,
+                &fx.mnemonic,
+                &restore::RestoreOptions {
+                    into: into.path().to_path_buf(),
+                    overwrite: false,
+                    wider_modes: false,
+                },
+            )
+            .await?;
+            assert_eq!(report.restored, 1);
+            assert_eq!(
+                fs::read(into.path().join(original.strip_prefix("/")?))?,
+                contents
+            );
+        }
+        Ok(())
+    }
+
     /// A content sealed again by a command that was stopped: "hello world"
     /// was lost at both destinations and its source is gone, a new blob of it
     /// was sealed and proposed, its write was intended at the destinations in

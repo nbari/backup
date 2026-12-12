@@ -24,6 +24,11 @@ const CHUNK_KEY_LABEL: &[u8] = b"backup chunk key v1";
 const HEADER_LEN: usize = 2;
 pub(crate) const MIN_ENCODING_LEN: usize = HEADER_LEN + TAG_LEN + 1;
 
+/// Whether a stored header agrees with the codec in the pack map.
+pub(crate) fn matches_header(header: [u8; HEADER_LEN], codec: u8) -> bool {
+    matches!(codec, CODEC_RAW | CODEC_ZSTD) && header == [VERSION, codec]
+}
+
 /// The keyed digest of a chunk, distinct from a whole-file content id.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ChunkHash([u8; 32]);
@@ -231,12 +236,21 @@ impl Sealer {
     /// Returns an error for an exhausted sequence, invalid size, or failed
     /// compression or encryption. Errors never give back a reserved sequence.
     pub fn seal(&mut self, chunk: &[u8], naming_key: &[u8; 32]) -> Result<SealedChunk> {
+        self.seal_with_hash(chunk, || ChunkHash::of(chunk, naming_key))
+    }
+
+    /// Seal a chunk with the hash the caller already took for deduplication.
+    pub(crate) fn seal_with_hash(
+        &mut self,
+        chunk: &[u8],
+        hash: impl FnOnce() -> ChunkHash,
+    ) -> Result<SealedChunk> {
         let seq = self.next;
         self.next = seq
             .checked_add(1)
             .ok_or_else(|| anyhow!("pack sequence exhausted"))?;
         check_size(chunk.len())?;
-        let hash = ChunkHash::of(chunk, naming_key);
+        let hash = hash();
         let mut encoding =
             Vec::with_capacity(framed_len(zstd::zstd_safe::compress_bound(chunk.len())));
         let compressor = match &mut self.compressor {

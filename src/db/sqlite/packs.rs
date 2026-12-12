@@ -103,11 +103,11 @@ pub struct PackEntry {
 }
 
 /// An immutable map of a pack and the wraps of its new keys.
-pub struct PackProposal<'a> {
+pub struct PackProposal {
     pub hash: PackHash,
     pub len: u64,
-    pub entries: &'a [PackEntry],
-    pub wraps: &'a [PackKeyWrap],
+    pub entries: Vec<PackEntry>,
+    pub wraps: Vec<PackKeyWrap>,
 }
 
 /// A pack write as reconciliation found it on record.
@@ -127,11 +127,7 @@ impl SqliteCatalog {
     /// Returns an error for an invalid map, an unavailable key or recipient,
     /// an unwritable destination, or a catalog write failure. The whole
     /// proposal is rolled back on error.
-    pub fn propose_pack(
-        &self,
-        proposal: &PackProposal<'_>,
-        dests: &[i64],
-    ) -> Result<Vec<PackIntent>> {
+    pub fn propose_pack(&self, proposal: &PackProposal, dests: &[i64]) -> Result<Vec<PackIntent>> {
         ensure!(!dests.is_empty(), "A pack proposal needs a destination");
         let wraps = validate_map(proposal)?;
         let mut conn = self.pool.get()?;
@@ -152,7 +148,7 @@ impl SqliteCatalog {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO PackEntries (pack_id, offset, enc_id) VALUES (?1, ?2, ?3)",
             )?;
-            for entry in proposal.entries {
+            for entry in &proposal.entries {
                 let key_id = match keys.entry(entry.key) {
                     std::collections::hash_map::Entry::Occupied(key) => *key.get(),
                     std::collections::hash_map::Entry::Vacant(key) => *key.insert(record_key(
@@ -304,11 +300,11 @@ impl SqliteCatalog {
     }
 }
 
-fn validate_map<'a>(proposal: &PackProposal<'a>) -> Result<HashMap<KeyId, &'a PackKeyWrap>> {
+fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, &PackKeyWrap>> {
     ensure!(!proposal.entries.is_empty(), "A pack needs an encoding");
     let mut offset = 16_u64;
     let mut used_keys = HashSet::new();
-    for entry in proposal.entries {
+    for entry in &proposal.entries {
         let size = usize::try_from(entry.size)?;
         ensure!(
             (1..=MAX_CHUNK_LEN).contains(&size),
@@ -330,7 +326,7 @@ fn validate_map<'a>(proposal: &PackProposal<'a>) -> Result<HashMap<KeyId, &'a Pa
     }
     ensure!(offset == proposal.len, "Pack extents do not cover the pack");
     let mut wraps = HashMap::new();
-    for wrap in proposal.wraps {
+    for wrap in &proposal.wraps {
         ensure!(
             used_keys.contains(&wrap.key_id),
             "Pack has a wrap for an unused key"

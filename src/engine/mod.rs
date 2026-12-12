@@ -2,6 +2,9 @@ pub mod create;
 pub(crate) mod destination;
 pub mod edit;
 pub mod lock;
+// The run starts building packs in a later step.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod pack;
 pub(crate) mod publish;
 pub mod published;
 pub mod recover;

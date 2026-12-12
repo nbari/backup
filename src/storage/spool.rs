@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -35,6 +35,9 @@ pub const SPOOL_MEMORY: usize = 4 << 20;
 
 /// How much is read of a spooled file at a time.
 const COPY_LEN: usize = 64 * 1024;
+
+/// The total space for pack bytes in memory, including packs ready to send.
+const PACK_MEMORY: usize = 256 << 20;
 
 /// Makes the names of the files that have one for a moment unique in a
 /// process.
@@ -46,6 +49,7 @@ static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct Scratch {
     directory: Arc<Path>,
     in_memory: usize,
+    pack_memory: Arc<AtomicUsize>,
     /// The length of the parts whose SHA-256 is taken, when it is.
     parts: Option<u64>,
 }
@@ -58,6 +62,7 @@ impl Scratch {
         Self {
             directory: Arc::from(directory.into()),
             in_memory: SPOOL_MEMORY,
+            pack_memory: Arc::new(AtomicUsize::new(PACK_MEMORY)),
             parts: None,
         }
     }
@@ -94,9 +99,40 @@ impl Scratch {
     /// Something to write a blob to.
     #[must_use]
     pub fn spool(&self) -> Spool {
+        self.spool_into(Body::Memory(Vec::new(), None))
+    }
+
+    /// Reserve up to `max` bytes for a pack, shared with every clone of this
+    /// scratch. A pack that outgrows its reservation spills to disk.
+    pub(crate) fn pack_spool(&self, max: usize) -> io::Result<Spool> {
+        let available = self
+            .pack_memory
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(max))
+            })
+            .unwrap_or_else(|left| left);
+        let len = available.min(max);
+        let body = if len == 0 {
+            Body::File(self.file()?)
+        } else {
+            let share = PackMemory {
+                available: self.pack_memory.clone(),
+                len,
+            };
+            // Reserve once so growing a pack never needs two allocations.
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+            Body::Memory(bytes, Some(share))
+        };
+        Ok(self.spool_into(body))
+    }
+
+    fn spool_into(&self, body: Body) -> Spool {
         Spool {
             scratch: self.clone(),
-            body: Body::Memory(Vec::new()),
+            body,
             digester: BlobDigester::default(),
             parts: self.parts.map(PartDigester::new),
         }
@@ -158,9 +194,21 @@ impl Scratch {
     }
 }
 
+/// A pack keeps its reservation until it spills or its last reader drops it.
+struct PackMemory {
+    available: Arc<AtomicUsize>,
+    len: usize,
+}
+
+impl Drop for PackMemory {
+    fn drop(&mut self) {
+        self.available.fetch_add(self.len, Ordering::Relaxed);
+    }
+}
+
 /// Where the bytes of a blob are.
 enum Body {
-    Memory(Vec<u8>),
+    Memory(Vec<u8>, Option<PackMemory>),
     File(File),
 }
 
@@ -240,13 +288,16 @@ impl PartDigester {
 impl Write for Spool {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let taken = match &mut self.body {
-            Body::Memory(held)
-                if held.len().saturating_add(bytes.len()) <= self.scratch.in_memory =>
+            Body::Memory(held, memory)
+                if held.len().saturating_add(bytes.len())
+                    <= memory
+                        .as_ref()
+                        .map_or(self.scratch.in_memory, |share| share.len) =>
             {
                 held.extend_from_slice(bytes);
                 bytes.len()
             }
-            Body::Memory(held) => {
+            Body::Memory(held, _) => {
                 let mut file = self.scratch.file()?;
                 file.write_all(held)
                     .map_err(|err| self.scratch.trouble(&err))?;
@@ -290,7 +341,7 @@ impl Spooled {
     pub fn of(blob: Vec<u8>) -> Self {
         Self {
             digest: BlobDigest::of(&blob),
-            body: Arc::new(Body::Memory(blob)),
+            body: Arc::new(Body::Memory(blob, None)),
             parts: None,
         }
     }
@@ -315,7 +366,7 @@ impl Spooled {
             return Ok(0);
         };
         match &*self.body {
-            Body::Memory(blob) => {
+            Body::Memory(blob, _) => {
                 let start = usize::try_from(offset).unwrap_or(usize::MAX);
                 let part = blob.get(start..).unwrap_or_default();
                 let len = part.len().min(buf.len());
@@ -343,7 +394,7 @@ impl Spooled {
     #[must_use]
     pub fn in_memory(&self) -> Option<&[u8]> {
         match &*self.body {
-            Body::Memory(blob) => Some(blob),
+            Body::Memory(blob, _) => Some(blob),
             Body::File(_) => None,
         }
     }
@@ -356,7 +407,7 @@ impl Spooled {
     /// or if `out` cannot be written to.
     pub fn write_to<W: Write + ?Sized>(&self, out: &mut W) -> io::Result<()> {
         let file = match &*self.body {
-            Body::Memory(blob) => return out.write_all(blob),
+            Body::Memory(blob, _) => return out.write_all(blob),
             Body::File(file) => file,
         };
 
@@ -400,6 +451,33 @@ mod tests {
             spool.write_all(part)?;
         }
         Ok(spool.finish())
+    }
+
+    #[test]
+    fn a_pack_spills_and_gives_back_its_memory_share() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scratch = Scratch::new(dir.path());
+        scratch.pack_memory.store(100, Ordering::Relaxed);
+        let mut first = scratch.pack_spool(70)?;
+        let mut second = scratch.pack_spool(70)?;
+        first.write_all(&[1; 70])?;
+        second.write_all(&[2; 30])?;
+        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 0);
+        second.write_all(&[3])?;
+        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 30);
+        let spilled = second.finish();
+        assert_eq!(spilled.in_memory(), None);
+        let mut bytes = Vec::new();
+        spilled.write_to(&mut bytes)?;
+        assert_eq!(bytes, [[2; 30].as_slice(), &[3]].concat());
+
+        let first = first.finish();
+        let queued = first.clone();
+        drop(first);
+        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 30);
+        drop(queued);
+        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 100);
+        Ok(())
     }
 
     /// The SHA-256 of each part is that of the part's bytes, however the

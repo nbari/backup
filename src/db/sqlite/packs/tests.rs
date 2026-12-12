@@ -31,7 +31,7 @@ impl Proposal {
         }
     }
 
-    fn map(&self) -> PackProposal<'_> {
+    fn map(&self) -> PackProposal {
         PackProposal {
             hash: self.hash,
             len: 16
@@ -40,8 +40,8 @@ impl Proposal {
                     .iter()
                     .map(|entry| entry.digest.len)
                     .sum::<u64>(),
-            entries: &self.entries,
-            wraps: &self.wraps,
+            entries: self.entries.clone(),
+            wraps: self.wraps.clone(),
         }
     }
 }
@@ -265,7 +265,7 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
     for offset in [15, 17, u64::MAX] {
         let entries = [PackEntry { offset, ..*entry }];
         let map = PackProposal {
-            entries: &entries,
+            entries: entries.to_vec(),
             ..proposal.map()
         };
         assert!(catalog.propose_pack(&map, &[a]).is_err());
@@ -279,7 +279,7 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
         assert!(catalog.propose_pack(&map, &[a]).is_err());
     }
     let map = PackProposal {
-        wraps: &[],
+        wraps: Vec::new(),
         ..proposal.map()
     };
     assert!(catalog.propose_pack(&map, &[a]).is_err());
@@ -295,7 +295,7 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
             },
         ];
         let map = PackProposal {
-            entries: &entries,
+            entries: entries.to_vec(),
             len: offset + entry.digest.len,
             ..proposal.map()
         };
