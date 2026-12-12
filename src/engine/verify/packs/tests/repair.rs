@@ -8,9 +8,9 @@ use crate::{
         spool::Scratch,
         store_pack,
     },
-    utils::chunk::ChunkHash,
+    utils::{chunk::ChunkHash, hash::blake3_keyed_bytes},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const CONTENT: &[u8] = b"old bytes";
 
@@ -121,6 +121,26 @@ impl Backup {
         Ok(())
     }
 
+    fn assert_conflict(&self, report: &VerifyReport, dest: i64) -> Result<()> {
+        let label = self
+            .catalog()?
+            .destinations()?
+            .into_iter()
+            .find(|row| row.id == dest)
+            .context("missing destination")?
+            .label();
+        assert!(
+            report.troubles.iter().any(|trouble| {
+                trouble.contains(&label)
+                    && trouble.contains("left as it is")
+                    && trouble.contains("Move it away")
+            }),
+            "{:?}",
+            report.troubles
+        );
+        Ok(())
+    }
+
     async fn assert_clean(&self) -> Result<()> {
         let report = self.verify(Depth::Bytes).await?;
         assert_eq!(report.missing, 0);
@@ -137,36 +157,53 @@ impl Backup {
 
 #[tokio::test]
 async fn a_write_stopped_after_its_put_is_taken_by_the_next_command() -> Result<()> {
-    let backup = Backup::new()?;
-    let version = backup.run().await?.version;
-    backup.lose_local_copies().await?;
-    let ids = backup.ids()?;
-    let (pack, intents) = backup.propose(&ids)?;
-    for index in 0..ids.len() {
-        store_pack(&backup.store(index)?, &pack).await?;
+    for by_run in [false, true] {
+        let backup = Backup::new()?;
+        let version = backup.run().await?.version;
+        backup.lose_local_copies().await?;
+        fs::remove_file(backup.source.join("a"))?;
+        if by_run {
+            // A run only reconciles writes. Record the original copies lost
+            // first, so the stopped write is the only pack that can restore.
+            assert_eq!(backup.repair(Depth::Bytes).await?.missing, 2);
+        }
+        let ids = backup.ids()?;
+        let (pack, intents) = backup.propose(&ids)?;
+        for index in 0..ids.len() {
+            store_pack(&backup.store(index)?, &pack).await?;
+        }
+        let expected = intents.first().context("missing intent")?.hash;
+        let encodings = backup.encodings()?;
+        if by_run {
+            let result = backup.run().await?;
+            assert_eq!(result.stored_packs, 0);
+            assert!(
+                result
+                    .destinations
+                    .iter()
+                    .all(|dest| dest.held && dest.sealed)
+            );
+        } else {
+            let report = backup.repair(Depth::Bytes).await?;
+            assert!(report.troubles.is_empty());
+            assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
+            assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
+        }
+        assert_eq!(backup.catalog()?.pack_intents(&ids)?, []);
+        for id in ids {
+            assert_eq!(backup.copies(id)?, vec![expected]);
+        }
+        assert_eq!(
+            backup.encodings()?,
+            encodings
+                .into_iter()
+                .filter(|(pack, _)| *pack == expected)
+                .collect::<Vec<_>>()
+        );
+        backup.assert_restore(version, CONTENT).await?;
+        backup.assert_clean().await?;
     }
-    let expected = intents.first().context("missing intent")?.hash;
-    let encodings = backup.encodings()?;
-    fs::remove_file(backup.source.join("a"))?;
-
-    let report = backup.repair(Depth::Bytes).await?;
-    assert!(report.troubles.is_empty());
-    assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
-    let catalog = backup.catalog()?;
-    assert_eq!(catalog.pack_intents(&ids)?, []);
-    for id in ids {
-        assert_eq!(backup.copies(id)?, vec![expected]);
-    }
-    assert_eq!(
-        backup.encodings()?,
-        encodings
-            .into_iter()
-            .filter(|(pack, _)| *pack == expected)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
-    backup.assert_restore(version, CONTENT).await?;
-    backup.assert_clean().await
+    Ok(())
 }
 
 #[tokio::test]
@@ -200,35 +237,40 @@ async fn a_write_stopped_before_its_put_is_given_up() -> Result<()> {
 
 #[tokio::test]
 async fn another_object_where_a_write_was_intended_is_left_as_it_is() -> Result<()> {
-    let backup = Backup::new()?;
-    let version = backup.run().await?.version;
-    backup.lose_local_copies().await?;
-    let ids = backup.ids()?;
-    let first = *ids.first().context("missing destination")?;
-    let (_, intents) = backup.propose(&[first])?;
-    let hash = intents.first().context("missing intent")?.hash;
-    let path = backup.pack_path(0, hash)?;
-    fs::create_dir_all(path.parent().context("missing shard")?)?;
-    fs::write(&path, b"foreign")?;
+    for same_size in [false, true] {
+        let backup = Backup::new()?;
+        let version = backup.run().await?.version;
+        backup.lose_local_copies().await?;
+        let ids = backup.ids()?;
+        let first = *ids.first().context("missing destination")?;
+        let (spool, intents) = backup.propose(&[first])?;
+        let hash = intents.first().context("missing intent")?.hash;
+        let path = backup.pack_path(0, hash)?;
+        fs::create_dir_all(path.parent().context("missing shard")?)?;
+        let foreign = if same_size {
+            vec![0xff; usize::try_from(spool.digest().len)?]
+        } else {
+            b"foreign".to_vec()
+        };
+        fs::write(&path, &foreign)?;
 
-    let report = backup.repair(Depth::Bytes).await?;
-    assert_eq!(fs::read(&path)?, b"foreign");
-    assert!(
-        report
-            .troubles
-            .iter()
-            .any(|why| why.contains("left as it is"))
-    );
-    let catalog = backup.catalog()?;
-    assert!(matches!(catalog.pack_intents(&ids)?.as_slice(), [intent] if intent.conflict));
-    assert_eq!(backup.seals(version)?, vec![(false, false), (true, true)]);
+        let report = backup.repair(Depth::Size).await?;
+        assert_eq!(fs::read(&path)?, foreign);
+        backup.assert_conflict(&report, first)?;
+        let catalog = backup.catalog()?;
+        assert!(matches!(catalog.pack_intents(&ids)?.as_slice(), [intent] if intent.conflict));
+        // The conflict does not block a fresh encoding at the same destination.
+        assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
 
-    fs::remove_file(path)?;
-    let report = backup.repair(Depth::Bytes).await?;
-    assert_eq!(report.repaired_by_copy, 1);
-    assert_eq!(catalog.pack_intents(&ids)?, []);
-    assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
-    backup.assert_clean().await
+        backup.assert_conflict(&backup.repair(Depth::Size).await?, first)?;
+        assert_eq!(fs::read(&path)?, foreign);
+        fs::remove_file(path)?;
+        let report = backup.repair(Depth::Bytes).await?;
+        assert!(report.troubles.is_empty());
+        assert_eq!(catalog.pack_intents(&ids)?, []);
+        backup.assert_clean().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -249,7 +291,20 @@ async fn a_pack_lost_for_good_takes_the_seal_off_its_versions() -> Result<()> {
     assert_eq!(backup.seals(first)?, vec![(false, false); 2]);
     assert_eq!(backup.seals(unchanged)?, vec![(false, false); 2]);
     assert_eq!(backup.seals(changed)?, vec![(true, true); 2]);
-    backup.assert_restore(changed, b"new bytes").await
+    backup.assert_restore(changed, b"new bytes").await?;
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    assert_eq!(
+        report.unrecoverable,
+        vec![blake3_keyed_bytes(CONTENT, &keys.naming_key).to_hex()]
+    );
+
+    fs::write(backup.source.join("a"), CONTENT)?;
+    let returned = backup.run().await?;
+    assert_eq!(returned.stored_packs, 1);
+    assert_eq!(backup.seals(returned.version)?, vec![(true, true); 2]);
+    backup.assert_restore(first, CONTENT).await?;
+    backup.assert_restore(unchanged, CONTENT).await?;
+    backup.assert_clean().await
 }
 
 #[tokio::test]
@@ -312,7 +367,7 @@ async fn a_damaged_pack_is_repaired_from_an_alternative_pack_at_a_holder() -> Re
         (report.damaged, report.repaired_by_copy, report.missing),
         (1, 1, 0)
     );
-    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    backup.assert_conflict(&report, *ids.first().context("missing destination")?)?;
     assert_ne!(damaged, intent.hash);
     assert_eq!(fs::read(&path)?, b"damaged but stays in place");
     let first = *ids.first().context("missing destination")?;
@@ -369,6 +424,13 @@ async fn a_chunk_with_no_source_leaves_the_destination_incomplete() -> Result<()
         ),
         (2, 0, 0)
     );
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    assert_eq!(
+        report.unrecoverable,
+        vec![blake3_keyed_bytes(CONTENT, &keys.naming_key).to_hex()]
+    );
+    let log = fs::read_to_string(backup.root().join("t-repair-skipped_files.log"))?;
+    assert!(log.contains(&escaped_path(&backup.source.join("a"))));
     assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
     Ok(())
 }
@@ -392,7 +454,7 @@ fn remote_destination(backup: &Backup) -> Result<(i64, Store)> {
     Ok((destination.id, store))
 }
 
-fn deny_pack_reads(prefix: &str) -> Arc<AtomicBool> {
+fn deny_pack_reads(prefix: &str, wrong_size: bool) -> Arc<AtomicBool> {
     let active = Arc::new(AtomicBool::new(true));
     let deny = active.clone();
     let prefix = format!("{prefix}/");
@@ -403,7 +465,7 @@ fn deny_pack_reads(prefix: &str) -> Arc<AtomicBool> {
         {
             return None;
         }
-        if request.method == "HEAD" {
+        if wrong_size && request.method == "HEAD" {
             // A wrong size from HEAD must never count as a loss when GET fails.
             let mut answer = state.answer(request);
             if let Some((_, size)) = answer
@@ -422,33 +484,48 @@ fn deny_pack_reads(prefix: &str) -> Arc<AtomicBool> {
 
 #[tokio::test]
 async fn a_write_that_cannot_be_told_keeps_its_key() -> Result<()> {
-    let (backup, prefix) = remote_backup()?;
-    let version = backup.run().await?.version;
-    let (remote, store) = remote_destination(&backup)?;
-    let (pack, intents) = backup.propose(&[remote])?;
-    let intent = intents.first().context("missing intent")?;
-    store_pack(&store, &pack).await?;
-    let before = backup.encodings()?;
-    let deny = deny_pack_reads(&prefix);
+    for put_at_second in [false, true] {
+        let (backup, prefix) = remote_backup()?;
+        let version = backup.run().await?.version;
+        backup.lose_local_copies().await?;
+        let (remote, store) = remote_destination(&backup)?;
+        let second = *backup.ids()?.get(1).context("missing second disk")?;
+        let at = if put_at_second {
+            vec![remote, second]
+        } else {
+            vec![remote]
+        };
+        let (pack, _) = backup.propose(&at)?;
+        let intents = backup.catalog()?.pack_intents(&[remote])?;
+        let intent = intents.first().context("missing intent")?;
+        store_pack(&store, &pack).await?;
+        if put_at_second {
+            store_pack(&backup.store(1)?, &pack).await?;
+        }
+        let before = backup.encodings()?;
+        let deny = deny_pack_reads(&prefix, true);
 
-    let report = backup.repair(Depth::Size).await?;
-    assert!(
-        report
-            .troubles
-            .iter()
-            .any(|trouble| trouble.contains("cannot tell what a write"))
-    );
-    assert_eq!(backup.catalog()?.pack_intents(&[remote])?, intents);
-    assert_eq!(backup.encodings()?, before);
-    assert_eq!(backup.catalog()?.losses()?, 0);
+        let report = backup.repair(Depth::Size).await?;
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains("cannot tell what a write"))
+        );
+        assert_eq!(report.repaired_by_reseal, 0);
+        assert_eq!(backup.catalog()?.pack_intents(&at)?, intents);
+        assert_eq!(backup.encodings()?, before);
+        assert_eq!(backup.catalog()?.losses()?, 2);
 
-    deny.store(false, Ordering::Relaxed);
-    assert!(backup.repair(Depth::Bytes).await?.troubles.is_empty());
-    assert_eq!(backup.catalog()?.pack_intents(&[remote])?, []);
-    assert!(backup.copies(remote)?.contains(&intent.hash));
-    assert_eq!(backup.encodings()?, before);
-    assert_eq!(backup.seals(version)?, vec![(true, true); 3]);
-    backup.assert_clean().await
+        deny.store(false, Ordering::Relaxed);
+        assert!(backup.repair(Depth::Bytes).await?.troubles.is_empty());
+        assert_eq!(backup.catalog()?.pack_intents(&at)?, []);
+        assert!(backup.copies(remote)?.contains(&intent.hash));
+        assert_eq!(backup.encodings()?, before);
+        assert_eq!(backup.seals(version)?, vec![(true, true); 3]);
+        backup.assert_clean().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -461,7 +538,7 @@ async fn an_unreadable_destination_loses_nothing_and_gains_no_holding() -> Resul
         .raw()?
         .execute("DELETE FROM HeldVersions WHERE dest_id = ?1", [remote])?;
     fs::remove_file(backup.pack().await?.1)?;
-    let deny = deny_pack_reads(&prefix);
+    let deny = deny_pack_reads(&prefix, true);
 
     let report = backup.repair(Depth::Size).await?;
     assert!(
@@ -527,7 +604,7 @@ async fn resealing_at_a_conflict_keeps_the_healthy_encoding_and_copy() -> Result
     fs::write(&path, b"damaged")?;
 
     let report = backup.repair(Depth::Bytes).await?;
-    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    backup.assert_conflict(&report, first)?;
     assert_eq!(
         (
             report.damaged,
@@ -569,4 +646,293 @@ async fn a_damaged_pack_loses_all_its_chunks_without_salvaging() -> Result<()> {
     assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
     assert_eq!(backup.encodings()?, []);
     Ok(())
+}
+
+#[tokio::test]
+async fn the_last_counted_copy_is_lost_but_the_unrecorded_pack_survives() -> Result<()> {
+    let backup = Backup::new()?;
+    let version = backup.run().await?.version;
+    let (hash, _) = backup.pack().await?;
+    let ids = backup.ids()?;
+    let first = *ids.first().context("missing first disk")?;
+    let encodings = backup.encodings()?;
+    backup.catalog()?.record_pack_lost(hash, first)?;
+    fs::remove_file(backup.pack_path(1, hash)?)?;
+    fs::remove_file(backup.source.join("a"))?;
+
+    let report = backup.repair(Depth::Bytes).await?;
+    assert_eq!(
+        (
+            report.from_unrecorded,
+            report.repaired_by_copy,
+            report.missing
+        ),
+        (2, 2, 0)
+    );
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(backup.encodings()?, encodings);
+    for id in ids {
+        assert_eq!(backup.copies(id)?, vec![hash]);
+    }
+    assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
+    backup.assert_restore(version, CONTENT).await?;
+    backup.assert_clean().await
+}
+
+#[tokio::test]
+async fn an_unreadable_unrecorded_copy_keeps_the_last_pack_map() -> Result<()> {
+    let (backup, prefix) = remote_backup()?;
+    let version = backup.run().await?.version;
+    let (remote, _) = remote_destination(&backup)?;
+    let hash = backup.lose_local_copies().await?;
+    let before = backup.encodings()?;
+    backup.catalog()?.record_pack_lost(hash, remote)?;
+    fs::remove_file(backup.source.join("a"))?;
+    let deny = deny_pack_reads(&prefix, true);
+
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(report.missing, 2);
+    assert!(
+        report
+            .troubles
+            .iter()
+            .any(|why| why.contains("cannot check pack"))
+    );
+    assert_eq!(backup.encodings()?, before);
+    assert_eq!(backup.catalog()?.pack_intents(&[remote])?, []);
+    assert_eq!(backup.seals(version)?, vec![(false, false); 3]);
+
+    deny.store(false, Ordering::Relaxed);
+    let report = backup.repair(Depth::Bytes).await?;
+    assert_eq!(
+        (
+            report.from_unrecorded,
+            report.repaired_by_copy,
+            report.missing
+        ),
+        (3, 3, 0)
+    );
+    assert_eq!(backup.encodings()?, before);
+    backup.assert_restore(version, CONTENT).await?;
+    backup.assert_clean().await
+}
+
+#[tokio::test]
+async fn repair_reports_a_conflict_even_without_a_source_for_resealing() -> Result<()> {
+    let backup = Backup::new()?;
+    let version = backup.run().await?.version;
+    let (old, path) = backup.pack().await?;
+    let first = *backup.ids()?.first().context("missing destination")?;
+    fs::write(&path, b"damaged")?;
+    fs::remove_file(backup.source.join("a"))?;
+
+    for _ in 0..2 {
+        let report = backup.repair(Depth::Bytes).await?;
+        backup.assert_conflict(&report, first)?;
+        assert_eq!(
+            (
+                report.repaired_by_copy,
+                report.repaired_by_reseal,
+                report.missing
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(report.unrecoverable.len(), 1);
+        assert_eq!(fs::read(&path)?, b"damaged");
+        assert_eq!(backup.seals(version)?, vec![(false, false), (true, true)]);
+    }
+    fs::remove_file(path)?;
+    assert_eq!(backup.repair(Depth::Bytes).await?.repaired_by_copy, 1);
+    assert_eq!(backup.copies(first)?, vec![old]);
+    backup.assert_restore(version, CONTENT).await?;
+    backup.assert_clean().await
+}
+
+#[tokio::test]
+async fn a_repair_stopped_at_its_second_write_is_taken_up_by_the_next_repair() -> Result<()> {
+    let backup = Backup::new()?;
+    let version = backup.run().await?.version;
+    backup.lose_local_copies().await?;
+    let ids = backup.ids()?;
+    let second = *ids.last().context("missing second disk")?;
+    let hooks = Hooks {
+        before_write: Some(Arc::new(move |dest, _| {
+            anyhow::ensure!(dest != second, "stop repair before the second write");
+            Ok(())
+        })),
+        ..Hooks::default()
+    };
+
+    assert!(matches!(
+        HOOKS.scope(hooks, backup.repair(Depth::Bytes)).await,
+        Err(err) if format!("{err:#}").contains("stop repair before the second write")
+    ));
+    let catalog = backup.catalog()?;
+    let intents = catalog.pack_intents(&ids)?;
+    let intent = intents.first().context("missing intended second write")?;
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intent.dest_id, second);
+    assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
+    fs::remove_file(backup.source.join("a"))?;
+
+    let report = backup.repair(Depth::Bytes).await?;
+    assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
+    assert_eq!(catalog.pack_intents(&ids)?, []);
+    for id in ids {
+        assert_eq!(backup.copies(id)?, vec![intent.hash]);
+    }
+    backup.assert_restore(version, CONTENT).await?;
+    backup.assert_clean().await
+}
+
+#[tokio::test]
+async fn an_unrecorded_pack_is_adopted_after_the_last_holder_fails_its_read() -> Result<()> {
+    let backup = Backup::new()?;
+    let version = backup.run().await?.version;
+    let (hash, _) = backup.pack().await?;
+    let ids = backup.ids()?;
+    let first = *ids.first().context("missing first disk")?;
+    let second = *ids.last().context("missing second disk")?;
+    let damaged = backup.pack_path(1, hash)?;
+    let mut bytes = fs::read(&damaged)?;
+    *bytes.last_mut().context("empty pack")? ^= 1;
+    fs::write(&damaged, &bytes)?;
+    backup.catalog()?.record_pack_lost(hash, first)?;
+    fs::remove_file(backup.source.join("a"))?;
+
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(
+        (report.damaged, report.from_unrecorded, report.missing),
+        (1, 1, 1)
+    );
+    assert_eq!(backup.copies(first)?, vec![hash]);
+    backup.assert_conflict(&report, second)?;
+    assert_eq!(fs::read(&damaged)?, bytes);
+    assert_eq!(backup.seals(version)?, vec![(true, true), (false, false)]);
+    backup.assert_restore(version, CONTENT).await?;
+
+    fs::remove_file(damaged)?;
+    assert_eq!(backup.repair(Depth::Bytes).await?.repaired_by_copy, 1);
+    backup.assert_clean().await
+}
+
+#[tokio::test]
+async fn late_loss_revisits_an_earlier_pack_sharing_the_lost_chunk() -> Result<()> {
+    let backup = Backup::new()?;
+    let first_version = backup.run().await?.version;
+    let (earlier, earlier_at_first) = backup.pack().await?;
+    let second_file = backup.source.join("b");
+    let other = b"other content";
+    fs::write(&second_file, other)?;
+    let latest_version = backup.run().await?.version;
+    let catalog = backup.catalog()?;
+    let [first, _] =
+        <[i64; 2]>::try_from(backup.ids()?).map_err(|_| anyhow::anyhow!("expected two disks"))?;
+    let newer = backup
+        .copies(first)?
+        .into_iter()
+        .find(|hash| *hash != earlier)
+        .context("missing newer pack")?;
+
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let mut builder = PackBuilder::new(&Scratch::new(backup.root()))?;
+    builder.push(CONTENT, &keys.naming_key)?;
+    builder.push(other, &keys.naming_key)?;
+    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let intents = catalog.propose_pack(&proposal, &[first])?;
+    let intent = intents.first().context("missing intent")?;
+    store_pack(&backup.store(0)?, &spool).await?;
+    catalog.record_pack_copy(intent.hash, first, intent.attempt)?;
+
+    // The later pack is the only one that appears to cover the first disk.
+    // The other disk's earlier pack becomes useful when that read fails.
+    fs::remove_file(earlier_at_first)?;
+    for index in 0..2 {
+        fs::remove_file(backup.pack_path(index, newer)?)?;
+    }
+    let late = backup.pack_path(0, intent.hash)?;
+    let mut damaged = fs::read(&late)?;
+    *damaged.last_mut().context("empty pack")? ^= 1;
+    fs::write(late, damaged)?;
+    fs::remove_file(backup.source.join("a"))?;
+    fs::remove_file(second_file)?;
+
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(
+        (report.damaged, report.repaired_by_copy, report.missing),
+        (1, 1, 2)
+    );
+    assert_eq!(backup.copies(first)?, vec![earlier]);
+    assert_eq!(backup.seals(first_version)?, vec![(true, true); 2]);
+    assert_eq!(backup.seals(latest_version)?, vec![(false, false); 2]);
+    backup.assert_restore(first_version, CONTENT).await
+}
+
+#[tokio::test]
+async fn a_changed_source_supplies_only_chunks_that_match_recorded_content() -> Result<()> {
+    let backup = Backup::new()?;
+    let old = backup.run().await?.version;
+    backup.lose_local_copies().await?;
+    let path = backup.source.join("a");
+    fs::write(&path, b"new bytes")?;
+    let new = backup.run().await?.version;
+    let first = *backup.ids()?.first().context("missing first disk")?;
+    for hash in backup.copies(first)? {
+        for index in 0..2 {
+            let path = backup.pack_path(index, hash)?;
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
+    }
+    fs::write(&path, CONTENT)?;
+
+    let report = backup.repair(Depth::Bytes).await?;
+    assert_eq!((report.repaired_by_reseal, report.missing), (2, 2));
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    assert_eq!(
+        report.unrecoverable,
+        vec![blake3_keyed_bytes(b"new bytes", &keys.naming_key).to_hex()]
+    );
+    let log = fs::read_to_string(backup.root().join("t-repair-skipped_files.log"))?;
+    assert!(log.contains("Changed before resealing"));
+    assert!(log.contains(&escaped_path(&path)));
+    assert_eq!(backup.seals(old)?, vec![(true, true); 2]);
+    assert_eq!(backup.seals(new)?, vec![(false, false); 2]);
+    backup.assert_restore(old, CONTENT).await
+}
+
+#[tokio::test]
+async fn an_unreadable_holder_is_tried_once_across_packs() -> Result<()> {
+    let (backup, prefix) = remote_backup()?;
+    backup.run().await?;
+    fs::write(backup.source.join("b"), b"another pack")?;
+    backup.run().await?;
+    let (remote, _) = remote_destination(&backup)?;
+    let copies = backup.copies(remote)?;
+    assert_eq!(copies.len(), 2);
+    for hash in &copies {
+        for disk in 0..2 {
+            fs::remove_file(backup.pack_path(disk, *hash)?)?;
+        }
+    }
+    let deny = deny_pack_reads(&prefix, false);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        read_attempts: Some(reads.clone()),
+        ..Hooks::default()
+    };
+    let report = HOOKS.scope(hooks, backup.repair(Depth::Size)).await?;
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(
+        report
+            .troubles
+            .iter()
+            .any(|why| why.contains("read error for pack"))
+    );
+    assert_eq!(backup.copies(remote)?, copies);
+    assert_eq!(backup.catalog()?.losses()?, 4);
+
+    deny.store(false, Ordering::Relaxed);
+    backup.assert_clean().await
 }

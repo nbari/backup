@@ -97,7 +97,7 @@ use crate::{
         run::{NamingKey, is_plain_source_file, scan_worker_count},
         seal::{Sealed, Sealing, Source},
         wkey::Keys,
-        write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
+        write::{FreshKey, Place, Recorder, Wrote, propose, reconcile_writes, write_blob},
     },
     storage::{
         BlobCopy, BlobId, BlobStore, Generation, Namespace, ObjectKey, Store, check_blob,
@@ -137,11 +137,13 @@ pub struct VerifyReport {
     pub damaged: usize,
     /// Contents that a repair found in a copy that was in place without a
     /// record, when no recorded copy could be used: its bytes are those of the
-    /// blob on record, and the copies are written from it.
+    /// blob on record, and the copies are written from it. For packs, this
+    /// counts the destination copies made from unrecorded packs.
     pub from_unrecorded: usize,
     pub repaired_by_copy: usize,
     pub repaired_by_reseal: usize,
-    /// Content ids missing everywhere with no usable source to re-seal from.
+    /// Content ids still missing after repair. For packs, these are contents
+    /// with chunks still owed at a checked destination.
     pub unrecoverable: Sample,
     /// The destinations where the catalog published there that seals their
     /// versions (or its head) is gone or damaged, or (for a check) where no
@@ -391,12 +393,12 @@ pub async fn verify_to(
             public_key,
             scratch: &scratch,
         });
+    let mut report = VerifyReport::of(stores.len() + refused.len(), 0);
     let (reconciled, resumed) = match &publisher {
-        Some(publisher) => ready_stores(publisher, &stores).await?,
+        Some(publisher) => ready_stores(publisher, &stores, &mut report.troubles).await?,
         None => (Vec::new(), Vec::new()),
     };
 
-    let mut report = VerifyReport::of(stores.len() + refused.len(), 0);
     report.troubles.extend(refused);
     let mut unresolved = HashSet::new();
     for (dest_id, trouble) in reconciled {
@@ -426,6 +428,7 @@ pub async fn verify_to(
         repairing,
         &mut report,
         &mut unresolved,
+        &config_dir.join(format!("{name}-repair-skipped_files.log")),
     )
     .await?;
     if let Some(began) = &began {
@@ -479,12 +482,13 @@ async fn check_contents(
     repair: Option<Repair<'_>>,
     report: &mut VerifyReport,
     unresolved: &mut HashSet<i64>,
+    skipped_log: &Path,
 ) -> Result<Option<anyhow::Error>> {
     match layout {
         Layout::Blobs => check_blobs(catalog, depth, stores, repair, report, unresolved).await,
         Layout::Packs => {
             if let Some(repair) = repair {
-                packs::repair(repair, depth, stores, report, unresolved).await?;
+                packs::repair(repair, depth, stores, report, unresolved, skipped_log).await?;
             } else {
                 packs::check(catalog, depth, stores, report).await?;
             }
@@ -1044,8 +1048,13 @@ async fn publish_repair(
 /// was stopped left of its writes is reconciled there, and the publications
 /// pending there are taken up. Gives, by destination, which writes could not
 /// be told, and why a pending publication could not be taken up.
-async fn ready_stores(publisher: &Publisher<'_>, stores: &[Dest]) -> Result<(Troubles, Troubles)> {
-    let reconciled = reconcile_stores(publisher.recorder, stores, publisher.scratch).await?;
+async fn ready_stores(
+    publisher: &Publisher<'_>,
+    stores: &[Dest],
+    conflicts: &mut Sample,
+) -> Result<(Troubles, Troubles)> {
+    let reconciled =
+        reconcile_stores(publisher.recorder, stores, publisher.scratch, conflicts).await?;
     let resumed = resume(publisher, &outlets(stores)).await?;
     Ok((reconciled, resumed))
 }
@@ -1067,11 +1076,12 @@ fn outlets(stores: &[Dest]) -> Vec<Outlet<'_>> {
 }
 
 /// Reconcile, at the admitted `stores`, what a run or a repair that was
-/// stopped left of its writes ([`reconcile`]): what could not be told there.
+/// stopped left of its writes ([`reconcile_writes`]): what could not be told there.
 async fn reconcile_stores(
     recorder: &Recorder,
     stores: &[Dest],
     scratch: &Scratch,
+    conflicts: &mut Sample,
 ) -> Result<Vec<(i64, String)>> {
     let places: Vec<Place<'_>> = stores
         .iter()
@@ -1081,7 +1091,13 @@ async fn reconcile_stores(
             store: &dest.store,
         })
         .collect();
-    reconcile(recorder, &places, scratch).await
+    reconcile_writes(
+        recorder,
+        &places,
+        scratch,
+        Some(&mut |why| conflicts.push(why)),
+    )
+    .await
 }
 
 /// A store for each destination at a place, and why each one whose store

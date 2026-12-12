@@ -63,9 +63,11 @@ struct PackWrites {
     stored: usize,
     lost_copies: usize,
     damaged_copies: usize,
-    /// The (pack, holder) pairs whose read failed in this run: not tried
-    /// again. Only failures are kept, 16 bytes each.
-    rejected_reads: HashSet<(i64, i64)>,
+    /// A run avoids retrying a confirmed bad copy. A repair removes its record.
+    bad_copies: HashSet<(i64, i64)>,
+    unreadable_holders: HashSet<i64>,
+    late_loss: Option<i64>,
+    conflicts: crate::engine::verify::Sample,
 }
 
 pub(super) async fn store(
@@ -391,12 +393,15 @@ impl PackRun {
     async fn copy_pack(&self, writes: &mut PackWrites, source: PackSource) -> Result<()> {
         let active = self.active();
         let admitted = self.admitted.clone();
+        let owed_only = self.repair;
         let mut plan = self
             .recorder
-            .call(move |catalog| catalog.plan_pack_copy(source.id, &active, &admitted))
+            .call(move |catalog| catalog.plan_pack_copy(source.id, &active, &admitted, owed_only))
             .await?;
-        plan.holders
-            .retain(|holder| !writes.rejected_reads.contains(&(source.id, *holder)));
+        plan.holders.retain(|holder| {
+            !writes.unreadable_holders.contains(holder)
+                && !writes.bad_copies.contains(&(source.id, *holder))
+        });
         if plan.lacking.is_empty() {
             return Ok(());
         }
@@ -442,6 +447,7 @@ impl PackRun {
             self.recorder
                 .call(move |catalog| catalog.record_pack_lost(hash, dest_id))
                 .await?;
+            writes.late_loss = Some(source.id);
             writes.lost_copies += 1;
             writes.damaged_copies += usize::from(damaged);
             return Ok(None);
@@ -463,7 +469,11 @@ impl PackRun {
             };
             fail(&self.failures, index, &reason);
         }
-        writes.rejected_reads.insert((source.id, holder.id));
+        if lost {
+            writes.bad_copies.insert((source.id, holder.id));
+        } else {
+            writes.unreadable_holders.insert(holder.id);
+        }
         Ok(None)
     }
 
@@ -528,7 +538,12 @@ impl PackRun {
                     continue;
                 }
                 Wrote::Refused(reason) => reason,
-                Wrote::Foreign if self.repair => continue,
+                Wrote::Foreign if self.repair => {
+                    writes
+                        .conflicts
+                        .push(crate::engine::write::pack_conflict(hash, &target.name));
+                    continue;
+                }
                 Wrote::Foreign => format!("another object is at the name of pack {hash}"),
                 Wrote::Failed(err) => format!("cannot store pack {hash}: {err:#}"),
             };

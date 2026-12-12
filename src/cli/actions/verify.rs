@@ -278,7 +278,7 @@ fn print_packs(
     if repair {
         if report.repaired_by_copy > 0 {
             println!(
-                "Counted {} pack copy(ies) from existing packs, including {} pack(s) found without a record.",
+                "Counted {} pack copy(ies) from existing packs, including {} copy(ies) from packs found without a record.",
                 report.repaired_by_copy, report.from_unrecorded
             );
         }
@@ -296,6 +296,13 @@ fn print_packs(
     }
     if report.missing > 0 {
         println!("Missing owed chunk copies: {}.", report.missing);
+    }
+    if !report.unrecoverable.is_empty() {
+        println!(
+            "Content objects with chunks still missing after repair: {}.",
+            report.unrecoverable.len()
+        );
+        print_unrecoverable_ids(report);
     }
     print_lost_catalogs(name, repair, deep, report);
 }
@@ -386,12 +393,16 @@ fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
              source files are missing or changed):",
             report.unrecoverable.len()
         );
-        for id in &report.unrecoverable {
-            println!("  {id}");
-        }
-        if report.unrecoverable.more() > 0 {
-            println!("  (and {} more)", report.unrecoverable.more());
-        }
+        print_unrecoverable_ids(report);
+    }
+}
+
+fn print_unrecoverable_ids(report: &VerifyReport) {
+    for id in &report.unrecoverable {
+        println!("  {id}");
+    }
+    if report.unrecoverable.more() > 0 {
+        println!("  (and {} more)", report.unrecoverable.more());
     }
 }
 

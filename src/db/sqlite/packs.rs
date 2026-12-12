@@ -62,8 +62,10 @@ CREATE INDEX idx_encodings_chunk ON Encodings(chunk_id);
 CREATE TABLE Packs (
     pack_id INTEGER PRIMARY KEY,
     hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
-    len  INTEGER NOT NULL CHECK (len > 0 AND len <= 41943040)
+    len  INTEGER NOT NULL CHECK (len > 0 AND len <= 41943040),
+    orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0, 1))
 ) STRICT;
+CREATE INDEX idx_packs_orphaned ON Packs(pack_id) WHERE orphaned = 1;
 
 CREATE TABLE PackEntries (
     pack_id INTEGER NOT NULL REFERENCES Packs(pack_id),
@@ -357,12 +359,15 @@ impl SqliteCatalog {
         )?;
         ensure!(inserted == 1, "Cannot record the generation of pack {hash}");
         delete_intent(&tx, pack_id, dest_id)?;
+        tx.prepare_cached("UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1")?
+            .execute([pack_id])?;
         note_copies_changed(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Take a confirmed lost pack copy off record, with its holdings and seals.
+    /// Keep its map until repair has checked for unrecorded copies.
     /// A copy already off record has no effect.
     ///
     /// # Errors
@@ -383,9 +388,27 @@ impl SqliteCatalog {
             )? != 0
         {
             lose_pack_holding(&tx, pack_id, dest_id)?;
-            drop_orphan_pack(&tx, pack_id)?;
+            retain_lost_map(&tx, pack_id)?;
             tx.execute("UPDATE Generations SET losses = losses + 1", [])?;
             note_copies_changed(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reclaim a pack after repair has checked every destination for its bytes.
+    pub(crate) fn reclaim_orphan_pack(&self, pack_id: i64) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let released = tx
+            .prepare_cached(
+                "UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1
+             AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = ?1)",
+            )?
+            .execute([pack_id])?;
+        if released != 0 {
+            drop_orphan_pack(&tx, pack_id)?;
         }
         tx.commit()?;
         Ok(())
@@ -454,6 +477,15 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the attempt has changed or the update fails.
     pub fn resolve_pack_intent(&self, intent: &PackIntent, found: IntentFound) -> Result<()> {
+        self.resolve_pack_attempt(intent, found, false)
+    }
+
+    pub(crate) fn resolve_pack_attempt(
+        &self,
+        intent: &PackIntent,
+        found: IntentFound,
+        retain_map: bool,
+    ) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (pack_id, len) = pack_at(&tx, intent.hash)?;
@@ -467,7 +499,11 @@ impl SqliteCatalog {
         match found {
             IntentFound::Absent => {
                 delete_intent(&tx, pack_id, intent.dest_id)?;
-                drop_orphan_pack(&tx, pack_id)?;
+                if retain_map {
+                    retain_lost_map(&tx, pack_id)?;
+                } else {
+                    drop_orphan_pack(&tx, pack_id)?;
+                }
             }
             IntentFound::Foreign => {
                 tx.execute(
@@ -630,13 +666,22 @@ fn delete_intent(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// A copy or an intent anywhere keeps the pack, including a conflict or a
-/// copy at a destination that cannot be reached.
+fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE Packs SET orphaned = 1 WHERE pack_id = ?1 AND orphaned = 0
+         AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)",
+    )?
+    .execute([pack_id])?;
+    Ok(())
+}
+
+/// Copies, intents, and the need to check for surviving copies keep the map.
 fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
     let needed: bool = tx
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)
-             OR EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = ?1)",
+             OR EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = ?1)
+             OR EXISTS (SELECT 1 FROM Packs WHERE pack_id = ?1 AND orphaned = 1)",
         )?
         .query_row([pack_id], |row| row.get(0))?;
     if needed {

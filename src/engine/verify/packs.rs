@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::Result;
 use futures::{StreamExt, stream};
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 
 pub(super) async fn check(
     catalog: &SqliteCatalog,
@@ -54,17 +54,27 @@ pub(super) async fn repair(
     stores: &[Dest],
     report: &mut VerifyReport,
     unresolved: &mut HashSet<i64>,
+    skipped_log: &Path,
 ) -> Result<()> {
     let mut copies = PackCopiesChecked::default();
+    let mut targets = Vec::with_capacity(stores.len());
     for dest in stores {
         let outcome = check_destination(repair.catalog, depth, dest, Some(repair)).await?;
         copies.checked += outcome.copies.checked;
         copies.missing += outcome.copies.missing;
         report.damaged += outcome.damaged;
-        if !outcome.troubles.is_empty() {
+        let readable = outcome.troubles.is_empty();
+        if !readable {
             unresolved.insert(dest.id);
             report.troubles.merge(outcome.troubles);
         }
+        targets.push(RepairTarget {
+            id: dest.id,
+            name: dest.name.clone(),
+            store: dest.store.clone(),
+            writable: !unresolved.contains(&dest.id),
+            readable,
+        });
     }
     let supplied = repair_packs(
         repair.catalog,
@@ -74,15 +84,8 @@ pub(super) async fn repair(
             naming_key: repair.naming_key.clone(),
             scratch: repair.scratch.clone(),
         },
-        stores
-            .iter()
-            .map(|dest| RepairTarget {
-                id: dest.id,
-                name: dest.name.clone(),
-                store: dest.store.clone(),
-                writable: !unresolved.contains(&dest.id),
-            })
-            .collect(),
+        targets,
+        skipped_log,
     )
     .await?;
     copies.missing += supplied.lost_copies;
@@ -91,6 +94,8 @@ pub(super) async fn repair(
     report.repaired_by_copy = supplied.copied;
     report.from_unrecorded = supplied.taken;
     report.repaired_by_reseal = supplied.resealed;
+    report.troubles.merge(supplied.conflicts);
+    report.unrecoverable = supplied.unrecoverable;
     for (id, trouble) in supplied.failed {
         unresolved.insert(id);
         report.troubles.push(trouble);
@@ -162,6 +167,9 @@ async fn check_copies(
                         "cannot check pack {hash} at {}: {err:#}",
                         dest.name
                     ));
+                    if repair.is_some() {
+                        return Ok(false);
+                    }
                 }
                 copy => {
                     outcome.copies.checked += 1;

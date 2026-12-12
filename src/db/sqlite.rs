@@ -33,7 +33,7 @@ mod pack_supply;
 mod packs;
 use contents::layout_in;
 pub use contents::{Layout, ManifestChunk, Recorded};
-pub(crate) use pack_supply::PackSource;
+pub(crate) use pack_supply::{PackSource, RepairWork};
 pub(crate) use packs::{EncodingSource, PackToCheck};
 pub use packs::{PackEntry, PackIntent, PackProposal};
 
@@ -68,7 +68,8 @@ pub use packs::{PackEntry, PackIntent, PackProposal};
 /// Format 25 did not keep retired pack key identifiers.
 /// Format 26 had no content manifests or layout row.
 /// Format 27 had no per-destination seal generation for versions.
-pub(crate) const CATALOG_FORMAT: i64 = 29;
+/// Format 29 did not track which pack maps need to be checked before reclaiming.
+pub(crate) const CATALOG_FORMAT: i64 = 30;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any

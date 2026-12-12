@@ -6,7 +6,7 @@ use crate::{
     utils::{chunk::ChunkHash, hash::ContentId},
 };
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use std::{iter, path::PathBuf};
 
 pub(crate) struct PackSource {
@@ -157,6 +157,27 @@ impl SqliteCatalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Page the current names of one content, seeking by entry id.
+    pub(crate) fn files_for_repair(&self, content: i64, after: i64) -> Result<Vec<ActiveFile>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "SELECT e.entry_id, p.path, e.name, f.hash FROM Entries AS e
+             CROSS JOIN Paths AS p USING (path_id)
+             JOIN Files AS f ON f.file_id = e.file_id
+             WHERE e.file_id = ?1 AND e.entry_id > ?2 AND e.last_version IS NULL
+             ORDER BY e.entry_id LIMIT ?3",
+        )?;
+        let rows = query.query_map(params![content, after, PAGE], |row| {
+            Ok(ActiveFile {
+                content,
+                entry: row.get(0)?,
+                path: joined_path(row.get(1)?, row.get(2)?),
+                hash: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Page distinct chunks before checking coverage. The cursor advances
     /// even when none of the chunks in the page have a copy to pass on.
     pub(crate) fn copyable_chunks(
@@ -232,7 +253,8 @@ impl SqliteCatalog {
     }
 
     /// A changed source can still supply a chunk owed to a version. Ignore
-    /// bytes that are absent from every recorded version.
+    /// bytes that are absent from every recorded version. Leave chunks in
+    /// pending writes to reconciliation while their packs might still be found.
     pub(crate) fn repair_chunk_needed(&self, hash: ChunkHash, at: &[i64]) -> Result<bool> {
         let conn = self.pool.get()?;
         Ok(conn
@@ -243,6 +265,12 @@ impl SqliteCatalog {
                           SELECT 1 FROM ContentChunks AS c
                           CROSS JOIN Entries AS e ON e.file_id = c.content_id
                           WHERE c.chunk_id = h.chunk_id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM Encodings AS enc
+                          CROSS JOIN PackEntries AS pe USING (enc_id)
+                          CROSS JOIN PackIntents AS pi USING (pack_id)
+                          WHERE enc.chunk_id = h.chunk_id AND pi.state = 'intended'
                       )
                       AND EXISTS (SELECT 1 FROM json_each(?2) AS d WHERE ",
                 missing!("h.chunk_id", "d.value"),
@@ -301,11 +329,30 @@ impl SqliteCatalog {
 
     /// Visit each recorded pack in order, including packs retained only by
     /// an intent or an unreachable holder.
-    pub(crate) fn repair_packs_page(&self, after: i64, at: &[i64]) -> Result<Vec<PackSource>> {
+    pub(crate) fn repair_packs_page(
+        &self,
+        after: i64,
+        at: &[i64],
+        affected: Option<i64>,
+    ) -> Result<Vec<PackSource>> {
         let conn = self.pool.get()?;
-        let mut query = conn.prepare_cached(concat!(
-            "SELECT p.pack_id, p.hash, p.len FROM Packs AS p
-             WHERE p.pack_id > ?1 AND EXISTS (
+        let candidates = if affected.is_some() {
+            "SELECT DISTINCT alternative.pack_id FROM PackEntries AS lost
+             CROSS JOIN Encodings AS old ON old.enc_id = lost.enc_id
+             CROSS JOIN Encodings AS new ON new.chunk_id = old.chunk_id
+             CROSS JOIN PackEntries AS alternative ON alternative.enc_id = new.enc_id
+             WHERE lost.pack_id = ?4 AND alternative.pack_id > ?1"
+        } else {
+            "SELECT pack_id FROM Packs WHERE pack_id > ?1 AND ?4 IS NULL"
+        };
+        let sql = format!(
+            concat!(
+                "SELECT p.pack_id, p.hash, p.len FROM ({candidates}) AS candidates
+                 CROSS JOIN Packs AS p USING (pack_id)
+             WHERE EXISTS (
+                 SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id
+                 UNION ALL SELECT 1 FROM PackIntents WHERE pack_id = p.pack_id
+             ) AND EXISTS (
                  SELECT 1 FROM json_each(?2) AS d
                  WHERE NOT EXISTS (
                      SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id AND dest_id = d.value
@@ -319,11 +366,14 @@ impl SqliteCatalog {
                          CROSS JOIN Entries AS f ON f.file_id = c.content_id
                          WHERE c.chunk_id = e.chunk_id
                      ) AND ",
-            missing!("e.chunk_id", "d.value"),
-            "))
-             ORDER BY p.pack_id LIMIT ?3"
-        ))?;
-        let page = query.query_map(params![after, destination_ids(at), PAGE], |row| {
+                missing!("e.chunk_id", "d.value"),
+                "))
+             ORDER BY candidates.pack_id LIMIT ?3"
+            ),
+            candidates = candidates
+        );
+        let mut query = conn.prepare_cached(&sql)?;
+        let page = query.query_map(params![after, destination_ids(at), PAGE, affected], |row| {
             Ok(PackSource {
                 id: row.get(0)?,
                 hash: PackHash::from_bytes(row.get(1)?),
@@ -331,6 +381,39 @@ impl SqliteCatalog {
             })
         })?;
         Ok(page.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn orphan_packs_page(&self, after: i64) -> Result<Vec<PackSource>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "SELECT pack_id, hash, len FROM Packs WHERE orphaned = 1 AND pack_id > ?1
+             AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = Packs.pack_id)
+             AND NOT EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = Packs.pack_id)
+             ORDER BY pack_id LIMIT ?2",
+        )?;
+        let rows = query.query_map(params![after, PAGE], |row| {
+            Ok(PackSource {
+                id: row.get(0)?,
+                hash: PackHash::from_bytes(row.get(1)?),
+                len: u64::from(row.get::<_, u32>(2)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn pack_repair_work(&self) -> Result<RepairWork> {
+        // Leave the catalog pool available while the repair holds this
+        // connection, even when the pool has only one connection.
+        let work = RepairWork(Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?);
+        work.0.pragma_update(None, "temp_store", "FILE")?;
+        work.0.execute_batch(
+            "CREATE TEMP TABLE repair_late_losses (pack_id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE repair_contents (content_id INTEGER PRIMARY KEY);",
+        )?;
+        Ok(work)
     }
 
     pub(crate) fn next_pack_source(
@@ -373,6 +456,7 @@ impl SqliteCatalog {
         pack: i64,
         at: &[i64],
         readers: &[i64],
+        owed_only: bool,
     ) -> Result<CopyPlan> {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(concat!(
@@ -386,11 +470,20 @@ impl SqliteCatalog {
                    AND state = 'conflict'
              ) AND EXISTS (
                  SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
-                 WHERE pe.pack_id = ?1 AND ",
+                 WHERE pe.pack_id = ?1 AND (NOT ?4 OR EXISTS (
+                     SELECT 1 FROM ContentChunks AS c
+                     CROSS JOIN Entries AS f ON f.file_id = c.content_id
+                     WHERE c.chunk_id = e.chunk_id
+                 )) AND ",
             missing!("e.chunk_id", "d.value"),
             ") FROM json_each(?3) AS d"
         ))?;
-        let mut rows = query.query(params![pack, destination_ids(at), destination_ids(readers)])?;
+        let mut rows = query.query(params![
+            pack,
+            destination_ids(at),
+            destination_ids(readers),
+            owed_only
+        ])?;
         let mut plan = CopyPlan {
             holders: Vec::new(),
             lacking: Vec::new(),
@@ -403,5 +496,77 @@ impl SqliteCatalog {
             }
         }
         Ok(plan)
+    }
+}
+
+// Keep work proportional to the debt on disk and a page at a time in memory.
+// The connection owns these tables for one repair.
+pub(crate) struct RepairWork(Connection);
+
+impl RepairWork {
+    pub(crate) fn queue_loss(&mut self, pack_id: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO repair_late_losses VALUES (?1)",
+            [pack_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn next_loss(&mut self) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row(
+                "DELETE FROM repair_late_losses
+             WHERE pack_id = (SELECT min(pack_id) FROM repair_late_losses) RETURNING pack_id",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn collect_contents(
+        &mut self,
+        catalog: &SqliteCatalog,
+        at: &[i64],
+        latest: bool,
+    ) -> Result<()> {
+        self.0.execute("DELETE FROM repair_contents", [])?;
+        let active = if latest {
+            "AND e.last_version IS NULL"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "INSERT OR IGNORE INTO repair_contents
+             SELECT c.content_id FROM json_each(?1) AS chunk
+             CROSS JOIN ContentChunks AS c ON c.chunk_id = chunk.value
+             WHERE EXISTS (
+                 SELECT 1 FROM Entries AS e WHERE e.file_id = c.content_id {active}
+             )"
+        );
+        let mut insert = self.0.prepare_cached(&sql)?;
+        for &destination in at {
+            let mut first = i64::MIN;
+            loop {
+                let page = catalog.missing_chunks_page(destination, first, PAGE.try_into()?)?;
+                let Some(last) = page.last() else { break };
+                insert.execute([destination_ids(&page)])?;
+                let Some(next) = last.checked_add(1) else {
+                    break;
+                };
+                first = next;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn content_page(&mut self, after: i64) -> Result<Vec<(i64, ContentId)>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT c.content_id, f.hash FROM repair_contents AS c
+             CROSS JOIN Files AS f ON f.file_id = c.content_id
+             WHERE c.content_id > ?1 ORDER BY c.content_id LIMIT ?2",
+        )?;
+        let rows = query.query_map(params![after, PAGE], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

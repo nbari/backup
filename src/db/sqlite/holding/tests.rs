@@ -287,11 +287,35 @@ fn incremental_holding_agrees_with_the_set_query_and_definition() -> Result<()> 
                 missing += 1;
             }
         }
+        catalog.hold_complete_versions(&dests)?;
+        assert_repaired_holdings(&conn, &dests)?;
     }
     assert!(
         held > 100 && missing > 100,
         "{held} held / {missing} missing"
     );
+    Ok(())
+}
+
+fn assert_repaired_holdings(conn: &Connection, destinations: &[i64]) -> Result<()> {
+    let recorded = holdings(conn)?;
+    let mut versions =
+        conn.prepare("SELECT version_id FROM Versions WHERE completed_at IS NOT NULL")?;
+    let mut rows = versions.query([])?;
+    while let Some(row) = rows.next()? {
+        let version = row.get(0)?;
+        for &dest in destinations {
+            let expected = definition(conn, version, dest)?;
+            let actual = recorded.get(&(version, dest)).copied();
+            assert_eq!(actual.is_some(), expected.is_some(), "{version}/{dest}");
+            if let Some(expected) = expected {
+                assert!(
+                    actual.is_some_and(|actual| actual >= expected),
+                    "{version}/{dest}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -384,6 +408,11 @@ fn pack_loss_atomically_revokes_or_delays_seals() -> Result<()> {
     catalog.record_pack_lost(pack_hash(2), 1)?;
     assert!(!sealed(&conn, late, 1)?);
     assert!(sealed(&conn, empty, 1)?);
+    let orphans = catalog.orphan_packs_page(0)?;
+    assert_eq!(orphans.len(), 2);
+    for pack in orphans {
+        catalog.reclaim_orphan_pack(pack.id)?;
+    }
     assert!(
         conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM Packs)", [], |row| row
             .get::<_, bool>(0))?

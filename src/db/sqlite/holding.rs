@@ -45,18 +45,47 @@ impl SqliteCatalog {
 /// Walk completed versions in order so newly held versions can prove
 /// coverage of the entries kept by their successors.
 pub(super) fn hold_checked(tx: &Transaction<'_>, at: &[i64]) -> Result<()> {
-    if at.is_empty() {
-        return Ok(());
-    }
-    let mut versions = tx.prepare_cached(
-        "SELECT version_id FROM Versions WHERE completed_at IS NOT NULL ORDER BY version_id",
+    let mut next = tx.prepare_cached(
+        "SELECT version_id FROM Versions AS v
+         WHERE version_id > ?1 AND completed_at IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM HeldVersions WHERE version_id = v.version_id AND dest_id = ?2
+         )
+         ORDER BY version_id LIMIT 1",
     )?;
-    let mut rows = versions.query([])?;
-    while let Some(row) = rows.next()? {
-        let version = row.get(0)?;
-        hold_chunks_at(tx, version, NamesOf::At(version), Some(at))?;
+    for &dest in at {
+        let mut after = 0;
+        while let Some(version) = next
+            .query_row(params![after, dest], |row| row.get(0))
+            .optional()?
+        {
+            after = if hold_one(tx, version, NamesOf::At(version), dest)? {
+                version
+            } else {
+                missing_through(tx, version, dest)?
+            };
+        }
     }
     Ok(())
+}
+
+/// One entry with an uncovered chunk prevents holding through its last version.
+fn missing_through(conn: &Connection, version: i64, dest: i64) -> Result<i64> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT e.last_version FROM Entries AS e
+         CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
+         WHERE e.first_version <= ?1 AND (e.last_version IS NULL OR e.last_version >= ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM Encodings AS enc
+               CROSS JOIN PackEntries AS pe USING (enc_id)
+               CROSS JOIN PackCopies AS pc USING (pack_id)
+               WHERE enc.chunk_id = c.chunk_id AND pc.dest_id = ?2
+                 AND pc.state IN ('uploaded', 'verified')
+           )
+         LIMIT 1",
+        )?
+        .query_row(params![version, dest], |row| row.get::<_, Option<i64>>(0))?
+        .unwrap_or(i64::MAX))
 }
 
 // Only uploaded and verified copies count. When prune moves a copy to
@@ -106,43 +135,45 @@ fn hold_chunks_at(
     names: NamesOf,
     at: Option<&[i64]>,
 ) -> Result<()> {
-    let mut destinations = tx.prepare_cached("SELECT dest_id FROM Destinations")?;
-    let mut previous = tx.prepare_cached(
-        "SELECT seal_gen FROM HeldVersions WHERE version_id = ?1 - 1 AND dest_id = ?2",
-    )?;
-    let mut hold = tx.prepare_cached(
+    if let Some(at) = at {
+        for &dest_id in at {
+            hold_one(tx, version, names, dest_id)?;
+        }
+    } else {
+        let mut destinations = tx.prepare_cached("SELECT dest_id FROM Destinations")?;
+        let mut rows = destinations.query([])?;
+        while let Some(row) = rows.next()? {
+            hold_one(tx, version, names, row.get(0)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn hold_one(tx: &Transaction<'_>, version: i64, names: NamesOf, dest_id: i64) -> Result<bool> {
+    let before = tx
+        .prepare_cached(
+            "SELECT seal_gen FROM HeldVersions WHERE version_id = ?1 - 1 AND dest_id = ?2",
+        )?
+        .query_row(params![version, dest_id], |row| row.get::<_, i64>(0))
+        .optional()?;
+    let needed = match before {
+        Some(before) => {
+            added_chunks_gen(tx, version, dest_id)?.map(|generation| before.max(generation))
+        }
+        None => version_chunks_gen(tx, names, dest_id)?,
+    };
+    let Some(needed) = needed else {
+        return Ok(false);
+    };
+    tx.prepare_cached(
         "INSERT INTO HeldVersions (version_id, dest_id, seal_gen)
          SELECT version_id, dest_id, max(needs_gen, ?3)
          FROM Versions, Destinations
          WHERE version_id = ?1 AND dest_id = ?2 AND completed_at IS NOT NULL
          ON CONFLICT (version_id, dest_id) DO NOTHING",
-    )?;
-    let mut at_one = |dest_id| -> Result<()> {
-        let before = previous
-            .query_row(params![version, dest_id], |row| row.get::<_, i64>(0))
-            .optional()?;
-        let needed = match before {
-            Some(before) => {
-                added_chunks_gen(tx, version, dest_id)?.map(|generation| before.max(generation))
-            }
-            None => version_chunks_gen(tx, names, dest_id)?,
-        };
-        if let Some(needed) = needed {
-            hold.execute(params![version, dest_id, needed])?;
-        }
-        Ok(())
-    };
-    if let Some(at) = at {
-        for &dest_id in at {
-            at_one(dest_id)?;
-        }
-    } else {
-        let mut rows = destinations.query([])?;
-        while let Some(row) = rows.next()? {
-            at_one(row.get(0)?)?;
-        }
-    }
-    Ok(())
+    )?
+    .execute(params![version, dest_id, needed])?;
+    Ok(true)
 }
 
 /// When the version before is held, every entry kept from it is covered.

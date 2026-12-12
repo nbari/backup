@@ -257,6 +257,15 @@ pub(crate) async fn reconcile(
     places: &[Place<'_>],
     scratch: &Scratch,
 ) -> Result<Vec<(i64, String)>> {
+    reconcile_writes(recorder, places, scratch, None).await
+}
+
+pub(crate) async fn reconcile_writes(
+    recorder: &Recorder,
+    places: &[Place<'_>],
+    scratch: &Scratch,
+    mut pack_conflicts: Option<&mut (dyn FnMut(String) + Send)>,
+) -> Result<Vec<(i64, String)>> {
     let at: Vec<i64> = places.iter().map(|place| place.dest_id).collect();
     let (intents, packs) = recorder
         .call(move |catalog| Ok((catalog.write_intents(&at)?, catalog.pack_intents(&at)?)))
@@ -312,11 +321,31 @@ pub(crate) async fn reconcile(
         let Some(place) = places.iter().find(|place| place.dest_id == intent.dest_id) else {
             continue;
         };
-        if let Some(trouble) = reconcile_pack(recorder, place, scratch, intent).await? {
-            troubles.push((place.dest_id, trouble));
+        let repairing = pack_conflicts.is_some();
+        match reconcile_pack(recorder, place, scratch, intent, repairing).await? {
+            Some(PackIssue::Conflict(trouble)) => {
+                if let Some(report) = pack_conflicts.as_deref_mut() {
+                    report(trouble);
+                } else {
+                    troubles.push((place.dest_id, trouble));
+                }
+            }
+            Some(PackIssue::Failed(trouble)) => troubles.push((place.dest_id, trouble)),
+            None => {}
         }
     }
     Ok(troubles)
+}
+
+enum PackIssue {
+    Conflict(String),
+    Failed(String),
+}
+
+pub(crate) fn pack_conflict(hash: PackHash, name: &str) -> String {
+    format!(
+        "another object is at the name of pack {hash} at {name}, and is left as it is. Move it away for the pack to be stored there"
+    )
 }
 
 async fn reconcile_pack(
@@ -324,15 +353,13 @@ async fn reconcile_pack(
     place: &Place<'_>,
     scratch: &Scratch,
     mut intent: PackIntent,
-) -> Result<Option<String>> {
+    repairing: bool,
+) -> Result<Option<PackIssue>> {
     let hash = intent.hash;
-    let foreign = || {
-        format!(
-            "another object is at the name of pack {hash} at {}, and is left as it is",
-            place.name
-        )
-    };
-    if intent.conflict {
+    let foreign = || PackIssue::Conflict(pack_conflict(hash, place.name));
+    // A run only revisits a conflict when its object is gone or matches.
+    // Repair also reports conflicts still in place and uncertain reads.
+    if intent.conflict && !repairing {
         match look_again(recorder, place, Conflict::Pack(hash, intent.len)).await? {
             Some(ConflictFound::Missing) => {
                 recorder
@@ -340,45 +367,50 @@ async fn reconcile_pack(
                     .await?;
                 return Ok(None);
             }
-            Some(ConflictFound::Matching) => {
+            Some(ConflictFound::Matching) => {}
+            None => return Ok(None),
+        }
+    }
+    match read_pack(place.store, hash, intent.len, scratch).await? {
+        BlobCopy::Blob(pack) => {
+            if intent.conflict {
                 let conflict = intent.clone();
                 recorder
                     .call(move |catalog| catalog.reopen_pack_intent(&conflict))
                     .await?;
                 intent.conflict = false;
             }
-            None => return Ok(None),
-        }
-    }
-    match read_pack(place.store, hash, intent.len, scratch).await? {
-        BlobCopy::Blob(pack) => {
             let put = store_pack(place.store, &pack).await;
             Ok(match finish_pack_write(recorder, intent, put).await? {
                 Wrote::Copy => None,
                 Wrote::Foreign => Some(foreign()),
-                Wrote::Failed(err) => Some(format!(
+                Wrote::Failed(err) => Some(PackIssue::Failed(format!(
                     "cannot put on disk pack {hash} that a write left at {}: {err:#}",
                     place.name
-                )),
-                Wrote::Refused(reason) => Some(reason),
+                ))),
+                Wrote::Refused(reason) => Some(PackIssue::Failed(reason)),
             })
         }
         BlobCopy::Damaged => {
-            recorder
-                .call(move |catalog| catalog.resolve_pack_intent(&intent, IntentFound::Foreign))
-                .await?;
+            if !intent.conflict {
+                recorder
+                    .call(move |catalog| catalog.resolve_pack_intent(&intent, IntentFound::Foreign))
+                    .await?;
+            }
             Ok(Some(foreign()))
         }
         BlobCopy::Gone => {
             recorder
-                .call(move |catalog| catalog.resolve_pack_intent(&intent, IntentFound::Absent))
+                .call(move |catalog| {
+                    catalog.resolve_pack_attempt(&intent, IntentFound::Absent, repairing)
+                })
                 .await?;
             Ok(None)
         }
-        BlobCopy::Unread(err) => Ok(Some(format!(
+        BlobCopy::Unread(err) => Ok(Some(PackIssue::Failed(format!(
             "cannot tell what a write of pack {hash} left at {}: {err:#}",
             place.name
-        ))),
+        )))),
     }
 }
 
