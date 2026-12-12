@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::testing::TempRoot;
 use crate::{
     db::sqlite::{Layout, Recorded, ScanRecord, ScannedFile, SqliteCatalog},
     engine::pack::pool::PackPool,
@@ -21,7 +22,7 @@ fn sealing(dir: &Path, key: &StaticSecret) -> Sealing {
 
 #[test]
 fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
     let scanned = vec![1; CHUNK_LEN + 1];
@@ -56,7 +57,7 @@ fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
 
 #[test]
 fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = TempRoot::new()?;
     let secret = StaticSecret::from([42; 32]);
     let sealing = sealing(dir.path(), &secret);
     let path = dir.path().join("source");
@@ -145,7 +146,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
 
 #[test]
 fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = TempRoot::new()?;
     let mut sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     sealing.scratch = sealing.scratch.keeping_in_memory(ROW_LEN);
     let path = dir.path().join("source");
@@ -174,7 +175,7 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
 
 #[tokio::test]
 async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut hashes = Vec::new();
@@ -220,7 +221,7 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
 
 #[test]
 fn a_manifest_can_skip_every_encoding() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
@@ -270,7 +271,7 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
 
 #[test]
 fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
     let catalog =
