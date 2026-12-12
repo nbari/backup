@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    db::sqlite::Layout,
     engine::pack::PackBuilder,
     storage::{local::LocalStore, s3},
     utils::chunk::PackKey,
@@ -22,8 +21,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let catalog =
-            SqliteCatalog::initialize_with_layout(&dir.path().join("t.db"), Layout::Packs)?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
         let secret = StaticSecret::from([17; 32]);
         catalog.save_public_key(&PublicKey::from(&secret))?;
         let target = "/destination".to_owned();
@@ -94,9 +92,9 @@ impl Fixture {
         .await
     }
 
-    fn intent(&self) -> Result<PackIntent> {
+    fn intent(&self) -> Result<WriteIntent> {
         self.catalog
-            .pack_intents(&[self.dest])?
+            .write_intents(&[self.dest])?
             .into_iter()
             .next()
             .context("missing pack intent")
@@ -114,7 +112,7 @@ impl Fixture {
         assert_eq!(self.copies()?, 0);
         assert_eq!(store.head(key).await?.is_some(), put);
         assert_eq!(self.reconcile(store).await?, []);
-        assert_eq!(self.catalog.pack_intents(&[self.dest])?, []);
+        assert_eq!(self.catalog.write_intents(&[self.dest])?, []);
         assert_eq!(self.copies()?, i64::from(put));
         let raw = self.raw()?;
         for query in [
@@ -262,7 +260,7 @@ async fn a_retry_sends_the_same_spooled_pack() -> Result<()> {
     );
     assert_eq!(store.get(&key, None).await?, wanted);
     assert_eq!(fx.copies()?, 1);
-    assert_eq!(fx.catalog.pack_intents(&[fx.dest])?, []);
+    assert_eq!(fx.catalog.write_intents(&[fx.dest])?, []);
     assert!(
         fx.catalog
             .record_pack_copy(intent.hash, fx.dest, intent.attempt)
@@ -289,7 +287,7 @@ async fn a_foreign_pack_is_left_in_place_until_it_is_removed() -> Result<()> {
     assert_eq!(fx.copies()?, 0);
     std::fs::remove_file(path)?;
     assert_eq!(fx.reconcile(&store).await?, []);
-    assert_eq!(fx.catalog.pack_intents(&[fx.dest])?, []);
+    assert_eq!(fx.catalog.write_intents(&[fx.dest])?, []);
     Ok(())
 }
 
@@ -318,7 +316,7 @@ async fn a_pack_that_replaces_a_foreign_object_is_counted() -> Result<()> {
 
     std::fs::write(&path, &wanted)?;
     assert_eq!(fx.reconcile(&store).await?, []);
-    assert_eq!(fx.catalog.pack_intents(&[fx.dest])?, []);
+    assert_eq!(fx.catalog.write_intents(&[fx.dest])?, []);
     assert_eq!(fx.copies()?, 1);
     let rows: (i64, i64, i64) = fx.raw()?.query_row(
         "SELECT (SELECT count(*) FROM Packs), (SELECT count(*) FROM PackEntries),

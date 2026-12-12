@@ -679,7 +679,6 @@ mod tests {
         let version = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version,
                 scanned_files: &[
                     scanned(&catalog, "/srv/a/x.txt", "h1")?,
@@ -717,7 +716,6 @@ mod tests {
         let version = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version,
                 scanned_files: &[scanned(&catalog, "/srv/a/x.txt", "h1")?],
                 others: &[],
@@ -750,7 +748,6 @@ mod tests {
         let v1 = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version: v1,
                 scanned_files: &[scanned(&catalog, "/srv/a/x.txt", "h1")?],
                 others: &[],
@@ -773,7 +770,6 @@ mod tests {
         let v2 = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version: v2,
                 scanned_files: &[],
                 others: &[],
@@ -806,7 +802,6 @@ mod tests {
         let v1 = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version: v1,
                 scanned_files: &[scanned(&catalog, "/srv/a/x.txt", "h1")?],
                 others: &[],

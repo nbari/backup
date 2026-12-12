@@ -1,8 +1,8 @@
 //! Pack maps and the writes that keep them on record.
 
 use super::{
-    IntentFound, Layout, Refused, SqliteCatalog, contents::record_chunk, digest_of,
-    holding::lose_pack_holding, holds_records, layout_in, note_copies_changed,
+    IntentFound, Refused, SqliteCatalog, contents::record_chunk, digest_of,
+    holding::lose_pack_holding, holds_records, note_copies_changed,
 };
 use crate::{
     storage::PackHash,
@@ -85,7 +85,7 @@ CREATE TABLE PackCopies (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_packcopies_destination ON PackCopies(dest_id, pack_id);
 
-CREATE TABLE PackIntents (
+CREATE TABLE WriteIntents (
     pack_id INTEGER NOT NULL REFERENCES Packs(pack_id),
     dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
     state   TEXT NOT NULL CHECK (state IN ('intended', 'conflict')),
@@ -93,7 +93,7 @@ CREATE TABLE PackIntents (
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (pack_id, dest_id)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX idx_packintents_destination ON PackIntents(dest_id, pack_id);
+CREATE INDEX idx_writeintents_destination ON WriteIntents(dest_id, pack_id);
 ";
 
 /// One encoding in the pack, in order of its byte offset.
@@ -118,7 +118,7 @@ pub struct PackProposal {
 
 /// A pack write as reconciliation found it on record.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PackIntent {
+pub struct WriteIntent {
     pub hash: PackHash,
     pub len: u64,
     pub dest_id: i64,
@@ -243,15 +243,14 @@ impl SqliteCatalog {
     /// Record a pack map, its keys and its initial write attempts together.
     ///
     /// # Errors
-    /// Returns an error for a blob catalog, an invalid map, an unavailable
+    /// Returns an error for an invalid map, an unavailable
     /// key or recipient, an unwritable destination, or a catalog write
     /// failure. The whole proposal is rolled back on error.
-    pub fn propose_pack(&self, proposal: &PackProposal, dests: &[i64]) -> Result<Vec<PackIntent>> {
+    pub fn propose_pack(&self, proposal: &PackProposal, dests: &[i64]) -> Result<Vec<WriteIntent>> {
         ensure!(!dests.is_empty(), "A pack proposal needs a destination");
         let wraps = validate_map(proposal)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_pack_layout(&tx)?;
         let recipient = tx
             .query_one("SELECT recipient_id FROM Recipients", [], |row| row.get(0))
             .context("A pack proposal requires exactly one recipient")?;
@@ -287,7 +286,7 @@ impl SqliteCatalog {
             .map(|&dest_id| {
                 holds_records(&tx, dest_id)?;
                 let attempt = insert_intent(&tx, pack_id, dest_id)?;
-                Ok(PackIntent {
+                Ok(WriteIntent {
                     hash: proposal.hash,
                     len: proposal.len,
                     dest_id,
@@ -303,13 +302,12 @@ impl SqliteCatalog {
     /// Record a write of an existing pack, or return its pending attempt.
     ///
     /// # Errors
-    /// Returns an error for a blob catalog, an unknown pack, a copy or
+    /// Returns an error for an unknown pack, a copy or
     /// conflict already on record there, an unwritable destination, or a
     /// catalog write failure.
     pub fn intend_pack_write(&self, hash: PackHash, dest_id: i64) -> Result<i64> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_pack_layout(&tx)?;
         holds_records(&tx, dest_id)?;
         let (pack_id, _) = pack_at(&tx, hash)?;
         let counted: bool = tx.query_row(
@@ -340,12 +338,11 @@ impl SqliteCatalog {
     /// Count a durable copy and consume the write attempt that put it there.
     ///
     /// # Errors
-    /// Returns an error for a blob catalog, an absent, stale or conflicted
+    /// Returns an error for an absent, stale or conflicted
     /// attempt, or a failure to record the copy and its publication debt.
     pub fn record_pack_copy(&self, hash: PackHash, dest_id: i64, attempt: i64) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_pack_layout(&tx)?;
         holds_records(&tx, dest_id)?;
         let (pack_id, _) = pack_at(&tx, hash)?;
         ensure!(
@@ -375,12 +372,11 @@ impl SqliteCatalog {
     /// A copy already off record has no effect.
     ///
     /// # Errors
-    /// Returns an error for a blob catalog or if the loss and its publication
+    /// Returns an error if the loss and its publication
     /// debt cannot be recorded.
     pub fn record_pack_lost(&self, hash: PackHash, dest_id: i64) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_pack_layout(&tx)?;
         let pack_id = tx
             .prepare_cached("SELECT pack_id FROM Packs WHERE hash = ?1")?
             .query_row([hash.as_bytes().as_slice()], |row| row.get::<_, i64>(0))
@@ -408,7 +404,7 @@ impl SqliteCatalog {
             .prepare_cached(
                 "UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1
              AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)
-             AND NOT EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = ?1)",
+             AND NOT EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)",
             )?
             .execute([pack_id])?;
         if released != 0 {
@@ -422,18 +418,18 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
-    pub fn pack_intents(&self, at: &[i64]) -> Result<Vec<PackIntent>> {
+    pub fn write_intents(&self, at: &[i64]) -> Result<Vec<WriteIntent>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT Packs.hash, Packs.len, PackIntents.attempt, PackIntents.state = 'conflict'
-             FROM PackIntents JOIN Packs USING (pack_id)
-             WHERE PackIntents.dest_id = ?1 ORDER BY Packs.hash",
+            "SELECT Packs.hash, Packs.len, WriteIntents.attempt, WriteIntents.state = 'conflict'
+             FROM WriteIntents JOIN Packs USING (pack_id)
+             WHERE WriteIntents.dest_id = ?1 ORDER BY Packs.hash",
         )?;
         let mut intents = Vec::new();
         for &dest_id in at {
             let mut rows = stmt.query([dest_id])?;
             while let Some(row) = rows.next()? {
-                intents.push(PackIntent {
+                intents.push(WriteIntent {
                     hash: PackHash::from_bytes(digest_of(row.get(0)?)?),
                     len: u64::try_from(row.get::<_, i64>(1)?)?,
                     dest_id,
@@ -449,7 +445,7 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the attempt has changed or the update fails.
-    pub(crate) fn reopen_pack_intent(&self, intent: &PackIntent) -> Result<()> {
+    pub(crate) fn reopen_pack_intent(&self, intent: &WriteIntent) -> Result<()> {
         ensure!(
             intent.conflict,
             "The write of pack {} was not a conflict",
@@ -458,7 +454,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let updated = conn
             .prepare_cached(
-                "UPDATE PackIntents SET state = 'intended'
+                "UPDATE WriteIntents SET state = 'intended'
              WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1 AND len = ?2)
                AND dest_id = ?3 AND attempt = ?4 AND state = 'conflict'",
             )?
@@ -480,13 +476,13 @@ impl SqliteCatalog {
     ///
     /// # Errors
     /// Returns an error if the attempt has changed or the update fails.
-    pub fn resolve_pack_intent(&self, intent: &PackIntent, found: IntentFound) -> Result<()> {
+    pub fn resolve_pack_intent(&self, intent: &WriteIntent, found: IntentFound) -> Result<()> {
         self.resolve_pack_attempt(intent, found, false)
     }
 
     pub(crate) fn resolve_pack_attempt(
         &self,
-        intent: &PackIntent,
+        intent: &WriteIntent,
         found: IntentFound,
         retain_map: bool,
     ) -> Result<()> {
@@ -511,7 +507,7 @@ impl SqliteCatalog {
             }
             IntentFound::Foreign => {
                 tx.execute(
-                    "UPDATE PackIntents SET state = 'conflict' WHERE pack_id = ?1 AND dest_id = ?2",
+                    "UPDATE WriteIntents SET state = 'conflict' WHERE pack_id = ?1 AND dest_id = ?2",
                     params![pack_id, intent.dest_id],
                 )?;
             }
@@ -519,14 +515,6 @@ impl SqliteCatalog {
         tx.commit()?;
         Ok(())
     }
-}
-
-fn require_pack_layout(conn: &Connection) -> Result<()> {
-    ensure!(
-        layout_in(conn)? == Layout::Packs,
-        "Pack writes require a pack catalog"
-    );
-    Ok(())
 }
 
 fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, &PackKeyWrap>> {
@@ -652,20 +640,20 @@ fn pack_at(conn: &Connection, hash: PackHash) -> Result<(i64, u64)> {
 
 fn intent_at(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<Option<(i64, bool)>> {
     Ok(conn.prepare_cached(
-        "SELECT attempt, state = 'conflict' FROM PackIntents WHERE pack_id = ?1 AND dest_id = ?2",
+        "SELECT attempt, state = 'conflict' FROM WriteIntents WHERE pack_id = ?1 AND dest_id = ?2",
     )?.query_row(params![pack_id, dest_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
 }
 
 fn insert_intent(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<i64> {
     let attempt = rand::random::<i64>() & i64::MAX;
     conn.prepare_cached(
-        "INSERT INTO PackIntents (pack_id, dest_id, state, attempt) VALUES (?1, ?2, 'intended', ?3)",
+        "INSERT INTO WriteIntents (pack_id, dest_id, state, attempt) VALUES (?1, ?2, 'intended', ?3)",
     )?.execute(params![pack_id, dest_id, attempt])?;
     Ok(attempt)
 }
 
 fn delete_intent(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<()> {
-    conn.prepare_cached("DELETE FROM PackIntents WHERE pack_id = ?1 AND dest_id = ?2")?
+    conn.prepare_cached("DELETE FROM WriteIntents WHERE pack_id = ?1 AND dest_id = ?2")?
         .execute(params![pack_id, dest_id])?;
     Ok(())
 }
@@ -684,7 +672,7 @@ fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
     let needed: bool = tx
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)
-             OR EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = ?1)
+             OR EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)
              OR EXISTS (SELECT 1 FROM Packs WHERE pack_id = ?1 AND orphaned = 1)",
         )?
         .query_row([pack_id], |row| row.get(0))?;
@@ -734,7 +722,7 @@ pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<(
     let mut next = tx.prepare_cached(
         "SELECT pack_id FROM PackCopies WHERE dest_id = ?1 AND pack_id > ?2
          UNION
-         SELECT pack_id FROM PackIntents WHERE dest_id = ?1 AND pack_id > ?2
+         SELECT pack_id FROM WriteIntents WHERE dest_id = ?1 AND pack_id > ?2
          ORDER BY pack_id LIMIT 128",
     )?;
     let mut copy =

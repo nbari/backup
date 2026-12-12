@@ -1282,11 +1282,11 @@ mod tests {
             rusqlite::params![&spellings[0], [2_u8; 16].as_slice()],
         )?;
         raw.execute(
-            "INSERT INTO BlobCopies (file_id, dest_id, state) VALUES (1, ?1, 'verified')",
+            "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen) VALUES (1, ?1, 'verified', 1)",
             [raw.last_insert_rowid()],
         )?;
         let copies = |raw: &rusqlite::Connection| -> Result<i64> {
-            Ok(raw.query_row("SELECT COUNT(*) FROM BlobCopies", [], |row| row.get(0))?)
+            Ok(raw.query_row("SELECT COUNT(*) FROM PackCopies", [], |row| row.get(0))?)
         };
         let before = shown(&db)?;
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);

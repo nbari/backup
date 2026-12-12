@@ -23,7 +23,7 @@ impl SqliteCatalog {
                AND EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1)
                AND EXISTS (
                    SELECT 1 FROM ContentChunks AS cc
-                   CROSS JOIN Entries AS e ON e.file_id = cc.content_id
+                   CROSS JOIN Entries AS e ON e.content_id = cc.content_id
                    WHERE cc.chunk_id = c.chunk_id
                )
                AND NOT EXISTS (
@@ -80,7 +80,7 @@ fn missing_through(conn: &Connection, version: i64, dest: i64) -> Result<i64> {
     Ok(conn
         .prepare_cached(
             "SELECT e.last_version FROM Entries AS e
-         CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
+         CROSS JOIN ContentChunks AS c ON c.content_id = e.content_id
          WHERE e.first_version <= ?1 AND (e.last_version IS NULL OR e.last_version >= ?1)
            AND NOT EXISTS (
                SELECT 1 FROM Encodings AS enc
@@ -199,8 +199,8 @@ fn added_chunks_gen(conn: &Connection, version: i64, dest_id: i64) -> Result<Opt
         .prepare_cached(chunk_generation_query!(
             "SELECT c.chunk_id
              FROM Entries AS e INDEXED BY idx_files_version
-             CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
-             WHERE e.first_version = ?1 AND e.file_id IS NOT NULL",
+             CROSS JOIN ContentChunks AS c ON c.content_id = e.content_id
+             WHERE e.first_version = ?1 AND e.content_id IS NOT NULL",
             "needed"
         ))?
         .query_row(params![version, dest_id], |row| row.get(0))?)
@@ -213,13 +213,13 @@ fn version_chunks_gen(conn: &Connection, names: NamesOf, dest_id: i64) -> Result
         NamesOf::Latest => chunk_generation_query!(
             "SELECT c.chunk_id
              FROM Entries AS e INDEXED BY idx_entries_one_active
-             CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
+             CROSS JOIN ContentChunks AS c ON c.content_id = e.content_id
              WHERE e.last_version IS NULL",
             "(SELECT DISTINCT chunk_id FROM needed)"
         ),
         NamesOf::At(_) => chunk_generation_query!(
             "SELECT c.chunk_id FROM Entries AS e
-             CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
+             CROSS JOIN ContentChunks AS c ON c.content_id = e.content_id
              WHERE e.first_version <= ?1
                AND (e.last_version IS NULL OR e.last_version >= ?1)",
             "(SELECT DISTINCT chunk_id FROM needed)"
@@ -261,7 +261,7 @@ pub(super) fn lose_pack_holding(tx: &Transaction<'_>, pack_id: i64, dest_id: i64
              SELECT DISTINCT content_id FROM ContentChunks WHERE chunk_id = ?1
          )
          SELECT e.first_version, e.last_version FROM contents AS c
-         CROSS JOIN Entries AS e ON e.file_id = c.content_id",
+         CROSS JOIN Entries AS e ON e.content_id = c.content_id",
     )?;
     let mut release = tx.prepare_cached(
         "DELETE FROM HeldVersions WHERE dest_id = ?1 AND version_id BETWEEN ?2 AND ?3",

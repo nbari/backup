@@ -9,10 +9,10 @@ use super::{
     Policy,
     error::Kind,
     mock::{Answer, Reply, Request, Upload},
-    tests::{blob_key, bytes, kind, quick, store, store_with},
+    tests::{bytes, kind, pack_key, quick, store, store_with},
 };
 use crate::storage::{
-    AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, OtherLength, Undecided, check_blob,
+    AlreadyThere, BlobCopy, BlobStore, ObjectKey, OtherLength, Undecided, check_object,
     spool::Spooled,
 };
 use anyhow::Result;
@@ -44,7 +44,7 @@ fn count(log: &[String], what: &str) -> usize {
 async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
@@ -66,7 +66,7 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
     assert!(err.downcast_ref::<OtherLength>().is_none(), "{err:#}");
     assert!(err.downcast_ref::<Undecided>().is_some(), "{err:#}");
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Unread(_)
     ));
     let err = store
@@ -96,7 +96,7 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
         mock.hook(move |request, _| is_get(request).then(|| Answer::Cut(sent.clone(), 0)));
         assert!(
             matches!(
-                check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+                check_object(&store, &key, digest).await?,
                 BlobCopy::Unread(_)
             ),
             "{answer:?}"
@@ -110,7 +110,7 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
         mock.hook(move |request, _| is_get(request).then(|| whole.clone().into()));
         assert!(
             matches!(
-                check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+                check_object(&store, &key, digest).await?,
                 BlobCopy::Unread(_)
             ),
             "{answer:?}"
@@ -122,7 +122,7 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
     mock.hook(|_, _| None);
     mock.state().objects.insert(store.name(&key), bytes(3005));
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Damaged
     ));
     let err = store
@@ -140,7 +140,7 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
 async fn a_failed_read_is_not_looked_at_again() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
@@ -149,7 +149,7 @@ async fn a_failed_read_is_not_looked_at_again() -> Result<()> {
     mock.hook(|request, _| is_get(request).then(|| Reply::error(403, "AccessDenied").into()));
     let before = mock.state().log.len();
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Unread(_)
     ));
     let log = mock.state().log.split_off(before);
@@ -158,7 +158,7 @@ async fn a_failed_read_is_not_looked_at_again() -> Result<()> {
     // A 404 of what a look finds: unread, not gone.
     mock.hook(|request, _| is_get(request).then(|| Reply::error(404, "NoSuchKey").into()));
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Unread(_)
     ));
 
@@ -166,7 +166,7 @@ async fn a_failed_read_is_not_looked_at_again() -> Result<()> {
     mock.hook(|_, _| None);
     mock.state().objects.clear();
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Gone
     ));
     Ok(())
@@ -178,7 +178,7 @@ async fn a_failed_read_is_not_looked_at_again() -> Result<()> {
 async fn a_header_said_twice_or_with_a_sign_is_not_taken() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
         .await?;
@@ -237,7 +237,7 @@ async fn a_header_said_twice_or_with_a_sign_is_not_taken() -> Result<()> {
 async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     for tag in ["\"\"", "W/\"\"", "\" \"", " ", "\"", "\"abc", "a\"b"] {
         mock.hook(move |request, _| {
             (request.method == "PUT").then(|| Reply::new(200).header("ETag", tag).into())
@@ -278,7 +278,7 @@ async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
     })
     .await?;
     let blob = bytes(2500);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let name = store.name(&key);
     mock.hook(move |request, _| {
         is_completion(request).then(|| {
@@ -324,7 +324,7 @@ async fn two_etags_acknowledge_nothing() -> Result<()> {
         });
         assert!(
             store
-                .create_spooled(&blob_key(&small)?, &Spooled::of(small.clone()))
+                .create_spooled(&pack_key(&small), &Spooled::of(small.clone()))
                 .await
                 .is_err(),
             "{joined}"
@@ -342,7 +342,7 @@ async fn two_etags_acknowledge_nothing() -> Result<()> {
         });
         assert!(
             store
-                .create_spooled(&blob_key(&large)?, &Spooled::of(large.clone()))
+                .create_spooled(&pack_key(&large), &Spooled::of(large.clone()))
                 .await
                 .is_err(),
             "{joined}"
@@ -365,7 +365,7 @@ async fn two_etags_acknowledge_nothing() -> Result<()> {
 async fn a_refusal_is_one_whatever_its_code() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     mock.hook(|request, _| {
         (request.method == "PUT").then(|| Reply::error(403, "PreconditionFailed").into())
@@ -384,7 +384,7 @@ async fn a_refusal_is_one_whatever_its_code() -> Result<()> {
     mock.hook(|request, _| is_get(request).then(|| Reply::error(403, "NoSuchKey").into()));
     let before = mock.state().log.len();
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Unread(_)
     ));
     let log = mock.state().log.split_off(before);
@@ -409,7 +409,7 @@ async fn a_sink_that_panics_says_nothing_of_the_copy() -> Result<()> {
     }
     let (mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
         .await?;
@@ -436,7 +436,7 @@ async fn an_error_in_a_completion_is_what_its_code_says() -> Result<()> {
     })
     .await?;
     let blob = bytes(2500);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let name = store.name(&key);
 
     for code in ["PreconditionFailed", "NoSuchUpload"] {
@@ -502,7 +502,7 @@ async fn an_upload_started_for_another_object_is_not_used() -> Result<()> {
     })
     .await?;
     let blob = bytes(2500);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     mock.hook(|request, _| {
         (request.method == "POST" && request.query.contains_key("uploads")).then(|| {
             Reply::new(200)
@@ -536,7 +536,7 @@ async fn a_part_that_fails_lets_the_others_end_before_the_abort() -> Result<()> 
     })
     .await?;
     let blob = bytes(12_000);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     // The other parts are answered late; the abort finds none under way.
     let at_abort = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&at_abort);
@@ -584,7 +584,7 @@ async fn a_part_that_fails_lets_the_others_end_before_the_abort() -> Result<()> 
 async fn a_create_that_finds_nothing_after_a_refusal_is_sent_once_more() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     mock.hook(|request, _| {
         (request.method == "PUT").then(|| Reply::error(412, "PreconditionFailed").into())
     });
@@ -594,26 +594,6 @@ async fn a_create_that_finds_nothing_after_a_refusal_is_sent_once_more() -> Resu
         .unwrap_err();
     assert_eq!(kind(&err), Some(Kind::Precondition));
     assert_eq!(count(&mock.state().log, "PUT"), 2);
-    Ok(())
-}
-
-/// Two encodings of one content are two objects, each read as itself.
-#[tokio::test]
-async fn two_encodings_of_one_content_are_two_objects() -> Result<()> {
-    let (_mock, store) = store().await?;
-    let (one, two) = (bytes(100), bytes(101));
-    let (first, second) = (blob_key(&one)?, blob_key(&two)?);
-    store
-        .create_spooled(&first, &Spooled::of(one.clone()))
-        .await?;
-    store
-        .create_spooled(&second, &Spooled::of(two.clone()))
-        .await?;
-    let listed = store.list_blobs().await?;
-    assert_eq!(listed.len(), 2);
-    assert!(listed.iter().all(|(id, _)| id.as_str() == "abcd1234"));
-    assert_eq!(store.get_whole_into(&first, 100, Vec::new()).await?, one);
-    assert_eq!(store.get_whole_into(&second, 101, Vec::new()).await?, two);
     Ok(())
 }
 
@@ -685,7 +665,7 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
 async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let name = store.name(&key);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     store
@@ -718,7 +698,7 @@ async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
         mock.state().objects.insert(name.clone(), bytes(held));
         let sent = answer.clone();
         mock.hook(move |request, _| is_get(request).then(|| Answer::Cut(sent.clone(), delivered)));
-        let copy = check_blob(&store, &BlobId::new("abcd1234")?, digest).await?;
+        let copy = check_object(&store, &key, digest).await?;
         let err = store
             .create_spooled(&key, &Spooled::of(blob.clone()))
             .await
@@ -745,8 +725,7 @@ async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
 async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
-    let key = blob_key(&blob)?;
-    let id = BlobId::new("abcd1234")?;
+    let key = pack_key(&blob);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
@@ -760,7 +739,7 @@ async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<(
     };
     mock.hook(move |request, _| is_get(request).then(|| page(3000).into()));
     assert!(matches!(
-        check_blob(&store, &id, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Unread(_)
     ));
     let err = store
@@ -790,7 +769,10 @@ async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<(
             })
         });
         assert!(
-            matches!(check_blob(&store, &id, digest).await?, BlobCopy::Unread(_)),
+            matches!(
+                check_object(&store, &key, digest).await?,
+                BlobCopy::Unread(_)
+            ),
             "{listed}"
         );
     }
@@ -817,7 +799,7 @@ async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<(
     }
     mock.state().objects.insert(store.name(&key), other);
     assert!(matches!(
-        check_blob(&store, &id, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Damaged
     ));
     let err = store
@@ -881,7 +863,7 @@ async fn a_small_whole_read_needs_a_description() -> Result<()> {
 async fn a_whole_read_without_a_description_says_nothing() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
@@ -895,11 +877,11 @@ async fn a_whole_read_without_a_description_says_nothing() -> Result<()> {
                 .into()
         })
     });
-    let copy = check_blob(&store, &BlobId::new("abcd1234")?, digest).await?;
+    let copy = check_object(&store, &key, digest).await?;
     assert!(matches!(copy, BlobCopy::Unread(_)));
     mock.hook(|_, _| None);
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Blob(())
     ));
     Ok(())
@@ -911,7 +893,7 @@ async fn a_whole_read_without_a_description_says_nothing() -> Result<()> {
 async fn a_cut_while_checking_another_length_is_tried_again() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     let digest = crate::utils::hash::BlobDigest::of(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
@@ -932,7 +914,7 @@ async fn a_cut_while_checking_another_length_is_tried_again() -> Result<()> {
     });
     let before = count(&mock.state().log, "GET");
     assert!(matches!(
-        check_blob(&store, &BlobId::new("abcd1234")?, digest).await?,
+        check_object(&store, &key, digest).await?,
         BlobCopy::Blob(..)
     ));
     assert_eq!(count(&mock.state().log, "GET") - before, 2);
@@ -946,7 +928,7 @@ async fn a_cut_while_checking_another_length_is_tried_again() -> Result<()> {
 async fn a_look_takes_no_range_and_no_encoding() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
         .await?;
@@ -1087,7 +1069,7 @@ async fn the_sweep_takes_each_upload_once() -> Result<()> {
 async fn a_conflict_of_another_kind_is_not_tried_again() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     mock.hook(|request, _| (request.method == "PUT").then(|| Reply::error(409, "SlowDown").into()));
     let err = store
         .create_spooled(&key, &Spooled::of(blob))
@@ -1124,7 +1106,7 @@ impl Write for Held {
 async fn a_dropped_read_keeps_its_guard_while_its_sink_writes() -> Result<()> {
     let (_mock, store) = store().await?;
     let blob = bytes(100);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
         .await?;

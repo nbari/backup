@@ -15,7 +15,7 @@ Implemented:
 
 - create named backup definitions
 - generate a BIP-39 recovery mnemonic and derive the backup's keys from it
-  (the catalog stores only the public key; the mnemonic recovers everything)
+  (the catalog stores the recipient public key and wrapped pack keys)
 - track configured files and directories
 - scan the filesystem
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
@@ -100,7 +100,7 @@ ordered list of chunks. It deduplicates chunks across files and versions and
 compresses and encrypts new chunks into packs. A pack can hold chunks from
 several files. With no destination set, a run records metadata only.
 
-A file is read only when it may have changed. The catalog keeps, for each file
+The scan reads a file when it may have changed. The catalog keeps, for each file
 of the latest version, its size, modification and change times, inode and
 device as the last run saw them; a file that has them all as they were is taken
 with the content on record, and is not read. A file seen less than three
@@ -189,7 +189,8 @@ version to each destination that lacks them:
   run with everything that is backed up now, copied from a destination that
   already holds it (the same bytes, so one key opens every copy).
 - Content that was recorded while the backup had no destination is stored once
-  it has one.
+  it has one. Backfill can read an unchanged file when existing packs cannot
+  supply its chunks.
 - A destination that cannot be written to (a disk that is full, a mount that is
   gone) does not stop the run. The other destinations are supplied, the version
   is recorded, and the run then **exits with status 1** and names the destination
@@ -220,12 +221,12 @@ version to each destination that lacks them:
 
 A version can be restored from a destination once that destination holds all
 its chunks. It can be recovered from that destination alone, without this
-host's catalog, once a catalog that has the version is published there too (the
-version is then sealed there). `run` prints this for each destination, and
+host's catalog, once the destination has credit for a published catalog with the version and
+the pack maps and keys needed to restore it. The version is then sealed there. `run` prints this for each destination, and
 `view` and `restore` show it for the version they are asked about:
 
 ```text
-Stored 2 object(s).
+Stored 2 pack(s).
   /mnt/disk-a: 2 pack(s) stored, version 3 can be recovered from here alone
   /mnt/disk-b: 0 pack(s) stored, version 3 can be recovered from here alone
 ```
@@ -254,7 +255,8 @@ what earlier versions still need.
 
 Removing a destination (`backup edit mybackup --rm-to <path>`) forgets what it
 holds. If you add it again, `verify --repair` can count known packs that are
-still there after checking their bytes against the catalog.
+still there after checking their bytes against the catalog. A run can also
+take up a known pack it finds in place when it needs the chunks the pack holds.
 
 A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
@@ -518,8 +520,9 @@ status 1.
 
 A pack that cannot be read keeps its copy record until the loss can be
 confirmed. A repair leaves other objects at pack names in place and reports
-conflicts. A version can lose its seal when a destination loses a pack it
-needs. Repair updates holdings and publishes the catalog for the
+conflicts. It can supply the affected chunks in a different pack when
+source bytes are available. A version can lose its seal when a destination
+loses a pack it needs. Repair updates holdings and publishes the catalog for the
 destinations where it could complete the work.
 
 Show configured backups:
@@ -731,7 +734,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens its own format (31)
+The catalog carries a format number. This version opens catalog format 32
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random
@@ -739,9 +742,8 @@ naming key and wrote its objects at the top of a destination, 0.4.0 and 0.4.1
 wrote formats 12 and 13).
 There are no migrations yet: remove `~/.backup/<name>.db` and
 `~/.backup/<name>.wkey` and create the backup again with `backup new`. The
-whole-file blobs from earlier formats are ignored by the pack layout. They can
-be removed once the backup is made again. An earlier release cannot open a
-catalog made by this version.
+whole-file objects from earlier formats stay in storage until removed. An
+earlier release cannot open a catalog made by this version.
 
 Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:
@@ -896,9 +898,9 @@ content-decryption (private) key.
 
 - **Recovery root:** a 12-word BIP-39 mnemonic. Three independent keys are
   derived from it with HKDF-SHA256, each under a label of its own: the X25519
-  content keypair, the naming key and the catalog key. Only the public key is
-  stored in the catalog; the private key is derived transiently from the
-  mnemonic and never persisted.
+  recipient keypair, the naming key and the catalog key. The catalog stores
+  the recipient's public key and the wrapped pack keys. The private key is
+  derived transiently from the mnemonic.
 - **Naming key:** keys the BLAKE3 content identifiers, so the ids stored in the
   catalog are opaque to anyone without it (no known-file confirmation, no
   cross-backup correlation).
@@ -930,7 +932,7 @@ The goal is to support:
 
 - encryption with a key of its own for each pack
 - content-addressable encrypted packs
-- deduplication by keyed content identifier
+- deduplication by keyed chunk identifier
 - complete version history
 - deleted-file tracking
 - point-in-time restore

@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     storage::{
-        AlreadyThere, BlobId, BlobStore, Namespace, NotItsEncoding, Numbered, ObjectKey,
-        OtherLength, contract, spool::Scratch, spool::Spooled,
+        AlreadyThere, BlobStore, Namespace, NotItsEncoding, Numbered, ObjectKey, OtherLength,
+        PackHash, contract, spool::Scratch, spool::Spooled,
     },
     utils::hash::BlobDigest,
 };
@@ -49,11 +49,9 @@ pub(super) fn bytes(len: usize) -> Vec<u8> {
     (0..=250_u8).cycle().take(len).collect()
 }
 
-pub(super) fn blob_key(bytes: &[u8]) -> Result<ObjectKey> {
-    Ok(ObjectKey::Blob(
-        BlobId::new("abcd1234")?,
-        BlobDigest::of(bytes),
-    ))
+pub(super) fn pack_key(bytes: &[u8]) -> ObjectKey {
+    let digest = BlobDigest::of(bytes);
+    ObjectKey::Pack(PackHash::from_bytes(digest.hash), digest.len)
 }
 
 /// The kind of a store's error, also inside an [`Undecided`] read (its
@@ -165,7 +163,7 @@ async fn only_the_documented_success_counts() -> Result<()> {
     ));
     let blob = bytes(10);
     let err = store
-        .create_spooled(&blob_key(&blob)?, &Spooled::of(blob.clone()))
+        .create_spooled(&pack_key(&blob), &Spooled::of(blob.clone()))
         .await
         .unwrap_err();
     assert!(
@@ -238,7 +236,7 @@ async fn a_transient_failure_is_tried_again() -> Result<()> {
 async fn a_read_that_is_cut_goes_on_only_for_a_blob() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3 << 20);
-    let key = blob_key(&blob)?;
+    let key = pack_key(&blob);
     store
         .create_spooled(&key, &Spooled::of(blob.clone()))
         .await?;
@@ -324,7 +322,7 @@ async fn a_long_blob_goes_up_in_parts() -> Result<()> {
         let mut spool = scratch.spool();
         spool.write_all(&bytes)?;
         let blob = spool.finish();
-        let key = ObjectKey::Blob(BlobId::new("abcd1234")?, blob.digest());
+        let key = ObjectKey::Pack(PackHash::from_bytes(blob.digest().hash), blob.digest().len);
         store.create_spooled(&key, &blob).await?;
         assert_eq!(mock.state().objects.get(&store.name(&key)), Some(&bytes));
         assert!(mock.state().uploads.is_empty());
@@ -352,7 +350,7 @@ async fn a_completion_whose_answer_is_lost_is_compared() -> Result<()> {
     })
     .await?;
     let bytes = bytes(2500);
-    let key = blob_key(&bytes)?;
+    let key = pack_key(&bytes);
     let mut once = true;
     mock.hook(move |request, state| {
         let completing = request.method == "POST" && request.query.contains_key("uploadId");
@@ -386,7 +384,7 @@ async fn a_completion_that_is_refused_starts_again() -> Result<()> {
     })
     .await?;
     let bytes = bytes(2500);
-    let key = blob_key(&bytes)?;
+    let key = pack_key(&bytes);
     let mut refusals = vec![
         Reply::error(409, "ConditionalRequestConflict"),
         Reply::error(412, "PreconditionFailed"),
@@ -428,7 +426,7 @@ async fn a_completion_that_is_refused_starts_again() -> Result<()> {
 #[tokio::test]
 async fn a_blob_that_is_not_its_encoding_is_not_sent() -> Result<()> {
     let (mock, store) = store().await?;
-    let key = blob_key(b"one")?;
+    let key = pack_key(b"one");
     let err = store
         .create_spooled(&key, &Spooled::of(b"two".to_vec()))
         .await
@@ -443,7 +441,7 @@ async fn a_blob_that_is_not_its_encoding_is_not_sent() -> Result<()> {
 async fn the_sweep_aborts_only_the_uploads_of_the_backup() -> Result<()> {
     let (mock, store) = store().await?;
     let bytes = bytes(10);
-    let ours = store.name(&blob_key(&bytes)?);
+    let ours = store.name(&pack_key(&bytes));
     let (hash, len) = contract::pack(&bytes);
     let pack = store.name(&ObjectKey::Pack(hash, len));
     {
@@ -564,7 +562,7 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
     let mut spool = scratch.spool();
     spool.write_all(&bytes)?;
     let blob = spool.finish();
-    let key = ObjectKey::Blob(BlobId::new("abcd1234")?, blob.digest());
+    let key = ObjectKey::Pack(PackHash::from_bytes(blob.digest().hash), blob.digest().len);
     store.create_spooled(&key, &blob).await?;
     store.create_spooled(&key, &blob).await?;
     let read = store
@@ -577,7 +575,7 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
     let other = spool.finish();
     let err = store
         .create_spooled(
-            &ObjectKey::Blob(BlobId::new("abcd1234")?, blob.digest()),
+            &ObjectKey::Pack(PackHash::from_bytes(blob.digest().hash), blob.digest().len),
             &other,
         )
         .await

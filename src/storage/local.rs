@@ -1,35 +1,22 @@
 //! Local filesystem store.
 //!
-//! The objects of a backup under a root directory, which is the backup's
-//! namespace in the destination's directory (`<destination>/<namespace>`). A
-//! blob is named by its (keyed) content id and laid out in a sharded tree
-//! (`ab/cd/<id>`) to keep directories small. A pack is named by its hash
-//! (`packs/<ab>/<hash>`). The sealed catalog of a publication is
-//! `catalog/<generation>`, its head `heads/<generation>`, and
-//! the marker of the destination `destination`. The destination's directory is
-//! not made by the store: one that is not there is a disk that is not mounted,
-//! nothing is written in its place, and a look for an object there is an
-//! error, not an answer that it is absent. A write opens the destination's
-//! directory once and makes what is below it relative to that handle. `create_spooled` never replaces an
-//! object; its temporary files are in `.tmp`, out of the way of the numbered
-//! objects. `put` writes are atomic (temp file +
-//! rename), on disk when `put` returns (the file, its name and the directories
-//! that lead to it from the root are synced) and **replace** an object that is
-//! there: the caller (the engine)
-//! holds the bytes that match the key it is recording, so an earlier orphan blob
-//! (e.g. from an interrupted run) must be replaced, not kept. Dedup happens a
-//! layer up (the engine skips content already recorded in the catalog), so `put`
-//! is only called for content that must be (re)written. An object is a regular
-//! file: whatever else is at an object's path is neither counted nor read. This
-//! is the §6.5 filesystem backend; because it only needs a
-//! path, it also covers NFS, external drives, and FUSE mounts.
+//! Each backup has a namespace under the destination. Packs live under
+//! `packs/<shard>/<hash>`, sealed catalogs under `catalog/<generation>`,
+//! heads under `heads/<generation>`, and the marker at `destination`.
+//! Enrollment makes the destination directory and the namespace. Operations
+//! open the destination relative to its directory handle and report a missing
+//! namespace as a store error.
 //!
+//! `create_spooled` creates or confirms an object. It writes through an
+//! exclusive temporary file under `.tmp` and syncs the file and the directories
+//! that give the object its name. `put` replaces eligible objects atomically.
+
 //! Each object key gives a path under the root. The store opens each
 //! component below the root without following links.
 
 use super::{
-    AlreadyThere, BlobId, BlobStore, Generation, Namespace, Numbered, ObjectKey, ObjectMeta,
-    OtherLength, PackHash, SinkFailed, spool::Spooled,
+    AlreadyThere, BlobStore, Generation, Namespace, Numbered, ObjectKey, ObjectMeta, OtherLength,
+    PackHash, SinkFailed, spool::Spooled,
 };
 use crate::utils::format::escaped_path;
 use anyhow::{Result, anyhow, bail};
@@ -213,14 +200,12 @@ impl LocalStore {
 
     /// Where the object of `key` is: its directory, and its name there.
     ///
-    /// A blob is at `<root>/<id[0..2]>/<id[2..4]>/<id>`. Its id is hex, so
-    /// none of the three names leads anywhere else.
+    /// A pack lives under its shard in `packs/`.
     fn place(&self, key: &ObjectKey) -> (PathBuf, String) {
         match key {
-            ObjectKey::Blob(id, _) => (blob_directory(&self.root, id), id.to_string()),
             ObjectKey::Pack(hash, _) => {
                 let name = hash.to_hex();
-                (self.root.join(PACK_DIR).join(shards(&name).0), name)
+                (self.root.join(PACK_DIR).join(shard(&name)), name)
             }
             ObjectKey::Catalog(generation) => (self.root.join(CATALOG_DIR), generation.to_string()),
             ObjectKey::Head(generation) => (self.root.join(HEADS_DIR), generation.to_string()),
@@ -237,16 +222,9 @@ impl LocalStore {
     /// its name there.
     fn components(key: &ObjectKey) -> (Vec<String>, String) {
         match key {
-            ObjectKey::Blob(id, _) => {
-                let (first, second) = shards(id.as_str());
-                (vec![first.to_string(), second.to_string()], id.to_string())
-            }
             ObjectKey::Pack(hash, _) => {
                 let name = hash.to_hex();
-                (
-                    vec![PACK_DIR.to_string(), shards(&name).0.to_string()],
-                    name,
-                )
+                (vec![PACK_DIR.to_string(), shard(&name).to_string()], name)
             }
             ObjectKey::Catalog(generation) => {
                 (vec![CATALOG_DIR.to_string()], generation.to_string())
@@ -492,7 +470,7 @@ impl LocalStore {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Durability {
     /// A filesystem that has no sync for a directory is taken at its word:
-    /// what it keeps of a name is its own business (blobs, which a repair
+    /// what it keeps of a name is its own business (packs, which a repair
     /// can find missing and write again).
     Lenient,
     /// It is not: an object that is created counts only once its name is on
@@ -589,7 +567,7 @@ impl BlobStore for LocalStore {
         .await?
     }
 
-    /// A blob or pack is synced like one that [`BlobStore::put_spooled`] writes
+    /// A pack is synced like one that [`BlobStore::put_spooled`] writes
     /// ([`Durability::Lenient`]); the other objects count only once their
     /// names are on disk ([`Durability::Strict`]).
     ///
@@ -607,7 +585,7 @@ impl BlobStore for LocalStore {
         let (directory, _) = self.place(key);
         let (store, blob, key, hold) =
             (self.unheld(), blob.clone(), key.clone(), self.hold.clone());
-        let durability = if matches!(key, ObjectKey::Blob(..) | ObjectKey::Pack(..)) {
+        let durability = if matches!(key, ObjectKey::Pack(..)) {
             Durability::Lenient
         } else {
             Durability::Strict
@@ -767,17 +745,6 @@ impl BlobStore for LocalStore {
                 Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
                 Err(err) => Err(anyhow!("cannot look at {}: {err}", path.display())),
             }
-        })
-        .await?
-    }
-
-    async fn list_blobs(&self) -> Result<Vec<(BlobId, ObjectMeta)>> {
-        let store = self.unheld();
-        tokio::task::spawn_blocking(move || {
-            let Some(root) = store.open_root_to_read()? else {
-                return Ok(Vec::new());
-            };
-            blobs_under(&root, &store.root)
         })
         .await?
     }
@@ -1219,66 +1186,9 @@ fn entries_at(directory: &OwnedFd, path: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(names)
 }
 
-/// The directory of the blob `id` under `root`.
-fn blob_directory(root: &Path, id: &BlobId) -> PathBuf {
-    let (first, second) = shards(id.as_str());
-    root.join(first).join(second)
-}
-
-/// The names of the two directories a blob id is sharded by: its first two
-/// characters, and the two after them.
-fn shards(id: &str) -> (&str, &str) {
-    let (first, rest) = id.split_at_checked(2).unwrap_or((id, ""));
-    let (second, _) = rest.split_at_checked(2).unwrap_or((rest, ""));
-    (first, second)
-}
-
-/// The blobs under `root`: every id that an entry of its shard names and that
-/// `head` finds. What else is in the tree (a temp file, a file in the shard of
-/// another id, a directory) is not a blob, as it is none for `head`.
-///
-/// A name counts in whatever case it is spelled, but nothing is looked at
-/// under that spelling: a shard is read, and a blob is looked for, at the path
-/// that its id gives, as `head` goes. Where the filesystem finds a name in any
-/// case, a blob that is spelled otherwise is so listed like any other, once;
-/// elsewhere such an entry leads nowhere, and what is under it does not matter.
-///
-/// A directory on the way to a blob that cannot be read is an error, not an
-/// empty one.
-fn blobs_under(root: &OwnedFd, root_path: &Path) -> Result<Vec<(BlobId, ObjectMeta)>> {
-    let mut blobs = Vec::new();
-    for first in shard_names(root, root_path)? {
-        let first_path = root_path.join(&first);
-        let Some(first_directory) = directory_in(root, &first, &first_path)? else {
-            continue;
-        };
-        for second in shard_names(&first_directory, &first_path)? {
-            let path = first_path.join(&second);
-            let Some(directory) = directory_in(&first_directory, &second, &path)? else {
-                continue;
-            };
-            let ids: BTreeSet<BlobId> = names(&directory, &path)?
-                .into_iter()
-                .filter_map(|name| BlobId::new(name.to_ascii_lowercase()).ok())
-                .filter(|id| shards(id.as_str()) == (first.as_str(), second.as_str()))
-                .collect();
-            for id in ids {
-                let object = path.join(id.as_str());
-                match rustix::fs::statat(&directory, id.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
-                        let size = u64::try_from(stat.st_size)?;
-                        blobs.push((id, ObjectMeta { size }));
-                    }
-                    Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => {}
-                    Err(err) => {
-                        return Err(anyhow!("cannot look at {}: {err}", object.display()));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(blobs)
+/// A pack's shard is the first two hex digits of its hash.
+fn shard(name: &str) -> &str {
+    name.get(..2).unwrap_or(name)
 }
 
 /// List the packs in their shards, using the same names and file types as
@@ -1336,17 +1246,17 @@ fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<Owne
 
 /// The shard directories that the entries of the directory held open as
 /// `directory` name, each once and in lowercase, as an id has them: two
-/// characters of a blob id.
+/// hex digits from a pack hash.
 fn shard_names(directory: &OwnedFd, path: &Path) -> Result<BTreeSet<String>> {
     Ok(names(directory, path)?
         .into_iter()
         .map(|name| name.to_ascii_lowercase())
-        .filter(|name| name.len() == 2 && BlobId::new(format!("{name}{name}")).is_ok())
+        .filter(|name| name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .collect())
 }
 
 /// The names of the entries of the directory held open as `directory`. A
-/// name that is not text is left out: it is not that of a shard or of a blob.
+/// name that is not text is left out: it is not that of a shard or a pack.
 fn names(directory: &OwnedFd, path: &Path) -> Result<Vec<String>> {
     Ok(entries_at(directory, path)?
         .into_iter()
@@ -1718,7 +1628,6 @@ fn cannot_be_asked_of_a_directory(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::hash::BlobDigest;
     use crate::{
         engine::testing::{Stepper, stepping_runtime},
         storage::contract::{self, generation},
@@ -1729,25 +1638,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = LocalStore::new(dir.path());
         Ok((dir, store))
-    }
-
-    /// The key of the blob of `id`, which a disk names by its id alone: the
-    /// digest in the key is not looked at by these tests, which put any bytes
-    /// there.
-    fn blob(id: &str) -> Result<ObjectKey> {
-        Ok(ObjectKey::Blob(BlobId::new(id)?, BlobDigest::of(b"")))
-    }
-
-    /// The ids and sizes of a listing, in order.
-    async fn listed(store: &LocalStore) -> Result<Vec<(String, u64)>> {
-        let mut blobs: Vec<(String, u64)> = store
-            .list_blobs()
-            .await?
-            .into_iter()
-            .map(|(id, meta)| (id.to_string(), meta.size))
-            .collect();
-        blobs.sort();
-        Ok(blobs)
     }
 
     /// The directories whose names this store has put on disk, in order, and
@@ -1776,22 +1666,27 @@ mod tests {
         let root = dir.path().join("new").join("store");
         let store = LocalStore::new(&root);
 
-        store.put(&blob("abcd0001")?, b"one").await?;
-        let first = vec![root.clone(), root.join("ab"), root.join("ab").join("cd")];
+        store
+            .put(&ObjectKey::Catalog(generation(1)?), b"one")
+            .await?;
+        let first = vec![root.clone(), root.join("catalog")];
         assert_eq!(named(&store), (first.clone(), 0));
 
         // Another object in the same place, one at the root, and one written
         // through a copy of the store: nothing new to name.
-        store.put(&blob("abcd0002")?, b"two").await?;
+        store
+            .put(&ObjectKey::Catalog(generation(2)?), b"two")
+            .await?;
         store.put(&ObjectKey::Marker, b"marker").await?;
-        store.clone().put(&blob("abcd0003")?, b"three").await?;
+        store
+            .clone()
+            .put(&ObjectKey::Catalog(generation(3)?), b"three")
+            .await?;
         assert_eq!(named(&store), (first.clone(), 0));
 
-        store
-            .put(&ObjectKey::Catalog(generation(1)?), b"catalog")
-            .await?;
+        store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
         let mut second = first;
-        second.push(root.join("catalog"));
+        second.push(root.join("heads"));
         assert_eq!(named(&store), (second, 0));
         Ok(())
     }
@@ -1802,12 +1697,12 @@ mod tests {
     #[tokio::test]
     async fn an_object_whose_directory_cannot_be_opened_is_not_stored() -> Result<()> {
         let (dir, store) = store()?;
-        let shard = dir.path().join("ab").join("cd");
+        let shard = dir.path().join("catalog");
         std::fs::create_dir_all(&shard)?;
         // Entries can be made in it, and it cannot be opened.
         set_mode(&shard, 0o300)?;
 
-        let stored = store.put(&blob("abcd0001")?, b"one").await;
+        let stored = store.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
         set_mode(&shard, 0o700)?;
 
         let Err(err) = stored else {
@@ -1836,29 +1731,30 @@ mod tests {
 
         let root = dir.path().join("new").join("store");
         let store = LocalStore::new(&root);
-        let shard = root.join("ab").join("cd");
-        store.put_spooled(&blob("abcd0001")?, &spooled).await?;
-        assert_eq!(std::fs::read(shard.join("abcd0001"))?, bytes);
-        assert_eq!(
-            named(&store),
-            (vec![root.clone(), root.join("ab"), shard.clone()], 0)
-        );
+        let shard = root.join("catalog");
+        store
+            .put_spooled(&ObjectKey::Catalog(generation(1)?), &spooled)
+            .await?;
+        assert_eq!(std::fs::read(shard.join("1"))?, bytes);
+        assert_eq!(named(&store), (vec![root.clone(), shard.clone()], 0));
 
         // Entries can be made in it, and it cannot be opened.
         set_mode(&shard, 0o300)?;
-        let stored = store.put_spooled(&blob("abcd0002")?, &spooled).await;
+        let stored = store
+            .put_spooled(&ObjectKey::Catalog(generation(2)?), &spooled)
+            .await;
         set_mode(&shard, 0o700)?;
         let Err(err) = stored else {
             return Err(anyhow!("stored in a directory that cannot be opened"));
         };
         assert!(format!("{err:#}").contains("cannot open"), "{err:#}");
-        assert!(!shard.join("abcd0002").exists());
+        assert!(!shard.join("2").exists());
 
         // What cannot be put in place leaves no temporary file.
-        std::fs::create_dir_all(shard.join("abcd0004").join("taken"))?;
+        std::fs::create_dir_all(shard.join("4").join("taken"))?;
         assert!(
             store
-                .put_spooled(&blob("abcd0004")?, &spooled)
+                .put_spooled(&ObjectKey::Catalog(generation(4)?), &spooled)
                 .await
                 .is_err()
         );
@@ -1866,19 +1762,21 @@ mod tests {
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
         left.sort();
-        assert_eq!(left, ["abcd0001", "abcd0004"]);
-        std::fs::remove_dir_all(shard.join("abcd0004"))?;
+        assert_eq!(left, ["1", "4"]);
+        std::fs::remove_dir_all(shard.join("4"))?;
 
         // Nothing can be made in it (unless everything can, by this user).
         set_mode(&shard, 0o500)?;
-        let stored = store.put_spooled(&blob("abcd0003")?, &spooled).await;
+        let stored = store
+            .put_spooled(&ObjectKey::Catalog(generation(3)?), &spooled)
+            .await;
         set_mode(&shard, 0o700)?;
         if stored.is_err() {
             let mut left: Vec<_> = std::fs::read_dir(&shard)?
                 .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                 .collect();
             left.sort();
-            assert_eq!(left, ["abcd0001"]);
+            assert_eq!(left, ["1"]);
         }
 
         Ok(())
@@ -1965,7 +1863,7 @@ mod tests {
 
         let mut stored = Vec::new();
         for _ in 0..2 {
-            stored.push(store.put(&blob("abcd0001")?, b"one").await);
+            stored.push(store.put(&ObjectKey::Catalog(generation(1)?), b"one").await);
             stored.push(
                 store
                     .clone()
@@ -1990,10 +1888,10 @@ mod tests {
 
         // What is above the root and was there is not this store's to name.
         set_mode(dir.path(), 0o300)?;
-        let again = store.put(&blob("abcd0001")?, b"one").await;
+        let again = store.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
         set_mode(dir.path(), 0o700)?;
         again?;
-        let synced = vec![root.clone(), root.join("ab"), root.join("ab").join("cd")];
+        let synced = vec![root.clone(), root.join("catalog")];
         assert_eq!(named(&store), (synced, 0));
         Ok(())
     }
@@ -2008,7 +1906,7 @@ mod tests {
         std::fs::create_dir(&above)?;
         set_mode(&above, 0o300)?;
         let new = LocalStore::new(above.join("store"));
-        let stored = new.put(&blob("abcd0001")?, b"one").await;
+        let stored = new.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
         set_mode(&above, 0o700)?;
         assert!(stored.is_err());
         assert_eq!(named(&new), (Vec::new(), 0));
@@ -2016,7 +1914,7 @@ mod tests {
         // A shard directory into the root.
         let (dir, store) = store()?;
         set_mode(dir.path(), 0o300)?;
-        let stored = store.put(&blob("abcd0001")?, b"one").await;
+        let stored = store.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
         set_mode(dir.path(), 0o700)?;
         assert!(stored.is_err());
         assert_eq!(named(&store), (vec![dir.path().to_path_buf()], 0));
@@ -2068,7 +1966,7 @@ mod tests {
             .create_spooled(&key, &Spooled::of(b"good".to_vec()))
             .await?;
         let name = hash.to_hex();
-        let shard = shards(&name).0;
+        let shard = shard(&name);
         let packs = dir.path().join("packs");
         let path = packs.join(shard).join(&name);
         assert_eq!(std::fs::read(&path)?, b"good");
@@ -2138,7 +2036,7 @@ mod tests {
     #[tokio::test]
     async fn put_overwrites_existing_object() -> Result<()> {
         let (_dir, store) = store()?;
-        let key = blob("abcd1234deadbeef")?;
+        let key = ObjectKey::Catalog(generation(1)?);
 
         // An orphan/old blob under this key must be replaced, not kept — the
         // caller holds the bytes that match the key it records.
@@ -2156,7 +2054,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let guard: Arc<dyn Any + Send + Sync> = Arc::new(());
         let store = LocalStore::new(dir.path()).holding(guard.clone());
-        let key = blob("abcd1234deadbeef")?;
+        let key = ObjectKey::Catalog(generation(1)?);
 
         store.put(&key, b"hello world").await?;
         assert_eq!(store.get(&key, None).await?, b"hello world");
@@ -2187,20 +2085,28 @@ mod tests {
         let elsewhere = other.join(namespace.as_str());
         let store = LocalStore::at(&dest, &namespace).pinned()?;
 
-        // A shard that is a link to the other disk.
-        let key = blob("abcd0001")?;
-        std::fs::create_dir_all(elsewhere.join("ab").join("cd"))?;
-        std::fs::write(elsewhere.join("ab").join("cd").join("abcd0001"), b"theirs")?;
-        symlink(elsewhere.join("ab"), root.join("ab"))?;
+        // A pack shard is a link to the other disk.
+        let sealed = Spooled::of(b"theirs".to_vec());
+        let key = contract::pack_key(b"theirs");
+        let object = store.object_path(&key);
+        let relative = object.strip_prefix(&root)?;
+        let target = elsewhere.join(relative);
+        let shard = object
+            .parent()
+            .ok_or_else(|| anyhow!("pack has no shard"))?;
+        let target_shard = target
+            .parent()
+            .ok_or_else(|| anyhow!("pack has no shard"))?;
+        std::fs::create_dir(root.join("packs"))?;
+        std::fs::create_dir_all(target_shard)?;
+        std::fs::write(&target, b"theirs")?;
+        symlink(target_shard, shard)?;
         assert_eq!(store.head(&key).await?, None);
         assert!(store.get(&key, None).await.is_err());
-        assert_eq!(store.list_blobs().await?, Vec::new());
-        assert!(store.put(&key, b"ours").await.is_err());
-        assert_eq!(
-            std::fs::read(elsewhere.join("ab").join("cd").join("abcd0001"))?,
-            b"theirs"
-        );
-        std::fs::remove_file(root.join("ab"))?;
+        assert_eq!(store.list_packs().await?, Vec::new());
+        assert!(store.create_spooled(&key, &sealed).await.is_err());
+        assert_eq!(std::fs::read(&target)?, b"theirs");
+        std::fs::remove_file(shard)?;
 
         // An object that is a link: not one, and not taken for the bytes.
         std::fs::write(elsewhere.join("destination"), b"marker")?;
@@ -2247,9 +2153,10 @@ mod tests {
         let missing = dir.path().join("not-mounted");
         let store = LocalStore::at(&missing, &namespace);
 
-        let key = blob("abcd0001")?;
+        let key = contract::pack_key(b"pack");
+        let pack = Spooled::of(b"pack".to_vec());
         for result in [
-            store.put(&key, b"blob").await,
+            store.create_spooled(&key, &pack).await,
             store
                 .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
                 .await,
@@ -2268,7 +2175,7 @@ mod tests {
         let looked = [
             store.head(&key).await.map(|_| ()),
             store.highest(Numbered::Heads).await.map(|_| ()),
-            store.list_blobs().await.map(|_| ()),
+            store.list_packs().await.map(|_| ()),
             store.get(&key, None).await.map(|_| ()),
             store.delete(&key).await,
         ];
@@ -2284,14 +2191,14 @@ mod tests {
 
         // A file in the destination's place is not one either.
         std::fs::write(&missing, b"in the way")?;
-        assert!(store.put(&key, b"blob").await.is_err());
+        assert!(store.create_spooled(&key, &pack).await.is_err());
         std::fs::remove_file(&missing)?;
 
         // A mount point that is left is an empty directory: the backup's own
         // is not in it, and nothing is made or told there either.
         std::fs::create_dir(&missing)?;
         let err = store
-            .put(&key, b"blob")
+            .create_spooled(&key, &pack)
             .await
             .err()
             .ok_or_else(|| anyhow!("written to a mount point"))?;
@@ -2304,15 +2211,9 @@ mod tests {
 
         // Once the disk is there, with the backup's directory, objects are.
         std::fs::create_dir(missing.join(namespace.as_str()))?;
-        store.put(&key, b"blob").await?;
-        assert!(
-            missing
-                .join(namespace.as_str())
-                .join("ab")
-                .join("cd")
-                .join("abcd0001")
-                .is_file()
-        );
+        store.create_spooled(&key, &pack).await?;
+        assert!(store.head(&key).await?.is_some());
+        assert_eq!(store.list_packs().await?.len(), 1);
         Ok(())
     }
 
@@ -2413,9 +2314,15 @@ mod tests {
     #[tokio::test]
     async fn each_object_has_its_place() -> Result<()> {
         let (dir, store) = store()?;
-        let id = "abcd1234deadbeef";
+        let (hash, len) = contract::pack(b"x");
+        let pack = ObjectKey::Pack(hash, len);
+        let name = hash.to_hex();
+        let shard = name.get(..2).ok_or_else(|| anyhow!("pack has no shard"))?;
+        let shard = dir.path().join("packs").join(shard);
 
-        store.put(&blob(id)?, b"x").await?;
+        store
+            .create_spooled(&pack, &Spooled::of(b"x".to_vec()))
+            .await?;
         store
             .put(&ObjectKey::Catalog(generation(7)?), b"catalog")
             .await?;
@@ -2424,7 +2331,7 @@ mod tests {
         store.put(&ObjectKey::Marker, b"marker").await?;
 
         for expected in [
-            dir.path().join("ab").join("cd").join(id),
+            shard.join(name),
             dir.path().join("catalog").join("7"),
             dir.path().join("heads").join("1"),
             dir.path().join("destination"),
@@ -2434,104 +2341,20 @@ mod tests {
         // Nothing is left of the temp files they were written to.
         for directory in [
             dir.path().to_path_buf(),
-            dir.path().join("ab").join("cd"),
+            shard,
             dir.path().join("catalog"),
             dir.path().join("heads"),
         ] {
             for entry in std::fs::read_dir(directory)? {
-                let name = entry?.file_name();
-                assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+                let entry = entry?;
+                assert!(
+                    !is_temporary_name(entry.file_name().as_encoded_bytes()),
+                    "{entry:?}"
+                );
             }
         }
 
-        Ok(())
-    }
-
-    /// Only what `head` finds is a blob: the listing has those, each once, and
-    /// leaves out everything else that is in the tree.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_listing_has_the_blobs_and_nothing_else() -> Result<()> {
-        let (dir, store) = store()?;
-        let shard = dir.path().join("ab").join("cd");
-        store.put(&blob("abcd0001")?, b"one").await?;
-        store.put(&blob("abcd0002")?, b"second").await?;
-        store.put(&blob("0123456789")?, b"").await?;
-        store
-            .put(&ObjectKey::Catalog(generation(3)?), b"catalog")
-            .await?;
-        store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
-
-        // A temp file that a stopped write left behind.
-        std::fs::write(shard.join(".abcd0003.1.1.tmp"), b"part")?;
-        // A blob in the shard of another id, and a name that is not an id.
-        std::fs::write(shard.join("ef010004"), b"misplaced")?;
-        std::fs::write(shard.join("notes.txt"), b"notes")?;
-        // What is not a regular file.
-        std::fs::create_dir(shard.join("abcd0006"))?;
-        std::os::unix::fs::symlink("/dev/null", shard.join("abcd0007"))?;
-        std::os::unix::fs::symlink(shard.join("nowhere"), shard.join("abcd0008"))?;
-        // Files where shard directories are, and directories that are no shards.
-        std::fs::write(dir.path().join("ff"), b"not a directory")?;
-        std::fs::write(dir.path().join("ab").join("ee"), b"not a directory")?;
-        std::fs::create_dir_all(dir.path().join("abc").join("cd"))?;
-        std::fs::write(dir.path().join("abc").join("cd").join("abcd0009"), b"x")?;
-        // A link to a regular file is not a blob: it may lead to another disk.
-        std::fs::write(dir.path().join("elsewhere"), b"payload")?;
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join("abcd000a"))?;
-        // Names in another case. Where the filesystem takes a name in any case
-        // they are the blobs of their ids, and elsewhere they are no blobs. The
-        // third is the first blob once more, or a file of its own beside it.
-        std::fs::write(shard.join("ABCD0005"), b"upper")?;
-        std::fs::create_dir_all(dir.path().join("CD").join("EF"))?;
-        std::fs::write(
-            dir.path().join("CD").join("EF").join("CDEF000B"),
-            b"shouted",
-        )?;
-        std::fs::create_dir_all(dir.path().join("AB").join("CD"))?;
-        std::fs::write(dir.path().join("AB").join("CD").join("ABCD0001"), b"one")?;
-
-        let listing = listed(&store).await?;
-        // What `head` finds, of every id that anything in the tree could name.
-        let mut found = Vec::new();
-        for id in [
-            "0123456789",
-            "abcd0001",
-            "abcd0002",
-            "abcd0003",
-            "abcd0005",
-            "abcd0006",
-            "abcd0007",
-            "abcd0008",
-            "abcd0009",
-            "abcd000a",
-            "cdef000b",
-            "ef010004",
-        ] {
-            if let Some(meta) = store.head(&blob(id)?).await? {
-                found.push((id.to_string(), meta.size));
-            }
-        }
-        assert_eq!(listing, found);
-
-        // Whatever the filesystem makes of the case of a name.
-        for expected in [("0123456789", 0), ("abcd0001", 3), ("abcd0002", 6)] {
-            let (id, size) = expected;
-            assert!(listing.contains(&(id.to_string(), size)), "{id}");
-        }
-        for id in [
-            "abcd0003", "abcd0006", "abcd0007", "abcd0008", "abcd0009", "abcd000a", "ef010004",
-        ] {
-            assert!(listing.iter().all(|(listed, _)| listed != id), "{id}");
-        }
-        // Both of the ones in another case where the filesystem finds a name in
-        // any case (as it finds the second blob here), and neither elsewhere.
-        let any_case = shard.join("ABCD0002").is_file();
-        for id in ["abcd0005", "cdef000b"] {
-            let is_listed = listing.iter().any(|(listed, _)| listed == id);
-            assert_eq!(is_listed, any_case, "{id}");
-        }
-
+        assert_eq!(std::fs::read_dir(dir.path().join(TMP_DIR))?.count(), 0);
         Ok(())
     }
 
@@ -2544,9 +2367,9 @@ mod tests {
         for steps in 0..8 {
             stepping_runtime()?.block_on(async {
                 let (dir, store) = store()?;
-                let key = blob("abcd0001")?;
+                let key = ObjectKey::Catalog(generation(1)?);
                 store.put(&key, &[7; 4096]).await?;
-                let path = dir.path().join("ab").join("cd").join("abcd0001");
+                let path = dir.path().join("catalog").join("1");
 
                 let mut stepper = Stepper::hold().await?;
                 let read = tokio::spawn({
@@ -2629,19 +2452,21 @@ mod tests {
     #[tokio::test]
     async fn a_temporary_name_that_is_taken_is_left_alone() -> Result<()> {
         let (dir, store) = store()?;
-        let directory = dir.path().join("ab").join("cd");
+        let directory = dir.path().join("catalog");
         std::fs::create_dir_all(&directory)?;
         let next = TMP_SEQ.load(Ordering::Relaxed);
         let taken: Vec<PathBuf> = (next..next + 8)
-            .map(|seq| directory.join(format!(".abcd0001.{}.{seq}.tmp", std::process::id())))
+            .map(|seq| directory.join(format!(".1.{}.{seq}.tmp", std::process::id())))
             .collect();
         for path in &taken {
             std::fs::write(path, b"someone else's")?;
         }
 
-        store.put(&blob("abcd0001")?, b"the object").await?;
+        store
+            .put(&ObjectKey::Catalog(generation(1)?), b"the object")
+            .await?;
 
-        assert_eq!(std::fs::read(directory.join("abcd0001"))?, b"the object");
+        assert_eq!(std::fs::read(directory.join("1"))?, b"the object");
         for path in &taken {
             assert_eq!(std::fs::read(path)?, b"someone else's");
         }
@@ -2677,9 +2502,9 @@ mod tests {
             for steps in 0..8 {
                 stepping_runtime()?.block_on(async {
                     let (dir, store) = store()?;
-                    let key = blob("abcd0001")?;
+                    let key = ObjectKey::Catalog(generation(1)?);
                     store.put(&key, &[7; 4096]).await?;
-                    let path = dir.path().join("ab").join("cd").join("abcd0001");
+                    let path = dir.path().join("catalog").join("1");
 
                     let mut stepper = Stepper::hold().await?;
                     let read = tokio::spawn({
@@ -2723,7 +2548,7 @@ mod tests {
 
         if let Some(root) = std::env::var_os(STORE) {
             let store = LocalStore::new(PathBuf::from(root));
-            let key = blob("abcd0001")?;
+            let key = ObjectKey::Catalog(generation(1)?);
             let Err(err) = store.get(&key, Some(0..2 * GIB)).await else {
                 return Err(anyhow!("two GiB were read where one is allowed"));
             };
@@ -2736,11 +2561,11 @@ mod tests {
 
         // An object of four GiB that takes no room on the disk.
         let (dir, store) = store()?;
-        let key = blob("abcd0001")?;
+        let key = ObjectKey::Catalog(generation(1)?);
         store.put(&key, b"").await?;
         std::fs::OpenOptions::new()
             .write(true)
-            .open(dir.path().join("ab").join("cd").join("abcd0001"))?
+            .open(dir.path().join("catalog").join("1"))?
             .set_len(4 * GIB)?;
 
         let output = std::process::Command::new("sh")
@@ -2776,80 +2601,38 @@ mod tests {
         use std::process::Command;
 
         let (dir, store) = store()?;
-        let shard = dir.path().join("ab").join("cd");
+        let shard = dir.path().join("catalog");
         std::fs::create_dir_all(&shard)?;
 
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join("abcd0001"))?;
-        std::os::unix::fs::symlink(shard.join("nowhere"), shard.join("abcd0002"))?;
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join("1"))?;
+        std::os::unix::fs::symlink(shard.join("nowhere"), shard.join("2"))?;
         assert!(
             Command::new("mkfifo")
-                .arg(shard.join("abcd0003"))
+                .arg(shard.join("3"))
                 .status()?
                 .success()
         );
-        for id in ["abcd0001", "abcd0002", "abcd0003"] {
-            store.delete(&blob(id)?).await?;
+        for id in ["1", "2", "3"] {
+            store
+                .delete(&ObjectKey::Catalog(Generation::from_name(id)?))
+                .await?;
             assert!(shard.join(id).symlink_metadata().is_err(), "{id}");
         }
         // The link went, not the file it led to.
         assert_eq!(std::fs::read(dir.path().join("elsewhere"))?, b"payload");
 
-        let directory = shard.join("abcd0004");
+        let directory = shard.join("4");
         std::fs::create_dir(&directory)?;
         std::fs::write(directory.join("kept"), b"kept")?;
-        assert!(store.delete(&blob("abcd0004")?).await.is_err());
+        assert!(
+            store
+                .delete(&ObjectKey::Catalog(generation(4)?))
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(directory.join("kept"))?, b"kept");
-        assert_eq!(store.head(&blob("abcd0004")?).await?, None);
-
-        Ok(())
-    }
-
-    /// A directory that cannot be read is not an empty one: the listing fails,
-    /// and `head` does not say that a blob in it is absent.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_directory_that_cannot_be_read_fails_the_listing() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (dir, store) = store()?;
-        let key = blob("abcd0001")?;
-        store.put(&key, b"one").await?;
-        store.put(&blob("ef010002")?, b"two").await?;
-        let shard = dir.path().join("ab").join("cd");
-
-        // A directory that no blob can be in is not looked into: one that is
-        // no shard, and, where a name is found in one case only, a shard that
-        // is spelled as no id is.
-        let any_case = dir.path().join("AB").is_dir();
-        let mut closed = vec![dir.path().join("private")];
-        if !any_case {
-            closed.extend([dir.path().join("EE"), dir.path().join("ab").join("CD")]);
-        }
-        for directory in &closed {
-            std::fs::create_dir(directory)?;
-            std::fs::write(directory.join("abcd0001"), b"inside")?;
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o000))?;
-        }
-        let with_closed = listed(&store).await;
-        for directory in &closed {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?;
-            std::fs::remove_dir_all(directory)?;
-        }
-        assert_eq!(with_closed?.len(), 2);
-
-        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000))?;
-        // Whoever may read every directory (root) is not kept out by its mode.
-        let kept_out = std::fs::read_dir(&shard).is_err();
-        let listing = store.list_blobs().await;
-        let found = store.head(&key).await;
-        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755))?;
-
-        if kept_out {
-            assert!(listing.is_err(), "a part of the store was not listed");
-            assert!(found.is_err(), "the blob was not looked at");
-        }
-        assert_eq!(listed(&store).await?.len(), 2);
+        assert_eq!(store.head(&ObjectKey::Catalog(generation(4)?)).await?, None);
 
         Ok(())
     }
@@ -2862,26 +2645,26 @@ mod tests {
         use std::{os::unix::fs::OpenOptionsExt, process::Command, time::Duration};
 
         let (dir, store) = store()?;
-        let shard = dir.path().join("ab").join("cd");
+        let shard = dir.path().join("catalog");
         std::fs::create_dir_all(&shard)?;
 
-        let directory = "abcd0001";
+        let directory = "1";
         std::fs::create_dir(shard.join(directory))?;
-        let pipe = "abcd0002";
+        let pipe = "2";
         assert!(
             Command::new("mkfifo")
                 .arg(shard.join(pipe))
                 .status()?
                 .success()
         );
-        let device = "abcd0003";
+        let device = "3";
         std::os::unix::fs::symlink("/dev/null", shard.join(device))?;
-        let linked = "abcd0004";
+        let linked = "4";
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join(linked))?;
 
         for id in [directory, pipe, device, linked] {
-            let key = blob(id)?;
+            let key = ObjectKey::Catalog(Generation::from_name(id)?);
             assert_eq!(store.head(&key).await?, None, "{id}");
             // Refused at once: nobody ever writes to the pipe.
             for range in [None, Some(0..0)] {
@@ -2902,19 +2685,12 @@ mod tests {
 
         // Where a file is in the place of a shard directory, there is no object
         // (and none can be put there, and there is none to remove).
-        std::fs::write(dir.path().join("ef"), b"not a directory")?;
-        let below = blob("efcd0005")?;
+        std::fs::write(dir.path().join("heads"), b"not a directory")?;
+        let below = ObjectKey::Head(generation(5)?);
         assert_eq!(store.head(&below).await?, None);
         assert!(store.get(&below, None).await.is_err());
         assert!(store.put(&below, b"x").await.is_err());
         store.delete(&below).await?;
-        assert!(
-            store
-                .list_blobs()
-                .await?
-                .iter()
-                .all(|(id, _)| id.as_str() != "efcd0005")
-        );
 
         Ok(())
     }

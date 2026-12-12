@@ -44,7 +44,7 @@ pub(super) async fn check(
         report.damaged += outcome.damaged;
         report.troubles.merge(outcome.troubles);
     }
-    report.pack_copies = Some(copies);
+    report.pack_copies = copies;
     Ok(())
 }
 
@@ -89,7 +89,7 @@ pub(super) async fn repair(
     )
     .await?;
     copies.missing += supplied.lost_copies;
-    report.pack_copies = Some(copies);
+    report.pack_copies = copies;
     report.damaged += supplied.damaged_copies;
     report.repaired_by_copy = supplied.copied;
     report.from_unrecorded = supplied.taken;

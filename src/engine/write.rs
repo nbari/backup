@@ -1,34 +1,19 @@
-//! How a blob or pack is written at a destination, by `run` and by `verify --repair`
-//! alike, and how the writes that a command which was stopped left behind are
-//! reconciled.
+//! Record pack writes and reconcile interrupted attempts.
 //!
-//! A write is on record before it begins ([`SqliteCatalog::intend_write`]):
-//! whatever it leaves at the destination is then known for this catalog's
-//! own, and the key that opens it stays on record until the write is
-//! reconciled. The blob is created only where nothing is at its name, or taken
-//! where exactly its bytes are ([`store_blob`]); another object there is never
-//! written over, and is recorded as a conflict. The copy counts once it is in
-//! place ([`SqliteCatalog::record_written_copy`]), which makes a proposed
-//! encoding the one of the content with its first copy. For a pack, the
-//! proposal records its map, wraps and initial intents together before the
-//! same create-and-count sequence.
-//!
-//! A write that was intended and not recorded (the command was stopped, or
-//! the store failed after the blob may have been put in place) is reconciled
-//! before anything else is written at its destination: the blob of the intent
-//! in place is a copy, nothing there gives the write up, and another object
-//! is a conflict. One whose destination cannot be read stays as it is.
+//! A write intent preserves the pack map and its key wraps before the put.
+//! The store creates the pack or confirms matching bytes already in place.
+//! A copy counts after the catalog commits it. Reconciliation confirms a
+//! complete pack, drops an absent attempt, or records a foreign object as a
+//! conflict. An uncertain read leaves the attempt on record.
 
 use crate::{
-    db::sqlite::{IntentFound, PackIntent, Refused, SealedKey, SqliteCatalog, WriteIntent},
+    db::sqlite::{IntentFound, Refused, SqliteCatalog, WriteIntent},
     engine::lock::CatalogLock,
     storage::{
-        AlreadyThere, BlobCopy, BlobId, BlobStore, ObjectKey, PackHash, Store, check_blob_at,
-        check_pack, read_blob, read_pack,
+        AlreadyThere, BlobCopy, BlobStore, ObjectKey, PackHash, Store, check_pack, read_pack,
         spool::{Scratch, Spooled},
-        store_blob, store_pack,
+        store_pack,
     },
-    utils::hash::{BlobDigest, ContentId},
 };
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -72,43 +57,7 @@ impl Recorder {
     }
 }
 
-/// A key that a blob was sealed under now, to be proposed for its content.
-#[derive(Clone)]
-pub(crate) struct FreshKey {
-    pub(crate) wrapped: Vec<u8>,
-    pub(crate) eph: [u8; 32],
-    pub(crate) digest: BlobDigest,
-}
-
-/// Propose `key` as the new encoding of `hash` ([`SqliteCatalog::propose`]):
-/// `Ok(Err(reason))` when the encoding on record is still needed, and the
-/// content cannot be sealed again now.
-///
-/// # Errors
-/// Returns an error if the catalog cannot be written.
-pub(crate) async fn propose(
-    recorder: &Recorder,
-    hash: &ContentId,
-    key: FreshKey,
-) -> Result<std::result::Result<(), String>> {
-    let hash = *hash;
-    refused(
-        recorder
-            .call(move |catalog| {
-                catalog.propose(
-                    &hash,
-                    &SealedKey {
-                        wrapped: &key.wrapped,
-                        eph: &key.eph,
-                        digest: key.digest,
-                    },
-                )
-            })
-            .await,
-    )
-}
-
-/// What became of the write of a blob or pack at a destination.
+/// What became of the write of a pack at a destination.
 pub(crate) enum Wrote {
     /// The object is in place there, and its copy is on record.
     Copy,
@@ -122,58 +71,6 @@ pub(crate) enum Wrote {
     Failed(anyhow::Error),
 }
 
-/// Write `blob`, the blob of the content `hash`, at the destination `dest_id` (whose store
-/// is `store`), and record the copy: intended first, then created or taken
-/// where exactly it is, then counted.
-///
-/// # Errors
-/// Returns an error if the catalog cannot be written. What the store does is
-/// the answer, not an error.
-pub(crate) async fn write_blob(
-    recorder: &Recorder,
-    store: &Store,
-    dest_id: i64,
-    hash: &ContentId,
-    blob: &Spooled,
-) -> Result<Wrote> {
-    let (hash, digest) = (*hash, blob.digest());
-    let id = &BlobId::of(&hash);
-    let intended = recorder
-        .call(move |catalog| catalog.intend_write(&hash, dest_id, digest))
-        .await;
-    let attempt = match refused(intended)? {
-        Ok(attempt) => attempt,
-        Err(reason) => return Ok(Wrote::Refused(reason)),
-    };
-    let intent = WriteIntent {
-        hash,
-        dest_id,
-        digest,
-        attempt,
-        conflict: false,
-    };
-
-    match store_blob(store, id, blob).await {
-        Ok(()) => {
-            recorder
-                .call(move |catalog| {
-                    catalog.record_written_copy(&intent.hash, dest_id, intent.digest, attempt)
-                })
-                .await?;
-            Ok(Wrote::Copy)
-        }
-        Err(err) if err.downcast_ref::<AlreadyThere>().is_some() => {
-            recorder
-                .call(move |catalog| catalog.resolve_intent(&intent, IntentFound::Foreign))
-                .await?;
-            Ok(Wrote::Foreign)
-        }
-        Err(err) => Ok(Wrote::Failed(err)),
-    }
-}
-
-/// Write a pack whose map is on record. A retry uses the same spool and the
-/// same pending attempt. Only a create or confirmation counts a copy.
 pub(crate) async fn write_pack(
     recorder: &Recorder,
     store: &Store,
@@ -198,7 +95,7 @@ async fn write_pack_using(
         Ok(attempt) => attempt,
         Err(reason) => return Ok(Wrote::Refused(reason)),
     };
-    let intent = PackIntent {
+    let intent = WriteIntent {
         hash,
         len: digest.len,
         dest_id,
@@ -210,7 +107,7 @@ async fn write_pack_using(
 
 async fn finish_pack_write(
     recorder: &Recorder,
-    intent: PackIntent,
+    intent: WriteIntent,
     put: Result<()>,
 ) -> Result<Wrote> {
     match put {
@@ -240,7 +137,7 @@ pub(crate) struct Place<'a> {
     pub(crate) store: &'a Store,
 }
 
-/// Reconcile unrecorded blob and pack copies at `places` and look again at
+/// Reconcile unrecorded pack copies at `places` and look again at
 /// conflicts, including objects that no version uses.
 /// An intended object in place whole is a copy (put on disk again,
 /// then counted), nothing at its name gives the write up, and another object
@@ -267,56 +164,10 @@ pub(crate) async fn reconcile_writes(
     mut pack_conflicts: Option<&mut (dyn FnMut(String) + Send)>,
 ) -> Result<Vec<(i64, String)>> {
     let at: Vec<i64> = places.iter().map(|place| place.dest_id).collect();
-    let (intents, packs) = recorder
-        .call(move |catalog| Ok((catalog.write_intents(&at)?, catalog.pack_intents(&at)?)))
+    let packs = recorder
+        .call(move |catalog| catalog.write_intents(&at))
         .await?;
     let mut troubles = Vec::new();
-    for intent in intents {
-        let Some(place) = places.iter().find(|place| place.dest_id == intent.dest_id) else {
-            continue;
-        };
-        let id = BlobId::of(&intent.hash);
-        let found = if intent.conflict {
-            look_again(
-                recorder,
-                place,
-                Conflict::Blob(intent.hash, id.clone(), intent.digest),
-            )
-            .await?
-            .map(|_| IntentFound::Absent)
-        } else {
-            match read_blob(place.store, &id, intent.digest, scratch).await? {
-                BlobCopy::Blob(blob) => {
-                    if let Some(trouble) =
-                        confirm(recorder, place, &id, &blob, intent.clone()).await?
-                    {
-                        troubles.push((place.dest_id, trouble));
-                    }
-                    None
-                }
-                BlobCopy::Damaged => {
-                    troubles.push((place.dest_id, left_as_it_is(&id, place)));
-                    Some(IntentFound::Foreign)
-                }
-                BlobCopy::Gone => Some(IntentFound::Absent),
-                BlobCopy::Unread(err) => {
-                    troubles.push((
-                        place.dest_id,
-                        format!(
-                            "cannot tell what a write of {id} left at {}: {err:#}",
-                            place.name
-                        ),
-                    ));
-                    None
-                }
-            }
-        };
-        if let Some(found) = found {
-            recorder
-                .call(move |catalog| catalog.resolve_intent(&intent, found))
-                .await?;
-        }
-    }
     for intent in packs {
         let Some(place) = places.iter().find(|place| place.dest_id == intent.dest_id) else {
             continue;
@@ -352,7 +203,7 @@ async fn reconcile_pack(
     recorder: &Recorder,
     place: &Place<'_>,
     scratch: &Scratch,
-    mut intent: PackIntent,
+    mut intent: WriteIntent,
     repairing: bool,
 ) -> Result<Option<PackIssue>> {
     let hash = intent.hash;
@@ -360,7 +211,7 @@ async fn reconcile_pack(
     // A run only revisits a conflict when its object is gone or matches.
     // Repair also reports conflicts still in place and uncertain reads.
     if intent.conflict && !repairing {
-        match look_again(recorder, place, Conflict::Pack(hash, intent.len)).await? {
+        match look_again(place, hash, intent.len).await? {
             Some(ConflictFound::Missing) => {
                 recorder
                     .call(move |catalog| catalog.resolve_pack_intent(&intent, IntentFound::Absent))
@@ -414,11 +265,6 @@ async fn reconcile_pack(
     }
 }
 
-enum Conflict {
-    Blob(ContentId, BlobId, BlobDigest),
-    Pack(PackHash, u64),
-}
-
 enum ConflictFound {
     Missing,
     Matching,
@@ -427,84 +273,18 @@ enum ConflictFound {
 /// Look again at the object of a conflict at `place`, at the name of the write
 /// that found it. If present at the expected length, compare the whole object
 /// with the encoding on record.
-async fn look_again(
-    recorder: &Recorder,
-    place: &Place<'_>,
-    conflict: Conflict,
-) -> Result<Option<ConflictFound>> {
-    let key = match &conflict {
-        Conflict::Blob(_, id, named) => ObjectKey::Blob(id.clone(), *named),
-        Conflict::Pack(hash, len) => ObjectKey::Pack(*hash, *len),
-    };
-    let Ok(meta) = place.store.head(&key).await else {
+async fn look_again(place: &Place<'_>, hash: PackHash, len: u64) -> Result<Option<ConflictFound>> {
+    let Ok(meta) = place.store.head(&ObjectKey::Pack(hash, len)).await else {
         return Ok(None);
     };
     let Some(meta) = meta else {
         return Ok(Some(ConflictFound::Missing));
     };
-    let checked = match conflict {
-        Conflict::Pack(hash, len) if meta.size == len => check_pack(place.store, hash, len).await?,
-        Conflict::Pack(..) => return Ok(None),
-        Conflict::Blob(hash, id, named) => {
-            let active = recorder
-                .call(move |catalog| catalog.blob_digest(&hash))
-                .await?;
-            let Some(active) = active.filter(|active| active.len == meta.size) else {
-                return Ok(None);
-            };
-            check_blob_at(place.store, &id, named, active).await?
-        }
-    };
-    Ok(matches!(checked, BlobCopy::Blob(())).then_some(ConflictFound::Matching))
-}
-
-/// Why the blob of `id` is not written at `place`: another object is at its
-/// name.
-fn left_as_it_is(id: &BlobId, place: &Place<'_>) -> String {
-    format!(
-        "another object is at the name of {id} at {}, and is left as it is (it is not the \
-         blob on record: damaged, or not one this backup stored). Move it away for {id} to be \
-         stored there",
-        place.name
-    )
-}
-
-/// The blob of `intent` is at `place`, whole: put it on disk again (taken
-/// where it is, byte for byte) and count it. Gives why when it could not be.
-async fn confirm(
-    recorder: &Recorder,
-    place: &Place<'_>,
-    id: &BlobId,
-    blob: &Spooled,
-    intent: WriteIntent,
-) -> Result<Option<String>> {
-    match store_blob(place.store, id, blob).await {
-        Ok(()) => {
-            let dest_id = place.dest_id;
-            recorder
-                .call(move |catalog| {
-                    catalog.record_written_copy(
-                        &intent.hash,
-                        dest_id,
-                        intent.digest,
-                        intent.attempt,
-                    )
-                })
-                .await?;
-            Ok(None)
-        }
-        // Replaced since it was read.
-        Err(err) if err.downcast_ref::<AlreadyThere>().is_some() => {
-            recorder
-                .call(move |catalog| catalog.resolve_intent(&intent, IntentFound::Foreign))
-                .await?;
-            Ok(Some(left_as_it_is(id, place)))
-        }
-        Err(err) => Ok(Some(format!(
-            "cannot put on disk the blob of {id} that a write left at {}: {err:#}",
-            place.name
-        ))),
+    if meta.size != len {
+        return Ok(None);
     }
+    let checked = check_pack(place.store, hash, len).await?;
+    Ok(matches!(checked, BlobCopy::Blob(())).then_some(ConflictFound::Matching))
 }
 
 /// The answer of a catalog call whose guards may refuse it ([`Refused`]):

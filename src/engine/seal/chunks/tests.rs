@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::testing::TempRoot;
 use crate::{
-    db::sqlite::{Layout, Recorded, ScanRecord, ScannedFile, SqliteCatalog},
+    db::sqlite::{Recorded, ScanRecord, ScannedFile, SqliteCatalog},
     engine::pack::pool::PackPool,
     storage::spool::Scratch,
     utils::{chunk::PackKey, hash::blake3_keyed_bytes},
@@ -66,7 +66,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     fs::write(&path, &bytes)?;
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
     let db_path = dir.path().join("catalog.db");
-    let catalog = SqliteCatalog::initialize_with_layout(&db_path, Layout::Packs)?;
+    let catalog = SqliteCatalog::initialize(&db_path)?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker)?
@@ -93,7 +93,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
 
     let conn = Connection::open(&db_path)?;
     let stored: (i64, i64) = conn.query_row(
-        "SELECT size, chunks FROM Files WHERE hash = ?1",
+        "SELECT size, chunks FROM Contents WHERE hash = ?1",
         [id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -274,8 +274,7 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
-    let catalog =
-        SqliteCatalog::initialize_with_layout(&dir.path().join("catalog"), Layout::Packs)?;
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let mut versions = Vec::new();
@@ -299,7 +298,6 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
         let version = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: sealing.public_key,
                 version,
                 scanned_files: &[ScannedFile::of(path.clone(), id)],
                 others: &[],

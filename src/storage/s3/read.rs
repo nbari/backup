@@ -188,7 +188,7 @@ impl S3Store {
         len: u64,
         sink: W,
     ) -> Result<(W, Option<String>)> {
-        let digesting = matches!(key, ObjectKey::Blob(..) | ObjectKey::Pack(..));
+        let digesting = matches!(key, ObjectKey::Pack(..));
         let (sink, _, tag) = self.read_into(key, len, sink, digesting).await?;
         Ok((sink, tag))
     }
@@ -227,7 +227,7 @@ impl S3Store {
     }
 
     /// Read into `sink`, and take the digest of what was read when
-    /// `digesting` (always for a blob or pack, whose read may go on after a cut).
+    /// `digesting` (always for a pack, whose read may go on after a cut).
     async fn read_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,

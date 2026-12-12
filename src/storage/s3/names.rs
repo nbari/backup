@@ -1,15 +1,13 @@
 //! The names of a backup's objects in a bucket: everything under
-//! `<prefix>/<namespace>/`, a blob named by its id and the BLAKE3 of its
-//! encoding (`blobs/<id>.<hash>`), a pack by its BLAKE3 (`packs/<ab>/<hash>`),
-//! catalogs and heads by their generation,
+//! `<prefix>/<namespace>/`, with packs named by BLAKE3 (`packs/<ab>/<hash>`),
+//! catalogs and heads by generation,
 //! the marker, and the probes of an enrollment (`.tmp/probe-<128 bits in
 //! hex>`). Only these names are made, and only these are read back from a
 //! listing.
 
-use crate::storage::{BlobId, Generation, Namespace, Numbered, ObjectKey, PackHash};
+use crate::storage::{Generation, Namespace, Numbered, ObjectKey, PackHash};
 use anyhow::{Result, anyhow};
 
-const BLOBS: &str = "blobs/";
 const PACKS: &str = "packs/";
 const CATALOGS: &str = "catalog/";
 const HEADS: &str = "heads/";
@@ -42,9 +40,6 @@ impl Root {
     pub fn name(&self, key: &ObjectKey) -> String {
         let root = &self.0;
         match key {
-            ObjectKey::Blob(id, digest) => {
-                format!("{root}{BLOBS}{id}.{}", hex::encode(digest.hash))
-            }
             ObjectKey::Pack(hash, _) => {
                 let name = hash.to_hex();
                 let shard = name.get(..2).unwrap_or_default();
@@ -54,12 +49,6 @@ impl Root {
             ObjectKey::Head(generation) => format!("{root}{HEADS}{generation}"),
             ObjectKey::Marker => format!("{root}{MARKER}"),
         }
-    }
-
-    /// The prefix that every blob name has.
-    #[must_use]
-    pub fn blobs(&self) -> String {
-        format!("{}{BLOBS}", self.0)
     }
 
     /// The prefix that every pack name has.
@@ -119,28 +108,10 @@ impl Root {
     pub fn is_ours(&self, name: &str) -> bool {
         name == self.name(&ObjectKey::Marker)
             || self.is_probe(name)
-            || self.blob(name).is_some()
             || self.pack(name).is_some()
             || [Numbered::Heads, Numbered::Catalogs]
                 .into_iter()
                 .any(|numbered| self.generation(numbered, name).is_ok())
-    }
-
-    /// The content id and the hash of the encoding that the blob name `name`
-    /// spells, or `None` for any other name: a stray name under `blobs/` is
-    /// not a blob, as a stray file is not on disk.
-    #[must_use]
-    pub fn blob(&self, name: &str) -> Option<(BlobId, [u8; 32])> {
-        let rest = name.strip_prefix(&self.blobs())?;
-        let (id, hash) = rest.split_once('.')?;
-        let mut bytes = [0_u8; 32];
-        let lowercase = hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if !lowercase || hex::decode_to_slice(hash, &mut bytes).is_err() {
-            return None;
-        }
-        Some((BlobId::new(id).ok()?, bytes))
     }
 
     /// The generation that the name `name` of `numbered` spells.
@@ -161,7 +132,6 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::hash::BlobDigest;
 
     fn root(prefix: Option<&str>) -> Root {
         let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
@@ -171,19 +141,14 @@ mod tests {
     #[test]
     fn every_key_has_its_name_under_the_root() -> Result<()> {
         let root = root(Some("backups/home"));
-        let id = BlobId::new("abcd1234")?;
-        let digest = BlobDigest::of(b"sealed");
-        let blob = root.name(&ObjectKey::Blob(id.clone(), digest));
-        assert!(blob.starts_with("backups/home/"));
-        assert!(blob.ends_with(&format!("/blobs/abcd1234.{}", hex::encode(digest.hash))));
-        assert_eq!(root.blob(&blob), Some((id, digest.hash)));
+        assert!(root.as_str().starts_with("backups/home/"));
         let five = Generation::new(5)?;
         let catalog = root.name(&ObjectKey::Catalog(five));
         assert!(catalog.ends_with("/catalog/5"));
         assert_eq!(root.generation(Numbered::Catalogs, &catalog)?, five);
         assert!(root.name(&ObjectKey::Head(five)).ends_with("/heads/5"));
         assert!(root.name(&ObjectKey::Marker).ends_with("/destination"));
-        assert!(root.is_ours(&blob) && root.is_ours(&catalog));
+        assert!(root.is_ours(&catalog));
         Ok(())
     }
 
@@ -219,19 +184,6 @@ mod tests {
     #[test]
     fn a_name_that_is_not_one_of_ours_is_not_read_as_one() {
         let root = root(Some("p"));
-        let blobs = root.blobs();
-        let hash = "a".repeat(64);
-        for stray in [
-            format!("{blobs}abcd"),
-            format!("{blobs}abcd.{}", "a".repeat(63)),
-            format!("{blobs}abcd.{}", "A".repeat(64)),
-            format!("{blobs}ab.{hash}"),
-            format!("{blobs}abcd.{hash}.tmp"),
-            format!("{blobs}sub/abcd.{hash}"),
-        ] {
-            assert_eq!(root.blob(&stray), None, "{stray}");
-            assert!(!root.is_ours(&stray), "{stray}");
-        }
         let heads = root.numbered(Numbered::Heads);
         for stray in [
             format!("{heads}05"),

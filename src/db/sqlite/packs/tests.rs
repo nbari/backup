@@ -1,7 +1,7 @@
 use super::*;
 use crate::db::sqlite::{
     Idents, Rebound, give_up_place,
-    tests::{catalog_with_layout, generations, public_key},
+    tests::{catalog_with, generations, public_key},
 };
 use crate::utils::chunk::{PackKey, Sealer};
 use rusqlite::params;
@@ -50,7 +50,7 @@ impl Proposal {
 }
 
 fn setup() -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
-    let (dir, catalog, a, b) = catalog_with_layout(&["/mnt/a", "/mnt/b"], Layout::Packs)?;
+    let (dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
     catalog.save_public_key(&public_key())?;
     Ok((dir, catalog, a, b))
 }
@@ -102,7 +102,7 @@ fn counts(catalog: &SqliteCatalog) -> Result<[i64; 8]> {
         "SELECT (SELECT count(*) FROM Packs), (SELECT count(*) FROM PackEntries),
                 (SELECT count(*) FROM Encodings), (SELECT count(*) FROM Keys),
                 (SELECT count(*) FROM KeyWraps), (SELECT count(*) FROM Chunks),
-                (SELECT count(*) FROM PackCopies), (SELECT count(*) FROM PackIntents)",
+                (SELECT count(*) FROM PackCopies), (SELECT count(*) FROM WriteIntents)",
         [],
         |row| {
             Ok([
@@ -119,8 +119,8 @@ fn counts(catalog: &SqliteCatalog) -> Result<[i64; 8]> {
     )?)
 }
 
-fn intent(catalog: &SqliteCatalog, dest: i64) -> Result<PackIntent> {
-    let intents = catalog.pack_intents(&[dest])?;
+fn intent(catalog: &SqliteCatalog, dest: i64) -> Result<WriteIntent> {
+    let intents = catalog.write_intents(&[dest])?;
     let [intent] = intents.as_slice() else {
         return Err(anyhow!("Expected one pack intent, got {intents:?}"));
     };
@@ -133,7 +133,11 @@ fn a_failed_intent_rolls_back_the_whole_proposal() -> Result<()> {
     let proposal = Proposal::new(1, 1);
     assert!(catalog.propose_pack(&proposal.map(), &[a, -1]).is_err());
     assert_eq!(counts(&catalog)?, [0; 8]);
-    assert!(catalog.pack_intents(&[a]).is_ok_and(|rows| rows.is_empty()));
+    assert!(
+        catalog
+            .write_intents(&[a])
+            .is_ok_and(|rows| rows.is_empty())
+    );
     Ok(())
 }
 
@@ -194,7 +198,7 @@ fn a_put_counts_only_for_its_attempt_and_records_its_generation() -> Result<()> 
             .is_err()
     );
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 2]);
-    assert_eq!(generations(&catalog)?, (7, 0, 0));
+    assert_eq!(generations(&catalog)?, (7, 0));
 
     catalog.record_pack_copy(proposal.hash, a, intent(&catalog, a)?.attempt)?;
     assert!(catalog.record_pack_copy(proposal.hash, a, attempt).is_err());
@@ -211,7 +215,7 @@ fn a_put_counts_only_for_its_attempt_and_records_its_generation() -> Result<()> 
         },
     )?;
     assert_eq!(copy, (a, "uploaded".into(), 8));
-    assert_eq!(generations(&catalog)?, (7, 0, 8));
+    assert_eq!(generations(&catalog)?, (7, 8));
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 1]);
     Ok(())
 }
@@ -450,7 +454,7 @@ fn giving_up_a_destination_preserves_packs_elsewhere_and_drops_orphans() -> Resu
     let stored = Proposal::new(3, 3);
     catalog.propose_pack(&stored.map(), &[a])?;
     let attempt = catalog
-        .pack_intents(&[a])?
+        .write_intents(&[a])?
         .into_iter()
         .find(|intent| intent.hash == stored.hash)
         .ok_or_else(|| anyhow!("missing attempt to store a pack"))?
@@ -578,7 +582,7 @@ fn a_copy_rolls_back_if_its_publication_debt_cannot_be_recorded() -> Result<()> 
     );
     assert_eq!(intent(&catalog, a)?, intended);
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
-    assert_eq!(generations(&catalog)?, (0, 0, 0));
+    assert_eq!(generations(&catalog)?, (0, 0));
     Ok(())
 }
 
@@ -630,41 +634,5 @@ fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
             ]
         );
     }
-    Ok(())
-}
-
-#[test]
-fn pack_writes_and_losses_refuse_blob_catalogs() -> Result<()> {
-    let (_dir, catalog, a, _) = setup()?;
-    let pending = Proposal::new(1, 1);
-    let stored = Proposal::new(2, 2);
-    catalog.propose_pack(&pending.map(), &[a])?;
-    let attempt = intent(&catalog, a)?.attempt;
-    let writable = catalog.propose_pack(&stored.map(), &[a])?;
-    let [copy] = writable.as_slice() else {
-        return Err(anyhow!("expected one write attempt"));
-    };
-    catalog.record_pack_copy(copy.hash, a, copy.attempt)?;
-
-    // Seed records a blob catalog could have acquired before layout checks.
-    catalog.pool.get()?.execute(
-        "UPDATE Config SET value = 'blobs' WHERE name = 'layout'",
-        [],
-    )?;
-    let before = counts(&catalog)?;
-    for result in [
-        catalog
-            .propose_pack(&Proposal::new(3, 3).map(), &[a])
-            .map(|_| ()),
-        catalog.intend_pack_write(pending.hash, a).map(|_| ()),
-        catalog.record_pack_copy(pending.hash, a, attempt),
-        catalog.record_pack_lost(stored.hash, a),
-    ] {
-        let error = result
-            .err()
-            .ok_or_else(|| anyhow!("a blob catalog accepted a pack mutation"))?;
-        assert_eq!(error.to_string(), "Pack writes require a pack catalog");
-    }
-    assert_eq!(counts(&catalog)?, before);
     Ok(())
 }

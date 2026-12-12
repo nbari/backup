@@ -1,7 +1,6 @@
 use super::*;
 use crate::engine::testing::TempRoot;
 use crate::{
-    db::sqlite::Layout,
     engine::{lock::CatalogLock, run::Stop},
     storage::{Store, local::LocalStore, spool::Scratch},
     utils::{
@@ -18,7 +17,7 @@ use zeroize::Zeroizing;
 async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
     let dir = TempRoot::new()?;
     let root = dir.path();
-    let catalog = SqliteCatalog::initialize_with_layout(&root.join("pack.db"), Layout::Packs)?;
+    let catalog = SqliteCatalog::initialize(&root.join("pack.db"))?;
     // A non-contributory public key lets the worker seal chunks, but prevents
     // it from finishing the pack and handing its claims to the writer.
     let public_key = PublicKey::from([0; 32]);

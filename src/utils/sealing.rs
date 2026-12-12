@@ -33,8 +33,8 @@
 //! hold such blobs (format 4 and earlier) are not opened either.
 
 use super::crypto::{
-    CODEC_RAW, CODEC_ZSTD, ZSTD_LEVEL, cipher_for, content_aad, content_key_aad, encrypt,
-    generate_file_key, nonce_from,
+    CODEC_RAW, CODEC_ZSTD, ZSTD_LEVEL, cipher_for, content_aad, encrypt, generate_file_key,
+    nonce_from,
 };
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{
@@ -201,6 +201,16 @@ impl<W: Write> Write for Frames<W> {
     }
 }
 
+/// Associated data for the version 2 envelope's wrapped key. The label is
+/// part of the published catalog format.
+pub(crate) fn wrapped_key_context(content_id: &str) -> Vec<u8> {
+    let label = b"backup:content-key:v1:";
+    let mut aad = Vec::with_capacity(label.len() + content_id.len());
+    aad.extend_from_slice(label);
+    aad.extend_from_slice(content_id.as_bytes());
+    aad
+}
+
 /// Seals the content that is written to it into a version 2 blob: compressed,
 /// cut into frames, each frame sealed under a key that is made for this blob.
 /// [`Sealer::finish`] ends the blob and gives the key, wrapped.
@@ -266,7 +276,7 @@ impl<W: Write> Sealer<W> {
         let (wrapped, ephemeral_public_key) = encrypt(
             &self.key,
             &self.public_key,
-            &content_key_aad(&self.content_id),
+            &wrapped_key_context(&self.content_id),
         )?;
 
         Ok((
@@ -749,7 +759,7 @@ mod tests {
                     &key.wrapped,
                     &key.ephemeral_public_key,
                     &mnemonic,
-                    &content_key_aad(TEST_ID),
+                    &wrapped_key_context(TEST_ID),
                 )?;
                 let key: [u8; 32] = key
                     .as_slice()

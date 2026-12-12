@@ -122,7 +122,6 @@ pub(super) async fn store(
     let mut writes = run.writer.lock().await;
     Ok(UploadOutcome {
         copies: std::mem::take(&mut writes.copies),
-        stored_blobs: 0,
         stored_packs: writes.stored,
         storable,
         read_again,

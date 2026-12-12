@@ -27,10 +27,8 @@ pub fn blake3(file_path: &Path) -> Result<String> {
 /// The id of a content: the keyed BLAKE3 of its bytes, under the backup's
 /// naming key (see [`blake3_keyed`]).
 ///
-/// The catalog keeps the 32 bytes; the lowercase hex spelling ([`Self::to_hex`],
-/// also what `Display` writes) is what names a blob at a destination, what the
-/// wrap of a content key and the frames of a blob are bound to, and what is
-/// shown.
+/// The catalog keeps the 32 bytes. Output uses the lowercase hex spelling
+/// ([`Self::to_hex`], also what `Display` writes).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ContentId([u8; 32]);
 
@@ -416,11 +414,6 @@ mod tests {
         );
         assert_eq!(id.to_hex(), hex);
         assert_eq!(id.to_string(), hex);
-        assert_eq!(crate::storage::BlobId::of(&id).as_str(), hex);
-        assert_eq!(
-            crate::utils::crypto::content_key_aad(&id.to_hex()),
-            [b"backup:content-key:v1:".as_slice(), hex.as_bytes()].concat()
-        );
     }
 
     #[test]

@@ -54,7 +54,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, Seek, SeekFrom},
+    io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
@@ -1730,17 +1730,6 @@ impl Staged {
     /// stays what was written also after the file is in place or removed.
     pub(super) fn file(&self) -> Arc<OpenFile> {
         self.file.clone()
-    }
-
-    /// Empty the temporary file again: what was written to it was not the
-    /// content.
-    ///
-    /// # Errors
-    /// Returns an error if the file cannot be emptied.
-    pub(super) fn reset(&self) -> io::Result<()> {
-        self.file.set_len(0)?;
-        (&**self.file).seek(SeekFrom::Start(0))?;
-        Ok(())
     }
 
     /// Give the file its `attributes` (`owner`: its owner and group as well),

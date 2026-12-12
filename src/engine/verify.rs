@@ -1,144 +1,40 @@
-//! Verify (and optionally repair) that every content blob the catalog references
-//! is held by each destination.
-//!
-//! A pack catalog is checked by recorded pack copy, and by the owed chunks
-//! with no counted copy at each readable destination. The catalog's manifest,
-//! pack map, and key wrap checks run before checking pack destinations.
-//! Both layouts check that the catalog's entry histories do not overlap.
-//! Pack repair records whole-pack losses and checks the bytes of every pack
-//! it passes on. A recorded pack found without a copy record can be taken
-//! in place. Chunks still owed can be sealed from sources of the latest
-//! version under new keys, alongside any encodings still on record.
-//!
-//! `run` goes by what the catalog records when it decides what to upload, so if a
-//! destination loses blobs neither notices. `verify` looks at the destinations:
-//! - **check** (default): does each destination hold each content id? It holds
-//!   one when the catalog records the copy and the blob is in place with the
-//!   size on record. A blob that is there without a record (left by a run that
-//!   was stopped between writing it and recording it, or by a destination that
-//!   was removed and added again) is not counted.
-//! - **`--deep`**: read each recorded copy and compare its bytes with the digest
-//!   on record ([`BlobDigest`]: the length and the plain BLAKE3 of the sealed
-//!   blob). That is a hash of ciphertext, so it needs no secret.
-//! - **`--repair`**: supply the copies that are not held. If another destination
-//!   holds the blob, **copy** it over (the recorded key opens it). If none does
-//!   but one has the blob without a record of it, that copy is the one to work
-//!   from: its bytes are those on record, so the recorded key opens it. It is
-//!   written again where it is, like any copy, and counts from then on.
-//!   Otherwise **re-seal** the content from the source file (fresh key → write to a
-//!   destination → record the key and the digest together with that copy → the
-//!   others). If there is no copy and no source, it is reported as
-//!   unrecoverable.
-//!
-//! A copy is passed on only when its bytes are those on record: the copy a
-//! repair works from is always read and compared, with or without `--deep`. One
-//! that is not the blob on record is damaged; it stops counting like one that
-//! is gone, and is written again from a good one.
-//!
-//! A repair records what it finds and does as it goes, so that a repair that is
-//! stopped half way leaves the catalog right about what it got to: a recorded
-//! copy that is gone stops counting before anything is tried about it (which
-//! takes the versions that need it off what the destination holds, and their
-//! seals there), and each copy that is written counts from then on, before the
-//! next one is written. A repair goes through the contents a page at a time;
-//! as each page is done it marks the copies it found in place there as
-//! verified, and at its end it records the versions that each destination now
-//! holds in full; a repair that was stopped leaves that to the next one. A destination
-//! comes to hold more versions only by a repair that got an answer there for
-//! every blob.
-//!
-//! A repair admits each destination first (its disk mounted, its marker the
-//! one on record, its heads not behind what the catalog knows): one that is
-//! refused is not looked at or written to, its copies stay on record with
-//! their keys, and the repair fails.
-//!
-//! A recorded copy that cannot be looked at or read now (a permission, an I/O
-//! error) is not known to be gone: its record stays, the blob is not sealed
-//! again while such a copy may still be good, and the report names the trouble
-//! (`VerifyReport::troubles`), which makes the command fail. Neither that nor a
-//! destination that does not take a blob stops the check of the other blobs.
-//!
-//! A check takes no lock, so a run or a repair can go on while it does. Each
-//! page of contents is the catalog as it was when the page was read; a
-//! content that is found lacking is read again, and checked once more when
-//! its record changed meanwhile (stored again, under a new key). The catalogs
-//! published at the destinations are looked at once every content was
-//! checked, as they are credited then, and whether the latest version can be
-//! recovered from there alone is told as the catalog is then: a version that
-//! a run completed meanwhile is the latest one by then. A check during which
-//! a version was completed cannot tell whether that version is whole, nor
-//! one during which a repair recorded a copy lost (`losses` in the catalog)
-//! whether it found that copy in place, nor one during which a destination
-//! was added, removed or replaced anything of that destination: it fails,
-//! saying so.
-//!
-//! The content that every destination is to hold is that of the versions, old
-//! ones included. Content that is on record and that no version has (a run
-//! stored it and was stopped before it recorded its version) is owed to no
-//! restore: nothing is missing where a destination lacks it, and it is neither
-//! copied nor sealed again. Its recorded copies are looked at all the same, for
-//! the run that finds the content again goes by them: one that is gone is
-//! reported (`VerifyReport::unused_missing`), and a repair records it as lost,
-//! so that run stores the content again.
-//!
-//! Without `--deep`, "in place" is a check that a blob of the right size is
-//! there, not of what is in it: a copy whose bytes changed and whose size did
-//! not is found by `--deep`, or by a repair that has to work from it.
-//!
-//! A repair writes to the catalog and the destinations, so it works under the
-//! backup's lock like `run` does; a check alone only reads and needs no lock.
+//! Check recorded pack copies and the chunks owed to each destination.
+//! A repair works under the backup lock. A check reads catalog pages without it.
 
 use crate::{
-    db::sqlite::{ContentToCheck, CopyState, Destination, Layout, SqliteCatalog},
+    db::sqlite::{Destination, SqliteCatalog},
     engine::{
         destination,
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
-        run::{NamingKey, is_plain_source_file, scan_worker_count},
-        seal::{Sealed, Sealing, Source},
+        run::{NamingKey, scan_worker_count},
         wkey::Keys,
-        write::{FreshKey, Place, Recorder, Wrote, propose, reconcile_writes, write_blob},
+        write::{Place, Recorder, reconcile_writes},
     },
     storage::{
-        BlobCopy, BlobId, BlobStore, Generation, Namespace, ObjectKey, Store, check_blob,
-        check_object, read_blob,
-        spool::{Scratch, Spooled},
+        BlobCopy, BlobStore, Generation, Namespace, ObjectKey, Store, check_object, spool::Scratch,
     },
-    utils::{
-        hash::{BlobDigest, ContentId},
-        tag::CatalogKey,
-    },
+    utils::{hash::BlobDigest, tag::CatalogKey},
 };
 use anyhow::{Result, anyhow};
-use futures::stream::{FuturesUnordered, StreamExt};
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashSet, path::Path, sync::Arc};
 use x25519_dalek::PublicKey;
 
 mod packs;
 
+#[cfg(not(test))]
+const CONTENTS_PAGE: usize = 4096;
+#[cfg(test)]
+const CONTENTS_PAGE: usize = 2;
+
 pub struct VerifyReport {
     pub destinations: usize,
-    pub content_ids: usize,
-    pub pack_copies: Option<PackCopiesChecked>,
-    /// (content, destination) pairs where the destination does not hold the
-    /// blob: it is not there, it is there without a record of it, or what is
-    /// there is not the blob on record. For packs, this counts (chunk,
-    /// destination) pairs owed to a version with no counted copy.
+    pub pack_copies: PackCopiesChecked,
+    /// Owed (chunk, destination) pairs without a counted copy.
     pub missing: usize,
-    /// Recorded copies of content that no version has, which are gone or
-    /// damaged. Nothing is missing by that; but a run that finds the content
-    /// again goes by the record, so a repair drops it.
-    pub unused_missing: usize,
-    /// How many missing blob or pack copies have another size or other bytes.
+    /// Recorded pack copies with a different length or different bytes.
     pub damaged: usize,
-    /// Contents that a repair found in a copy that was in place without a
-    /// record, when no recorded copy could be used: its bytes are those of the
-    /// blob on record, and the copies are written from it. For packs, this
-    /// counts the destination copies made from unrecorded packs.
+    /// Copies made from packs found in place without a copy record.
     pub from_unrecorded: usize,
     pub repaired_by_copy: usize,
     pub repaired_by_reseal: usize,
@@ -262,13 +158,11 @@ impl PartialEq<Vec<String>> for Sample {
 
 impl VerifyReport {
     /// The report of a check that has found nothing yet.
-    fn of(destinations: usize, content_ids: usize) -> Self {
+    fn of(destinations: usize) -> Self {
         Self {
             destinations,
-            content_ids,
-            pack_copies: None,
+            pack_copies: PackCopiesChecked::default(),
             missing: 0,
-            unused_missing: 0,
             damaged: 0,
             from_unrecorded: 0,
             repaired_by_copy: 0,
@@ -279,21 +173,9 @@ impl VerifyReport {
             troubles: Sample::default(),
         }
     }
-
-    /// Add what the check of one content id found and did.
-    fn add(&mut self, outcome: &mut ContentOutcome) {
-        self.missing += outcome.missing;
-        self.unused_missing += outcome.unused_missing;
-        self.damaged += outcome.damaged;
-        self.from_unrecorded += outcome.from_unrecorded;
-        self.repaired_by_copy += outcome.repaired_by_copy;
-        self.repaired_by_reseal += outcome.repaired_by_reseal;
-        self.unrecoverable.extend(outcome.unrecoverable.take());
-        self.troubles.extend(outcome.troubles.drain(..));
-    }
 }
 
-/// Verify a backup's destinations, repairing missing blobs when `repair` brings
+/// Verify a backup's destinations, repairing missing chunks when `repair` brings
 /// the backup's lock.
 ///
 /// `keys` are needed only by a repair: the naming key re-seals from source (it
@@ -301,7 +183,7 @@ impl VerifyReport {
 /// authenticates the destinations; pass `None` for a check.
 ///
 /// A repair writes, so it is given the lock it works under. Each step that puts
-/// a blob in place holds a share of it until the blob is there, so the lock is
+/// a pack in place holds a share of it until the pack is there, so the lock is
 /// not free while something of the repair still writes, also when the caller
 /// stops waiting for the report.
 ///
@@ -345,7 +227,8 @@ pub async fn verify_to(
     let config_dir = std::path::absolute(config_dir)?;
     let (catalog, lock) = open_catalog(&config_dir, name, repair)?;
     let repair = lock.is_some();
-    let layout = checked_layout(catalog.clone()).await?;
+    let checked = catalog.clone();
+    tokio::task::spawn_blocking(move || checked.check()).await??;
 
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
@@ -380,7 +263,7 @@ pub async fn verify_to(
 
     let public_key = catalog.public_key()?;
     // What a run or a repair that was stopped left of its writes is told
-    // first: a blob that it put in place whole counts (and keeps its key).
+    // first: a pack that it put in place whole counts (and keeps its key).
     // So are the publications that were left pending.
     let publisher = recorder
         .as_ref()
@@ -393,7 +276,7 @@ pub async fn verify_to(
             public_key,
             scratch: &scratch,
         });
-    let mut report = VerifyReport::of(stores.len() + refused.len(), 0);
+    let mut report = VerifyReport::of(stores.len() + refused.len());
     let (reconciled, resumed) = match &publisher {
         Some(publisher) => ready_stores(publisher, &stores, &mut report.troubles).await?,
         None => (Vec::new(), Vec::new()),
@@ -421,16 +304,20 @@ pub async fn verify_to(
     let began = (!repair)
         .then(|| Began::of(&catalog, &configured))
         .transpose()?;
-    let failure = check_contents(
-        (&catalog, layout),
-        depth,
-        &stores,
-        repairing,
-        &mut report,
-        &mut unresolved,
-        &config_dir.join(format!("{name}-repair-skipped_files.log")),
-    )
-    .await?;
+    if let Some(repairing) = repairing {
+        let skipped_log = config_dir.join(format!("{name}-repair-skipped_files.log"));
+        packs::repair(
+            repairing,
+            depth,
+            &stores,
+            &mut report,
+            &mut unresolved,
+            &skipped_log,
+        )
+        .await?;
+    } else {
+        packs::check(&catalog, depth, &stores, &mut report).await?;
+    }
     if let Some(began) = &began {
         // What a check tells is lacking: the published catalogs as they are
         // credited once it has gone through the contents, and the latest
@@ -446,15 +333,7 @@ pub async fn verify_to(
     }
 
     if let Some(lock) = lock {
-        let stores = if failure.is_none() {
-            stores.as_slice()
-        } else {
-            &[]
-        };
-        hold_checked(lock, catalog, stores, &unresolved).await?;
-    }
-    if let Some(err) = failure {
-        return Err(err);
+        hold_checked(lock, catalog, &stores, &unresolved).await?;
     }
     if let Some(publisher) = &publisher {
         publish_repair(publisher, &stores, resumed, lost, &mut report).await?;
@@ -463,214 +342,7 @@ pub async fn verify_to(
     Ok(report)
 }
 
-async fn checked_layout(catalog: SqliteCatalog) -> Result<Layout> {
-    tokio::task::spawn_blocking(move || catalog.check()).await?
-}
-
-/// How many contents a check takes from the catalog at a time. The tests
-/// take two, so that every check goes through several pages.
-#[cfg(not(test))]
-const CONTENTS_PAGE: usize = 4096;
-#[cfg(test)]
-const CONTENTS_PAGE: usize = 2;
-
-/// Dispatch the copy check using the layout stored in the catalog.
-async fn check_contents(
-    (catalog, layout): (&SqliteCatalog, Layout),
-    depth: Depth,
-    stores: &[Dest],
-    repair: Option<Repair<'_>>,
-    report: &mut VerifyReport,
-    unresolved: &mut HashSet<i64>,
-    skipped_log: &Path,
-) -> Result<Option<anyhow::Error>> {
-    match layout {
-        Layout::Blobs => check_blobs(catalog, depth, stores, repair, report, unresolved).await,
-        Layout::Packs => {
-            if let Some(repair) = repair {
-                packs::repair(repair, depth, stores, report, unresolved, skipped_log).await?;
-            } else {
-                packs::check(catalog, depth, stores, report).await?;
-            }
-            Ok(None)
-        }
-    }
-}
-
-/// Check (and, with `repair`, repair) every content that `catalog` has at
-/// `stores`, as far as `depth` says, into `report`; the destinations where an
-/// answer was not got for every blob go into `unresolved`. Gives the first
-/// failure of a check.
-///
-/// The contents are taken from the catalog a page at a time
-/// ([`SqliteCatalog::contents_page`]), so what is held does not grow with the
-/// size of the backup; a repair records the copies of a page that it found in
-/// place (in one transaction) once the page is done, also when a check of it
-/// failed.
-///
-/// The contents of a page are independent, so they are checked concurrently
-/// with a bounded pool, the same bound the upload phase uses. The work is
-/// dominated by looks at the destinations (one per destination per blob),
-/// which are I/O-bound; overlapping them is an order of magnitude faster than
-/// awaiting one at a time, especially on networked destinations. Repairs
-/// touch only their own blob file and catalog rows, so distinct ids never
-/// race.
-///
-/// A destination that cannot be looked at, read or written to for one blob
-/// is noted (`troubles`) and stops nothing: the other blobs are checked and
-/// repaired all the same. A check fails when the catalog cannot be written.
-/// Every check that was started is waited for, also after one has failed: a
-/// check that is dropped half way leaves its last write to finish on its own,
-/// after the lock is gone. Once one has failed, no further check is started.
-///
-/// # Errors
-/// Returns an error if the catalog cannot be read, or the copies found in
-/// place cannot be recorded.
-async fn check_blobs(
-    catalog: &SqliteCatalog,
-    depth: Depth,
-    stores: &[Dest],
-    repair: Option<Repair<'_>>,
-    report: &mut VerifyReport,
-    unresolved: &mut HashSet<i64>,
-) -> Result<Option<anyhow::Error>> {
-    // A repair seals a lost blob again from its source files: those of the
-    // latest version. A check needs none.
-    let sources_at = match repair {
-        Some(_) => catalog.latest_version()?,
-        None => None,
-    };
-    let worker_count = scan_worker_count();
-    let mut failure = None;
-    let mut after = i64::MIN;
-    loop {
-        let (page, next) = catalog.contents_page(after, CONTENTS_PAGE, sources_at)?;
-        report.content_ids += page.len();
-        let mut taken = Taken {
-            report: &mut *report,
-            verified: Vec::new(),
-            unresolved: &mut *unresolved,
-            failure: &mut failure,
-        };
-        // What a check found lacking, until the page is read again.
-        let mut lacking = Vec::new();
-        let mut contents = page.iter();
-        let mut running = FuturesUnordered::new();
-        loop {
-            while taken.failure.is_none() && running.len() < worker_count {
-                let Some(content) = contents.next() else {
-                    break;
-                };
-                running.push(async move {
-                    let outcome = check_content(as_checked(content, depth), stores, repair).await;
-                    (content, outcome)
-                });
-            }
-            let Some((content, outcome)) = running.next().await else {
-                break;
-            };
-            if repair.is_none() && outcome.lacks() {
-                lacking.push((content, outcome));
-            } else {
-                taken.take(outcome);
-            }
-        }
-        if !lacking.is_empty() {
-            for outcome in check_again(catalog, after, lacking, depth, stores).await {
-                taken.take(outcome);
-            }
-        }
-        let verified = taken.verified;
-        if let Some(repair) = repair
-            && !verified.is_empty()
-        {
-            repair
-                .recorder
-                .call(move |records| records.record_copy_states(&verified))
-                .await?;
-        }
-        match next {
-            Some(last) if failure.is_none() => after = last,
-            _ => return Ok(failure),
-        }
-    }
-}
-
-/// Where the outcomes of the contents of a page go.
-struct Taken<'a> {
-    report: &'a mut VerifyReport,
-    /// The copies a repair found in place, to be recorded with the page.
-    verified: Vec<(ContentId, i64, CopyState)>,
-    unresolved: &'a mut HashSet<i64>,
-    /// The first failure, the one reported.
-    failure: &'a mut Option<anyhow::Error>,
-}
-
-impl Taken<'_> {
-    fn take(&mut self, mut outcome: ContentOutcome) {
-        self.report.add(&mut outcome);
-        self.verified.extend(outcome.verified);
-        self.unresolved.extend(outcome.unresolved);
-        if let Some(err) = outcome.failure {
-            self.failure.get_or_insert(err);
-        }
-    }
-}
-
-/// A content of a page as it is checked.
-fn as_checked(content: &ContentToCheck, depth: Depth) -> Content<'_> {
-    Content {
-        id: &content.id,
-        holders: &content.holders,
-        owed: content.owed,
-        digest: content.digest,
-        depth,
-        sources: &content.sources,
-    }
-}
-
-/// The outcomes of the contents of the page after `after` that a check
-/// found lacking (`lacking`), once the page is read again.
-///
-/// A check takes no lock: a repair or a run may store a content again while
-/// it is checked, under a new key once no copy of it was on record. So the
-/// page is read again (once, however many it found lacking), and a content
-/// whose record changed meanwhile is checked once more, as it is on record
-/// now: a copy of the new blob is not taken for a damaged copy of the old
-/// one. One that is not to be checked any more has nothing to tell. When the
-/// page cannot be read again, what was found stands.
-async fn check_again(
-    catalog: &SqliteCatalog,
-    after: i64,
-    lacking: Vec<(&ContentToCheck, ContentOutcome)>,
-    depth: Depth,
-    stores: &[Dest],
-) -> Vec<ContentOutcome> {
-    let Ok((page, _)) = catalog.contents_page(after, CONTENTS_PAGE, None) else {
-        return lacking.into_iter().map(|(_, outcome)| outcome).collect();
-    };
-    let mut outcomes = Vec::with_capacity(lacking.len());
-    for (content, outcome) in lacking {
-        // The page is in the order of the file ids.
-        let found = page
-            .binary_search_by_key(&content.file_id, |now| now.file_id)
-            .ok()
-            .and_then(|at| page.get(at));
-        match found {
-            Some(now)
-                if (now.digest, &now.holders, now.owed)
-                    != (content.digest, &content.holders, content.owed) =>
-            {
-                outcomes.push(check_content(as_checked(now, depth), stores, None).await);
-            }
-            Some(_) => outcomes.push(outcome),
-            None => {}
-        }
-    }
-    outcomes
-}
-
-/// Where a repair keeps the blobs it passes on while they are too long for
+/// Where a repair keeps the packs it passes on while they are too long for
 /// memory: `temp_dir`, which is told before anything is repaired when it
 /// cannot be used. A check keeps none.
 fn scratch_for(repair: bool, temp_dir: &Path) -> Result<Scratch> {
@@ -684,10 +356,10 @@ fn scratch_for(repair: bool, temp_dir: &Path) -> Result<Scratch> {
 /// Record, once every check of a repair is done, the versions that a
 /// destination now holds in full (also the ones an earlier repair completed
 /// and did not get to record), but only at the destinations in `checked`,
-/// where this repair got an answer for every blob: a destination where a copy
+/// where this repair got an answer for every pack: a destination where a copy
 /// could not be looked at, read or written holds no more versions on the
 /// strength of records that were not confirmed, and after a check that failed
-/// nothing was confirmed for the blobs that were not checked.
+/// nothing was confirmed for the packs that were not checked.
 async fn hold_checked(
     lock: Arc<CatalogLock>,
     catalog: SqliteCatalog,
@@ -1225,23 +897,6 @@ struct Dest {
     seen: u64,
 }
 
-/// One content id to check.
-struct Content<'a> {
-    id: &'a ContentId,
-    /// The destinations (by id) recorded as holding its blob.
-    holders: &'a [i64],
-    /// Whether a version has this content, so that every destination is to
-    /// hold its blob.
-    owed: bool,
-    /// The digest of the blob on record, which a copy is checked against.
-    /// Content that was stored nowhere has none, and no copy on record.
-    digest: Option<BlobDigest>,
-    /// How far a copy that is in place is looked at.
-    depth: Depth,
-    /// The source files that had this content in the latest version.
-    sources: &'a [PathBuf],
-}
-
 /// What a repair works with.
 #[derive(Clone, Copy)]
 struct Repair<'a> {
@@ -1250,563 +905,8 @@ struct Repair<'a> {
     recorder: &'a Recorder,
     public_key: PublicKey,
     naming_key: &'a NamingKey,
-    /// Where a blob that is passed on is kept meanwhile.
+    /// Where a pack that is passed on is kept meanwhile.
     scratch: &'a Scratch,
-}
-
-/// What checking a single content id produced — folded into the [`VerifyReport`]
-/// after all ids finish. Returning a value (rather than mutating shared state)
-/// keeps the concurrent fan-out race-free.
-#[derive(Default)]
-struct ContentOutcome {
-    missing: usize,
-    unused_missing: usize,
-    damaged: usize,
-    from_unrecorded: usize,
-    repaired_by_copy: usize,
-    repaired_by_reseal: usize,
-    unrecoverable: Option<String>,
-    /// The copies a repair found in place, for the caller to mark verified:
-    /// content id, destination, state. (What a repair finds gone and what it
-    /// writes is recorded at once, not here.)
-    verified: Vec<(ContentId, i64, CopyState)>,
-    /// What could not be looked at, read or written at a destination. The check
-    /// goes on past it; the copies concerned keep the record they had.
-    troubles: Vec<String>,
-    /// The destinations (by id) those troubles are about.
-    unresolved: Vec<i64>,
-    /// The error that ended the check or the repair of this content: the catalog
-    /// could not be written. What was found and done before it is in the other
-    /// fields, and in the catalog, all the same.
-    failure: Option<anyhow::Error>,
-}
-
-impl ContentOutcome {
-    /// Whether a copy was found lacking: gone or damaged.
-    fn lacks(&self) -> bool {
-        self.missing + self.unused_missing + self.damaged > 0
-    }
-
-    /// Note what could not be looked at, read or written at a destination.
-    fn trouble(&mut self, dest: &Dest, trouble: String) {
-        self.troubles.push(trouble);
-        self.unresolved.push(dest.id);
-    }
-}
-
-/// Check one content id across all destinations and, with `repair`, supply the
-/// copies that are not held (copy from a destination that holds the blob, else
-/// re-seal from source).
-async fn check_content(
-    content: Content<'_>,
-    stores: &[Dest],
-    repair: Option<Repair<'_>>,
-) -> ContentOutcome {
-    let mut outcome = ContentOutcome::default();
-    if let Err(err) = check_into(&mut outcome, content, stores, repair).await {
-        outcome.failure = Some(err);
-    }
-    outcome
-}
-
-/// [`check_content`], with what it finds and does written to `outcome` and to
-/// the catalog as it goes, so that an error keeps what came before it.
-async fn check_into(
-    outcome: &mut ContentOutcome,
-    content: Content<'_>,
-    stores: &[Dest],
-    repair: Option<Repair<'_>>,
-) -> Result<()> {
-    let Content {
-        id,
-        holders,
-        owed,
-        digest,
-        depth,
-        sources,
-    } = content;
-    let blob_id = BlobId::of(id);
-    let look = Look {
-        repair,
-        content: *id,
-        id: &blob_id,
-        digest,
-        depth,
-    };
-    if !owed {
-        return check_unused(outcome, look, holders, stores).await;
-    }
-
-    let mut copies = look.at_all(outcome, holders, stores).await?;
-    outcome.missing = copies.lacking.len();
-    let Some(repair) = repair else {
-        return Ok(());
-    };
-
-    let mut blob = working_copy(outcome, look, repair.scratch, stores, &mut copies).await?;
-    if copies.lacking.is_empty() {
-        return Ok(());
-    }
-    // Destinations without a record that could not be looked at: what they
-    // have is not known, which matters only if nothing else gives the content.
-    let mut unseen = Vec::new();
-    if blob.is_none() {
-        blob = unrecorded_blob(outcome, look, repair.scratch, stores, &copies, &mut unseen).await?;
-    }
-    // A copy that could not be looked at or read may still be good.
-    let may_be_held = !outcome.troubles.is_empty();
-    let lacking = &copies.lacking;
-
-    if let Some(blob) = blob {
-        // A destination holds the blob: copy it to the ones that lack it. The
-        // content key is unchanged, so every copy stays byte-identical and the
-        // catalog key keeps decrypting all of them. A destination that does not
-        // take it does not keep the others from getting theirs.
-        for idx in lacking {
-            let dest = store_at(stores, *idx)?;
-            if store_copy(outcome, repair, dest, id, &blob).await? {
-                outcome.repaired_by_copy += 1;
-            }
-        }
-    } else if may_be_held {
-        // Not sealed again: that would part the copy that may be good from its
-        // key. The trouble is reported, and the next repair tries again.
-        unresolved(outcome, unseen);
-    } else if holders
-        .iter()
-        .any(|holder| !stores.iter().any(|dest| dest.id == *holder))
-    {
-        // A copy on record at a destination that is not looked at here (there
-        // is no backend for it) is not known to be gone either.
-        outcome.troubles.push(format!(
-            "cannot repair {id}: its only recorded copies are at destinations that cannot be read"
-        ));
-        unresolved(outcome, unseen);
-    } else {
-        // No destination holds it, and none has a copy that may still be good:
-        // seal it again from its source file, for all of them. The new key is
-        // proposed first; the catalog keeps the one on record until a blob
-        // sealed under the new one is stored, and the first copy makes it the
-        // content's.
-        let Some(sealed) = seal_from_source(repair, id, sources).await? else {
-            // Not known to be gone from every destination while one could
-            // not be looked at: it may have it. The next repair tries again.
-            if unseen.is_empty() {
-                outcome.unrecoverable = Some(id.to_string());
-            }
-            unresolved(outcome, unseen);
-            return Ok(());
-        };
-        let key = FreshKey {
-            wrapped: sealed.key.wrapped.clone(),
-            eph: sealed.key.ephemeral_public_key,
-            digest: sealed.blob.digest(),
-        };
-        if let Err(reason) = propose(repair.recorder, id, key).await? {
-            for idx in lacking {
-                let dest = store_at(stores, *idx)?;
-                outcome.trouble(
-                    dest,
-                    format!("cannot repair {id} at {}: {reason}", dest.name),
-                );
-            }
-            return Ok(());
-        }
-        let mut has_copy = false;
-        for idx in lacking {
-            let dest = store_at(stores, *idx)?;
-            has_copy |= store_copy(outcome, repair, dest, id, &sealed.blob).await?;
-        }
-        outcome.repaired_by_reseal = usize::from(has_copy);
-    }
-
-    Ok(())
-}
-
-/// Nothing gave the content, and these destinations could not be looked at:
-/// they are troubles of the repair, and get no seal from it.
-fn unresolved(outcome: &mut ContentOutcome, unseen: Vec<(&Dest, String)>) {
-    for (dest, trouble) in unseen {
-        outcome.trouble(dest, trouble);
-    }
-}
-
-/// What the destinations (by index) have of one blob.
-struct Copies {
-    /// The ones that hold it: recorded, and in place as far as it was looked
-    /// at.
-    holding: Vec<usize>,
-    /// The ones that lack it: not recorded, or recorded and found gone or
-    /// damaged.
-    lacking: Vec<usize>,
-    /// The ones among them that have no record of it: what is there, if
-    /// anything, was not looked at.
-    unrecorded: Vec<usize>,
-}
-
-/// A copy to work from: the blob of the first holder that gives it as it is on
-/// record. One that cannot be read while it may be the blob keeps its record
-/// (it may be readable another time), but it is neither a source nor verified.
-/// One that gives something else is damaged, and one that is not there any
-/// more is gone: it stops counting, and gets the blob again like the others
-/// that lack it.
-///
-/// Nothing is read when no destination lacks the blob. The copy is read here,
-/// into the scratch directory when it is long, also when a deep look has read
-/// it already: a look keeps nothing of what it reads. The holders are marked
-/// for the caller to record as verified.
-async fn working_copy(
-    outcome: &mut ContentOutcome,
-    look: Look<'_>,
-    scratch: &Scratch,
-    stores: &[Dest],
-    copies: &mut Copies,
-) -> Result<Option<Spooled>> {
-    let id = look.id;
-    let mut blob = None;
-    for idx in std::mem::take(&mut copies.holding) {
-        let dest = store_at(stores, idx)?;
-        if blob.is_none() && !copies.lacking.is_empty() {
-            match read_blob(&dest.store, id, look.digest()?, scratch).await? {
-                BlobCopy::Blob(read) => blob = Some(read),
-                // Not the blob, or not there any more: found now, by
-                // reading it, and dealt with like what a look finds.
-                copy @ (BlobCopy::Damaged | BlobCopy::Gone) => {
-                    look.lose(dest)?;
-                    outcome.damaged += usize::from(matches!(copy, BlobCopy::Damaged));
-                    outcome.missing += 1;
-                    copies.lacking.push(idx);
-                    continue;
-                }
-                BlobCopy::Unread(err) => {
-                    outcome.trouble(dest, format!("cannot read {id} at {}: {err:#}", dest.name));
-                    continue;
-                }
-            }
-        }
-        outcome
-            .verified
-            .push((look.content, dest.id, CopyState::Verified));
-    }
-
-    Ok(blob)
-}
-
-/// Without a recorded copy to work from: a destination may have the blob
-/// without a record of it (a run or a repair was stopped between writing it
-/// and recording it, or the destination was removed and added again). When its
-/// bytes are those on record, the recorded key opens it, and it is the copy to
-/// work from.
-///
-/// Its destination still lacks the blob and gets it like the others: written
-/// again from these bytes and then recorded. A copy counts only once `put` has
-/// returned for it, which is what says that the file and its name are on disk,
-/// and nothing says so of a file that was found. Writing it again also makes a
-/// file of its own of a blob that was a link to something else.
-///
-/// Something of the recorded size that cannot be read may be the blob too:
-/// that is a trouble, so the content is not sealed again while it is there. A
-/// destination that could not be looked at is put in `unseen` with the reason:
-/// it does not hold a re-seal back (nothing says that anything is there), but
-/// the content is not known to be gone while it is not seen.
-async fn unrecorded_blob<'a>(
-    outcome: &mut ContentOutcome,
-    look: Look<'_>,
-    scratch: &Scratch,
-    stores: &'a [Dest],
-    copies: &Copies,
-    unseen: &mut Vec<(&'a Dest, String)>,
-) -> Result<Option<Spooled>> {
-    let Some(digest) = look.digest else {
-        return Ok(None);
-    };
-    let mut unread = Vec::new();
-    for idx in &copies.unrecorded {
-        let dest = store_at(stores, *idx)?;
-        match unrecorded_copy(dest, look.id, digest, scratch).await? {
-            Unrecorded::Blob(blob) => {
-                outcome.from_unrecorded += 1;
-                return Ok(Some(blob));
-            }
-            Unrecorded::Unread(trouble) => unread.push((dest, trouble)),
-            Unrecorded::Unseen(trouble) => unseen.push((dest, trouble)),
-            Unrecorded::Nothing => {}
-        }
-    }
-    for (dest, trouble) in unread {
-        outcome.trouble(dest, trouble);
-    }
-
-    Ok(None)
-}
-
-/// Look at the copies on record of content that no version has. Nothing is
-/// owed of it: a destination that lacks the blob does not miss it, and nothing
-/// is copied or sealed. But a run that finds the content again stores nothing
-/// where a copy is on record, so a copy that is gone or damaged has to stop
-/// counting: a repair records it as lost, like any other.
-async fn check_unused(
-    outcome: &mut ContentOutcome,
-    look: Look<'_>,
-    holders: &[i64],
-    stores: &[Dest],
-) -> Result<()> {
-    for dest in stores.iter().filter(|dest| holders.contains(&dest.id)) {
-        match look.at(dest).await? {
-            Found::InPlace => {
-                outcome
-                    .verified
-                    .push((look.content, dest.id, CopyState::Verified));
-            }
-            Found::Gone => outcome.unused_missing += 1,
-            Found::Damaged => {
-                outcome.unused_missing += 1;
-                outcome.damaged += 1;
-            }
-            Found::Unknown(trouble) => outcome.trouble(dest, trouble),
-        }
-    }
-
-    Ok(())
-}
-
-/// What a destination has of a blob that it is recorded to hold.
-enum Found {
-    /// The blob, as far as it was looked at.
-    InPlace,
-    Gone,
-    /// Something is there that is not the blob on record.
-    Damaged,
-    /// The destination could not be looked at: why, in words.
-    Unknown(String),
-}
-
-/// What is at `store` (the destination `name`) of the copy of the blob of
-/// `id`, whose digest on record is `digest`, looked at to `depth`. A copy is
-/// `Gone` only when the store confirms there is no object, and `Damaged` only
-/// on a read: a look of another size is read before it is believed, as what a
-/// look gives is the store's word for the object, and a read of another
-/// length counts only on the evidence of its body. Nothing of it is kept.
-async fn copy_at<S: BlobStore>(
-    store: &S,
-    name: &str,
-    id: &BlobId,
-    digest: BlobDigest,
-    depth: Depth,
-) -> Result<Found> {
-    let key = ObjectKey::Blob(id.clone(), digest);
-    match store.head(&key).await {
-        Ok(Some(meta)) if meta.size == digest.len && depth == Depth::Size => {
-            return Ok(Found::InPlace);
-        }
-        Ok(Some(_)) => {}
-        Ok(None) => return Ok(Found::Gone),
-        Err(err) => {
-            return Ok(Found::Unknown(format!(
-                "cannot look for {id} at {name}: {err:#}"
-            )));
-        }
-    }
-    Ok(match check_blob(store, id, digest).await? {
-        BlobCopy::Blob(()) => Found::InPlace,
-        BlobCopy::Damaged => Found::Damaged,
-        BlobCopy::Gone => Found::Gone,
-        BlobCopy::Unread(err) => Found::Unknown(format!("cannot read {id} at {name}: {err:#}")),
-    })
-}
-
-/// How the recorded copies of one blob are looked at.
-#[derive(Clone, Copy)]
-struct Look<'a> {
-    repair: Option<Repair<'a>>,
-    /// The content whose blob it is, and the blob's name.
-    content: ContentId,
-    id: &'a BlobId,
-    digest: Option<BlobDigest>,
-    depth: Depth,
-}
-
-impl Look<'_> {
-    /// What each destination has of the blob: it holds it (recorded, and in
-    /// place), it lacks it (not recorded; or recorded and found gone or
-    /// damaged), or the copy it is recorded to hold could not be looked at,
-    /// which is noted in `outcome`.
-    async fn at_all(
-        &self,
-        outcome: &mut ContentOutcome,
-        holders: &[i64],
-        stores: &[Dest],
-    ) -> Result<Copies> {
-        let mut copies = Copies {
-            holding: Vec::new(),
-            lacking: Vec::new(),
-            unrecorded: Vec::new(),
-        };
-        for (idx, dest) in stores.iter().enumerate() {
-            if !holders.contains(&dest.id) {
-                copies.lacking.push(idx);
-                copies.unrecorded.push(idx);
-                continue;
-            }
-            match self.at(dest).await? {
-                Found::InPlace => copies.holding.push(idx),
-                Found::Gone => copies.lacking.push(idx),
-                Found::Damaged => {
-                    outcome.damaged += 1;
-                    copies.lacking.push(idx);
-                }
-                Found::Unknown(trouble) => outcome.trouble(dest, trouble),
-            }
-        }
-
-        Ok(copies)
-    }
-
-    /// Look for a recorded copy. With a repair, one that is gone or damaged
-    /// stops counting at once: before the next destination is looked at, and
-    /// before anything is tried about it.
-    async fn at(&self, dest: &Dest) -> Result<Found> {
-        let found = copy_at(&dest.store, &dest.name, self.id, self.digest()?, self.depth).await?;
-        if matches!(found, Found::Gone | Found::Damaged) {
-            self.lose(dest)?;
-        }
-        Ok(found)
-    }
-
-    /// The digest that a copy on record is a copy of.
-    fn digest(&self) -> Result<BlobDigest> {
-        self.digest.ok_or_else(|| {
-            anyhow!(
-                "the catalog records a copy of {} and no blob to check it against",
-                self.id
-            )
-        })
-    }
-
-    /// With a repair, record that the destination does not hold the blob.
-    fn lose(&self, dest: &Dest) -> Result<()> {
-        if let Some(repair) = self.repair {
-            repair
-                .catalog
-                .record_copy_states(&[(self.content, dest.id, CopyState::Lost)])?;
-        }
-
-        Ok(())
-    }
-}
-
-/// What a destination that has no record of holding a blob has where the
-/// blob would be.
-enum Unrecorded {
-    /// The blob on record.
-    Blob(Spooled),
-    /// Something of the size of the blob that could not be read.
-    Unread(String),
-    /// The destination could not be looked at: nothing says that anything is
-    /// there, and nothing that nothing is.
-    Unseen(String),
-    /// Nothing that counts: no object, or one of another size or with other
-    /// bytes.
-    Nothing,
-}
-
-/// Look at a destination that has no record of holding a blob. Only what is
-/// the blob on record is a copy; anything else there is written over like any
-/// place that lacks the blob.
-async fn unrecorded_copy(
-    dest: &Dest,
-    id: &BlobId,
-    digest: BlobDigest,
-    scratch: &Scratch,
-) -> Result<Unrecorded> {
-    let key = ObjectKey::Blob(id.clone(), digest);
-    match dest.store.head(&key).await {
-        Ok(Some(meta)) if meta.size == digest.len => {}
-        Ok(_) => return Ok(Unrecorded::Nothing),
-        Err(err) => {
-            return Ok(Unrecorded::Unseen(format!(
-                "cannot look for {id} at {}, which no recorded copy gives: {err:#}",
-                dest.name
-            )));
-        }
-    }
-
-    Ok(match read_blob(&dest.store, id, digest, scratch).await? {
-        BlobCopy::Blob(blob) => Unrecorded::Blob(blob),
-        BlobCopy::Damaged | BlobCopy::Gone => Unrecorded::Nothing,
-        BlobCopy::Unread(err) => Unrecorded::Unread(format!(
-            "cannot read what is at {} in place of {id}, which no recorded copy gives: {err:#}",
-            dest.name
-        )),
-    })
-}
-
-/// Put a blob at one destination and record the copy, before anything else is
-/// waited for: a repair that is stopped after this has the copy on record
-/// (see [`write_blob`]). `false` means that the destination did not take the
-/// blob, which is noted in `outcome`: it could not be written, or another
-/// object is at its name there, which is never written over.
-async fn store_copy(
-    outcome: &mut ContentOutcome,
-    repair: Repair<'_>,
-    dest: &Dest,
-    id: &ContentId,
-    blob: &Spooled,
-) -> Result<bool> {
-    let trouble = match write_blob(repair.recorder, &dest.store, dest.id, id, blob).await? {
-        Wrote::Copy => return Ok(true),
-        Wrote::Refused(reason) => format!("cannot repair {id} at {}: {reason}", dest.name),
-        Wrote::Foreign => format!(
-            "cannot repair {id} at {}: another object is at its name, and is left as it is (it \
-             is not the blob on record: damaged, or not one this backup stored). Move it away \
-             for a repair to store {id} there",
-            dest.name
-        ),
-        Wrote::Failed(err) => format!("cannot store {id} at {}: {err:#}", dest.name),
-    };
-    outcome.trouble(dest, trouble);
-    Ok(false)
-}
-
-fn store_at(stores: &[Dest], idx: usize) -> Result<&Dest> {
-    stores
-        .get(idx)
-        .ok_or_else(|| anyhow!("store index {idx} out of range"))
-}
-
-/// Seal a content id again from one of its source files, under a fresh key,
-/// as the file is read. Nothing is recorded: the caller stores the blob and
-/// then records the key and the digest together with the copies it made.
-///
-/// Returns `Ok(None)` when there is no source path, or none of the candidate
-/// paths still reads back with matching content — i.e. the blob is genuinely
-/// unrecoverable.
-async fn seal_from_source(
-    repair: Repair<'_>,
-    id: &ContentId,
-    sources: &[PathBuf],
-) -> Result<Option<Sealed>> {
-    let sealing = Sealing {
-        public_key: repair.public_key,
-        naming_key: repair.naming_key.clone(),
-        scratch: repair.scratch.clone(),
-    };
-
-    // Find a source file that still exists and whose content matches the id. A
-    // path that is now a symlink, or leads through one, is not read: the scan does
-    // not follow links.
-    for path in sources {
-        if !is_plain_source_file(path).await {
-            continue;
-        }
-        let (sealing, source, id) = (sealing.clone(), path.clone(), *id);
-        let seal = move || sealing.seal_file(&source, &id);
-        if let Source::Sealed(sealed) = tokio::task::spawn_blocking(seal).await?? {
-            return Ok(Some(sealed));
-        }
-    }
-
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -1822,9 +922,10 @@ mod tests {
         storage::PackHash,
         utils::hash::blake3_keyed_bytes,
     };
+    use crate::{storage::spool::Spooled, utils::hash::ContentId};
     use anyhow::{Context, anyhow};
     use bip39::{Language, Mnemonic};
-    use std::fs;
+    use std::{fs, path::PathBuf};
 
     #[tokio::test]
     async fn a_publication_size_mismatch_is_checked_by_reading_the_object() -> Result<()> {
@@ -2111,12 +1212,12 @@ mod tests {
         let uploaded = true;
 
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (1, 1));
+        assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         // A check records nothing.
         assert_eq!(fx.copies(&id)?, vec![uploaded, uploaded]);
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (1, 1));
+        assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_ne!(fx.store(0)?.get(&id)?, whole);
@@ -2130,7 +1231,7 @@ mod tests {
         assert_eq!(fx.held()?, vec![true, true]);
 
         let report = deep_check(&fx).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (0, 0));
+        assert_eq!((report.pack_copies.missing, report.damaged), (0, 0));
 
         Ok(())
     }
@@ -2149,10 +1250,10 @@ mod tests {
         let uploaded = true;
 
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (0, 0));
+        assert_eq!((report.pack_copies.missing, report.damaged), (0, 0));
 
         let report = deep_check(&fx).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (1, 1));
+        assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!(fx.copies(&id)?, vec![uploaded, uploaded]);
         assert_ne!(fx.store(0)?.get(&id)?, whole);
 
@@ -2165,7 +1266,7 @@ mod tests {
             None,
         )
         .await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (1, 1));
+        assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!(report.repaired_by_copy, 0);
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_ne!(fx.store(0)?.get(&id)?, whole);
@@ -2175,7 +1276,7 @@ mod tests {
         assert_eq!(report.repaired_by_copy, 1);
         assert_eq!(fx.store(0)?.get(&id)?, whole);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
-        assert_eq!(missing_packs(&deep_check(&fx).await?)?, 0);
+        assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
         Ok(())
     }
@@ -2197,12 +1298,12 @@ mod tests {
         fx.store(1)?.remove(&id)?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (2, 1));
+        assert_eq!((report.pack_copies.missing, report.damaged), (2, 1));
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 2));
         assert_eq!(fs::read(old)?, damaged);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         assert_eq!(fx.held()?, vec![true, true]);
-        assert_eq!(missing_packs(&deep_check(&fx).await?)?, 0);
+        assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
         // Without it: the damaged copy stays where it is and goes nowhere,
         // whether a look tells that it is damaged or only reading it does.
@@ -2219,7 +1320,7 @@ mod tests {
 
             let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
             assert_eq!(report.unrecoverable, vec![id.to_hex()]);
-            assert_eq!((missing_packs(&report)?, report.damaged), (2, 1));
+            assert_eq!((report.pack_copies.missing, report.damaged), (2, 1));
             assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
             assert!(!fx.store(1)?.exists(&id));
             assert_eq!(report.missing, 2);
@@ -2265,7 +1366,7 @@ mod tests {
 
         assert_eq!(report.missing, 1);
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
-        assert_eq!((missing_packs(&report)?, report.damaged), (1, 1));
+        assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!(report.from_unrecorded, 1);
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
         assert_eq!(fx.store(1)?.get(&id)?, good);
@@ -2282,7 +1383,7 @@ mod tests {
         // The copy worked from was read whole: it is verified.
         assert_eq!(fx.copies(&id)?, vec![uploaded, true]);
         assert_eq!(fx.held()?, vec![true, true]);
-        assert_eq!(missing_packs(&deep_check(&fx).await?)?, 0);
+        assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
         Ok(())
     }
@@ -2479,7 +1580,7 @@ mod tests {
         assert_eq!((report.from_unrecorded, report.repaired_by_reseal), (0, 2));
         assert_ne!(fs::read(path)?, good);
         assert_eq!(fx.held()?, vec![true, true]);
-        assert_eq!(missing_packs(&deep_check(&fx).await?)?, 0);
+        assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
         Ok(())
     }
@@ -3243,13 +2344,7 @@ mod tests {
         let unwritable = crate::engine::testing::Unwritable::new(&fx.cfg)?;
 
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!(
-            (
-                report.pack_copies.as_ref().map(|packs| packs.checked),
-                report.missing
-            ),
-            (Some(1), 0)
-        );
+        assert_eq!((report.pack_copies.checked, report.missing), (1, 0));
 
         // The same check is all a repair does here, and it has to write.
         assert!(
@@ -3267,11 +2362,17 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         assert_eq!(fx.copies(&id)?, vec![true, true]);
         fx.store(0)?.remove(&id)?;
-        assert_eq!(missing_packs(&verify(&fx.cfg, "t", None, None).await?)?, 1);
+        assert_eq!(
+            verify(&fx.cfg, "t", None, None).await?.pack_copies.missing,
+            1
+        );
         assert_eq!(fx.copies(&id)?, vec![true, true]);
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((missing_packs(&report)?, report.repaired_by_copy), (1, 1));
+        assert_eq!(
+            (report.pack_copies.missing, report.repaired_by_copy),
+            (1, 1)
+        );
         assert_eq!(fx.copies(&id)?, vec![true, true]);
         assert_eq!(fx.held()?, vec![true, true]);
         Ok(())
@@ -3364,7 +2465,10 @@ mod tests {
         fs::remove_dir_all(dest)?;
         fs::rename(&away, dest)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((missing_packs(&report)?, report.repaired_by_copy), (0, 1));
+        assert_eq!(
+            (report.pack_copies.missing, report.repaired_by_copy),
+            (0, 1)
+        );
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
@@ -3376,14 +2480,6 @@ mod tests {
     /// all the same (a privileged user): there is nothing to test then.
     fn pack_file(fx: &Fixture, dest: usize, id: &ContentId) -> Result<PathBuf> {
         fx.store(dest)?.path(id)
-    }
-
-    fn missing_packs(report: &VerifyReport) -> Result<usize> {
-        Ok(report
-            .pack_copies
-            .as_ref()
-            .ok_or_else(|| anyhow!("expected a pack check"))?
-            .missing)
     }
 
     fn use_pack_copy(fx: &Fixture, id: &ContentId, dest: i64) -> Result<()> {
@@ -3530,7 +2626,7 @@ mod tests {
         let told = |latest: Option<i64>| {
             let (catalog, stores) = (&catalog, &stores);
             async move {
-                let mut report = VerifyReport::of(1, 0);
+                let mut report = VerifyReport::of(1);
                 let mut began = Began::of(catalog, &catalog.destinations()?)?;
                 began.latest = latest;
                 published_last(
@@ -3562,7 +2658,7 @@ mod tests {
             .map(|dest| dest.id)
             .ok_or_else(|| anyhow!("no store"))?;
         catalog.record_pack_lost(first_pack(&catalog, &id)?.pack, dest_id)?;
-        let mut report = VerifyReport::of(1, 0);
+        let mut report = VerifyReport::of(1);
         published_last(
             &catalog,
             (&stores, stores.iter()),
@@ -3588,7 +2684,7 @@ mod tests {
         let added = other.with_file_name("added");
         crate::engine::testing::set_destinations(&fx.cfg, "t", &[other, &added])?;
         let began = Began::of(&catalog, &configured)?;
-        let mut report = VerifyReport::of(1, 0);
+        let mut report = VerifyReport::of(1);
         published_last(
             &catalog,
             (&stores, stores.iter()),
@@ -3636,12 +2732,15 @@ mod tests {
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let hash = first_pack(&fx.catalog()?, &id)?.pack;
         fx.store(0)?.remove(&id)?;
-        assert_eq!(missing_packs(&verify(&fx.cfg, "t", None, None).await?)?, 1);
+        assert_eq!(
+            verify(&fx.cfg, "t", None, None).await?.pack_copies.missing,
+            1
+        );
         assert_eq!(fx.copies(&id)?, vec![true]);
 
         fs::remove_file(fx.src.join("a.txt"))?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!(missing_packs(&report)?, 1);
+        assert_eq!(report.pack_copies.missing, 1);
         assert_eq!(fx.holders(hash)?, Vec::<i64>::new());
         assert_eq!(fx.held()?, vec![false]);
         Ok(())
@@ -3764,7 +2863,10 @@ mod tests {
         // With the directory gone, the first destination is repaired as well.
         fs::remove_dir(&blob)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((missing_packs(&report)?, report.repaired_by_copy), (0, 1));
+        assert_eq!(
+            (report.pack_copies.missing, report.repaired_by_copy),
+            (0, 1)
+        );
         assert_eq!(fx.held()?, vec![true, true, true]);
 
         Ok(())
@@ -3801,7 +2903,10 @@ mod tests {
 
         fx.store(1)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((missing_packs(&report)?, report.repaired_by_copy), (0, 1));
+        assert_eq!(
+            (report.pack_copies.missing, report.repaired_by_copy),
+            (0, 1)
+        );
         assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
 
@@ -3817,7 +2922,7 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", None, None).await?;
 
-        assert_eq!(missing_packs(&report)?, 1);
+        assert_eq!(report.pack_copies.missing, 1);
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(report.repaired_by_reseal, 0);
         assert_eq!(report.unrecoverable, Vec::<String>::new());
@@ -3862,7 +2967,7 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
-        assert_eq!(missing_packs(&report)?, 1);
+        assert_eq!(report.pack_copies.missing, 1);
         assert_eq!(report.repaired_by_reseal, 1);
         assert_eq!(report.unrecoverable, Vec::<String>::new());
         assert_eq!(
@@ -3882,7 +2987,7 @@ mod tests {
 
         let _held = fx.lock()?;
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!(missing_packs(&report)?, 1);
+        assert_eq!(report.pack_copies.missing, 1);
         assert!(!fx.store(0)?.exists(&id));
 
         Ok(())
@@ -3934,18 +3039,15 @@ mod tests {
         let contents = b"stored by a run that was stopped";
         let (pack, path) = store_unused_pack(&fx, contents).await?;
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!(
-            report.pack_copies.as_ref().map(|copies| copies.checked),
-            Some(3)
-        );
+        assert_eq!(report.pack_copies.checked, 3);
         assert_eq!(report.missing, 0);
 
         fs::remove_file(path)?;
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!((missing_packs(&report)?, report.missing), (1, 0));
+        assert_eq!((report.pack_copies.missing, report.missing), (1, 0));
         assert_eq!(fx.holders(pack)?.len(), 1);
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((missing_packs(&report)?, report.missing), (1, 0));
+        assert_eq!((report.pack_copies.missing, report.missing), (1, 0));
         assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
         assert_eq!(fx.holders(pack)?, Vec::<i64>::new());
         assert_eq!(fx.held()?, vec![true, true]);
@@ -3968,10 +3070,10 @@ mod tests {
         }
         fs::write(path, bytes)?;
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (0, 0));
+        assert_eq!((report.pack_copies.missing, report.damaged), (0, 0));
         let report = deep_check(&fx).await?;
         assert_eq!(
-            (missing_packs(&report)?, report.damaged, report.missing),
+            (report.pack_copies.missing, report.damaged, report.missing),
             (1, 1, 0)
         );
         assert_eq!(fx.holders(pack)?.len(), 1);
@@ -3984,7 +3086,7 @@ mod tests {
             None,
         )
         .await?;
-        assert_eq!((missing_packs(&report)?, report.missing), (1, 0));
+        assert_eq!((report.pack_copies.missing, report.missing), (1, 0));
         assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
         assert_eq!(fx.holders(pack)?, Vec::<i64>::new());
         assert_eq!(fx.held()?, vec![true, true]);
@@ -4039,7 +3141,7 @@ mod tests {
                 );
                 assert_eq!(
                     (
-                        missing_packs(&report)?,
+                        report.pack_copies.missing,
                         report.damaged,
                         report.repaired_by_copy
                     ),
@@ -4211,7 +3313,7 @@ mod tests {
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(
             (
-                missing_packs(&report)?,
+                report.pack_copies.missing,
                 report.repaired_by_reseal,
                 report.troubles.len()
             ),
@@ -4234,7 +3336,7 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
-        assert_eq!(missing_packs(&report)?, 1);
+        assert_eq!(report.pack_copies.missing, 1);
         assert_eq!(report.repaired_by_copy, 1);
         assert_eq!(report.repaired_by_reseal, 0);
         assert_eq!(report.unrecoverable, Vec::<String>::new());
@@ -4346,7 +3448,7 @@ mod tests {
         let missing = fx.cfg.join("missing");
 
         let checked = verify_to(&fx.cfg, "t", None, None, Depth::Size, Some(&missing)).await?;
-        assert_eq!(missing_packs(&checked)?, 1);
+        assert_eq!(checked.pack_copies.missing, 1);
 
         let repaired = verify_to(
             &fx.cfg,
@@ -4377,7 +3479,6 @@ mod tests {
         let fx = setup(2).await?;
         let report = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!(report.missing, 0);
-        assert!(report.pack_copies.is_some());
         assert_eq!(report.destinations, 2);
         Ok(())
     }
@@ -4394,7 +3495,6 @@ mod tests {
         fs::remove_file(fx.src.join("dup1.txt"))?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert!(report.pack_copies.is_some());
         assert_eq!(report.repaired_by_reseal, 1);
         assert_eq!(report.unrecoverable, Vec::<String>::new());
         assert!(fx.store(0)?.exists(&id));
@@ -4411,11 +3511,8 @@ mod tests {
         fx.store(0)?.remove(&gone)?;
 
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!(
-            report.pack_copies.as_ref().map(|packs| packs.checked),
-            Some(2)
-        );
-        assert_eq!(missing_packs(&report)?, 1);
+        assert_eq!(report.pack_copies.checked, 2);
+        assert_eq!(report.pack_copies.missing, 1);
         Ok(())
     }
 
@@ -4457,7 +3554,7 @@ mod tests {
                 .all(|entry| !entry.file_name().to_string_lossy().contains("spool")))
         };
 
-        assert_eq!(missing_packs(&deep_check(&fx).await?)?, 0);
+        assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
         // One bit, far into the blob: found by reading it, and left as it is.
         // Moved away, the copy is written again from the other destination.
@@ -4467,7 +3564,7 @@ mod tests {
         }
         fx.store(0)?.put(&id, &damaged)?;
         let report = deep_check(&fx).await?;
-        assert_eq!((missing_packs(&report)?, report.damaged), (1, 1));
+        assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         fx.store(0)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
@@ -4484,7 +3581,7 @@ mod tests {
         assert_ne!(sealed_again, whole);
         assert_eq!(fx.store(1)?.get(&id)?, sealed_again);
         assert_eq!(restore_content(&fx, &id).await?, content);
-        assert_eq!(missing_packs(&deep_check(&fx).await?)?, 0);
+        assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
         assert_eq!(fx.held()?, vec![true, true]);
         assert!(scratch_is_empty()?);
 
@@ -4528,11 +3625,8 @@ mod tests {
         }
 
         let report = verify(&fx.cfg, "t", None, None).await?;
-        assert_eq!(
-            report.pack_copies.as_ref().map(|packs| packs.checked),
-            Some(12)
-        );
-        assert_eq!(missing_packs(&report)?, removed);
+        assert_eq!(report.pack_copies.checked, 12);
+        assert_eq!(report.pack_copies.missing, removed);
         Ok(())
     }
 

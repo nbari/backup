@@ -8,7 +8,8 @@ use crate::{
         testing::{namespace_dir, set_destinations},
     },
     storage::{
-        BlobStore, ObjectKey, PackHash, check_pack, local::LocalStore, read_range, store_pack,
+        BlobCopy, BlobStore, ObjectKey, PackHash, check_pack, local::LocalStore, read_range,
+        store_pack,
     },
     utils::{
         chunk::{ChunkHash, PackKey, PackKeyWrap},
@@ -136,7 +137,6 @@ async fn first_pack_run_deduplicates_contents_and_chunks_and_skips_unchanged_fil
 
     let first = backup.run().await?;
     assert!(first.stored_packs > 0);
-    assert_eq!(first.stored_blobs, 0);
     assert!(
         first
             .destinations
@@ -145,12 +145,11 @@ async fn first_pack_run_deduplicates_contents_and_chunks_and_skips_unchanged_fil
     );
     let raw = backup.raw()?;
     for (table, count) in [
-        ("Files", 3),
+        ("Contents", 3),
         ("ContentChunks", 4),
         ("Chunks", 3),
         ("Encodings", 3),
-        ("BlobCopies", 0),
-        ("PackIntents", 0),
+        ("WriteIntents", 0),
     ] {
         assert_eq!(
             raw.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
@@ -728,7 +727,7 @@ async fn a_foreign_object_conflicts_on_backfill_and_on_a_new_pack() -> Result<()
             matches!(&bad.outcome, DestinationOutcome::Failed(why) if why.contains("another object is at the name of pack"))
         );
         assert_eq!((bad.held, bad.sealed, bad.stored), (false, false, 0));
-        let intents = catalog.pack_intents(&[dest])?;
+        let intents = catalog.write_intents(&[dest])?;
         let [intent] = intents.as_slice() else {
             anyhow::bail!("expected one pack intent");
         };
@@ -811,7 +810,7 @@ async fn a_real_run_stopped_after_proposing_a_pack_is_taken_up_by_the_next_run()
         .first()
         .context("missing target")?
         .id;
-    let intents = catalog.pack_intents(&[dest])?;
+    let intents = catalog.write_intents(&[dest])?;
     assert_eq!(intents.len(), 1);
     assert_eq!(catalog.latest_version()?, None);
     assert_eq!(backup.store(0)?.list_packs().await?, []);
@@ -824,7 +823,7 @@ async fn a_real_run_stopped_after_proposing_a_pack_is_taken_up_by_the_next_run()
             .iter()
             .all(|dest| dest.held && dest.sealed)
     );
-    assert_eq!(catalog.pack_intents(&[dest])?, []);
+    assert_eq!(catalog.write_intents(&[dest])?, []);
     assert_eq!(count(&backup.raw()?, "Packs")?, 1);
     assert_eq!(count(&backup.raw()?, "Encodings")?, 1);
     Ok(())
@@ -956,7 +955,7 @@ async fn the_next_run_takes_up_stops_after_proposal_and_after_put() -> Result<()
                 .iter()
                 .all(|dest| dest.held && dest.sealed)
         );
-        assert_eq!(catalog.pack_intents(&[dest])?, []);
+        assert_eq!(catalog.write_intents(&[dest])?, []);
         let packs = store.list_packs().await?;
         assert_eq!(packs.len(), 1);
         assert_eq!(
@@ -1062,7 +1061,7 @@ async fn a_carried_subtree_spanning_pages_is_backfilled_and_restorable() -> Resu
     let catalog = backup.catalog()?;
     let original = catalog.restore_entries(first.version)?;
     assert_eq!(original.len(), 390);
-    assert_eq!(count(&backup.raw()?, "Files")?, 260);
+    assert_eq!(count(&backup.raw()?, "Contents")?, 260);
     backup.raw()?.execute(
         "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, 7, 0)",
         params![first.version, mount.as_os_str().as_encoded_bytes()],
@@ -1104,7 +1103,7 @@ async fn a_source_changed_after_scan_is_not_recorded_as_the_scanned_content() ->
     let result = run(backup.request(Some(progress))?).await?;
     let catalog = backup.catalog()?;
     assert_eq!(result.skipped_entries, 1);
-    assert_eq!(catalog.count_rows("Files")?, 0);
+    assert_eq!(catalog.count_rows("Contents")?, 0);
     assert_eq!(catalog.restore_entries(result.version)?, []);
     Ok(())
 }
@@ -1145,7 +1144,7 @@ async fn ten_pack_versions_match_snapshots_and_open_from_each_held_destination()
     .await?;
     let catalog = backup.catalog()?;
     let raw = backup.raw()?;
-    assert_eq!(catalog.count_rows("Files")?, 6);
+    assert_eq!(catalog.count_rows("Contents")?, 6);
     assert_eq!(count(&backup.raw()?, "ContentChunks")?, 6);
     assert_eq!(catalog.count_file_entries()?, 10);
     assert_eq!(catalog.count_active_file_names()?, 3);
@@ -1200,13 +1199,13 @@ async fn assert_open_manifest(
     dest: i64,
     store: &LocalStore,
 ) -> Result<()> {
-    let count: i64 = raw.query_row("SELECT chunks FROM Files WHERE hash = ?1", [id], |row| {
+    let count: i64 = raw.query_row("SELECT chunks FROM Contents WHERE hash = ?1", [id], |row| {
         row.get(0)
     })?;
     let mut query = raw.prepare(
         "SELECT c.seq, c.offset, h.hash, h.size, p.hash, p.len, pe.offset, e.enc_len,
                 e.enc_hash, e.seq, k.ident, kw.wrapped, kw.ephemeral_public_key
-         FROM Files AS f JOIN ContentChunks AS c ON c.content_id = f.file_id
+         FROM Contents AS f JOIN ContentChunks AS c ON c.content_id = f.content_id
          JOIN Chunks AS h USING (chunk_id) JOIN Encodings AS e USING (chunk_id)
          JOIN PackEntries AS pe USING (enc_id) JOIN Packs AS p USING (pack_id)
          JOIN PackCopies AS pc USING (pack_id) JOIN Keys AS k USING (key_id)

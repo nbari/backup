@@ -19,7 +19,7 @@ pub(crate) mod contract;
 
 use crate::utils::{
     chunk::{MAX_CHUNK_LEN, framed_len},
-    hash::{BlobDigest, BlobDigester, ContentId},
+    hash::{BlobDigest, BlobDigester},
 };
 use anyhow::{Result, anyhow};
 use local::LocalStore;
@@ -33,53 +33,6 @@ use std::{
     sync::Arc,
 };
 use x25519_dalek::PublicKey;
-
-/// The id of a blob: the keyed content id of what is sealed in it, in lowercase
-/// hex.
-///
-/// Only a checked id can be made, so a key that holds one is a single name that
-/// leads nowhere by itself: `/`, `..` and an absolute path are not hex. (What a
-/// backend finds under that name is the backend's: a directory store follows
-/// the links it is laid out with.)
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct BlobId(String);
-
-impl BlobId {
-    /// The shortest id: a backend may shard by the first characters of one.
-    const MIN_LEN: usize = 4;
-
-    /// Check `id` and make it a blob id.
-    ///
-    /// # Errors
-    /// Returns an error if `id` is shorter than four characters or is not
-    /// lowercase hex.
-    pub fn new(id: impl Into<String>) -> Result<Self> {
-        let id = id.into();
-        let is_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-        if id.len() < Self::MIN_LEN || !id.bytes().all(is_hex) {
-            return Err(anyhow!("invalid blob id: {id:?}"));
-        }
-
-        Ok(Self(id))
-    }
-
-    /// The id of the blob of the content `id`: its hex spelling.
-    #[must_use]
-    pub fn of(id: &ContentId) -> Self {
-        Self(id.to_hex())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for BlobId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// The plain BLAKE3 of a pack's bytes, including its salt.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -205,11 +158,6 @@ impl fmt::Display for Generation {
 /// object name of its own, under the backup's namespace.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ObjectKey {
-    /// A sealed blob: the encoding with this digest of the content with this
-    /// id. A backend may name the object by the id alone (a disk) or by both
-    /// (S3, where a write can land late and must only ever put these bytes at
-    /// its name).
-    Blob(BlobId, BlobDigest),
     /// A pack, named by its hash, with its expected length in bytes.
     Pack(PackHash, u64),
     /// The sealed catalog of a publication.
@@ -223,7 +171,6 @@ pub enum ObjectKey {
 impl ObjectKey {
     fn encoding_digest(&self) -> Option<BlobDigest> {
         match self {
-            Self::Blob(_, digest) => Some(*digest),
             Self::Pack(hash, len) => Some(BlobDigest {
                 hash: *hash.as_bytes(),
                 len: *len,
@@ -243,11 +190,9 @@ pub enum Numbered {
 }
 
 impl fmt::Display for ObjectKey {
-    /// What the object is, for a message: a blob by its content id, a
-    /// catalog and a head by their generation.
+    /// A pack is named by its hash, and a catalog or head by its generation.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Blob(id, _) => write!(f, "the blob of {id}"),
             Self::Pack(hash, _) => write!(f, "pack {hash}"),
             Self::Catalog(generation) => write!(f, "catalog {generation}"),
             Self::Head(generation) => write!(f, "head {generation}"),
@@ -256,7 +201,7 @@ impl fmt::Display for ObjectKey {
     }
 }
 
-/// The error of [`BlobStore::create_spooled`] for a blob or pack whose bytes are not
+/// The error of [`BlobStore::create_spooled`] for a pack whose bytes are not
 /// the encoding its key names: nothing is sent or written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotItsEncoding {
@@ -272,7 +217,7 @@ impl fmt::Display for NotItsEncoding {
 
 impl std::error::Error for NotItsEncoding {}
 
-/// Check the bytes against the digest named by a blob or pack key before
+/// Check the bytes against the digest named by a pack key before
 /// writing anything.
 ///
 /// # Errors
@@ -406,14 +351,6 @@ pub trait BlobStore: Send + Sync {
     /// object is absent.
     fn head(&self, key: &ObjectKey) -> impl Future<Output = Result<Option<ObjectMeta>>> + Send;
 
-    /// Every blob of the store, in no order: the ones `head` finds, and nothing
-    /// else that is kept there.
-    ///
-    /// # Errors
-    /// Returns an error if a part of the store cannot be listed: a listing is
-    /// whole or it is none.
-    fn list_blobs(&self) -> impl Future<Output = Result<Vec<(BlobId, ObjectMeta)>>> + Send;
-
     /// Every pack of the store, in no order, with its observed size.
     ///
     /// # Errors
@@ -424,7 +361,7 @@ pub trait BlobStore: Send + Sync {
     /// replaced. An object that is there already with exactly these bytes is
     /// taken as this one, once it is on disk with its name (it is synced again,
     /// so a write that stopped before that counts only now). A reader gets the
-    /// whole object or none. A blob or pack key names the encoding it accepts
+    /// whole object or none. A pack key names the encoding it accepts
     /// ([`check_encoding`]).
     ///
     /// # Errors
@@ -489,26 +426,6 @@ impl Write for Gathered {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-/// Put the blob of `id` in place at `store`, where nothing is at its name,
-/// or take the object that is there when it has exactly these bytes (it is
-/// put on disk again, so a write that stopped before that counts now). When
-/// this succeeds, `sealed` is what the store holds under the id: it is the
-/// one way a run and a repair write a blob, and what they record a copy on.
-///
-/// An object that is there with other bytes is never written over: it may be
-/// a blob sealed under a key that the catalog does not have (another
-/// encoding of the content, from another catalog), and that is
-/// [`AlreadyThere`].
-///
-/// # Errors
-/// Returns [`AlreadyThere`] for another object at the name, and an error if
-/// the blob cannot be stored or what is there cannot be read.
-pub async fn store_blob<S: BlobStore>(store: &S, id: &BlobId, sealed: &Spooled) -> Result<()> {
-    store
-        .create_spooled(&ObjectKey::Blob(id.clone(), sealed.digest()), sealed)
-        .await
 }
 
 /// Create a pack, or confirm the same bytes already at its name. The name
@@ -647,34 +564,10 @@ pub enum BlobCopy<B> {
     Unread(anyhow::Error),
 }
 
-/// Read the copy of the blob of `id` at `store` and compare it with `digest`,
-/// the digest on record of the blob. It is the one way a run and a repair
-/// read a blob that they pass on: nothing but the whole object with those
-/// bytes is one. The blob is spooled in `scratch` while it is read, so it
-/// takes no more memory than a short one, and it is handed out only when all
-/// of it was compared.
-///
-/// What is read is bounded by the length of the blob (a backend may ask for
-/// a byte past it, to see that the object ends there), and the bytes are
-/// hashed off the threads that wait for I/O.
-///
-/// # Errors
-/// Returns an error if the comparison could not be run, or if the blob could
-/// not be spooled. That the copy cannot be read is an answer
-/// ([`BlobCopy::Unread`]), not an error.
-pub async fn read_blob<S: BlobStore>(
-    store: &S,
-    id: &BlobId,
-    digest: BlobDigest,
-    scratch: &Scratch,
-) -> Result<BlobCopy<Spooled>> {
-    read_object(store, &ObjectKey::Blob(id.clone(), digest), digest, scratch).await
-}
-
 /// Read and spool a whole pack, comparing both its length and hash.
 ///
 /// # Errors
-/// See [`read_blob`].
+/// Returns an error if the read cannot be spooled or the comparison fails.
 pub async fn read_pack<S: BlobStore>(
     store: &S,
     hash: PackHash,
@@ -691,7 +584,7 @@ pub async fn read_pack<S: BlobStore>(
 /// Check a whole pack's length and hash without keeping its bytes.
 ///
 /// # Errors
-/// See [`check_blob`].
+/// Returns an error if the comparison cannot be run.
 pub async fn check_pack<S: BlobStore>(store: &S, hash: PackHash, len: u64) -> Result<BlobCopy<()>> {
     let digest = BlobDigest {
         hash: *hash.as_bytes(),
@@ -700,11 +593,11 @@ pub async fn check_pack<S: BlobStore>(store: &S, hash: PackHash, len: u64) -> Re
     check_object(store, &ObjectKey::Pack(hash, len), digest).await
 }
 
-/// [`read_blob`] for any object: a sealed catalog, which a recovery takes
+/// Read any object, such as a sealed catalog that a recovery takes
 /// only when the whole object has the digest its head names.
 ///
 /// # Errors
-/// See [`read_blob`].
+/// Returns an error if the read cannot be spooled or the comparison fails.
 pub async fn read_object<S: BlobStore>(
     store: &S,
     key: &ObjectKey,
@@ -728,37 +621,7 @@ pub async fn read_object<S: BlobStore>(
     )
 }
 
-/// [`read_blob`] without the blob: whether the copy at `store` is the blob
-/// with the digest on record. Nothing is kept of what is read.
-///
-/// # Errors
-/// Returns an error if the comparison could not be run.
-pub async fn check_blob<S: BlobStore>(
-    store: &S,
-    id: &BlobId,
-    digest: BlobDigest,
-) -> Result<BlobCopy<()>> {
-    check_object(store, &ObjectKey::Blob(id.clone(), digest), digest).await
-}
-
-/// [`check_blob`] at the name of another encoding of the content: whether the
-/// object at the name of the encoding `named` is the blob with `digest`. A
-/// conflict is looked at where it was found, which is the name of the write
-/// that found it.
-///
-/// # Errors
-/// Returns an error if the comparison could not be run.
-pub async fn check_blob_at<S: BlobStore>(
-    store: &S,
-    id: &BlobId,
-    named: BlobDigest,
-    digest: BlobDigest,
-) -> Result<BlobCopy<()>> {
-    check_object(store, &ObjectKey::Blob(id.clone(), named), digest).await
-}
-
-/// [`check_blob`] for any object: a sealed catalog or a head, which are
-/// counted only when the whole object has the digest on record.
+/// Compare a whole object with its recorded length and digest.
 ///
 /// # Errors
 /// Returns an error only when the digest could not be taken (not about the
@@ -1163,13 +1026,6 @@ impl BlobStore for Store {
         }
     }
 
-    async fn list_blobs(&self) -> Result<Vec<(BlobId, ObjectMeta)>> {
-        match self {
-            Self::Local(store) => store.list_blobs().await,
-            Self::S3(store) => Box::pin(store.list_blobs()).await,
-        }
-    }
-
     async fn list_packs(&self) -> Result<Vec<(PackHash, ObjectMeta)>> {
         match self {
             Self::Local(store) => store.list_packs().await,
@@ -1254,28 +1110,31 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let store = LocalStore::new(dir.path());
-        let id = BlobId::new("abcd0001")?;
         let blob = b"the sealed blob".to_vec();
         let digest = BlobDigest::of(&blob);
-        let key = ObjectKey::Blob(id.clone(), digest);
-        let path = dir.path().join("ab").join("cd").join("abcd0001");
+        let key = ObjectKey::Pack(PackHash::from_bytes(digest.hash), digest.len);
+        let hash = hex::encode(digest.hash);
+        let shard = hash.get(..2).ok_or_else(|| anyhow!("missing pack shard"))?;
+        let path = dir.path().join("packs").join(shard).join(hash);
         let scratch = Scratch::new(dir.path().join("scratch"));
-        let read = || read_blob(&store, &id, digest, &scratch);
+        let read = || read_object(&store, &key, digest, &scratch);
 
         assert!(matches!(read().await?, BlobCopy::Gone));
         assert!(matches!(
-            check_blob(&store, &id, digest).await?,
+            check_object(&store, &key, digest).await?,
             BlobCopy::Gone
         ));
 
-        store.put(&key, &blob).await?;
+        store
+            .create_spooled(&key, &Spooled::of(blob.clone()))
+            .await?;
         let BlobCopy::Blob(read_back) = read().await? else {
             return Err(anyhow!("the blob was not read as the blob"));
         };
         assert_eq!(read_back.digest(), digest);
         assert_eq!(read_back.in_memory(), Some(blob.as_slice()));
         assert!(matches!(
-            check_blob(&store, &id, digest).await?,
+            check_object(&store, &key, digest).await?,
             BlobCopy::Blob(())
         ));
 
@@ -1287,10 +1146,10 @@ mod tests {
         longer.push(0);
         let beginning = blob.get(..3).unwrap_or_default();
         for damaged in [other.as_slice(), longer.as_slice(), beginning, b""] {
-            store.put(&key, damaged).await?;
+            std::fs::write(&path, damaged)?;
             assert!(matches!(read().await?, BlobCopy::Damaged), "{damaged:?}");
             assert!(
-                matches!(check_blob(&store, &id, digest).await?, BlobCopy::Damaged),
+                matches!(check_object(&store, &key, digest).await?, BlobCopy::Damaged),
                 "{damaged:?}"
             );
         }
@@ -1305,12 +1164,15 @@ mod tests {
         // is unread, whatever size a look gives it, as only a read is the
         // evidence of damage.
         for bytes in [blob.as_slice(), beginning] {
-            store.put(&key, bytes).await?;
+            std::fs::write(&path, bytes)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
             if std::fs::read(&path).is_err() {
                 assert!(matches!(read().await?, BlobCopy::Unread(_)), "{bytes:?}");
                 assert!(
-                    matches!(check_blob(&store, &id, digest).await?, BlobCopy::Unread(_)),
+                    matches!(
+                        check_object(&store, &key, digest).await?,
+                        BlobCopy::Unread(_)
+                    ),
                     "{bytes:?}"
                 );
             }
@@ -1326,16 +1188,14 @@ mod tests {
     async fn a_copy_that_cannot_be_kept_is_not_judged() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = LocalStore::new(dir.path().join("store"));
-        let id = BlobId::new("abcd0001")?;
         let blob = vec![7; 10_000];
         let digest = BlobDigest::of(&blob);
-        store
-            .put(&ObjectKey::Blob(id.clone(), digest), &blob)
-            .await?;
+        let key = ObjectKey::Pack(PackHash::from_bytes(digest.hash), digest.len);
+        store.create_spooled(&key, &Spooled::of(blob)).await?;
 
         // No file can be made here, and the blob is too long for memory.
         let nowhere = Scratch::new(dir.path().join("missing")).keeping_in_memory(100);
-        let Err(err) = read_blob(&store, &id, digest, &nowhere).await else {
+        let Err(err) = read_object(&store, &key, digest, &nowhere).await else {
             return Err(anyhow!("a blob that was not kept was judged"));
         };
         assert!(
@@ -1347,43 +1207,11 @@ mod tests {
         // The copy is what it was: with room to keep it, it is the blob.
         let scratch = Scratch::new(dir.path()).keeping_in_memory(100);
         assert!(matches!(
-            read_blob(&store, &id, digest, &scratch).await?,
+            read_object(&store, &key, digest, &scratch).await?,
             BlobCopy::Blob(read) if read.digest() == digest && read.in_memory().is_none()
         ));
 
         Ok(())
-    }
-
-    #[test]
-    fn a_blob_id_is_lowercase_hex() -> Result<()> {
-        let id = "ab".repeat(32);
-        assert_eq!(BlobId::new(id.as_str())?.as_str(), id);
-        assert_eq!(BlobId::new("0a1f")?.to_string(), "0a1f");
-
-        Ok(())
-    }
-
-    /// What is not an id cannot be made a key, so no backend is ever asked for
-    /// a path of somebody's choosing.
-    #[test]
-    fn what_is_not_an_id_is_refused() {
-        for id in [
-            "",
-            "abc",
-            "../../etc/passwd",
-            "/etc/passwd",
-            "ab/cd",
-            "abcd/../../ef",
-            "zzzz",
-            "abc!",
-            "ABCD",
-            "abcd\0",
-            "abcd ",
-            ".abcd",
-            "abcdé",
-        ] {
-            assert!(BlobId::new(id).is_err(), "should refuse {id:?}");
-        }
     }
 
     #[test]
@@ -1465,9 +1293,8 @@ mod tests {
             path: dir
                 .path()
                 .join(namespace.as_str())
-                .join("ab")
-                .join("cd")
-                .join("abcd0001"),
+                .join("catalog")
+                .join("1"),
             seen: seen.clone(),
         });
         let store = Store::open(DestinationKind::Filesystem, root, &namespace)?
@@ -1487,13 +1314,12 @@ mod tests {
             // The store's share and this one.
             assert_eq!(Arc::strong_count(&guard), 2);
 
-            let key = ObjectKey::Blob(BlobId::new("abcd0001")?, BlobDigest::of(b"x"));
+            let key = ObjectKey::Catalog(Generation::new(1)?);
             let path = dir
                 .path()
                 .join(namespace().as_str())
-                .join("ab")
-                .join("cd")
-                .join("abcd0001");
+                .join("catalog")
+                .join("1");
             store.put(&key, b"x").await?;
             assert!(path.is_file());
             assert_eq!(Arc::strong_count(&guard), 2);
@@ -1534,13 +1360,12 @@ mod tests {
         for steps in 0..12 {
             stepping_runtime()?.block_on(async {
                 let (dir, store, guard, seen) = watched_store()?;
-                let key = ObjectKey::Blob(BlobId::new("abcd0001")?, BlobDigest::of(b"x"));
+                let key = ObjectKey::Catalog(Generation::new(1)?);
                 let path = dir
                     .path()
                     .join(namespace().as_str())
-                    .join("ab")
-                    .join("cd")
-                    .join("abcd0001");
+                    .join("catalog")
+                    .join("1");
 
                 let mut stepper = Stepper::hold().await?;
                 let write = tokio::spawn({
@@ -1586,13 +1411,12 @@ mod tests {
     fn a_blob_from_a_file_is_published_under_the_guard() -> Result<()> {
         stepping_runtime()?.block_on(async {
             let (dir, store, guard, seen) = watched_store()?;
-            let key = ObjectKey::Blob(BlobId::new("abcd0001")?, BlobDigest::of(b"x"));
+            let key = ObjectKey::Catalog(Generation::new(1)?);
             let path = dir
                 .path()
                 .join(namespace().as_str())
-                .join("ab")
-                .join("cd")
-                .join("abcd0001");
+                .join("catalog")
+                .join("1");
             let scratch = dir.path().join("scratch");
             std::fs::create_dir(&scratch)?;
             let mut spool = Scratch::new(&scratch).keeping_in_memory(0).spool();

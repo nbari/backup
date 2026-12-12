@@ -1,4 +1,4 @@
-//! Read the recorded copies that can supply a run of a pack catalog.
+//! Read the recorded pack copies that can supply a run.
 
 use super::{SqliteCatalog, joined_path};
 use crate::{
@@ -71,21 +71,21 @@ impl SqliteCatalog {
             "WITH wanted(hash) AS (VALUES {values}),
                   at(dest_id) AS MATERIALIZED (SELECT value FROM json_each(?)),
                   unheld(dest_id) AS MATERIALIZED (SELECT value FROM json_each(?))
-             SELECT wanted.hash, f.file_id FROM wanted LEFT JOIN Files AS f USING (hash)
+             SELECT wanted.hash, f.content_id FROM wanted LEFT JOIN Contents AS f USING (hash)
              WHERE CASE
-                 WHEN f.file_id IS NULL THEN 1
+                 WHEN f.content_id IS NULL THEN 1
                  WHEN NOT EXISTS (SELECT 1 FROM at) THEN 0
                  WHEN (SELECT count(*) FROM unheld) < (SELECT count(*) FROM at)
                   AND EXISTS (
                      SELECT 1 FROM Entries AS e
-                     WHERE e.file_id = f.file_id AND e.last_version IS NULL
+                     WHERE e.content_id = f.content_id AND e.last_version IS NULL
                  ) THEN EXISTS (
                      SELECT 1 FROM unheld AS d CROSS JOIN ContentChunks AS c
-                     WHERE c.content_id = f.file_id AND {missing}
+                     WHERE c.content_id = f.content_id AND {missing}
                  )
                  ELSE EXISTS (
                      SELECT 1 FROM ContentChunks AS c CROSS JOIN at AS d
-                     WHERE c.content_id = f.file_id AND {missing}
+                     WHERE c.content_id = f.content_id AND {missing}
                  )
              END",
             missing = missing!("c.chunk_id", "d.dest_id")
@@ -129,22 +129,22 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(
             "WITH same_content AS MATERIALIZED (
-                 SELECT file_id, entry_id FROM Entries
-                 WHERE last_version IS NULL AND file_id = ?1 AND entry_id > ?2
+                 SELECT content_id, entry_id FROM Entries
+                 WHERE last_version IS NULL AND content_id = ?1 AND entry_id > ?2
                  ORDER BY entry_id LIMIT ?3
              ), later_contents AS (
-                 SELECT file_id, entry_id FROM Entries
-                 WHERE last_version IS NULL AND file_id > ?1
-                 ORDER BY file_id, entry_id LIMIT (SELECT ?3 - count(*) FROM same_content)
+                 SELECT content_id, entry_id FROM Entries
+                 WHERE last_version IS NULL AND content_id > ?1
+                 ORDER BY content_id, entry_id LIMIT (SELECT ?3 - count(*) FROM same_content)
              ), page AS (
                  SELECT * FROM same_content UNION ALL SELECT * FROM later_contents
              )
-             SELECT page.file_id, page.entry_id, p.path, e.name, f.hash
+             SELECT page.content_id, page.entry_id, p.path, e.name, f.hash
              FROM page
              CROSS JOIN Entries AS e USING (entry_id)
              CROSS JOIN Paths AS p USING (path_id)
-             JOIN Files AS f ON f.file_id = page.file_id
-             ORDER BY page.file_id, page.entry_id",
+             JOIN Contents AS f ON f.content_id = page.content_id
+             ORDER BY page.content_id, page.entry_id",
         )?;
         let rows = query.query_map(params![after.0, after.1, PAGE], |row| {
             Ok(ActiveFile {
@@ -163,8 +163,8 @@ impl SqliteCatalog {
         let mut query = conn.prepare_cached(
             "SELECT e.entry_id, p.path, e.name, f.hash FROM Entries AS e
              CROSS JOIN Paths AS p USING (path_id)
-             JOIN Files AS f ON f.file_id = e.file_id
-             WHERE e.file_id = ?1 AND e.entry_id > ?2 AND e.last_version IS NULL
+             JOIN Contents AS f ON f.content_id = e.content_id
+             WHERE e.content_id = ?1 AND e.entry_id > ?2 AND e.last_version IS NULL
              ORDER BY e.entry_id LIMIT ?3",
         )?;
         let rows = query.query_map(params![content, after, PAGE], |row| {
@@ -263,13 +263,13 @@ impl SqliteCatalog {
                     SELECT 1 FROM Chunks AS h WHERE h.hash = ?1
                       AND EXISTS (
                           SELECT 1 FROM ContentChunks AS c
-                          CROSS JOIN Entries AS e ON e.file_id = c.content_id
+                          CROSS JOIN Entries AS e ON e.content_id = c.content_id
                           WHERE c.chunk_id = h.chunk_id
                       )
                       AND NOT EXISTS (
                           SELECT 1 FROM Encodings AS enc
                           CROSS JOIN PackEntries AS pe USING (enc_id)
-                          CROSS JOIN PackIntents AS pi USING (pack_id)
+                          CROSS JOIN WriteIntents AS pi USING (pack_id)
                           WHERE enc.chunk_id = h.chunk_id AND pi.state = 'intended'
                       )
                       AND EXISTS (SELECT 1 FROM json_each(?2) AS d WHERE ",
@@ -351,19 +351,19 @@ impl SqliteCatalog {
                  CROSS JOIN Packs AS p USING (pack_id)
              WHERE EXISTS (
                  SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id
-                 UNION ALL SELECT 1 FROM PackIntents WHERE pack_id = p.pack_id
+                 UNION ALL SELECT 1 FROM WriteIntents WHERE pack_id = p.pack_id
              ) AND EXISTS (
                  SELECT 1 FROM json_each(?2) AS d
                  WHERE NOT EXISTS (
                      SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id AND dest_id = d.value
                  ) AND NOT EXISTS (
-                     SELECT 1 FROM PackIntents
+                     SELECT 1 FROM WriteIntents
                      WHERE pack_id = p.pack_id AND dest_id = d.value AND state = 'conflict'
                  ) AND EXISTS (
                      SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
                      WHERE pe.pack_id = p.pack_id AND EXISTS (
                          SELECT 1 FROM ContentChunks AS c
-                         CROSS JOIN Entries AS f ON f.file_id = c.content_id
+                         CROSS JOIN Entries AS f ON f.content_id = c.content_id
                          WHERE c.chunk_id = e.chunk_id
                      ) AND ",
                 missing!("e.chunk_id", "d.value"),
@@ -388,7 +388,7 @@ impl SqliteCatalog {
         let mut query = conn.prepare_cached(
             "SELECT pack_id, hash, len FROM Packs WHERE orphaned = 1 AND pack_id > ?1
              AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = Packs.pack_id)
-             AND NOT EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = Packs.pack_id)
+             AND NOT EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = Packs.pack_id)
              ORDER BY pack_id LIMIT ?2",
         )?;
         let rows = query.query_map(params![after, PAGE], |row| {
@@ -466,13 +466,13 @@ impl SqliteCatalog {
              ), d.value IN (SELECT value FROM json_each(?2)) AND NOT EXISTS (
                  SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = d.value
              ) AND NOT EXISTS (
-                 SELECT 1 FROM PackIntents WHERE pack_id = ?1 AND dest_id = d.value
+                 SELECT 1 FROM WriteIntents WHERE pack_id = ?1 AND dest_id = d.value
                    AND state = 'conflict'
              ) AND EXISTS (
                  SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
                  WHERE pe.pack_id = ?1 AND (NOT ?4 OR EXISTS (
                      SELECT 1 FROM ContentChunks AS c
-                     CROSS JOIN Entries AS f ON f.file_id = c.content_id
+                     CROSS JOIN Entries AS f ON f.content_id = c.content_id
                      WHERE c.chunk_id = e.chunk_id
                  )) AND ",
             missing!("e.chunk_id", "d.value"),
@@ -541,7 +541,7 @@ impl RepairWork {
              SELECT c.content_id FROM json_each(?1) AS chunk
              CROSS JOIN ContentChunks AS c ON c.chunk_id = chunk.value
              WHERE EXISTS (
-                 SELECT 1 FROM Entries AS e WHERE e.file_id = c.content_id {active}
+                 SELECT 1 FROM Entries AS e WHERE e.content_id = c.content_id {active}
              )"
         );
         let mut insert = self.0.prepare_cached(&sql)?;
@@ -563,7 +563,7 @@ impl RepairWork {
     pub(crate) fn content_page(&mut self, after: i64) -> Result<Vec<(i64, ContentId)>> {
         let mut query = self.0.prepare_cached(
             "SELECT c.content_id, f.hash FROM repair_contents AS c
-             CROSS JOIN Files AS f ON f.file_id = c.content_id
+             CROSS JOIN Contents AS f ON f.content_id = c.content_id
              WHERE c.content_id > ?1 ORDER BY c.content_id LIMIT ?2",
         )?;
         let rows = query.query_map(params![after, PAGE], |row| Ok((row.get(0)?, row.get(1)?)))?;

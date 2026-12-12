@@ -3,7 +3,6 @@ mod repair;
 use super::super::{Began, published_last, usable_stores, verify_to};
 use super::*;
 use crate::{
-    db::sqlite::Layout,
     engine::{
         create::{CreateBackupRequest, created},
         lock::CatalogLock,
@@ -136,9 +135,9 @@ impl Backup {
     }
 }
 
-fn counts(report: &VerifyReport) -> Result<(usize, usize, usize, usize)> {
-    let packs = report.pack_copies.as_ref().context("no pack counts")?;
-    Ok((packs.checked, packs.missing, report.damaged, report.missing))
+fn counts(report: &VerifyReport) -> (usize, usize, usize, usize) {
+    let packs = &report.pack_copies;
+    (packs.checked, packs.missing, report.damaged, report.missing)
 }
 
 #[tokio::test]
@@ -149,10 +148,10 @@ async fn a_pack_cut_short_is_found_by_its_size() -> Result<()> {
     fs::OpenOptions::new().write(true).open(&pack)?.set_len(1)?;
 
     let report = backup.verify(Depth::Size).await?;
-    assert_eq!(counts(&report)?, (2, 1, 1, 0));
+    assert_eq!(counts(&report), (2, 1, 1, 0));
     assert!(report.troubles.is_empty());
     fs::remove_file(&pack)?;
-    assert_eq!(counts(&backup.verify(Depth::Size).await?)?, (2, 1, 0, 0));
+    assert_eq!(counts(&backup.verify(Depth::Size).await?), (2, 1, 0, 0));
     let catalog = backup.catalog()?;
     assert_eq!(catalog.losses()?, 0);
     assert!(
@@ -173,8 +172,8 @@ async fn a_pack_with_other_bytes_is_found_by_reading_it() -> Result<()> {
     *bytes.last_mut().context("empty pack")? ^= 1;
     fs::write(&pack, bytes)?;
 
-    assert_eq!(counts(&backup.verify(Depth::Size).await?)?, (2, 0, 0, 0));
-    assert_eq!(counts(&backup.verify(Depth::Bytes).await?)?, (2, 1, 1, 0));
+    assert_eq!(counts(&backup.verify(Depth::Size).await?), (2, 0, 0, 0));
+    assert_eq!(counts(&backup.verify(Depth::Bytes).await?), (2, 1, 1, 0));
     assert_eq!(backup.catalog()?.losses()?, 0);
     Ok(())
 }
@@ -219,7 +218,7 @@ async fn a_destination_that_is_not_mounted_is_unread() -> Result<()> {
     fs::rename(dest, dest.with_file_name("away"))?;
     fs::create_dir(dest)?;
     let report = backup.verify(Depth::Size).await?;
-    assert_eq!(counts(&report)?, (1, 0, 0, 0));
+    assert_eq!(counts(&report), (1, 0, 0, 0));
     assert!(
         report
             .troubles
@@ -248,7 +247,7 @@ async fn an_unreadable_destination_is_not_reported_as_missing_its_chunks() -> Re
         .id;
     let page = catalog.packs_page(dest, i64::MIN, 2)?;
     catalog.record_pack_lost(page.last().context("no pack")?.hash, dest)?;
-    assert_eq!(counts(&backup.verify(Depth::Bytes).await?)?, (3, 0, 0, 1));
+    assert_eq!(counts(&backup.verify(Depth::Bytes).await?), (3, 0, 0, 1));
 
     let namespace = namespace_dir(backup.dest()?)?;
     let packs = namespace.join("packs");
@@ -256,7 +255,7 @@ async fn an_unreadable_destination_is_not_reported_as_missing_its_chunks() -> Re
     let report = backup.verify(Depth::Bytes).await;
     fs::set_permissions(&packs, fs::Permissions::from_mode(0o700))?;
     let report = report?;
-    assert_eq!(counts(&report)?, (2, 0, 0, 0));
+    assert_eq!(counts(&report), (2, 0, 0, 0));
     assert!(
         report
             .troubles
@@ -285,7 +284,7 @@ async fn uncopied_chunks_of_old_and_new_versions_are_owed_once_each() -> Result<
     set_destinations(backup.root(), "t", &dests)?;
     let report = backup.verify(Depth::Bytes).await?;
     let copies = (first.stored_packs + changed.stored_packs) * backup.dests.len();
-    assert_eq!(counts(&report)?, (copies, 0, 0, 3));
+    assert_eq!(counts(&report), (copies, 0, 0, 3));
 
     let output = TempRoot::new()?;
     for (version, expected) in [
@@ -342,10 +341,14 @@ const INVALID_CATALOGS: &[(bool, &str, &str)] = &[
         "UPDATE ContentChunks SET offset = offset - 1 WHERE seq = 1",
         "has extent at",
     ),
-    (false, "UPDATE Files SET size = size + 1", "extents end at"),
     (
         false,
-        "UPDATE Files SET chunks = chunks + 1",
+        "UPDATE Contents SET size = size + 1",
+        "extents end at",
+    ),
+    (
+        false,
+        "UPDATE Contents SET chunks = chunks + 1",
         "wrong number of extents",
     ),
     (
@@ -449,7 +452,7 @@ async fn an_empty_file_and_an_empty_source_pass_and_seal() -> Result<()> {
         assert!(seals.iter().all(|seal| seal.sealed));
 
         let report = backup.verify(Depth::Bytes).await?;
-        assert_eq!(counts(&report)?, (0, 0, 0, 0));
+        assert_eq!(counts(&report), (0, 0, 0, 0));
         assert_eq!(report.lost_catalogs, Vec::<String>::new());
         assert!(report.troubles.is_empty());
         if has_file {
@@ -487,7 +490,7 @@ async fn overlapping_entry_histories_fail_on_packs() -> Result<()> {
     let first = backup.run().await?;
     fs::write(backup.source.join("a"), b"new bytes")?;
     let second = backup.run().await?;
-    assert_eq!(backup.catalog()?.check()?, Layout::Packs);
+    backup.catalog()?.check()?;
     assert_eq!(
         backup.raw()?.execute(
             "UPDATE Entries SET last_version = ?1
@@ -553,7 +556,7 @@ async fn a_pack_check_runs_after_the_first_copy_is_recorded_without_the_lock() -
         );
 
         let report = backup.verify(Depth::Size).await?;
-        assert_eq!(counts(&report)?, (3, 0, 0, 0));
+        assert_eq!(counts(&report), (3, 0, 0, 0));
         assert!(report.troubles.is_empty());
         assert_eq!(report.lost_catalogs, Vec::<String>::new());
         assert_eq!(catalog.losses()?, 0);
@@ -576,10 +579,10 @@ async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
     let remaining = backup.dests.last().context("no destination")?;
     set_destinations(backup.root(), "t", &[remaining])?;
 
-    let mut report = VerifyReport::of(stores.len(), 0);
+    let mut report = VerifyReport::of(stores.len());
     check(&catalog, Depth::Size, &stores, &mut report).await?;
     assert_eq!(report.destinations, 1);
-    assert_eq!(counts(&report)?, (1, 0, 0, 0));
+    assert_eq!(counts(&report), (1, 0, 0, 0));
     published_last(
         &catalog,
         (&stores, stores.iter()),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    db::sqlite::PackIntent,
+    db::sqlite::WriteIntent,
     engine::pack::PackBuilder,
     storage::{
         Namespace, Store,
@@ -71,7 +71,7 @@ impl Backup {
             .collect())
     }
 
-    fn propose(&self, at: &[i64]) -> Result<(Spooled, Vec<PackIntent>)> {
+    fn propose(&self, at: &[i64]) -> Result<(Spooled, Vec<WriteIntent>)> {
         let keys = wkey::cached_keys(self.root(), "t")?;
         let mut builder = PackBuilder::new(&Scratch::new(self.root()))?;
         builder.push(CONTENT, &keys.naming_key)?;
@@ -144,7 +144,7 @@ impl Backup {
     async fn assert_clean(&self) -> Result<()> {
         let report = self.verify(Depth::Bytes).await?;
         assert_eq!(report.missing, 0);
-        assert_eq!(report.pack_copies.context("no counts")?.missing, 0);
+        assert_eq!(report.pack_copies.missing, 0);
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert!(
             report.lost_catalogs.is_empty(),
@@ -189,7 +189,7 @@ async fn a_write_stopped_after_its_put_is_taken_by_the_next_command() -> Result<
             assert_eq!(report.repaired_by_copy + report.repaired_by_reseal, 0);
             assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
         }
-        assert_eq!(backup.catalog()?.pack_intents(&ids)?, []);
+        assert_eq!(backup.catalog()?.write_intents(&ids)?, []);
         for id in ids {
             assert_eq!(backup.copies(id)?, vec![expected]);
         }
@@ -218,7 +218,7 @@ async fn a_write_stopped_before_its_put_is_given_up() -> Result<()> {
 
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!(report.missing, 2);
-    assert_eq!(backup.catalog()?.pack_intents(&ids)?, []);
+    assert_eq!(backup.catalog()?.write_intents(&ids)?, []);
     assert_eq!(backup.encodings()?, []);
     assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
 
@@ -258,7 +258,7 @@ async fn another_object_where_a_write_was_intended_is_left_as_it_is() -> Result<
         assert_eq!(fs::read(&path)?, foreign);
         backup.assert_conflict(&report, first)?;
         let catalog = backup.catalog()?;
-        assert!(matches!(catalog.pack_intents(&ids)?.as_slice(), [intent] if intent.conflict));
+        assert!(matches!(catalog.write_intents(&ids)?.as_slice(), [intent] if intent.conflict));
         // The conflict does not block a fresh encoding at the same destination.
         assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
 
@@ -267,7 +267,7 @@ async fn another_object_where_a_write_was_intended_is_left_as_it_is() -> Result<
         fs::remove_file(path)?;
         let report = backup.repair(Depth::Bytes).await?;
         assert!(report.troubles.is_empty());
-        assert_eq!(catalog.pack_intents(&ids)?, []);
+        assert_eq!(catalog.write_intents(&ids)?, []);
         backup.assert_clean().await?;
     }
     Ok(())
@@ -562,7 +562,7 @@ async fn a_write_that_cannot_be_told_keeps_its_key() -> Result<()> {
             vec![remote]
         };
         let (pack, _) = backup.propose(&at)?;
-        let intents = backup.catalog()?.pack_intents(&[remote])?;
+        let intents = backup.catalog()?.write_intents(&[remote])?;
         let intent = intents.first().context("missing intent")?;
         store_pack(&store, &pack).await?;
         if put_at_second {
@@ -579,13 +579,13 @@ async fn a_write_that_cannot_be_told_keeps_its_key() -> Result<()> {
                 .any(|trouble| trouble.contains("cannot tell what a write"))
         );
         assert_eq!(report.repaired_by_reseal, 0);
-        assert_eq!(backup.catalog()?.pack_intents(&at)?, intents);
+        assert_eq!(backup.catalog()?.write_intents(&at)?, intents);
         assert_eq!(backup.encodings()?, before);
         assert_eq!(backup.catalog()?.losses()?, 2);
 
         deny.store(false, Ordering::Relaxed);
         assert!(backup.repair(Depth::Bytes).await?.troubles.is_empty());
-        assert_eq!(backup.catalog()?.pack_intents(&at)?, []);
+        assert_eq!(backup.catalog()?.write_intents(&at)?, []);
         assert!(backup.copies(remote)?.contains(&intent.hash));
         assert_eq!(backup.encodings()?, before);
         assert_eq!(backup.seals(version)?, vec![(true, true); 3]);
@@ -789,7 +789,7 @@ async fn an_unreadable_unrecorded_copy_keeps_the_last_pack_map() -> Result<()> {
             .any(|why| why.contains("cannot check pack"))
     );
     assert_eq!(backup.encodings()?, before);
-    assert_eq!(backup.catalog()?.pack_intents(&[remote])?, []);
+    assert_eq!(backup.catalog()?.write_intents(&[remote])?, []);
     assert_eq!(backup.seals(version)?, vec![(false, false); 3]);
 
     deny.store(false, Ordering::Relaxed);
@@ -858,7 +858,7 @@ async fn a_repair_stopped_at_its_second_write_is_taken_up_by_the_next_repair() -
         Err(err) if format!("{err:#}").contains("stop repair before the second write")
     ));
     let catalog = backup.catalog()?;
-    let intents = catalog.pack_intents(&ids)?;
+    let intents = catalog.write_intents(&ids)?;
     let intent = intents.first().context("missing intended second write")?;
     assert_eq!(intents.len(), 1);
     assert_eq!(intent.dest_id, second);
@@ -867,7 +867,7 @@ async fn a_repair_stopped_at_its_second_write_is_taken_up_by_the_next_repair() -
 
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
-    assert_eq!(catalog.pack_intents(&ids)?, []);
+    assert_eq!(catalog.write_intents(&ids)?, []);
     for id in ids {
         assert_eq!(backup.copies(id)?, vec![intent.hash]);
     }

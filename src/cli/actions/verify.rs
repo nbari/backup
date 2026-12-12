@@ -88,77 +88,34 @@ fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Optio
 /// record of a copy that is gone still stands (the next run would go by it). A
 /// repair has dealt with both, except for the content it could not recover.
 fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Option<String> {
-    if let Some(packs) = &report.pack_copies {
-        let mut lacks = Vec::new();
-        if !repair && packs.missing > 0 {
-            lacks.push(format!(
-                "{} recorded pack copy(ies) are gone or damaged.{}",
-                packs.missing,
-                damaged_note(report)
-            ));
-        }
-        if report.missing > 0 {
-            lacks.push(format!("Missing chunk copies: {}.", report.missing));
-        }
-        if !report.lost_catalogs.is_empty() {
-            lacks.push(format!(
-                "What was backed up last cannot be recovered from {} destination(s) alone.",
-                report.lost_catalogs.len()
-            ));
-        }
-        if !repair && (packs.missing > 0 || report.missing > 0 || !report.lost_catalogs.is_empty())
-        {
-            lacks.push(format!(
-                "Run `{}` to repair the destination(s).",
-                repair_command(name, deep)
-            ));
-        }
-        return (!lacks.is_empty()).then(|| lacks.join("\n"));
-    }
-
-    if repair {
-        let mut lacks = Vec::new();
-        if !report.unrecoverable.is_empty() {
-            lacks.push(format!(
-                "{} content object(s) could not be recovered: they are gone from every \
-                 destination and the source files are missing or changed.",
-                report.unrecoverable.len()
-            ));
-        }
-        if !report.lost_catalogs.is_empty() {
-            lacks.push(format!(
-                "The catalog could not be published again at {} destination(s).",
-                report.lost_catalogs.len()
-            ));
-        }
-        return (!lacks.is_empty()).then(|| lacks.join("\n"));
-    }
-
     let mut lacks = Vec::new();
+    if !repair && report.pack_copies.missing > 0 {
+        lacks.push(format!(
+            "{} recorded pack copy(ies) are gone or damaged.{}",
+            report.pack_copies.missing,
+            damaged_note(report)
+        ));
+    }
     if report.missing > 0 {
-        lacks.push(format!("{} blob copy(ies) are missing", report.missing));
+        lacks.push(format!("Missing chunk copies: {}.", report.missing));
     }
     if !report.lost_catalogs.is_empty() {
         lacks.push(format!(
-            "what was backed up last cannot be recovered from {} destination(s) alone",
+            "What was backed up last cannot be recovered from {} destination(s) alone.",
             report.lost_catalogs.len()
         ));
     }
-    if report.unused_missing > 0 {
+    if !repair
+        && (report.pack_copies.missing > 0
+            || report.missing > 0
+            || !report.lost_catalogs.is_empty())
+    {
         lacks.push(format!(
-            "{} copy(ies) on record of content that no version uses are gone",
-            report.unused_missing
+            "Run `{}` to repair the destination(s).",
+            repair_command(name, deep)
         ));
     }
-    if lacks.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{}.{} Run `{}`.",
-        lacks.join(", and "),
-        damaged_note(report),
-        repair_command(name, deep)
-    ))
+    (!lacks.is_empty()).then(|| lacks.join("\n"))
 }
 
 /// The repair that puts right what a check found. What a deep check found is
@@ -302,93 +259,7 @@ fn print_packs(
 }
 
 fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
-    if let Some(packs) = &report.pack_copies {
-        print_packs(name, repair, deep, report, packs);
-        return;
-    }
-
-    println!(
-        "Verified {} content object(s) across {} destination(s) for \"{name}\".",
-        report.content_ids, report.destinations
-    );
-
-    if report.unused_missing > 0 {
-        // Not missing from any version: only the record of it was wrong.
-        if repair {
-            println!(
-                "Dropped the record of {} missing copy(ies) of content that no version uses.",
-                report.unused_missing
-            );
-        } else {
-            println!(
-                "Missing copies of content that no version uses: {}. Run `{}` to drop their \
-                 records.",
-                report.unused_missing,
-                repair_command(name, deep)
-            );
-        }
-    }
-    if report.damaged > 0 {
-        println!(
-            "Damaged copies (in place, and not the bytes that were stored): {}. They count as \
-             missing.",
-            report.damaged
-        );
-    }
-    print_lost_catalogs(name, repair, deep, report);
-    if report.missing == 0 {
-        if report.troubles.is_empty()
-            && report.unused_missing == 0
-            && report.lost_catalogs.is_empty()
-            && report.republished.is_empty()
-        {
-            if deep {
-                println!("All blobs present, with the bytes that were stored. Nothing to repair.");
-            } else {
-                println!("All blobs present. Nothing to repair.");
-            }
-        }
-        return;
-    }
-
-    println!("Missing blob copies: {}.", report.missing);
-
-    if !repair {
-        println!("Run `{}` to restore them.", repair_command(name, deep));
-        return;
-    }
-
-    if report.from_unrecorded > 0 {
-        println!(
-            "Found {} object(s) in a copy that was in place without a record (no recorded copy \
-             could be used).",
-            report.from_unrecorded
-        );
-    }
-    if report.repaired_by_copy > 0 {
-        println!(
-            "Repaired {} copy(ies) from a healthy destination.",
-            report.repaired_by_copy
-        );
-    }
-    if report.repaired_by_reseal > 0 {
-        println!(
-            "Re-sealed {} object(s) from source files.",
-            report.repaired_by_reseal
-        );
-    }
-    if report.unrecoverable.is_empty() {
-        if report.troubles.is_empty() {
-            println!("All missing blobs repaired.");
-        }
-    } else {
-        println!(
-            "{} object(s) could NOT be recovered (gone from every destination and the \
-             source files are missing or changed):",
-            report.unrecoverable.len()
-        );
-        print_unrecoverable_ids(report);
-    }
+    print_packs(name, repair, deep, report, &report.pack_copies);
 }
 
 fn print_unrecoverable_ids(report: &VerifyReport) {
@@ -453,13 +324,11 @@ mod tests {
     fn report() -> VerifyReport {
         VerifyReport {
             destinations: 2,
-            content_ids: 0,
-            pack_copies: Some(crate::engine::verify::PackCopiesChecked {
+            pack_copies: crate::engine::verify::PackCopiesChecked {
                 checked: 5,
                 missing: 0,
-            }),
+            },
             missing: 0,
-            unused_missing: 0,
             damaged: 0,
             from_unrecorded: 0,
             repaired_by_copy: 0,
@@ -474,10 +343,10 @@ mod tests {
     #[test]
     fn pack_repair_fails_for_chunks_still_owed() {
         let repaired = VerifyReport {
-            pack_copies: Some(crate::engine::verify::PackCopiesChecked {
+            pack_copies: crate::engine::verify::PackCopiesChecked {
                 checked: 2,
                 missing: 1,
-            }),
+            },
             damaged: 1,
             repaired_by_copy: 1,
             ..report()
@@ -515,10 +384,10 @@ mod tests {
 
         // A recorded pack can be missing without leaving any version short of chunks.
         let damaged = VerifyReport {
-            pack_copies: Some(PackCopiesChecked {
+            pack_copies: PackCopiesChecked {
                 checked: 5,
                 missing: 2,
-            }),
+            },
             damaged: 1,
             ..report()
         };

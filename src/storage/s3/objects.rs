@@ -1,4 +1,4 @@
-//! The store as a [`BlobStore`]: the listings of numbered objects, blobs and packs,
+//! The store as a [`BlobStore`]: the listings of numbered objects and packs,
 //! the sweep of stopped uploads, and deletes, beside the reads and writes of
 //! `read`, `write` and `multipart`.
 
@@ -7,7 +7,7 @@ use super::{
     error::{Kind, Op},
 };
 use crate::storage::{
-    BlobId, BlobStore, Generation, Numbered, ObjectKey, ObjectMeta, PackHash, spool::Spooled,
+    BlobStore, Generation, Numbered, ObjectKey, ObjectMeta, PackHash, spool::Spooled,
 };
 use anyhow::Result;
 use s3m_core::s3::{
@@ -63,24 +63,6 @@ impl BlobStore for S3Store {
 
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
         Ok(self.look(key).await?)
-    }
-
-    async fn list_blobs(&self) -> Result<Vec<(BlobId, ObjectMeta)>> {
-        let mut blobs = Vec::new();
-        let root = self.root();
-        self.list(
-            &root.blobs(),
-            self.inner.policy.page,
-            &Listing("the blobs"),
-            |entry| {
-                if let Some((id, _)) = root.blob(&entry.key) {
-                    blobs.push((id, ObjectMeta { size: entry.size }));
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        Ok(blobs)
     }
 
     async fn list_packs(&self) -> Result<Vec<(PackHash, ObjectMeta)>> {

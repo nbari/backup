@@ -5,28 +5,24 @@ pub(super) use packs::{RepairTarget, repair as repair_packs};
 
 use crate::{
     db::sqlite::{
-        CachedFiles, Carried, Destination, DestinationSeal, Layout, MountPoint, ScanRecord,
-        ScannedEntry, ScannedFile, SqliteCatalog, UnreadRoot,
+        CachedFiles, Carried, Destination, DestinationSeal, MountPoint, ScanRecord, ScannedEntry,
+        ScannedFile, SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
-        seal::{Sealed, Sealing, Source},
         walk::{
             Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
             unmounted_above, unmounted_at, volume_gone, volume_of, walk,
         },
         wkey,
-        write::{FreshKey, Place, Recorder, Wrote, propose, reconcile, write_blob},
+        write::{Place, Recorder, Wrote, reconcile},
     },
-    storage::{
-        BlobCopy, BlobId, Namespace, Store, read_blob,
-        spool::{Scratch, Spooled},
-    },
+    storage::{Namespace, Store, spool::Scratch},
     utils::{
         format::escaped_path,
-        hash::{BlobDigest, ContentId, Hashed, hash_observed, hash_observed_at, open_plain},
+        hash::{ContentId, Hashed, hash_observed, hash_observed_at, open_plain},
         stat::{Observed, Special, Unchecked},
         tag::CatalogKey,
     },
@@ -104,7 +100,7 @@ pub struct RunBackupRequest {
     /// more, for good: the directories are walked as they are, and what was
     /// below them and is not there now ends.
     pub accept_unmounted: Vec<PathBuf>,
-    /// Where a blob that is too long for memory is kept while it is stored:
+    /// Where a pack that is too long for memory is kept while it is stored:
     /// the configuration directory when there is none.
     pub temp_dir: Option<PathBuf>,
     pub progress: Option<ProgressCallback>,
@@ -135,9 +131,6 @@ pub struct RunBackupResult {
     pub torn_files: usize,
     pub skipped_entries: usize,
     pub skipped_files_log: PathBuf,
-    /// Number of content blobs written this run; one that went to several
-    /// destinations counts once.
-    pub stored_blobs: usize,
     /// Number of distinct packs created or copied at one or more destinations.
     pub stored_packs: usize,
     /// Number of usable destinations the objects were written to.
@@ -153,9 +146,9 @@ pub struct DestinationReport {
     pub target: String,
     /// Objects written to it this run.
     pub stored: usize,
-    /// Whether it holds every blob of the run's version.
+    /// Whether it holds every chunk of the run's version.
     pub held: bool,
-    /// Whether the run's version is sealed there: it holds every blob of the
+    /// Whether the run's version is sealed there: it holds every chunk of the
     /// version and the catalog published there has the version, so the version
     /// can be recovered from this destination alone.
     pub sealed: bool,
@@ -170,8 +163,8 @@ pub enum DestinationOutcome {
     /// recovered from, and it is at no path until `edit` points it at one.
     Detached,
     /// The destination did not get everything; this is the first error. After
-    /// a blob could not be written the run left the destination alone and went
-    /// on with the others. A blob that could not be read from the destinations
+    /// a pack could not be written the run left the destination alone and went
+    /// on with the others. A pack that could not be read from the destinations
     /// holding it is missing here alone: the run went on storing the rest.
     Failed(String),
 }
@@ -187,43 +180,6 @@ struct Target {
     seen: u64,
 }
 
-/// How the blob of one content id gets to the destinations that lack it.
-enum Supply {
-    /// The catalog has no key for the content: seal it from its source file.
-    Seal,
-    /// A key is recorded, but no destination holds a blob under it (the content
-    /// was recorded while the backup had no destination, or every copy was
-    /// lost). Seal it again: the run cannot open the recorded key to seal under
-    /// it. The new key takes its place in the transaction that records the
-    /// first copy made under it, and not at all if no copy is made.
-    Reseal,
-    /// Copy the blob from one of the targets (by index) that hold it. The
-    /// copies are the same bytes, so the one recorded key opens all of them.
-    Copy(Vec<usize>),
-}
-
-/// One blob to bring to the destinations that lack it.
-struct Upload {
-    hash: ContentId,
-    /// The source files with this content, as scanned. To seal the blob, the
-    /// first that still has the content is read.
-    paths: Vec<PathBuf>,
-    supply: Supply,
-    /// The targets (by index) that lack the blob.
-    to: Vec<usize>,
-}
-
-/// What became of one [`Upload`].
-struct Supplied {
-    hash: ContentId,
-    /// The destinations (by id) the blob was written to. Each of these copies
-    /// is on record, with the key of the blob, since it was written.
-    copies: Vec<i64>,
-    /// The source files that could not be read as they were scanned: they are
-    /// left out of the version.
-    skipped: Vec<PathBuf>,
-}
-
 /// What went wrong at the targets (by index).
 #[derive(Default)]
 struct Trouble {
@@ -232,9 +188,7 @@ struct Trouble {
     /// The first confirmed pack loss at each target that has one. It takes
     /// precedence in the report so the repair command is visible.
     pack_reads: HashMap<usize, String>,
-    /// For each target that works but did not get a blob, the first reason: no
-    /// copy of the blob could be read. That is about the blob, so the target
-    /// still gets the others.
+    /// The first reason a working target lacked a pack or chunk.
     incomplete: HashMap<usize, String>,
 }
 
@@ -257,8 +211,6 @@ struct UploadOutcome {
     /// The scanned files that can be recorded: all but those whose content
     /// could not be read as scanned.
     storable: Vec<ScannedFile>,
-    /// Number of distinct contents written to at least one destination.
-    stored_blobs: usize,
     stored_packs: usize,
     /// The scanned files left out because they changed or could not be read
     /// when their content was to be stored: the next run reads them.
@@ -268,7 +220,6 @@ struct UploadOutcome {
 /// What [`store_and_record`] did.
 #[derive(Default)]
 struct Recorded {
-    stored_blobs: usize,
     stored_packs: usize,
     destination_count: usize,
     upload_skipped: usize,
@@ -289,9 +240,6 @@ type ScanTasks = Tasks<Result<Result<Scanned, Unscanned>>>;
 /// A file a scan task did not take: its path, and whether what is there now
 /// is a directory (what may be below it is not told either).
 type Unscanned = (PathBuf, bool);
-
-/// The tasks of the upload phase: each returns what became of one blob.
-type UploadTasks = Tasks<Result<Supplied>>;
 
 /// Set when a run is on its way out with an error: tasks that have not begun
 /// their work give it up.
@@ -362,8 +310,8 @@ struct Scanned {
 /// included: it starts the skipped-files log anew like any other run. Everything
 /// that writes for the run holds a share of the lock until it is done: the tasks
 /// that hash and store, the thread that commits the metadata, and each step that
-/// puts a blob in place or records its copy. The lock is therefore never free while something of this
-/// run still writes to the catalog or puts a blob in place, whatever becomes of
+/// puts a pack in place or records its copy. The lock is therefore never free while something of this
+/// run still writes to the catalog or puts a pack in place, whatever becomes of
 /// the run itself: an error (the run also waits for its tasks before it returns
 /// one), a caller that stops waiting for the result, or a runtime that is shut
 /// down. The skipped-files log is a diagnostics file and is not part of this: a
@@ -478,7 +426,6 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         torn_files: scan_results.torn_files,
         skipped_entries,
         skipped_files_log,
-        stored_blobs: recorded.stored_blobs,
         stored_packs: recorded.stored_packs,
         destination_count: recorded.destination_count,
         destinations: recorded.destinations,
@@ -509,7 +456,7 @@ fn let_go(catalog: &SqliteCatalog, paths: &[PathBuf]) -> Result<(Vec<PathBuf>, V
     Ok((let_go, nothing))
 }
 
-/// Where blobs that are too long for memory are kept while they are on
+/// Where packs that are too long for memory are kept while they are on
 /// their way. One that cannot be used is told before anything is changed.
 fn scratch_of(temp_dir: Option<&PathBuf>, config_dir: &Path, dry_run: bool) -> Result<Scratch> {
     let temp_dir = temp_dir.map_or(config_dir, PathBuf::as_path);
@@ -642,7 +589,6 @@ async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
         scratch,
         version,
         progress,
-        stop,
         lock,
         ..
     } = ctx;
@@ -660,22 +606,14 @@ async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
     };
     let (targets, unopened) =
         usable_targets(&destinations, &Namespace::of(&ctx.public_key), ctx.lock);
-    let layout = recorder.call(SqliteCatalog::layout).await?;
     let (targets, admitted, resumed) =
         ready_targets(&ctx, &destinations, targets, &publisher, &failures).await?;
     let targets = Arc::new(targets);
 
-    let upload = match layout {
-        Layout::Blobs => store_blobs(&ctx, &targets, &failures, stop).await?,
-        Layout::Packs => packs::store(&mut ctx, &targets, &failures, &recorder, &admitted).await?,
-    };
-    // A failed pack read prevents new holding. Every admitted destination
-    // can still receive the catalog it needs to recover the packs it has.
-    let holding = match layout {
-        Layout::Blobs => admitted.clone(),
-        Layout::Packs => active_target_ids(&targets, &failures),
-    };
-    let stored_blobs = upload.stored_blobs;
+    let upload = packs::store(&mut ctx, &targets, &failures, &recorder, &admitted).await?;
+    // A failed pack read prevents new holding. Admitted destinations can
+    // still receive the catalog they need to recover the packs they have.
+    let holding = active_target_ids(&targets, &failures);
     let stored_packs = upload.stored_packs;
     let upload_skipped = upload.read_again.len();
 
@@ -690,7 +628,6 @@ async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
         lock,
         progress,
         ScanRecordOwned {
-            public_key,
             version,
             scanned_files: upload.storable,
             others: ctx.others,
@@ -722,38 +659,11 @@ async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
     );
 
     Ok(Recorded {
-        stored_blobs,
         stored_packs,
-        destination_count: match layout {
-            Layout::Blobs => targets.len(),
-            Layout::Packs => holding.len(),
-        },
+        destination_count: holding.len(),
         upload_skipped,
         destinations: reports,
     })
-}
-
-async fn store_blobs(
-    ctx: &UploadCtx<'_>,
-    targets: &Arc<Vec<Target>>,
-    failures: &Failures,
-    stop: &Stop,
-) -> Result<UploadOutcome> {
-    if targets.is_empty() {
-        return Ok(UploadOutcome {
-            copies: HashMap::new(),
-            storable: ctx.files.clone(),
-            stored_blobs: 0,
-            stored_packs: 0,
-            read_again: Vec::new(),
-        });
-    }
-    let mut tasks = Tasks::new();
-    let uploaded = supply_destinations(&mut tasks, ctx, targets, failures).await;
-    if uploaded.is_err() {
-        settle(stop, &mut tasks).await;
-    }
-    uploaded
 }
 
 /// Make the targets of the run ready before anything is planned: each one
@@ -819,7 +729,6 @@ fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
 
 /// What [`record_version`] records: a [`ScanRecord`] that owns what it has.
 struct ScanRecordOwned {
-    public_key: PublicKey,
     version: i64,
     scanned_files: Vec<ScannedFile>,
     others: Vec<ScannedEntry>,
@@ -851,7 +760,6 @@ async fn record_version(
         let started = std::time::Instant::now();
         let recorded = catalog.record_scan(
             &ScanRecord {
-                public_key: record.public_key,
                 version: record.version,
                 scanned_files: &record.scanned_files,
                 others: &record.others,
@@ -947,166 +855,6 @@ fn destination_reports(
         .collect()
 }
 
-/// Which targets (by index) lack the blob of a content id, and which hold it,
-/// given the destinations (by id) recorded as holding it.
-///
-/// A target that is out of the run is never one that holds: nothing is read
-/// from it.
-fn lacking_and_holding(
-    targets: &[Target],
-    holders: &[i64],
-    failures: &Failures,
-) -> (Vec<usize>, Vec<usize>) {
-    let (lacking, holding): (Vec<usize>, Vec<usize>) = (0..targets.len()).partition(|index| {
-        targets
-            .get(*index)
-            .is_some_and(|target| !holders.contains(&target.id))
-    });
-    let holding = holding
-        .into_iter()
-        .filter(|index| !has_failed(failures, *index))
-        .collect();
-    (lacking, holding)
-}
-
-/// Decide, for each distinct content id of the scan, which destinations lack
-/// its blob and where the blob comes from.
-///
-/// What a destination holds is what the catalog records, not what happens to
-/// be found there: a blob that is at a destination without a record (left by a
-/// run that was stopped between writing it and recording it) may be sealed
-/// under a key the catalog never got.
-fn plan_uploads(
-    files: &[ScannedFile],
-    recorded: &HashMap<ContentId, Vec<i64>>,
-    targets: &[Target],
-    failures: &Failures,
-) -> Vec<Upload> {
-    let mut planned: HashMap<ContentId, Option<usize>> = HashMap::new();
-    let mut uploads: Vec<Upload> = Vec::new();
-
-    for file in files {
-        // Every file with the content is a source for it.
-        if let Some(planned) = planned.get(&file.hash) {
-            if let Some(upload) = planned.and_then(|index| uploads.get_mut(index)) {
-                upload.paths.push(file.path.clone());
-            }
-            continue;
-        }
-
-        let (supply, to) = match recorded.get(&file.hash) {
-            None => (Supply::Seal, (0..targets.len()).collect()),
-            Some(holders) => {
-                let (lacking, holding) = lacking_and_holding(targets, holders, failures);
-                match (holding.is_empty(), holders.is_empty()) {
-                    (false, _) => (Supply::Copy(holding), lacking),
-                    (true, true) => (Supply::Reseal, lacking),
-                    // The blob is held, under the recorded key, only where this
-                    // run cannot read: it can neither be copied nor sealed again
-                    // without parting that copy from its key.
-                    (true, false) => {
-                        for index in lacking {
-                            note_incomplete(
-                                failures,
-                                index,
-                                &format!(
-                                    "the only copies of {} are at destinations that cannot \
-                                     be read",
-                                    file.hash
-                                ),
-                            );
-                        }
-                        planned.insert(file.hash, None);
-                        continue;
-                    }
-                }
-            }
-        };
-
-        // Every destination holds it already.
-        if to.is_empty() {
-            planned.insert(file.hash, None);
-            continue;
-        }
-        planned.insert(file.hash, Some(uploads.len()));
-        uploads.push(Upload {
-            hash: file.hash,
-            paths: vec![file.path.clone()],
-            supply,
-            to,
-        });
-    }
-
-    uploads
-}
-
-/// The blobs of the files that stay in the version although this scan did not
-/// read them: a run that had to skip something closes no file, so every file of
-/// the version before that is not in `storable` is still there. Their blobs can
-/// only be copied: to the destinations that lack them, from one that holds them.
-/// A destination that lacks one that nothing holds stays incomplete.
-fn plan_kept_uploads(
-    catalog: &SqliteCatalog,
-    storable: &[ScannedFile],
-    others: &[ScannedEntry],
-    carried: &Carried,
-    targets: &[Target],
-    failures: &Failures,
-) -> Result<Vec<Upload>> {
-    let Some(version) = catalog.latest_version()? else {
-        return Ok(Vec::new());
-    };
-    let recorded = catalog.recorded_copies()?;
-    // What the scan has is planned already.
-    let mut seen: HashSet<ContentId> = storable.iter().map(|file| file.hash).collect();
-    // What the scan saw is in the version as it saw it.
-    let scanned: HashSet<&Path> = storable
-        .iter()
-        .map(|file| file.path.as_path())
-        .chain(others.iter().map(|other| other.path.as_path()))
-        .collect();
-    let entries = catalog.restore_entries(version)?;
-    let mut uploads = Vec::new();
-
-    for entry in &entries {
-        if scanned.contains(entry.path.as_path())
-            || !carried.carries(&entry.path)
-            || !seen.insert(entry.hash)
-        {
-            continue;
-        }
-        let Some(holders) = recorded.get(&entry.hash) else {
-            continue;
-        };
-        let (lacking, holding) = lacking_and_holding(targets, holders, failures);
-        if lacking.is_empty() {
-            continue;
-        }
-        if holding.is_empty() {
-            for index in lacking {
-                note_incomplete(
-                    failures,
-                    index,
-                    &format!(
-                        "there is no copy of {} to store here, and its file was not read \
-                         in this run",
-                        entry.hash
-                    ),
-                );
-            }
-            continue;
-        }
-        uploads.push(Upload {
-            hash: entry.hash,
-            paths: vec![entry.path.clone()],
-            supply: Supply::Copy(holding),
-            to: lacking,
-        });
-    }
-
-    Ok(uploads)
-}
-
 /// Admit each destination before anything recorded of it is trusted (see
 /// [`destination::admit`]): one that is not mounted, is not the destination on
 /// record, or holds heads that this catalog does not know is out of the run.
@@ -1184,14 +932,6 @@ fn note_incomplete(failures: &Failures, index: usize, reason: &str) {
         .or_insert_with(|| reason.to_string());
 }
 
-fn has_failed(failures: &Failures, index: usize) -> bool {
-    failures
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .failed
-        .contains_key(&index)
-}
-
 fn active_target_ids(targets: &[Target], failures: &Failures) -> Vec<i64> {
     let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
     targets
@@ -1202,422 +942,6 @@ fn active_target_ids(targets: &[Target], failures: &Failures) -> Vec<i64> {
         })
         .map(|(_, target)| target.id)
         .collect()
-}
-
-fn target_at(targets: &[Target], index: usize) -> Result<&Target> {
-    targets
-        .get(index)
-        .ok_or_else(|| anyhow!("destination index {index} out of range"))
-}
-
-/// Bring every blob of the version to every destination that lacks it, and
-/// record each copy as it is made. Returns the blob copies that were written and
-/// the files safe to record (those whose content didn't change since the scan).
-///
-/// The tasks are kept in `tasks`: when this fails, the caller waits for the ones
-/// still at work (see [`settle`]). A destination that cannot be written to is
-/// not such a failure: it is noted in `failures` and the run goes on.
-async fn supply_destinations(
-    tasks: &mut UploadTasks,
-    ctx: &UploadCtx<'_>,
-    targets: &Arc<Vec<Target>>,
-    failures: &Failures,
-) -> Result<UploadOutcome> {
-    let UploadCtx {
-        catalog,
-        files,
-        unread,
-        progress,
-        ..
-    } = ctx;
-    let progress = *progress;
-
-    // One query for what is stored where, rather than a blocking catalog hit per
-    // scanned file (which would stall the async runtime on large backups).
-    let uploads = plan_uploads(files, &catalog.recorded_copies()?, targets, failures);
-    if let Some(progress) = progress {
-        progress(RunProgress::StorePhaseStarted(uploads.len()));
-    }
-    let mut supplied = run_uploads(tasks, ctx, targets, failures, uploads, progress).await?;
-
-    let skipped: HashSet<&Path> = supplied
-        .iter()
-        .flat_map(|supplied| &supplied.skipped)
-        .map(PathBuf::as_path)
-        .collect();
-    let storable: Vec<ScannedFile> = files
-        .iter()
-        .filter(|file| !skipped.contains(file.path.as_path()))
-        .cloned()
-        .collect();
-    let read_again: Vec<PathBuf> = skipped.into_iter().map(Path::to_path_buf).collect();
-
-    // A run that skipped something keeps the files it did not read: their blobs
-    // belong to the version as well.
-    if !unread.is_empty() || !read_again.is_empty() {
-        let mut carried = unread.to_vec();
-        carried.extend(read_again.iter().map(|path| UnreadRoot {
-            path: path.clone(),
-            subtree: false,
-            reason: String::new(),
-        }));
-        let carried = Carried::new(&carried, &storable, &ctx.others);
-        let kept = plan_kept_uploads(catalog, &storable, &ctx.others, &carried, targets, failures)?;
-        supplied.extend(run_uploads(tasks, ctx, targets, failures, kept, None).await?);
-    }
-
-    let mut copies = HashMap::new();
-    let mut stored_blobs = 0;
-    for supplied in supplied {
-        if !supplied.copies.is_empty() {
-            stored_blobs += 1;
-        }
-        for dest_id in supplied.copies {
-            *copies.entry(dest_id).or_default() += 1;
-        }
-    }
-
-    Ok(UploadOutcome {
-        copies,
-        storable,
-        stored_blobs,
-        stored_packs: 0,
-        read_again,
-    })
-}
-
-/// Carry out `uploads` in parallel with a bounded worker pool (same bound as
-/// scanning, so memory/CPU stay in check), and return what became of each.
-async fn run_uploads(
-    tasks: &mut UploadTasks,
-    ctx: &UploadCtx<'_>,
-    targets: &Arc<Vec<Target>>,
-    failures: &Failures,
-    uploads: Vec<Upload>,
-    progress: Option<&ProgressCallback>,
-) -> Result<Vec<Supplied>> {
-    let UploadCtx {
-        catalog,
-        public_key,
-        naming_key,
-        scratch,
-        skipped_files_log,
-        stop,
-        lock,
-        ..
-    } = *ctx;
-
-    let worker_count = scan_worker_count();
-    let semaphore = Arc::new(Semaphore::new(worker_count));
-    let available_workers = new_worker_pool(worker_count);
-    let recorder = Recorder::new(catalog.clone(), lock.clone());
-
-    for upload in uploads {
-        let semaphore = semaphore.clone();
-        let available_workers = available_workers.clone();
-        let progress = progress.cloned();
-        let stop = stop.clone();
-        let lock = lock.clone();
-        let supplier = Supplier {
-            recorder: recorder.clone(),
-            targets: targets.clone(),
-            sealing: Sealing {
-                public_key,
-                naming_key: naming_key.clone(),
-                scratch: scratch.clone(),
-            },
-            skipped_files_log: skipped_files_log.to_path_buf(),
-            failures: failures.clone(),
-        };
-
-        tasks.push(tokio::spawn(async move {
-            let _lock = lock;
-            let _permit = semaphore.acquire_owned().await?;
-            if stop.load(Ordering::Relaxed) {
-                return Err(anyhow!("The run stopped before this content was stored"));
-            }
-            // `worker` releases its id to the pool on drop (incl. on panic/error).
-            let worker = acquire_worker_id(&available_workers)?;
-            if let (Some(progress), Some(path)) = (&progress, upload.paths.first()) {
-                progress(RunProgress::ProcessingFile {
-                    worker_id: worker.id(),
-                    path: path.clone(),
-                });
-            }
-
-            let result = supplier.supply(upload).await;
-
-            if let Some(progress) = &progress {
-                progress(RunProgress::WorkerFinished(worker.id()));
-            }
-
-            result
-        }));
-    }
-
-    let mut supplied = Vec::new();
-    while let Some(joined) = tasks.next().await {
-        supplied.push(joined??);
-        if let Some(progress) = progress {
-            progress(RunProgress::FileFinished);
-        }
-    }
-
-    Ok(supplied)
-}
-
-/// What an upload task needs to bring one blob to its destinations.
-struct Supplier {
-    /// Records the copies, and the keys of the blobs that are sealed now.
-    recorder: Recorder,
-    targets: Arc<Vec<Target>>,
-    sealing: Sealing,
-    skipped_files_log: PathBuf,
-    failures: Failures,
-}
-
-impl Supplier {
-    /// Get the blob of one content id (copy it from a destination that holds it,
-    /// or seal it from a source file) and write it to every destination that
-    /// lacks it, one after the other: each copy is on record, with the key of
-    /// the blob, before the next one is begun.
-    ///
-    /// A destination that cannot be written to, or a copy that cannot be read,
-    /// is noted in the failures and is not an error of the run. A copy that
-    /// cannot be recorded is one.
-    async fn supply(&self, upload: Upload) -> Result<Supplied> {
-        let Upload {
-            hash,
-            paths,
-            supply,
-            to,
-        } = upload;
-        let mut supplied = Supplied {
-            hash,
-            copies: Vec::new(),
-            skipped: Vec::new(),
-        };
-        let hash = supplied.hash;
-
-        // Nothing is read or sealed for destinations that are out of the run.
-        let to: Vec<usize> = to
-            .into_iter()
-            .filter(|index| !has_failed(&self.failures, *index))
-            .collect();
-        if to.is_empty() {
-            return Ok(supplied);
-        }
-        // The key comes with a blob that is sealed now, and is proposed for
-        // the content before the blob is written anywhere. A blob that is
-        // copied is opened by the key on record.
-        let blob = match supply {
-            Supply::Copy(holders) => match self.read_copy(&hash, &holders).await? {
-                Ok(blob) => blob,
-                Err(reason) => {
-                    for index in to {
-                        note_incomplete(&self.failures, index, &reason);
-                    }
-                    return Ok(supplied);
-                }
-            },
-            // A blob on record that no copy is counted of may be where it was
-            // left (a destination added again, a write that was not
-            // recorded): sealing the content again would part it from its key.
-            Supply::Reseal => match self.find_in_place(&hash, &to).await? {
-                Ok(Some(blob)) => blob,
-                Ok(None) => match self.seal_and_propose(&mut supplied, &paths, &to).await? {
-                    Some(blob) => blob,
-                    None => return Ok(supplied),
-                },
-                Err(reason) => {
-                    for index in to {
-                        note_incomplete(&self.failures, index, &reason);
-                    }
-                    return Ok(supplied);
-                }
-            },
-            Supply::Seal => match self.seal_and_propose(&mut supplied, &paths, &to).await? {
-                Some(blob) => blob,
-                None => return Ok(supplied),
-            },
-        };
-
-        for index in to {
-            if has_failed(&self.failures, index) {
-                continue;
-            }
-            let target = target_at(&self.targets, index)?;
-            match write_blob(&self.recorder, &target.store, target.id, &hash, &blob).await? {
-                Wrote::Copy => supplied.copies.push(target.id),
-                Wrote::Refused(reason) => note_incomplete(&self.failures, index, &reason),
-                Wrote::Foreign => note_incomplete(
-                    &self.failures,
-                    index,
-                    &format!(
-                        "another object is at the name of {hash}, and is left as it is: it is \
-                         not a blob this backup stored there. Move it away for the next run to \
-                         store {hash} there"
-                    ),
-                ),
-                // The write stays on record: the next run or repair reconciles
-                // it with what is there.
-                Wrote::Failed(err) => fail(
-                    &self.failures,
-                    index,
-                    &format!("cannot store {hash}: {err}"),
-                ),
-            }
-        }
-
-        Ok(supplied)
-    }
-
-    /// Seal the content of `supplied` from the first of `paths` that has it,
-    /// and propose its key: the blob, or `None` when there is nothing to store
-    /// (no source has the content, or the key on record is still needed, which
-    /// is noted for the destinations in `to`).
-    async fn seal_and_propose(
-        &self,
-        supplied: &mut Supplied,
-        paths: &[PathBuf],
-        to: &[usize],
-    ) -> Result<Option<Spooled>> {
-        let (sealed, skipped) = self.seal_source(&supplied.hash, paths).await?;
-        supplied.skipped = skipped;
-        let Some(sealed) = sealed else {
-            return Ok(None);
-        };
-        let key = FreshKey {
-            wrapped: sealed.key.wrapped,
-            eph: sealed.key.ephemeral_public_key,
-            digest: sealed.blob.digest(),
-        };
-        if let Err(reason) = propose(&self.recorder, &supplied.hash, key).await? {
-            for index in to {
-                note_incomplete(&self.failures, *index, &reason);
-            }
-            return Ok(None);
-        }
-        Ok(Some(sealed.blob))
-    }
-
-    /// Look, at the destinations in `to`, for the blob on record of `id`,
-    /// which no copy is counted of: found whole at one, it is the blob to
-    /// store (taken where it is, and written where it is not). `Ok(None)` when
-    /// none has it, or nothing is on record to tell it by; `Err(reason)` when
-    /// one of them cannot be read, since what is there may be the blob.
-    async fn find_in_place(
-        &self,
-        hash: &ContentId,
-        to: &[usize],
-    ) -> Result<std::result::Result<Option<Spooled>, String>> {
-        let id = &BlobId::of(hash);
-        let Some(digest) = self.digest_of(*hash).await? else {
-            return Ok(Ok(None));
-        };
-        let mut unread = None;
-        for index in to {
-            let target = target_at(&self.targets, *index)?;
-            match read_blob(&target.store, id, digest, &self.sealing.scratch).await? {
-                BlobCopy::Blob(blob) => return Ok(Ok(Some(blob))),
-                BlobCopy::Damaged | BlobCopy::Gone => {}
-                BlobCopy::Unread(err) => {
-                    unread.get_or_insert_with(|| {
-                        format!(
-                            "cannot read what is at the name of {id} at {}: {err:#}. It may \
-                             be the blob on record, so {id} is not sealed again",
-                            target.name
-                        )
-                    });
-                }
-            }
-        }
-        Ok(unread.map_or(Ok(None), Err))
-    }
-
-    /// Read the blob from the first of the destinations holding it that still
-    /// gives it as it is on record: a copy is passed on only when its bytes
-    /// are those of the blob that was sealed, so a copy that was damaged where
-    /// it lies does not take the place of the good ones. The inner error says
-    /// why none gave it.
-    ///
-    /// A copy that is damaged keeps its record here: only `verify --repair`
-    /// reconciles the records with the destinations.
-    async fn read_copy(
-        &self,
-        hash: &ContentId,
-        holders: &[usize],
-    ) -> Result<std::result::Result<Spooled, String>> {
-        let id = &BlobId::of(hash);
-        let Some(digest) = self.digest_of(*hash).await? else {
-            return Ok(Err(format!(
-                "cannot copy {id}: the catalog has no digest to check a copy of it against"
-            )));
-        };
-        let mut reason = format!("no destination holds {id}");
-        for holder in holders {
-            let holder = target_at(&self.targets, *holder)?;
-            let scratch = &self.sealing.scratch;
-            reason = match read_blob(&holder.store, id, digest, scratch).await? {
-                BlobCopy::Blob(blob) => return Ok(Ok(blob)),
-                BlobCopy::Damaged => format!(
-                    "the copy of {id} at {} is damaged and was not copied. Run `verify \
-                     --repair --deep` to restore it there.",
-                    holder.name
-                ),
-                BlobCopy::Gone => format!(
-                    "the copy of {id} at {} is gone. Run `verify --repair` to restore it \
-                     there.",
-                    holder.name
-                ),
-                BlobCopy::Unread(err) => format!(
-                    "cannot copy {id} from {}: {err:#}. Run `verify --repair` to restore it \
-                     there.",
-                    holder.name
-                ),
-            };
-        }
-
-        Ok(Err(reason))
-    }
-
-    /// The digest on record for the blob of a content id.
-    async fn digest_of(&self, hash: ContentId) -> Result<Option<BlobDigest>> {
-        self.recorder
-            .call(move |catalog| catalog.blob_digest(&hash))
-            .await
-    }
-
-    /// Seal the content from the first of its source files that still has it:
-    /// compressed and encrypted under a fresh key, as the file is read. Also
-    /// returns the files that were tried and no longer have it (unreadable, or
-    /// changed since the scan); the skipped-files log says why for each. No
-    /// blob means that none has it.
-    async fn seal_source(
-        &self,
-        hash: &ContentId,
-        paths: &[PathBuf],
-    ) -> Result<(Option<Sealed>, Vec<PathBuf>)> {
-        let mut skipped = Vec::new();
-        for path in paths {
-            let (sealing, source, id) = (self.sealing.clone(), path.clone(), *hash);
-            let seal = move || sealing.seal_file(&source, &id);
-            // A path that has become a symlink since the scan is not read
-            // through, and what the file has now is compared with the scanned
-            // id while it is sealed (changed-during-backup).
-            let why = match tokio::task::spawn_blocking(seal).await?? {
-                Source::Sealed(sealed) => return Ok((Some(sealed), skipped)),
-                Source::Changed => {
-                    format!("Changed during backup, skipped: {}", escaped_path(path))
-                }
-                Source::Unread(err) => format!("Read error for {}: {err}", escaped_path(path)),
-            };
-            log_skipped_entry(&self.skipped_files_log, &why).await?;
-            skipped.push(path.clone());
-        }
-
-        Ok((None, skipped))
-    }
 }
 
 /// Spawns one hashing task per file, bounded by the scan worker count.
@@ -2393,15 +1717,6 @@ async fn is_regular_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Whether `path` is a regular file reached without any symlink on the way, so
-/// reading it reads the file the catalog recorded under that path.
-pub(crate) async fn is_plain_source_file(path: &Path) -> bool {
-    tokio::fs::canonicalize(path)
-        .await
-        .is_ok_and(|canonical| canonical == path)
-        && is_regular_file(path).await
-}
-
 /// What the scan found at a configured file's path.
 enum ConfiguredFile {
     /// A regular file: scan it, from its directory.
@@ -3152,7 +2467,6 @@ mod tests {
     use anyhow::Context;
     use bip39::{Language, Mnemonic};
     use std::{collections::BTreeMap, fs};
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     /// Queue the scan of `directories` and `files` the way a run does.
     async fn queue(
@@ -3220,11 +2534,6 @@ mod tests {
         fn sources(&self) -> Vec<PathBuf> {
             vec![self.source_a.clone(), self.source_b.clone()]
         }
-    }
-
-    fn public_key() -> PublicKey {
-        let private_key = StaticSecret::from([7_u8; 32]);
-        PublicKey::from(&private_key)
     }
 
     /// Another name of a file is given the content of a look at the file
@@ -3673,7 +2982,6 @@ mod tests {
             destinations: vec![escaped_path(&root.join("destination"))],
         })?;
         let catalog = SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
-        assert_eq!(catalog.layout()?, Layout::Packs);
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let keys = backup_keys(&mnemonic)?;
         let naming_key: NamingKey = Arc::new(keys.naming_key);
@@ -3715,7 +3023,7 @@ mod tests {
                 .await?;
         }
 
-        assert_eq!(catalog.count_rows("Files")?, 6);
+        assert_eq!(catalog.count_rows("Contents")?, 6);
         assert_eq!(catalog.count_unique_hashes()?, 6);
         assert_eq!(catalog.count_file_entries()?, 10);
         assert_eq!(catalog.count_active_file_names()?, 3);
@@ -3789,7 +3097,6 @@ mod tests {
         record_test_contents(catalog, &scanned_files)?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version,
                 scanned_files: &scanned_files,
                 others: &[],
@@ -3834,7 +3141,6 @@ mod tests {
         record_test_contents(&catalog, &files)?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version,
                 scanned_files: &files,
                 others: &[],
@@ -4600,11 +3906,9 @@ mod tests {
     async fn a_default_backup_stores_packs_and_restores_each_version() -> Result<()> {
         let backup = FileBackup::new()?;
         let catalog = backup.catalog()?;
-        assert_eq!(catalog.layout()?, Layout::Packs);
         fs::write(backup.src.join("twin"), b"in the directory")?;
         CacheBackup::settle();
         let first = backup.run().await?;
-        assert_eq!((first.scanned_files, first.stored_blobs), (3, 0));
         assert!((1..=2).contains(&first.stored_packs));
         assert_eq!(catalog.count_rows("Chunks")?, 2);
 
@@ -4886,7 +4190,7 @@ mod tests {
             let id = blake3_keyed_bytes(contents, &self.naming_key);
             let raw = rusqlite::Connection::open(self.cfg.join("t.db"))?;
             Ok(raw.query_row(
-                "SELECT EXISTS (SELECT 1 FROM Files WHERE hash = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM Contents WHERE hash = ?1)",
                 [id],
                 |row| row.get(0),
             )?)
@@ -7585,7 +6889,6 @@ mod tests {
         record_test_contents(&catalog, &files)?;
         catalog.record_scan(
             &ScanRecord {
-                public_key: public_key(),
                 version,
                 scanned_files: &files,
                 others: &[],

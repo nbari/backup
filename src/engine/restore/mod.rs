@@ -9,38 +9,25 @@
 //! against the public key of the catalog before any content is fetched or
 //! anything is created.
 //!
-//! A file's content comes from a blob or from the chunks in its manifest.
-//! Restore looks first where the catalog records a copy, then at the other
-//! destinations. Content that cannot be recovered fails the files that have
-//! it, and the restore goes on with the others.
-//!
-//! A blob is opened as it is read, a part at a time, into the temporary file
-//! of the first file that has its content, so a content of any length takes
-//! the same memory. What is in that file is not the content until the blob has
-//! ended as it was sealed and the digest of what came out is the id: only then
-//! is the file put in place, and a temporary file that got something else is
-//! emptied for the next destination, or removed. For a manifest, each chunk
-//! is checked and written in order, and the finished file must have the keyed
-//! digest on record. The other files with that content are copies of the
-//! one that was written, compared with the id again
-//! before they are put in place. Nothing of a content is kept anywhere but
-//! under the directory that is restored into.
+//! Restore reads the chunks of a manifest in order, trying recorded pack
+//! copies first. It checks each encoding and the keyed digest of the staged
+//! file before publishing it. Other names with the same content are copied
+//! from a restored file and checked again before publishing.
 
 mod output;
 mod packs;
 
 use crate::{
-    db::sqlite::{Destination, DestinationSeal, Layout, RestoreEntry, ScannedEntry, SqliteCatalog},
+    db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
     engine::{
         run::scan_worker_count,
         view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
     },
-    storage::{BlobId, BlobStore, DestinationKind, Namespace, ObjectKey, SinkFailed, Store},
+    storage::{DestinationKind, Namespace, Store},
     utils::{
-        crypto::{backup_keys, content_key_aad, unwrap_key},
+        crypto::backup_keys,
         format::escaped_path,
         hash::ContentId,
-        sealing::Opener,
         stat::{Attributes, Special},
     },
 };
@@ -55,10 +42,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, ErrorKind, Write},
+    io::{ErrorKind, Write},
     os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
 };
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroizing;
@@ -252,7 +239,7 @@ pub struct RestoreReport {
     /// sockets (a program makes its own), devices, and pipes where this
     /// restore makes none. They are recorded, and do not make it incomplete.
     pub left_out: Vec<(PathBuf, String)>,
-    /// How many contents needed a blob or chunk from a copy off record.
+    /// How many contents used a chunk from a pack copy off record.
     pub unrecorded: usize,
     /// The destinations that were not read from, each with the reason (by
     /// its label): its store could not be opened, or it was never enrolled.
@@ -280,7 +267,7 @@ struct Context<'a> {
     private_key: Arc<StaticSecret>,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
-    contents: ContentSource,
+    keys: packs::PackKeys,
     output: Arc<Output>,
     /// The directory restored into, as the system resolves it.
     root: &'a Path,
@@ -289,11 +276,6 @@ struct Context<'a> {
     /// Whether entries get their owner and group: only when the restore is
     /// run by root, who alone may give them.
     owner: bool,
-}
-
-enum ContentSource {
-    Blobs(HashMap<ContentId, Vec<i64>>),
-    Packs(packs::PackKeys),
 }
 
 /// What restoring one content did for the files that have it.
@@ -422,10 +404,7 @@ pub async fn restore(
     else {
         return Ok(report);
     };
-    let contents = match catalog.layout()? {
-        Layout::Blobs => ContentSource::Blobs(catalog.recorded_copies_of_versions()?),
-        Layout::Packs => ContentSource::Packs(packs::PackKeys::new(public_key)),
-    };
+    let keys = packs::PackKeys::new(public_key);
     let Place {
         output,
         root,
@@ -445,7 +424,7 @@ pub async fn restore(
         private_key: Arc::new(private_key),
         naming_key,
         sources: &sources,
-        contents,
+        keys,
         output,
         root: &root,
         kept_out: &kept_out,
@@ -1303,142 +1282,13 @@ async fn taken(context: &Context<'_>, path: &Path) -> Result<bool> {
     tokio::task::spawn_blocking(move || output.is_taken(&names)).await?
 }
 
-/// Where the content of a blob goes as the blob is opened: to the file, and
-/// to the digest that says whether it is the content.
-struct Content {
-    file: Arc<OpenFile>,
-    hasher: blake3::Hasher,
-    len: u64,
-    /// Why the file did not take what was written, when it did not: that is
-    /// about the file, not about the blob.
-    unwritten: Arc<Mutex<Option<String>>>,
-}
-
-impl Write for Content {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Err(err) = (&**self.file).write_all(bytes) {
-            let mut unwritten = self
-                .unwritten
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            unwritten.get_or_insert(err.to_string());
-            return Err(err);
-        }
-        self.hasher.update(bytes);
-        self.len = self
-            .len
-            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Fill and check the staged file using the catalog's content layout.
+/// Fill and check the staged file using the content manifest.
 async fn fetch(
     context: &Context<'_>,
     id: &ContentId,
     staged: &Staged,
 ) -> std::result::Result<(u64, bool), NotFilled> {
-    match &context.contents {
-        ContentSource::Blobs(holders) => {
-            let recorded = holders.get(id).map_or(&[][..], Vec::as_slice);
-            fetch_blob(context, id, staged, recorded).await
-        }
-        ContentSource::Packs(keys) => packs::fetch(context, id, staged, keys).await,
-    }
-}
-
-/// Fill `staged` with the content `id`, from the first destination that gives
-/// a blob which the key on record opens and whose content is `id`: the ones
-/// recorded to hold it first, then the others. Gives the length of the
-/// content, and whether it came from one of the others.
-///
-/// The blob is read as long as it is on record, and opened as it comes. What
-/// a destination gave of something that is not the content is taken out of
-/// the file again before the next one is asked.
-async fn fetch_blob(
-    context: &Context<'_>,
-    id: &ContentId,
-    staged: &Staged,
-    recorded: &[i64],
-) -> std::result::Result<(u64, bool), NotFilled> {
-    let not_had = |err: anyhow::Error| NotFilled::NotHad(format!("{err:#}"));
-    let key = content_key(context, id).map_err(not_had)?;
-    let digest = context
-        .catalog
-        .blob_digest(id)
-        .map_err(not_had)?
-        .ok_or_else(|| NotFilled::NotHad("its content has no blob on record".to_string()))?;
-    let blob_len = digest.len;
-    let object = ObjectKey::Blob(BlobId::of(id), digest);
-
-    let (held, others): (Vec<&Source>, Vec<&Source>) = context
-        .sources
-        .iter()
-        .partition(|source| recorded.contains(&source.id));
-
-    let mut reasons = Vec::new();
-    let in_order = held
-        .into_iter()
-        .map(|source| (source, false))
-        .chain(others.into_iter().map(|source| (source, true)));
-    for (source, unrecorded) in in_order {
-        let unwritten = Arc::new(Mutex::new(None));
-        let sink = Content {
-            file: staged.file(),
-            hasher: blake3::Hasher::new_keyed(&context.naming_key),
-            len: 0,
-            unwritten: unwritten.clone(),
-        };
-        let blob = Opener::new(sink, &id.to_hex(), &key);
-        let length = match source.store.get_whole_into(&object, blob_len, blob).await {
-            Ok(blob) => finish(blob, id).await,
-            Err(err) => Err(err),
-        };
-        let reason = match length {
-            Ok(len) => return Ok((len, unrecorded)),
-            // What the blob is not is said without the words of the read.
-            Err(err) => match err.downcast_ref::<SinkFailed>() {
-                Some(SinkFailed(cause)) => cause.to_string(),
-                None => format!("{err:#}"),
-            },
-        };
-        if let Some(cause) = unwritten
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            return Err(NotFilled::NotWritten(format!("cannot write it: {cause}")));
-        }
-        reasons.push(format!("{}: {reason}", source.name));
-        staged
-            .reset()
-            .map_err(|err| NotFilled::NotWritten(format!("cannot write it: {err}")))?;
-    }
-
-    Err(NotFilled::NotHad(format!(
-        "no destination gave its content ({})",
-        reasons.join("; ")
-    )))
-}
-
-/// The end of a blob that was read whole: it has to end as it was sealed, and
-/// what came out of it has to be the content `id`: its digest, keyed as the
-/// backup's content ids are. Gives the length of the content.
-async fn finish(opener: Opener<Content>, id: &ContentId) -> Result<u64> {
-    let id = *id;
-    tokio::task::spawn_blocking(move || {
-        let content = opener.finish()?;
-        if ContentId::from_bytes(*content.hasher.finalize().as_bytes()) != id {
-            return Err(anyhow!("what is in the blob is not the content on record"));
-        }
-        Ok(content.len)
-    })
-    .await?
+    packs::fetch(context, id, staged, &context.keys).await
 }
 
 /// Fill `staged` with the content `id` from a file of this restore that has
@@ -1495,27 +1345,6 @@ fn copy_content(
     }
 
     Ok(())
-}
-
-/// The key of the content `id`, unwrapped.
-fn content_key(context: &Context<'_>, id: &ContentId) -> Result<Zeroizing<[u8; 32]>> {
-    let (wrapped, ephemeral) = context
-        .catalog
-        .wrapped_content_key(id)?
-        .ok_or_else(|| anyhow!("its content has no key on record"))?;
-    let key = unwrap_key(
-        &wrapped,
-        &ephemeral,
-        &context.private_key,
-        &content_key_aad(&id.to_hex()),
-    )
-    .map_err(|err| anyhow!("the key of its content cannot be unwrapped: {err}"))?;
-    let key: [u8; 32] = key
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("the key of its content has an unexpected length"))?;
-
-    Ok(Zeroizing::new(key))
 }
 
 #[cfg(test)]
@@ -2359,7 +2188,6 @@ mod tests {
         let first = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key,
                 version: first,
                 scanned_files: &[scanned("/src/x", "h1")?, scanned("/src/y", "h2")?],
                 others: &[],
@@ -2376,7 +2204,6 @@ mod tests {
         let second = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
-                public_key,
                 version: second,
                 scanned_files: &[scanned("/src/x/child", "h3")?],
                 others: &[],
@@ -2530,8 +2357,10 @@ mod tests {
             1,
         )
         .await?;
-        // One blob for the three.
-        assert_eq!(fx.catalog()?.recorded_copies_of_versions()?.len(), 2);
+        // The three identical files share a content manifest and a chunk.
+        let catalog = fx.catalog()?;
+        assert_eq!(catalog.count_rows("Contents")?, 2);
+        assert_eq!(catalog.count_rows("Chunks")?, 2);
 
         let out = fx.out("out");
         let report = fx.restore_all(&out).await?;

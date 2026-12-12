@@ -21,8 +21,8 @@ use crate::{
         spool::{Scratch, Spooled},
     },
     utils::{
-        crypto::{content_key_aad, unwrap_key},
-        sealing::{Opener, Sealer},
+        crypto::unwrap_key,
+        sealing::{Opener, Sealer, wrapped_key_context},
         tag::{CatalogKey, CatalogTagger, HeadFields, Tag},
     },
 };
@@ -320,7 +320,7 @@ pub fn open_catalog<W: Write>(
         &wrapped,
         &ephemeral,
         private_key,
-        &content_key_aad(&content_id),
+        &wrapped_key_context(&content_id),
     )?;
     let content_key: Zeroizing<[u8; 32]> = Zeroizing::new(
         content_key

@@ -14,8 +14,8 @@ with shared modules exported from `src/lib.rs`.
   of a backup at a destination, the spool that keeps a sealed pack while it is
   on its way, the filesystem backend, and the S3 backend (`storage::s3`, on
   s3m-core).
-- `src/utils`: crypto, the blob format (`sealing`), catalog tags (`tag`),
-  hashing, formatting, and small helpers.
+- `src/utils`: crypto, chunk encodings, catalog framing and tags, hashing,
+  formatting, and small helpers.
 
 Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
@@ -57,10 +57,8 @@ listing and log line uses `utils::format::escaped_path`. Destinations are text
 (a local path or an S3 target).
 
 A content id is a `utils::hash::ContentId` (32 bytes) end to end, and the
-catalog keeps its bytes (`Files.hash`, bound and read by its `ToSql`/`FromSql`
-in `src/db/sqlite.rs`). Its lowercase hex (`to_hex`) is used only where text is
-needed: a blob's name (`BlobId::of`), the associated data of a content key and
-of a blob's frames, and output.
+catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
+`src/db/sqlite.rs`. Use lowercase hex (`to_hex`) for textual output.
 
 A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`. There are
 no migrations yet; add them there once real backups have to be kept. A catalog
@@ -77,8 +75,7 @@ reverted content, deduplication, and ignore-rule behavior.
 SQLite metadata correctness is the priority. The project scans files, hashes
 content, tracks versions, stores deduplicated chunks in encrypted packs at
 local and S3 destinations, verifies and repairs those copies, and restores the
-files of a version. New catalogs use the pack layout. The whole-file blob
-invariants below apply to the legacy code still exercised by its unit tests. A version's `Entries` record each file's content with its
+files of a version. A version's `Entries` record each file's content with its
 mode, owner and mtime; `StatCache` keeps the latest observation of each, and
 a file whose signature (`utils::stat::Signature`: size, mtime, ctime, inode,
 device) matches one that was not racy and not torn is not read (the cache is
@@ -113,8 +110,8 @@ the descriptor of the directory it was listed in (`walk::Listed`), and the
 scan looks at it, opens it and checks it from there (`hash_observed_at`,
 `observe_other_at`), never through its path again; a configured file is
 read from its directory opened one name at a time without a link
-(`walk::open_plainly`). The seal opens a source file by its path again,
-and drops what is not the content scanned. A file takes a worker's
+(`walk::open_plainly`). The sealing pass opens the source by path again without following links and
+records the manifest only if the whole-content id matches the scan. A file takes a worker's
 place before its task is spawned, so what waits to be scanned, and the
 directories it holds open, stay as few as the workers. Each version records its mount points (`MountPoints`: the
 root of a mount where the system tells, a directory on another device than
@@ -130,7 +127,7 @@ kind (`Entries.kind`, `utils::stat::Special`), with no content (a source
 root's own entry is keyed by its own path and the empty name, `entry_key`
 in `src/db/sqlite.rs`, so `/` can be a source); a query that
 goes by content (holding, verify, restore of files) takes `kind = 'file'`
-entries only, by their `file_id`. A restore makes directories, links and
+entries only, by their `content_id`. A restore makes directories, links and
 pipes, and gives every entry its mode and mtime (its owner when root
 restores), a directory after what is in it; sockets and devices are left
 out. The names of one file (hard links: one device and file number, more
@@ -150,79 +147,61 @@ first name of its set it put in place on that volume (`Output::link`: the
 file held open, linked in the staging, checked to be that file, put in
 place like a file), and writes it apart where it cannot. Pruning is not there yet.
 
-What a destination holds is what the catalog records (`BlobCopies` in
-`src/db/sqlite.rs`), never what happens to be found there: a blob without a
-record may be sealed under a key the catalog never got. `run` stores at each
-destination the blobs of the current snapshot that have no recorded copy there
-(sealed from source, or copied byte for byte from a destination that holds
-them), and a destination that fails does not stop the others. A version is
-held at a destination (`HeldVersions`) once every blob of the version has a
-recorded copy there: this catalog restores it from there. It is sealed there
-(`VersionSeals`, a view, the one seal rule) once, besides, the destination has
-the credit of a catalog that has the version and the keys as they are now
-(`acked_gen >= max(needs_gen, rekey_gen)`): it can be recovered from there
-alone. A lost copy takes the versions that need it off what the destination
-holds, and a replaced key (`rekey_gen`) every seal, in the transaction that
-records it. Only `verify --repair` reconciles the records of counted copies with
-the destinations (it records a copy that is gone or damaged as lost; a
-run that finds a pack gone or damaged while it copies it says so, does
-not hold the version there in that run, still publishes there, and
-leaves the record to the repair, so until then the next run and the
-seals of earlier versions still go by it); `run` and
-a repair both reconcile the writes on record (`WriteIntents`) before they write,
-and `run` takes the blob on record where it finds it in place before it seals a
-content again. The catalog records, with the key of a blob, the
-digest of the sealed blob (`BlobDigest`: length and plain BLAKE3, `blob_len` and
-`blob_hash` in `Files`). A copy is passed on (`run` backfill, repair) only after
-its bytes are compared with that digest; `verify` compares the size, `verify
---deep` the bytes, and a copy whose size differs is read before it counts as
-damaged (a look is the store's word, a read of another length is evidence);
-a repair without a recorded copy to work from works from an
-unrecorded one that matches, and puts it on disk again where it is before it
-counts. Both writers write a blob only through `engine::write::write_blob`: a
-blob sealed now is proposed first (`propose`, `Proposals`), the write is on
-record before it begins (`intend_write`, `WriteIntents`, with an attempt number
-that whatever is found of it is checked against), the blob is created where
-nothing is at its name or taken where exactly its bytes are (`store_blob`), and
-the copy counts by `record_written_copy`, which makes a proposed encoding the
-content's with its first copy (and raises `rekey_gen` when a catalog published
-before may hold another key, or none, for it). An object at a blob's name that
-is not the blob on record is never written over, by a run or a repair: it is a
-conflict on record, and the destination lacks the blob until it is moved away.
-A write intended and not recorded (a stopped command, a store that failed) is
-reconciled before anything else is written at its destination
-(`write::reconcile`): its blob there whole counts, nothing there gives it up,
-another object is a conflict, and one that cannot be told stays on record and
-keeps its key. So a run that is stopped keeps what it stored; the version's
-file set is recorded at the end (`record_scan`), which also records every
-version a destination holds in full by then. A content key is replaced only
-when no copy is on record under it (at any destination, one that cannot be
-reached included) and no write of its blob is intended, in the transaction
-that records the first copy made under the new one; a proposal that no write
-intends any more does nothing, and gives way to the next one or to a write of
-the blob on record. Content can be
-on record without a version that has it (a stopped run): `run` uses such
-copies; `verify` owes that content to no destination, but checks the copies on
-record, because the next run goes by them.
-The engine reaches a destination only through the `BlobStore` trait and typed
-`ObjectKey`s (`src/storage/mod.rs`); it never builds a path or an object name,
-and a destination string is classified in one place
-(`DestinationKind::of_target`). A blob's key names its encoding
-(`ObjectKey::Blob(id, digest)`, the digest on record or the spool's; a disk
-names the blob by its id alone), and `create_spooled` refuses bytes that are
-not that encoding before it writes (`NotItsEncoding`). A blob is written only through `store_blob`
-(create or confirm, never replace; called from `engine::write`),
-and a copy is read to be passed on or counted as the blob only through
-`read_blob` (the blob, spooled) and `check_blob` (the answer alone), which
-count it when the whole object has the digest on record
-(`BlobStore::get_whole_into` refuses an object of another length with
-`OtherLength`, which is damage, not a read error; a sink that does not take
-what is read is `SinkFailed`, which says nothing about the copy). A `put` returns when the
-object is on disk with its name (the filesystem backend syncs the file, its
-directory and the directories that lead to it). A
-backend passes the contract tests in `src/storage/contract.rs`; `head`,
-`highest` and `list_blobs` fail when they cannot tell, they never answer
-"absent" or give a part. A store is opened under the backup's `Namespace`
+Each regular file names a row in `Contents`. Its ordered `ContentChunks`
+manifest covers its size with dense sequence numbers and contiguous offsets.
+`Chunks` deduplicates by keyed hash. A chunk can have several `Encodings`,
+each with its own encoding digest, pack key and sequence number. `PackEntries`
+maps those encodings to byte ranges in a pack. The catalog checks manifests,
+pack extents and key wraps before verification or publication.
+
+A destination holds a chunk when at least one pack containing an encoding has
+a counted `PackCopies` row there. A version is held in `HeldVersions` once
+every distinct chunk of its file contents is covered. A run checks new
+entries against the preceding version's holding when it can and checks full
+coverage when it cannot. A new copy or a skipped destination marks holdings
+for a history check when that destination is next admitted. Repair also
+checks earlier versions.
+`VersionSeals` requires `acked_gen >= seal_gen`. The threshold covers the
+version's `needs_gen` and, for each chunk, the earliest generation that records
+a usable copy there. An incremental calculation can conservatively raise
+that threshold. A confirmed loss removes holding for versions it uncovers and
+raises the threshold for surviving copies when needed, in the loss transaction.
+A run that encounters a confirmed pack loss during backfill reports it and
+withholds new holding there while still publishing to the admitted destination.
+Only repair reconciles those counted losses.
+
+Run and repair count copies only after an intent, a create or confirmation,
+and a catalog commit. `propose_pack` records the pack map, encodings, keys,
+wraps and initial `WriteIntents` together. `engine::write::write_pack` creates
+or confirms the pack and records its copy against the attempt number. Before
+further writes, reconciliation counts a matching pack after confirmation,
+discards an absent attempt, and records a foreign object as a conflict. An
+uncertain read preserves the intent and its keys. A pack with no remaining
+copy or intent is removed with its unused encodings and wraps when eligible
+for reclamation.
+
+Before sealing a missing chunk from source, run checks whether a known pack
+can supply it, including a pack found at its exact name without a counted
+copy. It confirms the digest and records the attempt before the copy counts.
+Backfill in this step copies whole packs. A conflicting object stays in place
+and on record. Another pack can supply the chunks, including a fresh encoding
+from source. Repacking existing encodings around conflicts arrives in a later
+commit. Verification pages through pack copies and owed chunks. The size
+check reads a mismatched object before treating the length as damage.
+`--deep` hashes the whole pack. A sink error or an uncertain read preserves
+the record. Verification also checks counted copies that no version uses.
+
+The engine reaches a destination through `BlobStore` and typed `ObjectKey`s.
+`ObjectKey::Pack` carries the pack's BLAKE3 digest and length. Both backends
+name packs under `packs/<shard>/<hash>`. `create_spooled` checks the bytes
+against the key before writing and creates or confirms the object.
+`read_pack` and `check_pack` compare the whole object before it can be passed
+on or counted. The filesystem backend syncs the object and the directories
+that give it its name. Backends pass the contract tests in
+`src/storage/contract.rs`. `head`, `highest` and `list_packs` fail when they
+cannot give a complete answer.
+A destination string is classified by `DestinationKind::of_target`.
+A store is opened under the backup's `Namespace`
 (derived from its public key); the filesystem backend never makes the
 destination's own directory or the namespace in it (`new` and `edit` do), and
 a missing one is a disk that is not mounted: an error for a look as for a
@@ -258,24 +237,20 @@ destination by its canonical target (`Binding::Remote`), probes the other S3
 rows by their markers, and detaches a row as `detached-s3:<id>`; a detached
 row is taken back only at a place of the kind it was.
 
-No workflow holds a file or a blob whole: memory does not grow with the size
-of a file, and `verify` goes through the catalog a page at a time
-(`contents_page`). A blob is sealed and opened as a stream (`utils::sealing`: blob
-version 2 is one zstd frame cut into 64 KiB frames, each sealed with
-ChaCha20-Poly1305 under the single-use content key, its number and whether it
-is the last one in the nonce; the header of the zstd frame is checked before
-the decoder sees it; version 1, which can only be opened whole, is refused,
-like the catalogs that could record it).
-A change of that layout is a new blob version, and the known blobs in the
-tests of `sealing` keep opening. A source file is sealed as it is read
-(`engine::seal`, which `run` and a repair share) and is dropped at its end if
-it is not the content that was scanned. A sealed blob on its way is in a
-spool (`storage::spool`): in memory up to 4 MiB, then in a file without a name
-in the temporary directory (`--temp-dir` of `run` and `verify --repair`, the
-configuration directory by default; `Scratch::ready` tries it before any
-work), with its digest taken as it is written. What
-an `Opener` has written is the content only once `finish` has returned:
-whoever opens a blob keeps the output apart until then.
+Each worker handles one chunk at a time and at most one pack under
+construction. Pack and manifest spools keep memory bounded as file sizes
+grow. Sealed packs stay in memory up to 4 MiB and spill to an unnamed file
+under `--temp-dir` (the configuration directory by default).
+`Scratch::ready` checks the directory before work starts. The spool computes
+the stored-byte digest as it writes. Pack copies stream through the spool.
+Restore reads a bounded range for each encoding and streams the verified
+chunks into a staged file.
+
+`engine::published` keeps version-2 framing for the sealed catalog body.
+It streams a zstd frame in authenticated 64 KiB frames under a fresh
+wrapped key. The decoder checks the zstd header, and an opener's output is
+kept apart until `finish` succeeds. The framing and wrap context are part of
+the published format and keep opening the known-answer fixtures.
 
 `recover` (`src/engine/recover.rs`) puts a catalog published at a destination
 in place as the catalog of a backup whose catalog was lost: the marker, the
@@ -293,13 +268,12 @@ record (`no_move_onto_a_destination`).
 
 `restore` (`src/engine/restore`) reads: it takes no lock and records nothing. It
 resolves the version and the files before the mnemonic is asked for, and checks
-the mnemonic against the catalog's public key before it fetches a blob or
-creates anything in the output. A blob is opened as it is read (as long as it
-is on record) into the temporary file of the first file that has its content,
-and that file is put in place only when the blob ended as it was sealed and
-the keyed digest of what came out is the content id; the other files with the
-content are copies of it, compared with the id again. Recorded copies are
-tried first, then any destination, without touching the records. Entries are
+the mnemonic against the catalog's public key before fetching a pack range
+or creating output. It reads each manifest in order, checks the encoding
+digest and opens the chunk with its unwrapped pack key. Copies on record are
+tried first, followed by other destinations. The staged file is published
+after its keyed hash matches the content id. Other files of that content
+are copied from it and checked again. Entries are
 written only through `restore::output` (`Output::stage`, `Staged::publish`,
 `make_directory`, `make_special`, `settle_directory`; a file is made,
 filled and given its attributes in a private directory of the restore in its
@@ -310,11 +284,10 @@ directory of the backup or replaces a link that leads to one (known by device
 and file number), and never replaces what exists unless `--overwrite` is given
 (then a file or a link, nothing else).
 
-The three keys of a backup (content keypair, naming key, catalog key) are
-derived from its mnemonic (`utils::crypto::backup_keys`: HKDF-SHA256 over the
-BIP-39 seed, one label per key; a label never changes); content keys are random
-and wrapped to the public key. The
-catalog holds only the public key. `{name}.wkey` (`src/engine/wkey.rs`) caches
+The backup's X25519 keypair, naming key and catalog key are derived from its
+mnemonic with HKDF-SHA256 over the BIP-39 seed. The labels stay fixed. Random
+pack keys are wrapped to the public key and stored as wraps in the catalog.
+The catalog holds the recipient's public key. `{name}.wkey` (`src/engine/wkey.rs`) caches
 the naming key and the catalog key, bound to the public key, written to a new
 file and renamed under the lock; only a missing cache is a miss, and a run never
 scans a `.wkey` of the configuration directory. Catalog tags (`utils::tag`) are
@@ -322,13 +295,13 @@ keyed BLAKE3 over length-prefixed fields and are compared only through their
 own `verify`.
 
 Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): the
-write of a blob is on record before the blob is put, and a copy counts only by
+pack write is on record before the object is put, and a copy counts only by
 the commit that records it.
 
 The catalog is published (`engine::publish`) at the end of a run, and of a
 repair, when an admitted destination is owed one (`owed_publication`: its
-credit is below the generation of a replaced key, of a change of copies, or
-of a completed version). A publication takes a generation above the
+credit is below the generation of a change of copies or of a completed
+version). A publication takes a generation above the
 catalog's and above the head taken at each destination it goes to
 (`Admitted::seen`; the name of a catalog there is no evidence, and an object
 at it is a conflict at that destination alone), and is on record (`record_publication`: the sealed catalog's digest and each
@@ -359,7 +332,7 @@ lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`
 take it themselves. Commands that only read take no lock and open the catalog with
 `SqliteCatalog::open_to_read` (read-only, no change of journal mode); a `verify`
-that finds a copy missing fails, like a repair that cannot recover a content. Work that can go on
+that finds a copy missing fails, like a repair that cannot supply an owed chunk. Work that can go on
 without its caller (a spawned task, a `spawn_blocking` closure) owns a share of
 the lock for as long as it writes, and a run that fails waits for its tasks
 (`settle` in `src/engine/run.rs`). "Already running" is the typed error

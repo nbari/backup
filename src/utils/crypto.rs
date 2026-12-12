@@ -1,5 +1,5 @@
 #[cfg(test)]
-use super::sealing::{Opener, Sealer};
+use super::sealing::{Opener, wrapped_key_context};
 use super::tag::CatalogKey;
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{
@@ -20,17 +20,6 @@ const CONTENT_KEY_INFO: &[u8] = b"backup x25519 content v1";
 const NAMING_KEY_INFO: &[u8] = b"backup naming key v1";
 /// HKDF label for the key that authenticates the catalogs of a backup.
 const CATALOG_KEY_INFO: &[u8] = b"backup catalog key v1";
-
-/// Associated data binding a wrapped content/file key to its content id, so a
-/// wrapped-key row in the catalog can't be reused under a different content id.
-#[must_use]
-pub fn content_key_aad(content_id: &str) -> Vec<u8> {
-    let label = b"backup:content-key:v1:";
-    let mut aad = Vec::with_capacity(label.len() + content_id.len());
-    aad.extend_from_slice(label);
-    aad.extend_from_slice(content_id.as_bytes());
-    aad
-}
 
 /// Codec tag (header byte 1): stored uncompressed.
 pub(super) const CODEC_RAW: u8 = 0;
@@ -69,11 +58,11 @@ pub fn generate_file_key() -> Zeroizing<[u8; 32]> {
 
 /// The keys of a backup, every one derived from its recovery phrase.
 pub struct BackupKeys {
-    /// The X25519 private key that unwraps the content keys. Never stored.
+    /// The X25519 private key that unwraps pack and catalog keys. Never stored.
     pub private_key: StaticSecret,
-    /// Its public key, which the catalog keeps: content keys are wrapped to it.
+    /// Its public key, which the catalog keeps and uses to wrap keys.
     pub public_key: PublicKey,
-    /// Keys the BLAKE3 content ids. Cached in `{name}.wkey`, never uploaded.
+    /// Keys the BLAKE3 content and chunk ids. Cached in `{name}.wkey`, never uploaded.
     pub naming_key: Zeroizing<[u8; 32]>,
     /// Authenticates the catalogs of the backup. Cached in `{name}.wkey`,
     /// never uploaded.
@@ -252,18 +241,6 @@ pub fn unwrap_key(
     Ok(Zeroizing::new(plaintext))
 }
 
-/// A compressed + encrypted content blob plus the wrapped key to record.
-#[cfg(test)]
-pub struct SealedContent {
-    /// The blob, stored opaque in the blob store: `version || codec` and the
-    /// sealed frames (see [`super::sealing`]).
-    pub blob: Vec<u8>,
-    /// The content key wrapped to the backup public key (`0x02 || nonce(12) || ciphertext(48)`).
-    pub wrapped_key: Vec<u8>,
-    /// Ephemeral public key needed to unwrap `wrapped_key`.
-    pub ephemeral_public_key: [u8; 32],
-}
-
 /// Associated data binding the blob to its content id, format version and codec
 /// (prevents a tampering store from swapping a blob or forcing a codec downgrade).
 pub(super) fn content_aad(content_id: &str, version: u8, codec: u8) -> Vec<u8> {
@@ -272,47 +249,6 @@ pub(super) fn content_aad(content_id: &str, version: u8, codec: u8) -> Vec<u8> {
     aad.push(version);
     aad.push(codec);
     aad
-}
-
-/// Compress then encrypt `plaintext` into a storable blob held in memory, and
-/// wrap a fresh per-content key to `public_key`: what a
-/// [`Sealer`](crate::utils::sealing::Sealer) does for
-/// content that comes as a stream, for content that is at hand.
-///
-/// # Errors
-/// Returns an error if compression, encryption, or key wrapping fails.
-#[cfg(test)]
-pub fn seal_content(
-    plaintext: &[u8],
-    public_key: &PublicKey,
-    content_id: &str,
-) -> Result<SealedContent> {
-    let mut sealer = Sealer::new(Vec::new(), public_key, content_id)?;
-    sealer.write_all(plaintext)?;
-    let (blob, key) = sealer.finish()?;
-
-    Ok(SealedContent {
-        blob,
-        wrapped_key: key.wrapped,
-        ephemeral_public_key: key.ephemeral_public_key,
-    })
-}
-
-/// Decrypt and decompress a blob that is at hand, given the already-unwrapped
-/// content key (see [`decrypt`]) and the blob's `content_id`: what an
-/// [`Opener`](crate::utils::sealing::Opener) does for a blob that comes as a stream.
-///
-/// # Errors
-/// Returns an error if the blob is malformed or authentication/decompression fails.
-#[cfg(test)]
-pub fn open_content(
-    blob: &[u8],
-    content_id: &str,
-    content_key: &[u8; 32],
-) -> Result<Zeroizing<Vec<u8>>> {
-    let mut opener = Opener::new(Vec::new(), content_id, content_key);
-    opener.write_all(blob)?;
-    opener.finish().map(Zeroizing::new)
 }
 
 #[cfg(test)]
@@ -349,10 +285,10 @@ mod tests {
 
         let message = generate_file_key();
         let (encrypted_data, eph_pub_bytes) =
-            encrypt(&message, &public_key, &content_key_aad(TEST_ID))?;
+            encrypt(&message, &public_key, &wrapped_key_context(TEST_ID))?;
 
         // A different content id -> different AAD -> the wrapped key won't unwrap.
-        let wrong = content_key_aad("0000000000000000");
+        let wrong = wrapped_key_context("0000000000000000");
         assert!(decrypt(&encrypted_data, &eph_pub_bytes, &mnemonic, &wrong).is_err());
 
         Ok(())
@@ -435,30 +371,6 @@ mod tests {
 
     const TEST_ID: &str = "abcd1234deadbeefabcd1234deadbeefabcd1234deadbeefabcd1234deadbeef";
 
-    /// Unwrap the content key from a sealed blob and open it (mirrors restore).
-    fn open_sealed(
-        sealed: &SealedContent,
-        content_id: &str,
-        mnemonic: &Mnemonic,
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        let key_vec = decrypt(
-            &sealed.wrapped_key,
-            &sealed.ephemeral_public_key,
-            mnemonic,
-            &content_key_aad(content_id),
-        )?;
-        let key: [u8; 32] = key_vec
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("bad content key length"))?;
-        open_content(&sealed.blob, content_id, &key)
-    }
-
-    /// Values produced by the 0.1.0 dependency set (chacha20poly1305 0.10, hkdf 0.12,
-    /// sha2 0.10, x25519-dalek 2, bip39 2, zstd 0.13) for the standard all-"abandon"
-    /// test mnemonic. A dependency upgrade must keep deriving the same keypair and
-    /// keep unwrapping these keys. The blobs are of version 1, which is not read
-    /// any more (catalog format 5).
     mod known_answers {
         pub const PHRASE: &str = "abandon abandon abandon abandon abandon abandon \
                                   abandon abandon abandon abandon abandon about";
@@ -471,7 +383,7 @@ mod tests {
             "0901eaec7845d461683d411d060150d81a607aefe943cd569e8e5d4ea4c21fe4",
             "f71d24d3e7b8d6693692d1955babe58d1c166c07b5f35728d3eb3fbc",
         );
-        /// `b"hello world ".repeat(20)` sealed with `seal_content` (zstd codec).
+        /// `b"hello world ".repeat(20)` sealed as a version 1 blob (zstd codec).
         pub const ZSTD_BLOB: &str = concat!(
             "0101b90bd76dbb3d263f9b3ed7437065e268c1dfd0ed408d100db7c1e8c37378",
             "81b17433c0d7b96c9749d49fec68f1f62badce3d8a0cac54226c",
@@ -482,7 +394,7 @@ mod tests {
         );
         pub const ZSTD_EPHEMERAL: &str =
             "9762941bbac31cd64f736633e20aad384a3199633e62f08b262f2c2107163b7a";
-        /// `b"payload"` sealed with `seal_content` (raw codec).
+        /// `b"payload"` sealed as a version 1 blob (raw codec).
         pub const RAW_BLOB: &str = concat!(
             "01008e3b3c997853a0e8193c0d68c1b547ab8bcfe52dcc1668ae01652e1ea658",
             "cb08176b9b",
@@ -520,24 +432,18 @@ mod tests {
                 CODEC_RAW,
             ),
         ] {
-            let sealed = SealedContent {
-                blob: hex::decode(blob)?,
-                wrapped_key: hex::decode(wrapped_key)?,
-                ephemeral_public_key: hex::decode(ephemeral)?
-                    .try_into()
-                    .map_err(|_| anyhow!("bad ephemeral key length"))?,
-            };
-            assert_eq!(sealed.blob.get(..2), Some([1, codec].as_slice()));
-            // The key still unwraps. The blob is of version 1, which is not
-            // read any more.
+            let bytes = hex::decode(blob)?;
+            assert_eq!(bytes.get(..2), Some([1, codec].as_slice()));
             let key = decrypt(
-                &sealed.wrapped_key,
-                &sealed.ephemeral_public_key,
+                &hex::decode(wrapped_key)?,
+                &hex::decode(ephemeral)?.as_slice().try_into()?,
                 &mnemonic,
-                &content_key_aad(TEST_ID),
+                &wrapped_key_context(TEST_ID),
             )?;
-            assert_eq!(key.len(), 32);
-            let refused = open_sealed(&sealed, TEST_ID, &mnemonic).err();
+            let key: &[u8; 32] = key.as_slice().try_into()?;
+            let refused = Opener::new(Vec::new(), TEST_ID, key)
+                .write_all(&bytes)
+                .err();
             assert!(
                 refused.is_some_and(|err| format!("{err:#}").contains("unsupported blob version")),
                 "{blob}"
@@ -552,7 +458,7 @@ mod tests {
         use hex::FromHex;
 
         // Generated once with the issue #31 implementation for known_answers::PHRASE:
-        // The naming key [7; 32] sealed to the public key, and seal_content(b"payload", ..., TEST_ID).
+        // The naming key [7; 32] sealed to the public key, and a version 1 blob of b"payload".
         const SEALED_NAMING_KEY: &str = concat!(
             "902c4ae1502852b98a6802babd590f56a42426cc499d314a3a9d7a23127fa85d",
             "023648994588cf9091bd8095d14008973c3e5bfa7ee6e56d99afeac1eb5247a9bb",
@@ -585,12 +491,13 @@ mod tests {
                 &hex::decode(WRAPPED_KEY)?,
                 &FromHex::from_hex(EPHEMERAL)?,
                 &mnemonic,
-                &content_key_aad(TEST_ID),
+                &wrapped_key_context(TEST_ID),
             )?;
             assert_eq!(hex::encode(content.as_slice()), CONTENT_KEY);
             // The blob is of version 1, which is not read any more.
-            let refused =
-                open_content(&hex::decode(BLOB)?, TEST_ID, content.as_slice().try_into()?).err();
+            let refused = Opener::new(Vec::new(), TEST_ID, content.as_slice().try_into()?)
+                .write_all(&hex::decode(BLOB)?)
+                .err();
             assert!(
                 refused.is_some_and(|err| err.to_string().contains("unsupported blob version"))
             );
@@ -617,7 +524,7 @@ mod tests {
                 nonce.into(),
                 Payload {
                     msg: ciphertext,
-                    aad: &content_key_aad(TEST_ID),
+                    aad: &wrapped_key_context(TEST_ID),
                 },
             )?);
             assert_eq!(hex::encode(plaintext.as_slice()), CONTENT_KEY);
@@ -628,7 +535,7 @@ mod tests {
         fn public_key_substitution_fails() -> Result<()> {
             let mnemonic = mnemonic()?;
             let other = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-            let aad = content_key_aad(TEST_ID);
+            let aad = wrapped_key_context(TEST_ID);
             let wrapped = hex::decode(WRAPPED_KEY)?;
             let ephemeral = <[u8; 32]>::from_hex(EPHEMERAL)?;
             let other_ephemeral = <[u8; 32]>::from_hex(known_answers::RAW_EPHEMERAL)?;
@@ -667,7 +574,7 @@ mod tests {
         #[test]
         fn retagged_wraps_fail_authentication() -> Result<()> {
             let mnemonic = mnemonic()?;
-            let aad = content_key_aad(TEST_ID);
+            let aad = wrapped_key_context(TEST_ID);
             let v2 = hex::decode(WRAPPED_KEY)?;
             let stripped = v2
                 .strip_prefix(&[0x02])
@@ -711,7 +618,7 @@ mod tests {
         #[test]
         fn rejects_non_contributory_shared_secrets() -> Result<()> {
             let mnemonic = mnemonic()?;
-            let aad = content_key_aad(TEST_ID);
+            let aad = wrapped_key_context(TEST_ID);
             let expected = "non-contributory X25519 shared secret";
             assert_error(encrypt(&[7; 32], &PublicKey::from([0; 32]), &aad), expected);
             for wrapped in [known_answers::RAW_WRAPPED_KEY, WRAPPED_KEY] {
@@ -722,63 +629,5 @@ mod tests {
             }
             Ok(())
         }
-    }
-
-    #[test]
-    fn test_seal_open_roundtrip_compressible() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-        let (_, public_key) = content_keypair(&mnemonic)?;
-
-        let plaintext = b"hello world ".repeat(1000); // very compressible
-        let sealed = seal_content(&plaintext, &public_key, TEST_ID)?;
-        assert_eq!(sealed.blob.get(1).copied(), Some(CODEC_ZSTD));
-
-        let opened = open_sealed(&sealed, TEST_ID, &mnemonic)?;
-        assert_eq!(opened.as_slice(), plaintext.as_slice());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_seal_open_roundtrip_incompressible() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-        let (_, public_key) = content_keypair(&mnemonic)?;
-
-        let mut plaintext = vec![0u8; 4096];
-        rand::rng().fill_bytes(&mut plaintext); // random -> won't compress
-        let sealed = seal_content(&plaintext, &public_key, TEST_ID)?;
-        // Compressed all the same: what does not shrink is kept nearly as it
-        // is, with a few bytes around it.
-        assert_eq!(sealed.blob.get(1).copied(), Some(CODEC_ZSTD));
-        assert!(sealed.blob.len() < plaintext.len() + 64);
-
-        let opened = open_sealed(&sealed, TEST_ID, &mnemonic)?;
-        assert_eq!(opened.as_slice(), plaintext.as_slice());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_open_with_wrong_content_id_fails() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-        let (_, public_key) = content_keypair(&mnemonic)?;
-
-        let sealed = seal_content(b"payload", &public_key, TEST_ID)?;
-        // Same key, different content id -> AAD mismatch -> auth failure.
-        assert!(open_sealed(&sealed, "0000000000000000", &mnemonic).is_err());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_open_with_wrong_key_fails() -> Result<()> {
-        let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
-        let (_, public_key) = content_keypair(&mnemonic)?;
-
-        let sealed = seal_content(b"payload", &public_key, TEST_ID)?;
-        let wrong_key = [9u8; 32];
-        assert!(open_content(&sealed.blob, TEST_ID, &wrong_key).is_err());
-
-        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 //! Check catalog invariants that span rows.
 
-use super::{Layout, SqliteCatalog, layout_in, public_key_in};
+use super::{SqliteCatalog, public_key_in};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Rows, params};
 
@@ -11,24 +11,20 @@ const PAGE: i64 = 2;
 
 impl SqliteCatalog {
     /// Check one committed view of the catalog without taking the backup lock.
-    pub(crate) fn check(&self) -> Result<Layout> {
+    pub(crate) fn check(&self) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
         catalog(&tx)
     }
 }
 
-pub(super) fn catalog(conn: &Connection) -> Result<Layout> {
+pub(super) fn catalog(conn: &Connection) -> Result<()> {
     check(conn).context("Catalog check failed")
 }
 
-fn check(conn: &Connection) -> Result<Layout> {
-    let layout = layout_in(conn)?;
+fn check(conn: &Connection) -> Result<()> {
     check_history(conn)?;
-    if layout == Layout::Packs {
-        check_packs(conn)?;
-    }
-    Ok(layout)
+    check_packs(conn)
 }
 
 fn check_history(conn: &Connection) -> Result<()> {
@@ -73,14 +69,14 @@ fn check_history(conn: &Connection) -> Result<()> {
 }
 
 fn check_packs(conn: &Connection) -> Result<()> {
-    pages(conn, "Files", "file_id", |first, last| {
+    pages(conn, "Contents", "content_id", |first, last| {
         let mut stmt = conn.prepare_cached(
-            "SELECT f.file_id, f.size, f.chunks, cc.seq, cc.offset, c.size
-             FROM Files AS f
-             LEFT JOIN ContentChunks AS cc ON cc.content_id = f.file_id
+            "SELECT f.content_id, f.size, f.chunks, cc.seq, cc.offset, c.size
+             FROM Contents AS f
+             LEFT JOIN ContentChunks AS cc ON cc.content_id = f.content_id
              LEFT JOIN Chunks AS c USING (chunk_id)
-             WHERE f.file_id BETWEEN ?1 AND ?2 AND f.chunks IS NOT NULL
-             ORDER BY f.file_id, cc.seq",
+             WHERE f.content_id BETWEEN ?1 AND ?2
+             ORDER BY f.content_id, cc.seq",
         )?;
         check_extents(stmt.query(params![first, last])?, "Content", 0)
     })?;

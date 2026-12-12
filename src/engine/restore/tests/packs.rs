@@ -41,6 +41,40 @@ pub(super) fn damage_encoding(path: &Path, encoding: &EncodingSource) -> Result<
 }
 
 #[tokio::test]
+async fn unchanged_and_changed_versions_restore_their_content() -> Result<()> {
+    let fx = backup(1)?;
+    fx.put("file", b"original bytes")?;
+    fx.run().await?;
+    fx.run().await?;
+
+    let catalog = fx.catalog()?;
+    assert_eq!(catalog.latest_version()?, Some(2));
+    assert_eq!(catalog.count_rows("Contents")?, 1);
+    assert_eq!(catalog.count_rows("PackCopies")?, 1);
+    assert_eq!(catalog.count_file_entries()?, 1);
+
+    fx.put("file", b"changed bytes")?;
+    fx.run().await?;
+    assert_eq!(catalog.latest_version()?, Some(3));
+    assert_eq!(catalog.count_rows("Contents")?, 2);
+    assert_eq!(catalog.count_rows("PackCopies")?, 2);
+    assert_eq!(catalog.count_file_entries()?, 2);
+    fs::remove_file(fx.src.join("file"))?;
+
+    for (version, bytes) in [
+        (1, b"original bytes".as_slice()),
+        (2, b"original bytes"),
+        (3, b"changed bytes"),
+    ] {
+        let out = fx.out(&format!("version-{version}"));
+        let report = fx.restore(&out, None, Some(version), false).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(fs::read(fx.restored(&out, "file"))?, bytes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_tampered_pack_fails_only_files_that_need_the_damaged_chunk() -> Result<()> {
     let fx = backup(1)?;
     let mut large = vec![b'a'; 1024 * 1024];
@@ -230,7 +264,7 @@ async fn intact_chunks_with_the_wrong_content_digest_are_not_published() -> Resu
     fx.put("file", b"intact")?;
     fx.run().await?;
     Connection::open(fx.cfg.join("t.db"))?
-        .execute("UPDATE Files SET hash = ?1", [fx.id(b"forged")])?;
+        .execute("UPDATE Contents SET hash = ?1", [fx.id(b"forged")])?;
     let out = fx.out("wrong-content");
     let report = fx.restore_all(&out).await?;
     let [(_, reason)] = report.failed.as_slice() else {

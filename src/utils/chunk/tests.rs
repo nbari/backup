@@ -1,5 +1,4 @@
 use super::*;
-use crate::utils::crypto::content_key_aad;
 use hex::FromHex;
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -140,17 +139,17 @@ fn recipient_wraps_bind_key_kind_and_identifier() -> Result<()> {
         &pack_aad,
     )?;
     assert_eq!(opened.as_slice(), PACK);
-    let content_aad = content_key_aad("test content");
+    let catalog_aad = crate::utils::sealing::wrapped_key_context("catalog 1");
     assert!(
         unwrap_key(
             &wrap.wrapped,
             &wrap.ephemeral_public_key,
             &secret,
-            &content_aad
+            &catalog_aad
         )
         .is_err()
     );
-    let (wrapped, ephemeral_public_key) = encrypt(&PACK, &recipient, &content_aad)?;
+    let (wrapped, ephemeral_public_key) = encrypt(&PACK, &recipient, &catalog_aad)?;
     assert!(
         PackKey::unwrap(
             &PackKeyWrap {

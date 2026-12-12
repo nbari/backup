@@ -13,7 +13,7 @@ mod tests;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE ContentChunks (
-    content_id INTEGER NOT NULL REFERENCES Files(file_id),
+    content_id INTEGER NOT NULL REFERENCES Contents(content_id),
     seq       INTEGER NOT NULL CHECK (seq >= 0),
     chunk_id  INTEGER NOT NULL REFERENCES Chunks(chunk_id),
     offset    INTEGER NOT NULL CHECK (offset >= 0),
@@ -22,22 +22,6 @@ CREATE TABLE ContentChunks (
 CREATE INDEX idx_contentchunks_chunk ON ContentChunks(chunk_id);
 CREATE INDEX idx_contentchunks_distinct ON ContentChunks(content_id, chunk_id);
 ";
-
-/// How a catalog stores its contents.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Layout {
-    Blobs,
-    Packs,
-}
-
-impl Layout {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Blobs => "blobs",
-            Self::Packs => "packs",
-        }
-    }
-}
 
 /// Whether a call recorded the supplied manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,7 +43,7 @@ pub struct ManifestChunk {
 
 /// The manifest header, including the expected extent of an empty content.
 pub(crate) struct ContentManifest {
-    file_id: i64,
+    content_id: i64,
     pub size: u64,
     pub chunks: u64,
 }
@@ -67,14 +51,12 @@ pub(crate) struct ContentManifest {
 impl SqliteCatalog {
     pub(crate) fn content_manifest(&self, hash: &ContentId) -> Result<ContentManifest> {
         let conn = self.pool.get()?;
-        let (file_id, size, chunks): (i64, i64, i64) = conn
-            .prepare_cached(
-                "SELECT file_id, size, chunks FROM Files WHERE hash = ?1 AND chunks IS NOT NULL",
-            )?
+        let (content_id, size, chunks): (i64, i64, i64) = conn
+            .prepare_cached("SELECT content_id, size, chunks FROM Contents WHERE hash = ?1")?
             .query_row([hash], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .context("Cannot read the content manifest")?;
         Ok(ContentManifest {
-            file_id,
+            content_id,
             size: u64::try_from(size)?,
             chunks: u64::try_from(chunks)?,
         })
@@ -92,7 +74,7 @@ impl SqliteCatalog {
              WHERE cc.content_id = ?1 AND cc.seq >= ?2
              ORDER BY cc.seq LIMIT 128",
         )?;
-        let mut rows = stmt.query(params![manifest.file_id, i64::try_from(from)?])?;
+        let mut rows = stmt.query(params![manifest.content_id, i64::try_from(from)?])?;
         let mut chunks = Vec::new();
         while let Some(row) = rows.next()? {
             chunks.push(ManifestChunk {
@@ -105,21 +87,13 @@ impl SqliteCatalog {
         Ok(chunks)
     }
 
-    /// Read the catalog's storage layout.
-    ///
-    /// # Errors
-    /// Returns an error if the layout is missing, unknown or unreadable.
-    pub fn layout(&self) -> Result<Layout> {
-        layout_in(&*self.pool.get()?)
-    }
-
     /// Record a pack content from a stream of manifest entries in order.
     /// Spool the manifest before calling: the stream is read while a write
     /// transaction is open. A content already on record keeps its first
     /// manifest and the supplied stream is left unread.
     ///
     /// # Errors
-    /// Returns an error for a blob catalog, an invalid or unreadable manifest,
+    /// Returns an error for an invalid or unreadable manifest,
     /// a size that conflicts with a record, or a catalog write failure.
     /// No changes are committed on error.
     pub fn record_content(
@@ -131,17 +105,13 @@ impl SqliteCatalog {
         let stored_size = i64::try_from(size)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            layout_in(&tx)? == Layout::Packs,
-            "Content manifests require a pack catalog"
-        );
-        let recorded: Option<(Option<i64>, Option<i64>)> = tx
-            .prepare_cached("SELECT size, chunks FROM Files WHERE hash = ?1")?
-            .query_row([hash], |row| Ok((row.get(0)?, row.get(1)?)))
+        let recorded: Option<i64> = tx
+            .prepare_cached("SELECT size FROM Contents WHERE hash = ?1")?
+            .query_row([hash], |row| row.get(0))
             .optional()?;
-        if let Some((recorded_size, chunks)) = recorded {
+        if let Some(recorded_size) = recorded {
             ensure!(
-                recorded_size == Some(stored_size) && chunks.is_some(),
+                recorded_size == stored_size,
                 "Content {hash} differs from the content on record"
             );
             return Ok(Recorded::AlreadyOnRecord);
@@ -150,27 +120,16 @@ impl SqliteCatalog {
         // Give the manifest its parent now and set the final count once
         // the stream ends. The transaction keeps both private until then.
         let content_id: i64 = tx.query_row(
-            "INSERT INTO Files (hash, size, chunks) VALUES (?1, ?2, ?3) RETURNING file_id",
+            "INSERT INTO Contents (hash, size, chunks) VALUES (?1, ?2, ?3) RETURNING content_id",
             params![hash, stored_size, stored_size != 0],
             |row| row.get(0),
         )?;
         let chunks = stream_manifest(&tx, content_id, size, manifest)?;
-        tx.prepare_cached("UPDATE Files SET chunks = ?1 WHERE file_id = ?2")?
+        tx.prepare_cached("UPDATE Contents SET chunks = ?1 WHERE content_id = ?2")?
             .execute(params![i64::try_from(chunks)?, content_id])?;
         tx.commit()?;
         Ok(Recorded::New)
     }
-}
-
-pub(super) fn layout_in(conn: &Connection) -> Result<Layout> {
-    conn.prepare_cached("SELECT value FROM Config WHERE name = 'layout'")?
-        .query_row([], |row| match row.get_ref(0)?.as_str()? {
-            "blobs" => Ok(Some(Layout::Blobs)),
-            "packs" => Ok(Some(Layout::Packs)),
-            _ => Ok(None),
-        })
-        .context("Cannot read the catalog layout")?
-        .ok_or_else(|| anyhow!("Unknown catalog layout"))
 }
 
 fn stream_manifest(

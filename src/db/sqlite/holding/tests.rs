@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     db::sqlite::{
-        Layout, ManifestChunk, SqliteCatalog, names_of,
+        ManifestChunk, SqliteCatalog, names_of,
         tests::{finish_scan, id, idents_of, restored, scan},
     },
     storage::PackHash,
@@ -12,8 +12,7 @@ use std::collections::BTreeMap;
 
 fn setup() -> Result<(tempfile::TempDir, SqliteCatalog)> {
     let dir = tempfile::tempdir()?;
-    let catalog =
-        SqliteCatalog::initialize_with_layout(&dir.path().join("test.db"), Layout::Packs)?;
+    let catalog = SqliteCatalog::initialize(&dir.path().join("test.db"))?;
     let targets = ["/a".to_string(), "/b".to_string(), "/c".to_string()];
     catalog.save_destinations(&targets, &idents_of(&targets))?;
     Ok((dir, catalog))
@@ -136,7 +135,7 @@ fn definition(conn: &Connection, version: i64, dest: i64) -> Result<Option<i64>>
     let mut chunks = BTreeMap::<i64, Option<i64>>::new();
     let mut stmt = conn.prepare(
         "SELECT c.chunk_id, p.recorded_gen
-         FROM ContentChunks c JOIN Entries e ON e.file_id = c.content_id
+         FROM ContentChunks c JOIN Entries e ON e.content_id = c.content_id
          LEFT JOIN Encodings enc ON enc.chunk_id = c.chunk_id
          LEFT JOIN PackEntries pe ON pe.enc_id = enc.enc_id
          LEFT JOIN PackCopies p ON p.pack_id = pe.pack_id AND p.dest_id = ?2
@@ -196,7 +195,6 @@ fn assert_version(
         |row| row.get(0),
     )?;
     let names = names_of(&conn, v)?;
-    let rekey: i64 = conn.query_row("SELECT rekey_gen FROM Generations", [], |row| row.get(0))?;
     let mut complete = false;
     for &d in destinations {
         let exact = definition(&conn, v, d)?;
@@ -218,11 +216,8 @@ fn assert_version(
             [d],
             |row| row.get::<_, i64>(0),
         )?;
-        assert_eq!(
-            sealed(&conn, v, d)?,
-            actual.is_some_and(|g| credit >= g.max(rekey))
-        );
-        assert!(!sealed(&conn, v, d)? || exact.is_some_and(|g| credit >= g.max(rekey)));
+        assert_eq!(sealed(&conn, v, d)?, actual.is_some_and(|g| credit >= g));
+        assert!(!sealed(&conn, v, d)? || exact.is_some_and(|g| credit >= g));
     }
     Ok(complete)
 }
@@ -250,9 +245,6 @@ fn incremental_holding_agrees_with_the_set_query_and_definition() -> Result<()> 
             if rng.random_bool(0.6) {
                 generation += 1;
                 conn.execute("UPDATE Generations SET catalog_gen = ?1", [generation])?;
-            }
-            if rng.random_bool(0.3) {
-                conn.execute("UPDATE Generations SET rekey_gen = ?1", [generation + 1])?;
             }
             let a = rng.random_range(1..=4);
             let b = rng.random_range(1..=4);
@@ -421,7 +413,7 @@ fn pack_loss_atomically_revokes_or_delays_seals() -> Result<()> {
 }
 
 #[test]
-fn latest_catalog_requires_credit_for_the_surviving_copy_and_current_keys() -> Result<()> {
+fn latest_catalog_requires_credit_for_the_surviving_pack_copy() -> Result<()> {
     let (_dir, catalog) = setup()?;
     let conn = catalog.pool.get()?;
     manifest(&catalog, "a", &[1])?;
@@ -448,11 +440,6 @@ fn latest_catalog_requires_credit_for_the_surviving_copy_and_current_keys() -> R
     assert!(sealed(&conn, older, 1)?);
     assert!(sealed(&conn, latest, 1)?);
     assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [] as [i64; 0]);
-
-    conn.execute("UPDATE Generations SET rekey_gen = 3", [])?;
-    assert!(!sealed(&conn, older, 1)?);
-    assert!(!sealed(&conn, latest, 1)?);
-    assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [1, 2]);
 
     conn.execute("UPDATE Generations SET catalog_gen = 3", [])?;
     let unfinished = catalog.create_version()?;

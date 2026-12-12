@@ -142,7 +142,7 @@ impl S3Store {
 
 /// Whether `key` may be written over.
 pub(super) fn replaceable(key: &ObjectKey) -> Result<()> {
-    if matches!(key, ObjectKey::Blob(..) | ObjectKey::Pack(..)) {
+    if matches!(key, ObjectKey::Pack(..)) {
         bail!("{key} is only ever created at an S3 destination, never written over");
     }
     Ok(())
