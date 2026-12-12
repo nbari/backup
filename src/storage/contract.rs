@@ -22,7 +22,7 @@ pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
     ranges_are_read_exactly(store).await?;
     a_whole_object_is_read_by_its_length(store).await?;
     a_whole_object_goes_to_a_sink(store).await?;
-    a_spooled_blob_is_stored_as_its_bytes(store).await?;
+    a_spooled_object_is_stored_as_its_bytes(store).await?;
     only_packs_are_listed(store).await?;
     pack_ranges_are_bounded(store).await?;
     delete_removes_once(store).await?;
@@ -45,8 +45,8 @@ pub(super) fn pack_key(bytes: &[u8]) -> ObjectKey {
     ObjectKey::Pack(hash, len)
 }
 
-/// The key of the same object as `key` holding `bytes` instead: for a blob,
-/// the key of that encoding; any other key names its object alone.
+/// The key for `bytes`: a pack has a key for its new bytes, and other
+/// objects keep their keys.
 fn holding(key: &ObjectKey, bytes: &[u8]) -> ObjectKey {
     match key {
         ObjectKey::Pack(..) => pack_key(bytes),
@@ -54,8 +54,8 @@ fn holding(key: &ObjectKey, bytes: &[u8]) -> ObjectKey {
     }
 }
 
-/// Store `bytes` under `key` as the engine does: a blob is created (its key
-/// names those bytes), any other object is put.
+/// Create a pack under the key that names its bytes, or put another object
+/// at its key.
 async fn store_bytes<S: BlobStore>(store: &S, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
     match key {
         ObjectKey::Pack(..) => {
@@ -75,8 +75,8 @@ fn content(index: usize) -> Vec<u8> {
         .collect()
 }
 
-/// The keys the tests use, one or two of each kind; a blob's names the
-/// [`content`] of its index.
+/// The keys the tests use, one or two of each kind. Pack keys name the
+/// [`content`] of their index.
 fn keys() -> Result<Vec<ObjectKey>> {
     let (hash, len) = pack(&content(5));
     Ok(vec![
@@ -129,7 +129,7 @@ async fn each_kind_of_object_round_trips<S: BlobStore>(store: &S) -> Result<()> 
 }
 
 /// A second `put` under a key takes the place of the first, shorter or longer.
-/// A blob is never replaced (its key names its bytes): only the other objects
+/// A pack is never replaced (its key names its bytes): only the other objects
 /// are.
 async fn put_replaces<S: BlobStore>(store: &S) -> Result<()> {
     let replaced = keys()?
@@ -333,8 +333,8 @@ async fn a_whole_object_goes_to_a_sink<S: BlobStore>(store: &S) -> Result<()> {
 
 /// What was spooled is stored as the bytes that were written to the spool,
 /// whether it is in memory or in a file: put in the place of what is there,
-/// or created as a blob whose key names those bytes.
-async fn a_spooled_blob_is_stored_as_its_bytes<S: BlobStore>(store: &S) -> Result<()> {
+/// or created as a pack whose key names those bytes.
+async fn a_spooled_object_is_stored_as_its_bytes<S: BlobStore>(store: &S) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path()).keeping_in_memory(1000);
     let replaced = ObjectKey::Catalog(generation(5)?);
@@ -377,7 +377,7 @@ fn reversed(start: u64, end: u64) -> Range<u64> {
     Range { start, end }
 }
 
-/// A listing of packs is independent of the blob and catalog listings.
+/// A pack listing contains only packs, even when heads and catalogs are present.
 async fn only_packs_are_listed<S: BlobStore>(store: &S) -> Result<()> {
     let head = ObjectKey::Head(generation(1)?);
     store.put(&head, b"head").await?;
@@ -581,9 +581,9 @@ async fn the_highest_generation_is_found<S: BlobStore>(store: &S) -> Result<()> 
     store
         .create_spooled(&ObjectKey::Catalog(generation(11)?), &Spooled::of(vec![2]))
         .await?;
-    // Blobs and the marker are not numbered.
-    let numbered_not = pack_key(b"blob");
-    store_bytes(store, &numbered_not, b"blob").await?;
+    // Packs and the marker are not numbered.
+    let numbered_not = pack_key(b"pack");
+    store_bytes(store, &numbered_not, b"pack").await?;
     store.put(&ObjectKey::Marker, b"marker").await?;
 
     assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(10)?));
@@ -606,7 +606,7 @@ async fn the_highest_generation_is_found<S: BlobStore>(store: &S) -> Result<()> 
     Ok(())
 }
 
-/// A blob is created only as the encoding its key names: other bytes are
+/// A pack is created only with the bytes its key names: other bytes are
 /// [`NotItsEncoding`], refused before anything is stored, and the same bytes
 /// again are taken for it.
 async fn a_pack_is_only_its_encoding<S: BlobStore>(store: &S) -> Result<()> {

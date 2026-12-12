@@ -2005,22 +2005,116 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pack_shard_that_cannot_be_read_fails_the_listing() -> Result<()> {
+    async fn a_pack_listing_ignores_temporary_files_and_non_pack_entries() -> Result<()> {
         let (dir, store) = store()?;
-        super::super::store_pack(&store, &Spooled::of(b"pack".to_vec())).await?;
-        let closed = dir.path().join(PACK_DIR).join("ff");
-        std::fs::create_dir(&closed)?;
+        let key = contract::pack_key(b"pack");
+        store
+            .create_spooled(&key, &Spooled::of(b"pack".to_vec()))
+            .await?;
+        let (shard, name) = store.place(&key);
+        let good = store.list_packs().await?;
+        assert_eq!(good.len(), 1);
+
+        std::fs::write(shard.join(format!(".{name}.123.1.tmp")), b"unfinished")?;
+        let packs = dir.path().join(PACK_DIR);
+        std::fs::create_dir_all(packs.join("ab"))?;
+        for (suffix, fifo) in [(0xdd, false), (0xee, true)] {
+            let hash =
+                PackHash::from_bytes(std::array::from_fn(
+                    |index| {
+                        if index == 0 { 0xab } else { suffix }
+                    },
+                ));
+            let key = ObjectKey::Pack(hash, 0);
+            let object = store.object_path(&key);
+            if fifo {
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(object)
+                        .status()?
+                        .success()
+                );
+            } else {
+                std::fs::create_dir(object)?;
+            }
+            assert_eq!(store.head(&key).await?, None);
+        }
+
+        let blocked = PackHash::from_bytes([0xff; 32]);
+        std::fs::write(packs.join("ff"), b"not a directory")?;
+        assert_eq!(store.head(&ObjectKey::Pack(blocked, 0)).await?, None);
+
+        let non_hex = packs.join("zz");
+        std::fs::create_dir(&non_hex)?;
+        std::fs::write(non_hex.join(&name), b"misplaced pack")?;
+        set_mode(&non_hex, 0)?;
+        let listing = store.list_packs().await;
+        set_mode(&non_hex, 0o755)?;
+        assert_eq!(listing?, good);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pack_listing_uses_the_same_case_as_head() -> Result<()> {
+        let (dir, store) = store()?;
+        let packs = dir.path().join(PACK_DIR);
+        let lower = PackHash::from_bytes([0xab; 32]);
+        let mixed = PackHash::from_bytes(std::array::from_fn(
+            |index| {
+                if index == 0 { 0xab } else { 0x01 }
+            },
+        ));
+        let upper = PackHash::from_bytes([0xcd; 32]);
+        std::fs::create_dir_all(packs.join("ab"))?;
+        std::fs::create_dir(packs.join("CD"))?;
+        std::fs::write(packs.join("ab").join(lower.to_hex()), b"pack")?;
+        std::fs::write(
+            packs.join("ab").join(lower.to_hex().to_uppercase()),
+            b"pack",
+        )?;
+        std::fs::write(
+            packs.join("ab").join(mixed.to_hex().to_uppercase()),
+            b"pack",
+        )?;
+        std::fs::write(
+            packs.join("CD").join(upper.to_hex().to_uppercase()),
+            b"pack",
+        )?;
+        let ignores_case = packs.join("AB").is_dir();
+        let mut expected = Vec::new();
+        for (hash, present) in [(mixed, ignores_case), (lower, true), (upper, ignores_case)] {
+            let meta = store.head(&ObjectKey::Pack(hash, 4)).await?;
+            assert_eq!(meta.is_some(), present);
+            if let Some(meta) = meta {
+                expected.push((hash, meta));
+            }
+        }
+        assert_eq!(store.list_packs().await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pack_shard_that_cannot_be_read_fails_the_listing() -> Result<()> {
+        let (_dir, store) = store()?;
+        let key = contract::pack_key(b"pack");
+        store
+            .create_spooled(&key, &Spooled::of(b"pack".to_vec()))
+            .await?;
+        let (closed, _) = store.place(&key);
         set_mode(&closed, 0)?;
         let kept_out = std::fs::read_dir(&closed).is_err();
         let listing = store.list_packs().await;
+        let found = store.head(&key).await;
         set_mode(&closed, 0o755)?;
         if kept_out {
             assert!(
                 listing.is_err(),
                 "a pack shard was omitted from the listing"
             );
+            assert!(found.is_err(), "the pack shard could not be searched");
         }
         assert_eq!(store.list_packs().await?.len(), 1);
+        assert_eq!(store.head(&key).await?, Some(ObjectMeta { size: 4 }));
         Ok(())
     }
 

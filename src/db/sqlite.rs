@@ -69,7 +69,8 @@ pub use packs::{PackEntry, PackProposal, WriteIntent};
 /// Format 29 did not track which pack maps need to be checked before reclaiming.
 /// Format 30 still created whole-file blob catalogs by default.
 /// Format 31 retained the whole-file blob schema.
-pub(crate) const CATALOG_FORMAT: i64 = 32;
+/// Format 32 used the old names for two entry indexes.
+pub(crate) const CATALOG_FORMAT: i64 = 33;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -279,8 +280,8 @@ pub struct Rebound {
     /// The destinations that were on record where it is now, detached: the
     /// target of each as it was, and as it is now.
     pub detached: Vec<(String, String)>,
-    /// The latest version the destination recovered from holds in full (every
-    /// published catalog there), if it holds one.
+    /// The latest version with every chunk covered by a counted pack copy at
+    /// the destination recovered from, if it holds one.
     pub held: Option<u64>,
     /// The S3 destinations on record where it is now that were never
     /// enrolled, removed (by their labels): nothing was on record of them.
@@ -1967,7 +1968,7 @@ const STAT_CACHE_SCHEMA: &str = "
 /// version it names one set of names, of one file (`Entries.link_group`).
 /// The ways `Entries` is looked up.
 const ENTRY_INDEXES: &str = "
-    CREATE INDEX idx_files_version
+    CREATE INDEX idx_entries_version
         ON Entries(first_version, last_version);
 
     CREATE UNIQUE INDEX idx_entries_one_active
@@ -1977,12 +1978,11 @@ const ENTRY_INDEXES: &str = "
     CREATE INDEX idx_entries_path_history
         ON Entries(path_id, name, first_version, last_version);
 
-    -- Whether a content is in any version, asked when its first blob is
-    -- recorded.
+    -- Find the entries of a content across all versions.
     CREATE INDEX idx_entries_content
         ON Entries(content_id);
 
-    CREATE INDEX idx_entries_active_file
+    CREATE INDEX idx_entries_active_content
         ON Entries(content_id) WHERE last_version IS NULL AND content_id IS NOT NULL;
 ";
 
@@ -2025,9 +2025,9 @@ const UNREAD_SCHEMA: &str = "
         ) STRICT;";
 
 /// The tables that say where the packs and the catalogs are: the
-/// destinations, the copy of each blob that a destination holds, the versions
+/// destinations, the pack copies a destination holds, the versions
 /// a destination holds in full and those it has sealed, the catalogs published
-/// at them, and the blob writes that may have left something there.
+/// at them, and the pack write intents that may have left an object there.
 const DESTINATION_SCHEMA: &str = "
     -- Where the packs are stored. `target` is a path or an `s3://` URL.
     -- Credentials are never kept here: `credential_ref` only names where a
@@ -2348,10 +2348,9 @@ fn public_key_in(conn: &Connection) -> Result<PublicKey> {
 
 fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionManager>>> {
     // A commit is on disk when it returns (`synchronous = FULL`): what a command
-    // does next relies on it. A repair overwrites a blob only after the record
-    // of its loss is committed, and a blob counts only by the commit that
-    // records its copy and its key; a commit that a power failure could take
-    // back would leave a blob that the catalog's key does not open on record.
+    // does next relies on it. The pack map, wraps and write intent must survive
+    // a power failure before a pack is sent. Its copy counts once the commit
+    // recording it is durable.
     // On macOS a sync reaches the disk only with `fullfsync` (elsewhere the
     // setting does nothing).
     let manager = SqliteConnectionManager::file(db_file).with_init(|conn| {
@@ -2737,9 +2736,6 @@ fn note_copies_changed(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Record that a blob was written to a destination now. A copy is a copy of
-/// the blob on record: content that has none (its key was never used) cannot
-/// have one.
 /// Replace the rows of `table` (configured directories or files) with
 /// `paths`, in `tx`.
 fn set_paths_in(tx: &Connection, table: &str, paths: &[PathBuf]) -> Result<()> {
@@ -4174,7 +4170,7 @@ mod tests {
         Ok((dir, catalog, *a, *b))
     }
 
-    /// For each destination, whether it holds every blob of `version`.
+    /// For each destination, whether counted pack copies cover every chunk of `version`.
     fn held(catalog: &SqliteCatalog, version: i64) -> Result<Vec<bool>> {
         Ok(catalog
             .version_seals(version)?
@@ -4309,8 +4305,7 @@ mod tests {
         Ok(())
     }
 
-    /// A version without files needs nothing from a destination: it is sealed at
-    /// one from the moment the destination is added.
+    /// Repair records holding for a version without files at a new destination.
     #[test]
     fn repair_holds_an_empty_version_at_new_destinations() -> Result<()> {
         let (_dir, catalog) = catalog()?;

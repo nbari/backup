@@ -71,6 +71,8 @@ pub(crate) enum Wrote {
     Failed(anyhow::Error),
 }
 
+/// A retry uses the same spool and the same pending attempt. Only a create
+/// or confirmation counts a copy.
 pub(crate) async fn write_pack(
     recorder: &Recorder,
     store: &Store,

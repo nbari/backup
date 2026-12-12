@@ -1013,6 +1013,61 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_sealed_catalog_of_another_format_is_refused() -> Result<()> {
+        use crate::{engine::published::seal_catalog, storage::local::LocalStore};
+
+        let fx = fixture().await?;
+        let from = fx.dest(0)?;
+        let cfg = fx.other_host("new-host")?;
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &fx.phrase)?;
+        let keys = backup_keys(&mnemonic)?;
+        let store = LocalStore::new(namespace_dir(from)?);
+        let first = Generation::new(1)?;
+        let head = Head::decode(
+            &keys.catalog_key,
+            &store.get(&ObjectKey::Head(first), None).await?,
+            first,
+        )?;
+
+        let snapshot = fx.tmp.path().join("snapshot");
+        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.snapshot_into(&snapshot)?;
+        rusqlite::Connection::open(&snapshot)?.pragma_update(None, "user_version", 31)?;
+        let generation = Generation::new(2)?;
+        let sealed = seal_catalog(
+            &mut fs::File::open(&snapshot)?,
+            &keys.public_key,
+            &keys.catalog_key,
+            generation,
+            &Scratch::new(fx.tmp.path()),
+        )?;
+        let digest = sealed.digest();
+        let head = Head {
+            generation,
+            catalog_len: digest.len,
+            catalog_digest: digest.hash,
+            ..head
+        };
+        store
+            .create_spooled(&ObjectKey::Catalog(generation), &sealed)
+            .await?;
+        store
+            .create_spooled(
+                &ObjectKey::Head(generation),
+                &crate::storage::spool::Spooled::of(head.encode(&keys.catalog_key)?),
+            )
+            .await?;
+
+        let Err(err) = fx.recover(&cfg, from, None, &fx.phrase).await else {
+            return Err(anyhow!("recovered a format-31 catalog"));
+        };
+        assert!(
+            format!("{err:#}").contains("Catalog format 31 is not supported"),
+            "{err:#}"
+        );
+        nothing_in(&cfg)
+    }
+
     /// A disk that is at another path than on record is recovered from where
     /// it is: it takes that path, and the destination that was on record
     /// there is detached, its records kept.

@@ -1,12 +1,11 @@
-//! Sealed objects on their way from the source to the destinations or from
-//! one destination to the others.
+//! Spools for objects on their way to destinations and for manifest rows.
 //!
 //! An object is written to a [`Spool`] as it is sealed or read in parts.
 //! A short one stays in memory. One that is longer than [`SPOOL_MEMORY`] goes
 //! to a file in the scratch directory, which has no name there by the time
 //! anything is written to it: nothing is left of it when the process ends,
-//! however it ends. What is kept is sealed, so the scratch directory holds
-//! nothing that a destination does not get as well.
+//! however it ends. Pack bodies are sealed. Scratch also holds unencrypted
+//! chunk hashes and lengths for manifests.
 //!
 //! The object's digest is taken while it is written, so what is spooled is
 //! known by its length and hash without being read again. A scratch that

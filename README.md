@@ -160,26 +160,27 @@ exFAT, and the change time it shows is taken for one; back it up with
 `--ignore-ctime` (which, with no identity there, reads its files).
 
 Files are chunked as they are read, so the memory a run takes does not grow
-with the size of the files. Sealed packs on their way to destinations stay in
-memory up to 4 MiB each, and past that in a
-file of the temporary directory that has no name, so nothing is left of it
-when a run ends or is killed. (Where a filesystem cannot make a file without a
-name, it is made with a name that is removed before anything is written to it:
+with the size of the files. Ordinary spools, including packs copied between
+destinations, spill to disk above 4 MiB by default. New packs target 32 MiB.
+Their builders reserve space from a shared 256 MiB budget for pack bodies or
+start on disk. Spools on disk use unnamed files in the temporary directory,
+so nothing is left of them when a run ends or is killed. (Where a filesystem
+cannot make a file without a name, the name is removed before the first write:
 a process killed in that instant leaves an empty `.backup-spool.*` file. Some
 NFS clients keep an open file that was removed under a `.nfs*` name until it
-is closed.) It holds sealed bytes only. The temporary
-directory is the configuration directory (`~/.backup`, or where `--config`
-says) unless `--temp-dir` names another one, for `run` and for
+is closed.) The temporary directory holds sealed pack data and unencrypted
+chunk hashes and lengths for manifests. It defaults to the configuration
+directory (`~/.backup`, or where `--config` says). Use `--temp-dir` to set
+another directory for `run` or
 `verify --repair`:
 
 ```bash
 backup run mybackup --temp-dir /mnt/nfs/backup-tmp
 ```
 
-Its filesystem needs room for the packs that are on their way. A run or a
-repair that cannot make a file there fails before it
-records or stores anything; one that fills the directory up later fails like
-on any other write error.
+Its filesystem needs room for pack and manifest spools. A run or a repair
+that cannot make a file there fails before it records or stores anything.
+Running out of space later is handled like any other write error.
 
 **Each destination is kept up to date on its own.** The catalog records which
 destination holds each pack, and every run supplies the chunks of the current
@@ -254,9 +255,10 @@ also supply chunks needed by older versions. Use `verify --repair` to supply
 what earlier versions still need.
 
 Removing a destination (`backup edit mybackup --rm-to <path>`) forgets what it
-holds. If you add it again, `verify --repair` can count known packs that are
-still there after checking their bytes against the catalog. A run can also
-take up a known pack it finds in place when it needs the chunks the pack holds.
+holds. If you add it again, use `verify --repair` to discover unrecorded
+copies and count them after checking their bytes against the catalog. During
+a planned write, a run can count an existing pack by confirming identical
+bytes at the intended name.
 
 A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
@@ -734,7 +736,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens catalog format 32
+The catalog carries a format number. This version opens catalog format 33
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random

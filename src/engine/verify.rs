@@ -1,5 +1,16 @@
-//! Check recorded pack copies and the chunks owed to each destination.
-//! A repair works under the backup lock. A check reads catalog pages without it.
+//! By default, check the size of every recorded pack copy and count the
+//! chunks owed to each destination. Read a pack with a reported size mismatch
+//! before calling it damaged. A check reads catalog pages without the backup
+//! lock.
+//!
+//! With `--deep`, read and hash every recorded pack copy in full, including
+//! copies that no version uses.
+//!
+//! With `--repair`, hold the backup lock, reconcile pending writes, record
+//! confirmed losses, and supply missing chunks for current and older versions.
+//! A pack can be copied or taken onto the record only after a whole read
+//! confirms its digest. Repair can also reseal from source and republish the
+//! catalog when a destination is owed one.
 
 use crate::{
     db::sqlite::{Destination, SqliteCatalog},

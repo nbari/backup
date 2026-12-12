@@ -198,7 +198,7 @@ fn added_chunks_gen(conn: &Connection, version: i64, dest_id: i64) -> Result<Opt
     Ok(conn
         .prepare_cached(chunk_generation_query!(
             "SELECT c.chunk_id
-             FROM Entries AS e INDEXED BY idx_files_version
+             FROM Entries AS e INDEXED BY idx_entries_version
              CROSS JOIN ContentChunks AS c ON c.content_id = e.content_id
              WHERE e.first_version = ?1 AND e.content_id IS NOT NULL",
             "needed"

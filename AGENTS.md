@@ -78,9 +78,10 @@ local and S3 destinations, verifies and repairs those copies, and restores the
 files of a version. A version's `Entries` record each file's content with its
 mode, owner and mtime; `StatCache` keeps the latest observation of each, and
 a file whose signature (`utils::stat::Signature`: size, mtime, ctime, inode,
-device) matches one that was not racy and not torn is not read (the cache is
-read a directory at a time, `SqliteCatalog::cached_directory`); the
-observation is the `fstat` of the open descriptor from before the read, and a
+device) matches one that was not racy and not torn is not read during the
+scan. Backfill or repair may reopen it. The scan reads the cache a directory
+at a time (`SqliteCatalog::cached_directory`). The observation is the
+`fstat` of the open descriptor from before the read, and a
 file whose path names another file by the end of the read is torn, and it is written in the transaction
 that records the version (`record_scan`), as is `read_again`, which makes the
 next run read a file the run left out. `run --ignore-inode` and
@@ -154,8 +155,9 @@ each with its own encoding digest, pack key and sequence number. `PackEntries`
 maps those encodings to byte ranges in a pack. The catalog checks manifests,
 pack extents and key wraps before verification or publication.
 
-A destination holds a chunk when at least one pack containing an encoding has
-a counted `PackCopies` row there. A version is held in `HeldVersions` once
+A destination holds only what the catalog records. A chunk is held when at
+least one pack containing an encoding has a counted `PackCopies` row there.
+A version is held in `HeldVersions` once
 every distinct chunk of its file contents is covered. A run checks new
 entries against the preceding version's holding when it can and checks full
 coverage when it cannot. A new copy or a skipped destination marks holdings
@@ -166,9 +168,10 @@ version's `needs_gen` and, for each chunk, the earliest generation that records
 a usable copy there. An incremental calculation can conservatively raise
 that threshold. A confirmed loss removes holding for versions it uncovers and
 raises the threshold for surviving copies when needed, in the loss transaction.
-A run that encounters a confirmed pack loss during backfill reports it and
-withholds new holding there while still publishing to the admitted destination.
-Only repair reconciles those counted losses.
+A run that finds a pack gone or damaged while copying it says so, holds
+nothing new there in that run, still publishes there, and leaves the record
+to `verify --repair`. Until then the next run and the seals of earlier
+versions still go by the record.
 
 Run and repair count copies only after an intent, a create or confirmation,
 and a catalog commit. `propose_pack` records the pack map, encodings, keys,
@@ -180,23 +183,28 @@ uncertain read preserves the intent and its keys. A pack with no remaining
 copy or intent is removed with its unused encodings and wraps when eligible
 for reclamation.
 
-Before sealing a missing chunk from source, run checks whether a known pack
-can supply it, including a pack found at its exact name without a counted
-copy. It confirms the digest and records the attempt before the copy counts.
-Backfill in this step copies whole packs. A conflicting object stays in place
-and on record. Another pack can supply the chunks, including a fresh encoding
-from source. Repacking existing encodings around conflicts arrives in a later
-commit. Verification pages through pack copies and owed chunks. The size
-check reads a mismatched object before treating the length as damage.
+Before sealing a missing chunk from source, run looks for a counted copy in
+the catalog. Backfill reads and checks the whole pack before copying it.
+A planned write can confirm identical bytes already at its intended name.
+Only `verify --repair` searches for pack objects with neither a counted copy
+nor a write intent, such as packs left on a destination that was removed and
+added again.
+A conflicting object stays in place and on record. Another pack can supply
+the chunks, or the source can be resealed into a new pack.
+Verification pages through pack copies and owed chunks. The size check reads
+a mismatched object before treating the length as damage.
 `--deep` hashes the whole pack. A sink error or an uncertain read preserves
 the record. Verification also checks counted copies that no version uses.
 
-The engine reaches a destination through `BlobStore` and typed `ObjectKey`s.
+The engine reaches a destination only through `BlobStore` and typed
+`ObjectKey`s. The backend builds the path or object name from the key.
 `ObjectKey::Pack` carries the pack's BLAKE3 digest and length. Both backends
 name packs under `packs/<shard>/<hash>`. `create_spooled` checks the bytes
 against the key before writing and creates or confirms the object.
 `read_pack` and `check_pack` compare the whole object before it can be passed
-on or counted. The filesystem backend syncs the object and the directories
+on or counted. `get_whole_into` gives `OtherLength` when the length shows
+damage and `SinkFailed` when writing to the sink fails, which says nothing
+about the copy. The filesystem backend syncs the object and the directories
 that give it its name. Backends pass the contract tests in
 `src/storage/contract.rs`. `head`, `highest` and `list_packs` fail when they
 cannot give a complete answer.
@@ -239,18 +247,25 @@ row is taken back only at a place of the kind it was.
 
 Each worker handles one chunk at a time and at most one pack under
 construction. Pack and manifest spools keep memory bounded as file sizes
-grow. Sealed packs stay in memory up to 4 MiB and spill to an unnamed file
-under `--temp-dir` (the configuration directory by default).
+grow. Ordinary spools, including pack copies, spill above 4 MiB by default.
+New packs target 32 MiB. A builder reserves space from the process-wide
+256 MiB budget for pack bodies, including those ready to send, or starts
+on disk. Scratch also holds unencrypted chunk hashes and lengths for
+manifests. Spools on disk use unnamed files under `--temp-dir` (the
+configuration directory by default).
 `Scratch::ready` checks the directory before work starts. The spool computes
 the stored-byte digest as it writes. Pack copies stream through the spool.
 Restore reads a bounded range for each encoding and streams the verified
 chunks into a staged file.
 
-`engine::published` keeps version-2 framing for the sealed catalog body.
-It streams a zstd frame in authenticated 64 KiB frames under a fresh
-wrapped key. The decoder checks the zstd header, and an opener's output is
-kept apart until `finish` succeeds. The framing and wrap context are part of
-the published format and keep opening the known-answer fixtures.
+`engine::published` uses version-2 framing from `utils::sealing` for the
+sealed catalog body. Version 1 is refused. A zstd stream is sealed in
+authenticated 64 KiB frames under a fresh wrapped key. The frame nonce has
+an 11-byte big-endian counter starting at zero and a final byte that is
+1 for the last frame and 0 otherwise. The decoder checks the zstd header,
+and the opener's output is kept apart until `finish` succeeds. A framing
+change requires a new framing version. The known-answer fixtures must
+keep opening with their original framing and key wrap context.
 
 `recover` (`src/engine/recover.rs`) puts a catalog published at a destination
 in place as the catalog of a backup whose catalog was lost: the marker, the
