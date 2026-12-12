@@ -328,3 +328,6 @@ while every user still runs the blob path, so `just test` stays green.
    `testing::blob_path`).
 10. **AGENTS.md's** "no workflow holds a blob whole" is false for in-memory
     packs. Restate it per §5 in 12.
+11. Until commits 13 and 15, `copy_chunk` holds the chunk claim while it
+    copies a whole pack under the writer lock. The writer waits for the copy,
+    and builders can stall behind a full queue until it finishes.

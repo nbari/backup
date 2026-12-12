@@ -20,6 +20,7 @@ CREATE TABLE ContentChunks (
     PRIMARY KEY (content_id, seq)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_contentchunks_chunk ON ContentChunks(chunk_id);
+CREATE INDEX idx_contentchunks_distinct ON ContentChunks(content_id, chunk_id);
 ";
 
 /// How a catalog stores its contents.

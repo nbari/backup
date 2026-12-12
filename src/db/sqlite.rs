@@ -66,7 +66,7 @@ pub use packs::{PackEntry, PackIntent, PackProposal};
 /// Format 25 did not keep retired pack key identifiers.
 /// Format 26 had no content manifests or layout row.
 /// Format 27 had no per-destination seal generation for versions.
-pub(crate) const CATALOG_FORMAT: i64 = 28;
+pub(crate) const CATALOG_FORMAT: i64 = 29;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -2642,6 +2642,9 @@ const ENTRY_INDEXES: &str = "
     -- recorded.
     CREATE INDEX idx_entries_file
         ON Entries(file_id);
+
+    CREATE INDEX idx_entries_active_file
+        ON Entries(file_id) WHERE last_version IS NULL AND file_id IS NOT NULL;
 ";
 
 const LINK_SCHEMA: &str = "

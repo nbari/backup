@@ -66,7 +66,7 @@ pub enum RunProgress {
         path: PathBuf,
     },
     WorkerFinished(usize),
-    /// Start of the store phase, with the number of contents planned.
+    /// Start of the store phase, with an upper bound on the contents to store.
     StorePhaseStarted(usize),
 }
 
@@ -133,7 +133,7 @@ pub struct RunBackupResult {
     /// Number of content blobs written this run; one that went to several
     /// destinations counts once.
     pub stored_blobs: usize,
-    /// Number of distinct packs written to at least one destination.
+    /// Number of distinct packs created or copied at one or more destinations.
     pub stored_packs: usize,
     /// Number of usable destinations the objects were written to.
     pub destination_count: usize,
@@ -442,8 +442,8 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
             naming_key: &request.naming_key,
             catalog_key: &request.catalog_key,
             scratch: &scratch,
-            files: &scan_results.files,
-            others: &scan_results.others,
+            files: scan_results.files,
+            others: scan_results.others,
             version: backup_version,
             unread: &scan_results.unread,
             mounts: &scan_results.mounts,
@@ -602,8 +602,8 @@ struct UploadCtx<'a> {
     naming_key: &'a NamingKey,
     catalog_key: &'a Arc<CatalogKey>,
     scratch: &'a Scratch,
-    files: &'a [ScannedFile],
-    others: &'a [ScannedEntry],
+    files: Vec<ScannedFile>,
+    others: Vec<ScannedEntry>,
     version: i64,
     /// What the scan could not read.
     unread: &'a [UnreadRoot],
@@ -625,7 +625,7 @@ struct UploadCtx<'a> {
 ///
 /// A destination that fails does not stop the run: the others are still
 /// supplied, the version is recorded, and it is held where it is complete.
-async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
+async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
     let UploadCtx {
         catalog,
         config_dir,
@@ -655,13 +655,13 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         usable_targets(&destinations, &Namespace::of(&ctx.public_key), ctx.lock);
     let layout = recorder.call(SqliteCatalog::layout).await?;
     let (targets, mut admitted, resumed) =
-        ready_targets(&ctx, &destinations, targets, &publisher, &failures, layout).await?;
+        ready_targets(&ctx, &destinations, targets, &publisher, &failures).await?;
     let targets = Arc::new(targets);
 
     let upload = match layout {
         Layout::Blobs => store_blobs(&ctx, &targets, &failures, stop).await?,
         Layout::Packs => {
-            let upload = packs::store(&ctx, &targets, &failures, &recorder).await?;
+            let upload = packs::store(&mut ctx, &targets, &failures, &recorder).await?;
             admitted = active_target_ids(&targets, &failures);
             upload
         }
@@ -684,7 +684,7 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
             public_key,
             version,
             scanned_files: upload.storable,
-            others: ctx.others.to_vec(),
+            others: ctx.others,
             unread: ctx.unread.to_vec(),
             mounts: ctx.mounts.to_vec(),
             let_go: ctx.let_go.to_vec(),
@@ -733,7 +733,7 @@ async fn store_blobs(
     if targets.is_empty() {
         return Ok(UploadOutcome {
             copies: HashMap::new(),
-            storable: ctx.files.to_vec(),
+            storable: ctx.files.clone(),
             stored_blobs: 0,
             stored_packs: 0,
             read_again: Vec::new(),
@@ -758,7 +758,6 @@ async fn ready_targets(
     mut targets: Vec<Target>,
     publisher: &Publisher<'_>,
     failures: &Failures,
-    layout: Layout,
 ) -> Result<(Vec<Target>, Vec<i64>, Troubles)> {
     admit_targets(
         ctx.catalog,
@@ -770,19 +769,15 @@ async fn ready_targets(
     .await;
     // Taken now: a destination that fails later in the run was admitted, and
     // what is recorded of it is what was stored there.
-    let mut admitted = active_target_ids(&targets, failures);
+    let admitted = active_target_ids(&targets, failures);
     reconcile_targets(
         publisher.recorder,
         &targets,
         &admitted,
         ctx.scratch,
         failures,
-        layout,
     )
     .await?;
-    if layout == Layout::Packs {
-        admitted = active_target_ids(&targets, failures);
-    }
     let resumed = resume(publisher, &outlets(&targets, &admitted)).await?;
     Ok((targets, admitted, resumed))
 }
@@ -1142,9 +1137,8 @@ fn fail(failures: &Failures, index: usize, reason: &str) {
         .or_insert_with(|| reason.to_string());
 }
 
-/// Record the first blob that a working target did not get.
 /// Reconcile what a run or a repair that was stopped left of its writes at the
-/// `admitted` targets, before anything is planned: a blob that it put in place
+/// `admitted` targets, before anything is planned: an object that it put in place
 /// whole counts (and keeps its key), so nothing is planned to go where it is.
 /// A write that cannot be told leaves its destination incomplete.
 async fn reconcile_targets(
@@ -1153,7 +1147,6 @@ async fn reconcile_targets(
     admitted: &[i64],
     scratch: &Scratch,
     failures: &Failures,
-    layout: Layout,
 ) -> Result<()> {
     let places: Vec<Place<'_>> = targets
         .iter()
@@ -1166,15 +1159,13 @@ async fn reconcile_targets(
         .collect();
     for (dest_id, trouble) in reconcile(recorder, &places, scratch).await? {
         if let Some(index) = targets.iter().position(|target| target.id == dest_id) {
-            match layout {
-                Layout::Blobs => note_incomplete(failures, index, &trouble),
-                Layout::Packs => fail(failures, index, &trouble),
-            }
+            note_incomplete(failures, index, &trouble);
         }
     }
     Ok(())
 }
 
+/// Record the first object that a working target did not get.
 fn note_incomplete(failures: &Failures, index: usize, reason: &str) {
     failures
         .lock()
@@ -1227,7 +1218,8 @@ async fn supply_destinations(
         unread,
         progress,
         ..
-    } = *ctx;
+    } = ctx;
+    let progress = *progress;
 
     // One query for what is stored where, rather than a blocking catalog hit per
     // scanned file (which would stall the async runtime on large backups).
@@ -1258,8 +1250,8 @@ async fn supply_destinations(
             subtree: false,
             reason: String::new(),
         }));
-        let carried = Carried::new(&carried, &storable, ctx.others);
-        let kept = plan_kept_uploads(catalog, &storable, ctx.others, &carried, targets, failures)?;
+        let carried = Carried::new(&carried, &storable, &ctx.others);
+        let kept = plan_kept_uploads(catalog, &storable, &ctx.others, &carried, targets, failures)?;
         supplied.extend(run_uploads(tasks, ctx, targets, failures, kept, None).await?);
     }
 

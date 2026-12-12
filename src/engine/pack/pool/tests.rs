@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::pack::SALT_LEN;
 use anyhow::Context;
+use anyhow::anyhow;
 use std::{sync::mpsc as mpsc_test, thread};
 use x25519_dalek::StaticSecret;
 

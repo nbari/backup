@@ -6,7 +6,7 @@ use crate::{
     storage::spool::{Scratch, Spooled},
     utils::chunk::ChunkHash,
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -16,6 +16,17 @@ use std::{
 };
 use tokio::sync::mpsc;
 use x25519_dalek::PublicKey;
+
+#[derive(Debug)]
+pub(crate) struct PackWriterStopped;
+
+impl std::fmt::Display for PackWriterStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The pack writer stopped")
+    }
+}
+
+impl std::error::Error for PackWriterStopped {}
 
 pub(crate) struct FinishedPack {
     pub spool: Spooled,
@@ -88,6 +99,8 @@ pub(crate) struct PackPool {
     chunks: Arc<Chunks>,
     idle: Mutex<Vec<Option<PackBuilder>>>,
     finished: mpsc::Sender<FinishedPack>,
+    #[cfg(test)]
+    pub(crate) test_queue_full: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl PackPool {
@@ -113,6 +126,8 @@ impl PackPool {
                 chunks: Arc::clone(&chunks),
                 idle: Mutex::new((0..workers).map(|_| None).collect()),
                 finished,
+                #[cfg(test)]
+                test_queue_full: None,
             }),
             PackReceiver {
                 finished: receiver,
@@ -136,6 +151,7 @@ impl PackPool {
         })
     }
 
+    #[cfg(test)]
     /// Whether any sealed chunks have been lost so far. Check the receiver
     /// for the final result after closing and draining the queue.
     pub(crate) fn lost(&self) -> bool {
@@ -193,7 +209,10 @@ impl PackWorker {
             Some(builder) => builder,
             slot => slot.insert(PackBuilder::new(&pool.scratch)?),
         };
-        if active.push_hashed(bytes, claim.hash)? {
+        let full = active.push_hashed(bytes, claim.hash)?;
+        #[cfg(test)]
+        let full = full || pool.test_queue_full.is_some();
+        if full {
             Self::send_pack(pool, builder, Some(claim))
         } else {
             claim.complete();
@@ -238,13 +257,19 @@ impl PackWorker {
         if let Some(claim) = claim {
             claim.complete();
         }
+        #[cfg(test)]
+        if let Some(signal) = &pool.test_queue_full
+            && pool.finished.capacity() == 0
+        {
+            signal.notify_one();
+        }
         pool.finished
             .blocking_send(FinishedPack {
                 spool,
                 proposal,
                 claims,
             })
-            .map_err(|_| anyhow!("The pack writer stopped"))
+            .map_err(|_| PackWriterStopped.into())
     }
 }
 

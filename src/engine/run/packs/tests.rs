@@ -14,7 +14,7 @@ use x25519_dalek::PublicKey;
 use zeroize::Zeroizing;
 
 #[tokio::test]
-async fn losing_a_sealed_pack_fails_every_target_of_the_store_phase() -> Result<()> {
+async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let catalog = SqliteCatalog::initialize_with_layout(&root.join("pack.db"), Layout::Packs)?;
@@ -26,7 +26,7 @@ async fn losing_a_sealed_pack_fails_every_target_of_the_store_phase() -> Result<
     let bytes = b"contents";
     fs::write(&source, bytes)?;
     let naming_key = Arc::new(Zeroizing::new([7; 32]));
-    let files = [ScannedFile {
+    let files = vec![ScannedFile {
         path: source,
         hash: blake3_keyed_bytes(bytes, &naming_key),
         observed: Observed::default(),
@@ -36,7 +36,7 @@ async fn losing_a_sealed_pack_fails_every_target_of_the_store_phase() -> Result<
     }];
     let scratch = Scratch::new(root);
     let lock = Arc::new(CatalogLock::try_acquire(root, "pack")?);
-    let ctx = UploadCtx {
+    let mut ctx = UploadCtx {
         catalog: &catalog,
         config_dir: root,
         name: "pack",
@@ -44,8 +44,8 @@ async fn losing_a_sealed_pack_fails_every_target_of_the_store_phase() -> Result<
         naming_key: &naming_key,
         catalog_key: &Arc::new(CatalogKey::from(Zeroizing::new([8; 32]))),
         scratch: &scratch,
-        files: &files,
-        others: &[],
+        files,
+        others: Vec::new(),
         version: 1,
         unread: &[],
         mounts: &[],
@@ -67,22 +67,15 @@ async fn losing_a_sealed_pack_fails_every_target_of_the_store_phase() -> Result<
             .collect(),
     );
     let failures = Failures::default();
-    let outcome = store(
-        &ctx,
-        &targets,
-        &failures,
-        &Recorder::new(catalog.clone(), lock.clone()),
-    )
-    .await?;
-    assert_eq!(outcome.stored_packs, 0);
-    assert_eq!(outcome.storable.len(), 1);
-    let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!(failures.failed.len(), 2);
     assert!(
-        failures
-            .failed
-            .values()
-            .all(|reason| reason.contains("lost sealed chunks"))
+        store(
+            &mut ctx,
+            &targets,
+            &failures,
+            &Recorder::new(catalog.clone(), lock.clone()),
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
         rusqlite::Connection::open(root.join("pack.db"))?.query_row(

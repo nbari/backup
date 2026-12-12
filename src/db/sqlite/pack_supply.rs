@@ -1,13 +1,13 @@
 //! Read the recorded copies that can supply a run of a pack catalog.
 
-use super::SqliteCatalog;
+use super::{SqliteCatalog, joined_path};
 use crate::{
     storage::PackHash,
     utils::{chunk::ChunkHash, hash::ContentId},
 };
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params, params_from_iter};
-use std::iter;
+use std::{iter, path::PathBuf};
 
 pub(crate) struct PackSource {
     pub id: i64,
@@ -22,26 +22,34 @@ pub(crate) struct CopyPlan {
 
 const PAGE: i64 = 128;
 
+pub(crate) struct ActiveFile {
+    pub content: i64,
+    pub entry: i64,
+    pub path: PathBuf,
+    pub hash: ContentId,
+}
+
 fn destination_ids(at: &[i64]) -> String {
     let ids = at.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     format!("[{ids}]")
 }
 
 // Every answer about coverage comes from counted copies. Intents can only
-// rule out a destination for a particular pack.
+// rule out a destination for a particular pack. The aliases in this
+// predicate must be distinct from those in its callers.
 macro_rules! missing {
     ($chunk:literal, $dest:literal) => {
         concat!(
             "NOT EXISTS (
-                SELECT 1 FROM Encodings AS e
-                CROSS JOIN PackEntries AS pe USING (enc_id)
-                CROSS JOIN PackCopies AS pc USING (pack_id)
-                WHERE e.chunk_id = ",
+                SELECT 1 FROM Encodings AS covered_encoding
+                CROSS JOIN PackEntries AS covered_entry USING (enc_id)
+                CROSS JOIN PackCopies AS covered_copy USING (pack_id)
+                WHERE covered_encoding.chunk_id = ",
             $chunk,
-            " AND pc.dest_id = ",
+            " AND covered_copy.dest_id = ",
             $dest,
             "
-                  AND pc.state IN ('uploaded', 'verified')
+                  AND covered_copy.state IN ('uploaded', 'verified')
              )"
         )
     };
@@ -54,30 +62,36 @@ impl SqliteCatalog {
         &self,
         hashes: &[ContentId],
         at: &[i64],
-        previous_held: bool,
+        previously_unheld: &[i64],
     ) -> Result<Vec<(ContentId, Option<i64>)>> {
         let values = iter::repeat_n("(?)", hashes.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
             "WITH wanted(hash) AS (VALUES {values}),
-                  at(dest_id) AS MATERIALIZED (SELECT value FROM json_each(?))
+                  at(dest_id) AS MATERIALIZED (SELECT value FROM json_each(?)),
+                  unheld(dest_id) AS MATERIALIZED (SELECT value FROM json_each(?))
              SELECT wanted.hash, f.file_id FROM wanted LEFT JOIN Files AS f USING (hash)
              WHERE CASE
                  WHEN f.file_id IS NULL THEN 1
                  WHEN NOT EXISTS (SELECT 1 FROM at) THEN 0
-                 WHEN ? AND EXISTS (
+                 WHEN (SELECT count(*) FROM unheld) < (SELECT count(*) FROM at)
+                  AND EXISTS (
                      SELECT 1 FROM Entries AS e
                      WHERE e.file_id = f.file_id AND e.last_version IS NULL
-                 ) THEN 0
+                 ) THEN EXISTS (
+                     SELECT 1 FROM unheld AS d CROSS JOIN ContentChunks AS c
+                     WHERE c.content_id = f.file_id AND {missing}
+                 )
                  ELSE EXISTS (
                      SELECT 1 FROM ContentChunks AS c CROSS JOIN at AS d
-                     WHERE c.content_id = f.file_id AND {}
+                     WHERE c.content_id = f.file_id AND {missing}
                  )
              END",
-            missing!("c.chunk_id", "d.dest_id")
+            missing = missing!("c.chunk_id", "d.dest_id")
         );
         let destinations = destination_ids(at);
+        let unheld = destination_ids(previously_unheld);
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(&sql)?;
         let rows = query.query_map(
@@ -85,42 +99,79 @@ impl SqliteCatalog {
                 hashes
                     .iter()
                     .map(|hash| hash as &dyn rusqlite::ToSql)
-                    .chain([&destinations as &dyn rusqlite::ToSql, &previous_held]),
+                    .chain([&destinations as &dyn rusqlite::ToSql, &unheld]),
             ),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A held preceding version proves coverage of its active entries.
-    pub(crate) fn latest_held_at_all(&self, at: &[i64]) -> Result<bool> {
+    /// A held preceding version proves coverage of its active entries at that
+    /// destination. Only the other destinations need those chunks checked.
+    pub(crate) fn latest_unheld(&self, at: &[i64]) -> Result<Vec<i64>> {
         let conn = self.pool.get()?;
-        Ok(conn
-            .prepare_cached(
-                "SELECT NOT EXISTS (
-                 SELECT 1 FROM json_each(?1) AS d WHERE NOT EXISTS (
-                     SELECT 1 FROM HeldVersions AS hv WHERE hv.dest_id = d.value
-                     AND hv.version_id = (
-                         SELECT max(version_id) FROM Versions WHERE completed_at IS NOT NULL
-                     )
+        let mut query = conn.prepare_cached(
+            "SELECT d.value FROM json_each(?1) AS d WHERE NOT EXISTS (
+                 SELECT 1 FROM HeldVersions AS hv WHERE hv.dest_id = d.value
+                 AND hv.version_id = (
+                     SELECT max(version_id) FROM Versions WHERE completed_at IS NOT NULL
                  )
              )",
-            )?
-            .query_row([destination_ids(at)], |row| row.get(0))?)
+        )?;
+        let rows = query.query_map([destination_ids(at)], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// One page of missing chunks with a recorded copy at an active holder.
+    /// Page the files of the preceding version in content order. Seek past
+    /// the last entry within its content, then take later contents if needed.
+    /// The two ranges let the index seek by row id even in a large group.
+    pub(crate) fn active_files_page(&self, after: (i64, i64)) -> Result<Vec<ActiveFile>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "WITH same_content AS MATERIALIZED (
+                 SELECT file_id, entry_id FROM Entries
+                 WHERE last_version IS NULL AND file_id = ?1 AND entry_id > ?2
+                 ORDER BY entry_id LIMIT ?3
+             ), later_contents AS (
+                 SELECT file_id, entry_id FROM Entries
+                 WHERE last_version IS NULL AND file_id > ?1
+                 ORDER BY file_id, entry_id LIMIT (SELECT ?3 - count(*) FROM same_content)
+             ), page AS (
+                 SELECT * FROM same_content UNION ALL SELECT * FROM later_contents
+             )
+             SELECT page.file_id, page.entry_id, p.path, e.name, f.hash
+             FROM page
+             CROSS JOIN Entries AS e USING (entry_id)
+             CROSS JOIN Paths AS p USING (path_id)
+             JOIN Files AS f ON f.file_id = page.file_id
+             ORDER BY page.file_id, page.entry_id",
+        )?;
+        let rows = query.query_map(params![after.0, after.1, PAGE], |row| {
+            Ok(ActiveFile {
+                content: row.get(0)?,
+                entry: row.get(1)?,
+                path: joined_path(row.get(2)?, row.get(3)?),
+                hash: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Page distinct chunks before checking coverage. The cursor advances
+    /// even when none of the chunks in the page have a copy to pass on.
     pub(crate) fn copyable_chunks(
         &self,
         content: i64,
         after: i64,
         at: &[i64],
-    ) -> Result<Vec<(i64, ChunkHash)>> {
+    ) -> Result<Vec<(i64, Option<ChunkHash>)>> {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(concat!(
-            "SELECT c.seq, h.hash FROM ContentChunks AS c
-             CROSS JOIN Chunks AS h USING (chunk_id)
-             WHERE c.content_id = ?1 AND c.seq > ?2 AND EXISTS (
+            "WITH page AS MATERIALIZED (
+                 SELECT DISTINCT chunk_id FROM ContentChunks
+                 WHERE content_id = ?1 AND chunk_id > ?2 ORDER BY chunk_id LIMIT ?4
+             )
+             SELECT c.chunk_id, CASE WHEN EXISTS (
                 SELECT 1 FROM json_each(?3) AS d WHERE ",
             missing!("c.chunk_id", "d.value"),
             ") AND EXISTS (
@@ -129,10 +180,16 @@ impl SqliteCatalog {
                 CROSS JOIN PackCopies AS pc USING (pack_id)
                 WHERE e.chunk_id = c.chunk_id AND pc.state IN ('uploaded', 'verified')
                   AND pc.dest_id IN (SELECT value FROM json_each(?3))
-             ) ORDER BY c.seq LIMIT ?4"
+             ) THEN h.hash END
+             FROM page AS c CROSS JOIN Chunks AS h USING (chunk_id)
+             ORDER BY c.chunk_id"
         ))?;
         let rows = query.query_map(params![content, after, destination_ids(at), PAGE], |row| {
-            Ok((row.get(0)?, ChunkHash::from_bytes(row.get(1)?)))
+            Ok((
+                row.get(0)?,
+                row.get::<_, Option<[u8; 32]>>(1)?
+                    .map(ChunkHash::from_bytes),
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
