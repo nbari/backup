@@ -109,7 +109,8 @@ fn cache_args() -> [Arg; 3] {
                  the next run without this option reads it. Files on FAT and exFAT, which \
                  keep no change time, are always compared so; there, and with this option, \
                  a volume other than the one the last run saw at a mount point has all its \
-                 files read.",
+                 files read, and so has one whose identity cannot be told (any volume on \
+                 macOS and FreeBSD).",
             )
             .action(ArgAction::SetTrue),
     ]

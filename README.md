@@ -144,11 +144,25 @@ the version has the old content. The mode, owner and times of a file are
 recorded as they are now either way. A file taken as unchanged without a field
 is marked so in the catalog, and the next run that compares that field reads
 it, so a run without the option does not take it as checked. A volume of FAT
-or exFAT, which keep no change time, is always compared without one. There,
-and with `--ignore-ctime`, the identity of each volume (`f_fsid`) is recorded
-with its mount point, and another volume found mounted at the same place has
-all its files read. An identity the system does not give is never taken for
-another volume.
+or exFAT, which keep no change time, is always compared without one.
+
+Each run records the identity of each volume with its mount point, and a
+volume found there with another identity than the one on record has all its
+files read. On Linux the identity is the filesystem's own `f_fsid` where it
+has one (ext4, btrfs and most others), and otherwise the UUID or serial that
+udev reads from the filesystem, in `/dev/disk/by-uuid`: FAT, exFAT and XFS
+give the device number as their `f_fsid`, and another stick in the same port
+has the same one. That directory is read once per run, and only when a volume
+needs it. On macOS and FreeBSD no identity is told, nor on Linux for a
+filesystem without a block device (NFS, FUSE) or a system without udev.
+Where a volume is compared without a change time (FAT, exFAT, or
+`--ignore-ctime`) and it has no identity to compare, now or on record, all
+its files are read, every run: a volume swapped in under the same device
+number would otherwise be taken for it. So on macOS and FreeBSD every run
+reads all the files of a FAT or exFAT volume, and `--ignore-ctime` reads every
+file. On FreeBSD an exFAT volume mounted through `fusefs` is not told as
+exFAT, and the change time it shows is taken for one; back it up with
+`--ignore-ctime` (which, with no identity there, reads its files).
 
 A file is sealed as it is read, 64 KiB at a time, so the memory a run takes
 does not grow with the size of the files. The sealed blob of a file is kept

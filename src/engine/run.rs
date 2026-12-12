@@ -1672,6 +1672,22 @@ impl ScanSpawner {
     }
 }
 
+/// What the walks of a scan know of the mount points of the version before,
+/// and what each volume found asks of the comparison with the cache, with
+/// the identities on record.
+fn mounts_on_record(ctx: &ScanCtx<'_>) -> Result<(Mounts, Arc<Volumes>)> {
+    // A mount point of the version before that nothing is mounted on now is
+    // not taken for an empty directory, unless it was let go.
+    let mounts = Mounts {
+        before: ctx.catalog.mount_points()?,
+        accepted: ctx.accept_unmounted.iter().cloned().collect(),
+        root_mount: None,
+        disks: Arc::default(),
+    };
+    let volumes = Volumes::new(ctx.unchecked, ctx.catalog.volume_ids()?);
+    Ok((mounts, Arc::new(volumes)))
+}
+
 /// Queue a hashing task for every file under the configured directories and for
 /// every configured file (`-f/--file`) that the directory walks did not reach.
 ///
@@ -1686,7 +1702,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         ..
     } = *ctx;
     let worker_count = scan_worker_count();
-    let volumes = Arc::new(Volumes::new(ctx.unchecked, ctx.catalog.volume_ids()?));
+    let (mounts, volumes) = mounts_on_record(ctx)?;
     let spawner = ScanSpawner {
         cache: (!ctx.rehash)
             .then(|| Arc::new(StatCacheReader::new(ctx.catalog.clone(), volumes.clone()))),
@@ -1717,14 +1733,6 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         .filter(|file| file.is_absolute())
         .collect();
 
-    // A mount point of the version before that nothing is mounted on now is
-    // not taken for an empty directory, unless it was let go.
-    let mounts = Mounts {
-        before: ctx.catalog.mount_points()?,
-        accepted: ctx.accept_unmounted.iter().cloned().collect(),
-        root_mount: None,
-        identify: ctx.unchecked.has(Unchecked::CTIME),
-    };
     for directory in directories {
         walk_source(
             directory,
@@ -1747,9 +1755,9 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         let mut parent_mount = None;
         if let Some(directory) = file.parent().filter(|_| file.is_absolute()) {
             // Taken first, as for a source (see `walk_source`).
-            queued.mounts.extend(
-                volume_of(directory, mounts.identify).map(|found| spawner.volumes.found(found)),
-            );
+            queued
+                .mounts
+                .extend(volume_of(directory, &mounts).map(|found| spawner.volumes.found(found)));
             parent_mount = mount_identity(directory);
             let gone = unmounted_above(&mounts, directory);
             if let Some((outermost, ..)) = gone.first() {
@@ -1757,7 +1765,10 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
                 let message = format!("Configured file {}: {reason}", escaped_path(file));
                 log_skipped_entry(skipped_files_log, &message).await?;
                 queued.unread(file.clone(), false, reason);
-                queued.mounts.extend(gone.into_iter().map(not_mounted));
+                queued.mounts.extend(
+                    gone.into_iter()
+                        .map(|gone| spawner.volumes.not_mounted(gone)),
+                );
                 continue;
             }
         }
@@ -1810,7 +1821,7 @@ async fn walk_source(
     // record.
     queued
         .mounts
-        .extend(volume_of(directory, mounts.identify).map(|found| spawner.volumes.found(found)));
+        .extend(volume_of(directory, mounts).map(|found| spawner.volumes.found(found)));
     // Looked at before its volumes are: the walk checks it is on the same
     // mount still.
     let root_mount = mount_identity(directory);
@@ -1822,7 +1833,10 @@ async fn walk_source(
         let message = format!("Walk error: {}: {reason}", escaped_path(directory));
         log_skipped_entry(skipped_files_log, &message).await?;
         queued.unread(directory.to_path_buf(), true, reason);
-        queued.mounts.extend(gone.into_iter().map(not_mounted));
+        queued.mounts.extend(
+            gone.into_iter()
+                .map(|gone| spawner.volumes.not_mounted(gone)),
+        );
         return Ok(());
     }
     if gone_with_its_volume(mounts, directory).await {
@@ -1852,6 +1866,7 @@ async fn walk_source(
             } => queued
                 .mounts
                 .push(spawner.volumes.found((path, dev, ino, volume))),
+            Walked::Within { dev, parent } => spawner.volumes.within(dev, parent),
             Walked::Directory { path, attributes } => {
                 pending_files.remove(path.as_path());
                 // The source itself too, `/` included: its entry is keyed by
@@ -2679,10 +2694,11 @@ async fn unchanged(
             Some(found) => found,
             // Another name of a file this scan read, as it is now (counted
             // there). The other names of a file found unchanged are found so
-            // as well: such a file is not kept.
+            // as well: such a file is not kept. What was read was checked on
+            // every field.
             None if observed.signature.nlink > 1 && !observed.is_racy(clock) => {
                 match cache.linked_content(&observed) {
-                    Some(found) => found,
+                    Some(hash) => (hash, Unchecked::NONE),
                     None => return Ok(None),
                 }
             }
@@ -2732,11 +2748,10 @@ struct StatCacheReader {
 /// other names are elsewhere fills it; past it, a name is read.
 const LINKED_READS: usize = 65_536;
 
-/// The files of more than one name a scan read, or found unchanged, with
-/// what they were seen as, the fields their content was not checked on, and
-/// how many of their names were seen.
+/// The files of more than one name a scan read, with what they were seen
+/// as and how many of their names were seen.
 #[derive(Default)]
-struct LinkedReads(HashMap<(u64, u64), (Observed, ContentId, Unchecked, u64)>);
+struct LinkedReads(HashMap<(u64, u64), (Observed, ContentId, u64)>);
 
 impl LinkedReads {
     /// Keep the content of `file`, a name read of a file with more than one
@@ -2748,7 +2763,7 @@ impl LinkedReads {
             return;
         }
         let key = (signature.dev, signature.ino);
-        if let Some((seen, _, _, names)) = self.0.get_mut(&key) {
+        if let Some((seen, _, names)) = self.0.get_mut(&key) {
             if seen.signature.matches(&signature) && seen.attributes == file.observed.attributes {
                 *names += 1;
                 if *names >= signature.nlink.max(seen.signature.nlink) {
@@ -2756,22 +2771,21 @@ impl LinkedReads {
                 }
             }
         } else if self.0.len() < LINKED_READS {
-            self.0.insert(key, (file.observed, file.hash, file.weak, 1));
+            self.0.insert(key, (file.observed, file.hash, 1));
         }
     }
 
     /// The content of the file seen as `observed`, which is not changing,
     /// under another name: when a name of it was seen as it is now, to the
-    /// nanosecond and with the same attributes. It is known as well as it
-    /// was for that name.
-    fn content_of(&mut self, observed: &Observed) -> Option<(ContentId, Unchecked)> {
+    /// nanosecond and with the same attributes.
+    fn content_of(&mut self, observed: &Observed) -> Option<ContentId> {
         let signature = observed.signature;
         let key = (signature.dev, signature.ino);
-        let (seen, hash, weak, names) = self.0.get_mut(&key)?;
+        let (seen, hash, names) = self.0.get_mut(&key)?;
         if !signature.matches(&seen.signature) || seen.attributes != observed.attributes {
             return None;
         }
-        let found = (*hash, *weak);
+        let found = *hash;
         *names += 1;
         if *names >= signature.nlink.max(seen.signature.nlink) {
             self.0.remove(&key);
@@ -2783,9 +2797,9 @@ impl LinkedReads {
 /// What a scan leaves out when it compares a file with the stat cache: what
 /// the run was asked to (`--ignore-inode`, `--ignore-ctime`) and, by device,
 /// what the volume of a file asks for besides (FAT and exFAT keep no change
-/// time), or that the cache of its files is not trusted at all (the volume
-/// is not the one on record at its mount point). Each volume is told once,
-/// as its mount point is found and before any file on it is looked at.
+/// time), or that the cache of its files is not trusted at all (see
+/// [`Volumes::found`]). Each volume is told once, as its mount point is
+/// found and before any file on it is looked at.
 struct Volumes {
     /// What the run leaves out on every volume.
     run: Unchecked,
@@ -2811,33 +2825,66 @@ impl Volumes {
 
     /// Take in the mount point found at `path`, the root of what is
     /// mounted there of the device `dev` (file number `ino`), whose
-    /// filesystem is `volume`. The identity of the volume is looked at only
-    /// where a change time is no evidence (the run leaves it out, or the
-    /// volume keeps none): there a volume other than the one on record
-    /// stands where it was, with files that may show the same size, mtime
-    /// and made-up inode. One that is not known, now or on record, never
-    /// tells it is another.
+    /// filesystem is `volume` (with the identity it tells, recorded as it
+    /// is: one on record is never carried). The cache of its files is not
+    /// trusted when the volume is another than the one on record there
+    /// (both known, and not the same), and, where a change time is no
+    /// evidence (the run leaves it out, or the volume keeps none), when
+    /// either is not known: there another volume in the same place, under
+    /// the same device number, may show files of the same size, mtime and
+    /// made-up inode, and only its identity would tell.
     fn found(&self, (path, dev, ino, volume): (PathBuf, u64, u64, Volume)) -> MountPoint {
         let no_ctime = self.run.has(Unchecked::CTIME) || volume.no_ctime;
-        let volume_id = volume.id.filter(|_| no_ctime);
-        let other = matches!(
-            (self.recorded.get(&path), volume_id),
-            (Some(was), Some(now)) if *was != now
-        );
+        let trusted = match (self.recorded.get(&path), volume.id) {
+            (Some(was), Some(now)) => *was == now,
+            _ => !no_ctime,
+        };
         let own = if volume.no_ctime {
             Unchecked::CTIME
         } else {
             Unchecked::NONE
         };
-        if other || own != Unchecked::NONE {
+        if !trusted || own != Unchecked::NONE {
             let mut by_device = self
                 .by_device
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let left_out = by_device.entry(dev).or_insert(Some(Unchecked::NONE));
-            *left_out = left_out.filter(|_| !other).map(|left| left.with(own));
+            *left_out = left_out.filter(|_| trusted).map(|left| left.with(own));
             self.any.store(true, Ordering::Release);
         }
+        MountPoint {
+            path,
+            dev,
+            ino,
+            volume_id: volume.id,
+        }
+    }
+
+    /// Take in a directory on the device `dev` within the device `parent`,
+    /// no mount point of its own (a btrfs subvolume): its files are
+    /// compared as those of `parent` are, so another volume mounted where
+    /// one was on record has its subvolumes read as well.
+    fn within(&self, dev: u64, parent: u64) {
+        if !self.any.load(Ordering::Acquire) {
+            return;
+        }
+        let mut by_device = self
+            .by_device
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(&verdict) = by_device.get(&parent) else {
+            return;
+        };
+        let left_out = by_device.entry(dev).or_insert(Some(Unchecked::NONE));
+        *left_out = left_out.zip(verdict).map(|(own, more)| own.with(more));
+    }
+
+    /// A mount point of the version before that is not mounted now, kept
+    /// as it was, with the identity on record there: nothing on it is
+    /// looked at, and what it had is carried.
+    fn not_mounted(&self, (path, dev, ino): (PathBuf, u64, u64)) -> MountPoint {
+        let volume_id = self.recorded.get(&path).copied();
         MountPoint {
             path,
             dev,
@@ -2860,17 +2907,6 @@ impl Volumes {
             Some(own) => own.map(|own| self.run.with(own)),
             None => Some(self.run),
         }
-    }
-}
-
-/// A mount point of the version before that is not mounted now, kept as it
-/// was (its identity too, see `record_mounts`).
-fn not_mounted((path, dev, ino): (PathBuf, u64, u64)) -> MountPoint {
-    MountPoint {
-        path,
-        dev,
-        ino,
-        volume_id: None,
     }
 }
 
@@ -2908,7 +2944,7 @@ impl StatCacheReader {
 
     /// The content of the file seen as `observed` under another name (see
     /// [`LinkedReads::content_of`]).
-    fn linked_content(&self, observed: &Observed) -> Option<(ContentId, Unchecked)> {
+    fn linked_content(&self, observed: &Observed) -> Option<ContentId> {
         self.linked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3180,7 +3216,7 @@ mod tests {
             torn,
             weak: Unchecked::NONE,
         };
-        let id = Some((ContentId::from_bytes([1; 32]), Unchecked::NONE));
+        let id = Some(ContentId::from_bytes([1; 32]));
 
         let mut reads = LinkedReads::default();
         // One name, changing, or torn: nothing kept.
@@ -3210,18 +3246,6 @@ mod tests {
         reads.remember(&file(observed(2, 3), false, false));
         reads.remember(&file(observed(2, 4), false, false));
         assert_eq!(reads.0.len(), 1);
-
-        // A name read without its change time compared gives the others its
-        // content as weakly known.
-        let mut reads = LinkedReads::default();
-        reads.remember(&ScannedFile {
-            weak: Unchecked::CTIME,
-            ..file(observed(4, 2), false, false)
-        });
-        assert_eq!(
-            reads.content_of(&observed(4, 2)),
-            Some((ContentId::from_bytes([1; 32]), Unchecked::CTIME))
-        );
     }
 
     /// Every name of a file a run reads is recorded with the file's content,
@@ -4190,16 +4214,25 @@ mod tests {
     /// compares them reads the file, and the row is whole again. A file
     /// replaced with its size and mtime kept is missed while both are left
     /// out (the weaker guarantee), and read by the next run that compares
-    /// either; one whose size changed is read whatever is left out.
+    /// either; one whose size changed is read whatever is left out. Where
+    /// the volume tells no identity, a run that leaves the change time out
+    /// reads every file.
     #[tokio::test]
     async fn a_weak_cache_row_is_read_by_a_run_that_compares_its_fields() -> Result<()> {
         let (none, ino, ctime) = (Unchecked::NONE, Unchecked::INO, Unchecked::CTIME);
         let both = ino.with(ctime);
         let backup = CacheBackup::new(&[("a.txt", b"first"), ("b.txt", b"second")])?;
         let (a, b) = (backup.src.join("a.txt"), backup.src.join("b.txt"));
+        let (.., volume) =
+            volume_of(&backup.src, &Mounts::default()).ok_or_else(|| anyhow!("no volume"))?;
 
         CacheBackup::settle();
         assert_eq!(backup.read(none).await?, (2, 2));
+        if volume.id.is_none() {
+            assert_eq!(backup.read(ctime).await?, (2, 2));
+            assert_eq!(backup.read(ino).await?, (2, 0));
+            return Ok(());
+        }
 
         // A chmod moves the change time alone.
         fs::set_permissions(&a, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
@@ -4241,12 +4274,11 @@ mod tests {
         Ok(())
     }
 
-    /// Where the change time is left out, the identity of the volume a
-    /// source is on is recorded with its mount point; a volume found there
-    /// with another identity has every file read, and its identity
-    /// recorded. A run that compares change times does not look at it, and
-    /// keeps the one on record. An identity that cannot be told never has
-    /// a file read.
+    /// The identity of the volume a source is on is recorded with its mount
+    /// point as each run tells it, never carried. Where the change time is
+    /// left out, a volume without an identity to compare has every file
+    /// read. Another identity on record than the one found has every file
+    /// read by any run, and the one found is recorded.
     #[tokio::test]
     async fn another_volume_at_a_mount_point_has_its_files_read() -> Result<()> {
         use crate::utils::stat::to_stored;
@@ -4254,7 +4286,9 @@ mod tests {
 
         let backup = CacheBackup::new(&[("a.txt", b"first"), ("b.txt", b"second")])?;
         let (mount, .., volume) =
-            volume_of(&backup.src, true).ok_or_else(|| anyhow!("no volume"))?;
+            volume_of(&backup.src, &Mounts::default()).ok_or_else(|| anyhow!("no volume"))?;
+        let told = volume.id.map(to_stored);
+        let unless_told = |known: bool| if known { 0 } else { 2 };
         let db = backup.cfg.join("t.db");
         let recorded = || -> Result<Option<i64>> {
             Ok(rusqlite::Connection::open(&db)?.query_row(
@@ -4277,26 +4311,29 @@ mod tests {
 
         CacheBackup::settle();
         assert_eq!(backup.read(Unchecked::NONE).await?, (2, 2));
-        // Not looked at where the change time is compared.
-        assert_eq!(recorded()?, None);
-        assert_eq!(backup.read(Unchecked::CTIME).await?, (2, 0));
-        assert_eq!(recorded()?, volume.id.map(to_stored));
-
-        forge()?;
-        let expected_reads = if volume.id.is_some() { 2 } else { 0 };
-        assert_eq!(backup.read(Unchecked::CTIME).await?, (2, expected_reads));
-        assert_eq!(recorded()?, volume.id.map(to_stored));
-        assert_eq!(backup.read(Unchecked::CTIME).await?, (2, 0));
+        assert_eq!(recorded()?, told);
+        let ctime = backup.read(Unchecked::CTIME).await?;
+        assert_eq!(ctime, (2, unless_told(told.is_some())));
         assert_eq!(backup.read(Unchecked::NONE).await?, (2, 0));
-        assert_eq!(recorded()?, volume.id.map(to_stored));
+        assert_eq!(recorded()?, told);
+
+        // Another identity on record: compared by a run that compares
+        // change times as well.
+        forge()?;
+        let none = backup.read(Unchecked::NONE).await?;
+        assert_eq!(none, (2, 2 - unless_told(told.is_some())));
+        assert_eq!(recorded()?, told);
+        let ctime = backup.read(Unchecked::CTIME).await?;
+        assert_eq!(ctime, (2, unless_told(told.is_some())));
         Ok(())
     }
 
     /// What a scan leaves out on each volume: nothing more than the run on
-    /// a volume with a change time, whatever its identity; the change time
-    /// on FAT and exFAT; and the cache of a volume whose identity differs
-    /// from the one on record at its mount point is not trusted, unless
-    /// either is unknown.
+    /// a volume with a change time; the change time on FAT and exFAT; and
+    /// the cache of a volume is not trusted when its identity differs from
+    /// the one on record at its mount point, nor, where the change time is
+    /// left out, when either is unknown. The identity found is what is
+    /// recorded; a mount point not mounted keeps the one on record.
     #[test]
     fn each_volume_is_compared_as_it_asks() {
         let (none, ctime) = (Unchecked::NONE, Unchecked::CTIME);
@@ -4305,29 +4342,50 @@ mod tests {
             (PathBuf::from(path), dev, 2, Volume { no_ctime, id })
         };
 
-        // The default: another identity is not looked at, and nothing is
-        // kept by device.
+        // The default: the same identity, or none to compare, keeps
+        // nothing by device; another one has the cache not trusted.
         let volumes = Volumes::new(none, recorded.clone());
-        assert_eq!(volumes.found(at("/m", 1, false, Some(8))).volume_id, None);
+        assert_eq!(
+            volumes.found(at("/m", 1, false, Some(7))).volume_id,
+            Some(7)
+        );
+        assert_eq!(volumes.found(at("/m", 1, false, None)).volume_id, None);
+        volumes.found(at("/n", 2, false, Some(9)));
         assert!(!volumes.any.load(Ordering::Acquire));
         assert_eq!(volumes.unchecked_on(1), Some(none));
+        assert_eq!(
+            volumes.found(at("/m", 3, false, Some(8))).volume_id,
+            Some(8)
+        );
+        assert_eq!(volumes.unchecked_on(3), None);
+        assert_eq!(volumes.unchecked_on(1), Some(none));
+        let gone = volumes.not_mounted((PathBuf::from("/m"), 1, 2));
+        assert_eq!(gone.volume_id, Some(7));
+        // A subvolume within a volume not trusted is not trusted either;
+        // one within a trusted volume is as it was.
+        volumes.within(30, 3);
+        assert_eq!(volumes.unchecked_on(30), None);
+        volumes.within(10, 1);
+        assert_eq!(volumes.unchecked_on(10), Some(none));
 
         let volumes = Volumes::new(ctime, recorded.clone());
-        let found = volumes.found(at("/m", 1, false, Some(8)));
+        volumes.found(at("/m", 1, false, Some(7)));
+        assert_eq!(volumes.unchecked_on(1), Some(ctime));
+        let found = volumes.found(at("/m", 3, false, Some(8)));
         assert_eq!(found.volume_id, Some(8));
-        assert_eq!(volumes.unchecked_on(1), None);
-        assert_eq!(volumes.unchecked_on(3), Some(ctime));
+        assert_eq!(volumes.unchecked_on(3), None);
         volumes.found(at("/n", 4, false, Some(9)));
         volumes.found(at("/m", 5, false, None));
-        assert_eq!(volumes.unchecked_on(4), Some(ctime));
-        assert_eq!(volumes.unchecked_on(5), Some(ctime));
+        assert_eq!(volumes.unchecked_on(4), None);
+        assert_eq!(volumes.unchecked_on(5), None);
+        assert_eq!(volumes.unchecked_on(6), Some(ctime));
 
         let volumes = Volumes::new(Unchecked::INO, recorded);
         volumes.found(at("/m", 1, true, Some(7)));
         volumes.found(at("/f", 2, true, None));
         volumes.found(at("/x", 3, false, Some(1)));
         assert_eq!(volumes.unchecked_on(1), Some(Unchecked::INO.with(ctime)));
-        assert_eq!(volumes.unchecked_on(2), Some(Unchecked::INO.with(ctime)));
+        assert_eq!(volumes.unchecked_on(2), None);
         assert_eq!(volumes.unchecked_on(3), Some(Unchecked::INO));
         volumes.found(at("/m", 6, true, Some(8)));
         assert_eq!(volumes.unchecked_on(6), None);
@@ -6597,7 +6655,7 @@ mod tests {
                 Walked::Other(Listed { path, .. }) | Walked::Directory { path, .. } => {
                     others.push(path);
                 }
-                Walked::Mount { .. } => {}
+                Walked::Mount { .. } | Walked::Within { .. } => {}
                 Walked::Unread { path, reason, .. } => {
                     return Err(anyhow!("{} was not read: {reason}", path.display()));
                 }

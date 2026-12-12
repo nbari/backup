@@ -90,10 +90,15 @@ next run read a file the run left out. `run --ignore-inode` and
 (`Signature::matches_but`), as a FAT or exFAT volume does the change time
 (`walk::Volume`, told once per mount point, never per file); a row found so,
 with the field moved, is weak in it (`StatCache.weak`, `utils::stat::Unchecked`),
-and a run that compares the field reads the file. Only where the change time is
-left out is the identity of a volume (`f_fsid`) recorded with its mount point
-(`MountPoints.volume_id`), and another one there has its files read (`Volumes`
-in `src/engine/run.rs`); an unknown one never does. What a scan could not read (a file, or
+and a run that compares the field reads the file. Every run records the
+identity of each volume with its mount point as it tells it, never carried
+(`MountPoints.volume_id`, `walk::Volume::id`): on Linux the `f_fsid` where it
+is the filesystem's own (not zero, not the device number, as FAT, exFAT and
+XFS give), else the link in `/dev/disk/by-uuid` to its block device
+(`walk::DiskUuids`, read once per run when a volume needs it); none on macOS
+and FreeBSD. Another one than on record there has its files read, and so has
+one without an identity to compare (now or on record) where the change time
+is left out (`Volumes` in `src/engine/run.rs`). What a scan could not read (a file, or
 a directory it could not list, with what is below it) is an unread root of
 the version (`UnreadRoots`): the entries it covers are carried as they were,
 and an entry ends only when it was confirmed absent (`close_absent`: not seen,

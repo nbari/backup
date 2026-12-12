@@ -26,7 +26,7 @@ use std::{
     io::Read,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// The name of the backup's own files of rules.
@@ -100,6 +100,11 @@ pub(crate) enum Walked {
         ino: u64,
         volume: Volume,
     },
+    /// A directory on the device `dev`, another than the device `parent`
+    /// of the directory it is in, that is no mount point (a btrfs
+    /// subvolume): its files are compared as those of `parent` are (it
+    /// comes before anything in it).
+    Within { dev: u64, parent: u64 },
     /// What could not be read, nor told absent: the entry at `path`, and
     /// everything below it when `subtree`; `reason` is why.
     Unread {
@@ -116,47 +121,160 @@ pub(crate) struct Volume {
     /// FAT or exFAT: they keep no change time of their own, so a ctime
     /// there is no evidence that a file is unchanged.
     pub no_ctime: bool,
-    /// The identity the system gives the filesystem (`f_fsid`); `None` when
-    /// it gives none (zero), cannot be asked, or was not asked: it is
-    /// asked only where a change time is no evidence (`identify`, or FAT
-    /// and exFAT), so that a mount point elsewhere costs one look, not two.
+    /// The identity of the volume, which another volume does not share;
+    /// `None` when none is told. On Linux it is the `f_fsid` of the
+    /// filesystem when that is one of its own, and otherwise the one of its
+    /// block device in `/dev/disk/by-uuid` ([`DiskUuids`], read once per run
+    /// when a volume needs it). Elsewhere none is told: the `f_fsid` of macOS and FreeBSD
+    /// may be the number of the device or of the mount.
     pub id: Option<u64>,
 }
 
 impl Volume {
-    /// The filesystem of the open `fd`; its identity too when `identify`.
-    fn of(fd: BorrowedFd<'_>, identify: bool) -> Self {
-        Self::told(rustix::fs::fstatfs(fd).ok().as_ref(), identify, || {
-            rustix::fs::fstatvfs(fd).ok()
-        })
+    /// The filesystem of the open `fd`, the root of a mount of the device
+    /// `dev`, with the identity told of it, from `disks` if need be.
+    fn of(fd: BorrowedFd<'_>, dev: u64, disks: &DiskUuids) -> Self {
+        Self::told(
+            rustix::fs::fstatfs(fd).ok().as_ref(),
+            || rustix::fs::fstatvfs(fd).ok().map(|vfs| vfs.f_fsid),
+            dev,
+            disks,
+        )
     }
 
-    /// The filesystem of what is at `path`, its path followed; its
-    /// identity too when `identify`.
-    fn at(path: &Path, identify: bool) -> Self {
-        Self::told(rustix::fs::statfs(path).ok().as_ref(), identify, || {
-            rustix::fs::statvfs(path).ok()
-        })
+    /// The filesystem of what is at `path`, its path followed, the root of
+    /// a mount of the device `dev`, with the identity told of it, from
+    /// `disks` if need be.
+    fn at(path: &Path, dev: u64, disks: &DiskUuids) -> Self {
+        Self::told(
+            rustix::fs::statfs(path).ok().as_ref(),
+            || rustix::fs::statvfs(path).ok().map(|vfs| vfs.f_fsid),
+            dev,
+            disks,
+        )
     }
 
-    /// What a look at a filesystem tells, and the second look `posix` for
-    /// its identity when it is wanted; a look that failed tells nothing: a
-    /// change time is evidence then, and the identity unknown.
+    /// What a look at a filesystem tells, with `fsid` its `f_fsid` (a look
+    /// made only where one can be an identity); a look that failed tells
+    /// nothing: a change time is evidence then, and the identity unknown.
     fn told(
         filesystem: Option<&rustix::fs::StatFs>,
-        identify: bool,
-        posix: impl FnOnce() -> Option<rustix::fs::StatVfs>,
+        fsid: impl FnOnce() -> Option<u64>,
+        dev: u64,
+        disks: &DiskUuids,
     ) -> Self {
-        let no_ctime = filesystem.is_some_and(keeps_no_ctime);
+        let Some(filesystem) = filesystem else {
+            return Self::default();
+        };
         Self {
-            no_ctime,
-            id: (identify || no_ctime)
-                .then(posix)
-                .flatten()
-                .map(|posix| posix.f_fsid)
-                .filter(|id| *id != 0),
+            no_ctime: keeps_no_ctime(filesystem),
+            id: own_fsid(fsid, dev).or_else(|| disks.of(dev)),
         }
     }
+}
+
+/// The `f_fsid` that `fsid` looks at, of a filesystem mounted from the
+/// device `dev`, when it is one of its own (see [`fsid_identity`]).
+#[cfg(target_os = "linux")]
+fn own_fsid(fsid: impl FnOnce() -> Option<u64>, dev: u64) -> Option<u64> {
+    fsid().and_then(|fsid| fsid_identity(fsid, dev))
+}
+
+/// None is taken on this system, nor looked at (see [`Volume::id`]).
+#[cfg(not(target_os = "linux"))]
+fn own_fsid(_fsid: impl FnOnce() -> Option<u64>, _dev: u64) -> Option<u64> {
+    None
+}
+
+/// The `f_fsid` of a filesystem mounted from the device `dev`, when it is an
+/// identity: not zero (none given), and not the number of the device in
+/// either of the kernel's encodings (`huge_encode_dev`, `old_encode_dev`),
+/// which FAT, exFAT, XFS and others give. Another volume in the same port
+/// has the same device number, and the device is compared anyway.
+#[cfg(target_os = "linux")]
+fn fsid_identity(fsid: u64, dev: u64) -> Option<u64> {
+    let (major, minor) = (
+        u64::from(rustix::fs::major(dev)),
+        u64::from(rustix::fs::minor(dev)),
+    );
+    let huge = ((minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)) & u64::from(u32::MAX);
+    let old = ((major << 8) | minor) & u64::from(u16::MAX);
+    (fsid != 0 && fsid != dev && fsid != huge && fsid != old).then_some(fsid)
+}
+
+/// The identities of the block devices whose filesystem udev names in
+/// `/dev/disk/by-uuid` (its UUID or serial, read from the filesystem
+/// itself), by device: read once, when the first volume without an
+/// `f_fsid` of its own needs one, whatever the number of mount points.
+#[derive(Debug, Default)]
+pub(crate) struct DiskUuids(OnceLock<HashMap<u64, Option<u64>>>);
+
+impl DiskUuids {
+    /// The identity of the filesystem on the device `dev`; `None` when it
+    /// cannot be told: no link leads to it, or more than one does.
+    fn of(&self, dev: u64) -> Option<u64> {
+        // A filesystem without a block device (major 0) has no link there:
+        // nothing is read for it.
+        #[cfg(target_os = "linux")]
+        if rustix::fs::major(dev) == 0 {
+            return None;
+        }
+        self.0.get_or_init(disk_uuids).get(&dev).copied().flatten()
+    }
+}
+
+/// What `/dev/disk/by-uuid` tells, by device: the name of the one link to
+/// it, made a number, or `None` when there is more than one. The way to it
+/// is opened one name at a time without a link, each directory root's and
+/// written by root alone; a link there leads to a device node in `/dev`.
+/// Nothing is told when it is not there or cannot be listed to its end.
+#[cfg(target_os = "linux")]
+fn disk_uuids() -> HashMap<u64, Option<u64>> {
+    let mut uuids = HashMap::new();
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(mut directory) = openat(CWD, "/", flags, Mode::empty()) else {
+        return uuids;
+    };
+    for name in ["dev", "disk", "by-uuid"] {
+        let Ok(next) = openat(&directory, name, flags, Mode::empty()) else {
+            return uuids;
+        };
+        let held = fstat(&next).is_ok_and(|stat| stat.st_uid == 0 && stat.st_mode & 0o022 == 0);
+        if !held {
+            return uuids;
+        }
+        directory = next;
+    }
+    let (entries, incomplete) = listing(&directory);
+    if incomplete.is_some() {
+        return uuids;
+    }
+    for (name, _) in entries {
+        let Ok(target) = statat(&directory, name.as_os_str(), AtFlags::empty()) else {
+            continue;
+        };
+        if FileType::from_raw_mode(target.st_mode) == FileType::BlockDevice {
+            uuids
+                .entry(target.st_rdev)
+                .and_modify(|id| *id = None)
+                .or_insert_with(|| uuid_identity(&name));
+        }
+    }
+    uuids
+}
+
+/// None is kept on this system (see [`Volume::id`]).
+#[cfg(not(target_os = "linux"))]
+fn disk_uuids() -> HashMap<u64, Option<u64>> {
+    HashMap::new()
+}
+
+/// The identity of a filesystem named `uuid` in `/dev/disk/by-uuid`.
+#[cfg(target_os = "linux")]
+fn uuid_identity(uuid: &OsStr) -> Option<u64> {
+    let key = blake3::derive_key("backup volume identity by uuid", uuid.as_bytes());
+    key.first_chunk::<8>()
+        .map(|bytes| u64::from_le_bytes(*bytes))
 }
 
 /// Whether the filesystem `statfs` tells of keeps no change time: FAT
@@ -220,10 +338,9 @@ pub(crate) struct Mounts {
     /// ([`mount_identity`]): a root on another one by the walk is not the
     /// root they told of (a volume was unmounted or mounted in between).
     pub root_mount: Option<MountIdentity>,
-    /// Whether the run leaves change times out (`--ignore-ctime`): the
-    /// identity of every volume found is looked at, not only that of FAT
-    /// and exFAT ([`Volume::id`]).
-    pub identify: bool,
+    /// The identities of the block devices, read once for the run (see
+    /// [`Volume::id`]).
+    pub disks: Arc<DiskUuids>,
 }
 
 impl Mounts {
@@ -429,9 +546,9 @@ pub(crate) fn volume_gone(mount: &Path, recorded: (u64, u64)) -> Option<bool> {
 
 /// The nearest mount point at or above the directory `path` (or the
 /// nearest directory above it that is there), with the device and the file
-/// number of its root and its filesystem (its identity too when `identify`,
-/// see [`Volume::id`]): what a source there is on.
-pub(crate) fn volume_of(path: &Path, identify: bool) -> Option<(PathBuf, u64, u64, Volume)> {
+/// number of its root and its filesystem (its identity too, see
+/// [`Volume::id`]): what a source there is on.
+pub(crate) fn volume_of(path: &Path, mounts: &Mounts) -> Option<(PathBuf, u64, u64, Volume)> {
     for at in path.ancestors() {
         let Ok(stat) = statat(CWD, at, AtFlags::empty()) else {
             continue;
@@ -451,7 +568,7 @@ pub(crate) fn volume_of(path: &Path, identify: bool) -> Option<(PathBuf, u64, u6
                 at.to_path_buf(),
                 device_of(&stat),
                 file_number_of(&stat),
-                Volume::at(at, identify),
+                Volume::at(at, device_of(&stat), &mounts.disks),
             ));
         }
     }
@@ -679,8 +796,10 @@ impl Walk {
                 path: path.to_path_buf(),
                 dev,
                 ino,
-                volume: Volume::of(fd.as_fd(), self.mounts.identify),
+                volume: Volume::of(fd.as_fd(), dev, &self.mounts.disks),
             });
+        } else if let Some(parent) = parent.filter(|parent| *parent != dev) {
+            self.out.push_back(Walked::Within { dev, parent });
         }
         let rules = match self.chain_of(fd.as_fd(), path, false, above) {
             Ok(rules) => rules,
@@ -1298,6 +1417,7 @@ mod tests {
                 Walked::File(file) => ("file", file.path),
                 Walked::Other(other) => ("other", other.path),
                 Walked::Mount { path, .. } => ("mount", path),
+                Walked::Within { .. } => ("within", PathBuf::new()),
                 Walked::Unread { path, .. } => ("unread", path),
             })
             .collect();
@@ -1335,9 +1455,8 @@ mod tests {
         }
     }
 
-    /// A volume is the same looked at by a descriptor or by its path, the
-    /// one a temporary directory is on keeps a change time, and its
-    /// identity is asked only when it is wanted there.
+    /// A volume is the same looked at by a descriptor or by its path, and
+    /// the one a temporary directory is on keeps a change time.
     #[test]
     fn a_volume_is_told_alike_by_descriptor_and_by_path() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1347,17 +1466,74 @@ mod tests {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        let volume = Volume::of(fd.as_fd(), false);
-        assert_eq!(volume, Volume::at(tmp.path(), false));
+        let dev = device_of(&fstat(&fd)?);
+        let disks = DiskUuids::default();
+        let volume = Volume::of(fd.as_fd(), dev, &disks);
+        assert_eq!(volume, Volume::at(tmp.path(), dev, &disks));
         assert!(!volume.no_ctime);
-        assert_eq!(volume.id, None);
-        let identified = Volume::of(fd.as_fd(), true);
-        assert_eq!(identified, Volume::at(tmp.path(), true));
-        assert_ne!(identified.id, Some(0));
+        assert_ne!(volume.id, Some(0));
         let (mount, .., on_it) =
-            volume_of(tmp.path(), true).ok_or_else(|| anyhow::anyhow!("none"))?;
+            volume_of(tmp.path(), &Mounts::default()).ok_or_else(|| anyhow::anyhow!("none"))?;
         assert!(tmp.path().starts_with(&mount));
         assert!(!on_it.no_ctime);
+        Ok(())
+    }
+
+    /// An `f_fsid` that is the number of the device the filesystem is
+    /// mounted from, in either encoding of the kernel, or zero, is no
+    /// identity; one of the filesystem's own is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_fsid_that_is_the_device_number_is_no_identity() {
+        let sdb1 = rustix::fs::makedev(8, 17);
+        assert_eq!(fsid_identity(0x811, sdb1), None);
+        assert_eq!(fsid_identity(0, sdb1), None);
+        // A minor number past 255: the two encodings differ.
+        let wide = rustix::fs::makedev(8, 300);
+        assert_eq!(fsid_identity(0x0010_082c, wide), None);
+        assert_eq!(fsid_identity(0x092c, wide), None);
+        let nvme = rustix::fs::makedev(259, 3);
+        assert_eq!(fsid_identity(0x0001_0303, nvme), None);
+        assert_eq!(fsid_identity(nvme, nvme), None);
+        // From the UUID of the filesystem (ext4, btrfs): its own.
+        let own = 0x9d2e_db9e_a808_b076;
+        assert_eq!(fsid_identity(own, sdb1), Some(own));
+        assert_eq!(fsid_identity(0x812, sdb1), Some(0x812));
+    }
+
+    /// The identity of a block device is told by the one link of
+    /// `/dev/disk/by-uuid` that leads to it, and a device without a block
+    /// node has none. Where the system keeps no such directory, nothing is
+    /// told.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_block_device_is_told_by_its_link_in_by_uuid() -> Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let disks = DiskUuids::default();
+        assert_eq!(disks.of(rustix::fs::makedev(0, 50)), None);
+        let Ok(links) = fs::read_dir("/dev/disk/by-uuid") else {
+            return Ok(());
+        };
+        let mut by_device: HashMap<u64, Vec<OsString>> = HashMap::new();
+        for link in links {
+            let link = link?;
+            if let Ok(target) = fs::metadata(link.path())
+                && target.file_type().is_block_device()
+            {
+                by_device
+                    .entry(target.rdev())
+                    .or_default()
+                    .push(link.file_name());
+            }
+        }
+        for (dev, names) in by_device {
+            let expected = match names.as_slice() {
+                [name] => uuid_identity(name),
+                _ => None,
+            };
+            assert_eq!(disks.of(dev), expected);
+        }
         Ok(())
     }
 }

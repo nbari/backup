@@ -424,10 +424,10 @@ pub struct MountPoint {
     /// The device and the file number of the root of what is mounted there.
     pub dev: u64,
     pub ino: u64,
-    /// The identity of the volume (`f_fsid`), looked at only where a
-    /// change time is no evidence (`--ignore-ctime`, FAT and exFAT): a
-    /// scan that finds another one there does not trust the stat cache of
-    /// its files. `None`: not looked at, or unknown; it never invalidates.
+    /// The identity of the volume (`walk::Volume::id`): a scan that finds
+    /// another one there does not trust the stat cache of its files, nor,
+    /// where a change time is no evidence (`--ignore-ctime`, FAT and
+    /// exFAT), one that finds none to compare. `None`: not told.
     pub volume_id: Option<u64>,
 }
 
@@ -5027,11 +5027,10 @@ fn carried_names(
     Ok(Some(count))
 }
 
-/// Keep the mount points the scan of `version` found, and those of the
-/// version before that it carries. The identity of a volume on record goes
-/// on with its mount point while the same root is mounted there and the
-/// scan did not look at it: a run that compares change times keeps it for
-/// one that does not.
+/// Keep the mount points the scan of `version` found, with the identity it
+/// told of each (none is carried: the device and file number of a root say
+/// nothing of which volume it is), and those of the version before that it
+/// carries, as they were.
 fn record_mounts(
     conn: &Connection,
     version: i64,
@@ -5069,17 +5068,7 @@ fn record_mounts(
         let kept = carried.carries(path) || carried.unread_at_or_below(path);
         !found.contains(path.as_path()) && !let_go.contains(path) && kept
     });
-    let now = mounts.iter().map(|mount| {
-        let volume_id = mount.volume_id.or_else(|| {
-            before
-                .get(&mount.path)
-                .filter(|was| (was.dev, was.ino) == (mount.dev, mount.ino))
-                .and_then(|was| was.volume_id)
-        });
-        (mount, volume_id)
-    });
-    let kept = kept.map(|mount| (mount, mount.volume_id));
-    for (mount, volume_id) in now.chain(kept) {
+    for mount in mounts.iter().chain(kept) {
         conn.prepare_cached(
             "INSERT OR REPLACE INTO MountPoints (version_id, path, dev, ino, volume_id)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -5089,7 +5078,7 @@ fn record_mounts(
             path_bytes(&mount.path),
             to_stored(mount.dev),
             to_stored(mount.ino),
-            volume_id.map(to_stored),
+            mount.volume_id.map(to_stored),
         ])?;
     }
     Ok(())
