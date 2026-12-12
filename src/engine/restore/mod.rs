@@ -1734,9 +1734,13 @@ mod tests {
     /// what that run saw of a file it did not read (the mode of a chmod),
     /// and the content on record for a file rewritten with its size and
     /// mtime kept: the weaker guarantee. The next run that compares change
-    /// times reads that file, and its version restores the new bytes.
+    /// times reads that file, and its version restores the new bytes. Where
+    /// the volume tells no identity, the run that leaves the change time out
+    /// reads every file, and restores the new bytes already.
     #[tokio::test]
     async fn a_version_recorded_without_change_times_restores_what_it_saw() -> Result<()> {
+        use crate::engine::walk::{Mounts, volume_of};
+
         let settle = || std::thread::sleep(RACY_MARGIN + std::time::Duration::from_millis(50));
         let backup = backup(1)?;
         backup.put("a.txt", b"alpha")?;
@@ -1745,6 +1749,13 @@ mod tests {
         fs::set_permissions(&a, fs::Permissions::from_mode(0o644))?;
         settle();
         backup.run().await?;
+        let (.., volume) =
+            volume_of(&backup.src, &Mounts::default()).ok_or_else(|| anyhow!("no volume"))?;
+        let seen: &[u8] = if volume.id.is_some() {
+            b"bravo"
+        } else {
+            b"BRAVO"
+        };
 
         fs::set_permissions(&a, fs::Permissions::from_mode(0o600))?;
         let mtime = fs::metadata(&b)?.modified()?;
@@ -1763,7 +1774,7 @@ mod tests {
             fs::metadata(&restored_a)?.permissions().mode() & 0o7777,
             0o600
         );
-        assert_eq!(fs::read(backup.restored(&out, "b.txt"))?, b"bravo");
+        assert_eq!(fs::read(backup.restored(&out, "b.txt"))?, seen);
 
         backup.run().await?;
         let out = backup.out("with-ctime");
