@@ -208,6 +208,19 @@ fn a_large_manifest_is_streamed_in_one_transaction() -> Result<()> {
             i64::try_from((COUNT - 1) * MIB)?
         )
     );
+    let manifest = catalog.content_manifest(&hash)?;
+    assert_eq!((manifest.size, manifest.chunks), (COUNT * MIB, COUNT));
+    let mut next = 0;
+    while next < COUNT {
+        let page = catalog.manifest_page(&manifest, next)?;
+        assert!(!page.is_empty() && page.len() <= 128);
+        for entry in page {
+            assert_eq!(entry, chunk(next, next * MIB, MIB, &next.to_le_bytes()));
+            next += 1;
+        }
+    }
+    assert_eq!(next, COUNT);
+    assert_eq!(catalog.manifest_page(&manifest, next)?, []);
     Ok(())
 }
 

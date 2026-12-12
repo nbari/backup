@@ -6,31 +6,31 @@
 //! The work is in two parts, so that nothing is asked of the user for a
 //! restore that cannot begin: [`select`] finds the version and the files, and
 //! [`restore`] takes the mnemonic and writes them. The mnemonic is checked
-//! against the public key of the catalog before a blob is fetched or anything
-//! is created.
+//! against the public key of the catalog before any content is fetched or
+//! anything is created.
 //!
-//! The content of a file is the blob of its content id, opened with the key
-//! on record for it, and it is written only when its keyed digest is that id:
-//! what a destination gives is taken for nothing until then. So a blob is
-//! looked for first where the catalog records a copy, and after that at every
-//! other destination, where one that opens and has the right digest is the
-//! content all the same. A content that no destination gives fails the files
-//! that have it, and the restore goes on with the others.
+//! A file's content comes from a blob or from the chunks in its manifest.
+//! Restore looks first where the catalog records a copy, then at the other
+//! destinations. Content that cannot be recovered fails the files that have
+//! it, and the restore goes on with the others.
 //!
 //! A blob is opened as it is read, a part at a time, into the temporary file
 //! of the first file that has its content, so a content of any length takes
 //! the same memory. What is in that file is not the content until the blob has
 //! ended as it was sealed and the digest of what came out is the id: only then
 //! is the file put in place, and a temporary file that got something else is
-//! emptied for the next destination, or removed. The other files with that
-//! content are copies of the one that was written, compared with the id again
+//! emptied for the next destination, or removed. For a manifest, each chunk
+//! is checked and written in order, and the finished file must have the keyed
+//! digest on record. The other files with that content are copies of the
+//! one that was written, compared with the id again
 //! before they are put in place. Nothing of a content is kept anywhere but
 //! under the directory that is restored into.
 
 mod output;
+mod packs;
 
 use crate::{
-    db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
+    db::sqlite::{Destination, DestinationSeal, Layout, RestoreEntry, ScannedEntry, SqliteCatalog},
     engine::{
         run::scan_worker_count,
         view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
@@ -252,8 +252,7 @@ pub struct RestoreReport {
     /// sockets (a program makes its own), devices, and pipes where this
     /// restore makes none. They are recorded, and do not make it incomplete.
     pub left_out: Vec<(PathBuf, String)>,
-    /// How many contents were taken from a destination that is not recorded
-    /// to hold them, because none that is gave them.
+    /// How many contents needed a blob or chunk from a copy off record.
     pub unrecorded: usize,
     /// The destinations that were not read from, each with the reason (by
     /// its label): its store could not be opened, or it was never enrolled.
@@ -268,7 +267,7 @@ impl RestoreReport {
     }
 }
 
-/// A destination that blobs can be read from.
+/// A destination that content can be read from.
 struct Source {
     id: i64,
     name: String,
@@ -281,8 +280,7 @@ struct Context<'a> {
     private_key: &'a StaticSecret,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
-    /// The destinations (by id) recorded as holding each content.
-    holders: &'a HashMap<ContentId, Vec<i64>>,
+    contents: ContentSource,
     output: Arc<Output>,
     /// The directory restored into, as the system resolves it.
     root: &'a Path,
@@ -291,6 +289,11 @@ struct Context<'a> {
     /// Whether entries get their owner and group: only when the restore is
     /// run by root, who alone may give them.
     owner: bool,
+}
+
+enum ContentSource {
+    Blobs(HashMap<ContentId, Vec<i64>>),
+    Packs(packs::PackKeys),
 }
 
 /// What restoring one content did for the files that have it.
@@ -389,8 +392,7 @@ pub async fn restore(
     crate::engine::walk::raise_descriptor_limit();
 
     // Derived once: every key of the backup is unwrapped with the private
-    // key, and what is restored is checked with the naming key. Restore needs
-    // no key cache.
+    // key, and what is restored is checked with the naming key.
     let (private_key, naming_key) = keys_of(&catalog, mnemonic, &name)?;
 
     let mut report = RestoreReport {
@@ -419,7 +421,10 @@ pub async fn restore(
     else {
         return Ok(report);
     };
-    let holders = catalog.recorded_copies_of_versions()?;
+    let contents = match catalog.layout()? {
+        Layout::Blobs => ContentSource::Blobs(catalog.recorded_copies_of_versions()?),
+        Layout::Packs => ContentSource::Packs(packs::PackKeys::default()),
+    };
     let Place {
         output,
         root,
@@ -439,7 +444,7 @@ pub async fn restore(
         private_key: &private_key,
         naming_key,
         sources: &sources,
-        holders: &holders,
+        contents,
         output,
         root: &root,
         kept_out: &kept_out,
@@ -455,32 +460,7 @@ pub async fn restore(
     directories.sort_by(|a, b| a.path.cmp(&b.path));
     let made = make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
-
-    // Each content once, for all the files that have it.
-    let by_content = by_content(files);
-
-    let mut contents = by_content.iter();
-    let mut restores = FuturesUnordered::new();
-    let worker_count = scan_worker_count();
-    loop {
-        while restores.len() < worker_count {
-            let Some((id, paths)) = contents.next() else {
-                break;
-            };
-            restores.push(restore_content(&context, id, paths));
-        }
-        let Some(outcome) = restores.next().await else {
-            break;
-        };
-        report.restored += outcome.restored;
-        report.linked += outcome.linked;
-        report.bytes += outcome.bytes;
-        report.not_owned.extend(outcome.not_owned);
-        report.wider.extend(outcome.wider);
-        report.existing.extend(outcome.existing);
-        report.failed.extend(outcome.failed);
-        report.unrecorded += usize::from(outcome.unrecorded);
-    }
+    restore_files(&context, files, &mut report).await;
 
     // Links and pipes, once the files they may lead to are there; then each
     // directory its attributes, what is in it first, since making something
@@ -496,6 +476,42 @@ pub async fn restore(
     report.wider.sort();
 
     Ok(report)
+}
+
+async fn restore_files(
+    context: &Context<'_>,
+    files: Vec<RestoreEntry>,
+    report: &mut RestoreReport,
+) {
+    // Each content once, for all the files that have it.
+    let by_content = by_content(files);
+
+    let mut contents = by_content.iter();
+    let mut restores = FuturesUnordered::new();
+    // A pack restore keeps one encoding and one opened chunk at a time.
+    let worker_count = match &context.contents {
+        ContentSource::Blobs(_) => scan_worker_count(),
+        ContentSource::Packs(_) => 1,
+    };
+    loop {
+        while restores.len() < worker_count {
+            let Some((id, paths)) = contents.next() else {
+                break;
+            };
+            restores.push(restore_content(context, id, paths));
+        }
+        let Some(outcome) = restores.next().await else {
+            break;
+        };
+        report.restored += outcome.restored;
+        report.linked += outcome.linked;
+        report.bytes += outcome.bytes;
+        report.not_owned.extend(outcome.not_owned);
+        report.wider.extend(outcome.wider);
+        report.existing.extend(outcome.existing);
+        report.failed.extend(outcome.failed);
+        report.unrecorded += usize::from(outcome.unrecorded);
+    }
 }
 
 /// The keys a restore of backup `name` reads with: from `mnemonic`, which
@@ -1321,6 +1337,21 @@ impl Write for Content {
     }
 }
 
+/// Fill and check the staged file using the catalog's content layout.
+async fn fetch(
+    context: &Context<'_>,
+    id: &ContentId,
+    staged: &Staged,
+) -> std::result::Result<(u64, bool), NotFilled> {
+    match &context.contents {
+        ContentSource::Blobs(holders) => {
+            let recorded = holders.get(id).map_or(&[][..], Vec::as_slice);
+            fetch_blob(context, id, staged, recorded).await
+        }
+        ContentSource::Packs(keys) => packs::fetch(context, id, staged, keys).await,
+    }
+}
+
 /// Fill `staged` with the content `id`, from the first destination that gives
 /// a blob which the key on record opens and whose content is `id`: the ones
 /// recorded to hold it first, then the others. Gives the length of the
@@ -1329,10 +1360,11 @@ impl Write for Content {
 /// The blob is read as long as it is on record, and opened as it comes. What
 /// a destination gave of something that is not the content is taken out of
 /// the file again before the next one is asked.
-async fn fetch(
+async fn fetch_blob(
     context: &Context<'_>,
     id: &ContentId,
     staged: &Staged,
+    recorded: &[i64],
 ) -> std::result::Result<(u64, bool), NotFilled> {
     let not_had = |err: anyhow::Error| NotFilled::NotHad(format!("{err:#}"));
     let key = content_key(context, id).map_err(not_had)?;
@@ -1344,7 +1376,6 @@ async fn fetch(
     let blob_len = digest.len;
     let object = ObjectKey::Blob(BlobId::of(id), digest);
 
-    let recorded = context.holders.get(id).map_or(&[][..], Vec::as_slice);
     let (held, others): (Vec<&Source>, Vec<&Source>) = context
         .sources
         .iter()
@@ -1489,11 +1520,13 @@ fn content_key(context: &Context<'_>, id: &ContentId) -> Result<Zeroizing<[u8; 3
 
 #[cfg(test)]
 mod tests {
+    mod packs;
+
     use super::*;
     use crate::{
         db::sqlite::CopyState,
         engine::{
-            create::{CreateBackupRequest, created as create},
+            create::{CreateBackupRequest, new_with_layout},
             lock::CatalogLock,
             run::{IgnoreRules, NamingKey, RunBackupRequest, run},
             testing::{Blobs, TempRoot},
@@ -1523,6 +1556,10 @@ mod tests {
     /// A backup of the directory `src` with `dest_count` directories as
     /// destinations. Nothing is in the source yet, and no run was made.
     fn backup(dest_count: usize) -> Result<Fixture> {
+        backup_with_layout(dest_count, Layout::Blobs)
+    }
+
+    fn backup_with_layout(dest_count: usize, layout: Layout) -> Result<Fixture> {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
@@ -1532,16 +1569,19 @@ mod tests {
             .map(|index| tmp.path().join(format!("dest{index}")))
             .collect();
 
-        let created = create(CreateBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            directories: vec![src.clone()],
-            files: Vec::new(),
-            destinations: dests
-                .iter()
-                .map(|dest| dest.to_string_lossy().into_owned())
-                .collect(),
-        })?;
+        let created = new_with_layout(
+            CreateBackupRequest {
+                name: "t".to_string(),
+                config_dir: cfg.clone(),
+                directories: vec![src.clone()],
+                files: Vec::new(),
+                destinations: dests
+                    .iter()
+                    .map(|dest| dest.to_string_lossy().into_owned())
+                    .collect(),
+            },
+            layout,
+        )?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let naming_key: NamingKey =
             Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
@@ -2749,13 +2789,22 @@ mod tests {
         Ok(())
     }
 
-    /// A mnemonic that is not the backup's is refused before a blob is read
+    /// A mnemonic that is not the backup's is refused before content is read
     /// and before anything is created.
     #[tokio::test]
     async fn a_wrong_mnemonic_fails_before_anything_is_read_or_written() -> Result<()> {
-        let fx = backed_up(&[("a.txt", b"hello world")], 1).await?;
+        for layout in [Layout::Blobs, Layout::Packs] {
+            wrong_mnemonic(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn wrong_mnemonic(layout: Layout) -> Result<()> {
+        let fx = backup_with_layout(1, layout)?;
+        fx.put("a.txt", b"hello world")?;
+        fx.run().await?;
         let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
-        // No blob can be read: an attempt would be another error.
+        // No copy can be read: an attempt would be another error.
         for dest in &fx.dests {
             fs::remove_dir_all(dest)?;
         }

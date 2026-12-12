@@ -33,6 +33,7 @@ mod packs;
 use contents::layout_in;
 pub use contents::{Layout, ManifestChunk, Recorded};
 pub(crate) use pack_supply::PackSource;
+pub(crate) use packs::EncodingSource;
 pub use packs::{PackEntry, PackIntent, PackProposal};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any

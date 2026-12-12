@@ -3141,7 +3141,7 @@ mod tests {
         db::sqlite::{CopyState, RestoreEntry, SqliteCatalog},
         engine::testing::{Blobs, TempRoot},
         utils::{
-            crypto::{backup_keys, content_key_aad, content_keypair, decrypt, generate_file_key},
+            crypto::{backup_keys, content_key_aad, decrypt, generate_file_key},
             hash::blake3_keyed_bytes,
         },
     };
@@ -3343,13 +3343,6 @@ mod tests {
         drop(b);
         drop(c);
         Ok(())
-    }
-
-    fn recovery_keypair() -> Result<(Mnemonic, PublicKey)> {
-        let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
-        let (_, public_key) = content_keypair(&mnemonic)?;
-
-        Ok((mnemonic, public_key))
     }
 
     fn hash_content(naming_key: &NamingKey, content: &str) -> ContentId {
@@ -3673,28 +3666,44 @@ mod tests {
 
     #[tokio::test]
     async fn ten_filesystem_versions_match_restore_snapshots() -> Result<()> {
+        for layout in [Layout::Blobs, Layout::Packs] {
+            ten_versions(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn ten_versions(layout: Layout) -> Result<()> {
+        use crate::engine::create::{CreateBackupRequest, new_with_layout};
+
         let temp_dir = TempRoot::new()?;
+        let root = temp_dir.path();
+        let cfg = root.join("config");
+        fs::create_dir(&cfg)?;
         let name = "metadata";
-        let catalog = SqliteCatalog::initialize(&temp_dir.path().join(format!("{name}.db")))?;
-        let paths = TestPaths::new(temp_dir.path());
-        let (mnemonic, public_key) = recovery_keypair()?;
+        let paths = TestPaths::new(root);
+        let directories = paths.sources();
+        for path in &directories {
+            fs::create_dir(path)?;
+        }
+        let created = new_with_layout(
+            CreateBackupRequest {
+                name: name.into(),
+                config_dir: cfg.clone(),
+                directories,
+                files: Vec::new(),
+                destinations: vec![escaped_path(&root.join("destination"))],
+            },
+            layout,
+        )?;
+        let catalog = SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let keys = backup_keys(&mnemonic)?;
-        let naming_key: NamingKey = Arc::new(keys.naming_key.clone());
+        let naming_key: NamingKey = Arc::new(keys.naming_key);
         let mut expected = BTreeMap::new();
         let mut expected_versions = Vec::new();
 
-        catalog.save_public_key(&public_key)?;
-        catalog.save_directories(&paths.sources())?;
-        wkey::write_keys(
-            temp_dir.path(),
-            name,
-            &public_key,
-            &keys.naming_key,
-            &keys.catalog_key,
-        )?;
-
         record_initial_versions(
-            temp_dir.path(),
+            &cfg,
             name,
             &paths,
             &mut expected,
@@ -3703,7 +3712,7 @@ mod tests {
         )
         .await?;
         record_changed_versions(
-            temp_dir.path(),
+            &cfg,
             name,
             &paths,
             &mut expected,
@@ -3712,7 +3721,7 @@ mod tests {
         )
         .await?;
         record_deleted_versions(
-            temp_dir.path(),
+            &cfg,
             name,
             &paths,
             &mut expected,
@@ -3722,7 +3731,10 @@ mod tests {
         .await?;
 
         for expected_version in &expected_versions {
-            assert_restore_entries(&catalog, temp_dir.path(), expected_version)?;
+            assert_restore_entries(&catalog, root, expected_version)?;
+            let into = root.join(format!("restore-{}", expected_version.version));
+            assert_restored_snapshot(&cfg, name, &mnemonic, &naming_key, expected_version, into)
+                .await?;
         }
 
         assert_eq!(catalog.count_rows("Files")?, 6);
@@ -3735,9 +3747,47 @@ mod tests {
         );
 
         assert_recovery_material_is_not_stored(&catalog)?;
-        assert_file_key_can_be_unwrapped(&catalog, &mnemonic)
-            .context("stored file key should unwrap with recovery mnemonic")?;
+        if layout == Layout::Blobs {
+            assert_file_key_can_be_unwrapped(&catalog, &mnemonic)
+                .context("stored file key should unwrap with recovery mnemonic")?;
+        }
 
+        Ok(())
+    }
+
+    async fn assert_restored_snapshot(
+        cfg: &Path,
+        name: &str,
+        mnemonic: &Mnemonic,
+        naming_key: &NamingKey,
+        expected: &ExpectedVersion,
+        into: PathBuf,
+    ) -> Result<()> {
+        use crate::engine::restore::{RestoreOptions, restore, select};
+
+        let selection =
+            select(cfg, name, None, Some(expected.version))?.context("no completed version")?;
+        let report = restore(
+            selection,
+            mnemonic,
+            &RestoreOptions {
+                into: into.clone(),
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.restored, expected.entries.len());
+        for (path, hash) in &expected.entries {
+            let bytes = fs::read(into.join(path.strip_prefix("/")?))?;
+            assert_eq!(
+                blake3_keyed_bytes(&bytes, naming_key),
+                *hash,
+                "{}",
+                escaped_path(path)
+            );
+        }
         Ok(())
     }
 

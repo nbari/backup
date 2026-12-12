@@ -57,7 +57,54 @@ pub struct ManifestChunk {
     pub size: u64,
 }
 
+/// The manifest header, including the expected extent of an empty content.
+pub(crate) struct ContentManifest {
+    file_id: i64,
+    pub size: u64,
+    pub chunks: u64,
+}
+
 impl SqliteCatalog {
+    pub(crate) fn content_manifest(&self, hash: &ContentId) -> Result<ContentManifest> {
+        let conn = self.pool.get()?;
+        let (file_id, size, chunks): (i64, i64, i64) = conn
+            .prepare_cached(
+                "SELECT file_id, size, chunks FROM Files WHERE hash = ?1 AND chunks IS NOT NULL",
+            )?
+            .query_row([hash], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .context("Cannot read the content manifest")?;
+        Ok(ContentManifest {
+            file_id,
+            size: u64::try_from(size)?,
+            chunks: u64::try_from(chunks)?,
+        })
+    }
+
+    pub(crate) fn manifest_page(
+        &self,
+        manifest: &ContentManifest,
+        from: u64,
+    ) -> Result<Vec<ManifestChunk>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT cc.seq, cc.offset, c.hash, c.size
+             FROM ContentChunks AS cc CROSS JOIN Chunks AS c USING (chunk_id)
+             WHERE cc.content_id = ?1 AND cc.seq >= ?2
+             ORDER BY cc.seq LIMIT 128",
+        )?;
+        let mut rows = stmt.query(params![manifest.file_id, i64::try_from(from)?])?;
+        let mut chunks = Vec::new();
+        while let Some(row) = rows.next()? {
+            chunks.push(ManifestChunk {
+                seq: u64::try_from(row.get::<_, i64>(0)?)?,
+                offset: u64::try_from(row.get::<_, i64>(1)?)?,
+                hash: ChunkHash::from_bytes(row.get(2)?),
+                size: u64::from(row.get::<_, u32>(3)?),
+            });
+        }
+        Ok(chunks)
+    }
+
     /// Read the catalog's storage layout.
     ///
     /// # Errors

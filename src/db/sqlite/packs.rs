@@ -123,7 +123,86 @@ pub struct PackIntent {
     pub conflict: bool,
 }
 
+/// An encoding's location in one pack, with the copies on record for it.
+pub(crate) struct EncodingSource {
+    pub cursor: (i64, i64),
+    pub key_id: i64,
+    pub seq: u64,
+    pub pack: PackHash,
+    pub pack_len: u64,
+    pub offset: u64,
+    pub digest: BlobDigest,
+    pub holders: Vec<i64>,
+}
+
 impl SqliteCatalog {
+    /// Page the locations before joining their holders. A pack without a
+    /// recorded copy may still be found at a destination.
+    pub(crate) fn encoding_sources(
+        &self,
+        chunk: ChunkHash,
+        after: (i64, i64),
+    ) -> Result<Vec<EncodingSource>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "WITH locations AS MATERIALIZED (
+                 SELECT e.enc_id, pe.pack_id, e.key_id, e.seq, pe.offset, e.enc_len, e.enc_hash
+                 FROM Chunks AS c
+                 CROSS JOIN Encodings AS e USING (chunk_id)
+                 CROSS JOIN PackEntries AS pe USING (enc_id)
+                 WHERE c.hash = ?1 AND (e.enc_id, pe.pack_id) > (?2, ?3)
+                 ORDER BY e.enc_id, pe.pack_id LIMIT 16
+             )
+             SELECT l.enc_id, l.pack_id, l.key_id, l.seq, p.hash, p.len,
+                    l.offset, l.enc_len, l.enc_hash, pc.dest_id
+             FROM locations AS l JOIN Packs AS p USING (pack_id)
+             LEFT JOIN PackCopies AS pc ON pc.pack_id = l.pack_id
+                 AND pc.state IN ('uploaded', 'verified')
+             ORDER BY l.enc_id, l.pack_id, pc.dest_id",
+        )?;
+        let mut rows = stmt.query(params![chunk.as_bytes().as_slice(), after.0, after.1])?;
+        let mut sources: Vec<EncodingSource> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let cursor = (row.get(0)?, row.get(1)?);
+            let holder: Option<i64> = row.get(9)?;
+            if let Some(source) = sources.last_mut().filter(|s| s.cursor == cursor) {
+                source.holders.extend(holder);
+                continue;
+            }
+            sources.push(EncodingSource {
+                cursor,
+                key_id: row.get(2)?,
+                seq: u64::try_from(row.get::<_, i64>(3)?)?,
+                pack: PackHash::from_bytes(row.get(4)?),
+                pack_len: u64::from(row.get::<_, u32>(5)?),
+                offset: u64::try_from(row.get::<_, i64>(6)?)?,
+                digest: BlobDigest {
+                    len: u64::try_from(row.get::<_, i64>(7)?)?,
+                    hash: row.get(8)?,
+                },
+                holders: holder.into_iter().collect(),
+            });
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn pack_key_wrap(&self, key_id: i64) -> Result<PackKeyWrap> {
+        let conn = self.pool.get()?;
+        conn.prepare_cached(
+            "SELECT k.ident, w.ephemeral_public_key, w.wrapped
+             FROM Keys AS k JOIN KeyWraps AS w USING (key_id)
+             WHERE k.key_id = ?1 AND k.kind = 'pack' AND k.retired = 0",
+        )?
+        .query_one([key_id], |row| {
+            Ok(PackKeyWrap {
+                key_id: row.get(0)?,
+                ephemeral_public_key: row.get(1)?,
+                wrapped: row.get(2)?,
+            })
+        })
+        .context("Cannot read the pack key wrap for the recipient")
+    }
+
     /// Record a pack map, its keys and its initial write attempts together.
     ///
     /// # Errors
