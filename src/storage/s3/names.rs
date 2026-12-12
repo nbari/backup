@@ -1,14 +1,16 @@
 //! The names of a backup's objects in a bucket: everything under
 //! `<prefix>/<namespace>/`, a blob named by its id and the BLAKE3 of its
-//! encoding (`blobs/<id>.<hash>`), catalogs and heads by their generation,
+//! encoding (`blobs/<id>.<hash>`), a pack by its BLAKE3 (`packs/<ab>/<hash>`),
+//! catalogs and heads by their generation,
 //! the marker, and the probes of an enrollment (`.tmp/probe-<128 bits in
 //! hex>`). Only these names are made, and only these are read back from a
 //! listing.
 
-use crate::storage::{BlobId, Generation, Namespace, Numbered, ObjectKey};
+use crate::storage::{BlobId, Generation, Namespace, Numbered, ObjectKey, PackHash};
 use anyhow::{Result, anyhow};
 
 const BLOBS: &str = "blobs/";
+const PACKS: &str = "packs/";
 const CATALOGS: &str = "catalog/";
 const HEADS: &str = "heads/";
 const MARKER: &str = "destination";
@@ -43,6 +45,11 @@ impl Root {
             ObjectKey::Blob(id, digest) => {
                 format!("{root}{BLOBS}{id}.{}", hex::encode(digest.hash))
             }
+            ObjectKey::Pack(hash, _) => {
+                let name = hash.to_hex();
+                let shard = name.get(..2).unwrap_or_default();
+                format!("{root}{PACKS}{shard}/{name}")
+            }
             ObjectKey::Catalog(generation) => format!("{root}{CATALOGS}{generation}"),
             ObjectKey::Head(generation) => format!("{root}{HEADS}{generation}"),
             ObjectKey::Marker => format!("{root}{MARKER}"),
@@ -53,6 +60,23 @@ impl Root {
     #[must_use]
     pub fn blobs(&self) -> String {
         format!("{}{BLOBS}", self.0)
+    }
+
+    /// The prefix that every pack name has.
+    #[must_use]
+    pub fn packs(&self) -> String {
+        format!("{}{PACKS}", self.0)
+    }
+
+    /// The hash spelled by a pack name under its own shard.
+    #[must_use]
+    pub fn pack(&self, name: &str) -> Option<PackHash> {
+        let rest = name.strip_prefix(&self.packs())?;
+        let (shard, hash) = rest.split_once('/')?;
+        if Some(shard) != hash.get(..2) {
+            return None;
+        }
+        PackHash::from_name(hash)
     }
 
     /// The prefix that every name of `numbered` has.
@@ -96,6 +120,7 @@ impl Root {
         name == self.name(&ObjectKey::Marker)
             || self.is_probe(name)
             || self.blob(name).is_some()
+            || self.pack(name).is_some()
             || [Numbered::Heads, Numbered::Catalogs]
                 .into_iter()
                 .any(|numbered| self.generation(numbered, name).is_ok())
@@ -160,6 +185,28 @@ mod tests {
         assert!(root.name(&ObjectKey::Marker).ends_with("/destination"));
         assert!(root.is_ours(&blob) && root.is_ours(&catalog));
         Ok(())
+    }
+
+    #[test]
+    fn a_pack_name_round_trips_under_its_shard() {
+        let root = root(Some("backups/home"));
+        let hash = PackHash::from_bytes([0xab; 32]);
+        let hex = "ab".repeat(32);
+        let prefix = root.packs();
+        let name = root.name(&ObjectKey::Pack(hash, 42));
+        assert_eq!(name, format!("{prefix}ab/{hex}"));
+        assert_eq!(root.pack(&name), Some(hash));
+        assert!(root.is_ours(&name));
+        for stray in [
+            format!("{prefix}{hex}"),
+            format!("{prefix}ac/{hex}"),
+            format!("{prefix}ab/{}", hex.to_uppercase()),
+            format!("{prefix}ab/{hex}.tmp"),
+            format!("{prefix}ab/sub/{hex}"),
+        ] {
+            assert_eq!(root.pack(&stray), None);
+            assert!(!root.is_ours(&stray));
+        }
     }
 
     #[test]

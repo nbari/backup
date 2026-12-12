@@ -77,6 +77,42 @@ async fn the_contract_holds_across_pages() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_pack_listing_filters_names_and_requires_every_page() -> Result<()> {
+    let (mock, store) = store_with(Policy { page: 1, ..quick() }).await?;
+    let (hash, len) = contract::pack(b"good");
+    let key = ObjectKey::Pack(hash, len);
+    store
+        .create_spooled(&key, &Spooled::of(b"good".to_vec()))
+        .await?;
+    let prefix = store.root().packs();
+    let name = store.name(&key);
+    {
+        let mut state = mock.state();
+        state
+            .objects
+            .insert(format!("{prefix}stray"), b"stray".to_vec());
+        state
+            .objects
+            .insert(format!("{prefix}{hash}"), b"unsharded".to_vec());
+        state.objects.insert(name, b"evil".to_vec());
+    }
+    assert_eq!(
+        store.list_packs().await?,
+        vec![(hash, crate::storage::ObjectMeta { size: len })]
+    );
+    contract::pack_conflicts(&store, b"good", b"evil").await?;
+
+    mock.hook(|request, _| {
+        request
+            .query
+            .contains_key("continuation-token")
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    assert!(store.list_packs().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_absence_is_one_that_a_listing_confirms() -> Result<()> {
     let (mock, store) = store().await?;
     let marker = ObjectKey::Marker;
@@ -408,12 +444,15 @@ async fn the_sweep_aborts_only_the_uploads_of_the_backup() -> Result<()> {
     let (mock, store) = store().await?;
     let bytes = bytes(10);
     let ours = store.name(&blob_key(&bytes)?);
+    let (hash, len) = contract::pack(&bytes);
+    let pack = store.name(&ObjectKey::Pack(hash, len));
     {
         let mut state = mock.state();
         for (id, key) in [
             ("u1", ours.as_str()),
             ("u2", "backups/other"),
             ("u3", "elsewhere"),
+            ("u4", pack.as_str()),
         ] {
             state.uploads.insert(
                 id.to_string(),
@@ -424,7 +463,7 @@ async fn the_sweep_aborts_only_the_uploads_of_the_backup() -> Result<()> {
             );
         }
     }
-    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 1);
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
     let left: Vec<String> = mock.state().uploads.keys().cloned().collect();
     assert_eq!(left, ["u2", "u3"]);
     Ok(())

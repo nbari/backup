@@ -188,7 +188,7 @@ impl S3Store {
         len: u64,
         sink: W,
     ) -> Result<(W, Option<String>)> {
-        let digesting = matches!(key, ObjectKey::Blob(..));
+        let digesting = matches!(key, ObjectKey::Blob(..) | ObjectKey::Pack(..));
         let (sink, _, tag) = self.read_into(key, len, sink, digesting).await?;
         Ok((sink, tag))
     }
@@ -227,7 +227,7 @@ impl S3Store {
     }
 
     /// Read into `sink`, and take the digest of what was read when
-    /// `digesting` (always for a blob, whose read may go on after a cut).
+    /// `digesting` (always for a blob or pack, whose read may go on after a cut).
     async fn read_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
@@ -235,21 +235,18 @@ impl S3Store {
         sink: W,
         digesting: bool,
     ) -> Result<(W, Option<BlobDigest>, Option<String>)> {
-        let blob = match key {
-            ObjectKey::Blob(_, digest) => Some(*digest),
-            _ => None,
-        };
+        let encoding = key.encoding_digest();
         let (queue, batches) = mpsc::channel(QUEUED);
         // The worker keeps what the store keeps alive (a share of the lock)
         // for as long as it writes, also when the read is dropped meanwhile.
         let guard = self.guard.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            drain(batches, sink, digesting || blob.is_some())
+            drain(batches, sink, digesting || encoding.is_some())
         });
         let mut tag = None;
         let streamed = self
-            .stream(key, len, blob.is_some(), &queue, &mut tag)
+            .stream(key, len, encoding.is_some(), &queue, &mut tag)
             .await;
         drop(queue);
         let drained = worker.await.map_err(|err| {
@@ -263,13 +260,17 @@ impl S3Store {
             (Ok(resumed), Ok((sink, digest))) => (sink, digest, resumed),
         };
         if resumed
-            && let (Some(given), Some(wanted)) = (digest, blob)
+            && let (Some(given), Some(wanted)) = (digest, encoding)
             && given != wanted
         {
             return Err(undecided(self.error(
                 Op::Get,
                 key,
-                Kind::Protocol("a read that was resumed and did not give the blob"),
+                Kind::Protocol(if matches!(key, ObjectKey::Pack(..)) {
+                    "a read that was resumed and did not give the pack"
+                } else {
+                    "a read that was resumed and did not give the blob"
+                }),
             )));
         }
         Ok((sink, digest, tag))

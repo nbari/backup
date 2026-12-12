@@ -279,7 +279,7 @@ fn check_size(size: usize) -> Result<()> {
     Ok(())
 }
 
-const fn framed_len(payload: usize) -> usize {
+pub(crate) const fn framed_len(payload: usize) -> usize {
     HEADER_LEN + payload + payload.div_ceil(FRAME_LEN) * TAG_LEN
 }
 

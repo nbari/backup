@@ -3,8 +3,9 @@
 //! The objects of a backup under a root directory, which is the backup's
 //! namespace in the destination's directory (`<destination>/<namespace>`). A
 //! blob is named by its (keyed) content id and laid out in a sharded tree
-//! (`ab/cd/<id>`) to keep directories small; the sealed catalog of a
-//! publication is `catalog/<generation>`, its head `heads/<generation>`, and
+//! (`ab/cd/<id>`) to keep directories small. A pack is named by its hash
+//! (`packs/<ab>/<hash>`). The sealed catalog of a publication is
+//! `catalog/<generation>`, its head `heads/<generation>`, and
 //! the marker of the destination `destination`. The destination's directory is
 //! not made by the store: one that is not there is a disk that is not mounted,
 //! nothing is written in its place, and a look for an object there is an
@@ -20,20 +21,18 @@
 //! layer up (the engine skips content already recorded in the catalog), so `put`
 //! is only called for content that must be (re)written. An object is a regular
 //! file: whatever else is at an object's path is neither counted nor read. This
-//! is the §6.5 filesystem backend (packs come later); because it only needs a
+//! is the §6.5 filesystem backend; because it only needs a
 //! path, it also covers NFS, external drives, and FUSE mounts.
 //!
-//! A key gives a path under the root by its names alone: a blob id is one name
-//! with no separator in it. What the filesystem then makes of the path is the
-//! filesystem's: a link is followed, so a store may be laid out with links, and
-//! what a link leads to is part of the store; where names are found in any
-//! case, an object is found under a name spelled otherwise.
+//! Each object key gives a path under the root. The store opens each
+//! component below the root without following links.
 
 use super::{
     AlreadyThere, BlobId, BlobStore, Generation, Namespace, Numbered, ObjectKey, ObjectMeta,
-    OtherLength, SinkFailed, spool::Spooled,
+    OtherLength, PackHash, SinkFailed, spool::Spooled,
 };
-use anyhow::{Result, anyhow};
+use crate::utils::format::escaped_path;
+use anyhow::{Result, anyhow, bail};
 use rustix::{
     fd::OwnedFd,
     fs::{AtFlags, FileType, Mode, OFlags, fsync, linkat, mkdirat, openat, renameat, unlinkat},
@@ -55,6 +54,8 @@ use tokio::{fs, io::AsyncReadExt};
 /// Per-process counter making temp filenames unique, so two writers targeting the
 /// same object key never share a temp path (which would defeat the atomic rename).
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const PACK_DIR: &str = "packs";
 
 /// The directory of the sealed catalogs, under the root.
 const CATALOG_DIR: &str = "catalog";
@@ -217,6 +218,10 @@ impl LocalStore {
     fn place(&self, key: &ObjectKey) -> (PathBuf, String) {
         match key {
             ObjectKey::Blob(id, _) => (blob_directory(&self.root, id), id.to_string()),
+            ObjectKey::Pack(hash, _) => {
+                let name = hash.to_hex();
+                (self.root.join(PACK_DIR).join(shards(&name).0), name)
+            }
             ObjectKey::Catalog(generation) => (self.root.join(CATALOG_DIR), generation.to_string()),
             ObjectKey::Head(generation) => (self.root.join(HEADS_DIR), generation.to_string()),
             ObjectKey::Marker => (self.root.clone(), MARKER_NAME.to_string()),
@@ -235,6 +240,13 @@ impl LocalStore {
             ObjectKey::Blob(id, _) => {
                 let (first, second) = shards(id.as_str());
                 (vec![first.to_string(), second.to_string()], id.to_string())
+            }
+            ObjectKey::Pack(hash, _) => {
+                let name = hash.to_hex();
+                (
+                    vec![PACK_DIR.to_string(), shards(&name).0.to_string()],
+                    name,
+                )
             }
             ObjectKey::Catalog(generation) => {
                 (vec![CATALOG_DIR.to_string()], generation.to_string())
@@ -561,6 +573,9 @@ impl BlobStore for LocalStore {
     /// in place: a put whose caller is dropped meanwhile still goes through or
     /// leaves nothing, while the guard is held.
     async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
+        if matches!(key, ObjectKey::Pack(..)) {
+            bail!("{key} must be created with create_spooled");
+        }
         let (components, name) = Self::components(key);
         let (directory, _) = self.place(key);
         let (store, blob, hold) = (self.unheld(), blob.clone(), self.hold.clone());
@@ -574,7 +589,7 @@ impl BlobStore for LocalStore {
         .await?
     }
 
-    /// A blob is synced like one that [`BlobStore::put_spooled`] writes
+    /// A blob or pack is synced like one that [`BlobStore::put_spooled`] writes
     /// ([`Durability::Lenient`]); the other objects count only once their
     /// names are on disk ([`Durability::Strict`]).
     ///
@@ -592,7 +607,7 @@ impl BlobStore for LocalStore {
         let (directory, _) = self.place(key);
         let (store, blob, key, hold) =
             (self.unheld(), blob.clone(), key.clone(), self.hold.clone());
-        let durability = if matches!(key, ObjectKey::Blob(..)) {
+        let durability = if matches!(key, ObjectKey::Blob(..) | ObjectKey::Pack(..)) {
             Durability::Lenient
         } else {
             Durability::Strict
@@ -763,6 +778,17 @@ impl BlobStore for LocalStore {
                 return Ok(Vec::new());
             };
             blobs_under(&root, &store.root)
+        })
+        .await?
+    }
+
+    async fn list_packs(&self) -> Result<Vec<(PackHash, ObjectMeta)>> {
+        let store = self.unheld();
+        tokio::task::spawn_blocking(move || {
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(Vec::new());
+            };
+            packs_under(&root, &store.root)
         })
         .await?
     }
@@ -1253,6 +1279,49 @@ fn blobs_under(root: &OwnedFd, root_path: &Path) -> Result<Vec<(BlobId, ObjectMe
     }
 
     Ok(blobs)
+}
+
+/// List the packs in their shards, using the same names and file types as
+/// `head`. A shard that cannot be read fails the entire listing.
+fn packs_under(root: &OwnedFd, root_path: &Path) -> Result<Vec<(PackHash, ObjectMeta)>> {
+    let path = root_path.join(PACK_DIR);
+    let Some(packs) = directory_in(root, PACK_DIR, &path)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for shard in shard_names(&packs, &path)? {
+        let path = path.join(&shard);
+        let Some(directory) = directory_in(&packs, &shard, &path)? else {
+            continue;
+        };
+        let hashes: BTreeSet<_> = names(&directory, &path)?
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .filter(|name| name.starts_with(&shard))
+            .filter_map(|name| PackHash::from_name(&name))
+            .collect();
+        for hash in hashes {
+            let name = hash.to_hex();
+            match rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                    found.push((
+                        hash,
+                        ObjectMeta {
+                            size: u64::try_from(stat.st_size)?,
+                        },
+                    ));
+                }
+                Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => {}
+                Err(err) => {
+                    return Err(anyhow!(
+                        "cannot look at {}: {err}",
+                        escaped_path(&path.join(&name))
+                    ));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The directory `name` in the directory held open as `parent`, held open
@@ -1970,6 +2039,73 @@ mod tests {
     async fn the_local_store_does_what_a_backend_does() -> Result<()> {
         let (_dir, store) = store()?;
         contract::check(&store).await
+    }
+
+    #[tokio::test]
+    async fn only_regular_files_in_their_pack_shard_are_listed() -> Result<()> {
+        let (dir, store) = store()?;
+        let (hash, len) = contract::pack(b"good");
+        let key = ObjectKey::Pack(hash, len);
+        store
+            .create_spooled(&key, &Spooled::of(b"good".to_vec()))
+            .await?;
+        let name = hash.to_hex();
+        let shard = shards(&name).0;
+        let packs = dir.path().join("packs");
+        let path = packs.join(shard).join(&name);
+        assert_eq!(std::fs::read(&path)?, b"good");
+
+        std::fs::write(packs.join(shard).join("stray"), b"stray")?;
+        std::fs::write(packs.join(&name), b"unsharded")?;
+        let linked_hash = PackHash::from_bytes([0x23; 32]);
+        let other_dir = dir.path().join("elsewhere");
+        std::fs::create_dir(&other_dir)?;
+        std::fs::write(other_dir.join(linked_hash.to_hex()), b"good")?;
+        std::os::unix::fs::symlink(&other_dir, packs.join("23"))?;
+        let linked_shard = ObjectKey::Pack(linked_hash, len);
+        assert_eq!(store.head(&linked_shard).await?, None);
+        assert!(store.get(&linked_shard, None).await.is_err());
+
+        let (file_hash, _) = contract::pack(b"link");
+        let file_link = ObjectKey::Pack(file_hash, len);
+        let (directory, file_name) = store.place(&file_link);
+        std::fs::create_dir_all(&directory)?;
+        std::os::unix::fs::symlink(&path, directory.join(file_name))?;
+        assert_eq!(store.head(&file_link).await?, None);
+        assert!(store.get(&file_link, None).await.is_err());
+        assert!(
+            store
+                .create_spooled(&file_link, &Spooled::of(b"link".to_vec()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.list_packs().await?,
+            vec![(hash, ObjectMeta { size: len })]
+        );
+
+        std::fs::write(path, b"evil")?;
+        contract::pack_conflicts(&store, b"good", b"evil").await
+    }
+
+    #[tokio::test]
+    async fn a_pack_shard_that_cannot_be_read_fails_the_listing() -> Result<()> {
+        let (dir, store) = store()?;
+        super::super::store_pack(&store, &Spooled::of(b"pack".to_vec())).await?;
+        let closed = dir.path().join(PACK_DIR).join("ff");
+        std::fs::create_dir(&closed)?;
+        set_mode(&closed, 0)?;
+        let kept_out = std::fs::read_dir(&closed).is_err();
+        let listing = store.list_packs().await;
+        set_mode(&closed, 0o755)?;
+        if kept_out {
+            assert!(
+                listing.is_err(),
+                "a pack shard was omitted from the listing"
+            );
+        }
+        assert_eq!(store.list_packs().await?.len(), 1);
+        Ok(())
     }
 
     /// A root that is not there yet is an empty store.

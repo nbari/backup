@@ -17,7 +17,10 @@ pub mod spool;
 #[cfg(test)]
 pub(crate) mod contract;
 
-use crate::utils::hash::{BlobDigest, BlobDigester, ContentId};
+use crate::utils::{
+    chunk::{MAX_CHUNK_LEN, framed_len},
+    hash::{BlobDigest, BlobDigester, ContentId},
+};
 use anyhow::{Result, anyhow};
 use local::LocalStore;
 use spool::{Scratch, Spooled};
@@ -75,6 +78,47 @@ impl BlobId {
 impl fmt::Display for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// The plain BLAKE3 of a pack's bytes, including its salt.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PackHash([u8; 32]);
+
+impl PackHash {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Read a name spelled in exactly 64 lowercase hex digits.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let mut bytes = [0; 32];
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return None;
+        }
+        hex::decode_to_slice(name, &mut bytes).ok()?;
+        Some(Self(bytes))
+    }
+
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for PackHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
     }
 }
 
@@ -166,12 +210,27 @@ pub enum ObjectKey {
     /// (S3, where a write can land late and must only ever put these bytes at
     /// its name).
     Blob(BlobId, BlobDigest),
+    /// A pack, named by its hash, with its expected length in bytes.
+    Pack(PackHash, u64),
     /// The sealed catalog of a publication.
     Catalog(Generation),
     /// The head of a publication: which catalog it is, and its tag.
     Head(Generation),
     /// What tells that the destination is the one on record.
     Marker,
+}
+
+impl ObjectKey {
+    fn encoding_digest(&self) -> Option<BlobDigest> {
+        match self {
+            Self::Blob(_, digest) => Some(*digest),
+            Self::Pack(hash, len) => Some(BlobDigest {
+                hash: *hash.as_bytes(),
+                len: *len,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// The objects of a store that are numbered by generation.
@@ -189,6 +248,7 @@ impl fmt::Display for ObjectKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Blob(id, _) => write!(f, "the blob of {id}"),
+            Self::Pack(hash, _) => write!(f, "pack {hash}"),
             Self::Catalog(generation) => write!(f, "catalog {generation}"),
             Self::Head(generation) => write!(f, "head {generation}"),
             Self::Marker => f.write_str("the destination marker"),
@@ -196,7 +256,7 @@ impl fmt::Display for ObjectKey {
     }
 }
 
-/// The error of [`BlobStore::create_spooled`] for a blob whose bytes are not
+/// The error of [`BlobStore::create_spooled`] for a blob or pack whose bytes are not
 /// the encoding its key names: nothing is sent or written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotItsEncoding {
@@ -212,18 +272,19 @@ impl fmt::Display for NotItsEncoding {
 
 impl std::error::Error for NotItsEncoding {}
 
-/// Refuse `blob` under `key` when the key is a blob's and `blob` is not the
-/// encoding it names. Every backend's `create_spooled` checks this first.
+/// Check the bytes against the digest named by a blob or pack key before
+/// writing anything.
 ///
 /// # Errors
-/// Returns [`NotItsEncoding`].
-pub(crate) fn check_encoding(key: &ObjectKey, blob: &Spooled) -> Result<()> {
-    match key {
-        ObjectKey::Blob(_, digest) if blob.digest() != *digest => {
-            Err(NotItsEncoding { key: key.clone() }.into())
-        }
-        _ => Ok(()),
+/// Returns [`NotItsEncoding`] when the digest differs.
+pub(crate) fn check_encoding(key: &ObjectKey, bytes: &Spooled) -> Result<()> {
+    if key
+        .encoding_digest()
+        .is_some_and(|digest| bytes.digest() != digest)
+    {
+        return Err(NotItsEncoding { key: key.clone() }.into());
     }
+    Ok(())
 }
 
 /// What a store says about an object without reading it.
@@ -238,7 +299,7 @@ pub struct ObjectMeta {
 pub trait BlobStore: Send + Sync {
     /// Store `bytes` under `key`, in the place of an object that is there
     /// already. A reader gets the object as it was or as it is now, never a part
-    /// of one.
+    /// of one. Packs are written only through [`BlobStore::create_spooled`].
     ///
     /// # Errors
     /// Returns an error if the object cannot be stored.
@@ -353,15 +414,21 @@ pub trait BlobStore: Send + Sync {
     /// whole or it is none.
     fn list_blobs(&self) -> impl Future<Output = Result<Vec<(BlobId, ObjectMeta)>>> + Send;
 
+    /// Every pack of the store, in no order, with its observed size.
+    ///
+    /// # Errors
+    /// Returns an error if any part of the store cannot be listed.
+    fn list_packs(&self) -> impl Future<Output = Result<Vec<(PackHash, ObjectMeta)>>> + Send;
+
     /// Store `blob` under `key` only if nothing is there: an object is never
     /// replaced. An object that is there already with exactly these bytes is
     /// taken as this one, once it is on disk with its name (it is synced again,
     /// so a write that stopped before that counts only now). A reader gets the
-    /// whole object or none. A blob's key names its encoding, and `blob` must
-    /// be it: checked before anything is written ([`check_encoding`]).
+    /// whole object or none. A blob or pack key names the encoding it accepts
+    /// ([`check_encoding`]).
     ///
     /// # Errors
-    /// Returns [`NotItsEncoding`] for a blob that is not the encoding its key
+    /// Returns [`NotItsEncoding`] for bytes that are not the encoding the key
     /// names, [`AlreadyThere`] if an object with other bytes is under `key`,
     /// and an error if the object cannot be stored or the one that is there
     /// cannot be read.
@@ -442,6 +509,44 @@ pub async fn store_blob<S: BlobStore>(store: &S, id: &BlobId, sealed: &Spooled) 
     store
         .create_spooled(&ObjectKey::Blob(id.clone(), sealed.digest()), sealed)
         .await
+}
+
+/// Create a pack, or confirm the same bytes already at its name. The name
+/// comes from the digest already taken by the spool.
+///
+/// # Errors
+/// Returns the errors of [`BlobStore::create_spooled`].
+pub async fn store_pack<S: BlobStore>(store: &S, sealed: &Spooled) -> Result<()> {
+    let digest = sealed.digest();
+    let key = ObjectKey::Pack(PackHash::from_bytes(digest.hash), digest.len);
+    store.create_spooled(&key, sealed).await
+}
+
+/// Read a range of a pack up to one maximum-sized chunk encoding. The caller
+/// checks the encoding's hash before using the bytes.
+///
+/// # Errors
+/// Returns an error if the range is invalid, exceeds the bound, or cannot be
+/// read in full.
+pub async fn read_range<S: BlobStore>(
+    store: &S,
+    hash: PackHash,
+    len: u64,
+    range: Range<u64>,
+) -> Result<Vec<u8>> {
+    let size = range
+        .end
+        .checked_sub(range.start)
+        .filter(|_| range.end <= len)
+        .ok_or_else(|| anyhow!("range outside pack {hash}"))?;
+    if size > framed_len(MAX_CHUNK_LEN) as u64 {
+        return Err(anyhow!("range of pack {hash} exceeds one chunk encoding"));
+    }
+    let bytes = store.get(&ObjectKey::Pack(hash, len), Some(range)).await?;
+    if bytes.len() as u64 != size {
+        return Err(anyhow!("short read of pack {hash}"));
+    }
+    Ok(bytes)
 }
 
 /// The error of [`BlobStore::get_whole_into`] when the sink did not take what
@@ -529,11 +634,11 @@ impl fmt::Display for AlreadyThere {
 
 impl std::error::Error for AlreadyThere {}
 
-/// What reading the copy of a blob at a destination gave.
+/// What reading the copy of an object at a destination gave.
 pub enum BlobCopy<B> {
-    /// The blob with the digest on record.
+    /// The object with the digest on record.
     Blob(B),
-    /// Something that is not that blob: another length, or other bytes.
+    /// Something that is not that object: another length, or other bytes.
     Damaged,
     /// No copy: there is no object where it would be.
     Gone,
@@ -564,6 +669,35 @@ pub async fn read_blob<S: BlobStore>(
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
     read_object(store, &ObjectKey::Blob(id.clone(), digest), digest, scratch).await
+}
+
+/// Read and spool a whole pack, comparing both its length and hash.
+///
+/// # Errors
+/// See [`read_blob`].
+pub async fn read_pack<S: BlobStore>(
+    store: &S,
+    hash: PackHash,
+    len: u64,
+    scratch: &Scratch,
+) -> Result<BlobCopy<Spooled>> {
+    let digest = BlobDigest {
+        hash: *hash.as_bytes(),
+        len,
+    };
+    read_object(store, &ObjectKey::Pack(hash, len), digest, scratch).await
+}
+
+/// Check a whole pack's length and hash without keeping its bytes.
+///
+/// # Errors
+/// See [`check_blob`].
+pub async fn check_pack<S: BlobStore>(store: &S, hash: PackHash, len: u64) -> Result<BlobCopy<()>> {
+    let digest = BlobDigest {
+        hash: *hash.as_bytes(),
+        len,
+    };
+    check_object(store, &ObjectKey::Pack(hash, len), digest).await
 }
 
 /// [`read_blob`] for any object: a sealed catalog, which a recovery takes
@@ -1033,6 +1167,13 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.list_blobs().await,
             Self::S3(store) => Box::pin(store.list_blobs()).await,
+        }
+    }
+
+    async fn list_packs(&self) -> Result<Vec<(PackHash, ObjectMeta)>> {
+        match self {
+            Self::Local(store) => store.list_packs().await,
+            Self::S3(store) => Box::pin(store.list_packs()).await,
         }
     }
 

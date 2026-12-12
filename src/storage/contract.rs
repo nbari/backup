@@ -2,9 +2,10 @@
 //! its own that holds nothing yet.
 
 use super::{
-    AlreadyThere, BlobId, BlobStore, Generation, NotItsEncoding, Numbered, ObjectKey, ObjectMeta,
-    OtherLength, SinkFailed,
+    AlreadyThere, BlobCopy, BlobId, BlobStore, Generation, NotItsEncoding, Numbered, ObjectKey,
+    ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
     spool::{Scratch, Spooled},
+    store_pack,
 };
 use crate::utils::hash::BlobDigest;
 use anyhow::Result;
@@ -23,6 +24,8 @@ pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
     a_whole_object_goes_to_a_sink(store).await?;
     a_spooled_blob_is_stored_as_its_bytes(store).await?;
     only_blobs_are_listed(store).await?;
+    only_packs_are_listed(store).await?;
+    pack_ranges_are_bounded(store).await?;
     delete_removes_once(store).await?;
     create_never_replaces(store).await?;
     a_blob_is_only_its_encoding(store).await?;
@@ -38,6 +41,11 @@ fn blob(id: &str, bytes: &[u8]) -> Result<ObjectKey> {
     Ok(ObjectKey::Blob(BlobId::new(id)?, BlobDigest::of(bytes)))
 }
 
+pub(super) fn pack(bytes: &[u8]) -> (PackHash, u64) {
+    let digest = BlobDigest::of(bytes);
+    (PackHash::from_bytes(digest.hash), digest.len)
+}
+
 /// The key of the same object as `key` holding `bytes` instead: for a blob,
 /// the key of that encoding; any other key names its object alone.
 fn holding(key: &ObjectKey, bytes: &[u8]) -> ObjectKey {
@@ -51,7 +59,7 @@ fn holding(key: &ObjectKey, bytes: &[u8]) -> ObjectKey {
 /// names those bytes), any other object is put.
 async fn store_bytes<S: BlobStore>(store: &S, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
     match key {
-        ObjectKey::Blob(..) => {
+        ObjectKey::Blob(..) | ObjectKey::Pack(..) => {
             store
                 .create_spooled(key, &Spooled::of(bytes.to_vec()))
                 .await
@@ -83,12 +91,14 @@ async fn listed<S: BlobStore>(store: &S) -> Result<Vec<(String, u64)>> {
 /// The keys the tests use, one or two of each kind; a blob's names the
 /// [`content`] of its index.
 fn keys() -> Result<Vec<ObjectKey>> {
+    let (hash, len) = pack(&content(5));
     Ok(vec![
         blob(&"ab".repeat(32), &content(0))?,
         blob("abcd", &content(1))?,
         ObjectKey::Catalog(generation(1)?),
         ObjectKey::Catalog(generation(Generation::MAX)?),
         ObjectKey::Head(generation(1)?),
+        ObjectKey::Pack(hash, len),
     ])
 }
 
@@ -96,6 +106,7 @@ fn keys() -> Result<Vec<ObjectKey>> {
 /// and nothing to remove.
 async fn nothing_is_there<S: BlobStore>(store: &S) -> Result<()> {
     assert_eq!(listed(store).await?, Vec::new());
+    assert_eq!(store.list_packs().await?, Vec::new());
     for key in keys()? {
         assert_eq!(store.head(&key).await?, None, "{key:?}");
         assert!(store.get(&key, None).await.is_err(), "{key:?}");
@@ -138,7 +149,7 @@ async fn each_kind_of_object_round_trips<S: BlobStore>(store: &S) -> Result<()> 
 async fn put_replaces<S: BlobStore>(store: &S) -> Result<()> {
     let replaced = keys()?
         .into_iter()
-        .filter(|key| !matches!(key, ObjectKey::Blob(..)));
+        .filter(|key| !matches!(key, ObjectKey::Blob(..) | ObjectKey::Pack(..)));
     for key in replaced {
         for bytes in [&b"first"[..], b"a second one that is longer", b"3rd", b""] {
             store.put(&key, bytes).await?;
@@ -440,6 +451,92 @@ async fn only_blobs_are_listed<S: BlobStore>(store: &S) -> Result<()> {
     Ok(())
 }
 
+/// A listing of packs is independent of the blob and catalog listings.
+async fn only_packs_are_listed<S: BlobStore>(store: &S) -> Result<()> {
+    let blob = blob("abcd0001", b"blob")?;
+    let head = ObjectKey::Head(generation(1)?);
+    store_bytes(store, &blob, b"blob").await?;
+    store.put(&head, b"head").await?;
+
+    let mut expected = Vec::new();
+    for payload in [b"one".as_slice(), b"two", b"three", b"last"] {
+        let (hash, len) = pack(payload);
+        store_pack(store, &Spooled::of(payload.to_vec())).await?;
+        expected.push((hash, ObjectMeta { size: len }));
+    }
+    let mut listed_packs = store.list_packs().await?;
+    listed_packs.sort_unstable_by_key(|(hash, _)| *hash);
+    expected.sort_unstable_by_key(|(hash, _)| *hash);
+    assert_eq!(listed_packs, expected);
+    assert_eq!(listed(store).await?, vec![("abcd0001".into(), 4)]);
+
+    for (hash, meta) in expected {
+        store.delete(&ObjectKey::Pack(hash, meta.size)).await?;
+    }
+    assert_eq!(store.list_packs().await?, Vec::new());
+    store.delete(&blob).await?;
+    store.delete(&head).await
+}
+
+async fn pack_ranges_are_bounded<S: BlobStore>(store: &S) -> Result<()> {
+    use crate::utils::chunk::{MAX_CHUNK_LEN, framed_len};
+
+    let limit = framed_len(MAX_CHUNK_LEN);
+    let mut bytes = vec![1; limit];
+    bytes.extend_from_slice(b"end");
+    let (hash, len) = pack(&bytes);
+    store_pack(store, &Spooled::of(bytes)).await?;
+    assert_eq!(read_range(store, hash, len, len - 3..len).await?, b"end");
+    assert_eq!(read_range(store, hash, len, len..len).await?, b"");
+    assert_eq!(
+        read_range(store, hash, len, 0..limit as u64).await?.len(),
+        limit
+    );
+    assert!(read_range(store, hash, len, len..len + 1).await.is_err());
+    assert!(read_range(store, hash, len, reversed(2, 1)).await.is_err());
+    assert!(
+        read_range(store, hash, len, 0..limit as u64 + 1)
+            .await
+            .is_err()
+    );
+    // The named pack has fewer bytes than the read expects.
+    assert!(
+        read_range(store, hash, len + 1, len - 1..len + 1)
+            .await
+            .is_err()
+    );
+    store.delete(&ObjectKey::Pack(hash, len)).await
+}
+
+/// A foreign object at a pack's name blocks creation and remains in place.
+pub(super) async fn pack_conflicts<S: BlobStore>(
+    store: &S,
+    bytes: &[u8],
+    foreign: &[u8],
+) -> Result<()> {
+    let (hash, len) = pack(bytes);
+    let key = ObjectKey::Pack(hash, len);
+    let err = store_pack(store, &Spooled::of(bytes.to_vec()))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a foreign object was taken as {key}"))?;
+    assert_eq!(
+        err.downcast_ref::<AlreadyThere>().map(|err| &err.key),
+        Some(&key)
+    );
+    assert_eq!(store.get(&key, None).await?, foreign);
+    assert!(matches!(
+        check_pack(store, hash, len).await?,
+        BlobCopy::Damaged
+    ));
+    let scratch = tempfile::tempdir()?;
+    assert!(matches!(
+        read_pack(store, hash, len, &Scratch::new(scratch.path())).await?,
+        BlobCopy::Damaged
+    ));
+    Ok(())
+}
+
 /// A removed object is gone, its neighbours are not, and removing it again is
 /// not an error.
 async fn delete_removes_once<S: BlobStore>(store: &S) -> Result<()> {
@@ -519,13 +616,30 @@ async fn create_never_replaces<S: BlobStore>(store: &S) -> Result<()> {
             .is_err()
     );
 
+    let (hash, len) = pack(&big);
+    let pack = ObjectKey::Pack(hash, len);
+    store_pack(store, &spooled).await?;
+    store_pack(store, &spooled).await?;
+    assert!(store.put(&pack, b"replacement").await.is_err());
+    assert!(store.put_spooled(&pack, &bytes).await.is_err());
+    assert!(matches!(
+        check_pack(store, hash, len).await?,
+        BlobCopy::Blob(())
+    ));
+    let scratch = Scratch::new(scratch.path()).keeping_in_memory(8);
+    let BlobCopy::Blob(copy) = read_pack(store, hash, len, &scratch).await? else {
+        anyhow::bail!("could not read the pack");
+    };
+    assert!(copy.in_memory().is_none());
+    assert_eq!(copy.digest(), spooled.digest());
+
     // The marker is one object like the others.
     store
         .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
         .await?;
     assert_eq!(store.get(&ObjectKey::Marker, None).await?, b"marker");
 
-    for key in [head, catalog, ObjectKey::Marker] {
+    for key in [head, catalog, pack, ObjectKey::Marker] {
         store.delete(&key).await?;
     }
     Ok(())
@@ -575,24 +689,32 @@ async fn the_highest_generation_is_found<S: BlobStore>(store: &S) -> Result<()> 
 /// [`NotItsEncoding`], refused before anything is stored, and the same bytes
 /// again are taken for it.
 async fn a_blob_is_only_its_encoding<S: BlobStore>(store: &S) -> Result<()> {
-    let bytes = b"the sealed blob".to_vec();
-    let key = blob("cdef0001", &bytes)?;
-    for other in [&b"the sealed blox"[..], b"the sealed blob, longer", b""] {
-        let err = store
-            .create_spooled(&key, &Spooled::of(other.to_vec()))
-            .await
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("{other:?} was stored under {key:?}"))?;
-        assert!(err.downcast_ref::<NotItsEncoding>().is_some(), "{err:#}");
-        assert_eq!(store.head(&key).await?, None);
-    }
+    let bytes = b"the sealed blob";
+    let (hash, len) = pack(bytes);
+    for key in [blob("cdef0001", bytes)?, ObjectKey::Pack(hash, len)] {
+        for other in [&b"the sealed blox"[..], b"the sealed blob, longer", b""] {
+            let err = store
+                .create_spooled(&key, &Spooled::of(other.to_vec()))
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("{other:?} was stored under {key:?}"))?;
+            assert!(err.downcast_ref::<NotItsEncoding>().is_some(), "{err:#}");
+            assert_eq!(store.head(&key).await?, None);
+        }
 
-    store
-        .create_spooled(&key, &Spooled::of(bytes.clone()))
-        .await?;
-    store
-        .create_spooled(&key, &Spooled::of(bytes.clone()))
-        .await?;
-    assert_eq!(store.get(&key, None).await?, bytes);
-    store.delete(&key).await
+        let sealed = Spooled::of(bytes.to_vec());
+        store.create_spooled(&key, &sealed).await?;
+        store.create_spooled(&key, &sealed).await?;
+        assert_eq!(store.get(&key, None).await?, bytes);
+        store.delete(&key).await?;
+    }
+    let wrong_length = ObjectKey::Pack(hash, len + 1);
+    let err = store
+        .create_spooled(&wrong_length, &Spooled::of(bytes.to_vec()))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("an incorrect pack length was accepted"))?;
+    assert!(err.downcast_ref::<NotItsEncoding>().is_some());
+    assert_eq!(store.head(&wrong_length).await?, None);
+    Ok(())
 }

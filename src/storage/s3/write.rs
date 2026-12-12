@@ -27,8 +27,7 @@ pub(super) enum Compared {
 }
 
 impl S3Store {
-    /// Put `blob` under `key`, in the place of what is there: never a
-    /// blob's key, which is only ever created.
+    /// Put bytes under a replaceable key. Blob and pack keys are create-only.
     pub(super) async fn replace(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         replaceable(key)?;
         if blob.digest().len > self.inner.policy.part {
@@ -141,9 +140,9 @@ impl S3Store {
     }
 }
 
-/// That `key` may be written over: never a blob's.
+/// Whether `key` may be written over.
 pub(super) fn replaceable(key: &ObjectKey) -> Result<()> {
-    if matches!(key, ObjectKey::Blob(..)) {
+    if matches!(key, ObjectKey::Blob(..) | ObjectKey::Pack(..)) {
         bail!("{key} is only ever created at an S3 destination, never written over");
     }
     Ok(())
