@@ -189,7 +189,7 @@ impl FromSql for ContentId {
     }
 }
 
-/// A place the backup's blobs are stored in (a `Destinations` row).
+/// A place the backup is stored in (a `Destinations` row).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Destination {
     pub id: i64,
@@ -322,13 +322,12 @@ pub struct DestinationSeal {
     /// The target as it is stored: never printed (see
     /// [`DestinationSeal::label`]).
     pub target: String,
-    /// When the destination came to hold every blob of the version (Unix
-    /// seconds); `None` while a blob is missing there.
+    /// When the destination came to hold all the data of the version (Unix
+    /// seconds), or `None` if it does not hold all the data.
     pub held_at: Option<i64>,
-    /// Whether the version is sealed there: the destination holds every blob
-    /// of it, and a catalog that has the version and the keys of those blobs
-    /// is published there, so the version can be recovered from that
-    /// destination alone.
+    /// Whether the version is sealed there. The destination holds all its
+    /// data and a catalog with the version and its keys, so the version can
+    /// be recovered from that destination alone.
     pub sealed: bool,
 }
 
@@ -2684,8 +2683,8 @@ const DESTINATION_SCHEMA: &str = "
     -- digest of its bytes), which the destination may never go below: a
     -- confirmation raises both, and a recovered catalog knows the floor of
     -- its source before any credit. Generations go up to GENERATION_MAX.
-    -- pack_hold_dirty marks a new destination or a pack copy added since
-    -- completed versions were checked for holding there.
+    -- pack_hold_dirty marks a new destination, an added pack copy, or a
+    -- completed version skipped since holding was checked there.
     CREATE TABLE Destinations (
         dest_id INTEGER PRIMARY KEY,
         kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3', 'detached')),

@@ -14,7 +14,7 @@ const TROUBLES_SHOWN: usize = 20;
 ///
 /// # Errors
 /// Returns an error if the backup is missing, if the catalog cannot be read or
-/// written, if a blob copy could not be looked at, read or written, and if the
+/// written, if a stored copy could not be looked at, read or written, and if the
 /// backup is not whole when the command is done: a check that found a copy
 /// missing or damaged, a repair that could not recover a content.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
@@ -35,9 +35,9 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             None
         };
 
-        // Re-sealing missing-everywhere blobs reads the source files and needs the
-        // naming key to confirm they still match; resolving it may prompt for the
-        // mnemonic. An existence-only check needs no secret.
+        // Resealing data missing at every destination reads the source files
+        // and uses the naming key to confirm they still match. Resolving the
+        // key may prompt for the mnemonic. A check needs no secret.
         let keys = if repair {
             Some(resolve_keys(&globals.home, &name)?)
         } else {
@@ -45,7 +45,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         };
 
         // Comparing the bytes of a copy with the catalog needs no secret either:
-        // the hash on record is that of the sealed blob.
+        // the hash on record is of the stored bytes.
         let depth = if deep { Depth::Bytes } else { Depth::Size };
         let report =
             verify_to(&globals.home, &name, lock, keys, depth, temp_dir.as_deref()).await?;
@@ -106,7 +106,8 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
                 report.lost_catalogs.len()
             ));
         }
-        if !repair && (packs.missing > 0 || report.missing > 0) {
+        if !repair && (packs.missing > 0 || report.missing > 0 || !report.lost_catalogs.is_empty())
+        {
             lacks.push(format!(
                 "Run `{}` to repair the destination(s).",
                 repair_command(name, deep)
@@ -162,7 +163,7 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
 
 /// The repair that puts right what a check found. What a deep check found is
 /// found again only by a repair that reads the copies too: one that goes by
-/// their size would take a copy with other bytes for the blob.
+/// their size would accept a copy with different bytes of the same length.
 fn repair_command(name: &str, deep: bool) -> String {
     format!(
         "backup verify {name} --repair{}",
@@ -170,8 +171,8 @@ fn repair_command(name: &str, deep: bool) -> String {
     )
 }
 
-/// How many of the copies that are not held are in place and are not the blob
-/// on record, as a sentence; nothing when none is.
+/// A sentence counting copies that are in place but differ from the bytes on
+/// record, when there are any.
 fn damaged_note(report: &VerifyReport) -> String {
     if report.damaged == 0 {
         return String::new();
@@ -240,11 +241,6 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
         println!(
             "The published catalog is gone or damaged at {} destination(s), and could not be \
              published there again:",
-            report.lost_catalogs.len()
-        );
-    } else if report.pack_copies.is_some() {
-        println!(
-            "What was backed up last cannot be recovered from {} destination(s) alone.",
             report.lost_catalogs.len()
         );
     } else {
@@ -416,7 +412,7 @@ mod tests {
             wkey,
         },
     };
-    use anyhow::anyhow;
+    use anyhow::{Context, anyhow};
     use std::fs;
 
     /// Troubles are listed, up to a point, and make the command fail.
@@ -496,6 +492,18 @@ mod tests {
             failure("t", true, true, &incomplete).as_deref(),
             Some("Missing chunk copies: 1.")
         );
+    }
+
+    #[test]
+    fn a_check_suggests_repair_when_only_the_published_catalog_is_missing() -> Result<()> {
+        let report = VerifyReport {
+            lost_catalogs: vec!["/destination".into()],
+            ..report()
+        };
+        let said = failure("t", false, true, &report).context("a check passed")?;
+        assert!(said.contains("cannot be recovered from 1 destination(s) alone"));
+        assert!(said.contains("backup verify t --repair --deep"));
+        Ok(())
     }
 
     #[test]

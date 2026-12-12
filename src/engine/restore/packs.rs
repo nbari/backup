@@ -219,7 +219,9 @@ async fn fetch_chunk(
     let reason = if failures.is_empty() {
         reason.unwrap_or_else(|| anyhow!("no encoding is available"))
     } else {
-        anyhow!(failures.into_values().collect::<Vec<_>>().join("; "))
+        let mut failures = failures.into_values().collect::<Vec<_>>();
+        failures.extend(reason.map(|err| format!("{err:#}")));
+        anyhow!(failures.join("; "))
     };
     Err(reason.context(format!("no destination gave chunk {}", chunk.seq)))
 }

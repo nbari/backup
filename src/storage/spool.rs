@@ -1,16 +1,16 @@
-//! Sealed blobs on their way: from the source to the destinations, or from one
-//! destination to the others.
+//! Sealed objects on their way from the source to the destinations or from
+//! one destination to the others.
 //!
-//! A blob is written to a [`Spool`] as it is sealed or read, a part at a time.
+//! An object is written to a [`Spool`] as it is sealed or read in parts.
 //! A short one stays in memory. One that is longer than [`SPOOL_MEMORY`] goes
 //! to a file in the scratch directory, which has no name there by the time
 //! anything is written to it: nothing is left of it when the process ends,
 //! however it ends. What is kept is sealed, so the scratch directory holds
 //! nothing that a destination does not get as well.
 //!
-//! The digest of the blob is taken while it is written, so what is spooled is
+//! The object's digest is taken while it is written, so what is spooled is
 //! known by its length and hash without being read again. A scratch that
-//! feeds an S3 destination also takes the SHA-256 of each part of a blob as
+//! feeds an S3 destination also takes the SHA-256 of each part of an object as
 //! it is written ([`Scratch::digesting_parts`]): a request is signed with the
 //! SHA-256 of its body, and a part is then read once, to be sent.
 
@@ -30,7 +30,7 @@ use std::{
     },
 };
 
-/// How much of a blob is kept in memory before it goes to a file.
+/// How much a regular spool holds in memory before it goes to a file.
 pub const SPOOL_MEMORY: usize = 4 << 20;
 
 /// How much is read of a spooled file at a time.
@@ -46,8 +46,7 @@ static PACK_MEMORY_LEFT: AtomicUsize = AtomicUsize::new(PACK_MEMORY);
 /// process.
 static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The directory where blobs that are too long for memory are kept while they
-/// are on their way.
+/// The directory for objects spooled on disk.
 #[derive(Clone, Debug)]
 pub struct Scratch {
     directory: Arc<Path>,
@@ -58,8 +57,7 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// Blobs are kept in files of `directory`, which is there and can be
-    /// written to.
+    /// Objects are kept in files in `directory`, which must be writable.
     #[must_use]
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
@@ -83,7 +81,7 @@ impl Scratch {
         self.pack_budget.available().load(Ordering::Relaxed)
     }
 
-    /// Blobs are kept in files of `directory`, which is checked: a file
+    /// Objects are kept in files of `directory`, which is checked: a file
     /// without a name is made there and dropped, so a directory that is not
     /// there or cannot be written to is told before any work is done.
     ///
@@ -96,7 +94,7 @@ impl Scratch {
         Ok(scratch)
     }
 
-    /// The same directory, with another length up to which a blob stays in
+    /// The same directory, with another length up to which an object stays in
     /// memory.
     #[must_use]
     pub fn keeping_in_memory(mut self, len: usize) -> Self {
@@ -104,7 +102,7 @@ impl Scratch {
         self
     }
 
-    /// The same directory, and the SHA-256 of each `part` bytes of a blob
+    /// The same directory, and the SHA-256 of each `part` bytes of an object
     /// taken as it is written (the last part may be shorter).
     #[must_use]
     pub fn digesting_parts(mut self, part: u64) -> Self {
@@ -112,7 +110,7 @@ impl Scratch {
         self
     }
 
-    /// Something to write a blob to.
+    /// An empty spool that starts in memory.
     #[must_use]
     pub fn spool(&self) -> Spool {
         self.spool_into(Body::Memory(Vec::new(), None))
@@ -166,12 +164,12 @@ impl Scratch {
         self.unnamed_file().map_err(|err| self.trouble(&err))
     }
 
-    /// `err`, said of keeping a blob in this directory.
+    /// Add the temporary directory to an error from its file.
     fn trouble(&self, err: &io::Error) -> io::Error {
         io::Error::new(
             err.kind(),
             format!(
-                "cannot keep a blob in the temporary directory {}: {err}",
+                "cannot keep a temporary file in the temporary directory {}: {err}",
                 escaped_path(&self.directory)
             ),
         )
@@ -257,13 +255,13 @@ impl Drop for PackMemory {
     }
 }
 
-/// Where the bytes of a blob are.
+/// Where the spool keeps its bytes.
 enum Body {
     Memory(Vec<u8>, Option<PackMemory>),
     File(File),
 }
 
-/// A blob that is being written: see [`Scratch::spool`].
+/// An object that is being written: see [`Scratch::spool`].
 pub struct Spool {
     scratch: Scratch,
     body: Body,
@@ -305,7 +303,7 @@ impl Spool {
         Ok(())
     }
 
-    /// The blob that was written, with its digest.
+    /// The object that was written, with its digest.
     #[must_use]
     pub fn finish(mut self) -> Spooled {
         if let Body::Memory(bytes, Some(share)) = &mut self.body {
@@ -320,8 +318,8 @@ impl Spool {
     }
 }
 
-/// The SHA-256 of each part of a blob, in order: every part but the last is
-/// `part` bytes long, and an empty blob has one empty part.
+/// The SHA-256 of each part of an object, in order: every part but the last is
+/// `part` bytes long, and an empty object has one empty part.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PartDigests {
     pub part: u64,
@@ -411,8 +409,8 @@ impl Write for Spool {
     }
 }
 
-/// A sealed blob that is at hand, in memory or in a file without a name, and
-/// its digest. A clone is the same blob, not a copy of it.
+/// An object and its digest. Clones share the bytes, which are held in memory
+/// or in an unnamed file.
 #[derive(Clone)]
 pub struct Spooled {
     body: Arc<Body>,
@@ -421,7 +419,7 @@ pub struct Spooled {
 }
 
 impl Spooled {
-    /// A blob that is in memory already.
+    /// An object that is in memory already.
     #[must_use]
     pub fn of(blob: Vec<u8>) -> Self {
         Self {
@@ -431,19 +429,18 @@ impl Spooled {
         }
     }
 
-    /// The SHA-256 of each part of the blob, when they were taken as it was
-    /// written.
+    /// The SHA-256 of each part, if taken while writing the object.
     #[must_use]
     pub fn part_digests(&self) -> Option<&PartDigests> {
         self.parts.as_deref()
     }
 
-    /// Read the blob from `offset` into `buf`, as far as both go: how many
+    /// Read the object from `offset` into `buf`, as far as both go: how many
     /// bytes were read, 0 at its end. By position, so it can be read from
     /// several places at once.
     ///
     /// # Errors
-    /// Returns an error if the file the blob is in cannot be read.
+    /// Returns an error if the file holding the object cannot be read.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         let left = self.digest.len.saturating_sub(offset);
         let len = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
@@ -469,13 +466,13 @@ impl Spooled {
         }
     }
 
-    /// The length and the hash of the blob.
+    /// The length and the hash of the object.
     #[must_use]
     pub fn digest(&self) -> BlobDigest {
         self.digest
     }
 
-    /// The blob, when it is in memory.
+    /// The object's bytes, when they are in memory.
     #[must_use]
     pub fn in_memory(&self) -> Option<&[u8]> {
         match &*self.body {
@@ -484,11 +481,11 @@ impl Spooled {
         }
     }
 
-    /// Write the whole blob to `out`. It is read from where it is by position,
+    /// Write the whole object to `out`. It is read by position,
     /// so it can be written to several places at once.
     ///
     /// # Errors
-    /// Returns an error if the blob cannot be read as long as it was written,
+    /// Returns an error if the object cannot be read in full,
     /// or if `out` cannot be written to.
     pub fn write_to<W: Write + ?Sized>(&self, out: &mut W) -> io::Result<()> {
         let file = match &*self.body {
@@ -686,7 +683,7 @@ mod tests {
         let Err(err) = spool.write_all(b"longer than that") else {
             return Err(anyhow::anyhow!("a file was made in no directory"));
         };
-        assert!(err.to_string().contains("temporary directory"), "{err}");
+        assert!(err.to_string().contains("temporary file"), "{err}");
 
         // What was not taken is not in it, nor in its digest.
         spool.write_all(b"then")?;

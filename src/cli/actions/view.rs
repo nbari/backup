@@ -112,7 +112,7 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
 }
 
 /// Where a version can be restored from: one line per configured destination,
-/// below a heading. A destination holds a version once all chunks of it is
+/// below a heading. A destination holds a version once all its chunks are
 /// stored there; it can be restored from there with this catalog. The version
 /// can be recovered from there alone, without this catalog, once it is sealed
 /// there: a catalog that has it is published there too.

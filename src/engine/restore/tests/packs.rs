@@ -101,6 +101,47 @@ async fn packs_are_read_from_the_second_destination_with_or_without_a_record() -
 }
 
 #[tokio::test]
+async fn a_pack_cut_short_uses_the_other_destination_or_leaves_the_file_unpublished() -> Result<()>
+{
+    let fx = backup(2)?;
+    let content = b"stored at both destinations";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let entry = encoding(&fx, content, 0)?;
+    let truncate = |index| -> Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(pack_path(&fx, index, &entry)?)?
+            .set_len(entry.offset + entry.digest.len - 1)?;
+        Ok(())
+    };
+    truncate(0)?;
+    let out = fx.out("fallback");
+    let report = fx.restore_all(&out).await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.unrecorded, 0);
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+
+    truncate(1)?;
+    let out = fx.out("short-packs");
+    let report = fx.restore_all(&out).await?;
+    assert_eq!((report.selected, report.restored, report.bytes), (1, 0, 0));
+    let [(path, reason)] = report.failed.as_slice() else {
+        return Err(anyhow!("unexpected restore result: {report:?}"));
+    };
+    assert_eq!(*path, fx.src.join("file"));
+    for dest in &fx.dests {
+        assert!(
+            reason.contains(&format!("{}: pack", escaped_path(dest))),
+            "{reason}"
+        );
+    }
+    assert_eq!(reason.matches("cannot read bytes").count(), 2, "{reason}");
+    assert_eq!(fs::read_dir(fx.restored(&out, ""))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_chunk_can_use_another_encoding_when_its_first_key_cannot_open() -> Result<()> {
     let fx = backup(1)?;
     let content = b"same chunk under two keys";
@@ -132,6 +173,24 @@ async fn a_chunk_can_use_another_encoding_when_its_first_key_cannot_open() -> Re
     let report = fx.restore_all(&out).await?;
     assert!(report.is_complete(), "{report:?}");
     assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+
+    // The first encoding fails at the destination and the second fails
+    // before it is read. The failed restore should report both reasons.
+    Connection::open(fx.cfg.join("t.db"))?.execute(
+        "UPDATE Encodings SET enc_len = ?1 WHERE enc_id != ?2",
+        params![i64::try_from(MIN_ENCODING_LEN - 1)?, first.cursor.0],
+    )?;
+    let out = fx.out("both-encodings-fail");
+    let report = fx.restore_all(&out).await?;
+    let [(_, reason)] = report.failed.as_slice() else {
+        return Err(anyhow!("unexpected restore result: {report:?}"));
+    };
+    assert!(
+        reason.contains(&format!("{}: pack {}", escaped_path(dest), first.pack)),
+        "{reason}"
+    );
+    assert!(reason.contains("invalid encoding length"), "{reason}");
+    assert!(!fx.restored(&out, "file").exists());
     Ok(())
 }
 

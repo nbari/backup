@@ -44,11 +44,15 @@ impl Backup {
     }
 
     fn with_remote(remote: Option<&str>) -> Result<Self> {
+        Self::with_destinations(2, remote)
+    }
+
+    fn with_destinations(disks: usize, remote: Option<&str>) -> Result<Self> {
         let root = TempRoot::new()?;
         let source = root.path().join("src");
         fs::create_dir(&source)?;
         fs::write(source.join("a"), b"old bytes")?;
-        let dests = (0..2)
+        let dests = (0..disks)
             .map(|i| root.path().join(format!("dest{i}")))
             .collect::<Vec<_>>();
         let created = created(CreateBackupRequest {

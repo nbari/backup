@@ -114,7 +114,8 @@ fi
 grep -q "^  $target: .*version 2 can be recovered from here alone" "$work/run.log" ||
   fail "the run said: $(cat "$work/run.log")"
 "$bin" -c "$cfg" verify e2e --deep >"$work/verify.log" 2>&1 || true
-if grep -q "$target" "$work/verify.log"; then
+if grep -Fq "$target" "$work/verify.log" ||
+  grep -Eq '^(Gone or damaged pack copies|Missing chunk copies)' "$work/verify.log"; then
   fail "verify said: $(cat "$work/verify.log")"
 fi
 grep -q "across 2 destination(s)" "$work/verify.log" ||

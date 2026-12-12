@@ -393,6 +393,16 @@ async fn a_gone_pack_with_no_holder_is_resealed_and_published() -> Result<()> {
     let old = backup.encodings()?;
     let unchanged = backup.run().await?.version;
     backup.lose_local_copies().await?;
+    let catalog = backup.catalog()?;
+    let before = catalog.credited_publications()?;
+    assert_eq!(before.len(), 2);
+    for (index, credit) in before.iter().enumerate() {
+        let head = backup.store(index)?.highest(Numbered::Heads).await?;
+        assert_eq!(
+            head.map(crate::storage::Generation::get),
+            Some(credit.generation)
+        );
+    }
 
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!((report.repaired_by_reseal, report.missing), (2, 0));
@@ -404,6 +414,17 @@ async fn a_gone_pack_with_no_holder_is_resealed_and_published() -> Result<()> {
     }));
     assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     assert_eq!(backup.seals(unchanged)?, vec![(true, true); 2]);
+    let after = catalog.credited_publications()?;
+    assert_eq!(after.len(), before.len());
+    for (index, (old, new)) in before.iter().zip(&after).enumerate() {
+        assert_eq!(new.dest_id, old.dest_id);
+        assert!(new.generation > old.generation);
+        let head = backup.store(index)?.highest(Numbered::Heads).await?;
+        assert_eq!(
+            head.map(crate::storage::Generation::get),
+            Some(new.generation)
+        );
+    }
     backup.assert_restore(version, CONTENT).await?;
     backup.assert_clean().await
 }
@@ -432,6 +453,51 @@ async fn a_chunk_with_no_source_leaves_the_destination_incomplete() -> Result<()
     let log = fs::read_to_string(backup.root().join("t-repair-skipped_files.log"))?;
     assert!(log.contains(&escaped_path(&backup.source.join("a"))));
     assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reseal_whose_writes_all_fail_leaves_no_copy_or_holding() -> Result<()> {
+    let prefix = format!("pack-reseal-refused-{:016x}/", rand::random::<u64>());
+    let target = format!("s3://mock/bucket/{}", prefix.trim_end_matches('/'));
+    let backup = Backup::with_destinations(0, Some(&target))?;
+    let version = backup.run().await?.version;
+    assert_eq!(backup.seals(version)?, vec![(true, true)]);
+    let (dest, store) = remote_destination(&backup)?;
+    assert_eq!(backup.copies(dest)?.len(), 1);
+    let (mock, _) = mock::shared();
+    mock.state()
+        .objects
+        .retain(|key, _| !(key.starts_with(&prefix) && key.contains("/packs/")));
+    assert_eq!(store.list_packs().await?, []);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let refused = writes.clone();
+    mock.add_hook(move |request, _| {
+        if request.method == "PUT"
+            && request.key.starts_with(&prefix)
+            && request.key.contains("/packs/")
+        {
+            refused.fetch_add(1, Ordering::Relaxed);
+            return Some(Reply::error(403, "AccessDenied").into());
+        }
+        None
+    });
+
+    let report = backup.repair(Depth::Bytes).await?;
+    assert!(writes.load(Ordering::Relaxed) > 0);
+    assert!(
+        report
+            .troubles
+            .iter()
+            .any(|why| { why.contains(&target) && why.contains("cannot store pack") }),
+        "{:?}",
+        report.troubles
+    );
+    assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
+    assert_eq!(store.list_packs().await?, []);
+    assert_eq!(backup.copies(dest)?, []);
+    assert_eq!(backup.catalog()?.missing_chunks_page(dest, 0, 2)?.len(), 1);
+    assert_eq!(backup.seals(version)?, vec![(false, false)]);
     Ok(())
 }
 

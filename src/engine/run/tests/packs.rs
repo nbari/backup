@@ -340,6 +340,11 @@ async fn a_target_with_an_unrelated_pack_finishes_from_a_holder_alone() -> Resul
             .pop()
             .context("missing target seal")?;
         assert!(destination.held_at.is_some() && destination.sealed);
+        for version in 1..=2 {
+            let seals = catalog.version_seals(version)?;
+            assert_eq!(seals.len(), 2);
+            assert!(seals.iter().all(|s| s.held_at.is_some() && s.sealed));
+        }
         for entry in entries {
             assert_open_manifest(
                 &backup.keys,

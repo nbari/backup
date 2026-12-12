@@ -133,25 +133,28 @@ pub(super) fn hold_version_by_chunks(
     version: i64,
     at: Option<&[i64]>,
 ) -> Result<()> {
-    if let Some(at) = at {
-        for &dest in at {
+    let mut destinations = tx.prepare_cached("SELECT dest_id FROM Destinations")?;
+    let ids = destinations
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for dest in ids {
+        if at.is_none_or(|admitted| admitted.contains(&dest)) {
             hold_after_scan(tx, version, dest)?;
-        }
-    } else {
-        let mut destinations = tx.prepare_cached("SELECT dest_id FROM Destinations")?;
-        let ids = destinations
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for dest in ids {
-            hold_after_scan(tx, version, dest)?;
+        } else {
+            // Check the skipped version when the destination is admitted again,
+            // even if it already has all the copies it needs.
+            tx.prepare_cached(
+                "UPDATE Destinations SET pack_hold_dirty = 1
+                 WHERE dest_id = ?1 AND pack_hold_dirty = 0",
+            )?
+            .execute([dest])?;
         }
     }
     Ok(())
 }
 
 fn hold_after_scan(tx: &Transaction<'_>, version: i64, dest: i64) -> Result<()> {
-    // A pack write can complete older versions. Keep the flag across stops
-    // and failed destinations, and skip history when no copies were added.
+    // Recheck history after new copies or a scan that skipped this destination.
     let dirty: bool = tx
         .prepare_cached("SELECT pack_hold_dirty FROM Destinations WHERE dest_id = ?1")?
         .query_row([dest], |row| row.get(0))?;

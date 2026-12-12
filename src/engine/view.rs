@@ -188,9 +188,9 @@ pub fn load_snapshot(
     }))
 }
 
-/// For each configured destination, whether a version can be restored from it:
-/// whether the destination holds every blob of the version. `version` defaults
-/// to the latest completed one.
+/// Whether each configured destination holds all the data of a version and
+/// has a published catalog that can restore it. `version` defaults to the
+/// latest completed one.
 ///
 /// Returns `Ok(None)` when the backup has no completed version yet, otherwise
 /// the resolved version with the state of each destination.

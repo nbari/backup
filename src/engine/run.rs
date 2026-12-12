@@ -5868,6 +5868,106 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_returning_destination_seals_the_unchanged_version_it_missed() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let other = backup.tmp.path().join("other");
+        backup.set_destinations(&[&backup.dest, &other])?;
+        CacheBackup::settle();
+        let first = backup.run().await?;
+        let catalog = backup.catalog()?;
+        let copies = backup.recorded_packs()?;
+        let marker = crate::engine::testing::namespace_dir(&backup.dest)?.join("destination");
+        let kept = backup.tmp.path().join("marker");
+        assert!(
+            catalog
+                .version_seals(first.version)?
+                .iter()
+                .all(|s| s.sealed)
+        );
+        fs::rename(&marker, &kept)?;
+
+        let second = backup.run().await?;
+        assert_eq!(second.version, first.version + 1);
+        assert_eq!((second.read_files, second.stored_packs), (0, 0));
+        let [refused, healthy] = second.destinations.as_slice() else {
+            return Err(anyhow!("expected two destinations"));
+        };
+        assert!(matches!(refused.outcome, DestinationOutcome::Failed(_)));
+        assert!(healthy.held);
+        assert_eq!(backup.held(first.version)?, vec![true, true]);
+        assert_eq!(backup.held(second.version)?, vec![false, true]);
+
+        fs::rename(&kept, &marker)?;
+        let third = backup.run().await?;
+        assert_eq!(third.version, second.version + 1);
+        assert_eq!((third.read_files, third.stored_packs), (0, 0));
+        assert_eq!(backup.recorded_packs()?, copies);
+        for version in [first.version, second.version, third.version] {
+            let seals = catalog.version_seals(version)?;
+            assert_eq!(seals.len(), 2);
+            assert!(seals.iter().all(|s| s.held_at.is_some() && s.sealed));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_that_stores_nothing_keeps_the_returning_disks_packs_restorable() -> Result<()> {
+        use crate::engine::restore::{RestoreOptions, restore, select};
+
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+        let catalog = backup.catalog()?;
+        let [dest]: [_; 1] = catalog
+            .destinations()?
+            .try_into()
+            .map_err(|_| anyhow!("expected one destination"))?;
+        let copies = backup.recorded_packs()?;
+        copies.first().context("no recorded pack copies")?;
+        let away = backup.tmp.path().join("away");
+        fs::rename(&backup.dest, &away)?;
+        for (hash, _) in copies {
+            catalog.record_pack_lost(hash, dest.id)?;
+        }
+        assert_eq!(backup.held(first.version)?, vec![false]);
+
+        let failed = backup.run().await?;
+        assert_eq!(failed.stored_packs, 0);
+        assert_eq!(backup.held(failed.version)?, vec![false]);
+        assert!(matches!(
+            failed.destinations.as_slice(),
+            [dest] if matches!(dest.outcome, DestinationOutcome::Failed(_))
+        ));
+        assert!(catalog.packs_page(dest.id, i64::MIN, 1)?.is_empty());
+
+        fs::rename(&away, &backup.dest)?;
+        let selection =
+            select(&backup.cfg, "t", None, Some(failed.version))?.context("missing version")?;
+        let into = backup.tmp.path().join("restored");
+        let report = restore(
+            selection,
+            &backup.mnemonic,
+            &RestoreOptions {
+                into: into.clone(),
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.unrecorded, 2);
+        assert_eq!(
+            fs::read(into.join(backup.src.join("a.txt").strip_prefix("/")?))?,
+            b"in the directory"
+        );
+        assert_eq!(
+            fs::read(into.join(backup.configured_file.strip_prefix("/")?))?,
+            b"only by file"
+        );
+        assert!(catalog.packs_page(dest.id, i64::MIN, 1)?.is_empty());
+        Ok(())
+    }
+
     /// A destination that cannot be written to does not stop the run: the other
     /// one is supplied and holds the version, the failed one is reported and does
     /// not. Once it works again, the next run brings it up to date.
