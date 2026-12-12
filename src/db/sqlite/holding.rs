@@ -20,6 +20,7 @@ impl SqliteCatalog {
         let mut stmt = conn.prepare_cached(
             "SELECT c.chunk_id FROM Chunks AS c
              WHERE c.chunk_id >= ?2
+               AND EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1)
                AND EXISTS (
                    SELECT 1 FROM ContentChunks AS cc
                    CROSS JOIN Entries AS e ON e.file_id = cc.content_id

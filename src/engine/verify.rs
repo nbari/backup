@@ -3,7 +3,8 @@
 //!
 //! A pack catalog is checked by recorded pack copy, and by the owed chunks
 //! with no counted copy at each readable destination. The catalog's manifest,
-//! pack map, and key wrap checks run before either layout checks destinations.
+//! pack map, and key wrap checks run before checking pack destinations.
+//! Both layouts check that the catalog's entry histories do not overlap.
 //!
 //! `run` goes by what the catalog records when it decides what to upload, so if a
 //! destination loses blobs neither notices. `verify` looks at the destinations:
@@ -184,6 +185,11 @@ impl Sample {
             self.kept.insert(at, item);
             self.kept.truncate(Self::KEPT);
         }
+    }
+
+    fn merge(&mut self, sample: Self) {
+        self.total += sample.more();
+        self.extend(sample.kept);
     }
 
     /// How many there are, kept or not.

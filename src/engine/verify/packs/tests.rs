@@ -7,7 +7,9 @@ use crate::{
         lock::CatalogLock,
         restore::{RestoreOptions, restore, select},
         run::{
-            DestinationOutcome, IgnoreRules, RunBackupRequest, RunBackupResult, RunProgress, run,
+            DestinationOutcome, IgnoreRules, RunBackupRequest, RunBackupResult,
+            pack_testing::{HOOKS, Hooks},
+            run,
         },
         testing::{TempRoot, namespace_dir, set_destinations},
         wkey,
@@ -17,7 +19,8 @@ use crate::{
 };
 use anyhow::Context;
 use bip39::{Language, Mnemonic};
-use rusqlite::Connection;
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use rusqlite::{Connection, params};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -35,6 +38,10 @@ struct Backup {
 
 impl Backup {
     fn new() -> Result<Self> {
+        Self::with_layout(Layout::Packs)
+    }
+
+    fn with_layout(layout: Layout) -> Result<Self> {
         let root = TempRoot::new()?;
         let source = root.path().join("src");
         fs::create_dir(&source)?;
@@ -50,7 +57,7 @@ impl Backup {
                 files: Vec::new(),
                 destinations: dests.iter().map(|path| escaped_path(path)).collect(),
             },
-            Layout::Packs,
+            layout,
         )?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         Ok(Self {
@@ -307,36 +314,93 @@ async fn uncopied_chunks_of_old_and_new_versions_are_owed_once_each() -> Result<
     Ok(())
 }
 
+const INVALID_CATALOGS: &[(bool, &str, &str)] = &[
+    (
+        false,
+        "UPDATE ContentChunks SET seq = 1",
+        "has sequence 1, expected 0",
+    ),
+    (
+        false,
+        "UPDATE ContentChunks SET offset = 1",
+        "has extent at 1, expected 0",
+    ),
+    (
+        true,
+        "UPDATE ContentChunks SET offset = offset + 1 WHERE seq = 1",
+        "has extent at",
+    ),
+    (
+        true,
+        "UPDATE ContentChunks SET offset = offset - 1 WHERE seq = 1",
+        "has extent at",
+    ),
+    (false, "UPDATE Files SET size = size + 1", "extents end at"),
+    (
+        false,
+        "UPDATE Files SET chunks = chunks + 1",
+        "wrong number of extents",
+    ),
+    (
+        false,
+        "UPDATE PackEntries SET offset = 17",
+        "has extent at 17, expected 16",
+    ),
+    (
+        true,
+        "UPDATE PackEntries SET offset = offset + 1
+             WHERE offset = (SELECT max(offset) FROM PackEntries)",
+        "has extent at",
+    ),
+    (
+        true,
+        "UPDATE PackEntries SET offset = offset - 1
+             WHERE offset = (SELECT max(offset) FROM PackEntries)",
+        "has extent at",
+    ),
+    (false, "UPDATE Packs SET len = len + 1", "extents end at"),
+    (false, "DELETE FROM KeyWraps", "has no wrap"),
+    (
+        false,
+        "INSERT INTO Recipients (public_key) VALUES (zeroblob(32))",
+        "has no wrap",
+    ),
+    (
+        false,
+        "UPDATE Recipients SET public_key = zeroblob(32)",
+        "has no wrap",
+    ),
+    (false, "UPDATE Keys SET retired = 1", "still has encodings"),
+];
+
 #[tokio::test]
 async fn invalid_catalogs_fail_verify_and_publication_at_every_destination() -> Result<()> {
-    for (sql, reason) in [
-        (
-            "UPDATE ContentChunks SET seq = 1",
-            "has sequence 1, expected 0",
-        ),
-        (
-            "UPDATE ContentChunks SET offset = 1",
-            "has extent at 1, expected 0",
-        ),
-        ("UPDATE Files SET size = size + 1", "extents end at"),
-        (
-            "UPDATE Files SET chunks = chunks + 1",
-            "wrong number of extents",
-        ),
-        (
-            "UPDATE PackEntries SET offset = 17",
-            "has extent at 17, expected 16",
-        ),
-        ("UPDATE Packs SET len = len + 1", "extents end at"),
-        ("DELETE FROM KeyWraps", "has no wrap"),
-    ] {
+    for &(large, sql, reason) in INVALID_CATALOGS {
         let backup = Backup::new()?;
+        if large {
+            let mut bytes = vec![0; 3 * 1024 * 1024];
+            StdRng::seed_from_u64(7).fill_bytes(&mut bytes);
+            fs::write(backup.source.join("a"), bytes)?;
+        }
         backup.run().await?;
+        if large {
+            let raw = backup.raw()?;
+            for sql in [
+                "SELECT max(seq) FROM ContentChunks",
+                "SELECT max(offset) FROM PackEntries",
+            ] {
+                assert!(raw.query_row(sql, [], |row| row.get::<_, i64>(0))? > 0);
+            }
+            assert_eq!(
+                raw.query_row("SELECT count(*) FROM Packs", [], |row| row.get::<_, i64>(0))?,
+                1
+            );
+        }
         let store = LocalStore::new(namespace_dir(backup.dest()?)?);
         let original = store.highest(Numbered::Heads).await?;
         assert!(original.is_some());
 
-        backup.raw()?.execute_batch(sql)?;
+        assert_eq!(backup.raw()?.execute(sql, [])?, 1, "{sql}");
         assert!(
             matches!(
                 backup.verify(Depth::Size).await,
@@ -361,58 +425,171 @@ async fn invalid_catalogs_fail_verify_and_publication_at_every_destination() -> 
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pack_check_runs_without_the_lock_and_notices_a_concurrent_loss() -> Result<()> {
-    let backup = Backup::new()?;
-    backup.run().await?;
-    let (hash, _) = backup.pack().await?;
-    let catalog = backup.catalog()?;
-    let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
-    let dest = stores.first().context("no destination")?.id;
-
-    let mut request = backup.request()?;
-    let (paused, reached) = tokio::sync::oneshot::channel();
-    let paused = std::sync::Mutex::new(Some(paused));
-    let (resume, wait) = std::sync::mpsc::channel::<()>();
-    let wait = std::sync::Mutex::new(wait);
-    request.progress = Some(Arc::new(move |progress| {
-        if matches!(progress, RunProgress::StorePhaseStarted(_))
-            && let Ok(mut paused) = paused.lock()
-            && let Some(paused) = paused.take()
-        {
-            let _ = paused.send(());
-            if let Ok(wait) = wait.lock() {
-                let _ = wait.recv_timeout(Duration::from_secs(10));
-            }
+#[tokio::test]
+async fn an_empty_file_and_an_empty_source_pass_and_seal() -> Result<()> {
+    for has_file in [true, false] {
+        let backup = Backup::new()?;
+        let file = backup.source.join("a");
+        if has_file {
+            fs::write(&file, [])?;
+        } else {
+            fs::remove_file(&file)?;
         }
-    }));
-    let running = tokio::spawn(run(request));
-    reached.await?;
+        let run = backup.run().await?;
+        assert_eq!(run.stored_packs, 0);
+        let seals = backup.catalog()?.version_seals(run.version)?;
+        assert_eq!(seals.len(), 2);
+        assert!(seals.iter().all(|seal| seal.sealed));
+
+        let report = backup.verify(Depth::Bytes).await?;
+        assert_eq!(counts(&report)?, (0, 0, 0, 0));
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+        assert!(report.troubles.is_empty());
+        if has_file {
+            let selection = select(
+                backup.root(),
+                "t",
+                Some(file.as_os_str()),
+                Some(run.version),
+            )?
+            .context("no empty file to restore")?;
+            let output = TempRoot::new()?;
+            let report = restore(
+                selection,
+                &backup.mnemonic,
+                &RestoreOptions {
+                    into: output.path().to_path_buf(),
+                    overwrite: false,
+                    wider_modes: false,
+                },
+            )
+            .await?;
+            assert!(report.is_complete());
+            assert_eq!(
+                fs::metadata(output.path().join(file.strip_prefix("/")?))?.len(),
+                0
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_entry_histories_fail_in_both_layouts() -> Result<()> {
+    for layout in [Layout::Blobs, Layout::Packs] {
+        let backup = Backup::with_layout(layout)?;
+        let first = backup.run().await?;
+        fs::write(backup.source.join("a"), b"new bytes")?;
+        let second = backup.run().await?;
+        assert_eq!(backup.catalog()?.check()?, layout);
+        assert_eq!(
+            backup.raw()?.execute(
+                "UPDATE Entries SET last_version = ?1
+                 WHERE kind = 'file' AND first_version = ?2",
+                params![second.version, first.version],
+            )?,
+            1
+        );
+        assert!(matches!(
+            backup.verify(Depth::Size).await,
+            Err(err) if format!("{err:#}").contains("overlapping version intervals")
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_check_runs_after_the_first_copy_is_recorded_without_the_lock() -> Result<()> {
+    let backup = Backup::new()?;
+    let first = backup.run().await?;
+    fs::write(backup.source.join("a"), b"new bytes")?;
+    let catalog = backup.catalog()?;
+    let destinations = catalog.destinations()?;
+    let [copied, waiting] = destinations.as_slice() else {
+        anyhow::bail!("expected two destinations");
+    };
+    let waiting = waiting.id;
+    let (paused, reached) = tokio::sync::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let pause = std::sync::Mutex::new(Some((paused, wait)));
+    let hooks = Hooks {
+        before_write: Some(Arc::new(move |dest, hash| {
+            if dest == waiting
+                && let Some((paused, wait)) = pause
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("pause poisoned"))?
+                    .take()
+            {
+                paused
+                    .send(hash)
+                    .map_err(|_| anyhow::anyhow!("check stopped"))?;
+                wait.recv_timeout(Duration::from_secs(10))?;
+            }
+            Ok(())
+        })),
+        ..Hooks::default()
+    };
+    let running = tokio::spawn(HOOKS.scope(hooks, run(backup.request()?)));
+    let hash = reached.await?;
     let checked = async {
         assert!(CatalogLock::try_acquire(backup.root(), "t").is_err());
-        assert_eq!(counts(&backup.verify(Depth::Size).await?)?, (2, 0, 0, 0));
-
-        let began = Began::of(&catalog, &catalog.destinations()?)?;
-        catalog.record_pack_lost(hash, dest)?;
-        let mut report = VerifyReport::of(2, 0);
-        published_last(
-            &catalog,
-            (&stores, stores.iter()),
-            Depth::Size,
-            &began,
-            &mut report,
-        )
-        .await?;
+        assert_eq!(catalog.latest_version()?, Some(first.version));
         assert!(
-            report
-                .troubles
+            catalog
+                .packs_page(copied.id, i64::MIN, 3)?
                 .iter()
-                .any(|why| why.contains("was recorded lost while the check went on"))
+                .any(|pack| pack.hash == hash)
         );
+        assert!(
+            !catalog
+                .packs_page(waiting, i64::MIN, 3)?
+                .iter()
+                .any(|pack| pack.hash == hash)
+        );
+
+        let report = backup.verify(Depth::Size).await?;
+        assert_eq!(counts(&report)?, (3, 0, 0, 0));
+        assert!(report.troubles.is_empty());
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+        assert_eq!(catalog.losses()?, 0);
         anyhow::Ok(())
     }
     .await;
-    drop(resume);
-    running.await??;
+    resume.send(())?;
+    assert_eq!(running.await??.stored_packs, 1);
     checked
+}
+
+#[tokio::test]
+async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.run().await?;
+    let catalog = backup.catalog()?;
+    let configured = catalog.destinations()?;
+    let (stores, _) = usable_stores(&catalog, &configured, None)?;
+    let began = Began::of(&catalog, &configured)?;
+    let remaining = backup.dests.last().context("no destination")?;
+    set_destinations(backup.root(), "t", &[remaining])?;
+
+    let mut report = VerifyReport::of(stores.len(), 0);
+    check(&catalog, Depth::Size, &stores, &mut report).await?;
+    assert_eq!(report.destinations, 1);
+    assert_eq!(counts(&report)?, (1, 0, 0, 0));
+    published_last(
+        &catalog,
+        (&stores, stores.iter()),
+        Depth::Size,
+        &began,
+        &mut report,
+    )
+    .await?;
+    assert_eq!(report.troubles.len(), 1);
+    assert!(
+        report
+            .troubles
+            .iter()
+            .any(|why| why.contains("the destinations were changed"))
+    );
+    assert_eq!(catalog.losses()?, 0);
+    Ok(())
 }

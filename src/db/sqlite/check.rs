@@ -23,10 +23,56 @@ pub(super) fn catalog(conn: &Connection) -> Result<Layout> {
 }
 
 fn check(conn: &Connection) -> Result<Layout> {
-    if layout_in(conn)? == Layout::Blobs {
-        return Ok(Layout::Blobs);
+    let layout = layout_in(conn)?;
+    check_history(conn)?;
+    if layout == Layout::Packs {
+        check_packs(conn)?;
     }
+    Ok(layout)
+}
 
+fn check_history(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT path_id, name, first_version, last_version
+         FROM Entries INDEXED BY idx_entries_path_history
+         WHERE (path_id, name, first_version) >= (?1, ?2, ?3)
+         ORDER BY path_id, name, first_version
+         LIMIT ?4 OFFSET ?5",
+    )?;
+    let (mut path, mut name, mut first, mut last) = (i64::MIN, Vec::new(), i64::MIN, None);
+    let mut has_previous = false;
+    loop {
+        // Start at the previous page's last row and skip it. Its interval
+        // still matters if this page begins with another row for that name.
+        let mut rows = stmt.query(params![path, name, first, PAGE, i64::from(has_previous)])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let next_path: i64 = row.get(0)?;
+            let next_name: Vec<u8> = row.get(1)?;
+            let next_first: i64 = row.get(2)?;
+            ensure!(
+                !has_previous
+                    || path != next_path
+                    || name != next_name
+                    || last.is_some_and(|end| end < next_first),
+                "Entries for path ID {path} have overlapping version intervals starting at {first} and {next_first}"
+            );
+            (path, name, first, last) = (
+                next_path,
+                next_name,
+                next_first,
+                row.get::<_, Option<i64>>(3)?,
+            );
+            has_previous = true;
+            count += 1;
+        }
+        if count < PAGE {
+            return Ok(());
+        }
+    }
+}
+
+fn check_packs(conn: &Connection) -> Result<()> {
     pages(conn, "Files", "file_id", |first, last| {
         let mut stmt = conn.prepare_cached(
             "SELECT f.file_id, f.size, f.chunks, cc.seq, cc.offset, c.size
@@ -52,13 +98,15 @@ fn check(conn: &Connection) -> Result<Layout> {
 
     let recipient = public_key_in(conn)?;
     pages(conn, "Keys", "key_id", |first, last| {
-        // The backup public key opens packs today. Every registered recipient
-        // also needs a wrap for each live key.
-        let missing: Option<i64> = conn
+        // Encodings keep their key live. Restore can only use keys that have
+        // not been retired, and every live key needs all its wraps.
+        let invalid: Option<(i64, bool)> = conn
             .prepare_cached(
-                "SELECT k.key_id FROM Keys AS k
-                 WHERE k.key_id BETWEEN ?1 AND ?2 AND k.retired = 0
-                   AND (
+                "SELECT k.key_id, k.retired FROM Keys AS k
+                 WHERE k.key_id BETWEEN ?1 AND ?2
+                   AND CASE WHEN k.retired = 1 THEN EXISTS (
+                       SELECT 1 FROM Encodings AS e WHERE e.key_id = k.key_id
+                   ) ELSE (
                        NOT EXISTS (
                            SELECT 1 FROM Recipients AS r
                            JOIN KeyWraps AS w USING (recipient_id)
@@ -71,20 +119,21 @@ fn check(conn: &Connection) -> Result<Layout> {
                                WHERE w.key_id = k.key_id AND w.recipient_id = r.recipient_id
                            )
                        )
-                   )
+                   ) END
                  ORDER BY k.key_id LIMIT 1",
             )?
             .query_row(
                 params![first, last, recipient.as_bytes().as_slice()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(id) = missing {
+        if let Some((id, retired)) = invalid {
+            ensure!(!retired, "Retired key {id} still has encodings");
             anyhow::bail!("Live key {id} has no wrap for a recipient");
         }
         Ok(())
     })?;
-    Ok(Layout::Packs)
+    Ok(())
 }
 
 /// Bound each page by parent id and stream its children in index order. A

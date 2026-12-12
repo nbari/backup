@@ -757,7 +757,7 @@ async fn seal_job<T: Send + 'static>(
 mod tests;
 
 #[cfg(test)]
-pub(super) mod testing {
+pub(in crate::engine) mod testing {
     use super::{Arc, PackHash, Result};
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
@@ -765,7 +765,7 @@ pub(super) mod testing {
     type BeforeWrite = Arc<dyn Fn(i64, PackHash) -> Result<()> + Send + Sync>;
 
     #[derive(Clone, Default)]
-    pub(in crate::engine::run) struct Hooks {
+    pub(in crate::engine) struct Hooks {
         pub before_write: Option<BeforeWrite>,
         pub before_seal_lookup: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub source_lookups: Option<Arc<AtomicUsize>>,
@@ -774,6 +774,6 @@ pub(super) mod testing {
     }
 
     tokio::task_local! {
-        pub(in crate::engine::run) static HOOKS: Hooks;
+        pub(in crate::engine) static HOOKS: Hooks;
     }
 }

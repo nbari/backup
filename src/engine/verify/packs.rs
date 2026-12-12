@@ -1,6 +1,8 @@
 //! Check the recorded pack copies and count chunks with no copy on record.
 
-use super::{CONTENTS_PAGE, Depth, Dest, PackCopiesChecked, VerifyReport, scan_worker_count};
+use super::{
+    CONTENTS_PAGE, Depth, Dest, PackCopiesChecked, Sample, VerifyReport, scan_worker_count,
+};
 use crate::{
     db::sqlite::{PackToCheck, SqliteCatalog},
     storage::{BlobCopy, BlobStore, ObjectKey, check_pack},
@@ -14,39 +16,66 @@ pub(super) async fn check(
     stores: &[Dest],
     report: &mut VerifyReport,
 ) -> Result<()> {
-    let mut copies = PackCopiesChecked::default();
+    let mut outcomes = Vec::with_capacity(stores.len());
     for dest in stores {
-        // Even a destination with no counted copies needs to be reachable
-        // before it can be reported as lacking all its owed chunks.
-        match dest.store.head(&ObjectKey::Marker).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                report
-                    .troubles
-                    .push(format!("{}: the destination marker is missing", dest.name));
-                continue;
-            }
-            Err(err) => {
-                report
-                    .troubles
-                    .push(format!("cannot look at {}: {err:#}", dest.name));
-                continue;
-            }
+        outcomes.push(check_destination(catalog, depth, dest).await?);
+    }
+
+    // An edit can delete a destination and its copies while the check runs.
+    // Leave it out of the counts. The final check still reports the edit.
+    let configured = catalog.destinations()?;
+    let mut copies = PackCopiesChecked::default();
+    for (dest, outcome) in stores.iter().zip(outcomes) {
+        if !configured
+            .iter()
+            .any(|current| current.id == dest.id && current.ident == dest.ident)
+        {
+            report.destinations -= 1;
+            continue;
         }
-        if check_copies(catalog, depth, dest, report, &mut copies).await? {
-            report.missing += missing_chunks(catalog, dest.id)?;
-        }
+        copies.checked += outcome.copies.checked;
+        copies.missing += outcome.copies.missing;
+        report.missing += outcome.missing_chunks;
+        report.damaged += outcome.damaged;
+        report.troubles.merge(outcome.troubles);
     }
     report.pack_copies = Some(copies);
     Ok(())
+}
+
+#[derive(Default)]
+struct Outcome {
+    copies: PackCopiesChecked,
+    damaged: usize,
+    missing_chunks: usize,
+    troubles: Sample,
+}
+
+async fn check_destination(catalog: &SqliteCatalog, depth: Depth, dest: &Dest) -> Result<Outcome> {
+    let mut outcome = Outcome::default();
+    // Even a destination with no counted copies must be reachable before
+    // it can be reported as lacking all its owed chunks.
+    match dest.store.head(&ObjectKey::Marker).await {
+        Ok(Some(_)) => {
+            if check_copies(catalog, depth, dest, &mut outcome).await? {
+                outcome.missing_chunks = missing_chunks(catalog, dest.id)?;
+            }
+        }
+        Ok(None) => outcome
+            .troubles
+            .push(format!("{}: the destination marker is missing", dest.name)),
+        Err(err) => outcome
+            .troubles
+            .push(format!("cannot look at {}: {err:#}", dest.name)),
+    }
+    Ok(outcome)
 }
 
 async fn check_copies(
     catalog: &SqliteCatalog,
     depth: Depth,
     dest: &Dest,
-    report: &mut VerifyReport,
-    copies: &mut PackCopiesChecked,
+    outcome: &mut Outcome,
 ) -> Result<bool> {
     let mut readable = true;
     let mut first = i64::MIN;
@@ -62,16 +91,16 @@ async fn check_copies(
             match found? {
                 BlobCopy::Unread(err) => {
                     readable = false;
-                    report.troubles.push(format!(
+                    outcome.troubles.push(format!(
                         "cannot check pack {hash} at {}: {err:#}",
                         dest.name
                     ));
                 }
                 copy => {
-                    copies.checked += 1;
-                    copies.missing +=
+                    outcome.copies.checked += 1;
+                    outcome.copies.missing +=
                         usize::from(matches!(copy, BlobCopy::Gone | BlobCopy::Damaged));
-                    report.damaged += usize::from(matches!(copy, BlobCopy::Damaged));
+                    outcome.damaged += usize::from(matches!(copy, BlobCopy::Damaged));
                 }
             }
         }
