@@ -27,8 +27,8 @@ fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
     let scanned = vec![1; CHUNK_LEN + 1];
     fs::write(&path, &scanned)?;
     let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
-    let mut worker = pool.worker();
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let mut worker = pool.checkout().context("No pack worker available")?;
     let mut rewrite = Some(fs::OpenOptions::new().write(true).open(&path)?);
     let mut changed = Ok(());
     let outcome = sealing.seal_chunks(
@@ -48,7 +48,9 @@ fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
     changed?;
     assert!(matches!(outcome, Chunked::Changed));
     worker.finish()?;
-    assert_eq!(packs.try_recv()?.proposal.entries.len(), 2);
+    let pack = packs.try_recv()?;
+    assert_eq!(pack.proposal.entries.len(), 2);
+    pack.claims.release();
     Ok(())
 }
 
@@ -64,8 +66,8 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
     let db_path = dir.path().join("catalog.db");
     let catalog = SqliteCatalog::initialize_with_layout(&db_path, Layout::Packs)?;
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
-    let mut worker = pool.worker();
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let mut worker = pool.checkout().context("No pack worker available")?;
     let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
     else {
         anyhow::bail!("The scanned content did not seal");
@@ -136,6 +138,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
         restored.extend_from_slice(&chunk.plaintext);
     }
     assert_eq!(restored, bytes);
+    pack.claims.release();
     Ok(())
 }
 
@@ -149,8 +152,8 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     bytes.push(42);
     fs::write(&path, &bytes)?;
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
-    let (pool, _packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
-    let mut worker = pool.worker();
+    let (pool, _packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let mut worker = pool.checkout().context("No pack worker available")?;
     let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| false, &mut worker)?
     else {
         anyhow::bail!("The scanned content has no manifest");
@@ -167,13 +170,59 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let mut hashes = Vec::new();
+
+    for (name, bytes) in [("first", b"one"), ("second", b"two")] {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes)?;
+        let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
+        hashes.push(ChunkHash::of(bytes, &sealing.naming_key));
+        let sealing = sealing.clone();
+        let shared = Arc::clone(&pool);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut worker = shared.checkout().context("No pack worker available")?;
+            assert!(shared.checkout().is_none());
+            let Chunked::Manifest(manifest) =
+                sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+            else {
+                anyhow::bail!("The scanned content did not seal");
+            };
+            assert_eq!(manifest.size(), 3);
+            worker.check_in();
+            Ok(())
+        })
+        .await??;
+        assert!(packs.try_recv().is_err());
+    }
+
+    let worker = pool.checkout().context("No pack worker to finish")?;
+    tokio::task::spawn_blocking(move || worker.finish()).await??;
+    let pack = packs.try_recv()?;
+    let entries: Vec<_> = pack
+        .proposal
+        .entries
+        .iter()
+        .map(|entry| (entry.seq, entry.chunk))
+        .collect();
+    assert_eq!(entries, (0..).zip(hashes).collect::<Vec<_>>());
+    pack.claims.release();
+    assert!(!pool.lost());
+    assert!(packs.try_recv().is_err());
+    Ok(())
+}
+
 #[test]
 fn a_manifest_can_skip_every_encoding() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
-    let mut worker = pool.worker();
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let mut worker = pool.checkout().context("No pack worker available")?;
     for bytes in [vec![], vec![1; CHUNK_LEN + 7]] {
         fs::write(&path, &bytes)?;
         let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
@@ -224,8 +273,8 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     let path = dir.path().join("source");
     let catalog =
         SqliteCatalog::initialize_with_layout(&dir.path().join("catalog"), Layout::Packs)?;
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
-    let mut worker = pool.worker();
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let mut worker = pool.checkout().context("No pack worker available")?;
     let mut versions = Vec::new();
 
     for (bytes, expected) in [
@@ -271,6 +320,8 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
         );
     }
     worker.finish()?;
-    assert_eq!(packs.try_recv()?.proposal.entries.len(), 2);
+    let pack = packs.try_recv()?;
+    assert_eq!(pack.proposal.entries.len(), 2);
+    pack.claims.release();
     Ok(())
 }

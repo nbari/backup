@@ -19,6 +19,7 @@ pub(crate) mod pool;
 
 const SALT_LEN: usize = 16;
 const PACK_TARGET: usize = 32 << 20;
+const PACK_MAX_ENCODINGS: usize = 65_536;
 const PACK_MAX: usize = PACK_TARGET + framed_len(MAX_CHUNK_LEN);
 const CHECK_BUFFER: usize = 64 << 10;
 
@@ -49,15 +50,14 @@ impl PackBuilder {
         })
     }
 
-    /// Add a chunk once. Returns true when its encoding took the pack past
-    /// the target and the caller must finish it.
+    /// Add a chunk once. Returns true when the caller must finish the pack.
     #[cfg(test)]
     pub(crate) fn push(&mut self, chunk: &[u8], naming_key: &[u8; 32]) -> Result<bool> {
         self.push_hashed(chunk, ChunkHash::of(chunk, naming_key))
     }
 
     fn push_hashed(&mut self, chunk: &[u8], hash: ChunkHash) -> Result<bool> {
-        ensure!(self.len <= PACK_TARGET as u64, "The pack is full");
+        ensure!(!self.full(), "The pack is full");
         if self.chunks.contains(&hash) {
             return Ok(false);
         }
@@ -74,7 +74,11 @@ impl PackBuilder {
         });
         self.chunks.insert(hash);
         self.len += sealed.digest.len;
-        Ok(self.len > PACK_TARGET as u64)
+        Ok(self.full())
+    }
+
+    fn full(&self) -> bool {
+        self.len > PACK_TARGET as u64 || self.entries.len() >= PACK_MAX_ENCODINGS
     }
 
     /// Verify all extents against the bytes that will be sent. Only the

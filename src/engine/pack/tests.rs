@@ -131,3 +131,19 @@ fn a_pack_cuts_at_the_first_encoding_past_the_target() -> Result<()> {
     assert!(pack.digest().len <= PACK_MAX as u64);
     Ok(())
 }
+
+#[test]
+fn a_pack_cuts_at_the_encoding_count_limit_below_the_size_target() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path());
+    let recipient = PublicKey::from(&x25519_dalek::StaticSecret::from([42; 32]));
+    let mut builder = PackBuilder::new(&scratch)?;
+    for seq in 0..65_536_u32 {
+        assert_eq!(builder.push(&seq.to_le_bytes(), &[7; 32])?, seq == 65_535);
+    }
+    assert!(builder.push(b"another chunk", &[7; 32]).is_err());
+    let (pack, proposal) = builder.finish(&recipient)?;
+    assert_eq!(proposal.entries.len(), 65_536);
+    assert!(pack.digest().len < PACK_TARGET as u64);
+    Ok(())
+}

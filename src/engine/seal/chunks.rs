@@ -30,12 +30,16 @@ pub(crate) enum Chunked {
 impl Sealing {
     /// A changed or unreadable file supplies no manifest. Chunks already
     /// offered to the worker remain valid encodings of the bytes it read.
+    /// `needed(hash)` means some destination of the run has no recorded copy
+    /// of the chunk. An in-flight claim skips that check until the pack's write
+    /// is on record or has failed at every destination it goes to.
+    /// Call from `spawn_blocking` or a dedicated thread only.
     pub(crate) fn seal_chunks(
         &self,
         path: &Path,
         id: &ContentId,
         mut needed: impl FnMut(ChunkHash) -> bool,
-        pool: &mut PackWorker<'_>,
+        worker: &mut PackWorker,
     ) -> Result<Chunked> {
         let mut file = match open_plain(path) {
             Ok(Some(file)) => file,
@@ -64,7 +68,7 @@ impl Sealing {
             size = size
                 .checked_add(len)
                 .context("Source content is too large")?;
-            pool.seal(hash, &buffer, &mut needed)?;
+            worker.seal(hash, &buffer, &self.naming_key, &mut needed)?;
         }
         if ContentId::from_bytes(*hasher.finalize().as_bytes()) != *id {
             return Ok(Chunked::Changed);
