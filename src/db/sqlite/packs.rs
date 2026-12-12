@@ -4,11 +4,11 @@ use super::{IntentFound, Refused, SqliteCatalog, digest_of, holds_records, note_
 use crate::{
     storage::PackHash,
     utils::{
-        chunk::{ChunkHash, KeyId, PackKeyWrap},
+        chunk::{ChunkHash, KeyId, MAX_CHUNK_LEN, MIN_ENCODING_LEN, PackKeyWrap, framed_len},
         hash::BlobDigest,
     },
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +25,7 @@ CREATE TABLE Keys (                -- one per pack key
     key_id INTEGER PRIMARY KEY,
     ident  BLOB NOT NULL UNIQUE CHECK (length(ident) = 16),  -- in the wrap's AAD
     kind   TEXT NOT NULL CHECK (kind IN ('pack', 'catalog')),
+    retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
@@ -123,8 +124,9 @@ impl SqliteCatalog {
     /// Record a pack map, its keys and its initial write attempts together.
     ///
     /// # Errors
-    /// Returns an error for an invalid map, an unwritable destination, or a
-    /// catalog write failure. The whole proposal is rolled back on error.
+    /// Returns an error for an invalid map, an unavailable key or recipient,
+    /// an unwritable destination, or a catalog write failure. The whole
+    /// proposal is rolled back on error.
     pub fn propose_pack(
         &self,
         proposal: &PackProposal<'_>,
@@ -134,8 +136,9 @@ impl SqliteCatalog {
         let wraps = validate_map(proposal)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let recipient =
-            tx.query_row("SELECT recipient_id FROM Recipients", [], |row| row.get(0))?;
+        let recipient = tx
+            .query_one("SELECT recipient_id FROM Recipients", [], |row| row.get(0))
+            .context("A pack proposal requires exactly one recipient")?;
         let pack_id = tx.query_row(
             "INSERT INTO Packs (hash, len) VALUES (?1, ?2) RETURNING pack_id",
             params![
@@ -306,8 +309,16 @@ fn validate_map<'a>(proposal: &PackProposal<'a>) -> Result<HashMap<KeyId, &'a Pa
     let mut offset = 16_u64;
     let mut used_keys = HashSet::new();
     for entry in proposal.entries {
+        let size = usize::try_from(entry.size)?;
         ensure!(
-            entry.offset == offset && entry.digest.len > 0,
+            (1..=MAX_CHUNK_LEN).contains(&size),
+            "Invalid chunk size at offset {} in pack {}",
+            entry.offset,
+            proposal.hash
+        );
+        let len = usize::try_from(entry.digest.len)?;
+        ensure!(
+            entry.offset == offset && (MIN_ENCODING_LEN..=framed_len(size)).contains(&len),
             "Invalid encoding extent at offset {} in pack {}",
             entry.offset,
             proposal.hash
@@ -343,9 +354,10 @@ fn record_key(
         "INSERT INTO Keys (ident, kind) VALUES (?1, 'pack') ON CONFLICT (ident) DO NOTHING",
     )?
     .execute([key.as_slice()])?;
-    let id = conn
-        .prepare_cached("SELECT key_id FROM Keys WHERE ident = ?1 AND kind = 'pack'")?
-        .query_row([key.as_slice()], |row| row.get(0))?;
+    let (id, retired): (i64, bool) = conn
+        .prepare_cached("SELECT key_id, retired FROM Keys WHERE ident = ?1 AND kind = 'pack'")?
+        .query_row([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    ensure!(!retired, "Pack key is retired");
     if let Some(wrap) = wrap {
         conn.prepare_cached(
             "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
@@ -482,16 +494,17 @@ fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
         }
     }
     for key_id in keys {
-        tx.prepare_cached(
-            "DELETE FROM KeyWraps WHERE key_id = ?1
-             AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1)",
-        )?
-        .execute([key_id])?;
-        tx.prepare_cached(
-            "DELETE FROM Keys WHERE key_id = ?1
-             AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1)",
-        )?
-        .execute([key_id])?;
+        // Keep the identifier so the key's sequence can never start over.
+        let retired = tx
+            .prepare_cached(
+                "UPDATE Keys SET retired = 1 WHERE key_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1)",
+            )?
+            .execute([key_id])?;
+        if retired != 0 {
+            tx.prepare_cached("DELETE FROM KeyWraps WHERE key_id = ?1")?
+                .execute([key_id])?;
+        }
     }
     Ok(())
 }

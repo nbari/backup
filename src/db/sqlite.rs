@@ -57,7 +57,8 @@ pub use packs::{PackEntry, PackIntent, PackProposal};
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
 /// Format 23 had no fields left out of a cache row and no volume identity of
 /// a mount point. Format 24 had no pack maps or pack write records.
-pub(crate) const CATALOG_FORMAT: i64 = 25;
+/// Format 25 did not keep retired pack key identifiers.
+pub(crate) const CATALOG_FORMAT: i64 = 26;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any

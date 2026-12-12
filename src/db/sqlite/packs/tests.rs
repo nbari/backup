@@ -1,5 +1,8 @@
 use super::*;
-use crate::db::sqlite::tests::{catalog_with, generations, public_key};
+use crate::db::sqlite::{
+    Idents, Rebound, give_up_place,
+    tests::{catalog_with, generations, public_key},
+};
 
 struct Proposal {
     entries: Vec<PackEntry>,
@@ -17,7 +20,7 @@ impl Proposal {
                 seq: 0,
                 codec: 0,
                 offset: 16,
-                digest: BlobDigest::of(&[key; 6]),
+                digest: BlobDigest::of(&[key; framed_len(4)]),
             }],
             wraps: vec![PackKeyWrap {
                 key_id: [key; 16],
@@ -31,7 +34,12 @@ impl Proposal {
     fn map(&self) -> PackProposal<'_> {
         PackProposal {
             hash: self.hash,
-            len: 22,
+            len: 16
+                + self
+                    .entries
+                    .iter()
+                    .map(|entry| entry.digest.len)
+                    .sum::<u64>(),
             entries: &self.entries,
             wraps: &self.wraps,
         }
@@ -86,7 +94,7 @@ fn a_failed_intent_rolls_back_the_whole_proposal() -> Result<()> {
 }
 
 #[test]
-fn absence_after_a_stop_drops_the_pack_but_keeps_the_chunk() -> Result<()> {
+fn absence_after_a_stop_drops_the_pack_and_retires_its_key() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
     catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
     let path = catalog.db_path().to_owned();
@@ -94,7 +102,23 @@ fn absence_after_a_stop_drops_the_pack_but_keeps_the_chunk() -> Result<()> {
     let catalog = SqliteCatalog::open(&path)?;
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
     catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Absent)?;
-    assert_eq!(counts(&catalog)?, [0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
+    let path = catalog.db_path().to_owned();
+    drop(catalog);
+
+    let catalog = SqliteCatalog::open(&path)?;
+    let mut next = Proposal::new(2, 1);
+    let [entry] = next.entries.as_mut_slice() else {
+        return Err(anyhow!("expected one entry"));
+    };
+    entry.chunk = ChunkHash::from_bytes([2; 32]);
+    entry.digest = BlobDigest::of(&[2; framed_len(4)]);
+    let error = catalog
+        .propose_pack(&next.map(), &[a])
+        .err()
+        .ok_or_else(|| anyhow!("a retired key was reused"))?;
+    assert_eq!(error.to_string(), "Pack key is retired");
+    assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
     Ok(())
 }
 
@@ -191,7 +215,7 @@ fn an_intended_write_or_a_conflict_at_another_destination_keeps_the_pack() -> Re
         assert_eq!(kept.attempt, old.attempt);
         assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
         catalog.resolve_pack_intent(&kept, IntentFound::Absent)?;
-        assert_eq!(counts(&catalog)?, [0, 0, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
     }
     Ok(())
 }
@@ -246,7 +270,8 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
         };
         assert!(catalog.propose_pack(&map, &[a]).is_err());
     }
-    for len in [21, 23] {
+    let end = proposal.map().len;
+    for len in [end - 1, end + 1] {
         let map = PackProposal {
             len,
             ..proposal.map()
@@ -260,7 +285,7 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
     assert!(catalog.propose_pack(&map, &[a]).is_err());
     assert!(catalog.propose_pack(&proposal.map(), &[]).is_err());
     assert_eq!(counts(&catalog)?, [0; 8]);
-    for offset in [21, 23, 22] {
+    for offset in [end - 1, end + 1, end] {
         let entries = [
             *entry,
             PackEntry {
@@ -274,13 +299,102 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
             len: offset + entry.digest.len,
             ..proposal.map()
         };
-        if offset == 22 {
+        if offset == end {
             catalog.propose_pack(&map, &[a])?;
         } else {
             assert!(catalog.propose_pack(&map, &[a]).is_err());
         }
     }
     assert_eq!(counts(&catalog)?, [1, 2, 2, 1, 1, 1, 0, 1]);
+    Ok(())
+}
+
+#[test]
+fn a_proposal_checks_chunk_and_encoding_length_bounds() -> Result<()> {
+    let (_dir, catalog, a, _) = setup()?;
+    let min = u64::try_from(MIN_ENCODING_LEN)?;
+    let small_limit = u64::try_from(framed_len(4))?;
+    let max_size = u64::try_from(MAX_CHUNK_LEN)?;
+    let max_len = u64::try_from(framed_len(MAX_CHUNK_LEN))?;
+    for (pack, size, len, error) in [
+        (1, 0, min, Some("Invalid chunk size")),
+        (2, max_size + 1, min, Some("Invalid chunk size")),
+        (3, 1, min - 1, Some("Invalid encoding extent")),
+        (4, max_size, max_len + 1, Some("Invalid encoding extent")),
+        (5, 4, small_limit + 1, Some("Invalid encoding extent")),
+        (6, 1, min, None),
+        (7, max_size, max_len, None),
+    ] {
+        let mut proposal = Proposal::new(pack, pack);
+        let [entry] = proposal.entries.as_mut_slice() else {
+            return Err(anyhow!("expected one entry"));
+        };
+        entry.chunk = ChunkHash::from_bytes([pack; 32]);
+        entry.size = size;
+        entry.digest.len = len;
+        let result = catalog.propose_pack(&proposal.map(), &[a]);
+        if let Some(message) = error {
+            let error = result
+                .err()
+                .ok_or_else(|| anyhow!("an out-of-bounds map was accepted"))?;
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(counts(&catalog)?, [0; 8]);
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_proposal_requires_exactly_one_recipient() -> Result<()> {
+    let (_dir, catalog, a, _) = setup()?;
+    let proposal = Proposal::new(1, 1);
+    let conn = catalog.pool.get()?;
+    conn.execute("DELETE FROM Recipients", [])?;
+    for recipients in [0_u8, 2] {
+        for recipient in 1..=recipients {
+            conn.execute(
+                "INSERT INTO Recipients (public_key) VALUES (?1)",
+                [[recipient; 32].as_slice()],
+            )?;
+        }
+        let error = catalog
+            .propose_pack(&proposal.map(), &[a])
+            .err()
+            .ok_or_else(|| anyhow!("a proposal without exactly one recipient was accepted"))?;
+        assert_eq!(
+            error.to_string(),
+            "A pack proposal requires exactly one recipient"
+        );
+        assert_eq!(counts(&catalog)?, [0; 8]);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_intent_alone_prevents_replacing_an_unmoved_disk() -> Result<()> {
+    let (_dir, catalog, a, _) = setup()?;
+    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
+    let pending = intent(&catalog, a)?;
+    catalog.pool.get()?.execute(
+        "UPDATE Destinations SET target = '/mnt/S3:legacy' WHERE dest_id = ?1",
+        [a],
+    )?;
+    let before = catalog.destinations()?;
+    let error = catalog
+        .set_destinations(&["/mnt/b".into(), "/mnt/new".into()], &Idents::new())
+        .err()
+        .ok_or_else(|| anyhow!("a disk with a pending pack write was replaced"))?;
+    assert!(
+        error.to_string().contains("its records would be lost"),
+        "{error}"
+    );
+    assert_eq!(catalog.destinations()?, before);
+    assert_eq!(intent(&catalog, a)?, pending);
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
+    catalog.set_destinations(&["/mnt/b".into()], &Idents::new())?;
+    assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
     Ok(())
 }
 
@@ -298,8 +412,85 @@ fn giving_up_a_destination_preserves_packs_elsewhere_and_drops_orphans() -> Resu
         .ok_or_else(|| anyhow!("missing attempt to store a pack"))?
         .attempt;
     catalog.record_pack_copy(stored.hash, a, attempt)?;
-    catalog.set_destinations(&["/mnt/b".into()], &crate::db::sqlite::Idents::new())?;
-    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
+    catalog.set_destinations(&["/mnt/b".into()], &Idents::new())?;
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 3, 1, 1, 0, 1]);
+    Ok(())
+}
+
+#[test]
+fn giving_up_a_destination_reclaims_orphans_across_pages() -> Result<()> {
+    for during_recovery in [false, true] {
+        let (_dir, catalog, a, b) = setup()?;
+        for pack in 0..130 {
+            let mut proposal = Proposal::new(pack, 1);
+            let [entry] = proposal.entries.as_mut_slice() else {
+                return Err(anyhow!("expected one entry"));
+            };
+            entry.seq = u64::from(pack);
+            if pack != 0 {
+                proposal.wraps.clear();
+            }
+            let attempts = catalog.propose_pack(&proposal.map(), &[a])?;
+            let [attempt] = attempts.as_slice() else {
+                return Err(anyhow!("expected one attempt"));
+            };
+            if pack % 2 == 0 {
+                catalog.record_pack_copy(proposal.hash, a, attempt.attempt)?;
+            }
+            match pack {
+                0 => {
+                    catalog.intend_pack_write(proposal.hash, b)?;
+                    catalog.resolve_pack_intent(&intent(&catalog, b)?, IntentFound::Foreign)?;
+                }
+                129 => {
+                    let attempt = catalog.intend_pack_write(proposal.hash, b)?;
+                    catalog.record_pack_copy(proposal.hash, b, attempt)?;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(counts(&catalog)?, [130, 130, 130, 1, 1, 1, 66, 66]);
+        if during_recovery {
+            let mut conn = catalog.pool.get()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Put records at an unenrolled S3 row to exercise their cleanup
+            // when recovery removes that row. Normal writes refuse that row.
+            let target = "s3://host/bucket/prefix";
+            tx.execute(
+                "UPDATE Destinations SET kind = 's3', ident = NULL, target = ?2 WHERE dest_id = ?1",
+                params![a, target],
+            )?;
+            let mut rebound = Rebound::default();
+            give_up_place(&tx, target, b, &mut rebound)?;
+            assert_eq!(rebound.removed.len(), 1);
+            tx.commit()?;
+        } else {
+            catalog.set_destinations(&["/mnt/b".into()], &Idents::new())?;
+        }
+
+        let destinations = catalog.destinations()?;
+        assert_eq!(
+            destinations.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [b]
+        );
+        assert_eq!(counts(&catalog)?, [2, 2, 2, 1, 1, 1, 1, 1]);
+        let conflict = intent(&catalog, b)?;
+        assert_eq!(conflict.hash, Proposal::new(0, 1).hash);
+        assert!(conflict.conflict);
+        let (hash, dest_id): (Vec<u8>, i64) = catalog.pool.get()?.query_row(
+            "SELECT hash, dest_id FROM PackCopies JOIN Packs USING (pack_id)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(hash, Proposal::new(129, 1).hash.as_bytes().as_slice());
+        assert_eq!(dest_id, b);
+        let retired: bool =
+            catalog
+                .pool
+                .get()?
+                .query_row("SELECT retired FROM Keys", [], |row| row.get(0))?;
+        assert!(!retired);
+    }
     Ok(())
 }
 

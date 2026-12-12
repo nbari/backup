@@ -22,6 +22,7 @@ const WINDOW_LOG: u32 = 22;
 const PACK_KEY_LABEL: &[u8] = b"backup pack key v1";
 const CHUNK_KEY_LABEL: &[u8] = b"backup chunk key v1";
 const HEADER_LEN: usize = 2;
+pub(crate) const MIN_ENCODING_LEN: usize = HEADER_LEN + TAG_LEN + 1;
 
 /// The keyed digest of a chunk, distinct from a whole-file content id.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -134,7 +135,10 @@ impl PackKey {
             codec == CODEC_RAW || codec == CODEC_ZSTD,
             "unknown chunk codec"
         );
-        ensure!(body.len() > TAG_LEN, "chunk encoding is too short");
+        ensure!(
+            encoding.len() >= MIN_ENCODING_LEN,
+            "chunk encoding is too short"
+        );
         ensure!(
             encoding.len() <= framed_len(size),
             "chunk encoding is too long"
