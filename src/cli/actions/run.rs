@@ -95,6 +95,9 @@ impl RunProgressRenderer {
             RunProgress::FileFinished => {
                 spinner.inc(1);
             }
+            RunProgress::ContentGroupsExamined(groups) => {
+                spinner.inc(u64::try_from(groups).unwrap_or(u64::MAX));
+            }
             RunProgress::MetadataFilesWritten(written_files) => {
                 match u64::try_from(written_files) {
                     Ok(written_files) => {
@@ -105,14 +108,14 @@ impl RunProgressRenderer {
                     }
                 }
             }
-            RunProgress::StorePhaseStarted(total_blobs) => match u64::try_from(total_blobs) {
-                Ok(total_blobs) => {
-                    spinner.set_length(total_blobs);
+            RunProgress::StorePhaseStarted(total_contents) => match u64::try_from(total_contents) {
+                Ok(total_contents) => {
+                    spinner.set_length(total_contents);
                     spinner.set_position(0);
-                    if total_blobs == 0 {
+                    if total_contents == 0 {
                         spinner.set_message("No new data to store");
                     } else {
-                        spinner.set_message("Compressing & encrypting");
+                        spinner.set_message("Checking and storing data");
                     }
                 }
                 Err(err) => {

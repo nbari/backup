@@ -73,6 +73,7 @@ async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
             &targets,
             &failures,
             &Recorder::new(catalog.clone(), lock.clone()),
+            &[1, 2],
         )
         .await
         .is_err()

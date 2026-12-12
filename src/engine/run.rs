@@ -59,6 +59,8 @@ pub type ProgressCallback = Arc<dyn Fn(RunProgress) + Send + Sync>;
 pub enum RunProgress {
     FilesDiscovered(usize),
     FileFinished,
+    /// Scanned content groups that needed no storage work.
+    ContentGroupsExamined(usize),
     MetadataFilesWritten(usize),
     MetadataWriteStarted(usize),
     ProcessingFile {
@@ -66,7 +68,7 @@ pub enum RunProgress {
         path: PathBuf,
     },
     WorkerFinished(usize),
-    /// Start of the store phase, with an upper bound on the contents to store.
+    /// Start of the store phase, with the number of contents to process.
     StorePhaseStarted(usize),
 }
 
@@ -222,10 +224,11 @@ struct Supplied {
 /// What went wrong at the targets (by index).
 #[derive(Default)]
 struct Trouble {
-    /// The first write error of each target that failed. A target in here is
-    /// left alone for the rest of the run: what is wrong with it (a disk that
-    /// is full, a mount that is gone) is wrong for every blob.
+    /// The first admission or write error of each failed target.
     failed: HashMap<usize, String>,
+    /// The first confirmed pack loss at each target that has one. It takes
+    /// precedence in the report so the repair command is visible.
+    pack_reads: HashMap<usize, String>,
     /// For each target that works but did not get a blob, the first reason: no
     /// copy of the blob could be read. That is about the blob, so the target
     /// still gets the others.
@@ -235,8 +238,9 @@ struct Trouble {
 impl Trouble {
     /// Why a target did not get everything, if it did not.
     fn of(&self, index: usize) -> Option<&String> {
-        self.failed
+        self.pack_reads
             .get(&index)
+            .or_else(|| self.failed.get(&index))
             .or_else(|| self.incomplete.get(&index))
     }
 }
@@ -654,17 +658,19 @@ async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
     let (targets, unopened) =
         usable_targets(&destinations, &Namespace::of(&ctx.public_key), ctx.lock);
     let layout = recorder.call(SqliteCatalog::layout).await?;
-    let (targets, mut admitted, resumed) =
+    let (targets, admitted, resumed) =
         ready_targets(&ctx, &destinations, targets, &publisher, &failures).await?;
     let targets = Arc::new(targets);
 
     let upload = match layout {
         Layout::Blobs => store_blobs(&ctx, &targets, &failures, stop).await?,
-        Layout::Packs => {
-            let upload = packs::store(&mut ctx, &targets, &failures, &recorder).await?;
-            admitted = active_target_ids(&targets, &failures);
-            upload
-        }
+        Layout::Packs => packs::store(&mut ctx, &targets, &failures, &recorder, &admitted).await?,
+    };
+    // A failed pack read prevents new holding. Every admitted destination
+    // can still receive the catalog it needs to recover the packs it has.
+    let holding = match layout {
+        Layout::Blobs => admitted.clone(),
+        Layout::Packs => active_target_ids(&targets, &failures),
     };
     let stored_blobs = upload.stored_blobs;
     let stored_packs = upload.stored_packs;
@@ -689,7 +695,7 @@ async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
             mounts: ctx.mounts.to_vec(),
             let_go: ctx.let_go.to_vec(),
             read_again: upload.read_again,
-            admitted: admitted.clone(),
+            admitted: holding.clone(),
         },
     )
     .await?;
@@ -717,7 +723,7 @@ async fn store_and_record(mut ctx: UploadCtx<'_>) -> Result<Recorded> {
         stored_packs,
         destination_count: match layout {
             Layout::Blobs => targets.len(),
-            Layout::Packs => admitted.len(),
+            Layout::Packs => holding.len(),
         },
         upload_skipped,
         destinations: reports,
@@ -1127,7 +1133,7 @@ async fn admit_targets(
     }
 }
 
-/// Record the first write failure of a target, which takes it out of the run.
+/// Record the first failure that stops writing data at a target.
 fn fail(failures: &Failures, index: usize, reason: &str) {
     failures
         .lock()
@@ -1188,7 +1194,9 @@ fn active_target_ids(targets: &[Target], failures: &Failures) -> Vec<i64> {
     targets
         .iter()
         .enumerate()
-        .filter(|(index, _)| !failures.failed.contains_key(index))
+        .filter(|(index, _)| {
+            !failures.failed.contains_key(index) && !failures.pack_reads.contains_key(index)
+        })
         .map(|(_, target)| target.id)
         .collect()
 }

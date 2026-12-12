@@ -18,6 +18,7 @@ use crate::{
 };
 use anyhow::{Context, anyhow};
 use futures::StreamExt;
+use rusqlite::Connection;
 use std::{
     ops::Range,
     path::Path,
@@ -40,6 +41,7 @@ struct ContentPlan {
 struct PackRun {
     supplier: Supplier,
     catalog: SqliteCatalog,
+    admitted: Arc<[i64]>,
     /// Serializes pack copies and writes, so one pack cannot be copied while
     /// its proposal is being written to the same targets.
     writer: tokio::sync::Mutex<PackWrites>,
@@ -51,6 +53,9 @@ struct PackRun {
 struct PackWrites {
     copies: HashMap<i64, usize>,
     stored: usize,
+    // Keep failed reads for this run in a temporary database, since the
+    // number of failed packs can grow with the size of the backup.
+    rejected_reads: Option<Arc<Mutex<Connection>>>,
 }
 
 pub(super) async fn store(
@@ -58,6 +63,7 @@ pub(super) async fn store(
     targets: &Arc<Vec<Target>>,
     failures: &Failures,
     recorder: &Recorder,
+    admitted: &[i64],
 ) -> Result<UploadOutcome> {
     let run = Arc::new(PackRun {
         supplier: Supplier {
@@ -72,6 +78,7 @@ pub(super) async fn store(
             failures: failures.clone(),
         },
         catalog: ctx.catalog.clone(),
+        admitted: Arc::from(admitted),
         writer: tokio::sync::Mutex::default(),
         #[cfg(test)]
         hooks: testing::HOOKS.try_with(Clone::clone).unwrap_or_default(),
@@ -121,7 +128,8 @@ async fn plan_scanned(
     files: &Arc<Vec<ScannedFile>>,
     next: &mut usize,
     run: &PackRun,
-) -> Result<Vec<ContentPlan>> {
+) -> Result<(Vec<ContentPlan>, usize)> {
+    let mut examined = 0;
     while let Some(tail) = files.get(*next..).filter(|tail| !tail.is_empty()) {
         let mut hashes = Vec::with_capacity(CONTENT_BATCH);
         let mut ranges = HashMap::with_capacity(CONTENT_BATCH);
@@ -151,11 +159,12 @@ async fn plan_scanned(
                 })
             })
             .collect::<Vec<_>>();
+        examined += ranges.len();
         if !plans.is_empty() {
-            return Ok(plans);
+            return Ok((plans, examined));
         }
     }
-    Ok(Vec::new())
+    Ok((Vec::new(), examined))
 }
 
 impl PackRun {
@@ -193,13 +202,10 @@ impl PackRun {
         groups: usize,
     ) -> Result<(Vec<PathBuf>, bool)> {
         let mut next = 0;
-        let plans = plan_scanned(files, &mut next, self).await?;
+        let (plans, examined) = plan_scanned(files, &mut next, self).await?;
         if let Some(progress) = ctx.progress {
-            progress(RunProgress::StorePhaseStarted(if plans.is_empty() {
-                0
-            } else {
-                groups
-            }));
+            progress(RunProgress::StorePhaseStarted(groups));
+            progress(RunProgress::ContentGroupsExamined(examined));
         }
         if plans.is_empty() {
             return Ok((Vec::new(), false));
@@ -228,7 +234,11 @@ impl PackRun {
                     self.run_plans(ctx, &mut tasks, page, &pool, &sealers, workers)
                         .await?,
                 );
-                page = plan_scanned(files, &mut next, self).await?;
+                let examined;
+                (page, examined) = plan_scanned(files, &mut next, self).await?;
+                if let Some(progress) = ctx.progress {
+                    progress(RunProgress::ContentGroupsExamined(examined));
+                }
             }
             Ok::<_, anyhow::Error>(skipped)
         }
@@ -302,10 +312,11 @@ impl PackRun {
         let mut after = -1;
         loop {
             let active = self.active();
+            let admitted = self.admitted.clone();
             let page = self
                 .supplier
                 .recorder
-                .call(move |catalog| catalog.copyable_chunks(content, after, &active))
+                .call(move |catalog| catalog.copyable_chunks(content, after, &active, &admitted))
                 .await?;
             if page.is_empty() {
                 break;
@@ -330,6 +341,7 @@ impl PackRun {
         let mut after = 0;
         loop {
             let active = self.active();
+            let admitted = self.admitted.clone();
             #[cfg(test)]
             let lookups = self.hooks.source_lookups.clone();
             let next = recorder
@@ -339,7 +351,7 @@ impl PackRun {
                         if let Some(lookups) = lookups {
                             lookups.fetch_add(1, Ordering::Relaxed);
                         }
-                        catalog.next_pack_source(hash, after, &active)
+                        catalog.next_pack_source(hash, after, &admitted)
                     } else {
                         Ok(None)
                     }
@@ -353,10 +365,27 @@ impl PackRun {
 
     async fn copy_pack(&self, writes: &mut PackWrites, source: PackSource) -> Result<()> {
         let active = self.active();
+        let admitted = self.admitted.clone();
+        let rejected_reads = writes.rejected_reads.clone();
         let plan = self
             .supplier
             .recorder
-            .call(move |catalog| catalog.plan_pack_copy(source.id, &active))
+            .call(move |catalog| {
+                let mut plan = catalog.plan_pack_copy(source.id, &active, &admitted)?;
+                if let Some(rejected) = rejected_reads
+                    && !plan.lacking.is_empty()
+                {
+                    let rejected = rejected.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut query = rejected.prepare_cached(
+                        "SELECT holder FROM RejectedReads WHERE pack = ?1 ORDER BY holder",
+                    )?;
+                    let holders = query
+                        .query_map([source.id], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<i64>>>()?;
+                    plan.holders.retain(|id| holders.binary_search(id).is_err());
+                }
+                Ok(plan)
+            })
             .await?;
         if plan.lacking.is_empty() {
             return Ok(());
@@ -370,7 +399,11 @@ impl PackRun {
                 .find(|(_, target)| target.id == id)
                 .context("Missing pack holder")?;
             let hash = source.hash;
-            let reason = match read_pack(
+            #[cfg(test)]
+            if let Some(attempts) = &self.hooks.read_attempts {
+                attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            let (reason, lost) = match read_pack(
                 &holder.store,
                 source.hash,
                 source.len,
@@ -381,14 +414,56 @@ impl PackRun {
                 BlobCopy::Blob(pack) => {
                     return self.write_copies(writes, &pack, &plan.lacking).await;
                 }
-                BlobCopy::Gone => format!("pack {hash} is gone. Run verify --repair"),
-                BlobCopy::Damaged => format!("pack {hash} is damaged. Run verify --repair --deep"),
-                BlobCopy::Unread(err) => format!("read error for pack {hash}: {err:#}"),
+                BlobCopy::Gone => (format!("pack {hash} is gone. Run verify --repair"), true),
+                BlobCopy::Damaged => (
+                    format!("pack {hash} is damaged. Run verify --repair --deep"),
+                    true,
+                ),
+                BlobCopy::Unread(err) => (format!("read error for pack {hash}: {err:#}"), false),
             };
             // Only a repair reconciles the copies on record.
             tracing::warn!("{}: {reason}", holder.name);
-            fail(&self.supplier.failures, index, &reason);
+            if lost {
+                self.supplier
+                    .failures
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pack_reads
+                    .entry(index)
+                    .or_insert(reason);
+            } else {
+                fail(&self.supplier.failures, index, &reason);
+            }
+            self.reject_read(writes, source.id, id).await?;
         }
+        Ok(())
+    }
+
+    async fn reject_read(&self, writes: &mut PackWrites, pack: i64, holder: i64) -> Result<()> {
+        let rejected = writes.rejected_reads.clone();
+        writes.rejected_reads = Some(
+            self.supplier
+                .recorder
+                .call(move |_| {
+                    let rejected = if let Some(rejected) = rejected {
+                        rejected
+                    } else {
+                        let db = Connection::open("")?;
+                        db.execute_batch(
+                            "CREATE TABLE RejectedReads (
+                                pack INTEGER, holder INTEGER, PRIMARY KEY (pack, holder)
+                             ) WITHOUT ROWID",
+                        )?;
+                        Arc::new(Mutex::new(db))
+                    };
+                    rejected
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .execute("INSERT INTO RejectedReads VALUES (?1, ?2)", [pack, holder])?;
+                    Ok(rejected)
+                })
+                .await?,
+        );
         Ok(())
     }
 
@@ -463,7 +538,12 @@ impl PackRun {
         if active.is_empty() || !self.catalog.chunk_needed(hash, &active)? {
             return Ok(false);
         }
-        if new && self.catalog.next_pack_source(hash, 0, &active)?.is_some() {
+        if new
+            && self
+                .catalog
+                .next_pack_source(hash, 0, &self.admitted)?
+                .is_some()
+        {
             handle.block_on(self.copy_chunk(hash))?;
             return self.catalog.chunk_needed(hash, &self.active());
         }
@@ -731,6 +811,7 @@ pub(super) mod testing {
         pub before_write: Option<BeforeWrite>,
         pub before_seal_lookup: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub source_lookups: Option<Arc<AtomicUsize>>,
+        pub read_attempts: Option<Arc<AtomicUsize>>,
         pub queue_full: Option<Arc<Notify>>,
     }
 

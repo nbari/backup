@@ -164,6 +164,7 @@ impl SqliteCatalog {
         content: i64,
         after: i64,
         at: &[i64],
+        readers: &[i64],
     ) -> Result<Vec<(i64, Option<ChunkHash>)>> {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(concat!(
@@ -179,18 +180,27 @@ impl SqliteCatalog {
                 CROSS JOIN PackEntries AS pe USING (enc_id)
                 CROSS JOIN PackCopies AS pc USING (pack_id)
                 WHERE e.chunk_id = c.chunk_id AND pc.state IN ('uploaded', 'verified')
-                  AND pc.dest_id IN (SELECT value FROM json_each(?3))
+                  AND pc.dest_id IN (SELECT value FROM json_each(?5))
              ) THEN h.hash END
              FROM page AS c CROSS JOIN Chunks AS h USING (chunk_id)
              ORDER BY c.chunk_id"
         ))?;
-        let rows = query.query_map(params![content, after, destination_ids(at), PAGE], |row| {
-            Ok((
-                row.get(0)?,
-                row.get::<_, Option<[u8; 32]>>(1)?
-                    .map(ChunkHash::from_bytes),
-            ))
-        })?;
+        let rows = query.query_map(
+            params![
+                content,
+                after,
+                destination_ids(at),
+                PAGE,
+                destination_ids(readers)
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<[u8; 32]>>(1)?
+                        .map(ChunkHash::from_bytes),
+                ))
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -256,13 +266,18 @@ impl SqliteCatalog {
 
     /// Take the pack once for every active target missing any of its chunks.
     /// A known conflict at its name leaves those chunks to another pack.
-    pub(crate) fn plan_pack_copy(&self, pack: i64, at: &[i64]) -> Result<CopyPlan> {
+    pub(crate) fn plan_pack_copy(
+        &self,
+        pack: i64,
+        at: &[i64],
+        readers: &[i64],
+    ) -> Result<CopyPlan> {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(concat!(
             "SELECT d.value, EXISTS (
                  SELECT 1 FROM PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
                    AND pc.state IN ('uploaded', 'verified')
-             ), NOT EXISTS (
+             ), d.value IN (SELECT value FROM json_each(?2)) AND NOT EXISTS (
                  SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = d.value
              ) AND NOT EXISTS (
                  SELECT 1 FROM PackIntents WHERE pack_id = ?1 AND dest_id = d.value
@@ -271,9 +286,9 @@ impl SqliteCatalog {
                  SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
                  WHERE pe.pack_id = ?1 AND ",
             missing!("e.chunk_id", "d.value"),
-            ") FROM json_each(?2) AS d"
+            ") FROM json_each(?3) AS d"
         ))?;
-        let mut rows = query.query(params![pack, destination_ids(at)])?;
+        let mut rows = query.query(params![pack, destination_ids(at), destination_ids(readers)])?;
         let mut plan = CopyPlan {
             holders: Vec::new(),
             lacking: Vec::new(),
