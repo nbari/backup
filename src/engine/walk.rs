@@ -1269,13 +1269,13 @@ mod tests {
         let root = closed.join("root");
         fs::create_dir_all(root.join("dir").join(BACKUP_IGNORE_FILE))?;
         fs::create_dir_all(root.join("pipe"))?;
-        rustix::fs::mknodat(
-            CWD,
-            root.join("pipe").join(BACKUP_IGNORE_FILE),
-            FileType::Fifo,
-            Mode::from_raw_mode(0o600),
-            0,
-        )?;
+        // `mkfifo`, as `mknodat` is not there on every system.
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("pipe").join(BACKUP_IGNORE_FILE))
+                .status()?
+                .success()
+        );
         fs::write(root.join("dir/kept"), b"x")?;
         fs::write(root.join("pipe/kept"), b"x")?;
         fs::write(closed.join(BACKUP_IGNORE_FILE), "kept\n!root/dir/kept\n")?;
