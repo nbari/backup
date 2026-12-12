@@ -1,8 +1,8 @@
 //! Pack maps and the writes that keep them on record.
 
 use super::{
-    IntentFound, Refused, SqliteCatalog, contents::record_chunk, digest_of, holds_records,
-    note_copies_changed,
+    IntentFound, Refused, SqliteCatalog, contents::record_chunk, digest_of,
+    holding::lose_pack_holding, holds_records, note_copies_changed,
 };
 use crate::{
     storage::PackHash,
@@ -240,6 +240,33 @@ impl SqliteCatalog {
         ensure!(inserted == 1, "Cannot record the generation of pack {hash}");
         delete_intent(&tx, pack_id, dest_id)?;
         note_copies_changed(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Take a confirmed lost pack copy off record, with its holdings and seals.
+    /// A copy already off record has no effect.
+    ///
+    /// # Errors
+    /// Returns an error if the loss and its publication debt cannot be recorded.
+    pub fn record_pack_lost(&self, hash: PackHash, dest_id: i64) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pack_id = tx
+            .prepare_cached("SELECT pack_id FROM Packs WHERE hash = ?1")?
+            .query_row([hash.as_bytes().as_slice()], |row| row.get::<_, i64>(0))
+            .optional()?;
+        if let Some(pack_id) = pack_id
+            && tx.execute(
+                "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2",
+                params![pack_id, dest_id],
+            )? != 0
+        {
+            lose_pack_holding(&tx, pack_id, dest_id)?;
+            drop_orphan_pack(&tx, pack_id)?;
+            tx.execute("UPDATE Generations SET losses = losses + 1", [])?;
+            note_copies_changed(&tx)?;
+        }
         tx.commit()?;
         Ok(())
     }

@@ -141,15 +141,24 @@ fn recording_again_keeps_the_first_manifest() -> Result<()> {
     let other = [chunk(0, 0, 4, b"aaaa")];
     // A chunk may already be in the catalog from a pack map or another content.
     let chunk_id = record_chunk(&conn, chunk(0, 0, 2, b"aa").hash, 2)?;
-    for manifest in [first.as_slice(), &first, &other] {
-        catalog.record_content(&hash, 4, manifest.iter().copied().map(Ok))?;
-    }
+    assert_eq!(
+        catalog.record_content(&hash, 4, first.map(Ok))?,
+        Recorded::New
+    );
+    assert_eq!(
+        catalog.record_content(&hash, 4, other.map(Ok))?,
+        Recorded::AlreadyOnRecord
+    );
+    let unread = std::iter::once_with(|| Err(anyhow!("Already recorded streams stay unread")));
+    assert_eq!(
+        catalog.record_content(&hash, 4, unread)?,
+        Recorded::AlreadyOnRecord
+    );
     assert!(
         catalog
             .record_content(&hash, 3, [Ok(chunk(0, 0, 3, b"aaa"))])
             .is_err()
     );
-    assert!(catalog.record_content(&hash, 4, []).is_err());
     assert_eq!(counts(&conn)?, (1, 1, 2));
     let mut stmt = conn.prepare("SELECT seq, offset, chunk_id FROM ContentChunks ORDER BY seq")?;
     let rows = stmt
@@ -226,5 +235,47 @@ fn blob_versions_keep_keys_and_restore_their_entries() -> Result<()> {
     )?;
     assert_eq!(with_chunks, 0);
     assert_eq!(counts(&conn)?, (2, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn blob_operations_refuse_pack_contents() -> Result<()> {
+    use crate::db::sqlite::{
+        Refused, insert_file,
+        tests::{idents_of, sealed_key},
+    };
+
+    let (_dir, catalog) = catalog(Layout::Packs)?;
+    let targets = ["/a".to_string()];
+    catalog.save_destinations(&targets, &idents_of(&targets))?;
+    let destinations = catalog.destinations()?;
+    let [dest] = destinations.as_slice() else {
+        return Err(anyhow!("Expected one destination"));
+    };
+    let hash = id("chunked");
+    let sealed = sealed_key(&[1], &[2; 32]);
+    catalog.record_content(&hash, 0, [])?;
+    assert!(!catalog.is_stored(&hash)?);
+    assert!(catalog.wrapped_content_key(&hash)?.is_none());
+    assert!(catalog.blob_digest(&hash)?.is_none());
+    for error in [
+        catalog.propose(&hash, &sealed).err(),
+        catalog.intend_write(&hash, dest.id, sealed.digest).err(),
+    ] {
+        assert!(error.is_some_and(|error| {
+            error
+                .downcast_ref::<Refused>()
+                .is_some_and(|refused| refused.0.contains("is chunked"))
+        }));
+    }
+    let conn = catalog.pool.get()?;
+    assert!(insert_file(&conn, &id("blob"), sealed.wrapped, sealed.eph, None).is_err());
+    assert_eq!(counts(&conn)?, (1, 0, 0));
+    let writes: i64 = conn.query_row(
+        "SELECT (SELECT count(*) FROM Proposals) + (SELECT count(*) FROM WriteIntents)",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(writes, 0);
     Ok(())
 }
