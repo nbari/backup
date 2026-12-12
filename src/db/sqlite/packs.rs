@@ -1,6 +1,9 @@
 //! Pack maps and the writes that keep them on record.
 
-use super::{IntentFound, Refused, SqliteCatalog, digest_of, holds_records, note_copies_changed};
+use super::{
+    IntentFound, Refused, SqliteCatalog, contents::record_chunk, digest_of, holds_records,
+    note_copies_changed,
+};
 use crate::{
     storage::PackHash,
     utils::{
@@ -412,25 +415,9 @@ fn record_key(
 
 /// A repack can reuse an encoding only with the same chunk and sealed bytes.
 fn record_encoding(conn: &Connection, key_id: i64, entry: &PackEntry) -> Result<i64> {
-    let hash = entry.chunk.as_bytes().as_slice();
-    let size = i64::try_from(entry.size)?;
     let seq = i64::try_from(entry.seq)?;
     let len = i64::try_from(entry.digest.len)?;
-    let inserted: Option<i64> = conn
-        .prepare_cached(
-            "INSERT INTO Chunks (hash, size) VALUES (?1, ?2)
-         ON CONFLICT (hash) DO NOTHING RETURNING chunk_id",
-        )?
-        .query_row(params![hash, size], |row| row.get(0))
-        .optional()?;
-    let chunk_id = match inserted {
-        Some(id) => id,
-        None => conn
-            .prepare_cached("SELECT chunk_id FROM Chunks WHERE hash = ?1 AND size = ?2")?
-            .query_row(params![hash, size], |row| row.get(0))
-            .optional()?
-            .ok_or_else(|| anyhow!("Chunk size differs from the one on record"))?,
-    };
+    let chunk_id = record_chunk(conn, entry.chunk, entry.size)?;
     let values = params![
         key_id,
         seq,

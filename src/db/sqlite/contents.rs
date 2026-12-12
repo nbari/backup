@@ -1,0 +1,189 @@
+//! Content manifests and the chunks they reference.
+
+use super::SqliteCatalog;
+use crate::utils::{
+    chunk::{ChunkHash, MAX_CHUNK_LEN},
+    hash::ContentId,
+};
+use anyhow::{Context, Result, anyhow, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+#[cfg(test)]
+mod tests;
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE ContentChunks (
+    content_id INTEGER NOT NULL REFERENCES Files(file_id),
+    seq       INTEGER NOT NULL CHECK (seq >= 0),
+    chunk_id  INTEGER NOT NULL REFERENCES Chunks(chunk_id),
+    offset    INTEGER NOT NULL CHECK (offset >= 0),
+    PRIMARY KEY (content_id, seq)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_contentchunks_chunk ON ContentChunks(chunk_id);
+";
+
+/// How a catalog stores its contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Layout {
+    Blobs,
+    Packs,
+}
+
+impl Layout {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blobs => "blobs",
+            Self::Packs => "packs",
+        }
+    }
+}
+
+/// A chunk's place in a content, with its size in bytes before encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManifestChunk {
+    pub seq: u64,
+    pub offset: u64,
+    pub hash: ChunkHash,
+    pub size: u64,
+}
+
+impl SqliteCatalog {
+    /// Read the catalog's storage layout.
+    ///
+    /// # Errors
+    /// Returns an error if the layout is missing, unknown or unreadable.
+    pub fn layout(&self) -> Result<Layout> {
+        layout_in(&*self.pool.get()?)
+    }
+
+    /// Record a pack content from a stream of manifest entries in order.
+    /// A content already on record keeps its first manifest, even if a
+    /// later valid manifest cuts the same bytes differently.
+    ///
+    /// # Errors
+    /// Returns an error for a blob catalog, an invalid or unreadable manifest,
+    /// a size that conflicts with a record, or a catalog write failure.
+    /// No changes are committed on error.
+    pub fn record_content(
+        &self,
+        hash: &ContentId,
+        size: u64,
+        manifest: impl IntoIterator<Item = Result<ManifestChunk>>,
+    ) -> Result<()> {
+        let stored_size = i64::try_from(size)?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            layout_in(&tx)? == Layout::Packs,
+            "Content manifests require a pack catalog"
+        );
+        let recorded: Option<(Option<i64>, Option<i64>)> = tx
+            .prepare_cached("SELECT size, chunks FROM Files WHERE hash = ?1")?
+            .query_row([hash], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let new_id = if let Some((recorded_size, chunks)) = recorded {
+            ensure!(
+                recorded_size == Some(stored_size) && chunks.is_some(),
+                "Content {hash} differs from the content on record"
+            );
+            None
+        } else {
+            // Give the manifest its parent now and set the final count once
+            // the stream ends. The transaction keeps both private until then.
+            Some(tx.query_row(
+                "INSERT INTO Files (hash, size, chunks) VALUES (?1, ?2, ?3) RETURNING file_id",
+                params![hash, stored_size, stored_size != 0],
+                |row| row.get::<_, i64>(0),
+            )?)
+        };
+
+        let chunks = stream_manifest(&tx, new_id, size, manifest)?;
+        if let Some(content_id) = new_id {
+            tx.prepare_cached("UPDATE Files SET chunks = ?1 WHERE file_id = ?2")?
+                .execute(params![i64::try_from(chunks)?, content_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn layout_in(conn: &Connection) -> Result<Layout> {
+    conn.prepare_cached("SELECT value FROM Config WHERE name = 'layout'")?
+        .query_row([], |row| match row.get_ref(0)?.as_str()? {
+            "blobs" => Ok(Some(Layout::Blobs)),
+            "packs" => Ok(Some(Layout::Packs)),
+            _ => Ok(None),
+        })
+        .context("Cannot read the catalog layout")?
+        .ok_or_else(|| anyhow!("Unknown catalog layout"))
+}
+
+fn stream_manifest(
+    conn: &Connection,
+    new_id: Option<i64>,
+    size: u64,
+    manifest: impl IntoIterator<Item = Result<ManifestChunk>>,
+) -> Result<u64> {
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO ContentChunks (content_id, seq, chunk_id, offset) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut seq = 0;
+    let mut offset = 0_u64;
+    for entry in manifest {
+        let entry = entry?;
+        ensure!(
+            entry.seq == seq,
+            "Expected manifest sequence {seq}, got {}",
+            entry.seq
+        );
+        ensure!(
+            entry.offset == offset,
+            "Expected manifest offset {offset}, got {}",
+            entry.offset
+        );
+        let chunk_size = usize::try_from(entry.size)?;
+        ensure!(
+            (1..=MAX_CHUNK_LEN).contains(&chunk_size),
+            "Invalid size of manifest chunk {seq}"
+        );
+        let end = offset
+            .checked_add(entry.size)
+            .filter(|&end| end <= size)
+            .ok_or_else(|| anyhow!("Manifest exceeds the content size at chunk {seq}"))?;
+        if let Some(content_id) = new_id {
+            let chunk_id = record_chunk(conn, entry.hash, entry.size)?;
+            insert.execute(params![
+                content_id,
+                i64::try_from(seq)?,
+                chunk_id,
+                i64::try_from(offset)?
+            ])?;
+        }
+        offset = end;
+        seq += 1;
+    }
+    ensure!(
+        offset == size,
+        "Manifest covers {offset} bytes, expected {size}"
+    );
+    Ok(seq)
+}
+
+/// Reuse a chunk only when its size agrees with the one on record.
+pub(super) fn record_chunk(conn: &Connection, hash: ChunkHash, size: u64) -> Result<i64> {
+    let values = params![hash.as_bytes().as_slice(), i64::try_from(size)?];
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO Chunks (hash, size) VALUES (?1, ?2)
+             ON CONFLICT (hash) DO NOTHING RETURNING chunk_id",
+        )?
+        .query_row(values, |row| row.get(0))
+        .optional()?;
+    if let Some(id) = inserted {
+        return Ok(id);
+    }
+    conn.prepare_cached("SELECT chunk_id FROM Chunks WHERE hash = ?1 AND size = ?2")?
+        .query_row(values, |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| anyhow!("Chunk size differs from the one on record"))
+}

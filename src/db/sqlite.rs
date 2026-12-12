@@ -26,7 +26,9 @@ use std::{
 };
 use x25519_dalek::PublicKey;
 
+mod contents;
 mod packs;
+pub use contents::{Layout, ManifestChunk};
 pub use packs::{PackEntry, PackIntent, PackProposal};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
@@ -58,7 +60,8 @@ pub use packs::{PackEntry, PackIntent, PackProposal};
 /// Format 23 had no fields left out of a cache row and no volume identity of
 /// a mount point. Format 24 had no pack maps or pack write records.
 /// Format 25 did not keep retired pack key identifiers.
-pub(crate) const CATALOG_FORMAT: i64 = 26;
+/// Format 26 had no content manifests or layout row.
+pub(crate) const CATALOG_FORMAT: i64 = 27;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -573,7 +576,11 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the database cannot be initialized.
     pub fn initialize(db_path: &Path) -> Result<Self> {
-        create_metadata_schema(db_path)?;
+        Self::initialize_with_layout(db_path, Layout::Blobs)
+    }
+
+    pub(crate) fn initialize_with_layout(db_path: &Path, layout: Layout) -> Result<Self> {
+        create_schema_with_layout(db_path, layout)?;
         Self::open(db_path)
     }
 
@@ -2876,6 +2883,10 @@ const DESTINATION_SCHEMA: &str = "
 /// Returns an error if the database cannot be opened, already holds something
 /// else than a catalog in the current format, or a schema statement fails.
 pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
+    create_schema_with_layout(db_path, Layout::Blobs)
+}
+
+fn create_schema_with_layout(db_path: &Path, layout: Layout) -> Result<()> {
     let db_path = &catalog_file(db_path)?;
     // A file with something in it is only looked at: it must already be a
     // catalog in this format, and a writable connection would change it (it
@@ -2894,10 +2905,26 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         return check_catalog_format(&tx);
     }
 
-    tx.execute_batch(
-        "CREATE TABLE Config (
+    tx.execute_batch(METADATA_SCHEMA)?;
+    tx.execute_batch(&[ENTRY_INDEXES, STAT_CACHE_SCHEMA, LINK_SCHEMA, UNREAD_SCHEMA].concat())?;
+    tx.execute_batch(DESTINATION_SCHEMA)?;
+    tx.execute_batch(packs::SCHEMA)?;
+    tx.execute_batch(contents::SCHEMA)?;
+    tx.execute(
+        "INSERT INTO Config (name, value) VALUES ('layout', ?1)",
+        [layout.as_str()],
+    )?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
+    tx.commit()?;
+
+    Ok(())
+}
+
+const METADATA_SCHEMA: &str = "CREATE TABLE Config (
             name TEXT PRIMARY KEY,
-            value TEXT NOT NULL
+            value TEXT NOT NULL,
+            CHECK (name <> 'layout' OR value IN ('blobs', 'packs'))
         ) STRICT;
 
         -- blob_len and blob_hash are the length and the plain BLAKE3 of the
@@ -2906,12 +2933,19 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         CREATE TABLE Files (
             file_id INTEGER PRIMARY KEY,
             hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
-            encrypted_key BLOB NOT NULL,
-            ephemeral_public_key BLOB NOT NULL,
+            size INTEGER CHECK (size >= 0),
+            chunks INTEGER CHECK (chunks >= 0),
+            encrypted_key BLOB,
+            ephemeral_public_key BLOB,
             blob_len INTEGER CHECK (blob_len >= 0),
             blob_hash BLOB CHECK (length(blob_hash) = 32),
 
-            CHECK ((blob_len IS NULL) = (blob_hash IS NULL))
+            CHECK ((encrypted_key IS NULL) = (chunks IS NOT NULL)),
+            CHECK ((encrypted_key IS NULL) = (ephemeral_public_key IS NULL)),
+            CHECK ((blob_len IS NULL) = (blob_hash IS NULL)),
+            CHECK (chunks IS NULL OR (
+                size IS NOT NULL AND (size = 0) = (chunks = 0) AND blob_len IS NULL
+            ))
         ) STRICT;
 
         CREATE TABLE Paths (
@@ -2981,17 +3015,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
             id INTEGER PRIMARY KEY,
             path BLOB NOT NULL UNIQUE
         ) STRICT;
-",
-    )?;
-    tx.execute_batch(&[ENTRY_INDEXES, STAT_CACHE_SCHEMA, LINK_SCHEMA, UNREAD_SCHEMA].concat())?;
-    tx.execute_batch(DESTINATION_SCHEMA)?;
-    tx.execute_batch(packs::SCHEMA)?;
-    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-    tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
-    tx.commit()?;
-
-    Ok(())
-}
+";
 
 /// The path a catalog is opened by: the absolute form of the one given.
 ///

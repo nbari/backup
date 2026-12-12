@@ -1,5 +1,5 @@
 use crate::{
-    db::sqlite::{Destination, SqliteCatalog},
+    db::sqlite::{Destination, Layout, SqliteCatalog},
     engine::{destination, lock::CatalogLock, wkey},
     storage::{
         DestinationKind, Namespace, Store,
@@ -558,7 +558,20 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
 /// Returns an error if a source or destination path is relative, if another command is at work
 /// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
 /// or if the backup database cannot be created or initialized.
-pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
+pub fn create(request: CreateBackupRequest) -> Result<Created> {
+    create_with_layout(request, Layout::Blobs)
+}
+
+/// Make a backup with a test layout and install its catalog.
+#[cfg(test)]
+pub(crate) fn new_with_layout(
+    request: CreateBackupRequest,
+    layout: Layout,
+) -> Result<CreateBackupResult> {
+    create_with_layout(request, layout)?.finish()
+}
+
+fn create_with_layout(mut request: CreateBackupRequest, layout: Layout) -> Result<Created> {
     check_name(&request.name).map_err(|err| anyhow!("{err}"))?;
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
     request.destinations = stored_targets(std::mem::take(&mut request.destinations))?;
@@ -587,7 +600,7 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
     let staging = Staging::make(&request.config_dir, &request.name)?;
-    match initialize(&staging, request) {
+    match initialize(&staging, request, layout) {
         Ok((recovery_phrase, keys, written)) => Ok(Created {
             result: CreateBackupResult {
                 recovery_phrase,
@@ -611,6 +624,7 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
 fn initialize(
     staging: &Staging,
     request: CreateBackupRequest,
+    layout: Layout,
 ) -> Result<(
     String,
     crate::utils::crypto::BackupKeys,
@@ -622,7 +636,7 @@ fn initialize(
     debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
 
     let db_path = staging.catalog();
-    let catalog = SqliteCatalog::initialize(&db_path)?;
+    let catalog = SqliteCatalog::initialize_with_layout(&db_path, layout)?;
     let namespace = Namespace::of(&keys.public_key);
     // Nothing is sent to open them: before a directory is made.
     let remote = open_s3_destinations(&request.destinations, &[], &namespace)?;
