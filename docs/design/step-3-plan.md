@@ -189,6 +189,12 @@ while every user still runs the blob path, so `just test` stays green.
   from the catalog, bounded by `framed_len(MAX_CHUNK_LEN)`.
 
 ### 9. Check the packs at each destination
+- **The catalog check (section 3):** `verify`, and a publication before it
+  seals the catalog, check what SQL constraints cannot: each chunked
+  content's `ContentChunks` are dense from 0, contiguous and add up to its
+  size, and their count is its `chunks`; each pack's extents are contiguous
+  from 16 and end at its length; every live key has its wraps. A catalog
+  that fails it is not published.
 - **Changes (verify):** `check_contents` dispatches. The pack check pages
   `PackCopies` by destination (`packs_page`): size by `head`, bytes with
   `--deep`. Then it pages the owed chunks each destination lacks (chunks of
