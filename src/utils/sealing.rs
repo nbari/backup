@@ -38,8 +38,8 @@ use super::crypto::{
 };
 use anyhow::{Result, anyhow};
 use chacha20poly1305::{
-    ChaCha20Poly1305,
-    aead::{Aead, Payload},
+    ChaCha20Poly1305, Tag,
+    aead::{Aead, AeadInOut, Payload},
 };
 use std::io::{self, Write};
 use x25519_dalek::PublicKey;
@@ -50,7 +50,7 @@ use zstd::stream::raw::{CParameter, DParameter, InBuffer, Operation, OutBuffer};
 /// another length is another version.
 pub const FRAME_LEN: usize = 64 * 1024;
 /// The length of the tag that ends a sealed frame.
-const TAG_LEN: usize = 16;
+pub(super) const TAG_LEN: usize = 16;
 /// A sealed frame at its longest.
 const SEALED_FRAME_LEN: usize = FRAME_LEN + TAG_LEN;
 /// The blob that is sealed in frames.
@@ -93,6 +93,56 @@ fn failed(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
+fn seal_frame(
+    cipher: &ChaCha20Poly1305,
+    aad: &[u8],
+    counter: u64,
+    last: bool,
+    payload: &mut [u8],
+) -> io::Result<Tag> {
+    let nonce = frame_nonce(counter, last).map_err(io::Error::other)?;
+    cipher
+        .encrypt_inout_detached(&nonce, aad, payload.into())
+        .map_err(|_| failed("content encryption failed"))
+}
+
+/// Make space for frame tags from the end so a whole chunk never needs a
+/// second encoding buffer. The input holds the payload without its header.
+pub(super) fn seal_chunk_frames(
+    mut payload: Vec<u8>,
+    header: [u8; HEADER_LEN],
+    key: &[u8; 32],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = cipher_for(key)?;
+    let len = payload.len();
+    let count = len.div_ceil(FRAME_LEN).max(1);
+    payload.resize(HEADER_LEN + len + count * TAG_LEN, 0);
+    for counter in (0..count).rev() {
+        let start = counter * FRAME_LEN;
+        let end = len.min(start + FRAME_LEN);
+        let dest = HEADER_LEN + counter * SEALED_FRAME_LEN;
+        let tag_at = dest + end - start;
+        payload.copy_within(start..end, dest);
+        let frame = payload
+            .get_mut(dest..tag_at + TAG_LEN)
+            .ok_or_else(|| failed("invalid chunk frame bounds"))?;
+        let (bytes, tag) = frame.split_at_mut(end - start);
+        tag.copy_from_slice(&seal_frame(
+            &cipher,
+            aad,
+            u64::try_from(counter)?,
+            counter + 1 == count,
+            bytes,
+        )?);
+    }
+    payload
+        .first_chunk_mut::<HEADER_LEN>()
+        .ok_or_else(|| failed("missing chunk header"))?
+        .copy_from_slice(&header);
+    Ok(payload)
+}
+
 /// Cuts what is written to it into frames and seals each to `out`.
 struct Frames<W: Write> {
     out: W,
@@ -106,17 +156,10 @@ struct Frames<W: Write> {
 
 impl<W: Write> Frames<W> {
     fn seal(&mut self, last: bool) -> io::Result<()> {
-        let nonce = frame_nonce(self.counter, last).map_err(io::Error::other)?;
-        let frame = self
-            .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: self.pending.as_slice(),
-                    aad: &self.aad,
-                },
-            )
-            .map_err(|_| failed("content encryption failed"))?;
+        let mut frame = Vec::with_capacity(self.pending.len() + TAG_LEN);
+        frame.extend_from_slice(&self.pending);
+        let tag = seal_frame(&self.cipher, &self.aad, self.counter, last, &mut frame)?;
+        frame.extend_from_slice(&tag);
         self.out.write_all(&frame)?;
         self.pending.zeroize();
         self.counter = self
@@ -257,12 +300,14 @@ struct Inflate<W: Write> {
     head: Option<Zeroizing<Vec<u8>>>,
     /// The frame ended: nothing may follow.
     ended: bool,
+    window_log: u32,
+    max_size: Option<usize>,
 }
 
 impl<W: Write> Inflate<W> {
-    fn new(out: W) -> io::Result<Self> {
+    fn new(out: W, window_log: u32, max_size: Option<usize>) -> io::Result<Self> {
         let mut decoder = zstd::stream::raw::Decoder::new()?;
-        decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))?;
+        decoder.set_parameter(DParameter::WindowLogMax(window_log))?;
 
         Ok(Self {
             out,
@@ -272,6 +317,8 @@ impl<W: Write> Inflate<W> {
             )),
             head: Some(Zeroizing::new(Vec::with_capacity(FRAME_HEADER_MAX))),
             ended: false,
+            window_log,
+            max_size,
         })
     }
 
@@ -283,15 +330,24 @@ impl<W: Write> Inflate<W> {
             return self.inflate(bytes);
         };
         head.extend_from_slice(bytes);
-        match declared_window(&head)? {
+        match declared_header(&head)? {
             None => {
                 self.head = Some(head);
                 Ok(())
             }
-            Some(window) if window > 1 << WINDOW_LOG_MAX => Err(failed(
+            Some((window, _)) if window > 1 << self.window_log => Err(failed(
                 "the zstd frame asks for a window larger than allowed",
             )),
-            Some(_) => self.inflate(&head),
+            Some((_, size)) => {
+                if let (Some(size), Some(max)) = (size, self.max_size)
+                    && size > u64::try_from(max).map_err(io::Error::other)?
+                {
+                    return Err(failed(
+                        "the zstd frame declares more than the recorded length",
+                    ));
+                }
+                self.inflate(&head)
+            }
         }
     }
 
@@ -332,12 +388,12 @@ impl<W: Write> Inflate<W> {
 /// window, a dictionary id and the content size.
 const FRAME_HEADER_MAX: usize = 4 + 1 + 1 + 4 + 8;
 
-/// The window that the zstd frame at the start of `head` declares (RFC 8878,
-/// 3.1.1.1), once `head` has all of its header; `None` while it does not.
+/// The window and optional content length declared by the zstd frame
+/// (RFC 8878, 3.1.1.1), or `None` until the header is complete.
 ///
 /// A frame that is not a zstd frame (a skippable one is not), that uses the
 /// reserved bit or that names a dictionary is refused.
-fn declared_window(head: &[u8]) -> io::Result<Option<u64>> {
+fn declared_header(head: &[u8]) -> io::Result<Option<(u64, Option<u64>)>> {
     for (index, expected) in ZSTD_MAGIC.iter().enumerate() {
         match head.get(index) {
             None => return Ok(None),
@@ -364,12 +420,13 @@ fn declared_window(head: &[u8]) -> io::Result<Option<u64>> {
         _ => 8,
     };
 
-    if single_segment {
-        // No window byte: the window is the content, whose size is given.
-        let at = ZSTD_MAGIC.len() + 1;
-        let Some(size) = head.get(at..at + size_len) else {
-            return Ok(None);
-        };
+    let at = ZSTD_MAGIC.len() + 1 + usize::from(!single_segment);
+    let Some(size) = head.get(at..at + size_len) else {
+        return Ok(None);
+    };
+    let size = if size_len == 0 {
+        None
+    } else {
         let mut content = size
             .iter()
             .rev()
@@ -377,14 +434,19 @@ fn declared_window(head: &[u8]) -> io::Result<Option<u64>> {
         if size_len == 2 {
             content = content.saturating_add(256);
         }
-        return Ok(Some(content));
+        Some(content)
+    };
+
+    if let (true, Some(size)) = (single_segment, size) {
+        // No window byte: the entire content is the window.
+        return Ok(Some((size, Some(size))));
     }
 
     let Some(&window) = head.get(ZSTD_MAGIC.len() + 1) else {
         return Ok(None);
     };
     let base = 1_u64 << (10 + u32::from(window >> 3));
-    Ok(Some(base + base / 8 * u64::from(window & 0x07)))
+    Ok(Some((base + base / 8 * u64::from(window & 0x07), size)))
 }
 
 /// Where the opened frames go: to the writer as they are, or through the
@@ -395,10 +457,12 @@ enum Decoded<W: Write> {
 }
 
 impl<W: Write> Decoded<W> {
-    fn new(out: W, codec: u8) -> io::Result<Self> {
+    fn new(out: W, codec: u8, window_log: u32, max_size: Option<usize>) -> io::Result<Self> {
         match codec {
             CODEC_RAW => Ok(Self::Raw(out)),
-            CODEC_ZSTD => Ok(Self::Zstd(Box::new(Inflate::new(out)?))),
+            CODEC_ZSTD => Ok(Self::Zstd(Box::new(Inflate::new(
+                out, window_log, max_size,
+            )?))),
             _ => Err(failed("unknown codec tag")),
         }
     }
@@ -420,8 +484,8 @@ impl<W: Write> Decoded<W> {
     }
 }
 
-/// Opens the frames of a version 2 blob as they come.
-struct Unframer<W: Write> {
+/// Opens STREAM frames as they come, regardless of the blob header layout.
+pub(super) struct Unframer<W: Write> {
     out: Decoded<W>,
     cipher: ChaCha20Poly1305,
     aad: Vec<u8>,
@@ -432,7 +496,24 @@ struct Unframer<W: Write> {
 }
 
 impl<W: Write> Unframer<W> {
-    fn push(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn new(
+        out: W,
+        key: &[u8; 32],
+        aad: Vec<u8>,
+        codec: u8,
+        window_log: u32,
+        max_size: Option<usize>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            out: Decoded::new(out, codec, window_log, max_size)?,
+            cipher: cipher_for(key).map_err(io::Error::other)?,
+            aad,
+            counter: 0,
+            pending: Vec::with_capacity(SEALED_FRAME_LEN),
+        })
+    }
+
+    pub(super) fn push(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             if self.pending.len() == SEALED_FRAME_LEN {
                 self.open(false)?;
@@ -479,7 +560,7 @@ impl<W: Write> Unframer<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<W> {
+    pub(super) fn finish(mut self) -> io::Result<W> {
         // A full frame is kept until more comes, so there is always one left
         // to be the last.
         if self.pending.is_empty() {
@@ -531,13 +612,14 @@ impl<W: Write> Opener<W> {
             return Err(failed("blob too short"));
         };
         match version {
-            VERSION_FRAMED => Ok(Body::Framed(Unframer {
-                out: Decoded::new(out, codec)?,
-                cipher: cipher_for(self.key.as_ref()).map_err(io::Error::other)?,
-                aad: content_aad(&self.content_id, VERSION_FRAMED, codec),
-                counter: 0,
-                pending: Vec::with_capacity(SEALED_FRAME_LEN),
-            })),
+            VERSION_FRAMED => Ok(Body::Framed(Unframer::new(
+                out,
+                &self.key,
+                content_aad(&self.content_id, VERSION_FRAMED, codec),
+                codec,
+                WINDOW_LOG_MAX,
+                None,
+            )?)),
             _ => Err(failed("unsupported blob version")),
         }
     }
@@ -980,20 +1062,20 @@ mod tests {
     fn the_header_of_a_frame_says_its_window() -> Result<()> {
         let magic = ZSTD_MAGIC.as_slice();
         let single = [magic, &[0xe0], &(9_u64 << 20).to_le_bytes()].concat();
-        assert_eq!(declared_window(&single)?, Some(9 << 20));
+        assert_eq!(declared_header(&single)?, Some((9 << 20, Some(9 << 20))));
         for len in 0..single.len() {
             let head = single.get(..len).unwrap_or_default();
-            assert_eq!(declared_window(head)?, None, "{len}");
+            assert_eq!(declared_header(head)?, None, "{len}");
         }
         // A size of two bytes counts from 256.
         assert_eq!(
-            declared_window(&[magic, &[0x60, 0, 0]].concat())?,
-            Some(256)
+            declared_header(&[magic, &[0x60, 0, 0]].concat())?,
+            Some((256, Some(256)))
         );
         // 2^(10 + 11), and three eighths of that again.
         assert_eq!(
-            declared_window(&[magic, &[0x00, 0x5b]].concat())?,
-            Some((1 << 21) + 3 * (1 << 18))
+            declared_header(&[magic, &[0x00, 0x5b]].concat())?,
+            Some(((1 << 21) + 3 * (1 << 18), None))
         );
         // A dictionary, the reserved bit, a skippable frame.
         for head in [
@@ -1001,7 +1083,7 @@ mod tests {
             [magic, &[0x08]].concat(),
             vec![0x50, 0x2a, 0x4d, 0x18],
         ] {
-            assert!(declared_window(&head).is_err(), "{head:x?}");
+            assert!(declared_header(&head).is_err(), "{head:x?}");
         }
 
         Ok(())
