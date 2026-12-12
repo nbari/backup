@@ -18,8 +18,8 @@ use crate::{
 };
 use anyhow::{Context, anyhow};
 use futures::StreamExt;
-use rusqlite::Connection;
 use std::{
+    collections::HashSet,
     ops::Range,
     path::Path,
     sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc},
@@ -53,9 +53,9 @@ struct PackRun {
 struct PackWrites {
     copies: HashMap<i64, usize>,
     stored: usize,
-    // Keep failed reads for this run in a temporary database, since the
-    // number of failed packs can grow with the size of the backup.
-    rejected_reads: Option<Arc<Mutex<Connection>>>,
+    /// The (pack, holder) pairs whose read failed in this run: not tried
+    /// again. Only failures are kept, 16 bytes each.
+    rejected_reads: HashSet<(i64, i64)>,
 }
 
 pub(super) async fn store(
@@ -366,27 +366,13 @@ impl PackRun {
     async fn copy_pack(&self, writes: &mut PackWrites, source: PackSource) -> Result<()> {
         let active = self.active();
         let admitted = self.admitted.clone();
-        let rejected_reads = writes.rejected_reads.clone();
-        let plan = self
+        let mut plan = self
             .supplier
             .recorder
-            .call(move |catalog| {
-                let mut plan = catalog.plan_pack_copy(source.id, &active, &admitted)?;
-                if let Some(rejected) = rejected_reads
-                    && !plan.lacking.is_empty()
-                {
-                    let rejected = rejected.lock().unwrap_or_else(PoisonError::into_inner);
-                    let mut query = rejected.prepare_cached(
-                        "SELECT holder FROM RejectedReads WHERE pack = ?1 ORDER BY holder",
-                    )?;
-                    let holders = query
-                        .query_map([source.id], |row| row.get(0))?
-                        .collect::<rusqlite::Result<Vec<i64>>>()?;
-                    plan.holders.retain(|id| holders.binary_search(id).is_err());
-                }
-                Ok(plan)
-            })
+            .call(move |catalog| catalog.plan_pack_copy(source.id, &active, &admitted))
             .await?;
+        plan.holders
+            .retain(|holder| !writes.rejected_reads.contains(&(source.id, *holder)));
         if plan.lacking.is_empty() {
             return Ok(());
         }
@@ -434,36 +420,8 @@ impl PackRun {
             } else {
                 fail(&self.supplier.failures, index, &reason);
             }
-            self.reject_read(writes, source.id, id).await?;
+            writes.rejected_reads.insert((source.id, id));
         }
-        Ok(())
-    }
-
-    async fn reject_read(&self, writes: &mut PackWrites, pack: i64, holder: i64) -> Result<()> {
-        let rejected = writes.rejected_reads.clone();
-        writes.rejected_reads = Some(
-            self.supplier
-                .recorder
-                .call(move |_| {
-                    let rejected = if let Some(rejected) = rejected {
-                        rejected
-                    } else {
-                        let db = Connection::open("")?;
-                        db.execute_batch(
-                            "CREATE TABLE RejectedReads (
-                                pack INTEGER, holder INTEGER, PRIMARY KEY (pack, holder)
-                             ) WITHOUT ROWID",
-                        )?;
-                        Arc::new(Mutex::new(db))
-                    };
-                    rejected
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .execute("INSERT INTO RejectedReads VALUES (?1, ?2)", [pack, holder])?;
-                    Ok(rejected)
-                })
-                .await?,
-        );
         Ok(())
     }
 

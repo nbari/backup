@@ -164,7 +164,11 @@ the credit of a catalog that has the version and the keys as they are now
 alone. A lost copy takes the versions that need it off what the destination
 holds, and a replaced key (`rekey_gen`) every seal, in the transaction that
 records it. Only `verify --repair` reconciles the records of counted copies with
-the destinations (it records a copy that is gone or damaged as lost); `run` and
+the destinations (it records a copy that is gone or damaged as lost; a
+run that finds a pack gone or damaged while it copies it says so, does
+not hold the version there in that run, still publishes there, and
+leaves the record to the repair, so until then the next run and the
+seals of earlier versions still go by it); `run` and
 a repair both reconcile the writes on record (`WriteIntents`) before they write,
 and `run` takes the blob on record where it finds it in place before it seals a
 content again. The catalog records, with the key of a blob, the
