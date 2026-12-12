@@ -723,7 +723,9 @@ fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Give up a destination's records and reclaim any packs they alone kept.
+/// Give up a destination's records. A pack whose last counted copy goes
+/// keeps its map for a repair to look for it elsewhere; one only intended
+/// there is reclaimed.
 pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<()> {
     let mut next = tx.prepare_cached(
         "SELECT pack_id FROM PackCopies WHERE dest_id = ?1 AND pack_id > ?2
@@ -742,7 +744,12 @@ pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<(
             break;
         };
         for pack_id in page {
-            copy.execute(params![dest_id, pack_id])?;
+            // A copy given up with its destination may have been the last
+            // one counted, while another destination still holds the pack
+            // without a record: the map stays until a repair has looked.
+            if copy.execute(params![dest_id, pack_id])? != 0 {
+                retain_lost_map(tx, pack_id)?;
+            }
             delete_intent(tx, pack_id, dest_id)?;
             drop_orphan_pack(tx, pack_id)?;
         }

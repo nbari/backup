@@ -457,8 +457,26 @@ fn giving_up_a_destination_preserves_packs_elsewhere_and_drops_orphans() -> Resu
         .attempt;
     catalog.record_pack_copy(stored.hash, a, attempt)?;
     catalog.set_destinations(&["/mnt/b".into()], &Idents::new())?;
+    // The stored pack lost its last counted copy with the destination: its
+    // map stays, flagged, until a repair finds no copy of it anywhere.
+    assert_eq!(counts(&catalog)?, [2, 2, 2, 3, 2, 1, 0, 1]);
+    assert_eq!(reclaim_orphans(&catalog)?, 1);
     assert_eq!(counts(&catalog)?, [1, 1, 1, 3, 1, 1, 0, 1]);
     Ok(())
+}
+
+/// What a repair does once no destination has an orphaned pack.
+fn reclaim_orphans(catalog: &SqliteCatalog) -> Result<usize> {
+    let orphans = catalog
+        .pool
+        .get()?
+        .prepare("SELECT pack_id FROM Packs WHERE orphaned = 1")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for pack in &orphans {
+        catalog.reclaim_orphan_pack(*pack)?;
+    }
+    Ok(orphans.len())
 }
 
 #[test]
@@ -517,6 +535,11 @@ fn giving_up_a_destination_reclaims_orphans_across_pages() -> Result<()> {
             destinations.iter().map(|row| row.id).collect::<Vec<_>>(),
             [b]
         );
+        // The 65 packs whose only counted copy went with the destination
+        // keep their maps until a repair has looked for them elsewhere; the
+        // first also keeps its map for the conflict on record at `b`.
+        assert_eq!(counts(&catalog)?, [66, 66, 66, 1, 1, 1, 1, 1]);
+        assert_eq!(reclaim_orphans(&catalog)?, 65);
         assert_eq!(counts(&catalog)?, [2, 2, 2, 1, 1, 1, 1, 1]);
         let conflict = intent(&catalog, b)?;
         assert_eq!(conflict.hash, Proposal::new(0, 1).hash);

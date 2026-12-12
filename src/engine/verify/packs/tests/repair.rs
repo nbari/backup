@@ -680,6 +680,30 @@ async fn the_last_counted_copy_is_lost_but_the_unrecorded_pack_survives() -> Res
 }
 
 #[tokio::test]
+async fn removing_the_destination_of_the_last_counted_copy_keeps_the_pack_map() -> Result<()> {
+    let backup = Backup::new()?;
+    let version = backup.run().await?.version;
+    let (hash, _) = backup.pack().await?;
+    let first = *backup.ids()?.first().context("missing first disk")?;
+    let encodings = backup.encodings()?;
+    // The first disk still has the pack, without a record; the second, the
+    // only counted copy, is taken out of the backup.
+    backup.catalog()?.record_pack_lost(hash, first)?;
+    let kept = backup.dests.first().context("missing first disk")?;
+    set_destinations(backup.root(), "t", &[kept])?;
+    assert_eq!(backup.encodings()?, encodings);
+    fs::remove_file(backup.source.join("a"))?;
+
+    let report = backup.repair(Depth::Bytes).await?;
+    assert_eq!(report.missing, 0, "{:?}", report.troubles);
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(backup.encodings()?, encodings);
+    assert_eq!(backup.copies(first)?, vec![hash]);
+    backup.assert_restore(version, CONTENT).await?;
+    backup.assert_clean().await
+}
+
+#[tokio::test]
 async fn an_unreadable_unrecorded_copy_keeps_the_last_pack_map() -> Result<()> {
     let (backup, prefix) = remote_backup()?;
     let version = backup.run().await?.version;
