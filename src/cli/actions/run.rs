@@ -363,7 +363,10 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                         "No destinations configured — recorded metadata only (no data stored). Add one with `backup edit {backup_name} --to <path>`."
                     );
                 } else {
-                    println!("Stored {} object(s).", result.stored_blobs);
+                    println!(
+                        "Stored {} object(s).",
+                        result.stored_blobs + result.stored_packs
+                    );
                     for line in destination_lines(result.version, &result.destinations) {
                         println!("{line}");
                     }

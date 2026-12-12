@@ -12,9 +12,9 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvError, SyncSender},
     },
 };
+use tokio::sync::mpsc;
 use x25519_dalek::PublicKey;
 
 pub(crate) struct FinishedPack {
@@ -24,14 +24,19 @@ pub(crate) struct FinishedPack {
 }
 
 pub(crate) struct PackReceiver {
-    finished: Receiver<FinishedPack>,
+    finished: mpsc::Receiver<FinishedPack>,
     chunks: Arc<Chunks>,
 }
 
 impl PackReceiver {
-    /// Receive the next pack. Call from `spawn_blocking` or a dedicated thread only.
-    pub(crate) fn recv(&self) -> std::result::Result<FinishedPack, RecvError> {
-        self.finished.recv()
+    /// Receive the next pack without occupying a blocking thread.
+    pub(crate) async fn recv(&mut self) -> Option<FinishedPack> {
+        self.finished.recv().await
+    }
+
+    #[cfg(test)]
+    fn recv_blocking(&mut self) -> Option<FinishedPack> {
+        self.finished.blocking_recv()
     }
 
     /// Whether the pool lost any sealed chunks, including after it closed.
@@ -40,15 +45,17 @@ impl PackReceiver {
     }
 
     #[cfg(test)]
-    pub(crate) fn try_recv(&self) -> std::result::Result<FinishedPack, mpsc::TryRecvError> {
+    pub(crate) fn try_recv(
+        &mut self,
+    ) -> std::result::Result<FinishedPack, mpsc::error::TryRecvError> {
         self.finished.try_recv()
     }
 }
 
 /// Keeps a finished pack's chunks in flight until the writer releases them.
 /// Dropping these claims without release reports a loss to the pool.
-/// Commit 7 fails the store phase at every destination of the run on a pool
-/// loss. The next run seals whatever is still missing.
+/// A loss fails the store phase at every destination. The next run seals
+/// whatever is still missing.
 pub(crate) struct PackClaims {
     chunks: Arc<Chunks>,
     hashes: HashSet<ChunkHash>,
@@ -59,10 +66,9 @@ impl PackClaims {
     /// destination it goes to. The writer does this before receiving another
     /// pack, so the writer holds at most one pack outside the bounded queue.
     /// `needed(hash)` means some destination of the run has no recorded copy
-    /// of the chunk. After a release, a destination that fails a pack write leaves the run's targets for the
-    /// rest of the run, and `needed` reads the catalog when it is called and
-    /// counts only the targets still in the run; otherwise every later file
-    /// with a chunk of that pack would seal it again.
+    /// of the chunk. A target whose pack write fails leaves the run before
+    /// release. Later calls to `needed` only check recorded copies at the
+    /// targets still in the run.
     pub(crate) fn release(mut self) {
         self.chunks.forget(&std::mem::take(&mut self.hashes));
     }
@@ -75,20 +81,19 @@ impl Drop for PackClaims {
 }
 
 /// The builders of one run share claims, scratch space and a bounded queue.
-/// Commit 7 fails the store phase at every destination of the run if
-/// `lost()` reports a loss. The next run seals whatever is still missing.
+/// The receiver reports any loss after the writer drains the queue.
 pub(crate) struct PackPool {
     scratch: Scratch,
     recipient: PublicKey,
     chunks: Arc<Chunks>,
     idle: Mutex<Vec<Option<PackBuilder>>>,
-    finished: SyncSender<FinishedPack>,
+    finished: mpsc::Sender<FinishedPack>,
 }
 
 impl PackPool {
     /// Set aside one worker per sealing task that can run concurrently.
-    /// The writer drains the queue on its own thread or task until `recv`
-    /// fails. Call `recv` from `spawn_blocking` or a dedicated thread only.
+    /// The writer drains the queue on its own task until `recv` returns
+    /// `None`. A full queue blocks builders even when their packs spill.
     /// Once all file tasks return their workers, check out and finish every
     /// worker, then drop the pool to close the queue. The writer checks for
     /// losses through the receiver after it has settled every pack.
@@ -99,7 +104,7 @@ impl PackPool {
         workers: usize,
         queued: usize,
     ) -> (Arc<Self>, PackReceiver) {
-        let (finished, receiver) = mpsc::sync_channel(queued);
+        let (finished, receiver) = mpsc::channel(queued);
         let chunks = Arc::new(Chunks::default());
         (
             Arc::new(Self {
@@ -149,8 +154,8 @@ impl Drop for PackPool {
 
 /// The pack currently being built by one worker, reused across files.
 /// Dropping a worker with a nonempty builder reports a loss to the pool.
-/// Commit 7 fails the store phase at every destination of the run on a pool
-/// loss. The next run seals whatever is still missing.
+/// A loss fails the store phase at every destination. The next run seals
+/// whatever is still missing.
 pub(crate) struct PackWorker {
     pool: Arc<PackPool>,
     builder: Option<PackBuilder>,
@@ -166,13 +171,13 @@ impl PackWorker {
         hash: ChunkHash,
         bytes: &[u8],
         naming_key: &[u8; 32],
-        needed: impl FnOnce(ChunkHash) -> bool,
+        needed: impl FnOnce(ChunkHash) -> Result<bool>,
     ) -> Result<()> {
         debug_assert_eq!(hash, ChunkHash::of(bytes, naming_key));
         let Some(claim) = self.pool.chunks.claim(hash) else {
             return Ok(());
         };
-        if needed(hash) {
+        if needed(hash)? {
             Self::seal_claimed(&self.pool, &mut self.builder, claim, bytes)?;
         }
         Ok(())
@@ -234,7 +239,7 @@ impl PackWorker {
             claim.complete();
         }
         pool.finished
-            .send(FinishedPack {
+            .blocking_send(FinishedPack {
                 spool,
                 proposal,
                 claims,

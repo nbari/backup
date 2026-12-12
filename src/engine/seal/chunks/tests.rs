@@ -27,7 +27,7 @@ fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
     let scanned = vec![1; CHUNK_LEN + 1];
     fs::write(&path, &scanned)?;
     let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let mut rewrite = Some(fs::OpenOptions::new().write(true).open(&path)?);
     let mut changed = Ok(());
@@ -41,7 +41,7 @@ fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
                     .seek(SeekFrom::Start(CHUNK_LEN as u64))
                     .and_then(|_| file.write_all(b"!"));
             }
-            true
+            Ok(true)
         },
         &mut worker,
     )?;
@@ -66,16 +66,17 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
     let db_path = dir.path().join("catalog.db");
     let catalog = SqliteCatalog::initialize_with_layout(&db_path, Layout::Packs)?;
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+    let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker)?
     else {
         anyhow::bail!("The scanned content did not seal");
     };
     let size = manifest.size();
     assert_eq!(size, bytes.len() as u64);
     assert_eq!(catalog.record_content(&id, size, manifest)?, Recorded::New);
-    let Chunked::Manifest(unchanged) = sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+    let Chunked::Manifest(unchanged) =
+        sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker)?
     else {
         anyhow::bail!("The unchanged content did not seal");
     };
@@ -154,7 +155,8 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
     let (pool, _packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| false, &mut worker)?
+    let Chunked::Manifest(manifest) =
+        sealing.seal_chunks(&path, &id, |_| Ok(false), &mut worker)?
     else {
         anyhow::bail!("The scanned content has no manifest");
     };
@@ -174,7 +176,7 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
 async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut hashes = Vec::new();
 
     for (name, bytes) in [("first", b"one"), ("second", b"two")] {
@@ -188,7 +190,7 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
             let mut worker = shared.checkout().context("No pack worker available")?;
             assert!(shared.checkout().is_none());
             let Chunked::Manifest(manifest) =
-                sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+                sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker)?
             else {
                 anyhow::bail!("The scanned content did not seal");
             };
@@ -221,7 +223,7 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     for bytes in [vec![], vec![1; CHUNK_LEN + 7]] {
         fs::write(&path, &bytes)?;
@@ -232,7 +234,7 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
             &id,
             |_| {
                 asked += 1;
-                false
+                Ok(false)
             },
             &mut worker,
         )?
@@ -258,7 +260,7 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
     fs::remove_file(&path)?;
     let empty = blake3_keyed_bytes(b"", &sealing.naming_key);
     assert!(matches!(
-        sealing.seal_chunks(&path, &empty, |_| false, &mut worker)?,
+        sealing.seal_chunks(&path, &empty, |_| Ok(false), &mut worker)?,
         Chunked::Unread(err) if err.kind() == io::ErrorKind::NotFound
     ));
     worker.finish()?;
@@ -273,7 +275,7 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     let path = dir.path().join("source");
     let catalog =
         SqliteCatalog::initialize_with_layout(&dir.path().join("catalog"), Layout::Packs)?;
-    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let mut versions = Vec::new();
 
@@ -284,7 +286,8 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     ] {
         fs::write(&path, bytes)?;
         let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
-        let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+        let Chunked::Manifest(manifest) =
+            sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker)?
         else {
             anyhow::bail!("The scanned content has no manifest");
         };

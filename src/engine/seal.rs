@@ -6,8 +6,6 @@
 //! file still has the content that was scanned is known at its end, and a blob
 //! of something else is dropped there: nothing is stored or recorded before.
 
-// Pack catalogs start using this path when run can write packs.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod chunks;
 
 use crate::{

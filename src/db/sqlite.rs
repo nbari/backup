@@ -28,9 +28,11 @@ use x25519_dalek::PublicKey;
 
 mod contents;
 mod holding;
+mod pack_supply;
 mod packs;
 use contents::layout_in;
 pub use contents::{Layout, ManifestChunk, Recorded};
+pub(crate) use pack_supply::PackSource;
 pub use packs::{PackEntry, PackIntent, PackProposal};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any

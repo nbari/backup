@@ -1,7 +1,9 @@
+mod packs;
+
 use crate::{
     db::sqlite::{
-        CachedFiles, Carried, Destination, DestinationSeal, MountPoint, ScanRecord, ScannedEntry,
-        ScannedFile, SqliteCatalog, UnreadRoot,
+        CachedFiles, Carried, Destination, DestinationSeal, Layout, MountPoint, ScanRecord,
+        ScannedEntry, ScannedFile, SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
@@ -64,7 +66,7 @@ pub enum RunProgress {
         path: PathBuf,
     },
     WorkerFinished(usize),
-    /// Start of the compress/encrypt/store phase, with the number of new blobs.
+    /// Start of the store phase, with the number of contents planned.
     StorePhaseStarted(usize),
 }
 
@@ -131,7 +133,9 @@ pub struct RunBackupResult {
     /// Number of content blobs written this run; one that went to several
     /// destinations counts once.
     pub stored_blobs: usize,
-    /// Number of usable destinations the blobs were written to.
+    /// Number of distinct packs written to at least one destination.
+    pub stored_packs: usize,
+    /// Number of usable destinations the objects were written to.
     pub destination_count: usize,
     /// What the run did at each configured destination, in the order they were
     /// added. Empty for a dry run.
@@ -142,7 +146,7 @@ pub struct RunBackupResult {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DestinationReport {
     pub target: String,
-    /// Blobs written to it this run.
+    /// Objects written to it this run.
     pub stored: usize,
     /// Whether it holds every blob of the run's version.
     pub held: bool,
@@ -241,14 +245,14 @@ type Failures = Arc<Mutex<Trouble>>;
 
 /// Result of the upload phase.
 struct UploadOutcome {
-    /// The blob copies written, and recorded as they were: content id and
-    /// destination id.
-    copies: Vec<(ContentId, i64)>,
+    /// Number of copies written and recorded at each destination.
+    copies: HashMap<i64, usize>,
     /// The scanned files that can be recorded: all but those whose content
     /// could not be read as scanned.
     storable: Vec<ScannedFile>,
     /// Number of distinct contents written to at least one destination.
     stored_blobs: usize,
+    stored_packs: usize,
     /// The scanned files left out because they changed or could not be read
     /// when their content was to be stored: the next run reads them.
     read_again: Vec<PathBuf>,
@@ -258,6 +262,7 @@ struct UploadOutcome {
 #[derive(Default)]
 struct Recorded {
     stored_blobs: usize,
+    stored_packs: usize,
     destination_count: usize,
     upload_skipped: usize,
     destinations: Vec<DestinationReport>,
@@ -467,6 +472,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         skipped_entries,
         skipped_files_log,
         stored_blobs: recorded.stored_blobs,
+        stored_packs: recorded.stored_packs,
         destination_count: recorded.destination_count,
         destinations: recorded.destinations,
     })
@@ -614,9 +620,8 @@ struct UploadCtx<'a> {
 /// Bring every destination up to date with the scan, then record the scan as a
 /// version.
 ///
-/// Each blob is on record, with its key, as soon as it is at a destination, so
-/// a run that is stopped keeps what it stored: the next one stores the rest and
-/// records the version.
+/// Each copy is recorded as soon as it is at a destination. A run that stops
+/// keeps what it stored, so the next one can store the rest and record the version.
 ///
 /// A destination that fails does not stop the run: the others are still
 /// supplied, the version is recorded, and it is held where it is complete.
@@ -628,7 +633,6 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
         public_key,
         catalog_key,
         scratch,
-        files,
         version,
         progress,
         stop,
@@ -649,30 +653,21 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
     };
     let (targets, unopened) =
         usable_targets(&destinations, &Namespace::of(&ctx.public_key), ctx.lock);
-    let (targets, admitted, resumed) =
-        ready_targets(&ctx, &destinations, targets, &publisher, &failures).await?;
+    let layout = recorder.call(SqliteCatalog::layout).await?;
+    let (targets, mut admitted, resumed) =
+        ready_targets(&ctx, &destinations, targets, &publisher, &failures, layout).await?;
     let targets = Arc::new(targets);
 
-    // Upload phase; metadata-only if no destination can be written to.
-    let upload = if targets.is_empty() {
-        UploadOutcome {
-            copies: Vec::new(),
-            storable: files.to_vec(),
-            stored_blobs: 0,
-            read_again: Vec::new(),
-        }
-    } else {
-        let mut upload_tasks = Tasks::new();
-        let uploaded = supply_destinations(&mut upload_tasks, &ctx, &targets, &failures).await;
-        match uploaded {
-            Ok(upload) => upload,
-            Err(err) => {
-                settle(stop, &mut upload_tasks).await;
-                return Err(err);
-            }
+    let upload = match layout {
+        Layout::Blobs => store_blobs(&ctx, &targets, &failures, stop).await?,
+        Layout::Packs => {
+            let upload = packs::store(&ctx, &targets, &failures, &recorder).await?;
+            admitted = active_target_ids(&targets, &failures);
+            upload
         }
     };
     let stored_blobs = upload.stored_blobs;
+    let stored_packs = upload.stored_packs;
     let upload_skipped = upload.read_again.len();
 
     let progress = progress.cloned();
@@ -719,10 +714,37 @@ async fn store_and_record(ctx: UploadCtx<'_>) -> Result<Recorded> {
 
     Ok(Recorded {
         stored_blobs,
-        destination_count: targets.len(),
+        stored_packs,
+        destination_count: match layout {
+            Layout::Blobs => targets.len(),
+            Layout::Packs => admitted.len(),
+        },
         upload_skipped,
         destinations: reports,
     })
+}
+
+async fn store_blobs(
+    ctx: &UploadCtx<'_>,
+    targets: &Arc<Vec<Target>>,
+    failures: &Failures,
+    stop: &Stop,
+) -> Result<UploadOutcome> {
+    if targets.is_empty() {
+        return Ok(UploadOutcome {
+            copies: HashMap::new(),
+            storable: ctx.files.to_vec(),
+            stored_blobs: 0,
+            stored_packs: 0,
+            read_again: Vec::new(),
+        });
+    }
+    let mut tasks = Tasks::new();
+    let uploaded = supply_destinations(&mut tasks, ctx, targets, failures).await;
+    if uploaded.is_err() {
+        settle(stop, &mut tasks).await;
+    }
+    uploaded
 }
 
 /// Make the targets of the run ready before anything is planned: each one
@@ -736,6 +758,7 @@ async fn ready_targets(
     mut targets: Vec<Target>,
     publisher: &Publisher<'_>,
     failures: &Failures,
+    layout: Layout,
 ) -> Result<(Vec<Target>, Vec<i64>, Troubles)> {
     admit_targets(
         ctx.catalog,
@@ -747,20 +770,19 @@ async fn ready_targets(
     .await;
     // Taken now: a destination that fails later in the run was admitted, and
     // what is recorded of it is what was stored there.
-    let admitted: Vec<i64> = targets
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !has_failed(failures, *index))
-        .map(|(_, target)| target.id)
-        .collect();
+    let mut admitted = active_target_ids(&targets, failures);
     reconcile_targets(
         publisher.recorder,
         &targets,
         &admitted,
         ctx.scratch,
         failures,
+        layout,
     )
     .await?;
+    if layout == Layout::Packs {
+        admitted = active_target_ids(&targets, failures);
+    }
     let resumed = resume(publisher, &outlets(&targets, &admitted)).await?;
     Ok((targets, admitted, resumed))
 }
@@ -880,7 +902,7 @@ fn destination_reports(
     destinations: &[Destination],
     targets: &[Target],
     unopened: &[(i64, String)],
-    copies: &[(ContentId, i64)],
+    copies: &HashMap<i64, usize>,
     failures: &Trouble,
     seals: &[DestinationSeal],
 ) -> Vec<DestinationReport> {
@@ -908,10 +930,7 @@ fn destination_reports(
             };
             DestinationReport {
                 target: destination.label(),
-                stored: copies
-                    .iter()
-                    .filter(|(_, dest_id)| *dest_id == destination.id)
-                    .count(),
+                stored: copies.get(&destination.id).copied().unwrap_or_default(),
                 held: seals
                     .iter()
                     .any(|seal| seal.dest_id == destination.id && seal.held_at.is_some()),
@@ -1134,6 +1153,7 @@ async fn reconcile_targets(
     admitted: &[i64],
     scratch: &Scratch,
     failures: &Failures,
+    layout: Layout,
 ) -> Result<()> {
     let places: Vec<Place<'_>> = targets
         .iter()
@@ -1146,7 +1166,10 @@ async fn reconcile_targets(
         .collect();
     for (dest_id, trouble) in reconcile(recorder, &places, scratch).await? {
         if let Some(index) = targets.iter().position(|target| target.id == dest_id) {
-            note_incomplete(failures, index, &trouble);
+            match layout {
+                Layout::Blobs => note_incomplete(failures, index, &trouble),
+                Layout::Packs => fail(failures, index, &trouble),
+            }
         }
     }
     Ok(())
@@ -1167,6 +1190,16 @@ fn has_failed(failures: &Failures, index: usize) -> bool {
         .unwrap_or_else(PoisonError::into_inner)
         .failed
         .contains_key(&index)
+}
+
+fn active_target_ids(targets: &[Target], failures: &Failures) -> Vec<i64> {
+    let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
+    targets
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !failures.failed.contains_key(index))
+        .map(|(_, target)| target.id)
+        .collect()
 }
 
 fn target_at(targets: &[Target], index: usize) -> Result<&Target> {
@@ -1230,14 +1263,14 @@ async fn supply_destinations(
         supplied.extend(run_uploads(tasks, ctx, targets, failures, kept, None).await?);
     }
 
-    let mut copies = Vec::new();
+    let mut copies = HashMap::new();
     let mut stored_blobs = 0;
     for supplied in supplied {
         if !supplied.copies.is_empty() {
             stored_blobs += 1;
         }
         for dest_id in supplied.copies {
-            copies.push((supplied.hash, dest_id));
+            *copies.entry(dest_id).or_default() += 1;
         }
     }
 
@@ -1245,6 +1278,7 @@ async fn supply_destinations(
         copies,
         storable,
         stored_blobs,
+        stored_packs: 0,
         read_again,
     })
 }
@@ -3099,6 +3133,8 @@ async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod packs;
+
     use super::*;
     use crate::engine::walk::BACKUP_IGNORE_FILE;
     use crate::{

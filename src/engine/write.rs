@@ -174,7 +174,6 @@ pub(crate) async fn write_blob(
 
 /// Write a pack whose map is on record. A retry uses the same spool and the
 /// same pending attempt. Only a create or confirmation counts a copy.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn write_pack(
     recorder: &Recorder,
     store: &Store,

@@ -40,7 +40,7 @@ impl Sealing {
         &self,
         path: &Path,
         id: &ContentId,
-        mut needed: impl FnMut(ChunkHash) -> bool,
+        mut needed: impl FnMut(ChunkHash) -> Result<bool>,
         worker: &mut PackWorker,
     ) -> Result<Chunked> {
         let mut file = match open_plain(path) {
