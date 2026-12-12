@@ -1,0 +1,183 @@
+//! Check catalog invariants that span rows.
+
+use super::{Layout, SqliteCatalog, layout_in, public_key_in};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Rows, params};
+
+#[cfg(not(test))]
+const PAGE: i64 = 4096;
+#[cfg(test)]
+const PAGE: i64 = 2;
+
+impl SqliteCatalog {
+    /// Check one committed view of the catalog without taking the backup lock.
+    pub(crate) fn check(&self) -> Result<Layout> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        catalog(&tx)
+    }
+}
+
+pub(super) fn catalog(conn: &Connection) -> Result<Layout> {
+    check(conn).context("Catalog check failed")
+}
+
+fn check(conn: &Connection) -> Result<Layout> {
+    if layout_in(conn)? == Layout::Blobs {
+        return Ok(Layout::Blobs);
+    }
+
+    pages(conn, "Files", "file_id", |first, last| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.file_id, f.size, f.chunks, cc.seq, cc.offset, c.size
+             FROM Files AS f
+             LEFT JOIN ContentChunks AS cc ON cc.content_id = f.file_id
+             LEFT JOIN Chunks AS c USING (chunk_id)
+             WHERE f.file_id BETWEEN ?1 AND ?2 AND f.chunks IS NOT NULL
+             ORDER BY f.file_id, cc.seq",
+        )?;
+        check_extents(stmt.query(params![first, last])?, "Content", 0)
+    })?;
+    pages(conn, "Packs", "pack_id", |first, last| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.pack_id, p.len, NULL, NULL, pe.offset, e.enc_len
+             FROM Packs AS p
+             LEFT JOIN PackEntries AS pe USING (pack_id)
+             LEFT JOIN Encodings AS e USING (enc_id)
+             WHERE p.pack_id BETWEEN ?1 AND ?2
+             ORDER BY p.pack_id, pe.offset",
+        )?;
+        check_extents(stmt.query(params![first, last])?, "Pack", 16)
+    })?;
+
+    let recipient = public_key_in(conn)?;
+    pages(conn, "Keys", "key_id", |first, last| {
+        // The backup public key opens packs today. Every registered recipient
+        // also needs a wrap for each live key.
+        let missing: Option<i64> = conn
+            .prepare_cached(
+                "SELECT k.key_id FROM Keys AS k
+                 WHERE k.key_id BETWEEN ?1 AND ?2 AND k.retired = 0
+                   AND (
+                       NOT EXISTS (
+                           SELECT 1 FROM Recipients AS r
+                           JOIN KeyWraps AS w USING (recipient_id)
+                           WHERE r.public_key = ?3 AND w.key_id = k.key_id
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM Recipients AS r
+                           WHERE NOT EXISTS (
+                               SELECT 1 FROM KeyWraps AS w
+                               WHERE w.key_id = k.key_id AND w.recipient_id = r.recipient_id
+                           )
+                       )
+                   )
+                 ORDER BY k.key_id LIMIT 1",
+            )?
+            .query_row(
+                params![first, last, recipient.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = missing {
+            anyhow::bail!("Live key {id} has no wrap for a recipient");
+        }
+        Ok(())
+    })?;
+    Ok(Layout::Packs)
+}
+
+/// Bound each page by parent id and stream its children in index order. A
+/// single content's manifest can itself be larger than a page.
+fn pages(
+    conn: &Connection,
+    table: &str,
+    id: &str,
+    mut check_page: impl FnMut(i64, i64) -> Result<()>,
+) -> Result<()> {
+    let mut bounds = conn.prepare(&format!(
+        "SELECT max({id}) FROM (
+             SELECT {id} FROM {table} WHERE {id} >= ?1 ORDER BY {id} LIMIT ?2
+         )"
+    ))?;
+    let mut first = i64::MIN;
+    while let Some(last) =
+        bounds.query_row(params![first, PAGE], |row| row.get::<_, Option<i64>>(0))?
+    {
+        check_page(first, last)?;
+        let Some(next) = last.checked_add(1) else {
+            break;
+        };
+        first = next;
+    }
+    Ok(())
+}
+
+struct Extents {
+    id: i64,
+    end: i64,
+    count: Option<i64>,
+    offset: i64,
+    seen: i64,
+}
+
+impl Extents {
+    fn finish(&self, kind: &str) -> Result<()> {
+        let id = self.id;
+        ensure!(
+            self.count
+                .map_or(self.seen != 0, |count| self.seen == count),
+            "{kind} {id} has the wrong number of extents"
+        );
+        ensure!(
+            self.offset == self.end,
+            "{kind} {id} extents end at {}, expected {}",
+            self.offset,
+            self.end
+        );
+        Ok(())
+    }
+}
+
+fn check_extents(mut rows: Rows<'_>, kind: &str, start: i64) -> Result<()> {
+    let mut current: Option<Extents> = None;
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        if current.as_ref().is_none_or(|extents| extents.id != id) {
+            if let Some(extents) = &current {
+                extents.finish(kind)?;
+            }
+            current = Some(Extents {
+                id,
+                end: row.get(1)?,
+                count: row.get(2)?,
+                offset: start,
+                seen: 0,
+            });
+        }
+        if let (Some(extents), Some(offset)) = (&mut current, row.get::<_, Option<i64>>(4)?) {
+            if extents.count.is_some() {
+                let seq: i64 = row.get(3)?;
+                ensure!(
+                    seq == extents.seen,
+                    "{kind} {id} has sequence {seq}, expected {}",
+                    extents.seen
+                );
+            }
+            ensure!(
+                offset == extents.offset,
+                "{kind} {id} has extent at {offset}, expected {}",
+                extents.offset
+            );
+            let len: i64 = row
+                .get(5)
+                .with_context(|| format!("{kind} {id} extent length"))?;
+            extents.offset = offset.checked_add(len).context("Extent length overflows")?;
+            extents.seen += 1;
+        }
+    }
+    if let Some(extents) = current {
+        extents.finish(kind)?;
+    }
+    Ok(())
+}

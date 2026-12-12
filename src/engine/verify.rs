@@ -1,6 +1,10 @@
 //! Verify (and optionally repair) that every content blob the catalog references
 //! is held by each destination.
 //!
+//! A pack catalog is checked by recorded pack copy, and by the owed chunks
+//! with no counted copy at each readable destination. The catalog's manifest,
+//! pack map, and key wrap checks run before either layout checks destinations.
+//!
 //! `run` goes by what the catalog records when it decides what to upload, so if a
 //! destination loses blobs neither notices. `verify` looks at the destinations:
 //! - **check** (default): does each destination hold each content id? It holds
@@ -80,7 +84,7 @@
 //! backup's lock like `run` does; a check alone only reads and needs no lock.
 
 use crate::{
-    db::sqlite::{ContentToCheck, CopyState, Destination, SqliteCatalog},
+    db::sqlite::{ContentToCheck, CopyState, Destination, Layout, SqliteCatalog},
     engine::{
         destination,
         lock::CatalogLock,
@@ -100,7 +104,7 @@ use crate::{
         tag::CatalogKey,
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::{
     collections::HashSet,
@@ -109,19 +113,22 @@ use std::{
 };
 use x25519_dalek::PublicKey;
 
+mod packs;
+
 pub struct VerifyReport {
     pub destinations: usize,
     pub content_ids: usize,
+    pub pack_copies: Option<PackCopiesChecked>,
     /// (content, destination) pairs where the destination does not hold the
     /// blob: it is not there, it is there without a record of it, or what is
-    /// there is not the blob on record.
+    /// there is not the blob on record. For packs, this counts (chunk,
+    /// destination) pairs owed to a version with no counted copy.
     pub missing: usize,
     /// Recorded copies of content that no version has, which are gone or
     /// damaged. Nothing is missing by that; but a run that finds the content
     /// again goes by the record, so a repair drops it.
     pub unused_missing: usize,
-    /// How many of the copies counted above are in place but are not the blob
-    /// on record: another size, or (when the copy was read) other bytes.
+    /// How many missing blob or pack copies have another size or other bytes.
     pub damaged: usize,
     /// Contents that a repair found in a copy that was in place without a
     /// record, when no recorded copy could be used: its bytes are those of the
@@ -145,6 +152,13 @@ pub struct VerifyReport {
     /// The copies concerned are on record as they were; everything else was
     /// checked (and repaired) all the same. A command that has any has failed.
     pub troubles: Sample,
+}
+
+/// Copy counts for a pack catalog.
+#[derive(Default)]
+pub struct PackCopiesChecked {
+    pub checked: usize,
+    pub missing: usize,
 }
 
 /// What a report keeps of a list that can be as long as the backup (a
@@ -240,6 +254,7 @@ impl VerifyReport {
         Self {
             destinations,
             content_ids,
+            pack_copies: None,
             missing: 0,
             unused_missing: 0,
             damaged: 0,
@@ -318,6 +333,7 @@ pub async fn verify_to(
     let config_dir = std::path::absolute(config_dir)?;
     let (catalog, lock) = open_catalog(&config_dir, name, repair)?;
     let repair = lock.is_some();
+    let layout = checked_layout(catalog.clone(), repair).await?;
 
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
@@ -394,7 +410,7 @@ pub async fn verify_to(
         .then(|| Began::of(&catalog, &configured))
         .transpose()?;
     let failure = check_contents(
-        &catalog,
+        (&catalog, layout),
         depth,
         &stores,
         repairing,
@@ -417,12 +433,12 @@ pub async fn verify_to(
     }
 
     if let Some(lock) = lock {
-        let checked: Vec<i64> = stores
-            .iter()
-            .map(|dest| dest.id)
-            .filter(|dest_id| failure.is_none() && !unresolved.contains(dest_id))
-            .collect();
-        hold_checked(lock, catalog, checked).await?;
+        let stores = if failure.is_none() {
+            stores.as_slice()
+        } else {
+            &[]
+        };
+        hold_checked(lock, catalog, stores, &unresolved).await?;
     }
     if let Some(err) = failure {
         return Err(err);
@@ -434,12 +450,39 @@ pub async fn verify_to(
     Ok(report)
 }
 
+async fn checked_layout(catalog: SqliteCatalog, repair: bool) -> Result<Layout> {
+    let layout = tokio::task::spawn_blocking(move || catalog.check()).await??;
+    ensure!(
+        !repair || layout == Layout::Blobs,
+        "Pack repair is unavailable"
+    );
+    Ok(layout)
+}
+
 /// How many contents a check takes from the catalog at a time. The tests
 /// take two, so that every check goes through several pages.
 #[cfg(not(test))]
 const CONTENTS_PAGE: usize = 4096;
 #[cfg(test)]
 const CONTENTS_PAGE: usize = 2;
+
+/// Dispatch the copy check using the layout stored in the catalog.
+async fn check_contents(
+    (catalog, layout): (&SqliteCatalog, Layout),
+    depth: Depth,
+    stores: &[Dest],
+    repair: Option<Repair<'_>>,
+    report: &mut VerifyReport,
+    unresolved: &mut HashSet<i64>,
+) -> Result<Option<anyhow::Error>> {
+    match layout {
+        Layout::Blobs => check_blobs(catalog, depth, stores, repair, report, unresolved).await,
+        Layout::Packs => {
+            packs::check(catalog, depth, stores, report).await?;
+            Ok(None)
+        }
+    }
+}
 
 /// Check (and, with `repair`, repair) every content that `catalog` has at
 /// `stores`, as far as `depth` says, into `report`; the destinations where an
@@ -470,7 +513,7 @@ const CONTENTS_PAGE: usize = 2;
 /// # Errors
 /// Returns an error if the catalog cannot be read, or the copies found in
 /// place cannot be recorded.
-async fn check_contents(
+async fn check_blobs(
     catalog: &SqliteCatalog,
     depth: Depth,
     stores: &[Dest],
@@ -635,8 +678,14 @@ fn scratch_for(repair: bool, temp_dir: &Path) -> Result<Scratch> {
 async fn hold_checked(
     lock: Arc<CatalogLock>,
     catalog: SqliteCatalog,
-    checked: Vec<i64>,
+    stores: &[Dest],
+    unresolved: &HashSet<i64>,
 ) -> Result<()> {
+    let checked: Vec<i64> = stores
+        .iter()
+        .map(|dest| dest.id)
+        .filter(|dest_id| !unresolved.contains(dest_id))
+        .collect();
     tokio::task::spawn_blocking(move || {
         // The transaction goes through on this thread even when the caller no
         // longer waits for the report.

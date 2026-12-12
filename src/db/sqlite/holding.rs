@@ -1,11 +1,45 @@
 //! Holding and catalog credit for versions stored in packs.
 
-use super::NamesOf;
+use super::{NamesOf, SqliteCatalog};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 #[cfg(test)]
 mod tests;
+
+impl SqliteCatalog {
+    /// Chunks used by any version with no counted copy at this destination.
+    /// Start with the chunk index so a page needs no deduplication or sort.
+    pub(crate) fn missing_chunks_page(
+        &self,
+        dest_id: i64,
+        first: i64,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.chunk_id FROM Chunks AS c
+             WHERE c.chunk_id >= ?2
+               AND EXISTS (
+                   SELECT 1 FROM ContentChunks AS cc
+                   CROSS JOIN Entries AS e ON e.file_id = cc.content_id
+                   WHERE cc.chunk_id = c.chunk_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM Encodings AS enc
+                   CROSS JOIN PackEntries AS pe USING (enc_id)
+                   CROSS JOIN PackCopies AS pc USING (pack_id)
+                   WHERE enc.chunk_id = c.chunk_id AND pc.dest_id = ?1
+                     AND pc.state IN ('uploaded', 'verified')
+               )
+             ORDER BY c.chunk_id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![dest_id, first, i64::try_from(limit)?], |row| {
+            row.get(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
 
 // Only uploaded and verified copies count. When prune moves a copy to
 // retiring, it must call lose_pack_holding in the same transaction.

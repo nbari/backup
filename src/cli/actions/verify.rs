@@ -88,6 +88,30 @@ fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Optio
 /// record of a copy that is gone still stands (the next run would go by it). A
 /// repair has dealt with both, except for the content it could not recover.
 fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Option<String> {
+    if let Some(packs) = &report.pack_copies {
+        let mut lacks = Vec::new();
+        if packs.missing > 0 {
+            lacks.push(format!(
+                "{} recorded pack copy(ies) are gone or damaged.{}",
+                packs.missing,
+                damaged_note(report)
+            ));
+        }
+        if report.missing > 0 {
+            lacks.push(format!(
+                "{} owed chunk copy(ies) are missing.",
+                report.missing
+            ));
+        }
+        if !report.lost_catalogs.is_empty() {
+            lacks.push(format!(
+                "What was backed up last cannot be recovered from {} destination(s) alone.",
+                report.lost_catalogs.len()
+            ));
+        }
+        return (!lacks.is_empty()).then(|| lacks.join("\n"));
+    }
+
     if repair {
         let mut lacks = Vec::new();
         if !report.unrecoverable.is_empty() {
@@ -215,6 +239,11 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
              published there again:",
             report.lost_catalogs.len()
         );
+    } else if report.pack_copies.is_some() {
+        println!(
+            "What was backed up last cannot be recovered from {} destination(s) alone.",
+            report.lost_catalogs.len()
+        );
     } else {
         println!(
             "What was backed up last cannot be recovered from {} destination(s) alone: the \
@@ -229,6 +258,25 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
 }
 
 fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
+    if let Some(packs) = &report.pack_copies {
+        println!(
+            "Checked {} recorded pack copy(ies) across {} destination(s) for \"{name}\".",
+            packs.checked, report.destinations
+        );
+        if packs.missing > 0 {
+            println!(
+                "Gone or damaged pack copies: {}.{}",
+                packs.missing,
+                damaged_note(report)
+            );
+        }
+        if report.missing > 0 {
+            println!("Missing owed chunk copies: {}.", report.missing);
+        }
+        print_lost_catalogs(name, repair, deep, report);
+        return;
+    }
+
     println!(
         "Verified {} content object(s) across {} destination(s) for \"{name}\".",
         report.content_ids, report.destinations
@@ -372,6 +420,7 @@ mod tests {
         VerifyReport {
             destinations: 2,
             content_ids: 5,
+            pack_copies: None,
             missing: 0,
             unused_missing: 0,
             damaged: 0,

@@ -26,6 +26,7 @@ use std::{
 };
 use x25519_dalek::PublicKey;
 
+mod check;
 mod contents;
 mod holding;
 mod pack_supply;
@@ -33,7 +34,7 @@ mod packs;
 use contents::layout_in;
 pub use contents::{Layout, ManifestChunk, Recorded};
 pub(crate) use pack_supply::PackSource;
-pub(crate) use packs::EncodingSource;
+pub(crate) use packs::{EncodingSource, PackToCheck};
 pub use packs::{PackEntry, PackIntent, PackProposal};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
@@ -1959,6 +1960,7 @@ impl SqliteCatalog {
         // What is sealed opens as a catalog: one that a recovery would refuse
         // is never published.
         check_catalog_format(&snapshot)?;
+        check::catalog(&snapshot)?;
         snapshot
             .close()
             .map_err(|(_, err)| anyhow!("The copy of the catalog cannot be closed: {err}"))?;
