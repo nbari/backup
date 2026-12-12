@@ -161,7 +161,9 @@ while every user still runs the blob path, so `just test` stays green.
   skipped when every target holds every chunk. Otherwise each chunk a target
   lacks is copied as the whole pack from a reachable holder (digest-checked,
   once per pack per run) or, failing that, sealed from source (`seal_chunks`
-  with `needed` = no recorded copy at some target). A content not on record is sealed
+  with `needed` = no recorded copy at some target still in the run, read
+  when it is called; a target whose pack write fails leaves the run, so a
+  chunk of that pack is not sealed again by every later file). A content not on record is sealed
   and recorded with `record_content`. Packs sealed in the run go to every
   target in the run. `Supplier` gets a pack variant. `record_scan` holds
   incrementally. `RunBackupResult.stored_blobs` → packs stored.

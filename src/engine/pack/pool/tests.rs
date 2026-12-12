@@ -194,6 +194,34 @@ fn dropping_a_worker_reports_the_loss_of_a_chunk_another_worker_skipped() -> Res
 }
 
 #[test]
+fn a_dropped_worker_keeps_its_slot_and_a_returned_one_is_not_counted_twice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (pool, _finished) = pool(dir.path(), 2, 1);
+    let first = pool.checkout().context("No first worker available")?;
+    let second = pool.checkout().context("No second worker available")?;
+    assert!(pool.checkout().is_none());
+
+    // An empty worker dropped on an error path: nothing is lost, and its
+    // slot comes back.
+    drop(first);
+    assert!(!pool.lost());
+    let again = pool
+        .checkout()
+        .context("The dropped worker's slot is gone")?;
+
+    // Returned and finished workers give back exactly their own slot.
+    second.check_in();
+    again.check_in();
+    let one = pool.checkout().context("No worker after check-in")?;
+    let two = pool.checkout().context("No second worker after check-in")?;
+    assert!(pool.checkout().is_none());
+    one.finish()?;
+    two.finish()?;
+    assert!(pool.checkout().is_none());
+    Ok(())
+}
+
+#[test]
 fn a_failed_pack_finish_reports_the_loss_and_forgets_its_claims() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (pool, finished) = PackPool::new(

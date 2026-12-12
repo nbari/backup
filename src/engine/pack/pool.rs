@@ -59,7 +59,10 @@ impl PackClaims {
     /// destination it goes to. The writer does this before receiving another
     /// pack, so the writer holds at most one pack outside the bounded queue.
     /// `needed(hash)` means some destination of the run has no recorded copy
-    /// of the chunk.
+    /// of the chunk. After a release, a destination that fails a pack write leaves the run's targets for the
+    /// rest of the run, and `needed` reads the catalog when it is called and
+    /// counts only the targets still in the run; otherwise every later file
+    /// with a chunk of that pack would seal it again.
     pub(crate) fn release(mut self) {
         self.chunks.forget(&std::mem::take(&mut self.hashes));
     }
@@ -124,6 +127,7 @@ impl PackPool {
         Some(PackWorker {
             pool: Arc::clone(self),
             builder,
+            settled: false,
         })
     }
 
@@ -150,6 +154,8 @@ impl Drop for PackPool {
 pub(crate) struct PackWorker {
     pool: Arc<PackPool>,
     builder: Option<PackBuilder>,
+    /// Returned or finished: its slot is accounted for.
+    settled: bool,
 }
 
 impl PackWorker {
@@ -192,6 +198,7 @@ impl PackWorker {
 
     /// Return the worker after a file, keeping its partial pack.
     pub(crate) fn check_in(mut self) {
+        self.settled = true;
         self.pool
             .idle
             .lock()
@@ -202,6 +209,7 @@ impl PackWorker {
     /// Send the last partial pack and retire the worker. Check the result.
     /// Call from `spawn_blocking` or a dedicated thread only.
     pub(crate) fn finish(mut self) -> Result<()> {
+        self.settled = true;
         Self::send_pack(&self.pool, &mut self.builder, None)
     }
 
@@ -240,6 +248,16 @@ impl Drop for PackWorker {
         if let Some(builder) = self.builder.take() {
             self.pool.chunks.lose(&builder.chunks);
         }
+        if self.settled {
+            return;
+        }
+        // A worker dropped on an error path keeps its slot, so the run can
+        // still check out and finish every worker.
+        self.pool
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(None);
     }
 }
 

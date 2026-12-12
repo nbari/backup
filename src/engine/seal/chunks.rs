@@ -32,7 +32,9 @@ impl Sealing {
     /// offered to the worker remain valid encodings of the bytes it read.
     /// `needed(hash)` means some destination of the run has no recorded copy
     /// of the chunk. An in-flight claim skips that check until the pack's write
-    /// is on record or has failed at every destination it goes to.
+    /// is on record or has failed at every destination it goes to. A target
+    /// whose pack write failed has left the run, and `needed` reads the
+    /// catalog when it is called and counts only the targets still in it.
     /// Call from `spawn_blocking` or a dedicated thread only.
     pub(crate) fn seal_chunks(
         &self,
