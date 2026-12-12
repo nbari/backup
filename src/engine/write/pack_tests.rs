@@ -55,6 +55,22 @@ impl Fixture {
         Ok(Connection::open(self.dir.path().join("t.db"))?)
     }
 
+    fn local_pack_path(&self, key: &ObjectKey) -> Result<PathBuf> {
+        let ObjectKey::Pack(hash, _) = key else {
+            anyhow::bail!("missing pack key")
+        };
+        let name = hash.to_hex();
+        let shard = name.get(..2).context("short pack hash")?;
+        let path = self
+            .dir
+            .path()
+            .join("destination/packs")
+            .join(shard)
+            .join(name);
+        std::fs::create_dir_all(path.parent().context("missing shard")?)?;
+        Ok(path)
+    }
+
     fn propose(&self) -> Result<(Spooled, ObjectKey)> {
         let mut builder = PackBuilder::new(&self.scratch)?;
         builder.push(b"one chunk", &[9; 32])?;
@@ -211,10 +227,10 @@ async fn a_stop_before_record_leaves_a_pack_for_reconciliation() -> Result<()> {
 
 #[tokio::test]
 async fn a_retry_sends_the_same_spooled_pack() -> Result<()> {
-    let fx = Fixture::new()?;
+    let mut fx = Fixture::new()?;
     let (mock, s3) = s3::mocked().await?;
     let store = Store::S3(s3);
-    let _memory = fx.scratch.pack_spool(usize::MAX)?;
+    fx.scratch = Scratch::with_pack_budget(fx.dir.path(), 0);
     let (pack, key) = fx.propose()?;
     assert_eq!(pack.in_memory(), None);
     let mut wanted = Vec::new();
@@ -258,18 +274,7 @@ async fn a_foreign_pack_is_left_in_place_until_it_is_removed() -> Result<()> {
     let fx = Fixture::new()?;
     let (_, store) = fx.local()?;
     let (pack, key) = fx.propose()?;
-    let ObjectKey::Pack(hash, _) = key else {
-        anyhow::bail!("missing pack key")
-    };
-    let name = hash.to_hex();
-    let shard = name.get(..2).context("short pack hash")?;
-    let path = fx
-        .dir
-        .path()
-        .join("destination/packs")
-        .join(shard)
-        .join(name);
-    std::fs::create_dir_all(path.parent().context("missing shard")?)?;
+    let path = fx.local_pack_path(&key)?;
     std::fs::write(&path, b"foreign bytes")?;
 
     assert!(matches!(
@@ -283,6 +288,44 @@ async fn a_foreign_pack_is_left_in_place_until_it_is_removed() -> Result<()> {
     std::fs::remove_file(path)?;
     assert_eq!(fx.reconcile(&store).await?, []);
     assert_eq!(fx.catalog.pack_intents(&[fx.dest])?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pack_that_replaces_a_foreign_object_is_counted() -> Result<()> {
+    let fx = Fixture::new()?;
+    let (_, store) = fx.local()?;
+    let (pack, key) = fx.propose()?;
+    let path = fx.local_pack_path(&key)?;
+    let mut wanted = Vec::new();
+    pack.write_to(&mut wanted)?;
+    let mut foreign = wanted.clone();
+    *foreign.first_mut().context("empty pack")? ^= 1;
+    std::fs::write(&path, &foreign)?;
+
+    assert!(matches!(
+        write_pack(&fx.recorder, &store, fx.dest, &pack).await?,
+        Wrote::Foreign
+    ));
+    let conflict = fx.intent()?;
+    assert!(conflict.conflict);
+    assert_eq!(fx.reconcile(&store).await?, []);
+    assert_eq!(fx.intent()?, conflict);
+    assert_eq!(fx.copies()?, 0);
+    assert_eq!(std::fs::read(&path)?, foreign);
+
+    std::fs::write(&path, &wanted)?;
+    assert_eq!(fx.reconcile(&store).await?, []);
+    assert_eq!(fx.catalog.pack_intents(&[fx.dest])?, []);
+    assert_eq!(fx.copies()?, 1);
+    let rows: (i64, i64, i64) = fx.raw()?.query_row(
+        "SELECT (SELECT count(*) FROM Packs), (SELECT count(*) FROM PackEntries),
+                (SELECT count(*) FROM KeyWraps)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(rows, (1, 1, 1));
+    assert_eq!(std::fs::read(&path)?, wanted);
     Ok(())
 }
 

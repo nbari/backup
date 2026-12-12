@@ -32,7 +32,10 @@ pub(crate) struct PackBuilder {
 
 impl PackBuilder {
     pub(crate) fn new(scratch: &Scratch) -> Result<Self> {
-        let mut spool = scratch.pack_spool(PACK_MAX)?;
+        Self::with_spool(scratch.pack_spool(PACK_MAX)?)
+    }
+
+    fn with_spool(mut spool: Spool) -> Result<Self> {
         let mut salt = [0; SALT_LEN];
         rand::rng().fill_bytes(&mut salt);
         spool.write_all(&salt)?;

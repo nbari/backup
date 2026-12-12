@@ -2487,6 +2487,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_and_repair_settle_pack_writes_alongside_blob_versions() -> Result<()> {
+        use crate::db::sqlite::IntentFound;
         use crate::engine::{pack::PackBuilder, restore};
         use crate::storage::{local::LocalStore, store_pack};
 
@@ -2501,11 +2502,19 @@ mod tests {
         let scratch = Scratch::new(&fx.cfg);
         for by_run in [true, false] {
             let lock = fx.lock()?;
-            let mut builder = PackBuilder::new(&scratch)?;
-            builder.push(b"a chunk left by a stopped write", &fx.naming_key)?;
-            let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
-            catalog.propose_pack(&proposal, &[dest.id])?;
-            store_pack(&store, &pack).await?;
+            for conflicted in [false, true] {
+                let mut builder = PackBuilder::new(&scratch)?;
+                builder.push(b"a chunk left by a stopped write", &fx.naming_key)?;
+                let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+                let intents = catalog.propose_pack(&proposal, &[dest.id])?;
+                if conflicted {
+                    let [intent] = intents.as_slice() else {
+                        return Err(anyhow!("expected one pack intent"));
+                    };
+                    catalog.resolve_pack_intent(intent, IntentFound::Foreign)?;
+                }
+                store_pack(&store, &pack).await?;
+            }
             if by_run {
                 drop(lock);
                 assert_eq!(run_again(&fx).await?.stored_blobs, 0);
@@ -2520,7 +2529,7 @@ mod tests {
         assert_eq!(
             raw.query_row("SELECT count(*) FROM PackCopies", [], |row| row
                 .get::<_, i64>(0))?,
-            2
+            4
         );
         let original = fx.src.join("a.txt");
         fs::write(&original, b"changed bytes")?;

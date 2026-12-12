@@ -268,6 +268,37 @@ impl SqliteCatalog {
         Ok(intents)
     }
 
+    /// Make a conflicted write pending again after finding the whole pack.
+    ///
+    /// # Errors
+    /// Returns an error if the attempt has changed or the update fails.
+    pub(crate) fn reopen_pack_intent(&self, intent: &PackIntent) -> Result<()> {
+        ensure!(
+            intent.conflict,
+            "The write of pack {} was not a conflict",
+            intent.hash
+        );
+        let conn = self.pool.get()?;
+        let updated = conn
+            .prepare_cached(
+                "UPDATE PackIntents SET state = 'intended'
+             WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1 AND len = ?2)
+               AND dest_id = ?3 AND attempt = ?4 AND state = 'conflict'",
+            )?
+            .execute(params![
+                intent.hash.as_bytes().as_slice(),
+                i64::try_from(intent.len)?,
+                intent.dest_id,
+                intent.attempt,
+            ])?;
+        ensure!(
+            updated == 1,
+            "The conflict for pack {} is not on record as it was found",
+            intent.hash
+        );
+        Ok(())
+    }
+
     /// Give up an absent write, or keep a foreign object on record as a conflict.
     ///
     /// # Errors

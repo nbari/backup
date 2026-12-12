@@ -36,8 +36,11 @@ pub const SPOOL_MEMORY: usize = 4 << 20;
 /// How much is read of a spooled file at a time.
 const COPY_LEN: usize = 64 * 1024;
 
-/// The total space for pack bytes in memory, including packs ready to send.
-const PACK_MEMORY: usize = 256 << 20;
+/// The process-wide space for pack bodies, including packs ready to send.
+/// It excludes about one chunk, its compressed and sealed copy, and the
+/// zstd context per builder.
+pub(crate) const PACK_MEMORY: usize = 256 << 20;
+static PACK_MEMORY_LEFT: AtomicUsize = AtomicUsize::new(PACK_MEMORY);
 
 /// Makes the names of the files that have one for a moment unique in a
 /// process.
@@ -49,7 +52,7 @@ static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct Scratch {
     directory: Arc<Path>,
     in_memory: usize,
-    pack_memory: Arc<AtomicUsize>,
+    pack_budget: PackBudget,
     /// The length of the parts whose SHA-256 is taken, when it is.
     parts: Option<u64>,
 }
@@ -62,9 +65,22 @@ impl Scratch {
         Self {
             directory: Arc::from(directory.into()),
             in_memory: SPOOL_MEMORY,
-            pack_memory: Arc::new(AtomicUsize::new(PACK_MEMORY)),
+            pack_budget: PackBudget::Process,
             parts: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pack_budget(directory: impl Into<PathBuf>, bytes: usize) -> Self {
+        Self {
+            pack_budget: PackBudget::Isolated(Arc::new(AtomicUsize::new(bytes))),
+            ..Self::new(directory)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pack_memory_left(&self) -> usize {
+        self.pack_budget.available().load(Ordering::Relaxed)
     }
 
     /// Blobs are kept in files of `directory`, which is checked: a file
@@ -102,29 +118,29 @@ impl Scratch {
         self.spool_into(Body::Memory(Vec::new(), None))
     }
 
-    /// Reserve up to `max` bytes for a pack, shared with every clone of this
-    /// scratch. A pack that outgrows its reservation spills to disk.
+    /// Reserve `max` bytes from the process-wide budget, or start on disk.
+    /// A pack that outgrows its reservation spills to disk.
     pub(crate) fn pack_spool(&self, max: usize) -> io::Result<Spool> {
-        let available = self
-            .pack_memory
+        let reserved = self
+            .pack_budget
+            .available()
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                Some(left.saturating_sub(max))
+                left.checked_sub(max)
             })
-            .unwrap_or_else(|left| left);
-        let len = available.min(max);
-        let body = if len == 0 {
-            Body::File(self.file()?)
-        } else {
+            .is_ok();
+        let body = if reserved {
             let share = PackMemory {
-                available: self.pack_memory.clone(),
-                len,
+                budget: self.pack_budget.clone(),
+                len: max,
             };
             // Reserve once so growing a pack never needs two allocations.
             let mut bytes = Vec::new();
             bytes
-                .try_reserve_exact(len)
+                .try_reserve_exact(max)
                 .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
             Body::Memory(bytes, Some(share))
+        } else {
+            Body::File(self.file()?)
         };
         Ok(self.spool_into(body))
     }
@@ -194,15 +210,44 @@ impl Scratch {
     }
 }
 
-/// A pack keeps its reservation until it spills or its last reader drops it.
+#[derive(Clone, Debug)]
+enum PackBudget {
+    Process,
+    #[cfg(test)]
+    Isolated(Arc<AtomicUsize>),
+}
+
+impl PackBudget {
+    fn available(&self) -> &AtomicUsize {
+        match self {
+            Self::Process => &PACK_MEMORY_LEFT,
+            #[cfg(test)]
+            Self::Isolated(available) => available,
+        }
+    }
+}
+
+/// A builder holds space for a full pack. A finished pack holds only the
+/// space it uses until its last reader drops it.
 struct PackMemory {
-    available: Arc<AtomicUsize>,
+    budget: PackBudget,
     len: usize,
+}
+
+impl PackMemory {
+    fn shrink_to(&mut self, len: usize) {
+        self.budget
+            .available()
+            .fetch_add(self.len - len, Ordering::Relaxed);
+        self.len = len;
+    }
 }
 
 impl Drop for PackMemory {
     fn drop(&mut self) {
-        self.available.fetch_add(self.len, Ordering::Relaxed);
+        self.budget
+            .available()
+            .fetch_add(self.len, Ordering::Relaxed);
     }
 }
 
@@ -223,7 +268,11 @@ pub struct Spool {
 impl Spool {
     /// The blob that was written, with its digest.
     #[must_use]
-    pub fn finish(self) -> Spooled {
+    pub fn finish(mut self) -> Spooled {
+        if let Body::Memory(bytes, Some(share)) = &mut self.body {
+            bytes.shrink_to_fit();
+            share.shrink_to(bytes.capacity());
+        }
         Spooled {
             digest: self.digester.digest(),
             body: Arc::new(self.body),
@@ -454,29 +503,47 @@ mod tests {
     }
 
     #[test]
+    fn separate_scratch_directories_use_the_same_process_budget() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let first = Scratch::new(first.path());
+        let second = Scratch::ready(second.path())?;
+        assert!(std::ptr::eq(
+            first.pack_budget.available(),
+            second.pack_budget.available()
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn a_pack_spills_and_gives_back_its_memory_share() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let scratch = Scratch::new(dir.path());
-        scratch.pack_memory.store(100, Ordering::Relaxed);
+        let scratch = Scratch::with_pack_budget(dir.path(), 100);
         let mut first = scratch.pack_spool(70)?;
         let mut second = scratch.pack_spool(70)?;
-        first.write_all(&[1; 70])?;
-        second.write_all(&[2; 30])?;
-        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 0);
-        second.write_all(&[3])?;
-        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 30);
-        let spilled = second.finish();
+        first.write_all(&[1; 25])?;
+        second.write_all(b"short")?;
+        assert_eq!(scratch.pack_memory_left(), 30);
+        assert_eq!(second.finish().in_memory(), None);
+
+        let first = first.finish();
+        assert_eq!(scratch.pack_memory_left(), 75);
+        let mut third = scratch.pack_spool(70)?;
+        third.write_all(&[2; 70])?;
+        assert_eq!(scratch.pack_memory_left(), 5);
+        third.write_all(&[3])?;
+        assert_eq!(scratch.pack_memory_left(), 75);
+        let spilled = third.finish();
         assert_eq!(spilled.in_memory(), None);
         let mut bytes = Vec::new();
         spilled.write_to(&mut bytes)?;
-        assert_eq!(bytes, [[2; 30].as_slice(), &[3]].concat());
+        assert_eq!(bytes, [[2; 70].as_slice(), &[3]].concat());
 
-        let first = first.finish();
         let queued = first.clone();
         drop(first);
-        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 30);
+        assert_eq!(scratch.pack_memory_left(), 75);
         drop(queued);
-        assert_eq!(scratch.pack_memory.load(Ordering::Relaxed), 100);
+        assert_eq!(scratch.pack_memory_left(), 100);
         Ok(())
     }
 
