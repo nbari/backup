@@ -12,7 +12,7 @@ use base64::{Engine as _, engine::general_purpose};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef},
 };
 use scheduled_thread_pool::{OnPoolDropBehavior, ScheduledThreadPool};
@@ -25,6 +25,9 @@ use std::{
     sync::Arc,
 };
 use x25519_dalek::PublicKey;
+
+mod packs;
+pub use packs::{PackEntry, PackIntent, PackProposal};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
 /// other number is refused: there are no migrations yet, and a format this
@@ -53,8 +56,8 @@ use x25519_dalek::PublicKey;
 /// stat cache, format 16 recorded regular files only, and format 17 kept the
 /// modification time of an entry in nanoseconds, which do not reach past 2262.
 /// Format 23 had no fields left out of a cache row and no volume identity of
-/// a mount point.
-pub(crate) const CATALOG_FORMAT: i64 = 24;
+/// a mount point. Format 24 had no pack maps or pack write records.
+pub(crate) const CATALOG_FORMAT: i64 = 25;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -643,7 +646,11 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the key cannot be stored.
     pub fn save_public_key(&self, public_key: &PublicKey) -> Result<()> {
-        save_public_key_in(&*self.pool.get()?, public_key)
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        save_public_key_in(&tx, public_key)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Save the definition of a new backup in one transaction: its public
@@ -2977,6 +2984,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     )?;
     tx.execute_batch(&[ENTRY_INDEXES, STAT_CACHE_SCHEMA, LINK_SCHEMA, UNREAD_SCHEMA].concat())?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
+    tx.execute_batch(packs::SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     tx.commit()?;
@@ -3386,11 +3394,16 @@ fn digest_of(bytes: Vec<u8>) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("A digest in the catalog is damaged"))
 }
 
-fn save_public_key_in(conn: &Connection, public_key: &PublicKey) -> Result<()> {
+fn save_public_key_in(conn: &Transaction<'_>, public_key: &PublicKey) -> Result<()> {
+    // Pack keys are wrapped to the backup public key while there is one recipient.
     let public_key_b64 = general_purpose::STANDARD.encode(public_key.as_bytes());
     conn.execute(
         "INSERT INTO Config (name, value) VALUES ('public_key', ?1)",
         params![public_key_b64],
+    )?;
+    conn.execute(
+        "INSERT INTO Recipients (public_key) VALUES (?1)",
+        [public_key.as_bytes().as_slice()],
     )?;
     Ok(())
 }
@@ -3700,6 +3713,8 @@ fn unmoved_disk(tx: &Connection, destinations: &[&String], adding: bool) -> Resu
         let records: bool = tx.query_row(
             "SELECT floor_gen > 0 OR acked_gen > 0
                  OR EXISTS (SELECT 1 FROM BlobCopies WHERE dest_id = ?1)
+                 OR EXISTS (SELECT 1 FROM PackCopies WHERE dest_id = ?1)
+                 OR EXISTS (SELECT 1 FROM PackIntents WHERE dest_id = ?1)
                  OR EXISTS (SELECT 1 FROM HeldVersions WHERE dest_id = ?1)
                  OR EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1)
                  OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1)
@@ -3722,7 +3737,7 @@ fn unmoved_disk(tx: &Connection, destinations: &[&String], adding: bool) -> Resu
 
 /// [`SqliteCatalog::set_destinations`], in `tx`.
 fn set_destinations_in(
-    tx: &Connection,
+    tx: &Transaction<'_>,
     destinations: &[String],
     idents: &Idents,
 ) -> Result<Vec<(String, String)>> {
@@ -3805,10 +3820,7 @@ fn set_destinations_in(
     let mut changed = !reattached.is_empty() || moved;
     for destination in configured_destinations(tx)? {
         if !destinations.contains(&&destination.target) {
-            tx.execute(
-                "DELETE FROM Destinations WHERE dest_id = ?1",
-                params![destination.id],
-            )?;
+            packs::delete_destination(tx, destination.id)?;
             changed = true;
         }
     }
@@ -3870,7 +3882,12 @@ fn destination_of_identity(
 /// from: another destination on record at it is detached (its records kept,
 /// its target the detached one of its kind), and an S3 destination there
 /// that was never enrolled is removed (nothing is on record of it).
-fn give_up_place(tx: &Connection, there: &str, dest_id: i64, rebound: &mut Rebound) -> Result<()> {
+fn give_up_place(
+    tx: &Transaction<'_>,
+    there: &str,
+    dest_id: i64,
+    rebound: &mut Rebound,
+) -> Result<()> {
     let found: Option<(i64, String, Option<Vec<u8>>)> = tx
         .query_row(
             "SELECT dest_id, kind, ident FROM Destinations WHERE target = ?1 AND dest_id != ?2",
@@ -3888,10 +3905,7 @@ fn give_up_place(tx: &Connection, there: &str, dest_id: i64, rebound: &mut Rebou
         .and_then(|ident| <[u8; 16]>::try_from(ident).ok())
     else {
         if other_kind == DestinationKind::S3 {
-            tx.execute(
-                "DELETE FROM Destinations WHERE dest_id = ?1",
-                params![other],
-            )?;
+            packs::delete_destination(tx, other)?;
             rebound.removed.push(shown);
             return Ok(());
         }
@@ -5116,11 +5130,11 @@ mod tests {
     type Open = fn(&Path) -> Result<SqliteCatalog>;
 
     /// The content a test calls `label`.
-    fn id(label: &str) -> ContentId {
+    pub(super) fn id(label: &str) -> ContentId {
         ContentId::named(label)
     }
 
-    fn public_key() -> PublicKey {
+    pub(super) fn public_key() -> PublicKey {
         PublicKey::from(&StaticSecret::from([7u8; 32]))
     }
 
@@ -5159,7 +5173,7 @@ mod tests {
     }
 
     /// Record a full scan of `files` (path bytes and content id) as a new version.
-    fn scan(catalog: &SqliteCatalog, files: &[(&[u8], &str)]) -> Result<i64> {
+    pub(super) fn scan(catalog: &SqliteCatalog, files: &[(&[u8], &str)]) -> Result<i64> {
         scan_storing(catalog, files, &[])
     }
 
@@ -5209,7 +5223,9 @@ mod tests {
     }
 
     /// A catalog with these two destinations, enrolled where they are local.
-    fn catalog_with(targets: &[&str; 2]) -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
+    pub(super) fn catalog_with(
+        targets: &[&str; 2],
+    ) -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
         let (dir, catalog) = catalog()?;
         let targets = targets.map(str::to_string);
         catalog.save_destinations(&targets, &idents_of(&targets))?;
@@ -5904,7 +5920,7 @@ mod tests {
     }
 
     /// `catalog_gen`, `rekey_gen` and `copies_changed_gen`.
-    fn generations(catalog: &SqliteCatalog) -> Result<(i64, i64, i64)> {
+    pub(super) fn generations(catalog: &SqliteCatalog) -> Result<(i64, i64, i64)> {
         Ok(catalog.pool.get()?.query_row(
             "SELECT catalog_gen, rekey_gen, copies_changed_gen FROM Generations",
             [],
@@ -7123,7 +7139,10 @@ mod tests {
     }
 
     /// What a version restores, as path bytes and content id, sorted.
-    fn restored(catalog: &SqliteCatalog, version: i64) -> Result<Vec<(Vec<u8>, ContentId)>> {
+    pub(super) fn restored(
+        catalog: &SqliteCatalog,
+        version: i64,
+    ) -> Result<Vec<(Vec<u8>, ContentId)>> {
         let mut entries: Vec<(Vec<u8>, ContentId)> = catalog
             .restore_entries(version)?
             .into_iter()

@@ -1040,6 +1040,15 @@ mod tests {
     /// disk is not where it is. Given up alone, it goes with its records.
     #[test]
     fn a_disk_with_records_is_not_moved_to_a_disk_without_its_marker() -> Result<()> {
+        refuse_moving_a_disk_with_records(false)
+    }
+
+    #[test]
+    fn a_disk_with_a_pack_copy_is_not_moved_to_a_disk_without_its_marker() -> Result<()> {
+        refuse_moving_a_disk_with_records(true)
+    }
+
+    fn refuse_moving_a_disk_with_records(pack_copy: bool) -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let disk = temp_dir.path().join("disk");
         let disk_target = disk.to_string_lossy().into_owned();
@@ -1054,11 +1063,27 @@ mod tests {
         let legacy = temp_dir.path().join("S3:CANARY");
         std::os::unix::fs::symlink(&disk, &legacy)?;
         let db = temp_dir.path().join("demo.db");
-        rusqlite::Connection::open(&db)?.execute(
-            "UPDATE Destinations SET target = ?1, floor_gen = 1, floor_head = zeroblob(32)
-             WHERE target = ?2",
+        let raw = rusqlite::Connection::open(&db)?;
+        raw.execute(
+            "UPDATE Destinations SET target = ?1 WHERE target = ?2",
             [legacy.to_string_lossy().as_ref(), disk_target.as_str()],
         )?;
+        if pack_copy {
+            raw.execute_batch("INSERT INTO Packs (hash, len) VALUES (zeroblob(32), 22)")?;
+            raw.execute(
+                "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
+                 SELECT pack_id, dest_id, 'uploaded', 1 FROM Packs CROSS JOIN Destinations
+                 WHERE target = ?1",
+                [legacy.to_string_lossy().as_ref()],
+            )?;
+        } else {
+            raw.execute(
+                "UPDATE Destinations SET floor_gen = 1, floor_head = zeroblob(32)
+                 WHERE target = ?1",
+                [legacy.to_string_lossy().as_ref()],
+            )?;
+        }
+        drop(raw);
         let before = SqliteCatalog::open_to_read(&db)?.destinations()?;
         let was = before
             .iter()

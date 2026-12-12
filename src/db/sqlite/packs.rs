@@ -1,0 +1,526 @@
+//! Pack maps and the writes that keep them on record.
+
+use super::{IntentFound, Refused, SqliteCatalog, digest_of, holds_records, note_copies_changed};
+use crate::{
+    storage::PackHash,
+    utils::{
+        chunk::{ChunkHash, KeyId, PackKeyWrap},
+        hash::BlobDigest,
+    },
+};
+use anyhow::{Result, anyhow, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+mod tests;
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE Recipients (
+    recipient_id INTEGER PRIMARY KEY,
+    public_key   BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32)
+) STRICT;
+
+CREATE TABLE Keys (                -- one per pack key
+    key_id INTEGER PRIMARY KEY,
+    ident  BLOB NOT NULL UNIQUE CHECK (length(ident) = 16),  -- in the wrap's AAD
+    kind   TEXT NOT NULL CHECK (kind IN ('pack', 'catalog')),
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+) STRICT;
+
+CREATE TABLE KeyWraps (
+    key_id INTEGER NOT NULL REFERENCES Keys(key_id),
+    recipient_id INTEGER NOT NULL REFERENCES Recipients(recipient_id),
+    ephemeral_public_key BLOB NOT NULL CHECK (length(ephemeral_public_key) = 32),
+    wrapped BLOB NOT NULL CHECK (length(wrapped) = 61),
+    PRIMARY KEY (key_id, recipient_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE Chunks (
+    chunk_id INTEGER PRIMARY KEY,
+    hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+    size INTEGER NOT NULL CHECK (size BETWEEN 1 AND 4194304)
+) STRICT;
+
+CREATE TABLE Encodings (
+    enc_id   INTEGER PRIMARY KEY,
+    chunk_id INTEGER NOT NULL REFERENCES Chunks(chunk_id),
+    key_id   INTEGER NOT NULL REFERENCES Keys(key_id),
+    seq      INTEGER NOT NULL CHECK (seq >= 0),
+    codec    INTEGER NOT NULL CHECK (codec IN (0, 1)),
+    enc_len  INTEGER NOT NULL CHECK (enc_len > 0),
+    enc_hash BLOB NOT NULL CHECK (length(enc_hash) = 32),
+    UNIQUE (key_id, seq)
+) STRICT;
+CREATE INDEX idx_encodings_chunk ON Encodings(chunk_id);
+
+CREATE TABLE Packs (
+    pack_id INTEGER PRIMARY KEY,
+    hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+    len  INTEGER NOT NULL CHECK (len > 0 AND len <= 41943040)
+) STRICT;
+
+CREATE TABLE PackEntries (
+    pack_id INTEGER NOT NULL REFERENCES Packs(pack_id),
+    offset  INTEGER NOT NULL CHECK (offset >= 0),
+    enc_id  INTEGER NOT NULL REFERENCES Encodings(enc_id),
+    PRIMARY KEY (pack_id, offset)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX idx_packentries_encoding ON PackEntries(enc_id, pack_id);
+
+CREATE TABLE PackCopies (
+    pack_id INTEGER NOT NULL REFERENCES Packs(pack_id),
+    dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
+    state   TEXT NOT NULL CHECK (state IN ('uploaded', 'verified', 'retiring')),
+    recorded_gen INTEGER NOT NULL CHECK (recorded_gen >= 1),
+    uploaded_at INTEGER, verified_at INTEGER,
+    PRIMARY KEY (pack_id, dest_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_packcopies_destination ON PackCopies(dest_id, pack_id);
+
+CREATE TABLE PackIntents (
+    pack_id INTEGER NOT NULL REFERENCES Packs(pack_id),
+    dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
+    state   TEXT NOT NULL CHECK (state IN ('intended', 'conflict')),
+    attempt INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (pack_id, dest_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_packintents_destination ON PackIntents(dest_id, pack_id);
+";
+
+/// One encoding in the pack, in order of its byte offset.
+#[derive(Clone, Copy)]
+pub struct PackEntry {
+    pub chunk: ChunkHash,
+    pub size: u64,
+    pub key: KeyId,
+    pub seq: u64,
+    pub codec: u8,
+    pub offset: u64,
+    pub digest: BlobDigest,
+}
+
+/// An immutable map of a pack and the wraps of its new keys.
+pub struct PackProposal<'a> {
+    pub hash: PackHash,
+    pub len: u64,
+    pub entries: &'a [PackEntry],
+    pub wraps: &'a [PackKeyWrap],
+}
+
+/// A pack write as reconciliation found it on record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackIntent {
+    pub hash: PackHash,
+    pub len: u64,
+    pub dest_id: i64,
+    pub attempt: i64,
+    pub conflict: bool,
+}
+
+impl SqliteCatalog {
+    /// Record a pack map, its keys and its initial write attempts together.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid map, an unwritable destination, or a
+    /// catalog write failure. The whole proposal is rolled back on error.
+    pub fn propose_pack(
+        &self,
+        proposal: &PackProposal<'_>,
+        dests: &[i64],
+    ) -> Result<Vec<PackIntent>> {
+        ensure!(!dests.is_empty(), "A pack proposal needs a destination");
+        let wraps = validate_map(proposal)?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recipient =
+            tx.query_row("SELECT recipient_id FROM Recipients", [], |row| row.get(0))?;
+        let pack_id = tx.query_row(
+            "INSERT INTO Packs (hash, len) VALUES (?1, ?2) RETURNING pack_id",
+            params![
+                proposal.hash.as_bytes().as_slice(),
+                i64::try_from(proposal.len)?
+            ],
+            |row| row.get(0),
+        )?;
+        let mut keys = HashMap::new();
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO PackEntries (pack_id, offset, enc_id) VALUES (?1, ?2, ?3)",
+            )?;
+            for entry in proposal.entries {
+                let key_id = match keys.entry(entry.key) {
+                    std::collections::hash_map::Entry::Occupied(key) => *key.get(),
+                    std::collections::hash_map::Entry::Vacant(key) => *key.insert(record_key(
+                        &tx,
+                        recipient,
+                        &entry.key,
+                        wraps.get(&entry.key).copied(),
+                    )?),
+                };
+                let enc_id = record_encoding(&tx, key_id, entry)?;
+                insert.execute(params![pack_id, i64::try_from(entry.offset)?, enc_id])?;
+            }
+        }
+        let intents = dests
+            .iter()
+            .map(|&dest_id| {
+                holds_records(&tx, dest_id)?;
+                let attempt = insert_intent(&tx, pack_id, dest_id)?;
+                Ok(PackIntent {
+                    hash: proposal.hash,
+                    len: proposal.len,
+                    dest_id,
+                    attempt,
+                    conflict: false,
+                })
+            })
+            .collect::<Result<_>>()?;
+        tx.commit()?;
+        Ok(intents)
+    }
+
+    /// Record a write of an existing pack, or return its pending attempt.
+    ///
+    /// # Errors
+    /// Returns an error if the pack is unknown, a copy or a conflict is on
+    /// record there, the destination cannot hold records, or the write fails.
+    pub fn intend_pack_write(&self, hash: PackHash, dest_id: i64) -> Result<i64> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        holds_records(&tx, dest_id)?;
+        let (pack_id, _) = pack_at(&tx, hash)?;
+        let counted: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2)",
+            params![pack_id, dest_id],
+            |row| row.get(0),
+        )?;
+        if counted {
+            return Err(Refused(format!(
+                "Cannot write pack {hash}: a copy is on record there"
+            ))
+            .into());
+        }
+        let attempt = match intent_at(&tx, pack_id, dest_id)? {
+            Some((attempt, false)) => attempt,
+            Some((_, true)) => {
+                return Err(Refused(format!(
+                    "Cannot write pack {hash}: another object is at its name there, and is left as it is"
+                ))
+                .into());
+            }
+            None => insert_intent(&tx, pack_id, dest_id)?,
+        };
+        tx.commit()?;
+        Ok(attempt)
+    }
+
+    /// Count a durable copy and consume the write attempt that put it there.
+    ///
+    /// # Errors
+    /// Returns an error if the attempt is absent, stale, or in conflict, or
+    /// if the copy and its publication debt cannot be recorded.
+    pub fn record_pack_copy(&self, hash: PackHash, dest_id: i64, attempt: i64) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        holds_records(&tx, dest_id)?;
+        let (pack_id, _) = pack_at(&tx, hash)?;
+        ensure!(
+            intent_at(&tx, pack_id, dest_id)? == Some((attempt, false)),
+            "Cannot record a copy of pack {hash}: that write was not intended there"
+        );
+        let inserted = tx.execute(
+            "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, uploaded_at)
+             SELECT ?1, ?2, 'uploaded', catalog_gen + 1, unixepoch() FROM Generations",
+            params![pack_id, dest_id],
+        )?;
+        ensure!(inserted == 1, "Cannot record the generation of pack {hash}");
+        delete_intent(&tx, pack_id, dest_id)?;
+        note_copies_changed(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List pending attempts and conflicts at the selected destinations.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn pack_intents(&self, at: &[i64]) -> Result<Vec<PackIntent>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT Packs.hash, Packs.len, PackIntents.attempt, PackIntents.state = 'conflict'
+             FROM PackIntents JOIN Packs USING (pack_id)
+             WHERE PackIntents.dest_id = ?1 ORDER BY Packs.hash",
+        )?;
+        let mut intents = Vec::new();
+        for &dest_id in at {
+            let mut rows = stmt.query([dest_id])?;
+            while let Some(row) = rows.next()? {
+                intents.push(PackIntent {
+                    hash: PackHash::from_bytes(digest_of(row.get(0)?)?),
+                    len: u64::try_from(row.get::<_, i64>(1)?)?,
+                    dest_id,
+                    attempt: row.get(2)?,
+                    conflict: row.get(3)?,
+                });
+            }
+        }
+        Ok(intents)
+    }
+
+    /// Give up an absent write, or keep a foreign object on record as a conflict.
+    ///
+    /// # Errors
+    /// Returns an error if the attempt has changed or the update fails.
+    pub fn resolve_pack_intent(&self, intent: &PackIntent, found: IntentFound) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (pack_id, len) = pack_at(&tx, intent.hash)?;
+        ensure!(
+            len == intent.len
+                && intent_at(&tx, pack_id, intent.dest_id)?
+                    == Some((intent.attempt, intent.conflict)),
+            "The write of pack {} is not on record as it was found",
+            intent.hash
+        );
+        match found {
+            IntentFound::Absent => {
+                delete_intent(&tx, pack_id, intent.dest_id)?;
+                drop_orphan_pack(&tx, pack_id)?;
+            }
+            IntentFound::Foreign => {
+                tx.execute(
+                    "UPDATE PackIntents SET state = 'conflict' WHERE pack_id = ?1 AND dest_id = ?2",
+                    params![pack_id, intent.dest_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn validate_map<'a>(proposal: &PackProposal<'a>) -> Result<HashMap<KeyId, &'a PackKeyWrap>> {
+    ensure!(!proposal.entries.is_empty(), "A pack needs an encoding");
+    let mut offset = 16_u64;
+    let mut used_keys = HashSet::new();
+    for entry in proposal.entries {
+        ensure!(
+            entry.offset == offset && entry.digest.len > 0,
+            "Invalid encoding extent at offset {} in pack {}",
+            entry.offset,
+            proposal.hash
+        );
+        offset = offset
+            .checked_add(entry.digest.len)
+            .ok_or_else(|| anyhow!("Pack extent overflows"))?;
+        used_keys.insert(entry.key);
+    }
+    ensure!(offset == proposal.len, "Pack extents do not cover the pack");
+    let mut wraps = HashMap::new();
+    for wrap in proposal.wraps {
+        ensure!(
+            used_keys.contains(&wrap.key_id),
+            "Pack has a wrap for an unused key"
+        );
+        ensure!(
+            wraps.insert(wrap.key_id, wrap).is_none(),
+            "Pack has two wraps for one key"
+        );
+    }
+    Ok(wraps)
+}
+
+/// A reused key keeps its wrap. A new key must bring one for the recipient.
+fn record_key(
+    conn: &Connection,
+    recipient: i64,
+    key: &KeyId,
+    wrap: Option<&PackKeyWrap>,
+) -> Result<i64> {
+    conn.prepare_cached(
+        "INSERT INTO Keys (ident, kind) VALUES (?1, 'pack') ON CONFLICT (ident) DO NOTHING",
+    )?
+    .execute([key.as_slice()])?;
+    let id = conn
+        .prepare_cached("SELECT key_id FROM Keys WHERE ident = ?1 AND kind = 'pack'")?
+        .query_row([key.as_slice()], |row| row.get(0))?;
+    if let Some(wrap) = wrap {
+        conn.prepare_cached(
+            "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (key_id, recipient_id) DO NOTHING",
+        )?
+        .execute(params![
+            id,
+            recipient,
+            wrap.ephemeral_public_key.as_slice(),
+            wrap.wrapped
+        ])?;
+    }
+    let recorded: Option<(Vec<u8>, Vec<u8>)> = conn.prepare_cached(
+        "SELECT ephemeral_public_key, wrapped FROM KeyWraps WHERE key_id = ?1 AND recipient_id = ?2",
+    )?.query_row(params![id, recipient], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let Some((ephemeral, wrapped)) = recorded else {
+        return Err(anyhow!("Pack key has no wrap for the recipient"));
+    };
+    ensure!(
+        wrap.is_none_or(|wrap| ephemeral == wrap.ephemeral_public_key && wrapped == wrap.wrapped),
+        "Pack key wrap differs from the one on record"
+    );
+    Ok(id)
+}
+
+/// A repack can reuse an encoding only with the same chunk and sealed bytes.
+fn record_encoding(conn: &Connection, key_id: i64, entry: &PackEntry) -> Result<i64> {
+    let hash = entry.chunk.as_bytes().as_slice();
+    let size = i64::try_from(entry.size)?;
+    let seq = i64::try_from(entry.seq)?;
+    let len = i64::try_from(entry.digest.len)?;
+    let inserted: Option<i64> = conn
+        .prepare_cached(
+            "INSERT INTO Chunks (hash, size) VALUES (?1, ?2)
+         ON CONFLICT (hash) DO NOTHING RETURNING chunk_id",
+        )?
+        .query_row(params![hash, size], |row| row.get(0))
+        .optional()?;
+    let chunk_id = match inserted {
+        Some(id) => id,
+        None => conn
+            .prepare_cached("SELECT chunk_id FROM Chunks WHERE hash = ?1 AND size = ?2")?
+            .query_row(params![hash, size], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("Chunk size differs from the one on record"))?,
+    };
+    let values = params![
+        key_id,
+        seq,
+        chunk_id,
+        entry.codec,
+        len,
+        entry.digest.hash.as_slice()
+    ];
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO Encodings (key_id, seq, chunk_id, codec, enc_len, enc_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (key_id, seq) DO NOTHING RETURNING enc_id",
+        )?
+        .query_row(values, |row| row.get(0))
+        .optional()?;
+    if let Some(id) = inserted {
+        return Ok(id);
+    }
+    conn.prepare_cached(
+        "SELECT enc_id FROM Encodings
+         WHERE key_id = ?1 AND seq = ?2 AND chunk_id = ?3 AND codec = ?4 AND enc_len = ?5 AND enc_hash = ?6",
+    )?.query_row(values, |row| row.get(0)).optional()?
+        .ok_or_else(|| anyhow!("Pack encoding differs from the one on record for this key and sequence"))
+}
+
+fn pack_at(conn: &Connection, hash: PackHash) -> Result<(i64, u64)> {
+    let (pack_id, len): (i64, i64) = conn
+        .prepare_cached("SELECT pack_id, len FROM Packs WHERE hash = ?1")?
+        .query_row([hash.as_bytes().as_slice()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?
+        .ok_or_else(|| Refused(format!("No pack {hash} is on record")))?;
+    Ok((pack_id, u64::try_from(len)?))
+}
+
+fn intent_at(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<Option<(i64, bool)>> {
+    Ok(conn.prepare_cached(
+        "SELECT attempt, state = 'conflict' FROM PackIntents WHERE pack_id = ?1 AND dest_id = ?2",
+    )?.query_row(params![pack_id, dest_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+}
+
+fn insert_intent(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<i64> {
+    let attempt = rand::random::<i64>() & i64::MAX;
+    conn.prepare_cached(
+        "INSERT INTO PackIntents (pack_id, dest_id, state, attempt) VALUES (?1, ?2, 'intended', ?3)",
+    )?.execute(params![pack_id, dest_id, attempt])?;
+    Ok(attempt)
+}
+
+fn delete_intent(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<()> {
+    conn.prepare_cached("DELETE FROM PackIntents WHERE pack_id = ?1 AND dest_id = ?2")?
+        .execute(params![pack_id, dest_id])?;
+    Ok(())
+}
+
+/// A copy or an intent anywhere keeps the pack, including a conflict or a
+/// copy at a destination that cannot be reached.
+fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
+    let needed: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)
+             OR EXISTS (SELECT 1 FROM PackIntents WHERE pack_id = ?1)",
+        )?
+        .query_row([pack_id], |row| row.get(0))?;
+    if needed {
+        return Ok(());
+    }
+    let encodings = tx
+        .prepare_cached("DELETE FROM PackEntries WHERE pack_id = ?1 RETURNING enc_id")?
+        .query_map([pack_id], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.prepare_cached("DELETE FROM Packs WHERE pack_id = ?1")?
+        .execute([pack_id])?;
+    let mut delete_encoding = tx.prepare_cached(
+        "DELETE FROM Encodings WHERE enc_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM PackEntries WHERE enc_id = ?1)
+         RETURNING key_id",
+    )?;
+    let mut keys = HashSet::new();
+    for encoding in encodings {
+        if let Some(key_id) = delete_encoding
+            .query_row([encoding], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            keys.insert(key_id);
+        }
+    }
+    for key_id in keys {
+        tx.prepare_cached(
+            "DELETE FROM KeyWraps WHERE key_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1)",
+        )?
+        .execute([key_id])?;
+        tx.prepare_cached(
+            "DELETE FROM Keys WHERE key_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1)",
+        )?
+        .execute([key_id])?;
+    }
+    Ok(())
+}
+
+/// Give up a destination's records and reclaim any packs they alone kept.
+pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<()> {
+    let mut next = tx.prepare_cached(
+        "SELECT pack_id FROM PackCopies WHERE dest_id = ?1 AND pack_id > ?2
+         UNION
+         SELECT pack_id FROM PackIntents WHERE dest_id = ?1 AND pack_id > ?2
+         ORDER BY pack_id LIMIT 128",
+    )?;
+    let mut copy =
+        tx.prepare_cached("DELETE FROM PackCopies WHERE dest_id = ?1 AND pack_id = ?2")?;
+    let mut after = 0;
+    loop {
+        let page = next
+            .query_map(params![dest_id, after], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let Some(&last) = page.last() else {
+            break;
+        };
+        for pack_id in page {
+            copy.execute(params![dest_id, pack_id])?;
+            delete_intent(tx, pack_id, dest_id)?;
+            drop_orphan_pack(tx, pack_id)?;
+        }
+        after = last;
+    }
+    tx.execute("DELETE FROM Destinations WHERE dest_id = ?1", [dest_id])?;
+    Ok(())
+}
