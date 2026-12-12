@@ -2,7 +2,7 @@
 
 use super::{Context, NotFilled, Staged};
 use crate::{
-    db::sqlite::{EncodingSource, ManifestChunk},
+    db::sqlite::{EncodingSource, ManifestChunk, SqliteCatalog},
     storage::read_range,
     utils::{
         chunk::{MAX_CHUNK_LEN, MIN_ENCODING_LEN, PackKey, framed_len},
@@ -10,49 +10,102 @@ use crate::{
     },
 };
 use anyhow::{Result, anyhow, ensure};
-use std::{collections::VecDeque, io::Write, ops::Range, sync::Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Write,
+    ops::Range,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const KEY_CACHE_LEN: usize = 16;
 
-/// The most recently used key is at the front. Dropping a key, including
-/// on eviction, zeroizes it.
+type SharedKey = Arc<Box<PackKey>>;
+type UnwrapResult = std::result::Result<SharedKey, Arc<str>>;
+
+/// The most recently used key is at the front. A key stays at the same address
+/// until its last reference drops and zeroizes it.
 #[derive(Default)]
-pub(super) struct PackKeys(Mutex<VecDeque<(i64, PackKey)>>);
+struct KeyCache {
+    ready: VecDeque<(i64, SharedKey)>,
+    failed: HashMap<i64, Arc<str>>,
+    loading: HashMap<i64, Arc<OnceLock<UnwrapResult>>>,
+}
+
+#[derive(Clone)]
+pub(super) struct PackKeys {
+    recipient: PublicKey,
+    cache: Arc<Mutex<KeyCache>>,
+}
 
 impl PackKeys {
-    fn open(
-        &self,
-        context: &Context<'_>,
-        encoding: &EncodingSource,
-        chunk: ManifestChunk,
-        bytes: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        let mut keys = self
-            .0
+    pub(super) fn new(recipient: PublicKey) -> Self {
+        Self {
+            recipient,
+            cache: Arc::default(),
+        }
+    }
+
+    fn cache(&self) -> Result<MutexGuard<'_, KeyCache>> {
+        self.cache
             .lock()
-            .map_err(|_| anyhow!("pack key cache failed"))?;
-        let id = encoding.key_id;
-        let cached = keys.iter().position(|(key_id, _)| *key_id == id);
-        let key = if let Some((_, key)) = cached.and_then(|at| keys.remove(at)) {
-            key
-        } else {
-            let wrap = context.catalog.pack_key_wrap(id)?;
-            let key = PackKey::unwrap(&wrap, context.private_key)?;
-            if keys.len() == KEY_CACHE_LEN {
-                keys.pop_back();
+            .map_err(|_| anyhow!("pack key cache failed"))
+    }
+
+    fn key(
+        &self,
+        catalog: &SqliteCatalog,
+        private_key: &StaticSecret,
+        id: i64,
+    ) -> Result<SharedKey> {
+        let loading = {
+            let mut cache = self.cache()?;
+            let cached = cache.ready.iter().position(|(key_id, _)| *key_id == id);
+            if let Some(entry) = cached.and_then(|at| cache.ready.remove(at)) {
+                let key = entry.1.clone();
+                cache.ready.push_front(entry);
+                return Ok(key);
             }
-            key
+            if let Some(reason) = cache.failed.get(&id) {
+                return Err(anyhow!("{reason}"));
+            }
+            // Workers that miss on the same key share one unwrap.
+            cache.loading.entry(id).or_default().clone()
         };
-        let opened = key.open(
-            encoding.seq,
-            &context.naming_key,
-            chunk.hash,
-            usize::try_from(chunk.size)?,
-            bytes,
-        );
-        keys.push_front((id, key));
-        Ok(opened?.plaintext)
+        loading
+            .get_or_init(|| self.load(catalog, private_key, id))
+            .clone()
+            .map_err(|reason| anyhow!("{reason}"))
+    }
+
+    fn load(&self, catalog: &SqliteCatalog, private_key: &StaticSecret, id: i64) -> UnwrapResult {
+        let key = catalog
+            .pack_key_wrap(id, &self.recipient)
+            .map_err(|err| Arc::<str>::from(format!("{err:#}")))
+            .map(|wrap| {
+                PackKey::unwrap(&wrap, private_key)
+                    .map(|key| Arc::new(Box::new(key)))
+                    .map_err(|err| Arc::<str>::from(format!("cannot unwrap pack key: {err:#}")))
+            });
+        let mut cache = self
+            .cache()
+            .map_err(|err| Arc::<str>::from(err.to_string()))?;
+        cache.loading.remove(&id);
+        // A catalog read error can be retried by the next source.
+        let key = key?;
+        match &key {
+            Ok(key) => {
+                if cache.ready.len() == KEY_CACHE_LEN {
+                    cache.ready.pop_back();
+                }
+                cache.ready.push_front((id, key.clone()));
+            }
+            Err(reason) => {
+                cache.failed.insert(id, reason.clone());
+            }
+        }
+        key
     }
 }
 
@@ -116,7 +169,7 @@ async fn fetch_chunk(
     keys: &PackKeys,
     chunk: ManifestChunk,
 ) -> Result<(Zeroizing<Vec<u8>>, bool)> {
-    let mut reason = anyhow!("no encoding is available");
+    let mut reason = None;
     for recorded in [true, false] {
         let mut after = (0, 0);
         loop {
@@ -129,7 +182,7 @@ async fn fetch_chunk(
                 let range = match encoding_range(&encoding) {
                     Ok(range) => range,
                     Err(err) => {
-                        reason = err;
+                        reason.get_or_insert(err);
                         continue;
                     }
                 };
@@ -145,25 +198,56 @@ async fn fetch_chunk(
                             range.clone(),
                         )
                         .await?;
-                        ensure!(
-                            BlobDigest::of(&bytes) == encoding.digest,
-                            "encoding hash does not match"
-                        );
-                        keys.open(context, &encoding, chunk, &bytes)
+                        open_chunk(context, keys, &encoding, chunk, bytes).await
                     }
                     .await;
                     match result {
                         Ok(plain) => return Ok((plain, !recorded)),
                         Err(err) => {
-                            reason =
-                                err.context(format!("{}: pack {}", source.name, encoding.pack));
+                            // Recorded holders are tried first. Keep their error
+                            // if the unrecorded locations cannot supply the chunk.
+                            reason.get_or_insert_with(|| {
+                                err.context(format!("{}: pack {}", source.name, encoding.pack))
+                            });
                         }
                     }
                 }
             }
         }
     }
-    Err(reason.context(format!("no destination gave chunk {}", chunk.seq)))
+    Err(reason
+        .unwrap_or_else(|| anyhow!("no encoding is available"))
+        .context(format!("no destination gave chunk {}", chunk.seq)))
+}
+
+async fn open_chunk(
+    context: &Context<'_>,
+    keys: &PackKeys,
+    encoding: &EncodingSource,
+    chunk: ManifestChunk,
+    bytes: Vec<u8>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let keys = keys.clone();
+    let catalog = context.catalog.clone();
+    let private_key = context.private_key.clone();
+    let naming_key = context.naming_key.clone();
+    let (id, seq, digest) = (encoding.key_id, encoding.seq, encoding.digest);
+    tokio::task::spawn_blocking(move || {
+        ensure!(
+            BlobDigest::of(&bytes) == digest,
+            "encoding hash does not match"
+        );
+        let key = keys.key(&catalog, &private_key, id)?;
+        let opened = key.open(
+            seq,
+            &naming_key,
+            chunk.hash,
+            usize::try_from(chunk.size)?,
+            &bytes,
+        )?;
+        Ok(opened.plaintext)
+    })
+    .await?
 }
 
 fn encoding_range(encoding: &EncodingSource) -> Result<Range<u64>> {

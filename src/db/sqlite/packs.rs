@@ -14,6 +14,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
+use x25519_dalek::PublicKey;
 
 #[cfg(test)]
 mod tests;
@@ -186,14 +187,15 @@ impl SqliteCatalog {
         Ok(sources)
     }
 
-    pub(crate) fn pack_key_wrap(&self, key_id: i64) -> Result<PackKeyWrap> {
+    pub(crate) fn pack_key_wrap(&self, key_id: i64, recipient: &PublicKey) -> Result<PackKeyWrap> {
         let conn = self.pool.get()?;
         conn.prepare_cached(
             "SELECT k.ident, w.ephemeral_public_key, w.wrapped
              FROM Keys AS k JOIN KeyWraps AS w USING (key_id)
-             WHERE k.key_id = ?1 AND k.kind = 'pack' AND k.retired = 0",
+             JOIN Recipients AS r USING (recipient_id)
+             WHERE k.key_id = ?1 AND k.kind = 'pack' AND k.retired = 0 AND r.public_key = ?2",
         )?
-        .query_one([key_id], |row| {
+        .query_one(params![key_id, recipient.as_bytes().as_slice()], |row| {
             Ok(PackKeyWrap {
                 key_id: row.get(0)?,
                 ephemeral_public_key: row.get(1)?,

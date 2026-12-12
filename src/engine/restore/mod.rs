@@ -276,8 +276,8 @@ struct Source {
 
 /// What restoring a content needs.
 struct Context<'a> {
-    catalog: &'a SqliteCatalog,
-    private_key: &'a StaticSecret,
+    catalog: Arc<SqliteCatalog>,
+    private_key: Arc<StaticSecret>,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
     contents: ContentSource,
@@ -406,7 +406,8 @@ pub async fn restore(
     }
 
     let destinations = catalog.destinations()?;
-    let (sources, unread) = sources(&destinations, &Namespace::of(&catalog.public_key()?));
+    let public_key = catalog.public_key()?;
+    let (sources, unread) = sources(&destinations, &Namespace::of(&public_key));
     report.unread = unread;
     if sources.is_empty() {
         // Each file is told, like one whose content no destination gives;
@@ -423,7 +424,7 @@ pub async fn restore(
     };
     let contents = match catalog.layout()? {
         Layout::Blobs => ContentSource::Blobs(catalog.recorded_copies_of_versions()?),
-        Layout::Packs => ContentSource::Packs(packs::PackKeys::default()),
+        Layout::Packs => ContentSource::Packs(packs::PackKeys::new(public_key)),
     };
     let Place {
         output,
@@ -440,8 +441,8 @@ pub async fn restore(
     )?;
 
     let context = Context {
-        catalog: &catalog,
-        private_key: &private_key,
+        catalog: Arc::new(catalog),
+        private_key: Arc::new(private_key),
         naming_key,
         sources: &sources,
         contents,
@@ -478,6 +479,9 @@ pub async fn restore(
     Ok(report)
 }
 
+/// Restore up to `scan_worker_count()` contents at once. Each pack worker
+/// holds at most one encoding (up to a framed 4 MiB chunk) and one opened
+/// chunk (up to 4 MiB), regardless of the file's length.
 async fn restore_files(
     context: &Context<'_>,
     files: Vec<RestoreEntry>,
@@ -488,11 +492,7 @@ async fn restore_files(
 
     let mut contents = by_content.iter();
     let mut restores = FuturesUnordered::new();
-    // A pack restore keeps one encoding and one opened chunk at a time.
-    let worker_count = match &context.contents {
-        ContentSource::Blobs(_) => scan_worker_count(),
-        ContentSource::Packs(_) => 1,
-    };
+    let worker_count = scan_worker_count();
     loop {
         while restores.len() < worker_count {
             let Some((id, paths)) = contents.next() else {
@@ -1506,7 +1506,7 @@ fn content_key(context: &Context<'_>, id: &ContentId) -> Result<Zeroizing<[u8; 3
     let key = unwrap_key(
         &wrapped,
         &ephemeral,
-        context.private_key,
+        &context.private_key,
         &content_key_aad(&id.to_hex()),
     )
     .map_err(|err| anyhow!("the key of its content cannot be unwrapped: {err}"))?;
@@ -1933,7 +1933,14 @@ mod tests {
     /// what is in it.
     #[tokio::test]
     async fn a_file_alone_comes_with_the_source_and_its_attributes() -> Result<()> {
-        let fx = backup(1)?;
+        for layout in [Layout::Blobs, Layout::Packs] {
+            file_alone_with_attributes(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn file_alone_with_attributes(layout: Layout) -> Result<()> {
+        let fx = backup_with_layout(1, layout)?;
         fx.put("sub/notes.txt", b"mine")?;
         fs::set_permissions(&fx.src, fs::Permissions::from_mode(0o750))?;
         fx.run().await?;
@@ -2066,9 +2073,16 @@ mod tests {
     /// directory included (given its mode after what is in it is made).
     #[tokio::test]
     async fn a_restore_gives_back_entries_and_their_attributes() -> Result<()> {
+        for layout in [Layout::Blobs, Layout::Packs] {
+            entries_and_attributes(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn entries_and_attributes(layout: Layout) -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let fx = backup(1)?;
+        let fx = backup_with_layout(1, layout)?;
         fx.put("run.sh", b"#!/bin/sh\n")?;
         fx.put("secret", b"only mine")?;
         fx.put("locked/inside.txt", b"in a read-only directory")?;
@@ -2483,7 +2497,18 @@ mod tests {
     /// then, a file that was deleted since, and not a file that came later.
     #[tokio::test]
     async fn an_older_version_is_restored_as_it_was() -> Result<()> {
-        let fx = backed_up(&[("changed", b"one"), ("deleted", b"gone later")], 1).await?;
+        for layout in [Layout::Blobs, Layout::Packs] {
+            older_version(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn older_version(layout: Layout) -> Result<()> {
+        let fx = backup_with_layout(1, layout)?;
+        fx.put("changed", b"one")?;
+        fx.put("deleted", b"gone later")?;
+        fx.put("unchanged", b"same throughout")?;
+        fx.run().await?;
         let first = fx.catalog()?.latest_version()?;
         fx.put("changed", b"two, and longer")?;
         fx.put("added", b"new")?;
@@ -2501,6 +2526,7 @@ mod tests {
             BTreeMap::from([
                 (PathBuf::from("changed"), b"one".to_vec()),
                 (PathBuf::from("deleted"), b"gone later".to_vec()),
+                (PathBuf::from("unchanged"), b"same throughout".to_vec()),
             ])
         );
 
@@ -2547,9 +2573,16 @@ mod tests {
     /// same content that was a file of its own stays one.
     #[tokio::test]
     async fn the_names_of_one_file_are_restored_as_one_file() -> Result<()> {
+        for layout in [Layout::Blobs, Layout::Packs] {
+            hard_links(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn hard_links(layout: Layout) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let fx = backup(1)?;
+        let fx = backup_with_layout(1, layout)?;
         fx.put("one", b"linked")?;
         fx.put("apart", b"linked")?;
         fs::create_dir_all(fx.src.join("sub"))?;
@@ -2656,9 +2689,16 @@ mod tests {
     /// restored after the other, each with its own file.
     #[tokio::test]
     async fn many_sets_of_one_content_are_each_one_file() -> Result<()> {
+        for layout in [Layout::Blobs, Layout::Packs] {
+            many_hard_link_sets(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn many_hard_link_sets(layout: Layout) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let fx = backup(1)?;
+        let fx = backup_with_layout(1, layout)?;
         for index in 0..50 {
             fx.put(&format!("{index}/a"), b"")?;
             fs::hard_link(
@@ -3258,12 +3298,30 @@ mod tests {
     /// reported as existing also when no destination has the content any more.
     #[tokio::test]
     async fn a_file_that_exists_needs_no_content() -> Result<()> {
-        let fx = backed_up(&[("a.txt", b"from the backup"), ("b.txt", b"second")], 1).await?;
+        for layout in [Layout::Blobs, Layout::Packs] {
+            existing_file_without_content(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn existing_file_without_content(layout: Layout) -> Result<()> {
+        let fx = backup_with_layout(1, layout)?;
+        let missing = b"from the backup";
+        fx.put("a.txt", missing)?;
+        fx.run().await?;
+        fx.put("b.txt", b"second")?;
+        fx.run().await?;
         let out = fx.out("out");
         let existing = fx.restored(&out, "a.txt");
         fs::create_dir_all(existing.parent().ok_or_else(|| anyhow!("no parent"))?)?;
         fs::write(&existing, b"already here")?;
-        fx.blobs(0)?.remove(&fx.id(b"from the backup")).await?;
+        match layout {
+            Layout::Blobs => fx.blobs(0)?.remove(&fx.id(missing)).await?,
+            Layout::Packs => {
+                let entry = packs::encoding(&fx, missing, 0)?;
+                fs::remove_file(packs::pack_path(&fx, 0, &entry)?)?;
+            }
+        }
 
         let report = fx.restore_all(&out).await?;
 
@@ -3279,7 +3337,17 @@ mod tests {
     /// reported, unless `overwrite` is given.
     #[tokio::test]
     async fn an_existing_file_is_replaced_only_when_asked() -> Result<()> {
-        let fx = backed_up(&[("a.txt", b"from the backup"), ("b.txt", b"second")], 1).await?;
+        for layout in [Layout::Blobs, Layout::Packs] {
+            overwrite_existing_file(layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn overwrite_existing_file(layout: Layout) -> Result<()> {
+        let fx = backup_with_layout(1, layout)?;
+        fx.put("a.txt", b"from the backup")?;
+        fx.put("b.txt", b"second")?;
+        fx.run().await?;
         let out = fx.out("out");
         let existing = fx.restored(&out, "a.txt");
         fs::create_dir_all(existing.parent().unwrap_or(&out))?;

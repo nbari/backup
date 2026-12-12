@@ -3,6 +3,9 @@ use crate::db::sqlite::{
     Idents, Rebound, give_up_place,
     tests::{catalog_with_layout, generations, public_key},
 };
+use crate::utils::chunk::{PackKey, Sealer};
+use rusqlite::params;
+use x25519_dalek::StaticSecret;
 
 struct Proposal {
     entries: Vec<PackEntry>,
@@ -50,6 +53,47 @@ fn setup() -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
     let (dir, catalog, a, b) = catalog_with_layout(&["/mnt/a", "/mnt/b"], Layout::Packs)?;
     catalog.save_public_key(&public_key())?;
     Ok((dir, catalog, a, b))
+}
+
+#[test]
+fn pack_key_wrap_selects_the_requested_recipient() -> Result<()> {
+    let (_dir, catalog, a, _) = setup()?;
+    let sealer = Sealer::new();
+    let backup_wrap = sealer.wrap_key(&public_key())?;
+    let other_secret = StaticSecret::from([8; 32]);
+    let other_public = PublicKey::from(&other_secret);
+    let other_wrap = sealer.wrap_key(&other_public)?;
+    let mut proposal = Proposal::new(1, 1).map();
+    let [entry] = proposal.entries.as_mut_slice() else {
+        return Err(anyhow!("expected one entry"));
+    };
+    entry.key = sealer.key_id();
+    proposal.wraps = vec![backup_wrap.clone()];
+    catalog.propose_pack(&proposal, &[a])?;
+
+    let conn = catalog.pool.get()?;
+    let key_id: i64 = conn.query_one("SELECT key_id FROM Keys", [], |row| row.get(0))?;
+    let recipient_id: i64 = conn.query_row(
+        "INSERT INTO Recipients (public_key) VALUES (?1) RETURNING recipient_id",
+        [other_public.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            key_id,
+            recipient_id,
+            other_wrap.ephemeral_public_key.as_slice(),
+            other_wrap.wrapped
+        ],
+    )?;
+    drop(conn);
+    let selected = catalog.pack_key_wrap(key_id, &public_key())?;
+    assert_eq!(selected, backup_wrap);
+    PackKey::unwrap(&selected, &StaticSecret::from([7; 32]))?;
+    assert_eq!(catalog.pack_key_wrap(key_id, &other_public)?, other_wrap);
+    Ok(())
 }
 
 /// Packs, entries, encodings, keys, wraps, chunks, copies and intents.

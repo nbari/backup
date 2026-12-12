@@ -5,9 +5,9 @@ use crate::{
     storage::{local::LocalStore, s3::mock, spool::Scratch, store_pack},
     utils::chunk::{MAX_CHUNK_LEN, MIN_ENCODING_LEN, framed_len},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
-fn encoding(fx: &Fixture, content: &[u8], seq: u64) -> Result<EncodingSource> {
+pub(super) fn encoding(fx: &Fixture, content: &[u8], seq: u64) -> Result<EncodingSource> {
     let catalog = fx.catalog()?;
     let manifest = catalog.content_manifest(&fx.id(content))?;
     let chunk = catalog
@@ -23,7 +23,7 @@ fn encoding(fx: &Fixture, content: &[u8], seq: u64) -> Result<EncodingSource> {
         .ok_or_else(|| anyhow!("missing encoding of chunk {seq}"))
 }
 
-fn pack_path(fx: &Fixture, dest: usize, encoding: &EncodingSource) -> Result<PathBuf> {
+pub(super) fn pack_path(fx: &Fixture, dest: usize, encoding: &EncodingSource) -> Result<PathBuf> {
     let dest = fx
         .dests
         .get(dest)
@@ -184,6 +184,100 @@ async fn intact_chunks_with_the_wrong_content_digest_are_not_published() -> Resu
     assert!(reason.contains("not the content on record"), "{reason}");
     assert!(!fx.restored(&out, "file").exists());
     Ok(())
+}
+
+async fn two_chunks() -> Result<(Fixture, Vec<u8>)> {
+    let fx = backup_with_layout(1, Layout::Packs)?;
+    // Equal lengths keep the manifest's offsets valid when the chunks swap.
+    let mut content = vec![b'a'; 1024 * 1024];
+    content.extend(std::iter::repeat_n(b'b', 1024 * 1024));
+    fx.put("file", &content)?;
+    fx.run().await?;
+    let manifest = fx.catalog()?.content_manifest(&fx.id(&content))?;
+    assert_eq!(manifest.chunks, 2);
+    Ok((fx, content))
+}
+
+async fn assert_unpublished(fx: &Fixture, reason_contains: &str) -> Result<()> {
+    let out = fx.out("out");
+    let report = fx.restore_all(&out).await?;
+    assert_eq!((report.selected, report.restored, report.bytes), (1, 0, 0));
+    let [(path, reason)] = report.failed.as_slice() else {
+        return Err(anyhow!("unexpected restore result: {report:?}"));
+    };
+    assert_eq!(*path, fx.src.join("file"));
+    assert!(reason.contains(reason_contains), "{reason}");
+    assert_eq!(fs::read_dir(fx.restored(&out, ""))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_manifest_with_swapped_chunks_is_not_published() -> Result<()> {
+    let (fx, _) = two_chunks().await?;
+    let conn = Connection::open(fx.cfg.join("t.db"))?;
+    let (first, second): (i64, i64) = conn.query_one(
+        "SELECT a.chunk_id, b.chunk_id FROM ContentChunks AS a
+         JOIN ContentChunks AS b USING (content_id) WHERE a.seq = 0 AND b.seq = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    conn.execute(
+        "UPDATE ContentChunks SET chunk_id = CASE seq WHEN 0 THEN ?1 ELSE ?2 END",
+        [second, first],
+    )?;
+    assert_unpublished(&fx, "not the content on record").await
+}
+
+#[tokio::test]
+async fn a_manifest_missing_its_last_chunk_is_not_published() -> Result<()> {
+    let (fx, _) = two_chunks().await?;
+    Connection::open(fx.cfg.join("t.db"))?
+        .execute("DELETE FROM ContentChunks WHERE seq = 1", [])?;
+    assert_unpublished(&fx, "manifest is incomplete").await
+}
+
+#[tokio::test]
+async fn a_location_with_another_chunks_encoding_is_not_published() -> Result<()> {
+    let (fx, content) = two_chunks().await?;
+    let first = encoding(&fx, &content, 0)?;
+    let second = encoding(&fx, &content, 1)?;
+    let conn = Connection::open(fx.cfg.join("t.db"))?;
+    // Point the first encoding at the second's bytes, with their real digest.
+    conn.execute(
+        "DELETE FROM PackEntries WHERE enc_id = ?1",
+        [first.cursor.0],
+    )?;
+    conn.execute(
+        "UPDATE PackEntries SET enc_id = ?1 WHERE enc_id = ?2",
+        [first.cursor.0, second.cursor.0],
+    )?;
+    conn.execute(
+        "UPDATE Encodings SET enc_len = ?1, enc_hash = ?2 WHERE enc_id = ?3",
+        params![
+            i64::try_from(second.digest.len)?,
+            second.digest.hash,
+            first.cursor.0
+        ],
+    )?;
+    assert_unpublished(&fx, "content decryption failed").await
+}
+
+#[tokio::test]
+async fn a_recorded_holders_damage_is_reported_when_an_unrecorded_pack_is_absent() -> Result<()> {
+    let fx = backup_with_layout(2, Layout::Packs)?;
+    let content = b"damaged at the recorded holder";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let entry = encoding(&fx, content, 0)?;
+    damage_encoding(&pack_path(&fx, 0, &entry)?, &entry)?;
+    fs::remove_file(pack_path(&fx, 1, &entry)?)?;
+    let ids = fx.destination_ids()?;
+    let [_, unrecorded] = ids.as_slice() else {
+        return Err(anyhow!("expected two destinations"));
+    };
+    Connection::open(fx.cfg.join("t.db"))?
+        .execute("DELETE FROM PackCopies WHERE dest_id = ?1", [unrecorded])?;
+    assert_unpublished(&fx, "encoding hash does not match").await
 }
 
 #[tokio::test]
