@@ -28,14 +28,10 @@ pub(super) fn pack_path(fx: &Fixture, dest: usize, encoding: &EncodingSource) ->
         .dests
         .get(dest)
         .ok_or_else(|| anyhow!("no destination {dest}"))?;
-    let name = encoding.pack.to_hex();
-    Ok(namespace_dir(dest)?
-        .join("packs")
-        .join(name.get(..2).ok_or_else(|| anyhow!("missing pack shard"))?)
-        .join(name))
+    crate::engine::testing::pack_path(dest, encoding.pack)
 }
 
-fn damage_encoding(path: &Path, encoding: &EncodingSource) -> Result<()> {
+pub(super) fn damage_encoding(path: &Path, encoding: &EncodingSource) -> Result<()> {
     let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
     let mut byte = [0];
     file.read_exact_at(&mut byte, encoding.offset)?;
@@ -46,7 +42,7 @@ fn damage_encoding(path: &Path, encoding: &EncodingSource) -> Result<()> {
 
 #[tokio::test]
 async fn a_tampered_pack_fails_only_files_that_need_the_damaged_chunk() -> Result<()> {
-    let fx = backup_with_layout(1, Layout::Packs)?;
+    let fx = backup(1)?;
     let mut large = vec![b'a'; 1024 * 1024];
     large.extend(b"damaged tail");
     fx.put("bad", &large)?;
@@ -76,7 +72,7 @@ async fn a_tampered_pack_fails_only_files_that_need_the_damaged_chunk() -> Resul
 
 #[tokio::test]
 async fn packs_are_read_from_the_second_destination_with_or_without_a_record() -> Result<()> {
-    let fx = backup_with_layout(2, Layout::Packs)?;
+    let fx = backup(2)?;
     let content = b"stored at both destinations";
     fx.put("file", content)?;
     fx.run().await?;
@@ -106,7 +102,7 @@ async fn packs_are_read_from_the_second_destination_with_or_without_a_record() -
 
 #[tokio::test]
 async fn a_chunk_can_use_another_encoding_when_its_first_key_cannot_open() -> Result<()> {
-    let fx = backup_with_layout(1, Layout::Packs)?;
+    let fx = backup(1)?;
     let content = b"same chunk under two keys";
     fx.put("file", content)?;
     fx.run().await?;
@@ -141,7 +137,7 @@ async fn a_chunk_can_use_another_encoding_when_its_first_key_cannot_open() -> Re
 
 #[tokio::test]
 async fn a_range_out_of_bounds_is_refused_before_reading_the_pack() -> Result<()> {
-    let fx = backup_with_layout(1, Layout::Packs)?;
+    let fx = backup(1)?;
     fx.put("file", b"intact")?;
     fx.run().await?;
     let conn = Connection::open(fx.cfg.join("t.db"))?;
@@ -171,7 +167,7 @@ async fn a_range_out_of_bounds_is_refused_before_reading_the_pack() -> Result<()
 
 #[tokio::test]
 async fn intact_chunks_with_the_wrong_content_digest_are_not_published() -> Result<()> {
-    let fx = backup_with_layout(1, Layout::Packs)?;
+    let fx = backup(1)?;
     fx.put("file", b"intact")?;
     fx.run().await?;
     Connection::open(fx.cfg.join("t.db"))?
@@ -187,7 +183,7 @@ async fn intact_chunks_with_the_wrong_content_digest_are_not_published() -> Resu
 }
 
 async fn two_chunks() -> Result<(Fixture, Vec<u8>)> {
-    let fx = backup_with_layout(1, Layout::Packs)?;
+    let fx = backup(1)?;
     // Equal lengths keep the manifest's offsets valid when the chunks swap.
     let mut content = vec![b'a'; 1024 * 1024];
     content.extend(std::iter::repeat_n(b'b', 1024 * 1024));
@@ -264,7 +260,7 @@ async fn a_location_with_another_chunks_encoding_is_not_published() -> Result<()
 
 #[tokio::test]
 async fn a_recorded_holders_damage_is_reported_when_an_unrecorded_pack_is_absent() -> Result<()> {
-    let fx = backup_with_layout(2, Layout::Packs)?;
+    let fx = backup(2)?;
     let content = b"damaged at the recorded holder";
     fx.put("file", content)?;
     fx.run().await?;
@@ -282,7 +278,7 @@ async fn a_recorded_holders_damage_is_reported_when_an_unrecorded_pack_is_absent
 
 #[tokio::test]
 async fn a_two_destination_pack_backup_recovers_and_restores_from_b_alone() -> Result<()> {
-    let fx = backup_with_layout(2, Layout::Packs)?;
+    let fx = backup(2)?;
     let mut large = vec![b'a'; 1024 * 1024];
     large.extend(b"the last chunk");
     fx.put("large", &large)?;

@@ -69,7 +69,8 @@ pub use packs::{PackEntry, PackIntent, PackProposal};
 /// Format 26 had no content manifests or layout row.
 /// Format 27 had no per-destination seal generation for versions.
 /// Format 29 did not track which pack maps need to be checked before reclaiming.
-pub(crate) const CATALOG_FORMAT: i64 = 30;
+/// Format 30 still created whole-file blob catalogs by default.
+pub(crate) const CATALOG_FORMAT: i64 = 31;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `rekey_gen`, `copies_changed_gen`) is never reached by any
@@ -584,7 +585,7 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the database cannot be initialized.
     pub fn initialize(db_path: &Path) -> Result<Self> {
-        Self::initialize_with_layout(db_path, Layout::Blobs)
+        Self::initialize_with_layout(db_path, Layout::Packs)
     }
 
     pub(crate) fn initialize_with_layout(db_path: &Path, layout: Layout) -> Result<Self> {
@@ -2100,8 +2101,8 @@ impl SqliteCatalog {
     /// Record the files of a completed scan and which admitted destinations
     /// hold their data. The copies are already on record when the scan ends.
     ///
-    /// Pack catalogs record holding for this version from the preceding one.
-    /// Blob catalogs also record earlier versions that are now held in full.
+    /// Pack catalogs use the preceding version to prove coverage of unchanged
+    /// entries. Both layouts record earlier versions newly held in full.
     /// A seal requires publication of a catalog that can restore the version
     /// from that destination.
     ///
@@ -2510,7 +2511,7 @@ impl SqliteCatalog {
     /// Returns an error if the table cannot be queried.
     #[cfg(test)]
     pub(crate) fn count_rows(&self, table: &str) -> Result<i64> {
-        if !matches!(table, "Files" | "Entries" | "StatCache") {
+        if !matches!(table, "Files" | "Entries" | "StatCache" | "Chunks") {
             return Err(anyhow!("Unsupported count table"));
         }
 
@@ -2580,27 +2581,6 @@ impl SqliteCatalog {
             [],
             |row| row.get(0),
         )?)
-    }
-
-    /// Return one wrapped file key for test verification.
-    ///
-    /// # Errors
-    /// Returns an error if file key metadata cannot be read.
-    #[cfg(test)]
-    pub(crate) fn first_wrapped_file_key(&self) -> Result<(ContentId, Vec<u8>, [u8; 32])> {
-        let conn = self.pool.get()?;
-        let (hash, encrypted_key, ephemeral_public_key): (ContentId, Vec<u8>, Vec<u8>) = conn
-            .query_row(
-                "SELECT hash, encrypted_key, ephemeral_public_key FROM Files LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-
-        let ephemeral_public_key = ephemeral_public_key
-            .try_into()
-            .map_err(|_| anyhow!("Invalid ephemeral public key length"))?;
-
-        Ok((hash, encrypted_key, ephemeral_public_key))
     }
 }
 
@@ -2704,6 +2684,8 @@ const DESTINATION_SCHEMA: &str = "
     -- digest of its bytes), which the destination may never go below: a
     -- confirmation raises both, and a recovered catalog knows the floor of
     -- its source before any credit. Generations go up to GENERATION_MAX.
+    -- pack_hold_dirty marks a new destination or a pack copy added since
+    -- completed versions were checked for holding there.
     CREATE TABLE Destinations (
         dest_id INTEGER PRIMARY KEY,
         kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3', 'detached')),
@@ -2718,6 +2700,7 @@ const DESTINATION_SCHEMA: &str = "
         floor_gen INTEGER NOT NULL DEFAULT 0
             CHECK (floor_gen BETWEEN 0 AND 4611686018427387904),
         floor_head BLOB CHECK (length(floor_head) = 32),
+        pack_hold_dirty INTEGER NOT NULL DEFAULT 1 CHECK (pack_hold_dirty IN (0, 1)),
 
         CHECK ((floor_gen = 0) = (floor_head IS NULL)),
         -- Credit is had only where a head was confirmed: never above the floor.
@@ -2875,7 +2858,7 @@ const DESTINATION_SCHEMA: &str = "
 /// Returns an error if the database cannot be opened, already holds something
 /// else than a catalog in the current format, or a schema statement fails.
 pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
-    create_schema_with_layout(db_path, Layout::Blobs)
+    create_schema_with_layout(db_path, Layout::Packs)
 }
 
 fn create_schema_with_layout(db_path: &Path, layout: Layout) -> Result<()> {
@@ -5217,7 +5200,8 @@ mod tests {
 
     fn catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
         let dir = tempfile::tempdir()?;
-        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
+        let catalog =
+            SqliteCatalog::initialize_with_layout(&dir.path().join("t.db"), Layout::Blobs)?;
         Ok((dir, catalog))
     }
 
@@ -8081,6 +8065,23 @@ mod tests {
             conn.query_row("SELECT zeroblob(31)", [], |row| row.get(0));
         assert!(short.is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn both_catalog_initializers_default_to_packs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let initialized = dir.path().join("initialized.db");
+        let schema = dir.path().join("schema.db");
+        assert_eq!(
+            SqliteCatalog::initialize(&initialized)?.layout()?,
+            Layout::Packs
+        );
+        create_metadata_schema(&schema)?;
+        assert_eq!(
+            SqliteCatalog::open_to_read(&schema)?.layout()?,
+            Layout::Packs
+        );
         Ok(())
     }
 

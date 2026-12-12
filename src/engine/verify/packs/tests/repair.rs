@@ -438,7 +438,7 @@ async fn a_chunk_with_no_source_leaves_the_destination_incomplete() -> Result<()
 fn remote_backup() -> Result<(Backup, String)> {
     let prefix = format!("pack-repair-{:016x}", rand::random::<u64>());
     let target = format!("s3://mock/bucket/{prefix}");
-    Ok((Backup::with_remote(Layout::Packs, Some(&target))?, prefix))
+    Ok((Backup::with_remote(Some(&target))?, prefix))
 }
 
 fn remote_destination(backup: &Backup) -> Result<(i64, Store)> {

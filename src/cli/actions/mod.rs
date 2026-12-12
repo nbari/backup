@@ -65,7 +65,7 @@ pub enum Action {
         ignore_ctime: bool,
         /// Mount points whose volumes are gone for good.
         accept_unmounted: Vec<PathBuf>,
-        /// Where a blob that is too long for memory is kept while it is
+        /// Where a pack that is too long for memory is kept while it is
         /// stored: the configuration directory when there is none.
         temp_dir: Option<PathBuf>,
         /// Wait for another command that is changing the backup instead of failing.
@@ -111,7 +111,7 @@ pub enum Action {
     Verify {
         name: String,
         repair: bool,
-        /// Where a repair keeps a blob that is too long for memory while it is
+        /// Where a repair keeps a pack that is too long for memory while it is
         /// stored: the configuration directory when there is none.
         temp_dir: Option<PathBuf>,
         /// Read every recorded copy and compare its bytes with the catalog.

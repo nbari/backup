@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::Write,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -170,6 +170,7 @@ async fn fetch_chunk(
     chunk: ManifestChunk,
 ) -> Result<(Zeroizing<Vec<u8>>, bool)> {
     let mut reason = None;
+    let mut failures = BTreeMap::new();
     for recorded in [true, false] {
         let mut after = (0, 0);
         loop {
@@ -206,8 +207,8 @@ async fn fetch_chunk(
                         Err(err) => {
                             // Recorded holders are tried first. Keep their error
                             // if the unrecorded locations cannot supply the chunk.
-                            reason.get_or_insert_with(|| {
-                                err.context(format!("{}: pack {}", source.name, encoding.pack))
+                            failures.entry(source.id).or_insert_with(|| {
+                                format!("{}: pack {}: {err:#}", source.name, encoding.pack)
                             });
                         }
                     }
@@ -215,9 +216,12 @@ async fn fetch_chunk(
             }
         }
     }
-    Err(reason
-        .unwrap_or_else(|| anyhow!("no encoding is available"))
-        .context(format!("no destination gave chunk {}", chunk.seq)))
+    let reason = if failures.is_empty() {
+        reason.unwrap_or_else(|| anyhow!("no encoding is available"))
+    } else {
+        anyhow!(failures.into_values().collect::<Vec<_>>().join("; "))
+    };
+    Err(reason.context(format!("no destination gave chunk {}", chunk.seq)))
 }
 
 async fn open_chunk(

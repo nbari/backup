@@ -1188,31 +1188,21 @@ mod tests {
         Ok(())
     }
 
-    /// Put an object in the way of the blob of the changed `a.txt` in the
-    /// directory of the first destination, and give its path.
-    fn blocked_blob(fx: &Fixture) -> Result<PathBuf> {
-        let keys = wkey::cached_keys(&fx.cfg, "t")?;
-        let id =
-            crate::utils::hash::blake3_keyed_bytes(b"the first file, changed", &keys.naming_key);
-        let path = crate::engine::testing::blob_path(fx.dest(0)?, id)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, b"in the way")?;
-        Ok(path)
-    }
-
-    /// A destination that does not hold every blob of the latest version is
+    /// A destination that lacks chunks of the latest version is
     /// recovered from all the same, and says which version it holds whole.
     #[tokio::test]
     async fn a_recovery_tells_which_version_its_destination_holds() -> Result<()> {
         let fx = fixture().await?;
         fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
-        // A conflict at the first destination keeps the changed file's blob
-        // out of it: the run publishes there all the same.
-        let blocked = blocked_blob(&fx)?;
-        let _ = run_in(&fx.cfg).await;
-        assert!(fs::read(&blocked)? == b"in the way");
+        // Block pack writes at the first destination while allowing publication.
+        let packs = namespace_dir(fx.dest(0)?)?.join("packs");
+        let aside = fx.tmp.path().join("old-packs");
+        fs::rename(&packs, &aside)?;
+        fs::write(&packs, b"in the way")?;
+        run_in(&fx.cfg).await?;
+        assert_eq!(fs::read(&packs)?, b"in the way");
+        fs::remove_file(&packs)?;
+        fs::rename(&aside, &packs)?;
 
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;

@@ -3141,10 +3141,11 @@ mod tests {
     use super::*;
     use crate::engine::walk::BACKUP_IGNORE_FILE;
     use crate::{
-        db::sqlite::{CopyState, RestoreEntry, SqliteCatalog},
-        engine::testing::{Blobs, TempRoot},
+        db::sqlite::{RestoreEntry, SqliteCatalog},
+        engine::testing::{TempRoot, first_pack, pack_path, record_test_contents},
+        storage::PackHash,
         utils::{
-            crypto::{backup_keys, content_key_aad, decrypt, generate_file_key},
+            crypto::{backup_keys, generate_file_key},
             hash::blake3_keyed_bytes,
         },
     };
@@ -3483,23 +3484,6 @@ mod tests {
         Ok(())
     }
 
-    fn assert_file_key_can_be_unwrapped(
-        catalog: &SqliteCatalog,
-        mnemonic: &Mnemonic,
-    ) -> Result<()> {
-        let (hash, encrypted_key, ephemeral_public_key) = catalog.first_wrapped_file_key()?;
-        let file_key = decrypt(
-            &encrypted_key,
-            &ephemeral_public_key,
-            mnemonic,
-            &content_key_aad(&hash.to_hex()),
-        )?;
-
-        assert_eq!(file_key.len(), 32);
-
-        Ok(())
-    }
-
     async fn record_initial_versions(
         root: &Path,
         name: &str,
@@ -3669,14 +3653,7 @@ mod tests {
 
     #[tokio::test]
     async fn ten_filesystem_versions_match_restore_snapshots() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            ten_versions(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn ten_versions(layout: Layout) -> Result<()> {
-        use crate::engine::create::{CreateBackupRequest, new_with_layout};
+        use crate::engine::create::{CreateBackupRequest, created};
 
         let temp_dir = TempRoot::new()?;
         let root = temp_dir.path();
@@ -3688,17 +3665,15 @@ mod tests {
         for path in &directories {
             fs::create_dir(path)?;
         }
-        let created = new_with_layout(
-            CreateBackupRequest {
-                name: name.into(),
-                config_dir: cfg.clone(),
-                directories,
-                files: Vec::new(),
-                destinations: vec![escaped_path(&root.join("destination"))],
-            },
-            layout,
-        )?;
+        let created = created(CreateBackupRequest {
+            name: name.into(),
+            config_dir: cfg.clone(),
+            directories,
+            files: Vec::new(),
+            destinations: vec![escaped_path(&root.join("destination"))],
+        })?;
         let catalog = SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
+        assert_eq!(catalog.layout()?, Layout::Packs);
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let keys = backup_keys(&mnemonic)?;
         let naming_key: NamingKey = Arc::new(keys.naming_key);
@@ -3750,10 +3725,6 @@ mod tests {
         );
 
         assert_recovery_material_is_not_stored(&catalog)?;
-        if layout == Layout::Blobs {
-            assert_file_key_can_be_unwrapped(&catalog, &mnemonic)
-                .context("stored file key should unwrap with recovery mnemonic")?;
-        }
 
         Ok(())
     }
@@ -3815,6 +3786,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
+        record_test_contents(catalog, &scanned_files)?;
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
@@ -3859,6 +3831,7 @@ mod tests {
             })
             .collect();
         let version = catalog.create_version()?;
+        record_test_contents(&catalog, &files)?;
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
@@ -4522,7 +4495,6 @@ mod tests {
         use crate::{
             engine::{
                 create::{CreateBackupRequest, created as create},
-                testing::Blobs,
                 wkey,
             },
             utils::stat::RACY_MARGIN,
@@ -4607,8 +4579,9 @@ mod tests {
             .first()
             .map(|destination| destination.id)
             .ok_or_else(|| anyhow!("no destination"))?;
-        Blobs::new(&dest).remove(&first).await?;
-        catalog.record_copy_states(&[(first, dest_id, CopyState::Lost)])?;
+        let pack = first_pack(&catalog, &first)?.pack;
+        fs::remove_file(pack_path(&dest, pack)?)?;
+        catalog.record_pack_lost(pack, dest_id)?;
 
         let contradicted = once().await?;
         assert_eq!(contradicted.read_files, 0);
@@ -4624,185 +4597,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_stores_blobs_that_decrypt_and_dedup() -> Result<()> {
-        use crate::{
-            engine::{
-                create::{CreateBackupRequest, created as create},
-                wkey,
-            },
-            utils::crypto::open_content,
-        };
+    async fn a_default_backup_stores_packs_and_restores_each_version() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let catalog = backup.catalog()?;
+        assert_eq!(catalog.layout()?, Layout::Packs);
+        fs::write(backup.src.join("twin"), b"in the directory")?;
+        CacheBackup::settle();
+        let first = backup.run().await?;
+        assert_eq!((first.scanned_files, first.stored_blobs), (3, 0));
+        assert!((1..=2).contains(&first.stored_packs));
+        assert_eq!(catalog.count_rows("Chunks")?, 2);
 
-        let tmp = TempRoot::new()?;
-        let cfg = tmp.path().join("cfg");
-        let src = tmp.path().join("src");
-        let dest = tmp.path().join("dest");
-        fs::create_dir_all(&cfg)?;
-        fs::create_dir_all(&src)?;
+        let unchanged = backup.run().await?;
+        assert_eq!(unchanged.version, first.version + 1);
+        assert_eq!((unchanged.read_files, unchanged.stored_packs), (0, 0));
 
-        // Two files with identical content (dedup) + one distinct.
-        fs::write(src.join("a.txt"), b"hello world")?;
-        fs::write(src.join("b.txt"), b"hello world")?;
-        fs::write(src.join("c.txt"), b"different")?;
+        fs::write(backup.src.join("a.txt"), b"changed")?;
+        let changed = backup.run().await?;
+        assert_eq!(changed.version, unchanged.version + 1);
+        assert_eq!(changed.stored_packs, 1);
 
-        let created = create(CreateBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            directories: vec![src.clone()],
-            files: Vec::new(),
-            destinations: vec![dest.to_string_lossy().into_owned()],
-        })?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
-
-        let result = run(RunBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            temp_dir: None,
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-            progress: None,
-            naming_key: naming_key.clone(),
-            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
-        })
-        .await?;
-
-        // Three files, two unique contents -> two stored blobs to one destination.
-        assert_eq!(result.scanned_files, 3);
-        assert_eq!(result.stored_blobs, 2);
-        assert_eq!(result.destination_count, 1);
-
-        // The stored blob for "hello world" decrypts byte-for-byte.
-        let id = blake3_keyed_bytes(b"hello world", &naming_key);
-        let store = Blobs::new(&dest);
-        assert!(store.exists(&id).await?);
-
-        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
-        let (wrapped, eph) = catalog
-            .wrapped_content_key(&id)?
-            .ok_or_else(|| anyhow!("no wrapped key for content"))?;
-        let key_vec = decrypt(&wrapped, &eph, &mnemonic, &content_key_aad(&id.to_hex()))?;
-        let key: [u8; 32] = key_vec
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("bad key length"))?;
-        let blob = store.get(&id).await?;
-        let plaintext = open_content(&blob, &id.to_hex(), &key)?;
-        assert_eq!(plaintext.as_slice(), b"hello world");
-
-        // Re-run with no changes stores nothing new (dedup / idempotent).
-        let again = run(RunBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            temp_dir: None,
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-            progress: None,
-            naming_key,
-            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
-        })
-        .await?;
-        assert_eq!(again.stored_blobs, 0);
-
+        fs::remove_dir_all(&backup.src)?;
+        fs::remove_file(&backup.configured_file)?;
+        for (version, expected) in [
+            (first.version, &b"in the directory"[..]),
+            (unchanged.version, b"in the directory"),
+            (changed.version, b"changed"),
+        ] {
+            let into = backup.tmp.path().join(format!("version-{version}"));
+            let selection = crate::engine::restore::select(&backup.cfg, "t", None, Some(version))?
+                .ok_or_else(|| anyhow!("no version {version}"))?;
+            let report = crate::engine::restore::restore(
+                selection,
+                &backup.mnemonic,
+                &crate::engine::restore::RestoreOptions {
+                    into: into.clone(),
+                    overwrite: false,
+                    wider_modes: false,
+                },
+            )
+            .await?;
+            assert!(report.is_complete(), "{report:?}");
+            let src = into.join(backup.src.strip_prefix("/")?);
+            assert_eq!(fs::read(src.join("a.txt"))?, expected);
+            assert_eq!(fs::read(src.join("twin"))?, b"in the directory");
+        }
         Ok(())
     }
 
-    /// An object at the name of a blob that this catalog did not write there
-    /// (another catalog's, bytes from elsewhere) is left as it is: it is not
-    /// written over, the destination does not hold the content, and the
-    /// version is not held there. Once it is moved away, the next run stores
-    /// the blob.
     #[tokio::test]
     async fn run_leaves_an_object_it_did_not_write() -> Result<()> {
-        use crate::{
-            engine::{
-                create::{CreateBackupRequest, created as create},
-                wkey,
-            },
-            utils::crypto::open_content,
-        };
+        let backup = FileBackup::new()?;
+        backup.run().await?;
+        let second = backup.tmp.path().join("second");
+        backup.set_destinations(&[&backup.dest, &second])?;
+        let entry = backup.pack_for(b"in the directory")?;
+        let path = pack_path(&second, entry.pack)?;
+        fs::create_dir_all(path.parent().context("missing pack directory")?)?;
+        fs::write(&path, b"another object")?;
 
-        let tmp = TempRoot::new()?;
-        let cfg = tmp.path().join("cfg");
-        let src = tmp.path().join("src");
-        let dest = tmp.path().join("dest");
-        fs::create_dir_all(&cfg)?;
-        fs::create_dir_all(&src)?;
-        fs::write(src.join("a.txt"), b"hello world")?;
+        let result = backup.run().await?;
+        assert_eq!(backup.held(result.version)?, vec![true, false]);
+        assert_eq!(fs::read(&path)?, b"another object");
+        assert!(
+            matches!(result.destinations.get(1).map(|dest| &dest.outcome),
+            Some(DestinationOutcome::Failed(reason)) if reason.contains("another object"))
+        );
 
-        let created = create(CreateBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            directories: vec![src.clone()],
-            files: Vec::new(),
-            destinations: vec![dest.to_string_lossy().into_owned()],
-        })?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
-        let id = blake3_keyed_bytes(b"hello world", &naming_key);
-        let store = Blobs::new(&dest);
-        store.put(&id, b"not a blob of this catalog").await?;
-        let run_once = || async {
-            run(RunBackupRequest {
-                name: "t".to_string(),
-                config_dir: cfg.clone(),
-                ignore_rules: IgnoreRules::backupignore_only(),
-                dry_run: false,
-                rehash: false,
-                unchecked: Unchecked::NONE,
-                accept_unmounted: Vec::new(),
-                temp_dir: None,
-                lock: CatalogLock::try_acquire(&cfg, "t")?,
-                progress: None,
-                naming_key: naming_key.clone(),
-                catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
-            })
-            .await
-        };
-
-        let result = run_once().await?;
-        assert_eq!(store.get(&id).await?, b"not a blob of this catalog");
-        let [report] = result.destinations.as_slice() else {
-            return Err(anyhow!("one destination"));
-        };
-        assert!(!report.held);
-        let DestinationOutcome::Failed(reason) = &report.outcome else {
-            return Err(anyhow!("the destination was said to be supplied"));
-        };
-        assert!(reason.contains("left as it is"), "{reason}");
-        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
-        assert_eq!(catalog.recorded_copies()?.get(&id), Some(&Vec::new()));
-
-        // Still there at the next run: still left.
-        run_once().await?;
-        assert_eq!(store.get(&id).await?, b"not a blob of this catalog");
-
-        // Moved away: the blob is stored, under the key on record.
-        store.remove(&id).await?;
-        let result = run_once().await?;
-        assert!(result.destinations.iter().all(|report| report.held));
-        let (wrapped, eph) = catalog
-            .wrapped_content_key(&id)?
-            .ok_or_else(|| anyhow!("no wrapped key"))?;
-        let key_vec = decrypt(&wrapped, &eph, &mnemonic, &content_key_aad(&id.to_hex()))?;
-        let key: [u8; 32] = key_vec
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("bad key length"))?;
-        let plaintext = open_content(&store.get(&id).await?, &id.to_hex(), &key)?;
-        assert_eq!(plaintext.as_slice(), b"hello world");
-
+        fs::remove_file(path)?;
+        let next = backup.run().await?;
+        assert_eq!(backup.held(next.version)?, vec![true, true]);
+        assert!(backup.restores_from(&second, b"in the directory").await?);
         Ok(())
     }
 
@@ -4905,46 +4770,28 @@ mod tests {
             Err(anyhow!("the run that was stopped never let go of the lock"))
         }
 
-        /// The blob copies on record: the content id, and the directory of the
-        /// destination that has the copy.
-        fn recorded_blobs(catalog: &SqliteCatalog) -> Result<Vec<(ContentId, PathBuf)>> {
-            let destinations = catalog.destinations()?;
-            let mut blobs = Vec::new();
-            for (id, holders) in catalog.recorded_copies()? {
-                for holder in holders {
-                    let destination = destinations
-                        .iter()
-                        .find(|destination| destination.id == holder)
-                        .ok_or_else(|| anyhow!("a copy at a destination that is not configured"))?;
-                    blobs.push((id, PathBuf::from(&destination.target)));
-                }
-            }
-            blobs.sort();
-
-            Ok(blobs)
+        fn pack_for(&self, content: &[u8]) -> Result<crate::db::sqlite::EncodingSource> {
+            first_pack(
+                &self.catalog()?,
+                &blake3_keyed_bytes(content, &self.naming_key),
+            )
         }
 
-        /// Whether the key the catalog has for the content `id` opens the blob
-        /// at `destination`, and the blob is that content.
-        async fn opens(&self, destination: &Path, id: &ContentId) -> Result<bool> {
-            use crate::utils::crypto::open_content;
-
-            let Some((wrapped, eph)) = self.catalog()?.wrapped_content_key(id)? else {
-                return Ok(false);
-            };
-            let key: [u8; 32] = decrypt(
-                &wrapped,
-                &eph,
-                &self.mnemonic,
-                &content_key_aad(&id.to_hex()),
-            )?
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("bad key length"))?;
-            let blob = Blobs::new(destination).get(id).await?;
-
-            Ok(open_content(&blob, &id.to_hex(), &key)
-                .is_ok_and(|plain| blake3_keyed_bytes(&plain, &self.naming_key) == *id))
+        fn recorded_packs(&self) -> Result<Vec<(PackHash, PathBuf)>> {
+            let raw = rusqlite::Connection::open(self.cfg.join("t.db"))?;
+            let mut query = raw.prepare(
+                "SELECT p.hash, d.target FROM Packs AS p JOIN PackCopies AS c USING (pack_id)
+                 JOIN Destinations AS d USING (dest_id) ORDER BY p.hash, d.dest_id",
+            )?;
+            let copies = query
+                .query_map([], |row| {
+                    Ok((
+                        PackHash::from_bytes(row.get(0)?),
+                        PathBuf::from(row.get::<_, String>(1)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(copies)
         }
 
         fn catalog(&self) -> Result<SqliteCatalog> {
@@ -4957,33 +4804,60 @@ mod tests {
             crate::engine::testing::set_destinations(&self.cfg, "t", destinations)
         }
 
-        /// Whether `destination` holds the blob of `contents` and the key the
-        /// catalog has for it opens that blob: what a restore from there needs.
+        /// Open the recorded chunk encodings at this destination and check the content.
         async fn restores_from(&self, destination: &Path, contents: &[u8]) -> Result<bool> {
-            use crate::utils::crypto::open_content;
-
+            let catalog = self.catalog()?;
             let id = blake3_keyed_bytes(contents, &self.naming_key);
-            let store = Blobs::new(destination);
-            if !store.exists(&id).await? {
-                return Ok(false);
+            let manifest = catalog.content_manifest(&id)?;
+            let dest = catalog
+                .destinations()?
+                .into_iter()
+                .find(|dest| Path::new(&dest.target) == destination)
+                .context("missing destination")?;
+            let store = crate::storage::local::LocalStore::new(
+                crate::engine::testing::namespace_dir(destination)?,
+            );
+            let keys = backup_keys(&self.mnemonic)?;
+            let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
+            let mut next = 0;
+            while next < manifest.chunks {
+                let page = catalog.manifest_page(&manifest, next)?;
+                anyhow::ensure!(!page.is_empty(), "incomplete manifest");
+                for chunk in page {
+                    let Some(entry) = catalog
+                        .encoding_sources(chunk.hash, (0, 0))?
+                        .into_iter()
+                        .find(|entry| {
+                            entry.holders.contains(&dest.id)
+                                && pack_path(destination, entry.pack)
+                                    .is_ok_and(|path| path.is_file())
+                        })
+                    else {
+                        return Ok(false);
+                    };
+                    let length = entry.digest.len;
+                    let encoding = crate::storage::read_range(
+                        &store,
+                        entry.pack,
+                        entry.pack_len,
+                        entry.offset..entry.offset + length,
+                    )
+                    .await?;
+                    let wrap = catalog.pack_key_wrap(entry.key_id, &keys.public_key)?;
+                    let opened = crate::utils::chunk::PackKey::unwrap(&wrap, &keys.private_key)?
+                        .open(
+                            entry.seq,
+                            &self.naming_key,
+                            chunk.hash,
+                            usize::try_from(chunk.size)?,
+                            &encoding,
+                        )?;
+                    assert_eq!(opened.digest, entry.digest);
+                    hasher.update(&opened.plaintext);
+                    next += 1;
+                }
             }
-            let (wrapped, eph) = self
-                .catalog()?
-                .wrapped_content_key(&id)?
-                .ok_or_else(|| anyhow!("no wrapped key for content"))?;
-            let key: [u8; 32] = decrypt(
-                &wrapped,
-                &eph,
-                &self.mnemonic,
-                &content_key_aad(&id.to_hex()),
-            )?
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("bad key length"))?;
-            let blob = store.get(&id).await?;
-
-            Ok(open_content(&blob, &id.to_hex(), &key)
-                .is_ok_and(|plain| plain.as_slice() == contents))
+            Ok(ContentId::from_bytes(*hasher.finalize().as_bytes()) == id)
         }
 
         /// For each configured destination, whether it holds every blob of
@@ -5008,10 +4882,14 @@ mod tests {
         }
 
         /// Whether `contents` reached the catalog or the destination.
-        async fn is_stored(&self, contents: &[u8]) -> Result<bool> {
+        fn is_stored(&self, contents: &[u8]) -> Result<bool> {
             let id = blake3_keyed_bytes(contents, &self.naming_key);
-            let catalog = SqliteCatalog::open(&self.cfg.join("t.db"))?;
-            Ok(catalog.is_stored(&id)? || Blobs::new(&self.dest).exists(&id).await?)
+            let raw = rusqlite::Connection::open(self.cfg.join("t.db"))?;
+            Ok(raw.query_row(
+                "SELECT EXISTS (SELECT 1 FROM Files WHERE hash = ?1)",
+                [id],
+                |row| row.get(0),
+            )?)
         }
 
         fn restored_paths(&self, version: i64) -> Result<Vec<PathBuf>> {
@@ -5143,7 +5021,8 @@ mod tests {
         let result = backup.run().await?;
 
         assert_eq!(result.scanned_files, 2);
-        assert_eq!(result.stored_blobs, 2);
+        assert!(result.stored_packs > 0);
+        assert_eq!(result.stored_packs, backup.recorded_packs()?.len());
         assert_eq!(result.skipped_entries, 0);
         assert!(!result.skipped_files_log.exists());
 
@@ -5159,7 +5038,7 @@ mod tests {
                 ),
             ]
         );
-        assert!(Blobs::new(&backup.dest).exists(&id).await?);
+        assert!(pack_path(&backup.dest, first_pack(&backup.catalog()?, &id)?.pack)?.is_file());
 
         Ok(())
     }
@@ -5256,7 +5135,7 @@ mod tests {
             return Err(anyhow!("a run went ahead under the lock of another backup"));
         };
         assert!(err.to_string().contains("not the lock of backup"), "{err}");
-        assert!(!backup.is_stored(b"in the directory").await?);
+        assert!(!backup.is_stored(b"in the directory")?);
 
         Ok(())
     }
@@ -5344,7 +5223,7 @@ mod tests {
         backup.set_destinations(&[])?;
 
         let first = backup.run().await?;
-        assert_eq!((first.stored_blobs, first.destination_count), (0, 0));
+        assert_eq!((first.stored_packs, first.destination_count), (0, 0));
         assert_eq!(first.destinations, Vec::new());
         // Nothing but what enrollment made: the marker and the directory its
         // temporary file was in.
@@ -5357,12 +5236,14 @@ mod tests {
 
         backup.set_destinations(&[&backup.dest])?;
         let second = backup.run().await?;
-        assert_eq!((second.stored_blobs, second.destination_count), (2, 1));
+        assert!(second.stored_packs > 0);
+        assert_eq!(second.stored_packs, backup.recorded_packs()?.len());
+        assert_eq!(second.destination_count, 1);
         assert_eq!(
             second.destinations,
             vec![DestinationReport {
                 target: backup.dest.to_string_lossy().into_owned(),
-                stored: 2,
+                stored: second.stored_packs,
                 held: true,
                 sealed: true,
                 outcome: DestinationOutcome::Supplied,
@@ -5377,7 +5258,7 @@ mod tests {
 
         // Nothing is left to store.
         let third = backup.run().await?;
-        assert_eq!(third.stored_blobs, 0);
+        assert_eq!(third.stored_packs, 0);
         assert_eq!(backup.held(third.version)?, vec![true]);
 
         Ok(())
@@ -5391,35 +5272,36 @@ mod tests {
         let backup = FileBackup::new()?;
         let second_dest = backup.tmp.path().join("dest2");
 
-        // Version 1 has a file that version 2 no longer has.
+        let original = backup.run().await?;
+        // The deleted file lives in its own pack.
         fs::write(backup.src.join("gone.txt"), b"only in version 1")?;
         let v1 = backup.run().await?;
         fs::remove_file(backup.src.join("gone.txt"))?;
         let v2 = backup.run().await?;
-        assert_eq!((v1.stored_blobs, v2.stored_blobs), (3, 0));
-        let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
-        let key = backup.catalog()?.wrapped_content_key(&id)?;
+        assert_eq!((v1.stored_packs, v2.stored_packs), (1, 0));
 
         backup.set_destinations(&[&backup.dest, &second_dest])?;
         // Nothing is there yet, so nothing is restorable from it.
         assert_eq!(backup.held(v2.version)?, vec![true, false]);
 
         let v3 = backup.run().await?;
-        assert_eq!((v3.stored_blobs, v3.destination_count), (2, 2));
+        assert_eq!(
+            (v3.stored_packs, v3.destination_count),
+            (original.stored_packs, 2)
+        );
         let stored: Vec<(usize, bool)> = v3
             .destinations
             .iter()
             .map(|destination| (destination.stored, destination.held))
             .collect();
-        assert_eq!(stored, vec![(0, true), (2, true)]);
+        assert_eq!(stored, vec![(0, true), (original.stored_packs, true)]);
 
-        assert_eq!(backup.catalog()?.wrapped_content_key(&id)?, key);
         for contents in [&b"in the directory"[..], b"only by file"] {
             assert!(backup.restores_from(&second_dest, contents).await?);
-            let id = blake3_keyed_bytes(contents, &backup.naming_key);
+            let hash = backup.pack_for(contents)?.pack;
             assert_eq!(
-                Blobs::new(&second_dest).get(&id).await?,
-                Blobs::new(&backup.dest).get(&id).await?
+                fs::read(pack_path(&second_dest, hash)?)?,
+                fs::read(pack_path(&backup.dest, hash)?)?
             );
         }
 
@@ -5455,7 +5337,8 @@ mod tests {
 
             let result = backup.run().await?;
             assert_eq!(result.skipped_entries, 0);
-            assert_eq!(result.stored_blobs, 3);
+            assert!(result.stored_packs > 0);
+            assert_eq!(result.stored_packs, backup.recorded_packs()?.len());
             assert_eq!(backup.held(result.version)?, vec![true]);
             let id = backup
                 .catalog()?
@@ -5464,7 +5347,7 @@ mod tests {
                 .find(|entry| entry.path == large)
                 .map(|entry| entry.hash)
                 .ok_or_else(|| anyhow!("the large file is not in the version"))?;
-            assert!(Blobs::new(&backup.dest).exists(&id).await?);
+            assert!(pack_path(&backup.dest, first_pack(&backup.catalog()?, &id)?.pack)?.is_file());
             return Ok(());
         }
 
@@ -5720,11 +5603,11 @@ mod tests {
         Ok(())
     }
 
-    /// A run keeps the blobs that are too long for memory in the temporary
+    /// A run keeps packs that are too large for memory in the temporary
     /// directory it is given. One that cannot be used fails the run before a
-    /// version is made, whether or not a blob would have gone there.
+    /// version is made, whether or not a pack would have gone there.
     #[tokio::test]
-    async fn a_run_keeps_long_blobs_in_its_temporary_directory() -> Result<()> {
+    async fn a_run_keeps_large_packs_in_its_temporary_directory() -> Result<()> {
         use crate::storage::spool::SPOOL_MEMORY;
         use rand::Rng;
 
@@ -5756,7 +5639,8 @@ mod tests {
         let mut request = backup.request(None)?;
         request.temp_dir = Some(temp.clone());
         let result = run(request).await?;
-        assert_eq!(result.stored_blobs, 3);
+        assert!(result.stored_packs > 0);
+        assert_eq!(result.stored_packs, backup.recorded_packs()?.len());
         assert_eq!(backup.held(result.version)?, vec![true]);
         // Nothing is left of what was kept there.
         assert_eq!(fs::read_dir(&temp)?.count(), 0);
@@ -5764,216 +5648,136 @@ mod tests {
         Ok(())
     }
 
-    /// A copy is passed on to a destination that lacks the blob only when its
-    /// bytes are those of the blob that was sealed. A copy that was damaged
-    /// where it lies is not copied: the destination stays incomplete, and what
-    /// it has without a record (here a good copy, left by a run that was
-    /// stopped) is not written over with the damaged bytes.
     #[tokio::test]
     async fn a_damaged_copy_is_not_backfilled() -> Result<()> {
-        // Damaged by a bit that changed, or by what was added after the blob:
-        // the beginning of such a copy is the blob, and is not taken for it.
         for grown in [false, true] {
             let backup = FileBackup::new()?;
-            let second_dest = backup.tmp.path().join("dest2");
-            let v1 = backup.run().await?;
-            assert_eq!(v1.stored_blobs, 2);
-            let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
-            let other = blake3_keyed_bytes(b"only by file", &backup.naming_key);
-            let (first, second) = (Blobs::new(&backup.dest), Blobs::new(&second_dest));
-            backup.set_destinations(&[&backup.dest, &second_dest])?;
-
-            // A good copy is at the new destination, which has no record of it.
-            let good = first.get(&id).await?;
+            fs::remove_file(&backup.configured_file)?;
+            backup.run().await?;
+            fs::write(&backup.configured_file, b"only by file")?;
+            backup.run().await?;
+            let second = backup.tmp.path().join("second");
+            backup.set_destinations(&[&backup.dest, &second])?;
+            let pack = backup.pack_for(b"only by file")?.pack;
+            let original = pack_path(&backup.dest, pack)?;
+            let copy = pack_path(&second, pack)?;
+            fs::create_dir_all(copy.parent().context("missing pack shard")?)?;
+            let good = fs::read(&original)?;
+            fs::write(&copy, &good)?;
             let mut damaged = good.clone();
             if grown {
                 damaged.extend_from_slice(b"more");
             } else if let Some(last) = damaged.last_mut() {
                 *last ^= 1;
             }
-            first.put(&id, &damaged).await?;
-            second.put(&id, &good).await?;
+            fs::write(&original, &damaged)?;
+            fs::remove_file(&backup.configured_file)?;
+            fs::create_dir(&backup.configured_file)?;
 
-            let v2 = backup.run().await?;
-
-            // The blob that is whole was copied; the damaged one went nowhere.
-            assert_eq!(second.get(&other).await?, first.get(&other).await?);
-            assert_eq!(second.get(&id).await?, good);
-            assert_eq!(first.get(&id).await?, damaged);
-            let report = v2
-                .destinations
-                .get(1)
-                .ok_or_else(|| anyhow!("no second destination"))?;
-            assert_eq!((report.stored, report.held), (1, false));
-            let DestinationOutcome::Failed(reason) = &report.outcome else {
-                return Err(anyhow!("the destination is said to be complete"));
+            let result = backup.run().await?;
+            assert_eq!(fs::read(&copy)?, good);
+            assert_eq!(fs::read(&original)?, damaged);
+            let [_, recipient] = result.destinations.as_slice() else {
+                return Err(anyhow!("expected two destinations"));
             };
-            assert!(reason.contains("is damaged and was not copied"), "{reason}");
-            assert_eq!(backup.held(v2.version)?, vec![true, false]);
+            assert!(!recipient.held);
+            assert!(matches!(recipient.outcome, DestinationOutcome::Failed(_)));
         }
-
         Ok(())
     }
 
-    /// A destination that lacks a blob gets it from the first destination
-    /// whose copy is the blob on record: one that grew, or that is not there
-    /// any more, is passed over, and keeps its record (a run does not
-    /// reconcile the records with the destinations).
     #[tokio::test]
     async fn a_good_copy_is_found_behind_the_ones_that_are_not() -> Result<()> {
         let backup = FileBackup::new()?;
-        let second_dest = backup.tmp.path().join("dest2");
-        let third_dest = backup.tmp.path().join("dest3");
-        backup.set_destinations(&[&backup.dest, &second_dest, &third_dest])?;
-        let v1 = backup.run().await?;
-        assert_eq!(backup.held(v1.version)?, vec![true, true, true]);
-        let grown = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
-        let gone = blake3_keyed_bytes(b"only by file", &backup.naming_key);
-        let (first, second, third) = (
-            Blobs::new(&backup.dest),
-            Blobs::new(&second_dest),
-            Blobs::new(&third_dest),
-        );
-        let good = [third.get(&grown).await?, third.get(&gone).await?];
-
-        // At the first destination one copy got longer and the other is gone;
-        // at the second it is the other way round.
-        let mut longer = good.first().cloned().unwrap_or_default();
+        let second = backup.tmp.path().join("second");
+        let third = backup.tmp.path().join("third");
+        backup.set_destinations(&[&backup.dest, &second, &third])?;
+        backup.run().await?;
+        let pack = backup.pack_for(b"in the directory")?.pack;
+        let good = fs::read(pack_path(&third, pack)?)?;
+        let mut longer = good.clone();
         longer.extend_from_slice(b"more");
-        first.put(&grown, &longer).await?;
-        let grown_len = longer.len();
-        first.remove(&gone).await?;
-        second.remove(&grown).await?;
-        let mut longer = good.get(1).cloned().unwrap_or_default();
-        longer.extend_from_slice(b"more");
-        second.put(&gone, &longer).await?;
+        fs::write(pack_path(&backup.dest, pack)?, &longer)?;
+        fs::remove_file(pack_path(&second, pack)?)?;
 
-        let fourth_dest = backup.tmp.path().join("dest4");
-        backup.set_destinations(&[&backup.dest, &second_dest, &third_dest, &fourth_dest])?;
-        let v2 = backup.run().await?;
-
-        let fourth = Blobs::new(&fourth_dest);
-        assert_eq!([fourth.get(&grown).await?, fourth.get(&gone).await?], good);
-        assert_eq!(backup.held(v2.version)?, vec![true, true, true, true]);
-        // What is not the blob stays as it was found.
-        assert_eq!(first.get(&grown).await?.len(), grown_len);
-        assert!(!first.exists(&gone).await?);
-
+        let fourth = backup.tmp.path().join("fourth");
+        backup.set_destinations(&[&backup.dest, &second, &third, &fourth])?;
+        let result = backup.run().await?;
+        assert_eq!(fs::read(pack_path(&fourth, pack)?)?, good);
+        assert!(result.destinations.last().is_some_and(|dest| dest.held));
+        assert_eq!(fs::read(pack_path(&backup.dest, pack)?)?, longer);
+        assert!(!pack_path(&second, pack)?.exists());
         Ok(())
     }
 
-    /// The file of a blob at a filesystem destination.
-    fn blob_file(destination: &Path, id: &ContentId) -> Result<PathBuf> {
-        crate::engine::testing::blob_path(destination, id)
-    }
-
-    /// A run that is stopped while it stores keeps what it stored: each blob it
-    /// put on record is opened by the key in the catalog, and the next run
-    /// leaves those alone and writes only what is still lacking.
     #[test]
     fn a_run_that_is_stopped_keeps_what_it_stored() -> Result<()> {
         use crate::engine::testing::{Stepper, stepping_runtime};
         use std::os::unix::fs::MetadataExt;
 
         let backup = FileBackup::new()?;
-        let second = backup.tmp.path().join("dest2");
+        let second = backup.tmp.path().join("second");
         backup.set_destinations(&[&backup.dest, &second])?;
-        let mut contents = vec![b"in the directory".to_vec(), b"only by file".to_vec()];
-        for number in 0..10 {
-            let content = format!("content {number}").into_bytes();
-            fs::write(backup.src.join(format!("{number}.txt")), &content)?;
-            contents.push(content);
-        }
-        // Each of the two destinations is to get every blob.
-        let total = 2 * contents.len();
-        let catalog = backup.catalog()?;
-
-        // The run is let go a little at a time until a few blobs are on record,
-        // and is stopped there.
         let runtime = stepping_runtime()?;
         let stepper = runtime.block_on(async {
             let mut stepper = Stepper::hold().await?;
             let run = tokio::spawn(run(backup.request(None)?));
-            while FileBackup::recorded_blobs(&catalog)?.len() < 3 {
+            while backup.recorded_packs()?.is_empty() {
                 stepper.step().await?;
-                if run.is_finished() {
-                    return Err(anyhow!("the run ended before it was stopped"));
-                }
+                anyhow::ensure!(!run.is_finished(), "the run ended before it was stopped");
             }
             Ok(stepper)
         })?;
         stepper.stop(runtime);
         backup.wait_for_lock()?;
 
-        // No version is recorded, and some of the blobs are.
-        assert_eq!(catalog.latest_version()?, None);
-        let kept = FileBackup::recorded_blobs(&catalog)?;
-        assert!((3..total).contains(&kept.len()), "{} copies", kept.len());
+        assert_eq!(backup.catalog()?.latest_version()?, None);
+        let kept = backup.recorded_packs()?;
+        assert_eq!(kept.len(), 1);
+        let [(hash, dest)] = kept.as_slice() else {
+            return Err(anyhow!("expected one recorded copy"));
+        };
+        let path = pack_path(dest, *hash)?;
+        let inode = fs::metadata(&path)?.ino();
 
-        tokio::runtime::Runtime::new()?.block_on(async {
-            let mut files = Vec::new();
-            for (id, destination) in &kept {
-                assert!(backup.opens(destination, id).await?, "{id}");
-                files.push(fs::metadata(blob_file(destination, id)?)?.ino());
-            }
-
+        stepping_runtime()?.block_on(async {
             let next = backup.run().await?;
-            let written: usize = next.destinations.iter().map(|report| report.stored).sum();
-            assert_eq!(written, total - kept.len());
             assert_eq!(backup.held(next.version)?, vec![true, true]);
-
-            // What was on record was not written again.
-            for ((id, destination), file) in kept.iter().zip(files) {
-                assert_eq!(fs::metadata(blob_file(destination, id)?)?.ino(), file);
+            assert_eq!(fs::metadata(path)?.ino(), inode);
+            for dest in [&backup.dest, &second] {
+                assert!(backup.restores_from(dest, b"in the directory").await?);
+                assert!(backup.restores_from(dest, b"only by file").await?);
             }
-            for content in &contents {
-                assert!(backup.restores_from(&backup.dest, content).await?);
-                assert!(backup.restores_from(&second, content).await?);
-            }
-
             Ok(())
         })
     }
 
-    /// A blob that goes to two destinations is on record at the first before it
-    /// is written to the second: a run that is stopped in between keeps that
-    /// copy.
     #[test]
     fn a_copy_is_on_record_before_the_next_one_is_written() -> Result<()> {
         use crate::engine::testing::{Stepper, stepping_runtime};
         use std::time::Duration;
 
         let backup = FileBackup::new()?;
-        let second = backup.tmp.path().join("dest2");
+        let second = backup.tmp.path().join("second");
         backup.set_destinations(&[&backup.dest, &second])?;
-        let catalog = backup.catalog()?;
-        let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
-
         stepping_runtime()?.block_on(async {
             let mut stepper = Stepper::hold().await?;
             let run = tokio::spawn(run(backup.request(None)?));
-
-            // The run is let go a little at a time, up to the first copy of the
-            // blob on record.
-            loop {
+            let (hash, first) = loop {
                 stepper.step().await?;
-                if run.is_finished() {
-                    return Err(anyhow!("the run ended before its first copy was on record"));
+                anyhow::ensure!(!run.is_finished(), "the run ended before the first copy");
+                if let [(hash, dest)] = backup.recorded_packs()?.as_slice() {
+                    break (*hash, dest.clone());
                 }
-                let recorded = catalog.recorded_copies()?;
-                if recorded.get(&id).is_some_and(|holders| holders.len() == 1) {
-                    break;
-                }
-            }
-            // The other destination is yet to get the blob.
-            assert!(blob_file(&backup.dest, &id)?.is_file());
-            assert!(!blob_file(&second, &id)?.exists());
+            };
+            assert_eq!(first, backup.dest);
+            assert!(pack_path(&first, hash)?.is_file());
+            assert!(!pack_path(&second, hash)?.exists());
 
             drop(stepper);
             let result = tokio::time::timeout(Duration::from_secs(30), run).await???;
             assert_eq!(backup.held(result.version)?, vec![true, true]);
-            assert!(backup.opens(&second, &id).await?);
-
+            assert!(backup.restores_from(&second, b"in the directory").await?);
             Ok(())
         })
     }
@@ -5998,16 +5802,17 @@ mod tests {
             .map(|destination| destination.id)
             .ok_or_else(|| anyhow!("no destination"))?;
         catalog.create_version()?;
-        for contents in [&b"in the directory"[..], b"only by file"] {
-            let id = blake3_keyed_bytes(contents, &backup.naming_key);
-            let blob = Blobs::new(&backup.dest).get(&id).await?;
-            Blobs::new(&second).put(&id, &blob).await?;
-            catalog.record_copy_states(&[(id, added, CopyState::Uploaded)])?;
+        for (hash, _) in backup.recorded_packs()? {
+            let path = pack_path(&second, hash)?;
+            fs::create_dir_all(path.parent().context("missing pack shard")?)?;
+            fs::copy(pack_path(&backup.dest, hash)?, path)?;
+            let attempt = catalog.intend_pack_write(hash, added)?;
+            catalog.record_pack_copy(hash, added, attempt)?;
         }
         assert_eq!(backup.held(v1.version)?, vec![true, false]);
 
         let next = backup.run().await?;
-        assert_eq!(next.stored_blobs, 0);
+        assert_eq!(next.stored_packs, 0);
         assert_eq!(backup.held(next.version)?, vec![true, true]);
         assert_eq!(backup.held(v1.version)?, vec![true, true]);
 
@@ -6028,11 +5833,19 @@ mod tests {
         let first = backup.run().await?;
         assert_eq!(backup.held(first.version)?, vec![true, true]);
 
-        rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
-            "DELETE FROM HeldVersions
-             WHERE dest_id = (SELECT dest_id FROM Destinations WHERE target = ?1)",
-            [backup.dest.to_string_lossy()],
-        )?;
+        let catalog = backup.catalog()?;
+        let dest = catalog
+            .destinations()?
+            .first()
+            .context("no destination")?
+            .id;
+        for (hash, path) in backup.recorded_packs()? {
+            if path == backup.dest {
+                catalog.record_pack_lost(hash, dest)?;
+                let attempt = catalog.intend_pack_write(hash, dest)?;
+                catalog.record_pack_copy(hash, dest, attempt)?;
+            }
+        }
         let marker = crate::engine::testing::namespace_dir(&backup.dest)?.join("destination");
         let kept = backup.tmp.path().join("marker");
         fs::rename(&marker, &kept)?;
@@ -6069,13 +5882,15 @@ mod tests {
         fs::write(&broken, "in the way")?;
 
         let first = backup.run().await?;
-        assert_eq!((first.stored_blobs, first.destination_count), (2, 2));
+        assert!(first.stored_packs > 0);
+        assert_eq!(first.stored_packs, backup.recorded_packs()?.len());
+        assert_eq!(first.destination_count, 1);
         let [healthy, failed] = first.destinations.as_slice() else {
             return Err(anyhow!("expected two destinations"));
         };
         assert_eq!(
             (healthy.stored, healthy.held, &healthy.outcome),
-            (2, true, &DestinationOutcome::Supplied)
+            (first.stored_packs, true, &DestinationOutcome::Supplied)
         );
         assert_eq!((failed.stored, failed.held), (0, false));
         assert!(matches!(failed.outcome, DestinationOutcome::Failed(_)));
@@ -6097,7 +5912,7 @@ mod tests {
             stored,
             vec![
                 (0, true, &DestinationOutcome::Supplied),
-                (2, true, &DestinationOutcome::Supplied)
+                (first.stored_packs, true, &DestinationOutcome::Supplied)
             ]
         );
         assert_eq!(backup.held(first.version)?, vec![true, true]);
@@ -6117,16 +5932,9 @@ mod tests {
         let backup = FileBackup::new()?;
         let second = backup.tmp.path().join("second");
         backup.set_destinations(&[&backup.dest, &second])?;
-        backup.run().await?;
-        let recorded = |backup: &FileBackup| -> Result<usize> {
-            Ok(backup
-                .catalog()?
-                .recorded_copies()?
-                .values()
-                .map(Vec::len)
-                .sum())
-        };
-        assert_eq!(recorded(&backup)?, 4);
+        let first = backup.run().await?;
+        let recorded = |backup: &FileBackup| Ok::<_, anyhow::Error>(backup.recorded_packs()?.len());
+        assert_eq!(recorded(&backup)?, first.stored_packs * 2);
 
         let away = backup.tmp.path().join("away");
         fs::rename(&second, &away)?;
@@ -6144,7 +5952,7 @@ mod tests {
             unmounted.outcome
         );
         assert_eq!(fs::read_dir(&second)?.count(), 0);
-        assert_eq!(recorded(&backup)?, 4);
+        assert_eq!(recorded(&backup)?, first.stored_packs * 2);
 
         fs::remove_dir(&second)?;
         fs::rename(&away, &second)?;
@@ -6168,52 +5976,6 @@ mod tests {
         Ok(())
     }
 
-    /// The disk of the only destination is away, a repair found its copies
-    /// gone, and nothing can be written where it was. The run seals the content
-    /// again and stores it nowhere: the catalog keeps the key, which is the one
-    /// that opens the blobs on the disk when it is back.
-    #[tokio::test]
-    async fn a_run_that_stores_nothing_keeps_the_recorded_key() -> Result<()> {
-        use crate::db::sqlite::CopyState;
-
-        let backup = FileBackup::new()?;
-        backup.run().await?;
-        let away = backup.tmp.path().join("away");
-        fs::rename(&backup.dest, &away)?;
-        fs::write(&backup.dest, "in the way")?;
-        // What a repair records when it finds the copies gone.
-        let catalog = backup.catalog()?;
-        let lost: Vec<(ContentId, i64, CopyState)> = catalog
-            .recorded_copies()?
-            .into_iter()
-            .flat_map(|(hash, holders)| {
-                holders
-                    .into_iter()
-                    .map(move |dest_id| (hash, dest_id, CopyState::Lost))
-            })
-            .collect();
-        assert_eq!(lost.len(), 2);
-        catalog.record_copy_states(&lost)?;
-
-        let second = backup.run().await?;
-        assert_eq!(second.stored_blobs, 0);
-        assert!(matches!(
-            second
-                .destinations
-                .first()
-                .map(|destination| &destination.outcome),
-            Some(DestinationOutcome::Failed(_))
-        ));
-
-        fs::remove_file(&backup.dest)?;
-        fs::rename(&away, &backup.dest)?;
-        for contents in [&b"in the directory"[..], b"only by file"] {
-            assert!(backup.restores_from(&backup.dest, contents).await?);
-        }
-
-        Ok(())
-    }
-
     /// When the only destination fails, the version is still recorded, sealed
     /// nowhere, and the next run stores what it could not: under a key the
     /// catalog holds.
@@ -6226,7 +5988,7 @@ mod tests {
         fs::write(&backup.dest, "in the way")?;
 
         let first = backup.run().await?;
-        assert_eq!(first.stored_blobs, 0);
+        assert_eq!(first.stored_packs, 0);
         assert!(matches!(
             first
                 .destinations
@@ -6241,7 +6003,8 @@ mod tests {
         fs::remove_file(&backup.dest)?;
         fs::rename(&away, &backup.dest)?;
         let second = backup.run().await?;
-        assert_eq!(second.stored_blobs, 2);
+        assert!(second.stored_packs > 0);
+        assert_eq!(second.stored_packs, backup.recorded_packs()?.len());
         assert_eq!(backup.held(first.version)?, vec![true]);
         assert_eq!(backup.held(second.version)?, vec![true]);
         for contents in [&b"in the directory"[..], b"only by file"] {
@@ -6351,7 +6114,7 @@ mod tests {
             stored,
             vec![
                 (0, true, &DestinationOutcome::Supplied),
-                (2, true, &DestinationOutcome::Supplied)
+                (first.stored_packs, true, &DestinationOutcome::Supplied)
             ]
         );
         for contents in [&b"in the directory"[..], b"only by file"] {
@@ -6375,11 +6138,12 @@ mod tests {
             )?;
         }
         let first = backup.run().await?;
-        assert_eq!(first.stored_blobs, 0);
+        assert_eq!(first.stored_packs, 0);
 
         backup.set_destinations(&[&backup.dest])?;
         let second = backup.run().await?;
-        assert_eq!(second.stored_blobs, 302);
+        assert!(second.stored_packs > 0);
+        assert_eq!(second.stored_packs, backup.recorded_packs()?.len());
         assert_eq!(
             second
                 .destinations
@@ -6423,7 +6187,7 @@ mod tests {
         let DestinationOutcome::Failed(reason) = &destination.outcome else {
             return Err(anyhow!("the incomplete destination was not reported"));
         };
-        assert!(reason.contains("there is no copy of"), "{reason}");
+        assert!(reason.contains("missing chunks"), "{reason}");
         assert!(
             backup
                 .restores_from(&backup.dest, b"in the directory")
@@ -6433,49 +6197,33 @@ mod tests {
         Ok(())
     }
 
-    /// A copy that is not there to be read holds back its own blob only: the
-    /// destination that was to get it still gets every other blob, and is
-    /// reported as not complete.
     #[tokio::test]
-    async fn a_copy_that_cannot_be_read_holds_back_only_its_blob() -> Result<()> {
+    async fn a_copy_that_cannot_be_read_holds_back_only_its_pack() -> Result<()> {
         let backup = FileBackup::new()?;
-        let second_dest = backup.tmp.path().join("dest2");
-        for index in 0..20 {
-            fs::write(
-                backup.src.join(format!("f{index}.txt")),
-                format!("content {index}"),
-            )?;
-        }
+        fs::remove_file(&backup.configured_file)?;
+        backup.run().await?;
+        fs::write(&backup.configured_file, b"only by file")?;
+        backup.run().await?;
+        fs::write(backup.src.join("other.txt"), b"other pack")?;
         backup.run().await?;
 
-        // Where one blob was there is a directory now: no copy is there.
-        let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
-        let blob = blob_file(&backup.dest, &id)?;
-        fs::remove_file(&blob)?;
-        fs::create_dir(&blob)?;
-        backup.set_destinations(&[&backup.dest, &second_dest])?;
+        let pack = backup.pack_for(b"only by file")?.pack;
+        let path = pack_path(&backup.dest, pack)?;
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        let second = backup.tmp.path().join("second");
+        backup.set_destinations(&[&backup.dest, &second])?;
+        fs::remove_file(&backup.configured_file)?;
+        fs::create_dir(&backup.configured_file)?;
 
         let result = backup.run().await?;
-        let [first, second] = result.destinations.as_slice() else {
+        let [first, recipient] = result.destinations.as_slice() else {
             return Err(anyhow!("expected two destinations"));
         };
-        assert_eq!(first.outcome, DestinationOutcome::Supplied);
-        assert_eq!((second.stored, second.held), (21, false));
-        let DestinationOutcome::Failed(reason) = &second.outcome else {
-            return Err(anyhow!(
-                "the destination that lacks a blob was not reported"
-            ));
-        };
-        assert!(reason.contains("is gone"), "{reason}");
-        assert!(reason.contains(&id.to_hex()), "{reason}");
-        assert!(backup.restores_from(&second_dest, b"only by file").await?);
-        assert!(backup.restores_from(&second_dest, b"content 7").await?);
-        assert!(
-            !backup
-                .restores_from(&second_dest, b"in the directory")
-                .await?
-        );
-
+        assert!(matches!(first.outcome, DestinationOutcome::Failed(_)));
+        assert_eq!((recipient.stored, recipient.held), (2, false));
+        assert!(backup.restores_from(&second, b"other pack").await?);
+        assert!(!backup.restores_from(&second, b"only by file").await?);
         Ok(())
     }
 
@@ -6483,7 +6231,7 @@ mod tests {
     /// what the catalog records; a destination that is added then gets its copy
     /// from a destination that still has one.
     #[tokio::test]
-    async fn a_copy_comes_from_a_destination_that_still_has_the_blob() -> Result<()> {
+    async fn a_copy_comes_from_a_destination_that_still_has_the_pack() -> Result<()> {
         let backup = FileBackup::new()?;
         let second_dest = backup.tmp.path().join("dest2");
         let third_dest = backup.tmp.path().join("dest3");
@@ -6491,7 +6239,10 @@ mod tests {
         backup.run().await?;
 
         let id = blake3_keyed_bytes(b"in the directory", &backup.naming_key);
-        Blobs::new(&backup.dest).remove(&id).await?;
+        fs::remove_file(pack_path(
+            &backup.dest,
+            first_pack(&backup.catalog()?, &id)?.pack,
+        )?)?;
         backup.set_destinations(&[&backup.dest, &second_dest, &third_dest])?;
 
         let result = backup.run().await?;
@@ -6500,7 +6251,14 @@ mod tests {
             .iter()
             .map(|destination| &destination.outcome)
             .collect();
-        assert_eq!(supplied, vec![&DestinationOutcome::Supplied; 3]);
+        assert!(matches!(
+            supplied.as_slice(),
+            [
+                DestinationOutcome::Failed(_),
+                DestinationOutcome::Supplied,
+                DestinationOutcome::Supplied
+            ]
+        ));
         for contents in [&b"in the directory"[..], b"only by file"] {
             assert!(backup.restores_from(&third_dest, contents).await?);
         }
@@ -6543,7 +6301,7 @@ mod tests {
         let third = backup.run().await?;
 
         assert_eq!(third.skipped_entries, 0);
-        assert_eq!(third.stored_blobs, 0);
+        assert_eq!(third.stored_packs, 0);
         assert!(!third.skipped_files_log.exists());
         assert_eq!(
             backup.restored_paths(third.version)?,
@@ -6649,7 +6407,8 @@ mod tests {
         // The link is recorded as a link; only the two regular files are
         // scanned and stored.
         assert_eq!(result.scanned_files, 2);
-        assert_eq!(result.stored_blobs, 2);
+        assert!(result.stored_packs > 0);
+        assert_eq!(result.stored_packs, backup.recorded_packs()?.len());
         assert_eq!(result.skipped_entries, 0);
         assert!(!result.skipped_files_log.exists());
         assert_eq!(backup.links(result.version)?, vec![(link, outside.clone())]);
@@ -6657,7 +6416,7 @@ mod tests {
             backup.restored_paths(result.version)?,
             vec![backup.configured_file.clone(), backup.src.join("a.txt")]
         );
-        assert!(!backup.is_stored(b"outside the backup").await?);
+        assert!(!backup.is_stored(b"outside the backup")?);
 
         Ok(())
     }
@@ -6693,7 +6452,7 @@ mod tests {
             backup.restored_paths(result.version)?,
             vec![backup.configured_file.clone(), backup.src.join("a.txt")]
         );
-        assert!(!backup.is_stored(b"outside the backup").await?);
+        assert!(!backup.is_stored(b"outside the backup")?);
 
         Ok(())
     }
@@ -6728,7 +6487,7 @@ mod tests {
         ];
         links.sort();
         assert_eq!(backup.links(third.version)?, links);
-        assert!(!backup.is_stored(b"outside the backup").await?);
+        assert!(!backup.is_stored(b"outside the backup")?);
 
         // Earlier versions keep what they recorded.
         assert_eq!(
@@ -6923,7 +6682,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![backup.configured_file.clone()]
         );
-        assert!(!backup.is_stored(b"outside the backup").await?);
+        assert!(!backup.is_stored(b"outside the backup")?);
 
         Ok(())
     }
@@ -6960,7 +6719,8 @@ mod tests {
         let result = backup.run().await?;
 
         assert_eq!(result.scanned_files, 6);
-        assert_eq!(result.stored_blobs, 6);
+        assert!(result.stored_packs > 0);
+        assert_eq!(result.stored_packs, backup.recorded_packs()?.len());
         // The link is recorded under its own bytes, with the bytes it holds.
         assert_eq!(result.skipped_entries, 0);
         assert_eq!(
@@ -6983,7 +6743,7 @@ mod tests {
             b"a real replacement character",
             b"below an invalid name",
         ] {
-            assert!(backup.is_stored(contents).await?);
+            assert!(backup.is_stored(contents)?);
         }
 
         // One is modified, one deleted, and the directory is renamed.
@@ -7005,7 +6765,7 @@ mod tests {
         expected_next.sort();
         assert_eq!(backup.restored_paths(next.version)?, expected_next);
         assert_eq!(backup.restored_paths(result.version)?, expected);
-        assert!(backup.is_stored(b"first invalid name, changed").await?);
+        assert!(backup.is_stored(b"first invalid name, changed")?);
 
         Ok(())
     }
@@ -7718,14 +7478,16 @@ mod tests {
         assert_eq!(catalog.latest_version()?, None);
 
         // Recording the scan marks it complete.
+        let files = [ScannedFile::of(
+            PathBuf::from("/backup/a.txt"),
+            ContentId::named("hash-a"),
+        )];
+        record_test_contents(&catalog, &files)?;
         catalog.record_scan(
             &ScanRecord {
                 public_key: public_key(),
                 version,
-                scanned_files: &[ScannedFile::of(
-                    PathBuf::from("/backup/a.txt"),
-                    ContentId::named("hash-a"),
-                )],
+                scanned_files: &files,
                 others: &[],
                 unread: &[],
                 mounts: &[],

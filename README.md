@@ -6,7 +6,7 @@ backup system.
 The implementation covers the metadata engine, key management, and the write
 path: scanning files, computing keyed content identifiers, detecting
 changes, tracking versions, and **compressing, encrypting, and writing
-content-addressed blobs** to one or more destinations (local directories and
+deduplicated chunks in packs** to one or more destinations (local directories and
 S3-compatible buckets), and restoring the files of a version from them.
 
 ## Current status
@@ -19,7 +19,7 @@ Implemented:
 - track configured files and directories
 - scan the filesystem
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
-- a random key for each file content, wrapped (sealed) to the backup public key
+- a random key for each pack, wrapped (sealed) to the backup public key
 - detect new, changed, unchanged, and deleted files; a file whose size, times
   and inode are as the last run saw them is not read again (see `--rehash`)
 - record each file's mode, owner and modification time with its content, and
@@ -27,16 +27,13 @@ Implemented:
   devices as what they are
 - store version history in SQLite
 - keep enough metadata to query historical snapshots
-- compress (zstd) + encrypt (ChaCha20-Poly1305) each new file's content and write
-  the blob to every configured destination, deduplicated by content id
-  (one blob per file content, sealed as the file is read: a file of any size
-  takes the same memory)
-- record which destination holds which blob: a destination that is added later,
-  or that failed during a run, is brought up to date by the next run, and each
-  version says which destinations it can be restored from
+- split new file content into chunks, deduplicate by keyed chunk id, and
+  compress (zstd) and encrypt (ChaCha20-Poly1305) new chunks into packs
+- record each file content as an ordered list of chunks and each destination's
+  pack copies, so each version says where it can be restored from
 - S3-compatible destinations (`s3://host/bucket/prefix`), reached through a host
   of [s3m](https://github.com/s3m/s3m)'s configuration
-- verify stored blobs against the catalog and repair missing copies
+- verify stored packs against the catalog and repair missing chunks
   (copy from a healthy destination, or re-seal from the source file)
 - lock a backup while a command changes it (`run`, `verify --repair`, `edit`,
   `new`, `recover`), so overlapping runs cannot interleave
@@ -48,8 +45,7 @@ Implemented:
 Not implemented yet:
 
 - access control lists and extended attributes
-- chunking / pack files (a file's content is one blob: a large file that
-  changes is stored again in full)
+- content-defined chunk boundaries (today chunks are cut at fixed offsets)
 - pruning: content that no version needs any more stays stored
 
 ## Usage
@@ -99,11 +95,10 @@ Run a backup:
 backup run mybackup
 ```
 
-`run` scans the configured paths and, for each new file content, **compresses
-(zstd), encrypts (ChaCha20-Poly1305), and writes a blob** to every configured
-destination, keyed by its content id (so identical content is stored once). With
-no destination set it records metadata only. Current limit: one blob per
-file content.
+`run` scans the configured paths and records each new file content as an
+ordered list of chunks. It deduplicates chunks across files and versions and
+compresses and encrypts new chunks into packs. A pack can hold chunks from
+several files. With no destination set, a run records metadata only.
 
 A file is read only when it may have changed. The catalog keeps, for each file
 of the latest version, its size, modification and change times, inode and
@@ -164,9 +159,9 @@ file. On FreeBSD an exFAT volume mounted through `fusefs` is not told as
 exFAT, and the change time it shows is taken for one; back it up with
 `--ignore-ctime` (which, with no identity there, reads its files).
 
-A file is sealed as it is read, 64 KiB at a time, so the memory a run takes
-does not grow with the size of the files. The sealed blob of a file is kept
-until every destination has it: in memory up to 4 MiB, and past that in a
+Files are chunked as they are read, so the memory a run takes does not grow
+with the size of the files. Sealed packs on their way to destinations stay in
+memory up to 4 MiB each, and past that in a
 file of the temporary directory that has no name, so nothing is left of it
 when a run ends or is killed. (Where a filesystem cannot make a file without a
 name, it is made with a name that is removed before anything is written to it:
@@ -181,15 +176,14 @@ says) unless `--temp-dir` names another one, for `run` and for
 backup run mybackup --temp-dir /mnt/nfs/backup-tmp
 ```
 
-Its filesystem needs room for the blobs that are on their way: at most one per
-worker, each no longer than its file (plus a little when the file does not
-compress). A run or a repair that cannot make a file there fails before it
+Its filesystem needs room for the packs that are on their way. A run or a
+repair that cannot make a file there fails before it
 records or stores anything; one that fills the directory up later fails like
 on any other write error.
 
 **Each destination is kept up to date on its own.** The catalog records which
-destination holds which blob, and every run stores, at each destination, the
-blobs of the current files that it does not hold yet:
+destination holds each pack, and every run supplies the chunks of the current
+version to each destination that lacks them:
 
 - A destination added with `backup edit mybackup -t <path>` is filled by the next
   run with everything that is backed up now, copied from a destination that
@@ -200,17 +194,16 @@ blobs of the current files that it does not hold yet:
   gone) does not stop the run. The other destinations are supplied, the version
   is recorded, and the run then **exits with status 1** and names the destination
   that failed. Once it can be used again, the next run stores there what is
-  missing. The same goes for a destination that did not get a blob because no
-  copy of it could be read.
+  missing. A destination can also be incomplete when a pack it needs could
+  not be read and the missing chunks could not be obtained from the source.
 - A file that could not be read stays in the version as it was backed up last,
   and so does a directory that could not be listed, or whose ignore rules could
   not be read, with everything below it.
   An entry is recorded as deleted only when the listing of its directory ran to
-  its end without it, whatever else could not be read in that run. The blob of
-  a file that is carried is copied to a destination that lacks it like any
-  other. If no destination holds that blob (it was recorded while the backup had
-  none), there is nothing to store it from: the destination is reported as not
-  supplied and the run exits with status 1, until the file can be read again.
+  its end without it, whatever else could not be read in that run. The chunks
+  of a carried file can reach a new destination in packs copied from another
+  one. If neither a destination nor a readable source can supply those chunks,
+  the run reports the destination as incomplete and exits with status 1.
 - A directory that a volume is mounted on is remembered as a mount point, and
   so is the mount point of the volume each source and each configured file is
   on. When the volume is not mounted in a later run, what was on it stays in the
@@ -225,16 +218,16 @@ blobs of the current files that it does not hold yet:
 - A volume mounted on a single file (a bind mount of a file) is not remembered:
   once it is unmounted, the file under it is backed up in its place.
 
-A version can be restored from a destination once that destination holds every
-blob of it. It can be recovered from that destination alone, without this
+A version can be restored from a destination once that destination holds all
+its chunks. It can be recovered from that destination alone, without this
 host's catalog, once a catalog that has the version is published there too (the
 version is then sealed there). `run` prints this for each destination, and
 `view` and `restore` show it for the version they are asked about:
 
 ```text
 Stored 2 object(s).
-  /mnt/disk-a: 2 stored, version 3 can be recovered from here alone
-  /mnt/disk-b: 0 stored, version 3 can be recovered from here alone
+  /mnt/disk-a: 2 pack(s) stored, version 3 can be recovered from here alone
+  /mnt/disk-b: 0 pack(s) stored, version 3 can be recovered from here alone
 ```
 
 Every run publishes the catalog at each destination it could use, once the
@@ -255,15 +248,13 @@ damaged, or a destination where no catalog published there has the latest
 version (a publication there did not go through), makes the check fail, and
 `verify --repair` publishes it there.
 
-A run fills a destination with what is backed up *now*. Files that only earlier
-versions have are not copied to a destination that was added later, so those
-versions stay restorable only from the destinations that had them.
+A run fills a destination with what is backed up *now*. A copied pack can
+also supply chunks needed by older versions. Use `verify --repair` to supply
+what earlier versions still need.
 
-Removing a destination (`backup edit mybackup --rm-to <path>`) forgets what it holds.
-Added again, it counts as empty and the next run fills it again. The files
-already there are not trusted: one that is exactly what the catalog has on
-record is taken, and anything else is left as it is and reported (move it away
-for the next run to store the file's content there).
+Removing a destination (`backup edit mybackup --rm-to <path>`) forgets what it
+holds. If you add it again, `verify --repair` can count known packs that are
+still there after checking their bytes against the catalog.
 
 A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
@@ -349,7 +340,7 @@ What backup assumes of a bucket, and what to set on it:
   which the next run or repair aborts. A lifecycle rule that aborts incomplete
   multipart uploads after a few days keeps a bucket clean of those that
   nothing comes back for.
-- **Versioned buckets.** backup never replaces or deletes a blob, a head or a
+- **Versioned buckets.** backup never replaces or deletes a pack, a head or a
   catalog, so versioning keeps nothing more of them; what a repair writes again
   is a new object. Objects that no catalog records (a run stopped before it
   recorded them) stay until they are removed by hand. Each run, repair and enrollment
@@ -382,7 +373,7 @@ the same backup under another name (it would be a second writer); nothing is
 written at the destination. `restore` works at once.
 
 `recover` says which version the destination holds whole. A catalog published
-there can name a version whose blobs did not all get there (a run that could
+there can name a version whose chunks did not all get there (a run that could
 not store one, for example): those files are restored from the other
 destinations if they have them, and the files of the version the disk holds
 whole are restored from it alone.
@@ -410,21 +401,18 @@ Before the recovered backup runs, stop the former host's scheduled runs: a
 backup has one writer. The destination recovered from is not counted as
 holding a recoverable copy until the next `run` or `verify --repair` publishes
 the catalog there again. Run `backup verify mybackup` (with `--deep` to read
-every blob) before relying on the other destinations.
+every pack) before relying on the other destinations.
 
 A version is marked **complete** only when its metadata is committed (after the
 run has stored what it could), so an **interrupted run is safe**: it leaves an
 unfinished version that `view` ignores (showing the last completed snapshot; it
 cannot be asked for by number either).
 
-An interrupted run also **keeps what it stored**. Each copy of a blob is
-recorded in the catalog, together with the blob's key, as soon as it is at its
-destination, before the next copy of that blob is written. The next run stores only what is not recorded yet, records
-the version, and marks every version that a destination now holds in full. Only
-a blob that was written and not yet recorded when the run was stopped (at most
-one for each upload that was under way) is written again. Content that was
-stored for a file that is gone by the next run stays recorded and unused; a
-future `prune` will reclaim it.
+An interrupted run also **keeps what it stored**. Each pack write is recorded
+before it starts, and its copy counts as soon as the write is confirmed. The
+next run checks unfinished writes before storing anything else and can take up
+a complete pack that a stopped run left in place. Content stored for a file
+that is gone by the next run can remain unused until a future prune.
 
 Routine runs read the local `<name>.wkey` cache and need no secret, so they work
 unattended (for example from `cron`). If that cache file is missing, `run` (and
@@ -492,119 +480,47 @@ filesystem/LVM/ZFS snapshot is taken). What this means in practice:
   time, just not necessarily the instant `run` started. The next run picks up
   any later changes.
 
-Check that every stored blob is still in place:
+Check the packs at each destination:
 
 ```bash
 backup verify mybackup
-```
-
-`run` trusts the catalog when deciding what to upload, so a blob deleted directly
-from a destination (e.g. a botched sync, bit-rot cleanup, or an accidental `rm`)
-would otherwise go unnoticed. `verify` re-checks every destination against the
-catalog and reports any blob copy that is missing or that does not have the
-size it was stored with. It reads no secrets and does not update backup records
-or blobs.
-
-The catalog keeps, with the key of each blob, the length and the BLAKE3 hash of
-the blob as it was stored. That is a hash of encrypted data: it says nothing
-about your files, and comparing a copy with it needs no mnemonic. To read every
-copy and compare its bytes, which also finds a copy that changed without
-changing size (bit rot), add `--deep`:
-
-```bash
 backup verify mybackup --deep
 ```
 
-`verify` **exits with status 1 when a copy is missing or damaged**, also with
-`-q`, so a scheduled check can be relied on to say so. `verify --repair` exits with status
-1 only for what it could not put right: content that is gone from every
-destination and from the source, a destination that could not be read or
-written, or a destination where another file is at the name of a blob (it is
-left as it is; move it away for the blob to be stored there).
+`run` trusts the catalog when deciding what to upload. `verify` compares each
+recorded pack copy with its cataloged size and reports missing or damaged
+copies, as well as chunks that a destination owes. With `--deep`, it reads
+the pack and compares its BLAKE3 digest with the catalog. The digest is of
+encrypted data, so the check needs no mnemonic.
 
-A destination holds a blob when the catalog records the copy **and** the file is
-in place as a regular file of the recorded size (a directory, a pipe or a
-device at its path is not one, and is not read). A file that is there without a
-record (left by a run that was stopped between writing it and recording it, or
-by a destination that was removed and added again) does not count for a check
-or a run. A repair looks at it when it has no recorded copy to work from: if
-its bytes are those of the blob on record, it is the copy the repair works from.
-It is put on disk again where it is (compared, and synced with its directory),
-and counts from then on (a file that was only found is not known to be safely
-on disk). A run does the same for content that no destination has a counted
-copy of, before it seals the content again: a destination that was removed
-and added again keeps the blobs it had.
-
-Every destination is expected to hold the blobs of the versions, old ones
-included. A blob that an interrupted run stored for a file that no version has
-is expected nowhere: it is not reported as missing where a destination lacks
-it, and `--repair` does not copy it there. Its recorded copy is checked all the
-same, because the next run that finds the file goes by that record: if the copy
-is gone or damaged, `verify` says so and `--repair` drops the record, so that
-run stores the content again.
-
-Repair missing blobs with `--repair` (with `--deep` to find the damaged ones by
-their bytes first; a damaged file is reported and left where it is, and the
-blob is stored there once it is moved away):
+The check exits with status 1 for missing or damaged copies, including with
+`-q`. A pack can hold chunks needed by several files or versions. Every
+destination owes the chunks of every completed version, and a recorded pack
+copy is checked even when no version needs its chunks.
 
 ```bash
 backup verify mybackup --repair
+backup verify mybackup --repair --deep
 ```
 
-For each blob that a destination lacks, repair restores it the cheapest safe way:
+A repair drops records for copies it confirms are gone or damaged and records
+copies as soon as it writes them. It first tries to supply missing chunks
+using packs at healthy destinations. It can also count a known pack found at
+a destination without a copy on record, after checking the whole pack and
+confirming the write. It checks every pack it copies, even without `--deep`.
 
-- **copy from a healthy destination** when another destination still has the blob
-  (the content key is unchanged, so all copies stay byte-identical). The copy
-  is read and compared with the catalog before it is written anywhere, with or
-  without `--deep`: a damaged copy is never passed on. It stops counting, and
-  it is not written over: the damaged file is left where it is, and reported,
-  until it is moved away; then the blob is written there like one that is
-  gone. `run` checks a copy the same way before it brings it to a destination
-  that was added.
-- **work from a copy that has no record** when no recorded copy is good and a
-  destination has the blob all the same, with the bytes on record. Something of
-  the blob's size there that cannot be read is reported, and the blob is not
-  sealed again while it may be that copy. Otherwise
-- **re-seal from the source file** when the blob is gone from *every* destination:
-  the original file is re-read, checked against its content id, re-encrypted with a
-  fresh content key and written to the destinations; a repair replaces the
-  content key on record once the first of them has the new blob, together with the record of that
-  copy. Re-sealing reads the source files and may prompt for the recovery
-  mnemonic.
+When existing packs cannot supply the missing chunks, a repair can re-read
+source files and seal chunks that match the ids on record in new packs. A
+changed source can still supply chunks it contains unchanged. Re-sealing
+may require unlocking the key cache with the recovery mnemonic. If chunks
+remain missing, the command reports the affected content ids and exits with
+status 1.
 
-A blob that is gone from every destination **and** whose source file is missing or
-has changed cannot be recovered; `verify --repair` tells how many there are and
-lists the first hundred of those content ids.
-
-A repair also brings the catalog in line with what it found: a copy that is in
-place is marked verified, one that it wrote is marked uploaded, and one that is
-lost for good no longer counts as stored. The versions that need a lost blob are
-then no longer shown as restorable from that destination, and a version that a
-destination now holds in full is.
-
-A repair records each copy that is gone as it finds it and each copy as it
-writes it, so one that fails or is stopped half way (a destination that cannot
-be written to) has on record what it found and wrote up to then. Which versions
-a destination now holds in full is worked out at the end of a repair, and only
-for a destination where that repair got an answer for every blob: after one
-that was stopped, or that could not look at, read or write something there, a
-version may be shown as not restorable from a destination that holds all of it,
-until the next `verify --repair` that gets through.
-
-A recorded copy that cannot be looked at or read right now (a permission, an
-I/O error) is not treated as lost: its record stays and the blob is not sealed
-again while that copy may still be good. Such a copy, and a destination that
-does not take a blob, hold back nothing else: every other blob is checked and
-repaired, and the command then lists what it could not check or repair and
-exits with status 1. Run it again once the destination can be read and written.
-
-"In place" means that the blob is there with the size it was stored with, not
-that its bytes are intact: only `verify --deep` reads every blob. A repair
-without `--deep` reads only the copies it tries to work from, so it never
-passes a damaged copy on, but a copy with other bytes of the same size goes
-unnoticed where the repair never reads it. After `verify --deep` found damage,
-repair with `--repair --deep`, move the damaged files it reports away, and
-repair again.
+A pack that cannot be read keeps its copy record until the loss can be
+confirmed. A repair leaves other objects at pack names in place and reports
+conflicts. A version can lose its seal when a destination loses a pack it
+needs. Repair updates holdings and publishes the catalog for the
+destinations where it could complete the work.
 
 Show configured backups:
 
@@ -658,7 +574,7 @@ backup restore mybackup /home/user/docs --into /tmp/restored  # a directory, or 
 `restore` asks for the recovery mnemonic, on the terminal. It needs nothing else
 that is secret: not the naming-key cache, and nothing that is not in the catalog
 and at the destinations. A mnemonic that is not the backup's is refused before
-a blob is read or anything is created in the directory restored into.
+a pack is read or anything is created in the directory restored into.
 
 Each file is written below the directory given with `--into` (`-C`) at its
 **whole original path**: `/home/user/docs/a.txt` becomes
@@ -669,17 +585,13 @@ and no other.
 
 What a restore writes is what was backed up, and it checks that:
 
-- A blob is opened with the key the catalog has for it, and the content is
-  written only if its keyed digest is the content id on record. A blob that was
-  changed, or that holds something else, is never written out.
-- A blob is looked for first at the destinations that are recorded to hold it,
-  in the order they were configured, and then at the others. So a version that
-  no single destination holds in full is restored as long as each of its blobs
-  is somewhere. When a blob had to come from a destination that is not recorded
-  to hold it, the summary says so. It means that no recorded copy of it could be
-  used, so that copy may be the only good one. `verify --repair --deep` is the
-  way to put that right: it compares a copy with the catalog before it uses it,
-  works from the good one, and writes the others again from it.
+- The restore reads, decrypts and checks each chunk from a pack, then checks the
+  keyed digest of the assembled file against the catalog before putting it
+  in place.
+- Destinations with a recorded copy are tried first. Different chunks can
+  come from different destinations, so a version can be restored even if
+  no single destination holds it in full. The summary reports when a chunk
+  came from a pack copy that was missing from the catalog.
 - A file whose content no destination gives, or that cannot be written, is
   reported on stderr with the reason (also with `-q`), and the other files are
   restored. The first 50 files that were not restored are listed, the ones that
@@ -806,11 +718,9 @@ Current limits of `restore`:
   it meanwhile, and it is refused if a change is still waiting in the
   write-ahead log or the rollback journal next to it (a copy taken while a run
   was at work): take the copy when no command runs.
-- A file is opened as its blob is read and written straight to its temporary
-  file, so a restore takes the same memory for a file of any size. What a
-  blob gives is not trusted until all of it was read: the file is put in place
-  only when the blob ended as it was sealed and its content is the one on
-  record, and its temporary file is removed otherwise.
+- Chunks are written to the file's temporary copy as they are opened, so the
+  restore's memory use stays bounded even for large files. The temporary file
+  is put in place after its complete content matches the catalog.
 - A file that exists is left alone (without `--overwrite`) before its content
   is fetched, so a restore that is run again into the same directory reads
   only what is still missing.
@@ -821,7 +731,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens its own format (18)
+The catalog carries a format number. This version opens its own format (31)
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random
@@ -829,8 +739,8 @@ naming key and wrote its objects at the top of a destination, 0.4.0 and 0.4.1
 wrote formats 12 and 13).
 There are no migrations yet: remove `~/.backup/<name>.db` and
 `~/.backup/<name>.wkey` and create the backup again with `backup new`. The
-objects that 0.3.0 and earlier wrote at a destination are not read, and can be
-removed once the backup is made again. An earlier release cannot open a
+whole-file blobs from earlier formats are ignored by the pack layout. They can
+be removed once the backup is made again. An earlier release cannot open a
 catalog made by this version.
 
 Files added with `-f/--file` are scanned together with the directories. If one
@@ -1018,8 +928,8 @@ and the state of the keyed hash are not.
 
 The goal is to support:
 
-- encryption with a key of its own for each file content
-- content-addressable encrypted blobs
+- encryption with a key of its own for each pack
+- content-addressable encrypted packs
 - deduplication by keyed content identifier
 - complete version history
 - deleted-file tracking
@@ -1027,7 +937,7 @@ The goal is to support:
 - storage backends: local filesystems and S3-compatible services today
 
 SQLite is currently the authoritative metadata store. Storage backends should be
-blob repositories only; metadata should remain the source of truth.
+object repositories only; metadata should remain the source of truth.
 
 ## Platform support
 

@@ -1524,17 +1524,15 @@ mod tests {
 
     use super::*;
     use crate::{
-        db::sqlite::CopyState,
         engine::{
-            create::{CreateBackupRequest, new_with_layout},
+            create::{CreateBackupRequest, created},
             lock::CatalogLock,
             run::{IgnoreRules, NamingKey, RunBackupRequest, run},
-            testing::{Blobs, TempRoot},
+            testing::TempRoot,
             wkey,
         },
         utils::{
-            crypto::seal_content,
-            hash::{BlobDigest, blake3_keyed_bytes},
+            hash::blake3_keyed_bytes,
             stat::{RACY_MARGIN, Unchecked},
         },
     };
@@ -1556,10 +1554,6 @@ mod tests {
     /// A backup of the directory `src` with `dest_count` directories as
     /// destinations. Nothing is in the source yet, and no run was made.
     fn backup(dest_count: usize) -> Result<Fixture> {
-        backup_with_layout(dest_count, Layout::Blobs)
-    }
-
-    fn backup_with_layout(dest_count: usize, layout: Layout) -> Result<Fixture> {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
@@ -1569,19 +1563,16 @@ mod tests {
             .map(|index| tmp.path().join(format!("dest{index}")))
             .collect();
 
-        let created = new_with_layout(
-            CreateBackupRequest {
-                name: "t".to_string(),
-                config_dir: cfg.clone(),
-                directories: vec![src.clone()],
-                files: Vec::new(),
-                destinations: dests
-                    .iter()
-                    .map(|dest| dest.to_string_lossy().into_owned())
-                    .collect(),
-            },
-            layout,
-        )?;
+        let created = created(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: dests
+                .iter()
+                .map(|dest| dest.to_string_lossy().into_owned())
+                .collect(),
+        })?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let naming_key: NamingKey =
             Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
@@ -1604,6 +1595,19 @@ mod tests {
             fx.put(name, content)?;
         }
         fx.run().await?;
+        Ok(fx)
+    }
+
+    // A run per file lets a test remove a whole pack while keeping other files.
+    async fn backed_up_in_separate_packs(
+        files: &[(&str, &[u8])],
+        dest_count: usize,
+    ) -> Result<Fixture> {
+        let fx = backup(dest_count)?;
+        for (name, content) in files {
+            fx.put(name, content)?;
+            fx.run().await?;
+        }
         Ok(fx)
     }
 
@@ -1707,11 +1711,13 @@ mod tests {
             blake3_keyed_bytes(content, &self.naming_key)
         }
 
-        fn blobs(&self, index: usize) -> Result<Blobs> {
-            self.dests
-                .get(index)
-                .map(Blobs::new)
-                .ok_or_else(|| anyhow!("no destination {index}"))
+        fn pack(&self, index: usize, content: &[u8]) -> Result<PathBuf> {
+            packs::pack_path(self, index, &packs::encoding(self, content, 0)?)
+        }
+
+        fn damage(&self, index: usize, content: &[u8], seq: u64) -> Result<()> {
+            let entry = packs::encoding(self, content, seq)?;
+            packs::damage_encoding(&packs::pack_path(self, index, &entry)?, &entry)
         }
 
         /// The destination ids, in configured order.
@@ -1729,7 +1735,7 @@ mod tests {
             let conn = rusqlite::Connection::open(self.cfg.join("t.db"))?;
             let rows = conn
                 .prepare(
-                    "SELECT file_id, dest_id, state FROM BlobCopies ORDER BY file_id, dest_id",
+                    "SELECT pack_id, dest_id, state FROM PackCopies ORDER BY pack_id, dest_id",
                 )?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1754,17 +1760,6 @@ mod tests {
             }
         }
         Ok(files)
-    }
-
-    /// Flip a byte in the middle of the blob of `id` at a destination.
-    async fn tamper(blobs: &Blobs, id: &ContentId) -> Result<()> {
-        let mut blob = blobs.get(id).await?;
-        let middle = blob.len() / 2;
-        let byte = blob
-            .get_mut(middle)
-            .ok_or_else(|| anyhow!("an empty blob"))?;
-        *byte ^= 0xff;
-        blobs.put(id, &blob).await
     }
 
     /// A run, then a restore into a directory that is not there yet, gives the
@@ -1933,14 +1928,7 @@ mod tests {
     /// what is in it.
     #[tokio::test]
     async fn a_file_alone_comes_with_the_source_and_its_attributes() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            file_alone_with_attributes(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn file_alone_with_attributes(layout: Layout) -> Result<()> {
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         fx.put("sub/notes.txt", b"mine")?;
         fs::set_permissions(&fx.src, fs::Permissions::from_mode(0o750))?;
         fx.run().await?;
@@ -2073,16 +2061,9 @@ mod tests {
     /// directory included (given its mode after what is in it is made).
     #[tokio::test]
     async fn a_restore_gives_back_entries_and_their_attributes() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            entries_and_attributes(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn entries_and_attributes(layout: Layout) -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         fx.put("run.sh", b"#!/bin/sh\n")?;
         fx.put("secret", b"only mine")?;
         fx.put("locked/inside.txt", b"in a read-only directory")?;
@@ -2370,14 +2351,17 @@ mod tests {
         let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
         let public_key = PublicKey::from(&StaticSecret::from([7u8; 32]));
         catalog.save_public_key(&public_key)?;
-        let scanned =
-            |path: &str, hash: &str| ScannedFile::of(PathBuf::from(path), ContentId::named(hash));
+        let scanned = |path, hash| -> Result<ScannedFile> {
+            let file = ScannedFile::of(PathBuf::from(path), ContentId::named(hash));
+            crate::engine::testing::record_test_contents(&catalog, std::slice::from_ref(&file))?;
+            Ok(file)
+        };
         let first = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
                 public_key,
                 version: first,
-                scanned_files: &[scanned("/src/x", "h1"), scanned("/src/y", "h2")],
+                scanned_files: &[scanned("/src/x", "h1")?, scanned("/src/y", "h2")?],
                 others: &[],
                 unread: &[],
                 mounts: &[],
@@ -2394,7 +2378,7 @@ mod tests {
             &ScanRecord {
                 public_key,
                 version: second,
-                scanned_files: &[scanned("/src/x/child", "h3")],
+                scanned_files: &[scanned("/src/x/child", "h3")?],
                 others: &[],
                 unread: &[crate::db::sqlite::UnreadRoot {
                     path: PathBuf::from("/src"),
@@ -2497,14 +2481,7 @@ mod tests {
     /// then, a file that was deleted since, and not a file that came later.
     #[tokio::test]
     async fn an_older_version_is_restored_as_it_was() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            older_version(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn older_version(layout: Layout) -> Result<()> {
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         fx.put("changed", b"one")?;
         fx.put("deleted", b"gone later")?;
         fx.put("unchanged", b"same throughout")?;
@@ -2573,16 +2550,9 @@ mod tests {
     /// same content that was a file of its own stays one.
     #[tokio::test]
     async fn the_names_of_one_file_are_restored_as_one_file() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            hard_links(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn hard_links(layout: Layout) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         fx.put("one", b"linked")?;
         fx.put("apart", b"linked")?;
         fs::create_dir_all(fx.src.join("sub"))?;
@@ -2689,16 +2659,9 @@ mod tests {
     /// restored after the other, each with its own file.
     #[tokio::test]
     async fn many_sets_of_one_content_are_each_one_file() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            many_hard_link_sets(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn many_hard_link_sets(layout: Layout) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         for index in 0..50 {
             fx.put(&format!("{index}/a"), b"")?;
             fs::hard_link(
@@ -2833,14 +2796,7 @@ mod tests {
     /// and before anything is created.
     #[tokio::test]
     async fn a_wrong_mnemonic_fails_before_anything_is_read_or_written() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            wrong_mnemonic(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn wrong_mnemonic(layout: Layout) -> Result<()> {
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         fx.put("a.txt", b"hello world")?;
         fx.run().await?;
         let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
@@ -2868,10 +2824,10 @@ mod tests {
         Ok(())
     }
 
-    /// A blob that was changed is refused and its file reported; the other
+    /// A chunk that was changed is refused and its file reported; the other
     /// files are restored, and nothing is written for the one that failed.
     #[tokio::test]
-    async fn a_tampered_blob_fails_its_file_and_no_other() -> Result<()> {
+    async fn a_tampered_chunk_fails_its_file_and_no_other() -> Result<()> {
         let fx = backed_up(
             &[
                 ("good", b"intact"),
@@ -2881,7 +2837,7 @@ mod tests {
             1,
         )
         .await?;
-        tamper(&fx.blobs(0)?, &fx.id(b"tampered with")).await?;
+        fx.damage(0, b"tampered with", 0)?;
 
         let out = fx.out("out");
         let report = fx.restore_all(&out).await?;
@@ -2992,13 +2948,13 @@ mod tests {
     /// content comes from the next one that is recorded to hold it.
     #[tokio::test]
     async fn the_next_destination_gives_what_the_first_does_not() -> Result<()> {
-        let fx = backed_up(
+        let fx = backed_up_in_separate_packs(
             &[("lost", b"lost at the first"), ("bad", b"bad at the first")],
             2,
         )
         .await?;
-        fx.blobs(0)?.remove(&fx.id(b"lost at the first")).await?;
-        tamper(&fx.blobs(0)?, &fx.id(b"bad at the first")).await?;
+        fs::remove_file(fx.pack(0, b"lost at the first")?)?;
+        fx.damage(0, b"bad at the first", 0)?;
 
         let out = fx.out("out");
         let report = fx.restore_all(&out).await?;
@@ -3014,7 +2970,7 @@ mod tests {
     /// its blobs is somewhere: each content from a destination that has it.
     #[tokio::test]
     async fn a_version_is_restored_from_several_destinations() -> Result<()> {
-        let fx = backed_up(
+        let fx = backed_up_in_separate_packs(
             &[
                 ("first", b"only at the first"),
                 ("second", b"only at the second"),
@@ -3026,13 +2982,14 @@ mod tests {
         let (Some(first), Some(second)) = (ids.first().copied(), ids.get(1).copied()) else {
             return Err(anyhow!("expected two destinations"));
         };
-        let (at_first, at_second) = (fx.id(b"only at the first"), fx.id(b"only at the second"));
-        fx.blobs(1)?.remove(&at_first).await?;
-        fx.blobs(0)?.remove(&at_second).await?;
-        fx.catalog()?.record_copy_states(&[
-            (at_first, second, CopyState::Lost),
-            (at_second, first, CopyState::Lost),
-        ])?;
+        for (index, dest, content) in [
+            (1, second, &b"only at the first"[..]),
+            (0, first, b"only at the second"),
+        ] {
+            let entry = packs::encoding(&fx, content, 0)?;
+            fs::remove_file(packs::pack_path(&fx, index, &entry)?)?;
+            fx.catalog()?.record_pack_lost(entry.pack, dest)?;
+        }
         let version = fx.catalog()?.latest_version()?.unwrap_or_default();
         let held = fx.catalog()?.version_seals(version)?;
         assert!(held.iter().all(|seal| seal.held_at.is_none()), "{held:?}");
@@ -3052,15 +3009,15 @@ mod tests {
     /// all the same. The records stay as they were.
     #[tokio::test]
     async fn a_copy_that_is_not_on_record_is_used_last() -> Result<()> {
-        let fx = backed_up(&[("a.txt", b"hello world"), ("b.txt", b"second")], 2).await?;
-        let id = fx.id(b"hello world");
+        let fx = backed_up_in_separate_packs(&[("a.txt", b"hello world"), ("b.txt", b"second")], 2)
+            .await?;
+        let entry = packs::encoding(&fx, b"hello world", 0)?;
         let ids = fx.destination_ids()?;
         let first = *ids.first().ok_or_else(|| anyhow!("no destination"))?;
         // On record at the second destination only, where it is gone; the
         // first still has the blob.
-        fx.catalog()?
-            .record_copy_states(&[(id, first, CopyState::Lost)])?;
-        fx.blobs(1)?.remove(&id).await?;
+        fx.catalog()?.record_pack_lost(entry.pack, first)?;
+        fs::remove_file(packs::pack_path(&fx, 1, &entry)?)?;
         let records = fx.copy_records()?;
 
         let out = fx.out("out");
@@ -3070,50 +3027,6 @@ mod tests {
         assert_eq!(report.unrecorded, 1);
         assert_eq!(tree(&fx.restored(&out, ""))?, tree(&fx.src)?);
         assert_eq!(fx.copy_records()?, records);
-
-        Ok(())
-    }
-
-    /// A blob that the key on record opens and that holds something else than
-    /// the content of its id is refused: the digest of what is restored is the
-    /// content id.
-    #[tokio::test]
-    async fn a_blob_with_other_content_under_the_right_key_is_refused() -> Result<()> {
-        let fx = backed_up(&[("a.txt", b"hello world"), ("b.txt", b"second")], 1).await?;
-        let id = fx.id(b"hello world");
-        // Sealed for this id, and so opened by its key, with other content.
-        let forged = seal_content(
-            b"something else",
-            &fx.catalog()?.public_key()?,
-            &id.to_hex(),
-        )?;
-        fx.blobs(0)?.put(&id, &forged.blob).await?;
-        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
-        let digest = BlobDigest::of(&forged.blob);
-        let changed = conn.execute(
-            "UPDATE Files SET encrypted_key = ?1, ephemeral_public_key = ?2, blob_len = ?3, \
-             blob_hash = ?4 WHERE hash = ?5",
-            rusqlite::params![
-                forged.wrapped_key,
-                forged.ephemeral_public_key.to_vec(),
-                i64::try_from(digest.len)?,
-                digest.hash.to_vec(),
-                id
-            ],
-        )?;
-        assert_eq!(changed, 1);
-        drop(conn);
-
-        let out = fx.out("out");
-        let report = fx.restore_all(&out).await?;
-
-        assert_eq!((report.selected, report.restored), (2, 1));
-        let reason = report.failed.first().map(|(_, reason)| reason.as_str());
-        assert!(
-            reason.is_some_and(|reason| reason.contains("not the content on record")),
-            "{reason:?}"
-        );
-        assert!(!fx.restored(&out, "a.txt").exists());
 
         Ok(())
     }
@@ -3136,7 +3049,6 @@ mod tests {
             ("short", b"hello world"),
         ];
         let fx = backed_up(&files, 2).await?;
-        let id = fx.id(&long);
         let expected = |names: &[&str]| -> BTreeMap<PathBuf, Vec<u8>> {
             files
                 .iter()
@@ -3157,7 +3069,7 @@ mod tests {
         assert_eq!(tree(&out)?, expected(&all));
 
         // Damaged in its middle at the first destination: the second gives it.
-        tamper(&fx.blobs(0)?, &id).await?;
+        fx.damage(0, &long, 2)?;
         let out = fx.out("from-the-second");
         let report = fx.restore_all(&out).await?;
         assert!(report.is_complete(), "{report:?}");
@@ -3166,58 +3078,15 @@ mod tests {
 
         // Damaged at both: the files that have the content fail, and the
         // beginning that opened before the damage is nowhere.
-        tamper(&fx.blobs(1)?, &id).await?;
+        fx.damage(1, &long, 2)?;
         let out = fx.out("from-neither");
         let report = fx.restore_all(&out).await?;
         assert_eq!((report.selected, report.restored), (3, 1));
         assert_eq!(report.failed.len(), 2);
         for (_, reason) in &report.failed {
-            assert!(reason.contains("content decryption failed"), "{reason}");
+            assert!(reason.contains("encoding hash does not match"), "{reason}");
         }
         assert_eq!(tree(&out)?, expected(&["short"]));
-
-        Ok(())
-    }
-
-    /// A blob that ends at one of its frames, with a record that was made to
-    /// agree with it, is as long as the store says and every frame of it is
-    /// authentic. It is not the blob: its end was not sealed as the end.
-    #[tokio::test]
-    async fn a_blob_that_stops_at_a_frame_is_not_restored() -> Result<()> {
-        use crate::utils::sealing::FRAME_LEN;
-        use rand::Rng;
-
-        // The two bytes a blob begins with, and a frame with its tag.
-        let (header, frame) = (2, FRAME_LEN + 16);
-
-        let mut long = vec![0_u8; 3 * FRAME_LEN];
-        rand::rng().fill_bytes(&mut long);
-        let fx = backed_up(&[("long.bin", &long), ("short", b"hello world")], 1).await?;
-        let id = fx.id(&long);
-        let mut blob = fx.blobs(0)?.get(&id).await?;
-        assert!(blob.len() > header + 3 * frame);
-        blob.truncate(header + 2 * frame);
-        fx.blobs(0)?.put(&id, &blob).await?;
-        let digest = BlobDigest::of(&blob);
-        let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
-        let changed = conn.execute(
-            "UPDATE Files SET blob_len = ?1, blob_hash = ?2 WHERE hash = ?3",
-            rusqlite::params![i64::try_from(digest.len)?, digest.hash.to_vec(), id],
-        )?;
-        assert_eq!(changed, 1);
-        drop(conn);
-
-        let out = fx.out("out");
-        let report = fx.restore_all(&out).await?;
-
-        assert_eq!((report.selected, report.restored), (2, 1));
-        let reason = report.failed.first().map(|(_, reason)| reason.as_str());
-        assert!(
-            reason.is_some_and(|reason| reason.contains("content decryption failed")),
-            "{reason:?}"
-        );
-        assert!(!fx.restored(&out, "long.bin").exists());
-        assert_eq!(tree(&out)?.len(), 1);
 
         Ok(())
     }
@@ -3275,7 +3144,7 @@ mod tests {
         let existing = fx.restored(&out, "b.txt");
         fs::create_dir_all(existing.parent().ok_or_else(|| anyhow!("no parent"))?)?;
         fs::write(&existing, b"already here")?;
-        fx.blobs(0)?.remove(&fx.id(b"twins")).await?;
+        fs::remove_file(fx.pack(0, b"twins")?)?;
 
         let report = fx.restore_all(&out).await?;
 
@@ -3298,14 +3167,7 @@ mod tests {
     /// reported as existing also when no destination has the content any more.
     #[tokio::test]
     async fn a_file_that_exists_needs_no_content() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            existing_file_without_content(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn existing_file_without_content(layout: Layout) -> Result<()> {
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         let missing = b"from the backup";
         fx.put("a.txt", missing)?;
         fx.run().await?;
@@ -3315,13 +3177,7 @@ mod tests {
         let existing = fx.restored(&out, "a.txt");
         fs::create_dir_all(existing.parent().ok_or_else(|| anyhow!("no parent"))?)?;
         fs::write(&existing, b"already here")?;
-        match layout {
-            Layout::Blobs => fx.blobs(0)?.remove(&fx.id(missing)).await?,
-            Layout::Packs => {
-                let entry = packs::encoding(&fx, missing, 0)?;
-                fs::remove_file(packs::pack_path(&fx, 0, &entry)?)?;
-            }
-        }
+        fs::remove_file(fx.pack(0, missing)?)?;
 
         let report = fx.restore_all(&out).await?;
 
@@ -3337,14 +3193,7 @@ mod tests {
     /// reported, unless `overwrite` is given.
     #[tokio::test]
     async fn an_existing_file_is_replaced_only_when_asked() -> Result<()> {
-        for layout in [Layout::Blobs, Layout::Packs] {
-            overwrite_existing_file(layout).await?;
-        }
-        Ok(())
-    }
-
-    async fn overwrite_existing_file(layout: Layout) -> Result<()> {
-        let fx = backup_with_layout(1, layout)?;
+        let fx = backup(1)?;
         fx.put("a.txt", b"from the backup")?;
         fx.put("b.txt", b"second")?;
         fx.run().await?;
@@ -3455,14 +3304,13 @@ mod tests {
     /// reported with what each destination answered, and the rest is restored.
     #[tokio::test]
     async fn a_content_that_no_destination_gives_fails_its_files() -> Result<()> {
-        let fx = backed_up(
+        let fx = backed_up_in_separate_packs(
             &[("one", b"gone"), ("two", b"gone"), ("kept", b"still there")],
             2,
         )
         .await?;
-        let id = fx.id(b"gone");
-        fx.blobs(0)?.remove(&id).await?;
-        fx.blobs(1)?.remove(&id).await?;
+        fs::remove_file(fx.pack(0, b"gone")?)?;
+        fs::remove_file(fx.pack(1, b"gone")?)?;
 
         let out = fx.out("out");
         let report = fx.restore_all(&out).await?;
@@ -3489,11 +3337,12 @@ mod tests {
     /// are restored.
     #[tokio::test]
     async fn a_key_that_cannot_be_unwrapped_fails_its_files() -> Result<()> {
-        let fx = backed_up(&[("a.txt", b"hello world"), ("b.txt", b"second")], 1).await?;
+        let fx = backed_up_in_separate_packs(&[("a.txt", b"hello world"), ("b.txt", b"second")], 1)
+            .await?;
         let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
         conn.execute(
-            "UPDATE Files SET ephemeral_public_key = ?1 WHERE hash = ?2",
-            rusqlite::params![vec![9_u8; 32], fx.id(b"hello world")],
+            "UPDATE KeyWraps SET wrapped = zeroblob(length(wrapped)) WHERE key_id = ?1",
+            [packs::encoding(&fx, b"hello world", 0)?.key_id],
         )?;
         drop(conn);
 
@@ -3503,7 +3352,7 @@ mod tests {
         assert_eq!((report.selected, report.restored), (2, 1));
         let reason = report.failed.first().map(|(_, reason)| reason.as_str());
         assert!(
-            reason.is_some_and(|reason| reason.contains("cannot be unwrapped")),
+            reason.is_some_and(|reason| reason.contains("cannot unwrap pack key")),
             "{reason:?}"
         );
         assert_eq!(fs::read(fx.restored(&out, "b.txt"))?, b"second");

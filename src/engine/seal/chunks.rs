@@ -1,6 +1,6 @@
 //! Seal needed chunks while spooling the whole file's manifest.
 
-use super::Sealing;
+use super::{super::walk::open_plainly, Sealing};
 use crate::{
     db::sqlite::ManifestChunk,
     engine::pack::pool::PackWorker,
@@ -8,12 +8,13 @@ use crate::{
     utils::{
         chunk::ChunkHash,
         cutter::{Cutter, FixedCutter},
-        hash::{ContentId, open_plain},
+        hash::{ContentId, open_plain_at},
     },
 };
 use anyhow::{Context, Result};
 use std::{
     io::{self, Write},
+    os::fd::AsFd,
     path::Path,
 };
 use zeroize::Zeroizing;
@@ -43,7 +44,12 @@ impl Sealing {
         mut needed: impl FnMut(ChunkHash) -> Result<bool>,
         worker: &mut PackWorker,
     ) -> Result<Chunked> {
-        let mut file = match open_plain(path) {
+        let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+            return Ok(Chunked::Changed);
+        };
+        let mut file = match open_plainly(parent, false)
+            .and_then(|directory| open_plain_at(directory.as_fd(), name))
+        {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(Chunked::Changed),
             Err(err) => return Ok(Chunked::Unread(err)),

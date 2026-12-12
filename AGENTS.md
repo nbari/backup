@@ -11,7 +11,7 @@ with shared modules exported from `src/lib.rs`.
 - `src/engine`: backup workflows such as create, run, verify, restore, and show.
 - `src/db`: SQLite metadata catalog and schema logic.
 - `src/storage`: the storage backend trait, typed object keys, the namespace
-  of a backup at a destination, the spool that keeps a sealed blob while it is
+  of a backup at a destination, the spool that keeps a sealed pack while it is
   on its way, the filesystem backend, and the S3 backend (`storage::s3`, on
   s3m-core).
 - `src/utils`: crypto, the blob format (`sealing`), catalog tags (`tag`),
@@ -75,9 +75,10 @@ reverted content, deduplication, and ignore-rule behavior.
 ## Architecture Notes
 
 SQLite metadata correctness is the priority. The project scans files, hashes
-content, tracks versions, stores each content as an encrypted blob at the
-filesystem destinations, verifies and repairs those copies, and restores the
-files of a version. A version's `Entries` record each file's content with its
+content, tracks versions, stores deduplicated chunks in encrypted packs at
+local and S3 destinations, verifies and repairs those copies, and restores the
+files of a version. New catalogs use the pack layout. The whole-file blob
+invariants below apply to the legacy code still exercised by its unit tests. A version's `Entries` record each file's content with its
 mode, owner and mtime; `StatCache` keeps the latest observation of each, and
 a file whose signature (`utils::stat::Signature`: size, mtime, ctime, inode,
 device) matches one that was not racy and not torn is not read (the cache is
@@ -147,8 +148,7 @@ its names were seen (read or given it), at most 65,536 at once. A restore goes t
 the names of a content one set at a time, and gives a name the file of the
 first name of its set it put in place on that volume (`Output::link`: the
 file held open, linked in the staging, checked to be that file, put in
-place like a file), and writes it apart where it cannot. Chunking and
-pruning are not there yet.
+place like a file), and writes it apart where it cannot. Pruning is not there yet.
 
 What a destination holds is what the catalog records (`BlobCopies` in
 `src/db/sqlite.rs`), never what happens to be found there: a blob without a

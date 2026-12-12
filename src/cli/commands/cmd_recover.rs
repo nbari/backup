@@ -15,7 +15,7 @@ pub fn command() -> Command {
              the configuration directory.\n\n\
              Stop the former host's scheduled runs before the recovered backup is run \
              or repaired: a backup has one writer. Then run `backup verify <name>` \
-             (with --deep to read every blob) before relying on the other \
+             (with --deep to read every pack) before relying on the other \
              destinations.",
         )
         .arg(

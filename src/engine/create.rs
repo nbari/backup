@@ -23,7 +23,7 @@ pub struct CreateBackupRequest {
     pub directories: Vec<PathBuf>,
     /// Source files, as absolute paths. The CLI passes them in canonical form.
     pub files: Vec<PathBuf>,
-    /// Where the blobs go: absolute directory paths and `s3://` targets.
+    /// Where the packs go: absolute directory paths and `s3://` targets.
     pub destinations: Vec<String>,
 }
 
@@ -559,7 +559,7 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
 /// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
 /// or if the backup database cannot be created or initialized.
 pub fn create(request: CreateBackupRequest) -> Result<Created> {
-    create_with_layout(request, Layout::Blobs)
+    create_with_layout(request, Layout::Packs)
 }
 
 /// Make a backup with a test layout and install its catalog.

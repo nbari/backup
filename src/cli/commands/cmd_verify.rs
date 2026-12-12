@@ -3,20 +3,18 @@ use clap::{Arg, ArgAction, Command};
 
 pub fn command() -> Command {
     Command::new("verify")
-        .about("Check that every stored blob is still in each destination")
+        .about("Check recorded pack copies and missing chunks at each destination")
         .long_about(
-            "Re-check each destination against the catalog: are all content blobs \
+            "Re-check each destination against the catalog: are all recorded packs \
              still there, with the size they were stored with? `run` trusts the \
-             catalog when deciding what to upload, so blobs deleted or cut short at \
+             catalog when deciding what to upload, so packs deleted or cut short at \
              a destination would otherwise go unnoticed.\n\n\
              With --deep, every copy is read and compared with the hash of the \
-             stored blob that the catalog keeps, which also finds a copy whose bytes \
+             stored pack that the catalog keeps, which also finds a copy whose bytes \
              changed. The hash is of encrypted data: no mnemonic is needed.\n\n\
-             With --repair, missing and damaged copies are restored: copied from a \
-             destination that still has the blob (the copy is read and compared \
-             first, so a damaged one is never passed on), or re-sealed from the \
-             source file when no good copy is left. Re-sealing reads the original \
-             files and may prompt for the recovery mnemonic.\n\n\
+             With --repair, missing chunks are supplied by copying checked packs \
+             from healthy destinations or re-sealing matching chunks from the \
+             source files. Re-sealing may prompt for the recovery mnemonic.\n\n\
              Only one command changes a backup at a time. If another run, repair or \
              edit is still at work, --repair changes nothing and exits with status \
              75; use --wait to wait for the other one instead. A check without \
@@ -31,7 +29,7 @@ pub fn command() -> Command {
         .arg(
             Arg::new("repair")
                 .long("repair")
-                .help("Restore missing and damaged blobs (copy from a healthy destination, else re-seal from source)")
+                .help("Supply missing chunks from healthy packs or from source files")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -44,7 +42,7 @@ pub fn command() -> Command {
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")
-                .help("With --repair: where a blob that is too long for memory (over 4 MiB) is kept while it is stored [default: the configuration directory]")
+                .help("With --repair: where a pack that is too long for memory (over 4 MiB) is kept while it is stored [default: the configuration directory]")
                 .requires("repair")
                 .value_parser(clap::value_parser!(std::path::PathBuf)),
         )
@@ -61,7 +59,7 @@ pub fn command() -> Command {
 mod tests {
     use super::*;
 
-    /// The temporary directory is for a repair: a check keeps no blob.
+    /// The temporary directory is for a repair: a check keeps no pack.
     #[test]
     fn temp_dir_goes_with_repair() -> anyhow::Result<()> {
         assert!(

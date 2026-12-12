@@ -56,7 +56,7 @@ src="$work/src"
 mkdir -p "$src/dir" "$work/disk"
 printf 'the first file\n' >"$src/a.txt"
 printf 'a name with a space\n' >"$src/dir/b c.txt"
-# Larger than a part: sent in parts.
+# Incompressible chunks for a pack larger than one upload part.
 head -c $((20 * 1024 * 1024)) /dev/urandom >"$src/dir/large.bin"
 
 fail() {
@@ -83,8 +83,14 @@ phrase="$("$bin" -c "$cfg" new e2e -d "$src" -t "$work/disk" -t "$target" |
   sed -n 's/^\[ \(.*\) \]$/\1/p')"
 [[ "$(wc -w <<<"$phrase")" -eq 12 ]] || fail "new printed no recovery phrase"
 
-"$bin" -c "$cfg" -q run e2e
-"$bin" -c "$cfg" verify e2e --deep >/dev/null
+"$bin" -c "$cfg" run e2e >"$work/first-run.log"
+grep -Eq "^Stored [1-9][0-9]* pack\(s\)\." "$work/first-run.log" ||
+  fail "the first run said: $(shown "$work/first-run.log")"
+[[ -n "$(find "$work/disk" -path '*/packs/*' -type f -print -quit)" ]] ||
+  fail "the local destination has no packs"
+"$bin" -c "$cfg" verify e2e --deep >"$work/first-verify.log"
+grep -Eq "^Checked [1-9][0-9]* recorded pack copy" "$work/first-verify.log" ||
+  fail "the first verify said: $(shown "$work/first-verify.log")"
 
 typed "$bin" -c "$cfg" -q restore e2e --into "$work/out" >/dev/null
 diff -r "$src" "$work/out$src" || fail "the restored files differ"

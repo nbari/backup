@@ -661,11 +661,13 @@ mod tests {
         PublicKey::from(&StaticSecret::from([7u8; 32]))
     }
 
-    fn scanned(path: &str, hash: &str) -> ScannedFile {
-        ScannedFile::of(
+    fn scanned(catalog: &SqliteCatalog, path: &str, hash: &str) -> Result<ScannedFile> {
+        let file = ScannedFile::of(
             PathBuf::from(path),
             crate::utils::hash::ContentId::named(hash),
-        )
+        );
+        crate::engine::testing::record_test_contents(catalog, std::slice::from_ref(&file))?;
+        Ok(file)
     }
 
     #[test]
@@ -680,9 +682,9 @@ mod tests {
                 public_key: public_key(),
                 version,
                 scanned_files: &[
-                    scanned("/srv/a/x.txt", "h1"),
-                    scanned("/srv/a/y.txt", "h2"),
-                    scanned("/srv/b/z.txt", "h3"),
+                    scanned(&catalog, "/srv/a/x.txt", "h1")?,
+                    scanned(&catalog, "/srv/a/y.txt", "h2")?,
+                    scanned(&catalog, "/srv/b/z.txt", "h3")?,
                 ],
                 others: &[],
                 unread: &[],
@@ -717,7 +719,7 @@ mod tests {
             &ScanRecord {
                 public_key: public_key(),
                 version,
-                scanned_files: &[scanned("/srv/a/x.txt", "h1")],
+                scanned_files: &[scanned(&catalog, "/srv/a/x.txt", "h1")?],
                 others: &[],
                 unread: &[],
                 mounts: &[],
@@ -750,7 +752,7 @@ mod tests {
             &ScanRecord {
                 public_key: public_key(),
                 version: v1,
-                scanned_files: &[scanned("/srv/a/x.txt", "h1")],
+                scanned_files: &[scanned(&catalog, "/srv/a/x.txt", "h1")?],
                 others: &[],
                 unread: &[],
                 mounts: &[],
@@ -806,7 +808,7 @@ mod tests {
             &ScanRecord {
                 public_key: public_key(),
                 version: v1,
-                scanned_files: &[scanned("/srv/a/x.txt", "h1")],
+                scanned_files: &[scanned(&catalog, "/srv/a/x.txt", "h1")?],
                 others: &[],
                 unread: &[],
                 mounts: &[],

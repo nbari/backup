@@ -112,7 +112,7 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
 }
 
 /// Where a version can be restored from: one line per configured destination,
-/// below a heading. A destination holds a version once every blob of it is
+/// below a heading. A destination holds a version once all chunks of it is
 /// stored there; it can be restored from there with this catalog. The version
 /// can be recovered from there alone, without this catalog, once it is sealed
 /// there: a catalog that has it is published there too.
@@ -132,7 +132,7 @@ pub(crate) fn seal_lines(seals: &[DestinationSeal]) -> Vec<String> {
                 "yes{}, with this catalog; not yet recoverable from there alone",
                 format_timestamp(Some(held_at))
             ),
-            (None, _) => "no (not every blob of this version is stored there)".to_string(),
+            (None, _) => "no (chunks of this version are missing)".to_string(),
         };
         lines.push(format!("  {}: {state}", seal.label()));
     }
@@ -173,8 +173,8 @@ mod tests {
                 "  /mnt/a: yes (1970-01-01 00:00:00 UTC), also from there alone",
                 "  /mnt/b: yes (1970-01-01 00:00:00 UTC), with this catalog; not yet \
                  recoverable from there alone",
-                "  s3://host/bucket/c: no (not every blob of this version is stored there)",
-                "  S3 destination #4: no (not every blob of this version is stored there)",
+                "  s3://host/bucket/c: no (chunks of this version are missing)",
+                "  S3 destination #4: no (chunks of this version are missing)",
             ]
         );
         assert_eq!(

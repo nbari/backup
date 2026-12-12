@@ -361,6 +361,10 @@ impl SqliteCatalog {
         delete_intent(&tx, pack_id, dest_id)?;
         tx.prepare_cached("UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1")?
             .execute([pack_id])?;
+        tx.prepare_cached(
+            "UPDATE Destinations SET pack_hold_dirty = 1 WHERE dest_id = ?1 AND pack_hold_dirty = 0",
+        )?
+        .execute([dest_id])?;
         note_copies_changed(&tx)?;
         tx.commit()?;
         Ok(())

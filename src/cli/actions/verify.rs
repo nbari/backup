@@ -98,15 +98,18 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
             ));
         }
         if report.missing > 0 {
-            lacks.push(format!(
-                "{} owed chunk copy(ies) are missing.",
-                report.missing
-            ));
+            lacks.push(format!("Missing chunk copies: {}.", report.missing));
         }
         if !report.lost_catalogs.is_empty() {
             lacks.push(format!(
                 "What was backed up last cannot be recovered from {} destination(s) alone.",
                 report.lost_catalogs.len()
+            ));
+        }
+        if !repair && (packs.missing > 0 || report.missing > 0) {
+            lacks.push(format!(
+                "Run `{}` to repair the destination(s).",
+                repair_command(name, deep)
             ));
         }
         return (!lacks.is_empty()).then(|| lacks.join("\n"));
@@ -288,14 +291,9 @@ fn print_packs(
                 report.repaired_by_reseal
             );
         }
-    } else if packs.missing > 0 || report.missing > 0 {
-        println!(
-            "Run `{}` to repair the destination(s).",
-            repair_command(name, deep)
-        );
     }
     if report.missing > 0 {
-        println!("Missing owed chunk copies: {}.", report.missing);
+        println!("Missing chunk copies: {}.", report.missing);
     }
     if !report.unrecoverable.is_empty() {
         println!(
@@ -459,8 +457,11 @@ mod tests {
     fn report() -> VerifyReport {
         VerifyReport {
             destinations: 2,
-            content_ids: 5,
-            pack_copies: None,
+            content_ids: 0,
+            pack_copies: Some(crate::engine::verify::PackCopiesChecked {
+                checked: 5,
+                missing: 0,
+            }),
             missing: 0,
             unused_missing: 0,
             damaged: 0,
@@ -493,74 +494,34 @@ mod tests {
         };
         assert_eq!(
             failure("t", true, true, &incomplete).as_deref(),
-            Some("1 owed chunk copy(ies) are missing.")
+            Some("Missing chunk copies: 1.")
         );
     }
 
-    /// A check fails when it found something missing, since it has left it so;
-    /// a repair fails only for what it could not put right.
     #[test]
     fn a_backup_that_is_not_whole_makes_the_command_fail() -> Result<()> {
+        use crate::engine::verify::PackCopiesChecked;
         for repair in [false, true] {
             assert_eq!(failure("t", repair, false, &report()), None);
         }
 
-        let lacking = VerifyReport {
-            missing: 3,
-            ..report()
-        };
-        let said = failure("t", false, false, &lacking).ok_or_else(|| anyhow!("a check passed"))?;
-        assert_eq!(
-            said,
-            "3 blob copy(ies) are missing. Run `backup verify t --repair`."
-        );
-        // A repair that got them all back has nothing left to say.
-        let repaired = VerifyReport {
-            repaired_by_copy: 2,
-            repaired_by_reseal: 1,
-            ..lacking
-        };
-        assert_eq!(failure("t", true, false, &repaired), None);
-
-        let stale = VerifyReport {
-            unused_missing: 1,
-            ..report()
-        };
-        let said = failure("t", false, false, &stale).ok_or_else(|| anyhow!("a check passed"))?;
-        assert!(said.starts_with("1 copy(ies) on record of content that no version uses"));
-        // A repair has dropped the record.
-        assert_eq!(failure("t", true, false, &stale), None);
-
-        // A copy that is in place and is not the blob is missing, and said to
-        // be there.
+        // A recorded pack can be missing without leaving any version short of chunks.
         let damaged = VerifyReport {
-            missing: 2,
+            pack_copies: Some(PackCopiesChecked {
+                checked: 5,
+                missing: 2,
+            }),
             damaged: 1,
             ..report()
         };
-        let said = failure("t", false, false, &damaged).ok_or_else(|| anyhow!("a check passed"))?;
-        assert_eq!(
-            said,
-            "2 blob copy(ies) are missing. 1 of them are in place and damaged (not the bytes \
-             that were stored). Run `backup verify t --repair`."
+        let said = failure("t", false, true, &damaged).ok_or_else(|| anyhow!("a check passed"))?;
+        assert!(said.starts_with("2 recorded pack copy(ies) are gone or damaged."));
+        assert!(said.contains("1 of them are in place and damaged"));
+        assert!(
+            said.ends_with("Run `backup verify t --repair --deep` to repair the destination(s).")
         );
         assert_eq!(failure("t", true, false, &damaged), None);
-        // What was found by reading the copies is repaired by reading them.
-        let said = failure("t", false, true, &damaged).ok_or_else(|| anyhow!("a check passed"))?;
-        assert!(
-            said.ends_with("Run `backup verify t --repair --deep`."),
-            "{said}"
-        );
 
-        let lost = VerifyReport {
-            missing: 2,
-            unrecoverable: vec!["aa".to_string(), "bb".to_string()].into(),
-            ..report()
-        };
-        let said = failure("t", true, false, &lost).ok_or_else(|| anyhow!("a repair passed"))?;
-        assert!(said.starts_with("2 content object(s) could not be recovered"));
-
-        // What could not be checked comes first, and what is missing is still said.
         let both = VerifyReport {
             missing: 1,
             troubles: vec!["cannot read a at /x".to_string()].into(),
@@ -568,11 +529,12 @@ mod tests {
         };
         let said = failure("t", false, false, &both).ok_or_else(|| anyhow!("a check passed"))?;
         assert!(said.starts_with("1 thing(s) at the destinations could not be checked:"));
-        assert!(said.ends_with("\n1 blob copy(ies) are missing. Run `backup verify t --repair`."));
+        assert!(said.contains("\nMissing chunk copies: 1."));
+        assert!(said.ends_with("Run `backup verify t --repair` to repair the destination(s)."));
         Ok(())
     }
 
-    /// A check of a backup that lost a blob fails, also when it prints nothing;
+    /// A check of a backup that lost a pack fails, also when it prints nothing;
     /// the repair that gets it back succeeds, and so does the check after it.
     #[tokio::test]
     async fn a_check_fails_until_the_backup_is_whole_again() -> Result<()> {
@@ -612,21 +574,14 @@ mod tests {
         // What the backup has at the second destination is gone; the
         // destination is still there.
         let [_, second] = &dests;
-        // Its disk lost every blob of the backup (the directories of their
-        // shards), and kept the catalog that was published there.
         let namespace = crate::engine::testing::namespace_dir(second)?;
-        for entry in fs::read_dir(&namespace)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() && entry.file_name().len() == 2 {
-                fs::remove_dir_all(entry.path())?;
-            }
-        }
+        fs::remove_dir_all(namespace.join("packs"))?;
         let Err(err) = handle(verify_action(false), &globals).await else {
-            return Err(anyhow!("a check passed over a missing blob"));
+            return Err(anyhow!("a check passed over a missing pack"));
         };
         assert_eq!(exit::status(&err), 1, "{err:#}");
         assert!(
-            format!("{err:#}").contains("1 blob copy(ies) are missing"),
+            format!("{err:#}").contains("1 recorded pack copy(ies) are gone or damaged"),
             "{err:#}"
         );
 

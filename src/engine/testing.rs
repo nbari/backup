@@ -1,6 +1,5 @@
 //! Helpers shared by the engine's tests.
 
-use crate::storage::{BlobId, BlobStore, ObjectKey, local::LocalStore};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -158,63 +157,6 @@ pub(crate) fn namespace_dir(destination: &Path) -> Result<PathBuf> {
     }
 }
 
-/// The path of the blob of `id` in the destination directory `destination`.
-///
-/// # Errors
-/// Returns an error if the destination has no single namespace, or `id` is
-/// too short.
-pub(crate) fn blob_path(destination: &Path, id: impl std::fmt::Display) -> Result<PathBuf> {
-    let id = id.to_string();
-    let id = id.as_str();
-    let shard = |range| id.get(range).ok_or_else(|| anyhow::anyhow!("short id"));
-    Ok(namespace_dir(destination)?
-        .join(shard(0..2)?)
-        .join(shard(2..4)?)
-        .join(id))
-}
-
-/// The blobs of a destination directory, by the content id the catalog has for
-/// each: what a test puts there, takes away, and looks for.
-pub(crate) struct Blobs(PathBuf);
-
-impl Blobs {
-    pub(crate) fn new(destination: impl Into<PathBuf>) -> Self {
-        Self(destination.into())
-    }
-
-    fn store(&self) -> Result<LocalStore> {
-        Ok(LocalStore::new(namespace_dir(&self.0)?))
-    }
-
-    /// The key of the blob of `id` on this disk, which names a blob by its id
-    /// alone: the digest in the key is not looked at.
-    fn key(id: impl std::fmt::Display) -> Result<ObjectKey> {
-        Ok(ObjectKey::Blob(
-            BlobId::new(id.to_string())?,
-            crate::utils::hash::BlobDigest {
-                len: 0,
-                hash: [0; 32],
-            },
-        ))
-    }
-
-    pub(crate) async fn put(&self, id: impl std::fmt::Display, bytes: &[u8]) -> Result<()> {
-        self.store()?.put(&Self::key(id)?, bytes).await
-    }
-
-    pub(crate) async fn get(&self, id: impl std::fmt::Display) -> Result<Vec<u8>> {
-        self.store()?.get(&Self::key(id)?, None).await
-    }
-
-    pub(crate) async fn exists(&self, id: impl std::fmt::Display) -> Result<bool> {
-        Ok(self.store()?.head(&Self::key(id)?).await?.is_some())
-    }
-
-    pub(crate) async fn remove(&self, id: impl std::fmt::Display) -> Result<()> {
-        self.store()?.delete(&Self::key(id)?).await
-    }
-}
-
 /// A runtime with one thread for everything that blocks, reading and writing a
 /// destination or the catalog included, and the test on the thread of the
 /// runtime: what another task does there can be held and let go one call at a
@@ -312,4 +254,54 @@ pub(crate) fn tree(root: &Path) -> Result<std::collections::BTreeMap<PathBuf, Ve
         }
     }
     Ok(files)
+}
+
+pub(crate) fn pack_path(destination: &Path, hash: crate::storage::PackHash) -> Result<PathBuf> {
+    let name = hash.to_hex();
+    Ok(namespace_dir(destination)?
+        .join("packs")
+        .join(
+            name.get(..2)
+                .ok_or_else(|| anyhow::anyhow!("missing pack shard"))?,
+        )
+        .join(name))
+}
+
+pub(crate) fn first_pack(
+    catalog: &crate::db::sqlite::SqliteCatalog,
+    id: &crate::utils::hash::ContentId,
+) -> Result<crate::db::sqlite::EncodingSource> {
+    let manifest = catalog.content_manifest(id)?;
+    let chunk = catalog
+        .manifest_page(&manifest, 0)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing first chunk of {id}"))?;
+    catalog
+        .encoding_sources(chunk.hash, (0, 0))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing encoding of chunk {:?}", chunk.hash))
+}
+
+/// Record the manifests for tests that supply scanned files without running the scan.
+pub(crate) fn record_test_contents(
+    catalog: &crate::db::sqlite::SqliteCatalog,
+    files: &[crate::db::sqlite::ScannedFile],
+) -> Result<()> {
+    use crate::{db::sqlite::ManifestChunk, utils::chunk::ChunkHash};
+
+    for file in files {
+        let size = file.observed.signature.size;
+        let chunk = (size > 0).then(|| {
+            Ok(ManifestChunk {
+                seq: 0,
+                offset: 0,
+                size,
+                hash: ChunkHash::from_bytes(*file.hash.as_bytes()),
+            })
+        });
+        catalog.record_content(&file.hash, size, chunk)?;
+    }
+    Ok(())
 }

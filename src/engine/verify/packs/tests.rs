@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     db::sqlite::Layout,
     engine::{
-        create::{CreateBackupRequest, new_with_layout},
+        create::{CreateBackupRequest, created},
         lock::CatalogLock,
         restore::{RestoreOptions, restore, select},
         run::{
@@ -40,14 +40,10 @@ struct Backup {
 
 impl Backup {
     fn new() -> Result<Self> {
-        Self::with_layout(Layout::Packs)
+        Self::with_remote(None)
     }
 
-    fn with_layout(layout: Layout) -> Result<Self> {
-        Self::with_remote(layout, None)
-    }
-
-    fn with_remote(layout: Layout, remote: Option<&str>) -> Result<Self> {
+    fn with_remote(remote: Option<&str>) -> Result<Self> {
         let root = TempRoot::new()?;
         let source = root.path().join("src");
         fs::create_dir(&source)?;
@@ -55,20 +51,17 @@ impl Backup {
         let dests = (0..2)
             .map(|i| root.path().join(format!("dest{i}")))
             .collect::<Vec<_>>();
-        let created = new_with_layout(
-            CreateBackupRequest {
-                name: "t".into(),
-                config_dir: root.path().to_path_buf(),
-                directories: vec![source.clone()],
-                files: Vec::new(),
-                destinations: dests
-                    .iter()
-                    .map(|path| escaped_path(path))
-                    .chain(remote.map(str::to_owned))
-                    .collect(),
-            },
-            layout,
-        )?;
+        let created = created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: root.path().to_path_buf(),
+            directories: vec![source.clone()],
+            files: Vec::new(),
+            destinations: dests
+                .iter()
+                .map(|path| escaped_path(path))
+                .chain(remote.map(str::to_owned))
+                .collect(),
+        })?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         Ok(Self {
             root,
@@ -485,26 +478,24 @@ async fn an_empty_file_and_an_empty_source_pass_and_seal() -> Result<()> {
 }
 
 #[tokio::test]
-async fn overlapping_entry_histories_fail_in_both_layouts() -> Result<()> {
-    for layout in [Layout::Blobs, Layout::Packs] {
-        let backup = Backup::with_layout(layout)?;
-        let first = backup.run().await?;
-        fs::write(backup.source.join("a"), b"new bytes")?;
-        let second = backup.run().await?;
-        assert_eq!(backup.catalog()?.check()?, layout);
-        assert_eq!(
-            backup.raw()?.execute(
-                "UPDATE Entries SET last_version = ?1
+async fn overlapping_entry_histories_fail_on_packs() -> Result<()> {
+    let backup = Backup::new()?;
+    let first = backup.run().await?;
+    fs::write(backup.source.join("a"), b"new bytes")?;
+    let second = backup.run().await?;
+    assert_eq!(backup.catalog()?.check()?, Layout::Packs);
+    assert_eq!(
+        backup.raw()?.execute(
+            "UPDATE Entries SET last_version = ?1
                  WHERE kind = 'file' AND first_version = ?2",
-                params![second.version, first.version],
-            )?,
-            1
-        );
-        assert!(matches!(
-            backup.verify(Depth::Size).await,
-            Err(err) if format!("{err:#}").contains("overlapping version intervals")
-        ));
-    }
+            params![second.version, first.version],
+        )?,
+        1
+    );
+    assert!(matches!(
+        backup.verify(Depth::Size).await,
+        Err(err) if format!("{err:#}").contains("overlapping version intervals")
+    ));
     Ok(())
 }
 

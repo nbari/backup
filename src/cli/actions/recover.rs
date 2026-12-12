@@ -54,11 +54,11 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
     )?;
     match recovered.rebound.held {
         Some(held) if held == version => {
-            writeln!(out, "{at} holds every blob of version {version}.")?;
+            writeln!(out, "{at} holds all chunks of version {version}.")?;
         }
         Some(held) => writeln!(
             out,
-            "{at} holds every blob of version {held}, not of version {version}: what it lacks \
+            "{at} holds all chunks of version {held}, not of version {version}: what it lacks \
              is restored from the other destinations, if they have it."
         )?,
         None => writeln!(
@@ -118,7 +118,7 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
         out,
         "Stop the scheduled runs of the former host before this backup is run or repaired \
          here: a backup has one writer. Then run `backup verify {name}` (with --deep to read \
-         every blob) before relying on the other destinations."
+         all chunks) before relying on the other destinations."
     )?;
     out.flush()
 }

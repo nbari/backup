@@ -45,26 +45,33 @@ impl SqliteCatalog {
 /// Walk completed versions in order so newly held versions can prove
 /// coverage of the entries kept by their successors.
 pub(super) fn hold_checked(tx: &Transaction<'_>, at: &[i64]) -> Result<()> {
+    for &dest in at {
+        hold_history(tx, dest, i64::MAX)?;
+    }
+    Ok(())
+}
+
+fn hold_history(tx: &Transaction<'_>, dest: i64, through: i64) -> Result<()> {
     let mut next = tx.prepare_cached(
         "SELECT version_id FROM Versions AS v
-         WHERE version_id > ?1 AND completed_at IS NOT NULL AND NOT EXISTS (
+         WHERE version_id > ?1 AND version_id <= ?3 AND completed_at IS NOT NULL AND NOT EXISTS (
              SELECT 1 FROM HeldVersions WHERE version_id = v.version_id AND dest_id = ?2
          )
          ORDER BY version_id LIMIT 1",
     )?;
-    for &dest in at {
-        let mut after = 0;
-        while let Some(version) = next
-            .query_row(params![after, dest], |row| row.get(0))
-            .optional()?
-        {
-            after = if hold_one(tx, version, NamesOf::At(version), dest)? {
-                version
-            } else {
-                missing_through(tx, version, dest)?
-            };
-        }
+    let mut after = 0;
+    while let Some(version) = next
+        .query_row(params![after, dest, through], |row| row.get(0))
+        .optional()?
+    {
+        after = if hold_one(tx, version, NamesOf::At(version), dest)? {
+            version
+        } else {
+            missing_through(tx, version, dest)?
+        };
     }
+    tx.prepare_cached("UPDATE Destinations SET pack_hold_dirty = 0 WHERE dest_id = ?1")?
+        .execute([dest])?;
     Ok(())
 }
 
@@ -126,26 +133,32 @@ pub(super) fn hold_version_by_chunks(
     version: i64,
     at: Option<&[i64]>,
 ) -> Result<()> {
-    hold_chunks_at(tx, version, NamesOf::Latest, at)
-}
-
-fn hold_chunks_at(
-    tx: &Transaction<'_>,
-    version: i64,
-    names: NamesOf,
-    at: Option<&[i64]>,
-) -> Result<()> {
     if let Some(at) = at {
-        for &dest_id in at {
-            hold_one(tx, version, names, dest_id)?;
+        for &dest in at {
+            hold_after_scan(tx, version, dest)?;
         }
     } else {
         let mut destinations = tx.prepare_cached("SELECT dest_id FROM Destinations")?;
-        let mut rows = destinations.query([])?;
-        while let Some(row) = rows.next()? {
-            hold_one(tx, version, names, row.get(0)?)?;
+        let ids = destinations
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for dest in ids {
+            hold_after_scan(tx, version, dest)?;
         }
     }
+    Ok(())
+}
+
+fn hold_after_scan(tx: &Transaction<'_>, version: i64, dest: i64) -> Result<()> {
+    // A pack write can complete older versions. Keep the flag across stops
+    // and failed destinations, and skip history when no copies were added.
+    let dirty: bool = tx
+        .prepare_cached("SELECT pack_hold_dirty FROM Destinations WHERE dest_id = ?1")?
+        .query_row([dest], |row| row.get(0))?;
+    if dirty {
+        hold_history(tx, dest, version - 1)?;
+    }
+    hold_one(tx, version, NamesOf::Latest, dest)?;
     Ok(())
 }
 

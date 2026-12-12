@@ -2,7 +2,7 @@ use super::super::packs::testing::{HOOKS, Hooks};
 use super::*;
 use crate::{
     engine::{
-        create::{CreateBackupRequest, new_with_layout},
+        create::{CreateBackupRequest, created},
         pack::PackBuilder,
         recover::Recovery,
         testing::{namespace_dir, set_destinations},
@@ -38,16 +38,13 @@ impl PackBackup {
         let destinations = (0..dests)
             .map(|i| root.path().join(format!("destination-{i}")))
             .collect::<Vec<_>>();
-        let created = new_with_layout(
-            CreateBackupRequest {
-                name: "pack".into(),
-                config_dir: root.path().to_path_buf(),
-                directories: sources.clone(),
-                files: Vec::new(),
-                destinations: destinations.iter().map(|path| escaped_path(path)).collect(),
-            },
-            Layout::Packs,
-        )?;
+        let created = created(CreateBackupRequest {
+            name: "pack".into(),
+            config_dir: root.path().to_path_buf(),
+            directories: sources.clone(),
+            files: Vec::new(),
+            destinations: destinations.iter().map(|path| escaped_path(path)).collect(),
+        })?;
         let phrase = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let keys = backup_keys(&phrase)?;
         let naming = Arc::new(keys.naming_key.clone());
@@ -270,7 +267,7 @@ async fn a_new_target_gets_recorded_packs_once_without_reopening_the_source() ->
         original_path
     );
     assert!(
-        !backup
+        backup
             .catalog()?
             .version_seals(first.version)?
             .last()

@@ -1,7 +1,7 @@
 //! A backup at an S3 destination, from `new` to `verify`, against the
 //! bucket on loopback that the tests' s3m config names `mock`.
 use crate::{
-    db::sqlite::{CATALOG_FORMAT, SqliteCatalog},
+    db::sqlite::{CATALOG_FORMAT, Layout, SqliteCatalog},
     engine::{
         create::{CreateBackupRequest, created},
         edit::{EditBackupRequest, edit},
@@ -61,7 +61,9 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     })?;
     let db = cfg.join("t.db");
     assert_eq!(user_version(&db)?, CATALOG_FORMAT);
-    let destinations = SqliteCatalog::open_to_read(&db)?.destinations()?;
+    let catalog = SqliteCatalog::open_to_read(&db)?;
+    assert_eq!(catalog.layout()?, Layout::Packs);
+    let destinations = catalog.destinations()?;
     let [destination] = destinations.as_slice() else {
         return Err(anyhow!("{destinations:?}"));
     };
@@ -95,6 +97,13 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     assert_eq!(report.target, target);
     assert!(report.held && report.sealed, "{report:?}");
     assert_eq!(report.stored, 1);
+    assert_eq!(result.stored_packs, 1);
+    assert_eq!(result.stored_blobs, 0);
+    assert!(
+        names_under(&prefix)
+            .iter()
+            .any(|name| name.contains("/packs/"))
+    );
 
     let checked = verify(&cfg, "t", None, None).await?;
     assert!(checked.troubles.is_empty(), "{:?}", checked.troubles);

@@ -242,20 +242,20 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
             } = destination;
             let state = match outcome {
                 DestinationOutcome::Supplied if *sealed => {
-                    format!("{stored} stored, version {version} can be recovered from here alone")
+                    format!("{stored} pack(s) stored, version {version} can be recovered from here alone")
                 }
                 DestinationOutcome::Supplied if *held => format!(
-                    "{stored} stored, holds version {version} in full, not yet recoverable from \
+                    "{stored} pack(s) stored, holds version {version} in full, not yet recoverable from \
                      here alone"
                 ),
                 DestinationOutcome::Supplied => {
-                    format!("{stored} stored, version {version} is not complete here")
+                    format!("{stored} pack(s) stored, version {version} is not complete here")
                 }
                 DestinationOutcome::Detached => {
                     "detached, at no path: nothing stored (`backup edit` points it at one)"
                         .to_string()
                 }
-                DestinationOutcome::Failed(_) => format!("FAILED after {stored} stored"),
+                DestinationOutcome::Failed(_) => format!("FAILED after {stored} pack(s) stored"),
             };
             format!("  {target}: {state}")
         })
@@ -353,7 +353,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             println!(
                 "Skipped {} entries. See log: {}",
                 result.skipped_entries,
-                result.skipped_files_log.display()
+                escaped_path(&result.skipped_files_log)
             );
         }
 
@@ -366,10 +366,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                         "No destinations configured — recorded metadata only (no data stored). Add one with `backup edit {backup_name} --to <path>`."
                     );
                 } else {
-                    println!(
-                        "Stored {} object(s).",
-                        result.stored_blobs + result.stored_packs
-                    );
+                    println!("Stored {} pack(s).", result.stored_packs);
                     for line in destination_lines(result.version, &result.destinations) {
                         println!("{line}");
                     }
@@ -657,11 +654,11 @@ mod tests {
         assert_eq!(
             destination_lines(7, &destinations),
             vec![
-                "  /mnt/a: 2 stored, version 7 can be recovered from here alone",
-                "  /mnt/b: FAILED after 1 stored",
+                "  /mnt/a: 2 pack(s) stored, version 7 can be recovered from here alone",
+                "  /mnt/b: FAILED after 1 pack(s) stored",
                 "  /mnt/c: detached, at no path: nothing stored (`backup edit` points it at one)",
-                "  /mnt/d: 0 stored, version 7 is not complete here",
-                "  /mnt/e: 0 stored, holds version 7 in full, not yet recoverable from here alone",
+                "  /mnt/d: 0 pack(s) stored, version 7 is not complete here",
+                "  /mnt/e: 0 pack(s) stored, holds version 7 in full, not yet recoverable from here alone",
             ]
         );
         assert_eq!(
