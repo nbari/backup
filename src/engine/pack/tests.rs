@@ -74,11 +74,14 @@ fn many_builders_and_queued_packs_share_one_budget() -> Result<()> {
 }
 
 #[test]
-fn a_spool_write_failure_burns_the_sequence_and_poisons_the_builder() -> Result<()> {
+fn a_failed_append_burns_its_sequence_and_keeps_the_pack_prefix() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let scratch = Scratch::with_pack_budget(dir.path().join("missing"), SALT_LEN);
-    let mut builder = PackBuilder::with_spool(scratch.pack_spool(SALT_LEN)?)?;
+    let missing = dir.path().join("missing");
+    let reserved = SALT_LEN + framed_len(1);
+    let scratch = Scratch::with_pack_budget(&missing, reserved);
+    let mut builder = PackBuilder::with_spool(scratch.pack_spool(reserved)?)?;
     let naming_key = [7; 32];
+    builder.push(b"x", &naming_key)?;
     let err = builder
         .push(b"a chunk", &naming_key)
         .err()
@@ -88,16 +91,21 @@ fn a_spool_write_failure_burns_the_sequence_and_poisons_the_builder() -> Result<
             .map(std::io::Error::kind),
         Some(std::io::ErrorKind::NotFound)
     );
-    assert!(builder.entries.is_empty());
-    assert!(builder.push(b"another chunk", &naming_key).is_err());
-    assert_eq!(builder.sealer.seal(b"another chunk", &naming_key)?.seq, 1);
+
+    std::fs::create_dir(missing)?;
+    builder.push(b"a chunk", &naming_key)?;
     let recipient = PublicKey::from(&x25519_dalek::StaticSecret::from([42; 32]));
-    let err = builder
-        .finish(&recipient)
-        .err()
-        .context("poisoned pack finished")?;
-    assert_eq!(err.to_string(), "Writing the pack spool failed");
-    assert_eq!(scratch.pack_memory_left(), SALT_LEN);
+    let (pack, proposal) = builder.finish(&recipient)?;
+    assert!(pack.in_memory().is_none());
+    assert_eq!(
+        proposal
+            .entries
+            .iter()
+            .map(|entry| entry.seq)
+            .collect::<Vec<_>>(),
+        [0, 2]
+    );
+    assert_eq!(scratch.pack_memory_left(), reserved);
     Ok(())
 }
 

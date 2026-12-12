@@ -15,6 +15,8 @@ use rand::Rng;
 use std::{collections::HashSet, io::Write};
 use x25519_dalek::PublicKey;
 
+pub(crate) mod pool;
+
 const SALT_LEN: usize = 16;
 const PACK_TARGET: usize = 32 << 20;
 const PACK_MAX: usize = PACK_TARGET + framed_len(MAX_CHUNK_LEN);
@@ -27,7 +29,6 @@ pub(crate) struct PackBuilder {
     entries: Vec<PackEntry>,
     chunks: HashSet<ChunkHash>,
     len: u64,
-    failed: bool,
 }
 
 impl PackBuilder {
@@ -45,25 +46,23 @@ impl PackBuilder {
             entries: Vec::new(),
             chunks: HashSet::new(),
             len: SALT_LEN as u64,
-            failed: false,
         })
     }
 
     /// Add a chunk once. Returns true when its encoding took the pack past
     /// the target and the caller must finish it.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, chunk: &[u8], naming_key: &[u8; 32]) -> Result<bool> {
-        ensure!(!self.failed, "Writing the pack spool failed");
+        self.push_hashed(chunk, ChunkHash::of(chunk, naming_key))
+    }
+
+    fn push_hashed(&mut self, chunk: &[u8], hash: ChunkHash) -> Result<bool> {
         ensure!(self.len <= PACK_TARGET as u64, "The pack is full");
-        let hash = ChunkHash::of(chunk, naming_key);
         if self.chunks.contains(&hash) {
             return Ok(false);
         }
         let sealed = self.sealer.seal_with_hash(chunk, || hash)?;
-        // A failed write may have left part of this encoding in the spool.
-        if let Err(err) = self.spool.write_all(&sealed.encoding) {
-            self.failed = true;
-            return Err(err.into());
-        }
+        self.spool.append_encoding(self.len, &sealed.encoding)?;
         self.entries.push(PackEntry {
             chunk: hash,
             size: chunk.len() as u64,
@@ -81,7 +80,6 @@ impl PackBuilder {
     /// Verify all extents against the bytes that will be sent. Only the
     /// recipient wrap leaves the builder with the ciphertext.
     pub(crate) fn finish(self, recipient: &PublicKey) -> Result<(Spooled, PackProposal)> {
-        ensure!(!self.failed, "Writing the pack spool failed");
         let pack = self.spool.finish();
         let digest = pack.digest();
         ensure!(digest.len == self.len, "Incorrect pack length");

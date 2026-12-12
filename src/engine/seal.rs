@@ -1,10 +1,14 @@
 //! Sealing the content of a source file as it is read: a part at a time, so
 //! that a file of any length takes the same memory.
 //!
-//! The file is read once. What is read goes to the keyed hash that names the
+//! When sealing a blob, what is read goes to the keyed hash that names the
 //! content and to the sealer, whose blob is spooled ([`Scratch`]). Whether the
 //! file still has the content that was scanned is known at its end, and a blob
 //! of something else is dropped there: nothing is stored or recorded before.
+
+// Pack catalogs start using this path when run can write packs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod chunks;
 
 use crate::{
     storage::spool::{Scratch, Spooled},

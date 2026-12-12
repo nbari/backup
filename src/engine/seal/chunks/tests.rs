@@ -1,0 +1,276 @@
+use super::*;
+use crate::{
+    db::sqlite::{Layout, Recorded, ScanRecord, ScannedFile, SqliteCatalog},
+    engine::pack::pool::PackPool,
+    storage::spool::Scratch,
+    utils::{chunk::PackKey, hash::blake3_keyed_bytes},
+};
+use rusqlite::Connection;
+use std::{fs, sync::Arc};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+const CHUNK_LEN: usize = 1 << 20;
+
+fn sealing(dir: &Path, key: &StaticSecret) -> Sealing {
+    Sealing {
+        public_key: PublicKey::from(key),
+        naming_key: Arc::new(Zeroizing::new([7; 32])),
+        scratch: Scratch::new(dir),
+    }
+}
+
+#[test]
+fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let path = dir.path().join("source");
+    let scanned = vec![1; CHUNK_LEN + 1];
+    fs::write(&path, &scanned)?;
+    let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
+    let mut worker = pool.worker();
+    let mut rewrite = Some(fs::OpenOptions::new().write(true).open(&path)?);
+    let mut changed = Ok(());
+    let outcome = sealing.seal_chunks(
+        &path,
+        &id,
+        |_| {
+            if let Some(mut file) = rewrite.take() {
+                use std::io::{Seek, SeekFrom};
+                changed = file
+                    .seek(SeekFrom::Start(CHUNK_LEN as u64))
+                    .and_then(|_| file.write_all(b"!"));
+            }
+            true
+        },
+        &mut worker,
+    )?;
+    changed?;
+    assert!(matches!(outcome, Chunked::Changed));
+    worker.finish()?;
+    assert_eq!(packs.try_recv()?.proposal.entries.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let secret = StaticSecret::from([42; 32]);
+    let sealing = sealing(dir.path(), &secret);
+    let path = dir.path().join("source");
+    let mut bytes = vec![1; 2 * CHUNK_LEN];
+    bytes.extend_from_slice(b"tail");
+    fs::write(&path, &bytes)?;
+    let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
+    let db_path = dir.path().join("catalog.db");
+    let catalog = SqliteCatalog::initialize_with_layout(&db_path, Layout::Packs)?;
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
+    let mut worker = pool.worker();
+    let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+    else {
+        anyhow::bail!("The scanned content did not seal");
+    };
+    let size = manifest.size();
+    assert_eq!(size, bytes.len() as u64);
+    assert_eq!(catalog.record_content(&id, size, manifest)?, Recorded::New);
+    let Chunked::Manifest(unchanged) = sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+    else {
+        anyhow::bail!("The unchanged content did not seal");
+    };
+    assert_eq!(
+        catalog.record_content(&id, size, unchanged)?,
+        Recorded::AlreadyOnRecord
+    );
+    worker.finish()?;
+    let pack = packs.try_recv()?;
+    let proposal = &pack.proposal;
+    assert_eq!(proposal.entries.len(), 2);
+    assert!(packs.try_recv().is_err());
+
+    let conn = Connection::open(&db_path)?;
+    let stored: (i64, i64) = conn.query_row(
+        "SELECT size, chunks FROM Files WHERE hash = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(stored, (i64::try_from(size)?, 3));
+    let mut stmt = conn.prepare(
+        "SELECT seq, offset, Chunks.hash, Chunks.size
+         FROM ContentChunks JOIN Chunks USING (chunk_id) ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut packed = Vec::new();
+    pack.spool.write_to(&mut packed)?;
+    let key = PackKey::unwrap(
+        proposal.wraps.first().context("Missing pack wrap")?,
+        &secret,
+    )?;
+    let mut restored = Vec::new();
+    for (index, row) in rows.enumerate() {
+        let (seq, offset, hash, size) = row?;
+        let hash = ChunkHash::from_bytes(hash.as_slice().try_into()?);
+        assert_eq!(seq, i64::try_from(index)?);
+        assert_eq!(offset, i64::try_from(restored.len())?);
+        let entry = proposal
+            .entries
+            .iter()
+            .find(|entry| entry.chunk == hash)
+            .context("Missing encoding")?;
+        let start = usize::try_from(entry.offset)?;
+        let end = usize::try_from(entry.offset + entry.digest.len)?;
+        let encoding = packed.get(start..end).context("Missing encoding bytes")?;
+        let chunk = key.open(
+            entry.seq,
+            &sealing.naming_key,
+            hash,
+            usize::try_from(size)?,
+            encoding,
+        )?;
+        restored.extend_from_slice(&chunk.plaintext);
+    }
+    assert_eq!(restored, bytes);
+    Ok(())
+}
+
+#[test]
+fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    sealing.scratch = sealing.scratch.keeping_in_memory(ROW_LEN);
+    let path = dir.path().join("source");
+    let mut bytes = vec![3; CHUNK_LEN];
+    bytes.push(42);
+    fs::write(&path, &bytes)?;
+    let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
+    let (pool, _packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
+    let mut worker = pool.worker();
+    let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| false, &mut worker)?
+    else {
+        anyhow::bail!("The scanned content has no manifest");
+    };
+    assert!(manifest.rows.in_memory().is_none());
+    assert_eq!(manifest.size(), bytes.len() as u64);
+    let rows = manifest.collect::<Result<Vec<_>>>()?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.last().map(|row| (row.offset, row.size)),
+        Some((CHUNK_LEN as u64, 1))
+    );
+    worker.finish()?;
+    Ok(())
+}
+
+#[test]
+fn a_manifest_can_skip_every_encoding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let path = dir.path().join("source");
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
+    let mut worker = pool.worker();
+    for bytes in [vec![], vec![1; CHUNK_LEN + 7]] {
+        fs::write(&path, &bytes)?;
+        let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
+        let mut asked = 0;
+        let Chunked::Manifest(manifest) = sealing.seal_chunks(
+            &path,
+            &id,
+            |_| {
+                asked += 1;
+                false
+            },
+            &mut worker,
+        )?
+        else {
+            anyhow::bail!("The scanned content has no manifest");
+        };
+        assert_eq!(manifest.size(), bytes.len() as u64);
+        let rows = manifest.collect::<Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), bytes.len().div_ceil(CHUNK_LEN));
+        assert_eq!(asked, rows.len());
+        for (seq, (row, chunk)) in rows.iter().zip(bytes.chunks(CHUNK_LEN)).enumerate() {
+            assert_eq!(
+                *row,
+                ManifestChunk {
+                    seq: seq as u64,
+                    offset: (seq * CHUNK_LEN) as u64,
+                    hash: ChunkHash::of(chunk, &sealing.naming_key),
+                    size: chunk.len() as u64,
+                }
+            );
+        }
+    }
+    fs::remove_file(&path)?;
+    let empty = blake3_keyed_bytes(b"", &sealing.naming_key);
+    assert!(matches!(
+        sealing.seal_chunks(&path, &empty, |_| false, &mut worker)?,
+        Chunked::Unread(err) if err.kind() == io::ErrorKind::NotFound
+    ));
+    worker.finish()?;
+    assert!(packs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let path = dir.path().join("source");
+    let catalog =
+        SqliteCatalog::initialize_with_layout(&dir.path().join("catalog"), Layout::Packs)?;
+    let (pool, packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1);
+    let mut worker = pool.worker();
+    let mut versions = Vec::new();
+
+    for (bytes, expected) in [
+        (b"one", Recorded::New),
+        (b"one", Recorded::AlreadyOnRecord),
+        (b"two", Recorded::New),
+    ] {
+        fs::write(&path, bytes)?;
+        let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
+        let Chunked::Manifest(manifest) = sealing.seal_chunks(&path, &id, |_| true, &mut worker)?
+        else {
+            anyhow::bail!("The scanned content has no manifest");
+        };
+        assert_eq!(
+            catalog.record_content(&id, manifest.size(), manifest)?,
+            expected
+        );
+        let version = catalog.create_version()?;
+        catalog.record_scan(
+            &ScanRecord {
+                public_key: sealing.public_key,
+                version,
+                scanned_files: &[ScannedFile::of(path.clone(), id)],
+                others: &[],
+                unread: &[],
+                mounts: &[],
+                let_go: &[],
+                read_again: &[],
+                admitted: None,
+            },
+            None,
+        )?;
+        versions.push((version, id));
+    }
+
+    assert_eq!(catalog.count_file_entries()?, 2);
+    for (version, id) in versions {
+        let entries = catalog.restore_entries(version)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries.first().map(|e| (&e.path, e.hash)),
+            Some((&path, id))
+        );
+    }
+    worker.finish()?;
+    assert_eq!(packs.try_recv()?.proposal.entries.len(), 2);
+    Ok(())
+}

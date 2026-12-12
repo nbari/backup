@@ -118,6 +118,12 @@ impl Scratch {
         self.spool_into(Body::Memory(Vec::new(), None))
     }
 
+    pub(crate) fn bounded_spool(&self, max: usize) -> Spool {
+        self.clone()
+            .keeping_in_memory(self.in_memory.min(max))
+            .spool()
+    }
+
     /// Reserve `max` bytes from the process-wide budget, or start on disk.
     /// A pack that outgrows its reservation spills to disk.
     pub(crate) fn pack_spool(&self, max: usize) -> io::Result<Spool> {
@@ -266,6 +272,39 @@ pub struct Spool {
 }
 
 impl Spool {
+    /// Append one complete encoding at the committed end of a pack. On
+    /// failure the digest and logical length still describe its valid prefix.
+    /// Pack encodings always use positional writes, so a partial write can
+    /// be overwritten on retry and any tail past the digest stays unread.
+    pub(crate) fn append_encoding(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.body {
+            Body::Memory(held, Some(share))
+                if held.len().saturating_add(bytes.len()) <= share.len =>
+            {
+                held.extend_from_slice(bytes);
+            }
+            Body::Memory(held, _) => {
+                let file = self.scratch.file()?;
+                file.write_all_at(held, 0)
+                    .and_then(|()| file.write_all_at(bytes, offset))
+                    .map_err(|err| self.scratch.trouble(&err))?;
+                self.body = Body::File(file);
+            }
+            Body::File(file) => file
+                .write_all_at(bytes, offset)
+                .map_err(|err| self.scratch.trouble(&err))?,
+        }
+        self.digest_bytes(bytes)
+    }
+
+    fn digest_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.digester.write_all(bytes)?;
+        if let Some(parts) = &mut self.parts {
+            parts.take(bytes);
+        }
+        Ok(())
+    }
+
     /// The blob that was written, with its digest.
     #[must_use]
     pub fn finish(mut self) -> Spooled {
@@ -361,10 +400,7 @@ impl Write for Spool {
                 .map_err(|err| self.scratch.trouble(&err))?,
         };
         let taken = bytes.get(..taken).unwrap_or_default();
-        self.digester.write_all(taken)?;
-        if let Some(parts) = &mut self.parts {
-            parts.take(taken);
-        }
+        self.digest_bytes(taken)?;
         let taken = taken.len();
 
         Ok(taken)
