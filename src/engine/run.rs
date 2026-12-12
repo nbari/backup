@@ -822,7 +822,8 @@ async fn record_version(
             Box::new(move |written| progress(RunProgress::MetadataFilesWritten(written)))
         });
 
-        catalog.record_scan(
+        let started = std::time::Instant::now();
+        let recorded = catalog.record_scan(
             &ScanRecord {
                 public_key: record.public_key,
                 version: record.version,
@@ -835,7 +836,13 @@ async fn record_version(
                 admitted: Some(&record.admitted),
             },
             progress_callback.as_deref(),
-        )
+        );
+        debug!(
+            "recorded the scan of version {} in {:?}",
+            record.version,
+            started.elapsed()
+        );
+        recorded
     })
     .await?
 }

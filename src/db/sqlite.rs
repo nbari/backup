@@ -2125,16 +2125,6 @@ impl SqliteCatalog {
             ));
         }
 
-        tx.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS seen_files (
-                path_id INTEGER NOT NULL,
-                name BLOB NOT NULL,
-                PRIMARY KEY (path_id, name)
-            ) STRICT",
-            [],
-        )?;
-        tx.execute("DELETE FROM seen_files", [])?;
-
         let scanned_file_count = scanned_files.len();
         // A file left out of the version was not read either.
         let left_out: Vec<UnreadRoot> = read_again
@@ -2146,27 +2136,33 @@ impl SqliteCatalog {
             })
             .collect();
         let carried = Carried::new(unread.iter().chain(&left_out), scanned_files, others);
-        let groups = link_groups(&tx, version, scanned_files, &carried)?;
-
-        for (index, scanned_file) in scanned_files.iter().enumerate() {
-            let group = groups.get(scanned_file.path.as_path()).copied();
-            upsert_scanned_file(&tx, public_key, version, scanned_file, group)?;
-            if let Some(progress) = progress {
-                let written_files = index + 1;
-                if written_files == scanned_file_count || written_files % 100 == 0 {
-                    progress(written_files);
-                }
-            }
-        }
-
         // The directories the scan was given: each one's own entry is keyed
         // by its own path (see [`entry_key`]).
         let roots: HashSet<PathBuf> = configured_directories(&tx)?.into_iter().collect();
-        for other in others {
-            upsert_scanned_entry(&tx, version, other, &roots)?;
-        }
+        let found = found_entries(scanned_files, others, &roots)?;
+        let groups = link_groups(&tx, version, &found, &carried)?;
 
-        close_absent(&tx, version, &carried, others)?;
+        // One directory at a time: what is active in it, and what was seen of
+        // each of its names, is read once, and only what differs is written.
+        let mut recording = Recording {
+            conn: &tx,
+            version,
+            public_key,
+            groups,
+            carried: &carried,
+            // Read only where something is carried (see [`Recording::end`]).
+            others: if carried.is_empty() {
+                HashSet::new()
+            } else {
+                others.iter().map(|other| other.path.as_path()).collect()
+            },
+            visited: HashSet::new(),
+            written: 0,
+            files: scanned_file_count,
+            progress,
+        };
+        recording.scan(&found)?;
+        recording.close_unvisited()?;
         record_mounts(&tx, version, mounts, let_go, &carried)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
@@ -4267,220 +4263,499 @@ fn subtree_bounds(root: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (directory, first, end)
 }
 
-/// Record one scanned file in `version`.
-/// The active entry of a name, as a scanned file is compared with it: its
-/// id, content, attributes, whether it was torn, and its link group.
-type ActiveFile = (i64, Option<i64>, Attributes, bool, Option<i64>);
-
-fn upsert_scanned_file(
-    conn: &Connection,
-    public_key: PublicKey,
-    version: i64,
-    scanned_file: &ScannedFile,
-    group: Option<i64>,
-) -> Result<()> {
-    let path = path_bytes(
-        scanned_file
-            .path
-            .parent()
-            .ok_or_else(|| anyhow!("Invalid file path"))?,
-    );
-
-    let file_name = scanned_file
-        .path
-        .file_name()
-        .ok_or_else(|| anyhow!("Invalid file name"))?
-        .as_bytes();
-
-    let path_id = get_or_insert_path(conn, path)?;
-    let file_id = get_or_insert_file(conn, &scanned_file.hash, public_key)?;
-
-    conn.execute(
-        "INSERT OR IGNORE INTO seen_files (path_id, name)
-         VALUES (?1, ?2)",
-        params![path_id, file_name],
-    )?;
-
-    let attributes = scanned_file.observed.attributes;
-    let active: Option<ActiveFile> = conn
-        .prepare_cached(
-            "SELECT entry_id, file_id, mode, uid, gid, mtime_sec, mtime_nsec, torn, link_group
-             FROM Entries
-             WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
-        )?
-        .query_row(params![path_id, file_name], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                Attributes {
-                    mode: row.get(2)?,
-                    uid: row.get(3)?,
-                    gid: row.get(4)?,
-                    mtime_sec: row.get(5)?,
-                    mtime_nsec: row.get(6)?,
-                },
-                row.get(7)?,
-                row.get(8)?,
-            ))
-        })
-        .optional()?;
-
-    // The entry goes on while the file has the same content, the same
-    // attributes and the same other names; anything a restore applies that
-    // changed starts a new one.
-    let entry_id = match active {
-        Some((entry_id, active_file, active_attributes, torn, active_group))
-            if active_file == Some(file_id)
-                && active_attributes == attributes
-                && torn == scanned_file.torn
-                && active_group == group =>
-        {
-            entry_id
-        }
-        Some((entry_id, ..)) => {
-            conn.execute(
-                "UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2",
-                params![version, entry_id],
-            )?;
-            conn.execute(
-                "DELETE FROM StatCache WHERE entry_id = ?1",
-                params![entry_id],
-            )?;
-            insert_entry(
-                conn,
-                path_id,
-                file_name,
-                (file_id, group),
-                version,
-                scanned_file,
-            )?
-        }
-        None => insert_entry(
-            conn,
-            path_id,
-            file_name,
-            (file_id, group),
-            version,
-            scanned_file,
-        )?,
-    };
-    observe(conn, entry_id, scanned_file)
+/// One name a scan saw, and the key of its entry in `Entries`: the directory
+/// it is in and its name there ([`entry_key`]). What a scan saw is compared
+/// with the catalog one directory at a time (see [`Recording`]).
+struct Found<'a> {
+    directory: &'a [u8],
+    name: &'a [u8],
+    entry: FoundEntry<'a>,
 }
 
-/// Record an entry that is not a regular file in `version`: the one that is
-/// active goes on while it is of the same kind, with the same link bytes or
-/// device numbers and the same attributes; otherwise it ends (with the cache
-/// of the file it may have been) and a new one starts. A source root, one of
-/// `roots`, is keyed by its own path (see [`entry_key`]).
-fn upsert_scanned_entry(
-    conn: &Connection,
-    version: i64,
-    scanned: &ScannedEntry,
-    roots: &HashSet<PathBuf>,
-) -> Result<()> {
-    let Some((directory, name)) = entry_key(&scanned.path, roots) else {
-        return Err(anyhow!("{} names no entry", escaped_path(&scanned.path)));
-    };
-    let path_id = get_or_insert_path(conn, directory)?;
-    conn.prepare_cached("INSERT OR IGNORE INTO seen_files (path_id, name) VALUES (?1, ?2)")?
-        .execute(params![path_id, name])?;
+/// What a scan saw at one name.
+#[derive(Clone, Copy)]
+enum FoundEntry<'a> {
+    /// A regular file, with the content it was scanned with.
+    File(&'a ScannedFile),
+    /// An entry of another kind, which has no content.
+    Other(&'a ScannedEntry),
+}
 
-    let kind = scanned.special.kind();
-    let target = match &scanned.special {
-        Special::Symlink(target) => Some(target.as_os_str().as_bytes()),
-        _ => None,
-    };
-    let device = match scanned.special {
-        Special::CharDevice { major, minor } | Special::BlockDevice { major, minor } => {
-            Some((major, minor))
+/// What the scan saw, one name each, sorted by the key of its entry. One name
+/// cannot hold two entries: a scan that saw it twice is refused.
+fn found_entries<'a>(
+    files: &'a [ScannedFile],
+    others: &'a [ScannedEntry],
+    roots: &HashSet<PathBuf>,
+) -> Result<Vec<Found<'a>>> {
+    let mut found = Vec::with_capacity(files.len() + others.len());
+    for file in files {
+        let parent = file
+            .path
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid file path"))?;
+        let name = file
+            .path
+            .file_name()
+            .ok_or_else(|| anyhow!("Invalid file name"))?;
+        found.push(Found {
+            directory: path_bytes(parent),
+            name: name.as_bytes(),
+            entry: FoundEntry::File(file),
+        });
+    }
+    for other in others {
+        let Some((directory, name)) = entry_key(&other.path, roots) else {
+            return Err(anyhow!("{} names no entry", escaped_path(&other.path)));
+        };
+        found.push(Found {
+            directory,
+            name,
+            entry: FoundEntry::Other(other),
+        });
+    }
+    found.sort_by(|a, b| (a.directory, a.name).cmp(&(b.directory, b.name)));
+
+    let mut kept: Vec<Found<'a>> = Vec::with_capacity(found.len());
+    for entry in found {
+        if let Some(previous) = kept.last()
+            && (previous.directory, previous.name) == (entry.directory, entry.name)
+        {
+            return Err(anyhow!(
+                "{} is held by two entries of one scan",
+                escaped_path(&joined_path(entry.directory.to_vec(), entry.name.to_vec()))
+            ));
         }
-        _ => None,
-    };
-    let attributes = scanned.attributes;
-    let active: Option<i64> = conn
-        .prepare_cached(
-            "SELECT entry_id FROM Entries
-             WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
-        )?
-        .query_row(params![path_id, name], |row| row.get(0))
-        .optional()?;
-    let unchanged: Option<i64> = conn
-        .prepare_cached(
-            "SELECT entry_id FROM Entries
-             WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL
-               AND kind = ?3 AND target IS ?4
-               AND rdev_major IS ?5 AND rdev_minor IS ?6
-               AND mode = ?7 AND uid = ?8 AND gid = ?9
-               AND mtime_sec = ?10 AND mtime_nsec = ?11",
-        )?
-        .query_row(
-            params![
+        kept.push(entry);
+    }
+    Ok(kept)
+}
+
+/// What one version's recording holds while it compares what a scan saw with
+/// the catalog one directory at a time: the active entries of a directory and
+/// their cache rows are read once, and only what differs is written.
+struct Recording<'a> {
+    conn: &'a Connection,
+    version: i64,
+    public_key: PublicKey,
+    /// The set of names each file of more than one name is in.
+    groups: HashMap<&'a Path, i64>,
+    carried: &'a Carried,
+    /// The paths of the entries that are not regular files the scan saw: one
+    /// it saw under a key other than the one it is carried under is not kept
+    /// under that key too (see [`Recording::end`]).
+    others: HashSet<&'a Path>,
+    /// The directories the scan named, by their id in `Paths`.
+    visited: HashSet<i64>,
+    /// How many files were recorded, and how many the scan had.
+    written: usize,
+    files: usize,
+    progress: Option<&'a dyn Fn(usize)>,
+}
+
+impl Recording<'_> {
+    /// Record what the scan saw, one directory at a time, in the order of the
+    /// keys of its names.
+    fn scan(&mut self, found: &[Found<'_>]) -> Result<()> {
+        let mut rest = found;
+        while let Some((first, tail)) = rest.split_first() {
+            let names = tail.partition_point(|entry| entry.directory == first.directory) + 1;
+            let (here, next) = rest.split_at(names);
+            self.directory(first.directory, here)?;
+            rest = next;
+        }
+        Ok(())
+    }
+
+    /// Record one directory: what the scan saw there against what is active
+    /// there, and what is left as confirmed absent.
+    fn directory(&mut self, directory: &[u8], names: &[Found<'_>]) -> Result<()> {
+        let there = active_entries(self.conn, directory)?;
+        let mut path_id = there.first().map(|row| row.path_id);
+        let mut rows = there.iter();
+        let mut row = rows.next();
+        for entry in names {
+            // A name that comes before this one is not there any more.
+            while let Some(active) = row {
+                if active.name.as_slice() >= entry.name {
+                    break;
+                }
+                self.end(directory, &active.name, active.entry_id)?;
+                row = rows.next();
+            }
+            match row {
+                Some(active) if active.name.as_slice() == entry.name => {
+                    self.seen(&mut path_id, active, entry)?;
+                    row = rows.next();
+                }
+                _ => self.unseen(&mut path_id, entry)?,
+            }
+        }
+        while let Some(active) = row {
+            self.end(directory, &active.name, active.entry_id)?;
+            row = rows.next();
+        }
+        if let Some(path_id) = path_id {
+            self.visited.insert(path_id);
+        }
+        Ok(())
+    }
+
+    /// The name the scan saw is active already: its entry goes on while it is
+    /// the same entry, and a change starts a new one where it was.
+    fn seen(
+        &mut self,
+        path_id: &mut Option<i64>,
+        active: &Active,
+        entry: &Found<'_>,
+    ) -> Result<()> {
+        match entry.entry {
+            FoundEntry::File(file) => {
+                let group = self.groups.get(file.path.as_path()).copied();
+                if active.same_file(file, group) {
+                    // A file seen as it was: its cache row is written only
+                    // when what was seen of it changed.
+                    let cache = CacheRow::of(file);
+                    if active.cache != Some(cache) {
+                        observe(self.conn, active.entry_id, cache)?;
+                    }
+                } else {
+                    self.close(active.entry_id)?;
+                    self.start_file(path_id, entry, file, group)?;
+                }
+                self.recorded();
+            }
+            FoundEntry::Other(other) => {
+                if !active.same_other(other) {
+                    self.close(active.entry_id)?;
+                    self.start_other(path_id, entry, other)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A name the scan saw that is not active starts an entry.
+    fn unseen(&mut self, path_id: &mut Option<i64>, entry: &Found<'_>) -> Result<()> {
+        match entry.entry {
+            FoundEntry::File(file) => {
+                let group = self.groups.get(file.path.as_path()).copied();
+                self.start_file(path_id, entry, file, group)?;
+                self.recorded();
+            }
+            FoundEntry::Other(other) => self.start_other(path_id, entry, other)?,
+        }
+        Ok(())
+    }
+
+    /// Start the entry of the file the scan saw at `entry`: its content is on
+    /// record already (it was stored when it was read, or it is of a version
+    /// that has it), and the entry starts with what was seen of it.
+    fn start_file(
+        &self,
+        path_id: &mut Option<i64>,
+        entry: &Found<'_>,
+        file: &ScannedFile,
+        group: Option<i64>,
+    ) -> Result<()> {
+        let path_id = directory_id(self.conn, path_id, entry.directory)?;
+        let file_id = get_or_insert_file(self.conn, &file.hash, self.public_key)?;
+        let entry_id = insert_entry(
+            self.conn,
+            path_id,
+            entry.name,
+            (file_id, group),
+            self.version,
+            file,
+        )?;
+        observe(self.conn, entry_id, CacheRow::of(file))
+    }
+
+    /// Start the entry of what the scan saw at `entry` that is not a regular
+    /// file.
+    fn start_other(
+        &self,
+        path_id: &mut Option<i64>,
+        entry: &Found<'_>,
+        other: &ScannedEntry,
+    ) -> Result<()> {
+        let path_id = directory_id(self.conn, path_id, entry.directory)?;
+        let attributes = other.attributes;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO Entries
+                 (path_id, name, kind, target, rdev_major, rdev_minor, first_version,
+                  mode, uid, gid, mtime_sec, mtime_nsec, torn)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+            )?
+            .execute(params![
                 path_id,
-                name,
-                kind,
-                target,
-                device.map(|(major, _)| major),
-                device.map(|(_, minor)| minor),
+                entry.name,
+                other.special.kind(),
+                link_target(&other.special),
+                device_numbers(&other.special).map(|(major, _)| major),
+                device_numbers(&other.special).map(|(_, minor)| minor),
+                self.version,
                 attributes.mode,
                 attributes.uid,
                 attributes.gid,
                 attributes.mtime_sec,
                 attributes.mtime_nsec,
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if unchanged.is_some() {
-        return Ok(());
+            ])?;
+        Ok(())
     }
-    if let Some(entry_id) = active {
-        conn.execute(
-            "UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2",
-            params![version, entry_id],
-        )?;
-        conn.execute(
-            "DELETE FROM StatCache WHERE entry_id = ?1",
-            params![entry_id],
-        )?;
-    }
-    conn.prepare_cached(
-        "INSERT INTO Entries
-             (path_id, name, kind, target, rdev_major, rdev_minor, first_version,
-              mode, uid, gid, mtime_sec, mtime_nsec, torn)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
-    )?
-    .execute(params![
-        path_id,
-        name,
-        kind,
-        target,
-        device.map(|(major, _)| major),
-        device.map(|(_, minor)| minor),
-        version,
-        attributes.mode,
-        attributes.uid,
-        attributes.gid,
-        attributes.mtime_sec,
-        attributes.mtime_nsec,
-    ])?;
 
-    Ok(())
+    /// End the entry of a name that is not there any more: it takes its cache
+    /// row with it.
+    fn close(&self, entry_id: i64) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2")?
+            .execute(params![self.version, entry_id])?;
+        self.conn
+            .prepare_cached("DELETE FROM StatCache WHERE entry_id = ?1")?
+            .execute(params![entry_id])?;
+        Ok(())
+    }
+
+    /// End what the scan did not find in a directory: its name was confirmed
+    /// absent, unless it is carried and was not seen under another key.
+    fn end(&self, directory: &[u8], name: &[u8], entry_id: i64) -> Result<()> {
+        if !self.carried.is_empty() {
+            // A source root's own entry is at its directory's path.
+            let path = joined_path(directory.to_vec(), name.to_vec());
+            if self.carried.carries(&path) && !self.others.contains(path.as_path()) {
+                return Ok(());
+            }
+        }
+        self.close(entry_id)
+    }
+
+    /// End what is active in a directory the scan did not name: what is at or
+    /// below a directory that is gone is confirmed absent.
+    fn close_unvisited(&self) -> Result<()> {
+        // Collected before anything is ended: the walk reads the index that
+        // ending an entry changes. Only the ids of the directories the scan
+        // did not name are kept.
+        let unvisited: Vec<i64> = active_directories(self.conn)?
+            .into_iter()
+            .filter(|path_id| !self.visited.contains(path_id))
+            .collect();
+        for path_id in unvisited {
+            let path: Vec<u8> = self
+                .conn
+                .prepare_cached("SELECT path FROM Paths WHERE path_id = ?1")?
+                .query_row(params![path_id], |row| row.get(0))?;
+            for active in active_entries(self.conn, &path)? {
+                self.end(&path, &active.name, active.entry_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Count a file recorded, and tell the progress every hundred of them and
+    /// at the last one.
+    fn recorded(&mut self) {
+        self.written += 1;
+        if let Some(progress) = self.progress
+            && (self.written.is_multiple_of(100) || self.written == self.files)
+        {
+            progress(self.written);
+        }
+    }
+}
+
+/// An active entry as one directory is read: what it is, what content it
+/// holds (a regular file's), what a restore applies to it, and what was seen
+/// of it (its cache row).
+struct Active {
+    path_id: i64,
+    entry_id: i64,
+    name: Vec<u8>,
+    kind: String,
+    hash: Option<ContentId>,
+    target: Option<Vec<u8>>,
+    device: Option<(u32, u32)>,
+    attributes: Attributes,
+    torn: bool,
+    link_group: Option<i64>,
+    cache: Option<CacheRow>,
+}
+
+impl Active {
+    /// Whether the entry is the file the scan saw at its name: its content,
+    /// what a restore applies to it, and its other names are the same.
+    fn same_file(&self, file: &ScannedFile, group: Option<i64>) -> bool {
+        self.kind == "file"
+            && self.hash == Some(file.hash)
+            && self.attributes == file.observed.attributes
+            && self.torn == file.torn
+            && self.link_group == group
+    }
+
+    /// Whether the entry is what the scan saw at its name that is not a
+    /// regular file: its kind, the bytes of a link or the numbers of a
+    /// device, and what a restore applies to it are the same.
+    fn same_other(&self, scanned: &ScannedEntry) -> bool {
+        self.kind == scanned.special.kind()
+            && self.target.as_deref() == link_target(&scanned.special)
+            && self.device == device_numbers(&scanned.special)
+            && self.attributes == scanned.attributes
+    }
+}
+
+/// The bytes a link holds (`Entries.target`), and the numbers of a device
+/// (`Entries.rdev_major`, `Entries.rdev_minor`); neither for any other kind.
+fn link_target(special: &Special) -> Option<&[u8]> {
+    match special {
+        Special::Symlink(target) => Some(target.as_os_str().as_bytes()),
+        _ => None,
+    }
+}
+
+fn device_numbers(special: &Special) -> Option<(u32, u32)> {
+    match *special {
+        Special::CharDevice { major, minor } | Special::BlockDevice { major, minor } => {
+            Some((major, minor))
+        }
+        _ => None,
+    }
+}
+
+/// What was seen of a file, as the catalog keeps it for the next scan to
+/// compare (`StatCache`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CacheRow {
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    ino: u64,
+    dev: u64,
+    nlink: u64,
+    racy: bool,
+    weak: u8,
+}
+
+impl CacheRow {
+    /// What the scan saw of `file`.
+    fn of(file: &ScannedFile) -> Self {
+        let seen = file.observed.signature;
+        Self {
+            size: seen.size,
+            mtime_ns: seen.mtime_ns,
+            ctime_ns: seen.ctime_ns,
+            ino: seen.ino,
+            dev: seen.dev,
+            nlink: seen.nlink,
+            racy: file.racy || file.torn,
+            weak: file.weak.bits(),
+        }
+    }
+}
+
+/// The active entries of one directory, with what is cached of each, in name
+/// order: one query for a whole directory.
+fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT Entries.path_id, Entries.entry_id, Entries.name, Entries.kind,
+                Files.hash, Entries.target, Entries.rdev_major, Entries.rdev_minor,
+                Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec,
+                Entries.mtime_nsec, Entries.torn, Entries.link_group, StatCache.entry_id,
+                StatCache.size, StatCache.mtime_ns, StatCache.ctime_ns, StatCache.ino,
+                StatCache.dev, StatCache.nlink, StatCache.racy, StatCache.weak
+         FROM Paths
+         JOIN Entries ON Entries.path_id = Paths.path_id
+         LEFT JOIN Files ON Files.file_id = Entries.file_id
+         LEFT JOIN StatCache ON StatCache.entry_id = Entries.entry_id
+         WHERE Paths.path = ?1 AND Entries.last_version IS NULL
+         ORDER BY Entries.name",
+    )?;
+    let rows = stmt.query_map(params![directory], |row| {
+        let major: Option<u32> = row.get(6)?;
+        let minor: Option<u32> = row.get(7)?;
+        let cached: Option<i64> = row.get(15)?;
+        let cache = if cached.is_some() {
+            Some(CacheRow {
+                size: from_stored(row.get(16)?),
+                mtime_ns: row.get(17)?,
+                ctime_ns: row.get(18)?,
+                ino: from_stored(row.get(19)?),
+                dev: from_stored(row.get(20)?),
+                nlink: from_stored(row.get(21)?),
+                racy: row.get(22)?,
+                weak: row.get(23)?,
+            })
+        } else {
+            None
+        };
+        Ok(Active {
+            path_id: row.get(0)?,
+            entry_id: row.get(1)?,
+            name: row.get(2)?,
+            kind: row.get(3)?,
+            hash: row.get(4)?,
+            target: row.get(5)?,
+            device: match (major, minor) {
+                (Some(major), Some(minor)) => Some((major, minor)),
+                _ => None,
+            },
+            attributes: Attributes {
+                mode: row.get(8)?,
+                uid: row.get(9)?,
+                gid: row.get(10)?,
+                mtime_sec: row.get(11)?,
+                mtime_nsec: row.get(12)?,
+            },
+            torn: row.get(13)?,
+            link_group: row.get(14)?,
+            cache,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The id of every directory that has an active entry: what is active in one
+/// the scan did not name is what the version before had there (see
+/// [`Recording::close_unvisited`]).
+fn active_directories(conn: &Connection) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE directories(path_id) AS (
+             SELECT MIN(path_id) FROM Entries WHERE last_version IS NULL
+             UNION ALL
+             SELECT (
+                 SELECT MIN(path_id) FROM Entries
+                 WHERE last_version IS NULL AND path_id > directories.path_id
+             )
+             FROM directories
+             WHERE directories.path_id IS NOT NULL
+         )
+         SELECT path_id FROM directories WHERE path_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The id in `Paths` of the directory whose entries are being written: taken
+/// from the entries read there, or made for a directory that has none.
+fn directory_id(conn: &Connection, path_id: &mut Option<i64>, directory: &[u8]) -> Result<i64> {
+    if let Some(id) = *path_id {
+        return Ok(id);
+    }
+    let id = get_or_insert_path(conn, directory)?;
+    *path_id = Some(id);
+    Ok(id)
 }
 
 /// Keep what the scan saw of the file of `entry_id` for the next scan to
-/// compare; the row is written only when it changes.
-fn observe(conn: &Connection, entry_id: i64, scanned_file: &ScannedFile) -> Result<()> {
-    let seen = scanned_file.observed.signature;
+/// compare. It is called only when the row differs from what is there, or
+/// when there is none.
+fn observe(conn: &Connection, entry_id: i64, seen: CacheRow) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (entry_id) DO UPDATE SET
              size = excluded.size, mtime_ns = excluded.mtime_ns,
              ctime_ns = excluded.ctime_ns, ino = excluded.ino, dev = excluded.dev,
-             nlink = excluded.nlink, racy = excluded.racy, weak = excluded.weak
-         WHERE (size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
-               IS NOT (excluded.size, excluded.mtime_ns, excluded.ctime_ns, excluded.ino,
-                       excluded.dev, excluded.nlink, excluded.racy, excluded.weak)",
+             nlink = excluded.nlink, racy = excluded.racy, weak = excluded.weak",
     )?
     .execute(params![
         entry_id,
@@ -4490,8 +4765,8 @@ fn observe(conn: &Connection, entry_id: i64, scanned_file: &ScannedFile) -> Resu
         to_stored(seen.ino),
         to_stored(seen.dev),
         to_stored(seen.nlink),
-        scanned_file.racy || scanned_file.torn,
-        scanned_file.weak.bits(),
+        seen.racy,
+        seen.weak,
     ])?;
 
     Ok(())
@@ -4591,13 +4866,13 @@ fn insert_entry(
     Ok(conn.last_insert_rowid())
 }
 
-/// The names of `files` that are names of one file, by the number of the
-/// set they are in: those with one device and file number and more than one
-/// link, read with the same content and attributes and not torn. Names of
-/// one file read otherwise (on either side of a change, or a number given
-/// to another file during the scan) are split into sets that agree. A set
-/// needs two names in the version: two read, or one read and one `carried`
-/// that was last seen as that file.
+/// The names of the files in `found` that are names of one file, by the
+/// number of the set they are in: those with one device and file number and
+/// more than one link, read with the same content and attributes and not
+/// torn. Names of one file read otherwise (on either side of a change, or a
+/// number given to another file during the scan) are split into sets that
+/// agree. A set needs two names in the version: two read, or one read and one
+/// `carried` that was last seen as that file.
 ///
 /// A set takes a number its names had in the version before, the one most
 /// of them had, unless a set before it in path order took it, or a carried
@@ -4606,24 +4881,25 @@ fn insert_entry(
 fn link_groups<'a>(
     conn: &Connection,
     version: i64,
-    files: &'a [ScannedFile],
+    found: &[Found<'a>],
     carried: &Carried,
 ) -> Result<HashMap<&'a Path, i64>> {
     type Key = (u64, u64, ContentId, Attributes);
     let mut sets: HashMap<Key, Vec<&'a Path>> = HashMap::new();
-    for file in files {
-        let signature = file.observed.signature;
-        if signature.nlink > 1 && !file.torn {
-            let key = (
-                signature.dev,
-                signature.ino,
-                file.hash,
-                file.observed.attributes,
-            );
-            sets.entry(key).or_default().push(&file.path);
+    for entry in found {
+        if let FoundEntry::File(file) = entry.entry {
+            let signature = file.observed.signature;
+            if signature.nlink > 1 && !file.torn {
+                let key = (
+                    signature.dev,
+                    signature.ino,
+                    file.hash,
+                    file.observed.attributes,
+                );
+                sets.entry(key).or_default().push(file.path.as_path());
+            }
         }
     }
-    let scanned: HashSet<&Path> = files.iter().map(|file| file.path.as_path()).collect();
     let mut sets: Vec<((u64, u64), Vec<&Path>)> = sets
         .into_iter()
         .map(|((dev, ino, ..), mut set)| {
@@ -4644,7 +4920,7 @@ fn link_groups<'a>(
         let mut kept = None;
         for (_, group) in had {
             // None: a carried name of another file has it.
-            if let Some(carried) = carried_names(conn, group, file, &scanned, carried)?
+            if let Some(carried) = carried_names(conn, group, file, found, carried)?
                 && set.len() + carried > 1
             {
                 kept = Some(group);
@@ -4697,6 +4973,16 @@ fn previous_groups(conn: &Connection, set: &[&Path]) -> Result<Vec<(usize, i64)>
         .collect())
 }
 
+/// Whether the scan saw the name at `directory` and `name` as a regular
+/// file: it was read then, so it is not among what is carried.
+fn saw_file(found: &[Found<'_>], directory: &[u8], name: &[u8]) -> bool {
+    found
+        .binary_search_by(|entry| (entry.directory, entry.name).cmp(&(directory, name)))
+        .ok()
+        .and_then(|at| found.get(at))
+        .is_some_and(|entry| matches!(entry.entry, FoundEntry::File(_)))
+}
+
 /// How many names that are `carried` have the number `group` and were last
 /// seen as `file` (its device and file number); `None` when one of them was
 /// last seen as another file, or cannot be told: the number is not given
@@ -4706,7 +4992,7 @@ fn carried_names(
     conn: &Connection,
     group: i64,
     file: (u64, u64),
-    scanned: &HashSet<&Path>,
+    found: &[Found<'_>],
     carried: &Carried,
 ) -> Result<Option<usize>> {
     // Where each name is, and the device and file number it was last seen as.
@@ -4725,11 +5011,11 @@ fn carried_names(
         .collect::<rusqlite::Result<_>>()?;
     let mut count = 0;
     for (parent, name, dev, ino) in names {
-        let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
         // The names of `set` were read as well.
-        if scanned.contains(path.as_path()) {
+        if saw_file(found, &parent, &name) {
             continue;
         }
+        let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
         if !carried.carries(&path) {
             continue;
         }
@@ -4739,54 +5025,6 @@ fn carried_names(
         }
     }
     Ok(Some(count))
-}
-
-/// End the entries of the version before `version` that the scan of
-/// `version` did not see and does not carry: they were confirmed absent.
-/// Each takes its cache row with it.
-fn close_absent(
-    conn: &Connection,
-    version: i64,
-    carried: &Carried,
-    others: &[ScannedEntry],
-) -> Result<()> {
-    let candidates: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
-        .prepare_cached(
-            "SELECT Entries.entry_id, Paths.path, Entries.name
-             FROM Entries JOIN Paths ON Paths.path_id = Entries.path_id
-             WHERE Entries.last_version IS NULL
-               AND Entries.first_version < ?1
-               AND NOT EXISTS (
-                   SELECT 1 FROM seen_files
-                   WHERE seen_files.path_id = Entries.path_id
-                     AND seen_files.name = Entries.name
-               )",
-        )?
-        .query_map(params![version], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    // What the scan saw under another key: a directory that became a source,
-    // or stopped being one, is not also carried under the key it had.
-    let seen: HashSet<&Path> = if carried.is_empty() {
-        HashSet::new()
-    } else {
-        others.iter().map(|other| other.path.as_path()).collect()
-    };
-    for (entry_id, parent, name) in candidates {
-        if !carried.is_empty() {
-            // A source root's own entry is at its directory's path.
-            let path = joined_path(parent, name);
-            if carried.carries(&path) && !seen.contains(path.as_path()) {
-                continue;
-            }
-        }
-        conn.prepare_cached("DELETE FROM StatCache WHERE entry_id = ?1")?
-            .execute(params![entry_id])?;
-        conn.prepare_cached("UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2")?
-            .execute(params![version, entry_id])?;
-    }
-    Ok(())
 }
 
 /// Keep the mount points the scan of `version` found, and those of the
@@ -7085,8 +7323,6 @@ mod tests {
             "UPDATE Entries SET name = 'text'",
             "INSERT INTO config_directories (path) VALUES ('/text')",
             "INSERT INTO config_files (path) VALUES ('/text')",
-            "CREATE TEMP TABLE seen_files (path_id INTEGER NOT NULL, name BLOB NOT NULL) STRICT;
-             INSERT INTO seen_files (path_id, name) VALUES (1, 'text')",
         ] {
             let error = conn
                 .execute_batch(statement)
@@ -7284,11 +7520,12 @@ mod tests {
         assert_eq!(entry_key(Path::new("/"), &HashSet::new()), None);
     }
 
-    /// A directory as a scan finds it, with `mode` and a fixed time.
-    fn directory(path: &[u8], mode: u32) -> ScannedEntry {
+    /// An entry that is not a regular file as a scan finds it, with `mode`
+    /// and a fixed time.
+    fn other(path: &[u8], special: Special, mode: u32) -> ScannedEntry {
         ScannedEntry {
             path: raw(path),
-            special: Special::Directory,
+            special,
             attributes: Attributes {
                 mode,
                 uid: 1,
@@ -7297,6 +7534,11 @@ mod tests {
                 mtime_nsec: 5,
             },
         }
+    }
+
+    /// A directory as a scan finds it, with `mode` and a fixed time.
+    fn directory(path: &[u8], mode: u32) -> ScannedEntry {
+        other(path, Special::Directory, mode)
     }
 
     /// A directory entry on record: the stored directory, the name, the mode,
@@ -7475,6 +7717,193 @@ mod tests {
                 vec![(raw(b"/"), 0o755), (raw(b"/etc"), 0o750)]
             );
             assert_eq!(restored(&catalog, version)?, expected(&[(b"/etc/f", "h1")]));
+        }
+        Ok(())
+    }
+
+    /// Every entry with what is cached of it, as text: what a scan that found
+    /// nothing changed leaves exactly as it is.
+    fn entries_and_cache(catalog: &SqliteCatalog) -> Result<Vec<String>> {
+        use std::fmt::Write as _;
+        let conn = catalog.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT Paths.path, Entries.name, Entries.entry_id, Entries.first_version,
+                    Entries.last_version, Entries.kind, Entries.file_id, Entries.target,
+                    Entries.rdev_major, Entries.link_group, Entries.torn, StatCache.size,
+                    StatCache.mtime_ns, StatCache.racy, StatCache.weak
+             FROM Entries JOIN Paths ON Paths.path_id = Entries.path_id
+             LEFT JOIN StatCache ON StatCache.entry_id = Entries.entry_id
+             ORDER BY Paths.path, Entries.name, Entries.first_version",
+        )?;
+        let width = stmt.column_count();
+        let mut found = stmt.query([])?;
+        let mut all = Vec::new();
+        while let Some(row) = found.next()? {
+            let mut line = String::new();
+            for column in 0..width {
+                write!(line, " {:?}", row.get_ref(column)?)?;
+            }
+            all.push(line);
+        }
+        Ok(all)
+    }
+
+    /// A directory with an entry of every kind and a file: what is the same is
+    /// left as it is, and only what changed starts an entry.
+    #[test]
+    fn a_directory_of_every_kind_diffs_what_changed() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let kinds = |target: &[u8]| -> Vec<ScannedEntry> {
+            vec![
+                other(
+                    b"/b/block",
+                    Special::BlockDevice { major: 8, minor: 1 },
+                    0o660,
+                ),
+                other(
+                    b"/b/char",
+                    Special::CharDevice { major: 1, minor: 3 },
+                    0o666,
+                ),
+                directory(b"/b/dir", 0o750),
+                other(b"/b/fifo", Special::Fifo, 0o644),
+                other(b"/b/link", Special::Symlink(raw(target)), 0o777),
+                other(b"/b/socket", Special::Socket, 0o600),
+            ]
+        };
+        let v1 = scan_entries(&catalog, &kinds(b"target"), &[(b"/b/f", "h1")], &[])?;
+        assert_eq!(catalog.other_entries(v1)?, kinds(b"target"));
+        let before = entries_and_cache(&catalog)?;
+        let entries = catalog.count_rows("Entries")?;
+
+        // Nothing changed: the entries are the very same rows.
+        let v2 = scan_entries(&catalog, &kinds(b"target"), &[(b"/b/f", "h1")], &[])?;
+        assert_eq!(entries_and_cache(&catalog)?, before);
+        assert_eq!(catalog.other_entries(v2)?, kinds(b"target"));
+
+        // The link points elsewhere and the file has other content: those two
+        // names start entries, and the five others are left as they were.
+        let v3 = scan_entries(&catalog, &kinds(b"other"), &[(b"/b/f", "h2")], &[])?;
+        assert_eq!(catalog.other_entries(v3)?, kinds(b"other"));
+        assert_eq!(restored(&catalog, v3)?, expected(&[(b"/b/f", "h2")]));
+        assert_eq!(catalog.count_rows("Entries")?, entries + 2);
+        Ok(())
+    }
+
+    /// A name that is another kind than it was takes its entry with it: what
+    /// it was ends (with the cache of the file it may have been) and what it is
+    /// now starts, while each version keeps what it had.
+    #[test]
+    fn a_name_that_changed_kind_takes_its_entry_with_it() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let v1 = scan_entries(&catalog, &[], &[(b"/b/f", "h1")], &[])?;
+        assert_eq!(restored(&catalog, v1)?, expected(&[(b"/b/f", "h1")]));
+        assert_eq!(catalog.count_rows("StatCache")?, 1);
+
+        // A link where the file was: its entry ends, and its cache with it.
+        let link = other(b"/b/f", Special::Symlink(raw(b"target")), 0o777);
+        let v2 = scan_entries(&catalog, std::slice::from_ref(&link), &[], &[])?;
+        assert_eq!(catalog.other_entries(v2)?, vec![link.clone()]);
+        assert_eq!(restored(&catalog, v2)?, expected(&[]));
+        assert_eq!(catalog.count_rows("StatCache")?, 0);
+        assert_eq!(catalog.count_rows("Entries")?, 2);
+
+        // And a file where the link was.
+        let v3 = scan_entries(&catalog, &[], &[(b"/b/f", "h2")], &[])?;
+        assert_eq!(catalog.other_entries(v3)?, Vec::new());
+        assert_eq!(restored(&catalog, v3)?, expected(&[(b"/b/f", "h2")]));
+        assert_eq!(catalog.count_rows("StatCache")?, 1);
+        assert_eq!(catalog.count_rows("Entries")?, 3);
+
+        assert_eq!(catalog.other_entries(v1)?, Vec::new());
+        assert_eq!(restored(&catalog, v1)?, expected(&[(b"/b/f", "h1")]));
+        Ok(())
+    }
+
+    /// What is under a directory the scan could not list is carried as it was,
+    /// while what another directory lost is confirmed absent and takes its
+    /// cache rows with it.
+    #[test]
+    fn a_directory_that_could_not_be_read_carries_what_was_in_it() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let v1 = scan_entries(
+            &catalog,
+            &[],
+            &[
+                (b"/a/f", "h1"),
+                (b"/a/g", "h2"),
+                (b"/b/f", "h3"),
+                (b"/b/g", "h4"),
+            ],
+            &[],
+        )?;
+        let unread = [UnreadRoot {
+            path: raw(b"/a"),
+            subtree: true,
+            reason: "it could not be listed".to_string(),
+        }];
+        let v2 = scan_entries(&catalog, &[], &[(b"/b/f", "h3")], &unread)?;
+        // /a is carried with everything under it, and /b/g is gone.
+        assert_eq!(
+            restored(&catalog, v2)?,
+            expected(&[(b"/a/f", "h1"), (b"/a/g", "h2"), (b"/b/f", "h3")])
+        );
+        assert_eq!(catalog.count_rows("StatCache")?, 3);
+        assert_eq!(
+            restored(&catalog, v1)?,
+            expected(&[
+                (b"/a/f", "h1"),
+                (b"/a/g", "h2"),
+                (b"/b/f", "h3"),
+                (b"/b/g", "h4"),
+            ])
+        );
+        Ok(())
+    }
+
+    /// A source root's own entry is keyed by its own path and the empty name:
+    /// it goes on while the root is one. A directory that stops being a source
+    /// takes its entry at its own path with it, even where what is below it is
+    /// carried: the scan saw it under the key it has now.
+    #[test]
+    fn a_source_root_has_an_entry_of_its_own() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        catalog.set_directories(&[raw(b"/a/b")])?;
+        let v1 = scan_entries(
+            &catalog,
+            &[directory(b"/a/b", 0o750)],
+            &[(b"/a/b/f", "h1")],
+            &[],
+        )?;
+        assert_eq!(
+            directory_rows(&catalog)?,
+            vec![(b"/a/b".to_vec(), Vec::new(), 0o750, true)]
+        );
+
+        // The source is /a now: /a/b is a name of it, and the entry keyed by
+        // its own path ends although what is below it is carried.
+        catalog.set_directories(&[raw(b"/a")])?;
+        let unread = [UnreadRoot {
+            path: raw(b"/a/b"),
+            subtree: true,
+            reason: "it could not be listed".to_string(),
+        }];
+        let v2 = scan_entries(
+            &catalog,
+            &[directory(b"/a", 0o755), directory(b"/a/b", 0o750)],
+            &[],
+            &unread,
+        )?;
+        assert_eq!(
+            directory_rows(&catalog)?,
+            vec![
+                (b"/a".to_vec(), Vec::new(), 0o755, true),
+                (b"/a".to_vec(), b"b".to_vec(), 0o750, true),
+                (b"/a/b".to_vec(), Vec::new(), 0o750, false),
+            ]
+        );
+        for version in [v1, v2] {
+            assert_eq!(restored(&catalog, version)?, expected(&[(b"/a/b/f", "h1")]));
         }
         Ok(())
     }
