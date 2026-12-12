@@ -717,6 +717,45 @@ encodings, cold cache) and measure size, holding, dedup lookups, a manifest of
 a large changing file, and a publication. Set `cache_size`/`mmap_size` for a
 run; add an in-memory negative filter of hash prefixes if lookups need it.
 
+Measured (2026-12-12, release build, XFS on an SSD; cold means the file's
+pages evicted from the page cache). The synthetic catalog has 9,983,185
+chunks, 10,956,697 encodings (973,512 second encodings), 238,228 packs and
+their keys, 1,058,009 contents and 1,183,010 entries over 10 versions, with
+3 destinations.
+
+| What | Result |
+| --- | --- |
+| Size | 3.0 GiB, about 300 bytes a chunk. The most is in `Encodings` (602 MiB, and 168 MiB for its key), `Chunks` (442 MiB, and 438 MiB for the index of its hash), `ContentChunks` (228 MiB) and `PackEntries` (200 MiB, and 200 MiB for its index). |
+| Dedup lookup of a chunk hash | 15,000–19,000 a second cold, 190,000–275,000 warm; hits and misses cost the same. A larger `cache_size` does not help a cold lookup (12,000–14,000), and mapping the file raises the resident memory to 1.9 GiB for no gain. |
+| Negative filters | Built by one cold scan of the chunk hashes in 12–15 s. A Bloom filter of 10 bits a key (12 MiB, 0.8 % false positives) answers a miss at 15 million a second; a bitset of 2^28 hash prefixes (32 MiB) has 3.6 % false positives. |
+| Holding (which versions a destination holds) | Recomputed for all of them: 22–36 s by a set query, 3–14 s by bitmaps. Incrementally, from the version before: 0.25 s warm, 4 s cold for a held version, 2 ms for one not held. |
+| Manifest of a 10 GiB file, 1 % of its chunks changed | 1.3 s cold (1.1 s of it the 10,240 lookups), 0.13 s warm. |
+| Publication of the whole catalog | Snapshot 4.1 s, seal 15.6 s (1.95 GiB sealed), write and sync 0.9 s at one destination. `VACUUM INTO` takes 52 s. |
+
+What follows for step 3:
+
+- **The schema stays as designed.** Integer ids in the hot tables
+  (`ContentChunks`, `PackEntries`) keep them small; the 32-byte hashes are
+  paid once, in `Chunks` and `Encodings` and their indexes. A `WITHOUT
+  ROWID` table keyed by the hash would save the second copy of the hash in
+  `Chunks` (about 440 MiB here), but every reference to a chunk would then
+  carry 32 bytes (`ContentChunks` alone has 11 million).
+- **A run keeps SQLite's default `cache_size`, and maps nothing.** Neither
+  helps a cold lookup, and the memory a map takes grows with the catalog.
+- **Lookups are only made for what is read.** An unchanged file is not read
+  (step 2), so a run does as many lookups as it reads chunks. Without a
+  filter, a first backup of 1 TiB (10^6 chunks of 1 MiB) spends about a
+  minute in cold lookups, against hours of reading. No filter now. A Bloom
+  filter of 10 bits a key is the form, if one is needed: building it costs
+  a cold scan of every chunk hash (12–15 s here), so it pays only for a run
+  that reads more than about 200,000 new chunks.
+- **Holding is kept incrementally.** A run works out the holding of the
+  version it records from the one before. It never recomputes the holding
+  of every version, which takes tens of seconds on such a catalog.
+- **Publication goes by pages (#46, step 4).** Sealing the whole 3 GiB
+  catalog takes about 20 s per run, and sends 2 GiB to each destination
+  each time.
+
 1. **#52 + one format** (D2, D14): built (sandbox e996dce, 4aa801c).
 2. **#37 entries and the stat cache** (D7, D8 without read-once, D11's
    attribute order): entries, empty content, unread paths carried forward,
