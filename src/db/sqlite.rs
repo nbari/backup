@@ -1848,40 +1848,37 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// Which of the destinations `dest_ids` have the credit of no catalog
-    /// that seals the latest completed version there (one that has it, with
-    /// the keys as they are now): the seal rule of [`Self::version_seals`],
-    /// without what the destination holds. A copy recorded or lost since the
-    /// catalog was published there does not count: what it seals is still
-    /// recoverable from it.
+    /// Which destinations lack catalog credit for the latest completed version.
+    /// Where held, the version requires the same credit as
+    /// [`Self::version_seals`]. Where unheld, credit need only cover the
+    /// version's metadata and the current keys.
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
     pub fn without_latest_catalog(&self, dest_ids: &[i64]) -> Result<Vec<i64>> {
         let conn = self.pool.get()?;
-        let needed: Option<i64> = conn
-            .query_row(
-                "SELECT max(
-                 rekey_gen,
-                 (SELECT max(needs_gen) FROM Versions WHERE completed_at IS NOT NULL)
+        let mut stmt = conn.prepare_cached(
+            "WITH latest AS (
+                 SELECT version_id, needs_gen FROM Versions
+                 WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1
              )
-             FROM Generations
-             WHERE EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL)",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        let Some(needed) = needed else {
-            return Ok(Vec::new());
-        };
-        Ok(configured_destinations(&conn)?
-            .into_iter()
-            .filter(|destination| {
-                dest_ids.contains(&destination.id) && destination.heads.acked_gen < needed
-            })
-            .map(|destination| destination.id)
-            .collect())
+             SELECT d.dest_id FROM latest
+             CROSS JOIN Generations AS g
+             CROSS JOIN Destinations AS d
+             LEFT JOIN HeldVersions AS h
+               ON h.version_id = latest.version_id AND h.dest_id = d.dest_id
+             WHERE d.acked_gen < max(coalesce(h.seal_gen, latest.needs_gen), g.rekey_gen)
+             ORDER BY d.dest_id",
+        )?;
+        let mut behind = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let dest_id = row.get(0)?;
+            if dest_ids.contains(&dest_id) {
+                behind.push(dest_id);
+            }
+        }
+        Ok(behind)
     }
 
     /// Which of the destinations `dest_ids` are owed a catalog: one that has
@@ -5254,6 +5251,15 @@ mod tests {
                 catalog.record_sealed_copy(hash, &sealed_key(&[1], &[2; 32]), *dest_id)?;
             }
         }
+        finish_scan(catalog, version, files)?;
+        Ok(version)
+    }
+
+    pub(super) fn finish_scan(
+        catalog: &SqliteCatalog,
+        version: i64,
+        files: &[(&[u8], &str)],
+    ) -> Result<()> {
         let scanned: Vec<ScannedFile> = files
             .iter()
             .map(|(path, label)| ScannedFile::of(raw(path), id(label)))
@@ -5271,8 +5277,7 @@ mod tests {
                 admitted: None,
             },
             None,
-        )?;
-        Ok(version)
+        )
     }
 
     /// A catalog with two destinations, and their ids.
@@ -5284,7 +5289,15 @@ mod tests {
     pub(super) fn catalog_with(
         targets: &[&str; 2],
     ) -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
-        let (dir, catalog) = catalog()?;
+        catalog_with_layout(targets, Layout::Blobs)
+    }
+
+    pub(super) fn catalog_with_layout(
+        targets: &[&str; 2],
+        layout: Layout,
+    ) -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize_with_layout(&dir.path().join("t.db"), layout)?;
         let targets = targets.map(str::to_string);
         catalog.save_destinations(&targets, &idents_of(&targets))?;
         let ids: Vec<i64> = catalog

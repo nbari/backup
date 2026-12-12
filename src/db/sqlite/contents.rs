@@ -42,6 +42,8 @@ impl Layout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Recorded {
     New,
+    /// The content keeps its recorded manifest. Callers must not count the
+    /// chunks they sealed for the supplied manifest as needed by this content.
     AlreadyOnRecord,
 }
 

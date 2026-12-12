@@ -2486,10 +2486,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_and_repair_settle_pack_writes_alongside_blob_versions() -> Result<()> {
-        use crate::db::sqlite::IntentFound;
+    async fn blob_versions_restore_after_refusing_a_pack_write() -> Result<()> {
         use crate::engine::{pack::PackBuilder, restore};
-        use crate::storage::{local::LocalStore, store_pack};
 
         let fx = setup(1).await?;
         let catalog = fx.catalog()?;
@@ -2497,40 +2495,17 @@ mod tests {
         let [dest] = destinations.as_slice() else {
             return Err(anyhow!("expected one destination"));
         };
-        let disk = fx.dests.first().ok_or_else(|| anyhow!("missing disk"))?;
-        let store = LocalStore::new(crate::engine::testing::namespace_dir(disk)?);
         let scratch = Scratch::new(&fx.cfg);
-        for by_run in [true, false] {
-            let lock = fx.lock()?;
-            for conflicted in [false, true] {
-                let mut builder = PackBuilder::new(&scratch)?;
-                builder.push(b"a chunk left by a stopped write", &fx.naming_key)?;
-                let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
-                let intents = catalog.propose_pack(&proposal, &[dest.id])?;
-                if conflicted {
-                    let [intent] = intents.as_slice() else {
-                        return Err(anyhow!("expected one pack intent"));
-                    };
-                    catalog.resolve_pack_intent(intent, IntentFound::Foreign)?;
-                }
-                store_pack(&store, &pack).await?;
-            }
-            if by_run {
-                drop(lock);
-                assert_eq!(run_again(&fx).await?.stored_blobs, 0);
-            } else {
-                let report = verify(&fx.cfg, "t", Some(lock), Some(fx.keys.clone())).await?;
-                assert_eq!(report.troubles, Vec::<String>::new());
-                assert_eq!(report.unrecoverable, Vec::<String>::new());
-            }
-            assert_eq!(catalog.pack_intents(&[dest.id])?, []);
-        }
-        let raw = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
-        assert_eq!(
-            raw.query_row("SELECT count(*) FROM PackCopies", [], |row| row
-                .get::<_, i64>(0))?,
-            4
-        );
+        let mut builder = PackBuilder::new(&scratch)?;
+        builder.push(b"a chunk from a pack write", &fx.naming_key)?;
+        let (_, proposal) = builder.finish(&catalog.public_key()?)?;
+        assert!(catalog.propose_pack(&proposal, &[dest.id]).is_err());
+        assert_eq!(catalog.pack_intents(&[dest.id])?, []);
+        assert_eq!(run_again(&fx).await?.stored_blobs, 0);
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert_eq!(report.troubles, Vec::<String>::new());
+        assert_eq!(report.unrecoverable, Vec::<String>::new());
+
         let original = fx.src.join("a.txt");
         fs::write(&original, b"changed bytes")?;
         let changed = run_again(&fx).await?;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::db::sqlite::{
     Idents, Rebound, give_up_place,
-    tests::{catalog_with, generations, public_key},
+    tests::{catalog_with_layout, generations, public_key},
 };
 
 struct Proposal {
@@ -47,7 +47,7 @@ impl Proposal {
 }
 
 fn setup() -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
-    let (dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    let (dir, catalog, a, b) = catalog_with_layout(&["/mnt/a", "/mnt/b"], Layout::Packs)?;
     catalog.save_public_key(&public_key())?;
     Ok((dir, catalog, a, b))
 }
@@ -532,9 +532,24 @@ fn an_unenrolled_s3_destination_cannot_hold_a_pack_write() -> Result<()> {
 }
 
 #[test]
-fn pack_cleanup_preserves_the_restore_entries_of_blob_versions() -> Result<()> {
-    use crate::db::sqlite::tests::{id, restored, scan};
+fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
+    use crate::db::sqlite::{
+        ManifestChunk,
+        tests::{id, restored, scan},
+    };
     let (_dir, catalog, a, _) = setup()?;
+    for (label, chunk) in [("same", 1), ("old", 2), ("new", 3)] {
+        catalog.record_content(
+            &id(label),
+            4,
+            [Ok(ManifestChunk {
+                seq: 0,
+                offset: 0,
+                hash: ChunkHash::from_bytes([chunk; 32]),
+                size: 4,
+            })],
+        )?;
+    }
     let first = scan(&catalog, &[(b"/same", "same"), (b"/changed", "old")])?;
     catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
     let second = scan(&catalog, &[(b"/same", "same"), (b"/changed", "new")])?;
@@ -548,5 +563,41 @@ fn pack_cleanup_preserves_the_restore_entries_of_blob_versions() -> Result<()> {
             ]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn pack_writes_and_losses_refuse_blob_catalogs() -> Result<()> {
+    let (_dir, catalog, a, _) = setup()?;
+    let pending = Proposal::new(1, 1);
+    let stored = Proposal::new(2, 2);
+    catalog.propose_pack(&pending.map(), &[a])?;
+    let attempt = intent(&catalog, a)?.attempt;
+    let writable = catalog.propose_pack(&stored.map(), &[a])?;
+    let [copy] = writable.as_slice() else {
+        return Err(anyhow!("expected one write attempt"));
+    };
+    catalog.record_pack_copy(copy.hash, a, copy.attempt)?;
+
+    // Seed records a blob catalog could have acquired before layout checks.
+    catalog.pool.get()?.execute(
+        "UPDATE Config SET value = 'blobs' WHERE name = 'layout'",
+        [],
+    )?;
+    let before = counts(&catalog)?;
+    for result in [
+        catalog
+            .propose_pack(&Proposal::new(3, 3).map(), &[a])
+            .map(|_| ()),
+        catalog.intend_pack_write(pending.hash, a).map(|_| ()),
+        catalog.record_pack_copy(pending.hash, a, attempt),
+        catalog.record_pack_lost(stored.hash, a),
+    ] {
+        let error = result
+            .err()
+            .ok_or_else(|| anyhow!("a blob catalog accepted a pack mutation"))?;
+        assert_eq!(error.to_string(), "Pack writes require a pack catalog");
+    }
+    assert_eq!(counts(&catalog)?, before);
     Ok(())
 }

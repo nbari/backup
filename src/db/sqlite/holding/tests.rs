@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     db::sqlite::{
-        Layout, ManifestChunk, SqliteCatalog,
-        tests::{id, idents_of, restored, scan},
+        Layout, ManifestChunk, SqliteCatalog, names_of,
+        tests::{finish_scan, id, idents_of, restored, scan},
     },
     storage::PackHash,
     utils::chunk::ChunkHash,
@@ -44,6 +44,22 @@ fn pack_hash(pack: u8) -> PackHash {
 }
 
 fn pack(catalog: &SqliteCatalog, pack: u8, chunks: &[u8], copies: &[(i64, i64)]) -> Result<()> {
+    pack_in_states(
+        catalog,
+        pack,
+        chunks,
+        copies
+            .iter()
+            .map(|&(dest, generation)| (dest, generation, "uploaded")),
+    )
+}
+
+fn pack_in_states<'a>(
+    catalog: &SqliteCatalog,
+    pack: u8,
+    chunks: &[u8],
+    copies: impl IntoIterator<Item = (i64, i64, &'a str)>,
+) -> Result<()> {
     let mut conn = catalog.pool.get()?;
     let tx = conn.transaction()?;
     tx.execute(
@@ -67,11 +83,11 @@ fn pack(catalog: &SqliteCatalog, pack: u8, chunks: &[u8], copies: &[(i64, i64)])
             params![pack, 16 + seq * 21, enc_id],
         )?;
     }
-    for &(dest, generation) in copies {
+    for (dest, generation, state) in copies {
         tx.execute(
             "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
-             VALUES (?1, ?2, 'uploaded', ?3)",
-            params![pack, dest, generation],
+             VALUES (?1, ?2, ?3, ?4)",
+            params![pack, dest, state, generation],
         )?;
     }
     tx.commit()?;
@@ -107,6 +123,16 @@ fn sealed(conn: &Connection, version: i64, dest: i64) -> Result<bool> {
 /// Work from the definition in memory: find the oldest copy of each chunk a
 /// version names, then take the newest of those and the version itself.
 fn definition(conn: &Connection, version: i64, dest: i64) -> Result<Option<i64>> {
+    let Some(mut needed) = conn
+        .query_row(
+            "SELECT needs_gen FROM Versions WHERE version_id = ?1 AND completed_at IS NOT NULL",
+            [version],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
     let mut chunks = BTreeMap::<i64, Option<i64>>::new();
     let mut stmt = conn.prepare(
         "SELECT c.chunk_id, p.recorded_gen
@@ -114,6 +140,7 @@ fn definition(conn: &Connection, version: i64, dest: i64) -> Result<Option<i64>>
          LEFT JOIN Encodings enc ON enc.chunk_id = c.chunk_id
          LEFT JOIN PackEntries pe ON pe.enc_id = enc.enc_id
          LEFT JOIN PackCopies p ON p.pack_id = pe.pack_id AND p.dest_id = ?2
+              AND p.state IN ('uploaded', 'verified')
          WHERE e.first_version <= ?1 AND coalesce(e.last_version, ?1) >= ?1",
     )?;
     let mut rows = stmt.query(params![version, dest])?;
@@ -123,11 +150,6 @@ fn definition(conn: &Connection, version: i64, dest: i64) -> Result<Option<i64>>
             *oldest = Some(oldest.map_or(copy, |generation| generation.min(copy)));
         }
     }
-    let mut needed = conn.query_row(
-        "SELECT needs_gen FROM Versions WHERE version_id = ?1",
-        [version],
-        |row| row.get::<_, i64>(0),
-    )?;
     for generation in chunks.into_values() {
         let Some(generation) = generation else {
             return Ok(None);
@@ -137,9 +159,10 @@ fn definition(conn: &Connection, version: i64, dest: i64) -> Result<Option<i64>>
     Ok(Some(needed))
 }
 
-fn assert_loss(catalog: &SqliteCatalog, pack: u8, dest: i64) -> Result<()> {
+fn assert_loss(catalog: &SqliteCatalog, pack: u8, dest: i64) -> Result<bool> {
     let conn = catalog.pool.get()?;
     let before = holdings(&conn)?;
+    let losses = catalog.losses()?;
     catalog.record_pack_lost(pack_hash(pack), dest)?;
     let after = holdings(&conn)?;
     for ((v, d), threshold) in before {
@@ -156,10 +179,15 @@ fn assert_loss(catalog: &SqliteCatalog, pack: u8, dest: i64) -> Result<()> {
             assert_eq!(recorded, Some(threshold));
         }
     }
-    Ok(())
+    Ok(catalog.losses()? > losses)
 }
 
-fn assert_version(catalog: &SqliteCatalog, v: i64, destinations: &[i64]) -> Result<bool> {
+fn assert_version(
+    catalog: &SqliteCatalog,
+    v: i64,
+    destinations: &[i64],
+    lost_since_previous: &[i64],
+) -> Result<bool> {
     let conn = catalog.pool.get()?;
     let held = holdings(&conn)?;
     let needs: i64 = conn.query_row(
@@ -167,11 +195,13 @@ fn assert_version(catalog: &SqliteCatalog, v: i64, destinations: &[i64]) -> Resu
         [v],
         |row| row.get(0),
     )?;
+    let names = names_of(&conn, v)?;
+    let rekey: i64 = conn.query_row("SELECT rekey_gen FROM Generations", [], |row| row.get(0))?;
     let mut complete = false;
     for &d in destinations {
         let exact = definition(&conn, v, d)?;
         assert_eq!(
-            version_chunks_gen(&conn, v, d)?.map(|copies| copies.max(needs)),
+            version_chunks_gen(&conn, names, d)?.map(|copies| copies.max(needs)),
             exact
         );
         let actual = held.get(&(v, d)).copied();
@@ -179,7 +209,7 @@ fn assert_version(catalog: &SqliteCatalog, v: i64, destinations: &[i64]) -> Resu
         if let Some(exact) = exact {
             complete = true;
             assert!(actual.is_some_and(|generation| generation >= exact));
-            if !held.contains_key(&(v - 1, d)) {
+            if !lost_since_previous.contains(&d) || !held.contains_key(&(v - 1, d)) {
                 assert_eq!(actual, Some(exact), "{v}/{d}");
             }
         }
@@ -188,8 +218,11 @@ fn assert_version(catalog: &SqliteCatalog, v: i64, destinations: &[i64]) -> Resu
             [d],
             |row| row.get::<_, i64>(0),
         )?;
-        assert_eq!(sealed(&conn, v, d)?, actual.is_some_and(|g| credit >= g));
-        assert!(!sealed(&conn, v, d)? || exact.is_some_and(|g| credit >= g));
+        assert_eq!(
+            sealed(&conn, v, d)?,
+            actual.is_some_and(|g| credit >= g.max(rekey))
+        );
+        assert!(!sealed(&conn, v, d)? || exact.is_some_and(|g| credit >= g.max(rekey)));
     }
     Ok(complete)
 }
@@ -211,20 +244,35 @@ fn incremental_holding_agrees_with_the_set_query_and_definition() -> Result<()> 
             manifest(&catalog, label, chunks)?;
         }
         let conn = catalog.pool.get()?;
+        let mut generation = 0;
         for next in 1..=8_u8 {
-            let generation = i64::from(next);
-            conn.execute("UPDATE Generations SET catalog_gen = ?1", [generation])?;
-            let copies: Vec<_> = dests
-                .iter()
-                .filter_map(|&d| rng.random_bool(0.7).then_some((d, generation + 1)))
-                .collect();
+            let v = catalog.create_version()?;
+            if rng.random_bool(0.6) {
+                generation += 1;
+                conn.execute("UPDATE Generations SET catalog_gen = ?1", [generation])?;
+            }
+            if rng.random_bool(0.3) {
+                conn.execute("UPDATE Generations SET rekey_gen = ?1", [generation + 1])?;
+            }
             let a = rng.random_range(1..=4);
             let b = rng.random_range(1..=4);
-            pack(&catalog, next, &[a, b], &copies)?;
+            let copies = dests.iter().filter_map(|&dest| {
+                if !rng.random_bool(0.7) {
+                    return None;
+                }
+                let state = match rng.random_range(0..5) {
+                    0 => "retiring",
+                    1 => "verified",
+                    _ => "uploaded",
+                };
+                Some((dest, generation + 1, state))
+            });
+            pack_in_states(&catalog, next, &[a, b], copies)?;
+            let mut lost = Vec::new();
             for &d in &dests {
                 ack(&conn, d, rng.random_range(1..=generation + 1))?;
-                if rng.random_bool(0.4) {
-                    assert_loss(&catalog, rng.random_range(1..=next), d)?;
+                if rng.random_bool(0.4) && assert_loss(&catalog, rng.random_range(1..=next), d)? {
+                    lost.push(d);
                 }
             }
             let files: Vec<_> = FILES
@@ -232,8 +280,8 @@ fn incremental_holding_agrees_with_the_set_query_and_definition() -> Result<()> 
                 .copied()
                 .filter(|_| rng.random_bool(0.4))
                 .collect();
-            let v = scan(&catalog, &files)?;
-            if assert_version(&catalog, v, &dests)? {
+            finish_scan(&catalog, v, &files)?;
+            if assert_version(&catalog, v, &dests, &lost)? {
                 held += 1;
             } else {
                 missing += 1;
@@ -265,14 +313,14 @@ fn empty_version_and_chunks_without_encodings() -> Result<()> {
     let missing = scan(&catalog, &[(b"/ab", "ab")])?;
     let still_missing = scan(&catalog, &[(b"/ab", "ab")])?;
     for v in [missing, still_missing] {
-        assert!(!assert_version(&catalog, v, &[1, 2, 3])?);
+        assert!(!assert_version(&catalog, v, &[1, 2, 3], &[])?);
     }
     assert_eq!(holdings(&conn)?.len(), 3);
 
-    pack(&catalog, 2, &[2], &[(1, 3)])?;
+    pack_in_states(&catalog, 2, &[2], [(1, 3, "verified"), (2, 3, "retiring")])?;
     let completed = scan(&catalog, &[(b"/ab", "ab")])?;
     assert_eq!(holdings(&conn)?.get(&(completed, 1)), Some(&3));
-    assert!(assert_version(&catalog, completed, &[1, 2, 3])?);
+    assert!(assert_version(&catalog, completed, &[1, 2, 3], &[])?);
     assert_eq!(holdings(&conn)?.len(), 4);
     Ok(())
 }
@@ -323,6 +371,9 @@ fn pack_loss_atomically_revokes_or_delays_seals() -> Result<()> {
     let empty = scan(&catalog, &[])?;
     assert_eq!(holdings(&conn)?.get(&(empty, 1)), Some(&3));
     assert_eq!(holdings(&conn)?.get(&(empty, 3)), Some(&1));
+    assert_eq!(version_chunks_gen(&conn, NamesOf::Latest, 1)?, Some(0));
+    assert_eq!(version_chunks_gen(&conn, NamesOf::At(late), 1)?, Some(3));
+    assert_eq!(version_chunks_gen(&conn, NamesOf::At(early), 1)?, None);
     ack(&conn, 1, 3)?;
     assert!(sealed(&conn, late, 1)?);
     assert!(!sealed(&conn, early, 1)?);
@@ -337,5 +388,51 @@ fn pack_loss_atomically_revokes_or_delays_seals() -> Result<()> {
         conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM Packs)", [], |row| row
             .get::<_, bool>(0))?
     );
+    Ok(())
+}
+
+#[test]
+fn latest_catalog_requires_credit_for_the_surviving_copy_and_current_keys() -> Result<()> {
+    let (_dir, catalog) = setup()?;
+    let conn = catalog.pool.get()?;
+    manifest(&catalog, "a", &[1])?;
+    pack(&catalog, 1, &[1], &[(1, 1)])?;
+    let older = scan(&catalog, &[(b"/file", "a")])?;
+    let latest = scan(&catalog, &[(b"/file", "a")])?;
+    ack(&conn, 1, 1)?;
+    ack(&conn, 2, 1)?;
+    assert!(sealed(&conn, latest, 1)?);
+    assert_eq!(catalog.without_latest_catalog(&[1, 2, 3])?, [3]);
+
+    conn.execute("UPDATE Generations SET catalog_gen = 1", [])?;
+    pack(&catalog, 2, &[1], &[(1, 2)])?;
+    catalog.record_pack_lost(pack_hash(1), 1)?;
+    for version in [older, latest] {
+        assert_eq!(holdings(&conn)?.get(&(version, 1)), Some(&2));
+        assert_eq!(definition(&conn, version, 1)?, Some(2));
+        assert!(!sealed(&conn, version, 1)?);
+    }
+    assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [1]);
+
+    conn.execute("UPDATE Generations SET catalog_gen = 2", [])?;
+    ack(&conn, 1, 2)?;
+    assert!(sealed(&conn, older, 1)?);
+    assert!(sealed(&conn, latest, 1)?);
+    assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [] as [i64; 0]);
+
+    conn.execute("UPDATE Generations SET rekey_gen = 3", [])?;
+    assert!(!sealed(&conn, older, 1)?);
+    assert!(!sealed(&conn, latest, 1)?);
+    assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [1, 2]);
+
+    conn.execute("UPDATE Generations SET catalog_gen = 3", [])?;
+    let unfinished = catalog.create_version()?;
+    assert_eq!(definition(&conn, unfinished, 1)?, None);
+    ack(&conn, 1, 3)?;
+    ack(&conn, 2, 3)?;
+    assert!(sealed(&conn, older, 1)?);
+    assert!(sealed(&conn, latest, 1)?);
+    assert!(!sealed(&conn, latest, 2)?);
+    assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [] as [i64; 0]);
     Ok(())
 }

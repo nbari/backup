@@ -1,8 +1,8 @@
 //! Pack maps and the writes that keep them on record.
 
 use super::{
-    IntentFound, Refused, SqliteCatalog, contents::record_chunk, digest_of,
-    holding::lose_pack_holding, holds_records, note_copies_changed,
+    IntentFound, Layout, Refused, SqliteCatalog, contents::record_chunk, digest_of,
+    holding::lose_pack_holding, holds_records, layout_in, note_copies_changed,
 };
 use crate::{
     storage::PackHash,
@@ -127,14 +127,15 @@ impl SqliteCatalog {
     /// Record a pack map, its keys and its initial write attempts together.
     ///
     /// # Errors
-    /// Returns an error for an invalid map, an unavailable key or recipient,
-    /// an unwritable destination, or a catalog write failure. The whole
-    /// proposal is rolled back on error.
+    /// Returns an error for a blob catalog, an invalid map, an unavailable
+    /// key or recipient, an unwritable destination, or a catalog write
+    /// failure. The whole proposal is rolled back on error.
     pub fn propose_pack(&self, proposal: &PackProposal, dests: &[i64]) -> Result<Vec<PackIntent>> {
         ensure!(!dests.is_empty(), "A pack proposal needs a destination");
         let wraps = validate_map(proposal)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_pack_layout(&tx)?;
         let recipient = tx
             .query_one("SELECT recipient_id FROM Recipients", [], |row| row.get(0))
             .context("A pack proposal requires exactly one recipient")?;
@@ -186,11 +187,13 @@ impl SqliteCatalog {
     /// Record a write of an existing pack, or return its pending attempt.
     ///
     /// # Errors
-    /// Returns an error if the pack is unknown, a copy or a conflict is on
-    /// record there, the destination cannot hold records, or the write fails.
+    /// Returns an error for a blob catalog, an unknown pack, a copy or
+    /// conflict already on record there, an unwritable destination, or a
+    /// catalog write failure.
     pub fn intend_pack_write(&self, hash: PackHash, dest_id: i64) -> Result<i64> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_pack_layout(&tx)?;
         holds_records(&tx, dest_id)?;
         let (pack_id, _) = pack_at(&tx, hash)?;
         let counted: bool = tx.query_row(
@@ -221,11 +224,12 @@ impl SqliteCatalog {
     /// Count a durable copy and consume the write attempt that put it there.
     ///
     /// # Errors
-    /// Returns an error if the attempt is absent, stale, or in conflict, or
-    /// if the copy and its publication debt cannot be recorded.
+    /// Returns an error for a blob catalog, an absent, stale or conflicted
+    /// attempt, or a failure to record the copy and its publication debt.
     pub fn record_pack_copy(&self, hash: PackHash, dest_id: i64, attempt: i64) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_pack_layout(&tx)?;
         holds_records(&tx, dest_id)?;
         let (pack_id, _) = pack_at(&tx, hash)?;
         ensure!(
@@ -248,10 +252,12 @@ impl SqliteCatalog {
     /// A copy already off record has no effect.
     ///
     /// # Errors
-    /// Returns an error if the loss and its publication debt cannot be recorded.
+    /// Returns an error for a blob catalog or if the loss and its publication
+    /// debt cannot be recorded.
     pub fn record_pack_lost(&self, hash: PackHash, dest_id: i64) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_pack_layout(&tx)?;
         let pack_id = tx
             .prepare_cached("SELECT pack_id FROM Packs WHERE hash = ?1")?
             .query_row([hash.as_bytes().as_slice()], |row| row.get::<_, i64>(0))
@@ -359,6 +365,14 @@ impl SqliteCatalog {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn require_pack_layout(conn: &Connection) -> Result<()> {
+    ensure!(
+        layout_in(conn)? == Layout::Packs,
+        "Pack writes require a pack catalog"
+    );
+    Ok(())
 }
 
 fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, &PackKeyWrap>> {

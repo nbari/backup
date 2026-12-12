@@ -1,15 +1,44 @@
 //! Holding and catalog credit for versions stored in packs.
 
-use super::GENERATION_MAX;
+use super::NamesOf;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 #[cfg(test)]
 mod tests;
 
-// Above any possible copy generation. This lets MAX distinguish a missing
-// chunk from a version with no chunks, for which the aggregate returns NULL.
-const MISSING: i64 = GENERATION_MAX + 2;
+// Only uploaded and verified copies count. When prune moves a copy to
+// retiring, it must call lose_pack_holding in the same transaction.
+macro_rules! chunk_generation_query {
+    ($chunks:literal, $generation_chunks:literal) => {
+        concat!(
+            "WITH needed AS NOT MATERIALIZED (",
+            $chunks,
+            ")
+             SELECT CASE WHEN NOT EXISTS (
+                 SELECT 1 FROM needed
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM Encodings AS enc
+                     CROSS JOIN PackEntries AS pe USING (enc_id)
+                     CROSS JOIN PackCopies AS pc USING (pack_id)
+                     WHERE enc.chunk_id = needed.chunk_id AND pc.dest_id = ?2
+                       AND pc.state IN ('uploaded', 'verified')
+                 )
+             ) THEN coalesce((
+                 SELECT max((
+                     SELECT min(pc.recorded_gen) FROM Encodings AS enc
+                     CROSS JOIN PackEntries AS pe USING (enc_id)
+                     CROSS JOIN PackCopies AS pc USING (pack_id)
+                     WHERE enc.chunk_id = chunks.chunk_id AND pc.dest_id = ?2
+                       AND pc.state IN ('uploaded', 'verified')
+                 ))
+                 FROM ",
+            $generation_chunks,
+            " AS chunks
+             ), 0) END",
+        )
+    };
+}
 
 pub(super) fn hold_version_by_chunks(
     tx: &Transaction<'_>,
@@ -35,7 +64,7 @@ pub(super) fn hold_version_by_chunks(
             Some(before) => {
                 added_chunks_gen(tx, version, dest_id)?.map(|generation| before.max(generation))
             }
-            None => version_chunks_gen(tx, version, dest_id)?,
+            None => version_chunks_gen(tx, NamesOf::Latest, dest_id)?,
         };
         if let Some(needed) = needed {
             hold.execute(params![version, dest_id, needed])?;
@@ -59,62 +88,42 @@ pub(super) fn hold_version_by_chunks(
 /// Look at the new entries first for a missing copy, then for catalog credit.
 fn added_chunks_gen(conn: &Connection, version: i64, dest_id: i64) -> Result<Option<i64>> {
     Ok(conn
-        .prepare_cached(
-            "WITH added AS NOT MATERIALIZED (
-             SELECT c.chunk_id
+        .prepare_cached(chunk_generation_query!(
+            "SELECT c.chunk_id
              FROM Entries AS e INDEXED BY idx_files_version
              CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
-             WHERE e.first_version = ?1 AND e.file_id IS NOT NULL
-         )
-         SELECT CASE WHEN NOT EXISTS (
-             SELECT 1 FROM added
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM Encodings AS enc
-                 CROSS JOIN PackEntries AS pe USING (enc_id)
-                 CROSS JOIN PackCopies AS pc USING (pack_id)
-                 WHERE enc.chunk_id = added.chunk_id AND pc.dest_id = ?2
-                   AND pc.state IN ('uploaded', 'verified')
-             )
-         ) THEN coalesce((
-             SELECT max((
-                 SELECT min(pc.recorded_gen) FROM Encodings AS enc
-                 CROSS JOIN PackEntries AS pe USING (enc_id)
-                 CROSS JOIN PackCopies AS pc USING (pack_id)
-                 WHERE enc.chunk_id = added.chunk_id AND pc.dest_id = ?2
-                   AND pc.state IN ('uploaded', 'verified')
-             ))
-             FROM added
-         ), 0) END",
-        )?
+             WHERE e.first_version = ?1 AND e.file_id IS NOT NULL",
+            "needed"
+        ))?
         .query_row(params![version, dest_id], |row| row.get(0))?)
 }
 
-/// Find the exact copy generation for just this version at a destination that
-/// did not hold the version before it.
-fn version_chunks_gen(conn: &Connection, version: i64, dest_id: i64) -> Result<Option<i64>> {
-    let generation: i64 = conn
-        .prepare_cached(
-            "WITH needed AS (
-                 SELECT DISTINCT c.chunk_id FROM Entries AS e
-                 CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
-                 WHERE e.first_version <= ?1
-                   AND (e.last_version IS NULL OR e.last_version >= ?1)
-             )
-             SELECT coalesce(max(coalesce((
-                 SELECT min(pc.recorded_gen) FROM Encodings AS enc
-                 CROSS JOIN PackEntries AS pe USING (enc_id)
-                 CROSS JOIN PackCopies AS pc USING (pack_id)
-                 WHERE enc.chunk_id = needed.chunk_id AND pc.dest_id = ?2
-                   AND pc.state IN ('uploaded', 'verified')
-             ), ?3)), 0)
-             FROM needed",
-        )?
-        .query_row(params![version, dest_id, MISSING], |row| row.get(0))?;
-    Ok((generation < MISSING).then_some(generation))
+/// Find the exact copy generation when the preceding version does not cover
+/// these entries. Check for a missing copy before collecting distinct chunks.
+fn version_chunks_gen(conn: &Connection, names: NamesOf, dest_id: i64) -> Result<Option<i64>> {
+    let sql = match names {
+        NamesOf::Latest => chunk_generation_query!(
+            "SELECT c.chunk_id
+             FROM Entries AS e INDEXED BY idx_entries_one_active
+             CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
+             WHERE e.last_version IS NULL",
+            "(SELECT DISTINCT chunk_id FROM needed)"
+        ),
+        NamesOf::At(_) => chunk_generation_query!(
+            "SELECT c.chunk_id FROM Entries AS e
+             CROSS JOIN ContentChunks AS c ON c.content_id = e.file_id
+             WHERE e.first_version <= ?1
+               AND (e.last_version IS NULL OR e.last_version >= ?1)",
+            "(SELECT DISTINCT chunk_id FROM needed)"
+        ),
+    };
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_row(params![names.version(), dest_id], |row| row.get(0))?)
 }
 
-/// Revoke holdings and raise seal thresholds after deleting a copy, while
-/// the pack's map is still available in the same transaction.
+/// Revoke holdings and raise seal thresholds after a copy stops counting,
+/// while the pack's map is still available in the same transaction.
 pub(super) fn lose_pack_holding(tx: &Transaction<'_>, pack_id: i64, dest_id: i64) -> Result<()> {
     let held: bool = tx
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM HeldVersions WHERE dest_id = ?1)")?

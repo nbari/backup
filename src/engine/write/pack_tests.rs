@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    db::sqlite::Layout,
     engine::pack::PackBuilder,
     storage::{local::LocalStore, s3},
     utils::chunk::PackKey,
@@ -21,7 +22,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
+        let catalog =
+            SqliteCatalog::initialize_with_layout(&dir.path().join("t.db"), Layout::Packs)?;
         let secret = StaticSecret::from([17; 32]);
         catalog.save_public_key(&PublicKey::from(&secret))?;
         let target = "/destination".to_owned();
