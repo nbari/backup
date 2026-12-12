@@ -4153,12 +4153,18 @@ mod tests {
         }
 
         async fn read(&self, unchecked: Unchecked) -> Result<(usize, usize)> {
+            self.read_as(unchecked, false).await
+        }
+
+        /// A run that leaves `unchecked` out, reading every file when
+        /// `rehash`.
+        async fn read_as(&self, unchecked: Unchecked, rehash: bool) -> Result<(usize, usize)> {
             let result = run(RunBackupRequest {
                 name: "t".to_string(),
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
                 dry_run: false,
-                rehash: false,
+                rehash,
                 unchecked,
                 accept_unmounted: Vec::new(),
                 temp_dir: None,
@@ -4206,6 +4212,33 @@ mod tests {
         fn id(&self, content: &[u8]) -> ContentId {
             blake3_keyed_bytes(content, &self.naming_key)
         }
+    }
+
+    /// A file rewritten with its size and its modification time kept, which
+    /// a run that leaves the change time out takes as unchanged (where the
+    /// volume tells an identity; elsewhere such a run reads it), is read by
+    /// `--rehash`, and the version has its new content.
+    #[tokio::test]
+    async fn a_change_that_keeps_size_and_mtime_is_caught_by_rehash() -> Result<()> {
+        let fx = CacheBackup::new(&[("a.txt", b"first")])?;
+        CacheBackup::settle();
+        assert_eq!(fx.read(Unchecked::NONE).await?, (1, 1));
+
+        let a = fx.src.join("a.txt");
+        let mtime = fs::metadata(&a)?.modified()?;
+        fs::write(&a, b"FIRST")?;
+        fs::File::options()
+            .write(true)
+            .open(&a)?
+            .set_modified(mtime)?;
+        CacheBackup::settle();
+        if fx.read(Unchecked::CTIME).await? == (1, 0) {
+            assert_eq!(fx.content("a.txt")?, Some(fx.id(b"first")));
+        }
+
+        assert_eq!(fx.read_as(Unchecked::CTIME, true).await?, (1, 1));
+        assert_eq!(fx.content("a.txt")?, Some(fx.id(b"FIRST")));
+        Ok(())
     }
 
     /// A run that leaves the change time or the inode out takes a file as

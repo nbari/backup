@@ -3,15 +3,15 @@
 Revision 5, 2026-12-10. Answers part 2 of review 162
 as revision 4 answered review 161 (the earlier revisions are not kept here).
 
-Status (2026-12-11, branch sandbox): step 1 of Phase B (#52, one format),
+Status (2026-12-12, branch sandbox): step 1 of Phase B (#52, one format),
 step 2a and step 2b are built (4aa801c, 44ac53f; b5aae97, c95de0c,
-14990e8). Of step 2c, built: unread roots and what they carry, mount points
-and `--accept-unmounted` (54004b6 to 85ef216), hardlink groups and their
-restore (f956cb3, 6a99193, 9fd0829), and a file of several names read once
-in a run (76408eb). Left in step 2c: a directory at a time, `--ignore-inode`
-and `--ignore-ctime` with the volume identity, FAT detection, and the entry
-of `/`; then #37's acceptance checks. Then steps 3, 4, 5 (section 6), and
-#25 last.
+14990e8). Step 2c is built, which closes #37: unread roots and what they
+carry, mount points and `--accept-unmounted` (54004b6 to 85ef216), hardlink
+groups and their restore (f956cb3, 6a99193, 9fd0829), a file of several
+names read once in a run (76408eb, c598131), the entry of a source and of
+`/` (d6d7086), `--ignore-inode` and `--ignore-ctime` with FAT detection and
+the volume identity (0dff9da, 80bbf26), and a version recorded a directory
+at a time (dff6351). Next: steps 3, 4, 5 (section 6), and #25 last.
 
 The design covers #37 (entries, attributes, stat cache), #42 (FastCDC
 chunks and manifests), #43 (packs), #46 (incremental catalog publication),
