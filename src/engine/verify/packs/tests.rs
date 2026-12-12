@@ -1,3 +1,5 @@
+mod repair;
+
 use super::super::{Began, published_last, usable_stores, verify_to};
 use super::*;
 use crate::{
@@ -42,6 +44,10 @@ impl Backup {
     }
 
     fn with_layout(layout: Layout) -> Result<Self> {
+        Self::with_remote(layout, None)
+    }
+
+    fn with_remote(layout: Layout, remote: Option<&str>) -> Result<Self> {
         let root = TempRoot::new()?;
         let source = root.path().join("src");
         fs::create_dir(&source)?;
@@ -55,7 +61,11 @@ impl Backup {
                 config_dir: root.path().to_path_buf(),
                 directories: vec![source.clone()],
                 files: Vec::new(),
-                destinations: dests.iter().map(|path| escaped_path(path)).collect(),
+                destinations: dests
+                    .iter()
+                    .map(|path| escaped_path(path))
+                    .chain(remote.map(str::to_owned))
+                    .collect(),
             },
             layout,
         )?;

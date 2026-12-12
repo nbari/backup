@@ -1143,19 +1143,18 @@ impl SqliteCatalog {
         Ok(conn.query_row("SELECT losses FROM Generations", [], |row| row.get(0))?)
     }
 
-    /// Record completed blob versions newly held at these destinations.
+    /// Record completed versions newly held at these destinations.
     ///
     /// # Errors
-    /// Returns an error for a pack catalog or if the records cannot be written.
+    /// Returns an error if the records cannot be written.
     pub fn hold_complete_versions(&self, destinations: &[i64]) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        ensure!(
-            layout_in(&tx)? == Layout::Blobs,
-            "Blob holding requires a blob catalog"
-        );
-        hold_versions(&tx, Some(destinations))?;
+        match layout_in(&tx)? {
+            Layout::Blobs => hold_versions(&tx, Some(destinations))?,
+            Layout::Packs => holding::hold_checked(&tx, destinations)?,
+        }
 
         tx.commit()?;
 

@@ -1,6 +1,7 @@
 mod packs;
 #[cfg(test)]
 pub(super) use packs::testing as pack_testing;
+pub(super) use packs::{RepairTarget, repair as repair_packs};
 
 use crate::{
     db::sqlite::{

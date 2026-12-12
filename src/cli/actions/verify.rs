@@ -90,7 +90,7 @@ fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Optio
 fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Option<String> {
     if let Some(packs) = &report.pack_copies {
         let mut lacks = Vec::new();
-        if packs.missing > 0 {
+        if !repair && packs.missing > 0 {
             lacks.push(format!(
                 "{} recorded pack copy(ies) are gone or damaged.{}",
                 packs.missing,
@@ -257,23 +257,52 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
     }
 }
 
-fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
-    if let Some(packs) = &report.pack_copies {
+fn print_packs(
+    name: &str,
+    repair: bool,
+    deep: bool,
+    report: &VerifyReport,
+    packs: &crate::engine::verify::PackCopiesChecked,
+) {
+    println!(
+        "Checked {} recorded pack copy(ies) across {} destination(s) for \"{name}\".",
+        packs.checked, report.destinations
+    );
+    if packs.missing > 0 {
         println!(
-            "Checked {} recorded pack copy(ies) across {} destination(s) for \"{name}\".",
-            packs.checked, report.destinations
+            "Gone or damaged pack copies: {}.{}",
+            packs.missing,
+            damaged_note(report)
         );
-        if packs.missing > 0 {
+    }
+    if repair {
+        if report.repaired_by_copy > 0 {
             println!(
-                "Gone or damaged pack copies: {}.{}",
-                packs.missing,
-                damaged_note(report)
+                "Counted {} pack copy(ies) from existing packs, including {} pack(s) found without a record.",
+                report.repaired_by_copy, report.from_unrecorded
             );
         }
-        if report.missing > 0 {
-            println!("Missing owed chunk copies: {}.", report.missing);
+        if report.repaired_by_reseal > 0 {
+            println!(
+                "Counted {} pack copy(ies) resealed from source files.",
+                report.repaired_by_reseal
+            );
         }
-        print_lost_catalogs(name, repair, deep, report);
+    } else if packs.missing > 0 || report.missing > 0 {
+        println!(
+            "Run `{}` to repair the destination(s).",
+            repair_command(name, deep)
+        );
+    }
+    if report.missing > 0 {
+        println!("Missing owed chunk copies: {}.", report.missing);
+    }
+    print_lost_catalogs(name, repair, deep, report);
+}
+
+fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
+    if let Some(packs) = &report.pack_copies {
+        print_packs(name, repair, deep, report, packs);
         return;
     }
 
@@ -432,6 +461,29 @@ mod tests {
             republished: Vec::new(),
             troubles: Sample::default(),
         }
+    }
+
+    #[test]
+    fn pack_repair_fails_for_chunks_still_owed() {
+        let repaired = VerifyReport {
+            pack_copies: Some(crate::engine::verify::PackCopiesChecked {
+                checked: 2,
+                missing: 1,
+            }),
+            damaged: 1,
+            repaired_by_copy: 1,
+            ..report()
+        };
+        assert!(failure("t", false, true, &repaired).is_some());
+        assert_eq!(failure("t", true, true, &repaired), None);
+        let incomplete = VerifyReport {
+            missing: 1,
+            ..repaired
+        };
+        assert_eq!(
+            failure("t", true, true, &incomplete).as_deref(),
+            Some("1 owed chunk copy(ies) are missing.")
+        );
     }
 
     /// A check fails when it found something missing, since it has left it so;

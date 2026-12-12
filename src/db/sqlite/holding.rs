@@ -42,6 +42,23 @@ impl SqliteCatalog {
     }
 }
 
+/// Walk completed versions in order so newly held versions can prove
+/// coverage of the entries kept by their successors.
+pub(super) fn hold_checked(tx: &Transaction<'_>, at: &[i64]) -> Result<()> {
+    if at.is_empty() {
+        return Ok(());
+    }
+    let mut versions = tx.prepare_cached(
+        "SELECT version_id FROM Versions WHERE completed_at IS NOT NULL ORDER BY version_id",
+    )?;
+    let mut rows = versions.query([])?;
+    while let Some(row) = rows.next()? {
+        let version = row.get(0)?;
+        hold_chunks_at(tx, version, NamesOf::At(version), Some(at))?;
+    }
+    Ok(())
+}
+
 // Only uploaded and verified copies count. When prune moves a copy to
 // retiring, it must call lose_pack_holding in the same transaction.
 macro_rules! chunk_generation_query {
@@ -80,6 +97,15 @@ pub(super) fn hold_version_by_chunks(
     version: i64,
     at: Option<&[i64]>,
 ) -> Result<()> {
+    hold_chunks_at(tx, version, NamesOf::Latest, at)
+}
+
+fn hold_chunks_at(
+    tx: &Transaction<'_>,
+    version: i64,
+    names: NamesOf,
+    at: Option<&[i64]>,
+) -> Result<()> {
     let mut destinations = tx.prepare_cached("SELECT dest_id FROM Destinations")?;
     let mut previous = tx.prepare_cached(
         "SELECT seal_gen FROM HeldVersions WHERE version_id = ?1 - 1 AND dest_id = ?2",
@@ -99,7 +125,7 @@ pub(super) fn hold_version_by_chunks(
             Some(before) => {
                 added_chunks_gen(tx, version, dest_id)?.map(|generation| before.max(generation))
             }
-            None => version_chunks_gen(tx, NamesOf::Latest, dest_id)?,
+            None => version_chunks_gen(tx, names, dest_id)?,
         };
         if let Some(needed) = needed {
             hold.execute(params![version, dest_id, needed])?;

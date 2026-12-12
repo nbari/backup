@@ -5,6 +5,10 @@
 //! with no counted copy at each readable destination. The catalog's manifest,
 //! pack map, and key wrap checks run before checking pack destinations.
 //! Both layouts check that the catalog's entry histories do not overlap.
+//! Pack repair records whole-pack losses and checks the bytes of every pack
+//! it passes on. A recorded pack found without a copy record can be taken
+//! in place. Chunks still owed can be sealed from sources of the latest
+//! version under new keys, alongside any encodings still on record.
 //!
 //! `run` goes by what the catalog records when it decides what to upload, so if a
 //! destination loses blobs neither notices. `verify` looks at the destinations:
@@ -105,7 +109,7 @@ use crate::{
         tag::CatalogKey,
     },
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::{
     collections::HashSet,
@@ -339,7 +343,7 @@ pub async fn verify_to(
     let config_dir = std::path::absolute(config_dir)?;
     let (catalog, lock) = open_catalog(&config_dir, name, repair)?;
     let repair = lock.is_some();
-    let layout = checked_layout(catalog.clone(), repair).await?;
+    let layout = checked_layout(catalog.clone()).await?;
 
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
@@ -456,13 +460,8 @@ pub async fn verify_to(
     Ok(report)
 }
 
-async fn checked_layout(catalog: SqliteCatalog, repair: bool) -> Result<Layout> {
-    let layout = tokio::task::spawn_blocking(move || catalog.check()).await??;
-    ensure!(
-        !repair || layout == Layout::Blobs,
-        "Pack repair is unavailable"
-    );
-    Ok(layout)
+async fn checked_layout(catalog: SqliteCatalog) -> Result<Layout> {
+    tokio::task::spawn_blocking(move || catalog.check()).await?
 }
 
 /// How many contents a check takes from the catalog at a time. The tests
@@ -484,7 +483,11 @@ async fn check_contents(
     match layout {
         Layout::Blobs => check_blobs(catalog, depth, stores, repair, report, unresolved).await,
         Layout::Packs => {
-            packs::check(catalog, depth, stores, report).await?;
+            if let Some(repair) = repair {
+                packs::repair(repair, depth, stores, report, unresolved).await?;
+            } else {
+                packs::check(catalog, depth, stores, report).await?;
+            }
             Ok(None)
         }
     }

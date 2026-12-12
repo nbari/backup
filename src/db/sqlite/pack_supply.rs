@@ -231,6 +231,108 @@ impl SqliteCatalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// A changed source can still supply a chunk owed to a version. Ignore
+    /// bytes that are absent from every recorded version.
+    pub(crate) fn repair_chunk_needed(&self, hash: ChunkHash, at: &[i64]) -> Result<bool> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .prepare_cached(concat!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM Chunks AS h WHERE h.hash = ?1
+                      AND EXISTS (
+                          SELECT 1 FROM ContentChunks AS c
+                          CROSS JOIN Entries AS e ON e.file_id = c.content_id
+                          WHERE c.chunk_id = h.chunk_id
+                      )
+                      AND EXISTS (SELECT 1 FROM json_each(?2) AS d WHERE ",
+                missing!("h.chunk_id", "d.value"),
+                "))"
+            ))?
+            .query_row(
+                params![hash.as_bytes().as_slice(), destination_ids(at)],
+                |row| row.get(0),
+            )?)
+    }
+
+    /// Restrict a newly sealed repair pack to destinations still missing
+    /// something it supplies. Limit the number of SQL parameters per batch.
+    pub(crate) fn repair_pack_destinations(
+        &self,
+        entries: &[super::PackEntry],
+        mut at: Vec<i64>,
+    ) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut lacking = Vec::new();
+        for entries in entries.chunks(128) {
+            if at.is_empty() {
+                break;
+            }
+            let values = iter::repeat_n("(?)", entries.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "WITH wanted(hash) AS (VALUES {values})
+                 SELECT d.value FROM json_each(?) AS d WHERE EXISTS (
+                     SELECT 1 FROM wanted CROSS JOIN Chunks AS h USING (hash) WHERE {}
+                 )",
+                missing!("h.chunk_id", "d.value")
+            );
+            let destinations = destination_ids(&at);
+            let mut query = conn.prepare_cached(&sql)?;
+            let hashes = entries
+                .iter()
+                .map(|entry| entry.chunk.as_bytes().as_slice())
+                .collect::<Vec<_>>();
+            let rows = query.query_map(
+                params_from_iter(
+                    hashes
+                        .iter()
+                        .map(|hash| hash as &dyn rusqlite::ToSql)
+                        .chain([&destinations as &dyn rusqlite::ToSql]),
+                ),
+                |row| row.get::<_, i64>(0),
+            )?;
+            let needed = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            at.retain(|id| !needed.contains(id));
+            lacking.extend(needed);
+        }
+        Ok(lacking)
+    }
+
+    /// Visit each recorded pack in order, including packs retained only by
+    /// an intent or an unreachable holder.
+    pub(crate) fn repair_packs_page(&self, after: i64, at: &[i64]) -> Result<Vec<PackSource>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(concat!(
+            "SELECT p.pack_id, p.hash, p.len FROM Packs AS p
+             WHERE p.pack_id > ?1 AND EXISTS (
+                 SELECT 1 FROM json_each(?2) AS d
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id AND dest_id = d.value
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM PackIntents
+                     WHERE pack_id = p.pack_id AND dest_id = d.value AND state = 'conflict'
+                 ) AND EXISTS (
+                     SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
+                     WHERE pe.pack_id = p.pack_id AND EXISTS (
+                         SELECT 1 FROM ContentChunks AS c
+                         CROSS JOIN Entries AS f ON f.file_id = c.content_id
+                         WHERE c.chunk_id = e.chunk_id
+                     ) AND ",
+            missing!("e.chunk_id", "d.value"),
+            "))
+             ORDER BY p.pack_id LIMIT ?3"
+        ))?;
+        let page = query.query_map(params![after, destination_ids(at), PAGE], |row| {
+            Ok(PackSource {
+                id: row.get(0)?,
+                hash: PackHash::from_bytes(row.get(1)?),
+                len: u64::from(row.get::<_, u32>(2)?),
+            })
+        })?;
+        Ok(page.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn next_pack_source(
         &self,
         hash: ChunkHash,

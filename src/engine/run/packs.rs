@@ -2,9 +2,9 @@
 
 use super::{
     Carried, ContentId, Failures, HashMap, PathBuf, Recorder, Result, RunProgress, ScannedEntry,
-    ScannedFile, Special, SqliteCatalog, Supplier, Target, Tasks, UnreadRoot, UploadCtx,
-    UploadOutcome, Wrote, acquire_worker_id, active_target_ids, escaped_path, fail,
-    log_skipped_entry, new_worker_pool, note_incomplete, settle,
+    ScannedFile, Special, SqliteCatalog, Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome,
+    Wrote, acquire_worker_id, active_target_ids, escaped_path, fail, log_skipped_entry,
+    new_worker_pool, note_incomplete, settle,
 };
 use crate::{
     db::sqlite::{PackSource, Recorded},
@@ -27,6 +27,9 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::oneshot};
 
+mod repair;
+pub(in crate::engine) use repair::{RepairTarget, repair};
+
 const CONTENT_BATCH: usize = 256;
 const SEAL_WORKERS: usize = 8;
 const QUEUED_PACKS: usize = 2;
@@ -39,7 +42,12 @@ struct ContentPlan {
 }
 
 struct PackRun {
-    supplier: Supplier,
+    recorder: Recorder,
+    targets: Arc<Vec<Target>>,
+    sealing: Sealing,
+    failures: Failures,
+    repair: bool,
+    blocked: Vec<i64>,
     catalog: SqliteCatalog,
     admitted: Arc<[i64]>,
     /// Serializes pack copies and writes, so one pack cannot be copied while
@@ -53,6 +61,8 @@ struct PackRun {
 struct PackWrites {
     copies: HashMap<i64, usize>,
     stored: usize,
+    lost_copies: usize,
+    damaged_copies: usize,
     /// The (pack, holder) pairs whose read failed in this run: not tried
     /// again. Only failures are kept, 16 bytes each.
     rejected_reads: HashSet<(i64, i64)>,
@@ -65,24 +75,19 @@ pub(super) async fn store(
     recorder: &Recorder,
     admitted: &[i64],
 ) -> Result<UploadOutcome> {
-    let run = Arc::new(PackRun {
-        supplier: Supplier {
-            recorder: recorder.clone(),
-            targets: targets.clone(),
-            sealing: Sealing {
-                public_key: ctx.public_key,
-                naming_key: ctx.naming_key.clone(),
-                scratch: ctx.scratch.clone(),
-            },
-            skipped_files_log: ctx.skipped_files_log.to_path_buf(),
-            failures: failures.clone(),
+    let run = Arc::new(PackRun::new(
+        recorder.clone(),
+        targets.clone(),
+        Sealing {
+            public_key: ctx.public_key,
+            naming_key: ctx.naming_key.clone(),
+            scratch: ctx.scratch.clone(),
         },
-        catalog: ctx.catalog.clone(),
-        admitted: Arc::from(admitted),
-        writer: tokio::sync::Mutex::default(),
-        #[cfg(test)]
-        hooks: testing::HOOKS.try_with(Clone::clone).unwrap_or_default(),
-    });
+        failures.clone(),
+        ctx.catalog.clone(),
+        admitted,
+        false,
+    ));
     let initial = run.active();
     let mut files = std::mem::take(&mut ctx.files);
     let show_progress = ctx.progress.is_some();
@@ -168,26 +173,47 @@ async fn plan_scanned(
 }
 
 impl PackRun {
+    fn new(
+        recorder: Recorder,
+        targets: Arc<Vec<Target>>,
+        sealing: Sealing,
+        failures: Failures,
+        catalog: SqliteCatalog,
+        admitted: &[i64],
+        repair: bool,
+    ) -> Self {
+        Self {
+            recorder,
+            targets,
+            sealing,
+            failures,
+            catalog,
+            admitted: Arc::from(admitted),
+            writer: tokio::sync::Mutex::default(),
+            repair,
+            blocked: Vec::new(),
+            #[cfg(test)]
+            hooks: testing::HOOKS.try_with(Clone::clone).unwrap_or_default(),
+        }
+    }
+
     fn active(&self) -> Vec<i64> {
-        active_target_ids(&self.supplier.targets, &self.supplier.failures)
+        let mut active = active_target_ids(&self.targets, &self.failures);
+        active.retain(|id| !self.blocked.contains(id));
+        active
     }
 
     fn fail_lost(&self, initial: &[i64]) {
-        for (index, target) in self.supplier.targets.iter().enumerate() {
+        for (index, target) in self.targets.iter().enumerate() {
             if initial.contains(&target.id) {
-                fail(
-                    &self.supplier.failures,
-                    index,
-                    "The pack pool lost sealed chunks",
-                );
+                fail(&self.failures, index, "The pack pool lost sealed chunks");
             }
         }
     }
 
     async fn plan(&self, hashes: Vec<ContentId>) -> Result<Vec<(ContentId, Option<i64>)>> {
         let active = self.active();
-        self.supplier
-            .recorder
+        self.recorder
             .call(move |catalog| {
                 let previously_unheld = catalog.latest_unheld(&active)?;
                 catalog.contents_to_supply(&hashes, &active, &previously_unheld)
@@ -278,6 +304,7 @@ impl PackRun {
                 let stop = ctx.stop.clone();
                 let progress = ctx.progress.cloned();
                 let available = available.clone();
+                let skipped_log = ctx.skipped_files_log.to_path_buf();
                 tasks.push(tokio::spawn(async move {
                     anyhow::ensure!(
                         !stop.load(Ordering::Relaxed),
@@ -293,7 +320,7 @@ impl PackRun {
                             path: path.clone(),
                         });
                     }
-                    let result = run.supplier.supply_packed(&run, plan, &pool, &sender).await;
+                    let result = run.supply_packed(plan, &pool, &sender, &skipped_log).await;
                     if let Some(progress) = progress {
                         progress(RunProgress::WorkerFinished(worker.id()));
                         progress(RunProgress::FileFinished);
@@ -314,7 +341,6 @@ impl PackRun {
             let active = self.active();
             let admitted = self.admitted.clone();
             let page = self
-                .supplier
                 .recorder
                 .call(move |catalog| catalog.copyable_chunks(content, after, &active, &admitted))
                 .await?;
@@ -329,15 +355,14 @@ impl PackRun {
             }
         }
         let active = self.active();
-        self.supplier
-            .recorder
+        self.recorder
             .call(move |catalog| catalog.lacking_content(content, &active))
             .await
     }
 
     async fn copy_chunk(&self, hash: ChunkHash) -> Result<()> {
         let mut writes = self.writer.lock().await;
-        let recorder = &self.supplier.recorder;
+        let recorder = &self.recorder;
         let mut after = 0;
         loop {
             let active = self.active();
@@ -367,7 +392,6 @@ impl PackRun {
         let active = self.active();
         let admitted = self.admitted.clone();
         let mut plan = self
-            .supplier
             .recorder
             .call(move |catalog| catalog.plan_pack_copy(source.id, &active, &admitted))
             .await?;
@@ -378,51 +402,69 @@ impl PackRun {
         }
         for id in plan.holders {
             let (index, holder) = self
-                .supplier
                 .targets
                 .iter()
                 .enumerate()
                 .find(|(_, target)| target.id == id)
                 .context("Missing pack holder")?;
-            let hash = source.hash;
-            #[cfg(test)]
-            if let Some(attempts) = &self.hooks.read_attempts {
-                attempts.fetch_add(1, Ordering::Relaxed);
+            if let Some(pack) = self.read_holder(writes, &source, index, holder).await? {
+                return self.write_copies(writes, &pack, &plan.lacking).await;
             }
-            let (reason, lost) = match read_pack(
-                &holder.store,
-                source.hash,
-                source.len,
-                &self.supplier.sealing.scratch,
-            )
-            .await?
-            {
-                BlobCopy::Blob(pack) => {
-                    return self.write_copies(writes, &pack, &plan.lacking).await;
-                }
-                BlobCopy::Gone => (format!("pack {hash} is gone. Run verify --repair"), true),
-                BlobCopy::Damaged => (
-                    format!("pack {hash} is damaged. Run verify --repair --deep"),
-                    true,
-                ),
-                BlobCopy::Unread(err) => (format!("read error for pack {hash}: {err:#}"), false),
-            };
-            // Only a repair reconciles the copies on record.
-            tracing::warn!("{}: {reason}", holder.name);
-            if lost {
-                self.supplier
-                    .failures
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pack_reads
-                    .entry(index)
-                    .or_insert(reason);
-            } else {
-                fail(&self.supplier.failures, index, &reason);
-            }
-            writes.rejected_reads.insert((source.id, id));
         }
         Ok(())
+    }
+
+    async fn read_holder(
+        &self,
+        writes: &mut PackWrites,
+        source: &PackSource,
+        index: usize,
+        holder: &Target,
+    ) -> Result<Option<Spooled>> {
+        let hash = source.hash;
+        #[cfg(test)]
+        if let Some(attempts) = &self.hooks.read_attempts {
+            attempts.fetch_add(1, Ordering::Relaxed);
+        }
+        let found = read_pack(&holder.store, hash, source.len, &self.sealing.scratch).await?;
+        let damaged = matches!(found, BlobCopy::Damaged);
+        let (reason, lost) = match found {
+            BlobCopy::Blob(pack) => return Ok(Some(pack)),
+            BlobCopy::Gone => (format!("pack {hash} is gone. Run verify --repair"), true),
+            BlobCopy::Damaged => (
+                format!("pack {hash} is damaged. Run verify --repair --deep"),
+                true,
+            ),
+            BlobCopy::Unread(err) => (format!("read error for pack {hash}: {err:#}"), false),
+        };
+        if self.repair && lost {
+            let dest_id = holder.id;
+            self.recorder
+                .call(move |catalog| catalog.record_pack_lost(hash, dest_id))
+                .await?;
+            writes.lost_copies += 1;
+            writes.damaged_copies += usize::from(damaged);
+            return Ok(None);
+        }
+
+        tracing::warn!("{}: {reason}", holder.name);
+        if lost {
+            self.failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pack_reads
+                .entry(index)
+                .or_insert(reason);
+        } else {
+            let reason = if self.repair {
+                format!("{}: {reason}", holder.name)
+            } else {
+                reason
+            };
+            fail(&self.failures, index, &reason);
+        }
+        writes.rejected_reads.insert((source.id, holder.id));
+        Ok(None)
     }
 
     async fn drain(self: Arc<Self>, mut receiver: PackReceiver) -> Result<bool> {
@@ -441,12 +483,19 @@ impl PackRun {
             let mut writes = self.writer.lock().await;
             let at = self.active();
             if !at.is_empty() {
-                let proposed_at = at.clone();
-                self.supplier
+                let repair = self.repair;
+                let at = self
                     .recorder
                     .call(move |catalog| {
-                        catalog.propose_pack(&proposal, &proposed_at)?;
-                        Ok(())
+                        let at = if repair {
+                            catalog.repair_pack_destinations(&proposal.entries, at)?
+                        } else {
+                            at
+                        };
+                        if !at.is_empty() {
+                            catalog.propose_pack(&proposal, &at)?;
+                        }
+                        Ok(at)
                     })
                     .await?;
                 self.write_copies(&mut writes, &spool, &at).await?;
@@ -464,7 +513,7 @@ impl PackRun {
     ) -> Result<()> {
         let hash = PackHash::from_bytes(pack.digest().hash);
         let mut stored = false;
-        for (index, target) in self.supplier.targets.iter().enumerate() {
+        for (index, target) in self.targets.iter().enumerate() {
             if !to.contains(&target.id) {
                 continue;
             }
@@ -472,18 +521,18 @@ impl PackRun {
             if let Some(hook) = &self.hooks.before_write {
                 hook(target.id, hash)?;
             }
-            let why =
-                match write_pack(&self.supplier.recorder, &target.store, target.id, pack).await? {
-                    Wrote::Copy => {
-                        *writes.copies.entry(target.id).or_default() += 1;
-                        stored = true;
-                        continue;
-                    }
-                    Wrote::Refused(reason) => reason,
-                    Wrote::Foreign => format!("another object is at the name of pack {hash}"),
-                    Wrote::Failed(err) => format!("cannot store pack {hash}: {err:#}"),
-                };
-            fail(&self.supplier.failures, index, &why);
+            let why = match write_pack(&self.recorder, &target.store, target.id, pack).await? {
+                Wrote::Copy => {
+                    *writes.copies.entry(target.id).or_default() += 1;
+                    stored = true;
+                    continue;
+                }
+                Wrote::Refused(reason) => reason,
+                Wrote::Foreign if self.repair => continue,
+                Wrote::Foreign => format!("another object is at the name of pack {hash}"),
+                Wrote::Failed(err) => format!("cannot store pack {hash}: {err:#}"),
+            };
+            fail(&self.failures, index, &why);
         }
         writes.stored += usize::from(stored);
         Ok(())
@@ -493,6 +542,9 @@ impl PackRun {
     // select a recorded pack as soon as they are known.
     fn need_encoding(&self, hash: ChunkHash, new: bool, handle: &Handle) -> Result<bool> {
         let active = self.active();
+        if self.repair {
+            return self.catalog.repair_chunk_needed(hash, &active);
+        }
         if active.is_empty() || !self.catalog.chunk_needed(hash, &active)? {
             return Ok(false);
         }
@@ -537,7 +589,6 @@ impl PackRun {
         while !self.active().is_empty() {
             let (roots, files, others) = (roots.clone(), files.clone(), others.clone());
             let (next, last, hashes) = self
-                .supplier
                 .recorder
                 .call(move |catalog| {
                     let page = catalog.active_files_page(after)?;
@@ -572,14 +623,9 @@ impl PackRun {
         for (hash, content) in self.plan(hashes).await? {
             let content = content.context("Carried content has no manifest")?;
             for id in self.backfill(content).await? {
-                if let Some(index) = self
-                    .supplier
-                    .targets
-                    .iter()
-                    .position(|target| target.id == id)
-                {
+                if let Some(index) = self.targets.iter().position(|target| target.id == id) {
                     note_incomplete(
-                        &self.supplier.failures,
+                        &self.failures,
                         index,
                         &format!("missing chunks of {hash} whose file was not read in this run"),
                     );
@@ -603,16 +649,42 @@ fn still_carried(path: &Path, files: &[ScannedFile], others: &[ScannedEntry]) ->
     })
 }
 
-impl Supplier {
+impl PackRun {
+    async fn seal_source(
+        self: &Arc<Self>,
+        source: PathBuf,
+        id: ContentId,
+        new: bool,
+        pool: &Arc<PackPool>,
+        sender: &mpsc::Sender<SealJob>,
+    ) -> Result<Chunked> {
+        let (run, pool) = (self.clone(), pool.clone());
+        let handle = Handle::current();
+        seal_job(sender, move || {
+            let mut worker = pool.checkout().context("No pack worker available")?;
+            let needed = |hash| {
+                #[cfg(test)]
+                if let Some(hook) = &run.hooks.before_seal_lookup {
+                    hook()?;
+                }
+                run.need_encoding(hash, new, &handle)
+            };
+            let chunks = run.sealing.seal_chunks(&source, &id, needed, &mut worker)?;
+            worker.check_in();
+            Ok(chunks)
+        })
+        .await
+    }
+
     async fn supply_packed(
-        &self,
-        run: &Arc<PackRun>,
+        self: &Arc<Self>,
         plan: ContentPlan,
         pool: &Arc<PackPool>,
         sender: &mpsc::Sender<SealJob>,
+        skipped_log: &Path,
     ) -> Result<Vec<PathBuf>> {
         if let Some(content) = plan.recorded
-            && run.backfill(content).await?.is_empty()
+            && self.backfill(content).await?.is_empty()
         {
             return Ok(Vec::new());
         }
@@ -624,25 +696,15 @@ impl Supplier {
             .context("Missing scanned paths")?;
         for file in paths {
             let path = &file.path;
-            let (run, source, file_pool) = (run.clone(), path.clone(), pool.clone());
-            let handle = Handle::current();
-            let outcome = seal_job(sender, move || {
-                let mut worker = file_pool.checkout().context("No pack worker available")?;
-                let needed = |hash| {
-                    #[cfg(test)]
-                    if let Some(hook) = &run.hooks.before_seal_lookup {
-                        hook()?;
-                    }
-                    run.need_encoding(hash, plan.recorded.is_none(), &handle)
-                };
-                let chunks =
-                    run.supplier
-                        .sealing
-                        .seal_chunks(&source, &plan.hash, needed, &mut worker)?;
-                worker.check_in();
-                Ok(chunks)
-            })
-            .await;
+            let outcome = self
+                .seal_source(
+                    path.clone(),
+                    plan.hash,
+                    plan.recorded.is_none(),
+                    pool,
+                    sender,
+                )
+                .await;
             let why = match outcome {
                 Ok(Chunked::Manifest(manifest)) => {
                     if plan.recorded.is_none() {
@@ -670,7 +732,7 @@ impl Supplier {
                 }
                 Err(err) => return Err(err),
             };
-            log_skipped_entry(&self.skipped_files_log, &why).await?;
+            log_skipped_entry(skipped_log, &why).await?;
             skipped.push(path.clone());
         }
         Ok(skipped)
