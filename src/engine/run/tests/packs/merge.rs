@@ -233,7 +233,6 @@ async fn losing_scratch_during_a_merge_sends_the_unsent_originals_whole() -> Res
     assert_eq!((first.version, first.stored_packs), (1, 3));
     let raw = backup.raw()?;
     let encodings = count(&raw, "Encodings")?;
-    assert!((2..usize::try_from(encodings)?).contains(&copies.load(Ordering::Relaxed)));
     assert_eq!(encodings, count(&raw, "ContentChunks")?);
     assert_eq!(count(&raw, "PackEntries")?, count(&raw, "Encodings")?);
     assert_eq!(count(&raw, "KeyWraps")?, 4);
@@ -241,7 +240,21 @@ async fn losing_scratch_during_a_merge_sends_the_unsent_originals_whole() -> Res
     let packs = backup.store(0)?.list_packs().await?;
     let mut key_counts = packs
         .into_iter()
-        .map(|(hash, _)| counted_keys(&raw, hash))
+        .map(|(hash, _)| {
+            let keys = counted_keys(&raw, hash)?;
+            if keys == 2 {
+                let merged_encodings: i64 = raw.query_one(
+                    "SELECT count(*) FROM PackEntries JOIN Packs USING (pack_id) WHERE hash = ?1",
+                    [hash.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(
+                    copies.load(Ordering::Relaxed),
+                    usize::try_from(merged_encodings)?
+                );
+            }
+            Ok(keys)
+        })
         .collect::<Result<Vec<_>>>()?;
     key_counts.sort_unstable();
     assert_eq!(key_counts, [1, 1, 2]);

@@ -8,6 +8,7 @@ use super::{
     settle,
 };
 use crate::{
+    db::sqlite::Recorded,
     engine::{
         pack::pool::{FinishedPack, PackPool, PackReceiver},
         scratch::PackPlan,
@@ -20,7 +21,7 @@ use crate::{
     storage::{PackHash, spool::Spooled},
     utils::{chunk::ChunkHash, cutter::gear_table},
 };
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use futures::StreamExt;
 use std::{
     collections::HashSet,
@@ -737,11 +738,25 @@ impl ScanPacking {
         Ok(chunked)
     }
 
-    pub(super) fn record(&self, id: ContentId, manifest: Manifest) -> Result<()> {
-        self.handle.block_on(self.run.recorder.call(move |catalog| {
-            catalog.record_content(&id, manifest.size(), manifest)?;
-            Ok(())
-        }))
+    pub(super) fn record(&self, id: ContentId, mut manifest: Manifest) -> Result<()> {
+        let existing = self
+            .handle
+            .block_on(self.run.recorder.call(move |catalog| {
+                let recorded = catalog.record_content(&id, manifest.size(), &mut manifest)?;
+                Ok((recorded == Recorded::AlreadyOnRecord).then_some(manifest))
+            }))?;
+        if let Some(manifest) = existing {
+            let differs =
+                || format!("The manifest on record for content {id} differs from its bytes");
+            ensure!(
+                manifest
+                    .matches_recorded(&self.run.catalog, &id)
+                    .with_context(differs)?,
+                "{}",
+                differs()
+            );
+        }
+        Ok(())
     }
 
     #[cfg(test)]

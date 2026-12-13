@@ -323,6 +323,43 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
 }
 
 #[test]
+fn a_manifest_comparison_checks_rows_beyond_a_full_page() -> Result<()> {
+    let dir = TempRoot::new()?;
+    let path = dir.path().join("catalog");
+    let catalog = SqliteCatalog::initialize(&path)?;
+    let id = ContentId::named("one page");
+    let hash = ChunkHash::of(b"x", &[7; 32]);
+    let size = u64::from(MANIFEST_PAGE_ROWS);
+    let manifest = || {
+        let mut rows = Vec::new();
+        for _ in 0..size {
+            rows.extend_from_slice(hash.as_bytes());
+            rows.extend_from_slice(&1_u64.to_le_bytes());
+        }
+        Manifest {
+            rows: Spooled::of(rows),
+            size,
+            position: 0,
+            offset: 0,
+        }
+    };
+    catalog.record_content(&id, size, manifest())?;
+    assert!(manifest().matches_recorded(&catalog, &id)?);
+
+    let raw = Connection::open(path)?;
+    assert_eq!(
+        raw.execute(
+            "INSERT INTO ContentChunks (content_id, seq, chunk_id, offset)
+             SELECT content_id, ?1, chunk_id, ?1 FROM ContentChunks WHERE seq = 0",
+            [i64::from(MANIFEST_PAGE_ROWS)],
+        )?,
+        1
+    );
+    assert!(!manifest().matches_recorded(&catalog, &id)?);
+    Ok(())
+}
+
+#[test]
 fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));

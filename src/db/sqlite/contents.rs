@@ -11,6 +11,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 #[cfg(test)]
 mod tests;
 
+pub(crate) const MANIFEST_PAGE_ROWS: u16 = 128;
+
 pub(super) const SCHEMA: &str = "
 CREATE TABLE ContentChunks (
     content_id INTEGER NOT NULL REFERENCES Contents(content_id),
@@ -68,13 +70,18 @@ impl SqliteCatalog {
         from: u64,
     ) -> Result<Vec<ManifestChunk>> {
         let conn = self.pool.get()?;
+        // Keep a row whose chunk is missing so reading the page reports the damage.
         let mut stmt = conn.prepare_cached(
             "SELECT cc.seq, cc.offset, c.hash, c.size
-             FROM ContentChunks AS cc CROSS JOIN Chunks AS c USING (chunk_id)
+             FROM ContentChunks AS cc LEFT JOIN Chunks AS c USING (chunk_id)
              WHERE cc.content_id = ?1 AND cc.seq >= ?2
-             ORDER BY cc.seq LIMIT 128",
+             ORDER BY cc.seq LIMIT ?3",
         )?;
-        let mut rows = stmt.query(params![manifest.content_id, i64::try_from(from)?])?;
+        let mut rows = stmt.query(params![
+            manifest.content_id,
+            i64::try_from(from)?,
+            MANIFEST_PAGE_ROWS,
+        ])?;
         let mut chunks = Vec::new();
         while let Some(row) = rows.next()? {
             chunks.push(ManifestChunk {
@@ -112,7 +119,7 @@ impl SqliteCatalog {
         if let Some(recorded_size) = recorded {
             ensure!(
                 recorded_size == stored_size,
-                "Content {hash} differs from the content on record"
+                "The manifest on record for content {hash} differs from its bytes"
             );
             return Ok(Recorded::AlreadyOnRecord);
         }

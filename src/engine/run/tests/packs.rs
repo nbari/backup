@@ -1156,6 +1156,76 @@ async fn a_file_that_grows_after_partial_eof_is_read_again_when_a_destination_is
 }
 
 #[tokio::test]
+async fn a_missing_manifest_row_leaves_no_version_or_holding() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let bytes = b"abxyz";
+    fs::write(backup.source()?.join("file"), bytes)?;
+    let id = blake3_keyed_bytes(bytes, &backup.naming);
+    backup.catalog()?.record_content(
+        &id,
+        bytes.len() as u64,
+        [Ok(ManifestChunk {
+            seq: 0,
+            offset: 0,
+            hash: ChunkHash::of(bytes, &backup.naming),
+            size: bytes.len() as u64,
+        })],
+    )?;
+    let raw = backup.raw()?;
+    assert_eq!(raw.execute("DELETE FROM ContentChunks", [])?, 1);
+
+    assert_manifest_mismatch(&backup, id, backup.run().await)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rehash_refuses_different_recorded_cuts_with_or_without_a_destination() -> Result<()> {
+    let backup = PackBackup::new(0)?;
+    let bytes = b"abxyz";
+    fs::write(backup.source()?.join("file"), bytes)?;
+    let id = blake3_keyed_bytes(bytes, &backup.naming);
+    let [left, right] = [b"ab".as_slice(), b"xyz".as_slice()];
+    backup.catalog()?.record_content(
+        &id,
+        bytes.len() as u64,
+        [(0, 0, left), (1, 2, right)].map(|(seq, offset, chunk)| {
+            Ok(ManifestChunk {
+                seq,
+                offset,
+                hash: ChunkHash::of(chunk, &backup.naming),
+                size: chunk.len() as u64,
+            })
+        }),
+    )?;
+
+    for destinations in [0, 1] {
+        if destinations == 1 {
+            backup.add_destination()?;
+        }
+        let mut request = backup.request(None)?;
+        request.rehash = true;
+        assert_manifest_mismatch(&backup, id, run(request).await)?;
+    }
+    Ok(())
+}
+
+fn assert_manifest_mismatch(
+    backup: &PackBackup,
+    id: ContentId,
+    result: Result<RunBackupResult>,
+) -> Result<()> {
+    let err = result.err().context("Expected the scan to fail")?;
+    assert_eq!(
+        err.to_string(),
+        format!("The manifest on record for content {id} differs from its bytes")
+    );
+    let raw = backup.raw()?;
+    assert_eq!(count(&raw, "Versions")?, 0);
+    assert_eq!(count(&raw, "HeldVersions")?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn rehash_supplies_a_recorded_manifest_without_copies() -> Result<()> {
     let backup = PackBackup::new(0)?;
     let path = backup.source()?.join("file");
@@ -1784,8 +1854,11 @@ async fn new_changed_and_rehashed_files_open_once_and_stable_files_stay_closed()
 
     let mut request = backup.request(None)?;
     request.rehash = true;
+    let encodings = count(&backup.raw()?, "Encodings")?;
     let rehashed = HOOKS.scope(hook, run(request)).await?;
     assert_eq!((rehashed.read_files, opens.load(Ordering::Relaxed)), (2, 2));
+    assert_eq!(rehashed.stored_packs, 0);
+    assert_eq!(count(&backup.raw()?, "Encodings")?, encodings);
     assert_eq!(
         backup.restored(rehashed.version, &other).await?,
         b"another file"

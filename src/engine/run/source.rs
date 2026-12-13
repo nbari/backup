@@ -268,7 +268,7 @@ impl SourceScan {
         };
         let sealed = if let (Some(packing), Some(manifest)) = (packing, manifest) {
             packing.record(hash, manifest)?;
-            // The catalog format fixes the cuts, including for content already on record.
+            // The read supplied every chunk of the manifest that is now on record.
             true
         } else {
             false

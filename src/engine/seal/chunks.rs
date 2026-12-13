@@ -2,7 +2,7 @@
 
 use super::{super::walk::open_plainly, Sealing};
 use crate::{
-    db::sqlite::{ManifestChunk, SqliteCatalog},
+    db::sqlite::{MANIFEST_PAGE_ROWS, ManifestChunk, SqliteCatalog},
     engine::pack::pool::PackWorker,
     storage::spool::Spooled,
     utils::{
@@ -189,6 +189,33 @@ pub(crate) struct Manifest {
 impl Manifest {
     pub(crate) fn size(&self) -> u64 {
         self.size
+    }
+
+    pub(crate) fn matches_recorded(
+        mut self,
+        catalog: &SqliteCatalog,
+        id: &ContentId,
+    ) -> Result<bool> {
+        let recorded = catalog.content_manifest(id)?;
+        if self.size != recorded.size || self.rows.digest().len / ROW_LEN as u64 != recorded.chunks
+        {
+            return Ok(false);
+        }
+        let mut seq = 0;
+        loop {
+            let page = catalog.manifest_page(&recorded, seq)?;
+            let last = page.len() < usize::from(MANIFEST_PAGE_ROWS);
+            for chunk in page {
+                if self.next().transpose()? != Some(chunk) {
+                    return Ok(false);
+                }
+                seq += 1;
+            }
+            // Even with the expected count, check for rows beyond it.
+            if last {
+                return Ok(seq == recorded.chunks);
+            }
+        }
     }
 
     fn read_row(&mut self) -> Result<ManifestChunk> {

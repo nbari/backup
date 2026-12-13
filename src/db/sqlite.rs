@@ -30,6 +30,7 @@ mod contents;
 mod holding;
 mod pack_supply;
 mod packs;
+pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use pack_supply::{PackSource, PackWork, Supply};
 #[cfg(test)]

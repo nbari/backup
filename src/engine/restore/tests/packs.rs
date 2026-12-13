@@ -476,6 +476,46 @@ fn put_manifest(fx: &Fixture, path: &str, chunks: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Record the fixture version directly so restore sees the intended pack
+/// layout, including cuts chosen to control the order of reads.
+fn record_pack_layout(fx: &Fixture) -> Result<()> {
+    use crate::{
+        db::sqlite::{ScanRecord, ScannedFile},
+        utils::{hash::blake3_keyed, stat::Observed},
+    };
+
+    let mut files = Vec::new();
+    for entry in ignore::WalkBuilder::new(&fx.src)
+        .standard_filters(false)
+        .build()
+    {
+        let entry = entry?;
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            let path = entry.into_path();
+            let hash = blake3_keyed(&path, &fx.naming_key)?;
+            let observed = Observed::of(&fs::metadata(&path)?);
+            files.push(ScannedFile {
+                observed,
+                ..ScannedFile::of(path, hash)
+            });
+        }
+    }
+    let catalog = fx.catalog()?;
+    catalog.record_scan(
+        &ScanRecord {
+            version: catalog.create_version()?,
+            scanned_files: &files,
+            others: &[],
+            unread: &[],
+            mounts: &[],
+            let_go: &[],
+            read_again: &[],
+            admitted: Some(&fx.destination_ids()?),
+        },
+        None,
+    )
+}
+
 type Reads = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
 
 /// Move the fixture's pack reads to S3 and record each GET and its Range header.
@@ -526,11 +566,11 @@ async fn shared_packs_are_fetched_once_as_files_complete_out_of_order() -> Resul
     let head_pack = pack_chunks(&fx, &chunks).await?;
     let quick = b"one pack completes this file";
     let quick_pack = pack_chunks(&fx, &[quick]).await?;
-    fx.put("quick", quick)?;
+    put_manifest(&fx, "quick", &[quick])?;
     for (index, head) in heads.iter().enumerate() {
         put_manifest(&fx, &format!("dir-{index}/file"), &[head.as_bytes(), tail])?;
     }
-    fx.run().await?;
+    record_pack_layout(&fx)?;
     let reads = watch_reads(&fx, &[&tail_pack, &head_pack, &quick_pack])?;
 
     let out = fx.out("out-of-order");
@@ -618,7 +658,7 @@ async fn zero_chunks_restore_as_internal_and_trailing_holes() -> Result<()> {
     pack_chunks(&fx, &[&a, &b, &zero]).await?;
     let expected = put_manifest(&fx, "sparse", &[&a, &zero, &b, &zero])?;
     fx.put("twin", &expected)?;
-    fx.run().await?;
+    record_pack_layout(&fx)?;
 
     let out = fx.out("sparse");
     let report = fx.restore_all(&out).await?;
@@ -1167,8 +1207,8 @@ async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -
     let c = pack_chunks(&fx, &[b"healthy"]).await?;
     put_manifest(&fx, "a", &[b"a head", b"a tail"])?;
     put_manifest(&fx, "b", &[b"b head", b"b tail"])?;
-    fx.put("c", b"healthy")?;
-    fx.run().await?;
+    put_manifest(&fx, "c", &[b"healthy"])?;
+    record_pack_layout(&fx)?;
     let [dest] = fx.dests.as_slice() else {
         return Err(anyhow!("expected a single destination"));
     };
@@ -1270,7 +1310,7 @@ async fn a_lost_parked_seed_replays_its_chunks_into_an_independent_name() -> Res
     for (index, tail) in fillers.iter().enumerate() {
         put_manifest(&fx, &format!("filler-{index}/file"), &[head, tail])?;
     }
-    fx.run().await?;
+    record_pack_layout(&fx)?;
 
     let out = fx.out("lost-seed");
     let removed = fx.restored(&out, "a-lost");
@@ -1325,7 +1365,7 @@ async fn fetching_overlaps_decoding_on_disk_and_s3() -> Result<()> {
         let first = pack_chunks(&fx, &first_bytes.chunks(1024 * 1024).collect::<Vec<_>>()).await?;
         let second =
             pack_chunks(&fx, &second_bytes.chunks(1024 * 1024).collect::<Vec<_>>()).await?;
-        fx.run().await?;
+        record_pack_layout(&fx)?;
         if s3 {
             watch_reads(&fx, &[&first, &second])?;
         }
