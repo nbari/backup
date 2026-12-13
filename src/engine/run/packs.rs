@@ -1,16 +1,20 @@
 //! Supply a pack catalog from recorded packs and from the scanned sources.
 
 use super::{
-    Carried, ContentId, Failures, HashMap, PathBuf, Recorder, Result, RunProgress, ScannedEntry,
-    ScannedFile, Special, SqliteCatalog, Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome,
-    Wrote, acquire_worker_id, active_target_ids, escaped_path, fail, log_skipped_entry,
-    new_worker_pool, note_incomplete, settle,
+    Carried, ContentId, Failures, HashMap, NamingKey, PathBuf, PreparedTargets, Publisher,
+    Recorder, Result, RunProgress, Scanned, ScannedEntry, ScannedFile, Special, SqliteCatalog,
+    Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, acquire_worker_id,
+    active_target_ids, escaped_path, fail, log_skipped_entry, new_worker_pool, note_incomplete,
+    settle,
 };
 use crate::{
-    db::sqlite::{PackSource, Recorded},
+    db::sqlite::PackSource,
     engine::{
-        pack::pool::{FinishedPack, PackPool, PackReceiver, PackWriterStopped},
-        seal::{Sealing, chunks::Chunked},
+        pack::pool::{FinishedPack, PackPool, PackReceiver},
+        seal::{
+            Sealing,
+            chunks::{Chunked, Manifest},
+        },
         write::write_pack,
     },
     storage::{BlobCopy, PackHash, read_pack, spool::Spooled},
@@ -36,12 +40,12 @@ const QUEUED_PACKS: usize = 2;
 
 struct ContentPlan {
     hash: ContentId,
-    recorded: Option<i64>,
-    files: Arc<Vec<ScannedFile>>,
+    recorded: i64,
+    files: Arc<Vec<Scanned>>,
     range: Range<usize>,
 }
 
-struct PackRun {
+pub(super) struct PackRun {
     recorder: Recorder,
     targets: Arc<Vec<Target>>,
     sealing: Sealing,
@@ -70,68 +74,78 @@ struct PackWrites {
     conflicts: crate::engine::verify::Sample,
 }
 
-pub(super) async fn store(
-    ctx: &mut UploadCtx<'_>,
-    targets: &Arc<Vec<Target>>,
-    failures: &Failures,
-    recorder: &Recorder,
-    admitted: &[i64],
-) -> Result<UploadOutcome> {
-    let run = Arc::new(PackRun::new(
-        recorder.clone(),
-        targets.clone(),
+pub(super) fn for_scan(
+    ready: &PreparedTargets,
+    publisher: &Publisher<'_>,
+    naming_key: &NamingKey,
+    catalog: &SqliteCatalog,
+) -> Arc<PackRun> {
+    Arc::new(PackRun::new(
+        publisher.recorder.clone(),
+        ready.targets.clone(),
         Sealing {
-            public_key: ctx.public_key,
-            naming_key: ctx.naming_key.clone(),
-            scratch: ctx.scratch.clone(),
+            public_key: publisher.public_key,
+            naming_key: naming_key.clone(),
+            scratch: publisher.scratch.clone(),
         },
-        failures.clone(),
-        ctx.catalog.clone(),
-        admitted,
+        ready.failures.clone(),
+        catalog.clone(),
+        &ready.admitted,
         false,
-    ));
-    let initial = run.active();
-    let mut files = std::mem::take(&mut ctx.files);
-    let show_progress = ctx.progress.is_some();
-    let (files, groups) = tokio::task::spawn_blocking(move || {
-        files.sort_unstable_by_key(|file| file.hash);
-        let groups = if show_progress {
-            files.chunk_by(|a, b| a.hash == b.hash).count()
-        } else {
-            0
-        };
-        (Arc::new(files), groups)
-    })
-    .await?;
-    let (mut read_again, lost) = run.seal_plans(ctx, &files, groups).await?;
-    let mut storable = Arc::try_unwrap(files).map_err(|_| anyhow!("Scan is still in use"))?;
-    if !read_again.is_empty() {
-        (storable, read_again) = tokio::task::spawn_blocking(move || {
-            read_again.sort_unstable();
-            storable.retain(|file| read_again.binary_search(&file.path).is_err());
-            (storable, read_again)
+    ))
+}
+
+impl PackRun {
+    pub(super) async fn store(self: &Arc<Self>, ctx: &mut UploadCtx<'_>) -> Result<UploadOutcome> {
+        let mut files = std::mem::take(&mut ctx.files);
+        let show_progress = ctx.progress.is_some();
+        let (files, groups) = tokio::task::spawn_blocking(move || {
+            files.sort_unstable_by_key(|file| file.file.hash);
+            let groups = if show_progress {
+                files.chunk_by(|a, b| a.file.hash == b.file.hash).count()
+            } else {
+                0
+            };
+            (Arc::new(files), groups)
         })
         .await?;
-    }
+        let mut read_again = self.seal_plans(ctx, &files, groups).await?;
+        let mut storable = tokio::task::spawn_blocking(move || {
+            let files = Arc::try_unwrap(files).map_err(|_| anyhow!("Scan is still in use"))?;
+            Ok::<_, anyhow::Error>(
+                files
+                    .into_iter()
+                    .map(|scanned| scanned.file)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await??;
+        if !read_again.is_empty() {
+            (storable, read_again) = tokio::task::spawn_blocking(move || {
+                read_again.sort_unstable();
+                storable.retain(|file| read_again.binary_search(&file.path).is_err());
+                (storable, read_again)
+            })
+            .await?;
+        }
 
-    if lost {
-        run.fail_lost(&initial);
-    } else if (!ctx.unread.is_empty() || !read_again.is_empty()) && !run.active().is_empty() {
-        storable = run.supply_carried(ctx, storable, &read_again).await?;
+        if (!ctx.unread.is_empty() || !read_again.is_empty()) && !self.active().is_empty() {
+            storable = self.supply_carried(ctx, storable, &read_again).await?;
+        }
+        let mut writes = self.writer.lock().await;
+        Ok(UploadOutcome {
+            copies: std::mem::take(&mut writes.copies),
+            stored_packs: writes.stored,
+            storable,
+            read_again,
+        })
     }
-    let mut writes = run.writer.lock().await;
-    Ok(UploadOutcome {
-        copies: std::mem::take(&mut writes.copies),
-        stored_packs: writes.stored,
-        storable,
-        read_again,
-    })
 }
 
 /// Plan at most 256 content groups at a time. Alternate paths are ranges in
 /// the scan sorted in place, so even a group with many paths needs one plan.
 async fn plan_scanned(
-    files: &Arc<Vec<ScannedFile>>,
+    files: &Arc<Vec<Scanned>>,
     next: &mut usize,
     run: &PackRun,
 ) -> Result<(Vec<ContentPlan>, usize)> {
@@ -142,9 +156,9 @@ async fn plan_scanned(
         let mut tail = tail;
         for _ in 0..CONTENT_BATCH {
             let Some(first) = tail.first() else { break };
-            let hash = first.hash;
-            let len = if tail.get(1).is_some_and(|file| file.hash == hash) {
-                tail.partition_point(|file| file.hash == hash)
+            let hash = first.file.hash;
+            let len = if tail.get(1).is_some_and(|file| file.file.hash == hash) {
+                tail.partition_point(|file| file.file.hash == hash)
             } else {
                 1
             };
@@ -156,15 +170,15 @@ async fn plan_scanned(
         let needed = run.plan(hashes).await?;
         let plans = needed
             .into_iter()
-            .filter_map(|(hash, recorded)| {
-                Some(ContentPlan {
+            .map(|(hash, recorded)| {
+                Ok(ContentPlan {
                     hash,
-                    recorded,
+                    recorded: recorded.context("Scanned content has no manifest")?,
                     files: files.clone(),
-                    range: ranges.remove(&hash)?,
+                    range: ranges.remove(&hash).context("Missing content group")?,
                 })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         examined += ranges.len();
         if !plans.is_empty() {
             return Ok((plans, examined));
@@ -204,9 +218,9 @@ impl PackRun {
         active
     }
 
-    fn fail_lost(&self, initial: &[i64]) {
+    fn fail_lost(&self, at: &[i64]) {
         for (index, target) in self.targets.iter().enumerate() {
-            if initial.contains(&target.id) {
+            if at.contains(&target.id) {
                 fail(&self.failures, index, "The pack pool lost sealed chunks");
             }
         }
@@ -225,9 +239,9 @@ impl PackRun {
     async fn seal_plans(
         self: &Arc<Self>,
         ctx: &UploadCtx<'_>,
-        files: &Arc<Vec<ScannedFile>>,
+        files: &Arc<Vec<Scanned>>,
         groups: usize,
-    ) -> Result<(Vec<PathBuf>, bool)> {
+    ) -> Result<Vec<PathBuf>> {
         let mut next = 0;
         let (plans, examined) = plan_scanned(files, &mut next, self).await?;
         if let Some(progress) = ctx.progress {
@@ -235,30 +249,19 @@ impl PackRun {
             progress(RunProgress::ContentGroupsExamined(examined));
         }
         if plans.is_empty() {
-            return Ok((Vec::new(), false));
+            return Ok(Vec::new());
         }
         let workers = super::scan_worker_count()
             .min(SEAL_WORKERS)
             .min(files.len());
-        let (pool, receiver) =
-            PackPool::new(ctx.scratch.clone(), ctx.public_key, workers, QUEUED_PACKS);
-        #[cfg(test)]
-        let pool = {
-            let mut pool = pool;
-            Arc::get_mut(&mut pool)
-                .context("Pack pool already in use")?
-                .test_queue_full = self.hooks.queue_full.clone();
-            pool
-        };
-        let sealers = SealThreads::start(workers)?;
-        let writer = tokio::spawn(self.clone().drain(receiver));
+        let writers = self.start_writers(workers, false)?;
         let mut tasks = Tasks::new();
         let result = async {
             let mut skipped = Vec::new();
             let mut page = plans;
             while !page.is_empty() {
                 skipped.extend(
-                    self.run_plans(ctx, &mut tasks, page, &pool, &sealers, workers)
+                    self.run_plans(ctx, &mut tasks, page, &writers, workers)
                         .await?,
                 );
                 let examined;
@@ -273,15 +276,8 @@ impl PackRun {
         if result.is_err() {
             settle(ctx.stop, &mut tasks).await;
         }
-        let finishing = pool.clone();
-        let finish = seal_job(&sealers.send, move || finish_workers(&finishing, workers)).await;
-        drop(pool);
-        let drained = writer.await;
-        sealers.join().await?;
-        let lost = drained??;
-        let skipped = result?;
-        finish?;
-        Ok((skipped, lost))
+        writers.finish().await?;
+        result
     }
 
     async fn run_plans(
@@ -289,8 +285,7 @@ impl PackRun {
         ctx: &UploadCtx<'_>,
         tasks: &mut Tasks<Result<Vec<PathBuf>>>,
         plans: Vec<ContentPlan>,
-        pool: &Arc<PackPool>,
-        sealers: &SealThreads,
+        writers: &PackWriters,
         workers: usize,
     ) -> Result<Vec<PathBuf>> {
         let available = new_worker_pool(workers);
@@ -300,8 +295,8 @@ impl PackRun {
             while tasks.len() < workers {
                 let Some(plan) = plans.next() else { break };
                 let run = self.clone();
-                let pool = pool.clone();
-                let sender = sealers.send.clone();
+                let pool = writers.packing.pool.clone();
+                let sender = writers.sealers.send.clone();
                 let stop = ctx.stop.clone();
                 let progress = ctx.progress.cloned();
                 let available = available.clone();
@@ -314,7 +309,7 @@ impl PackRun {
                     let worker = acquire_worker_id(&available)?;
                     if let (Some(progress), Some(path)) = (
                         &progress,
-                        plan.files.get(plan.range.start).map(|file| &file.path),
+                        plan.files.get(plan.range.start).map(|file| &file.file.path),
                     ) {
                         progress(RunProgress::ProcessingFile {
                             worker_id: worker.id(),
@@ -476,9 +471,18 @@ impl PackRun {
         Ok(None)
     }
 
-    async fn drain(self: Arc<Self>, mut receiver: PackReceiver) -> Result<bool> {
+    async fn drain(self: Arc<Self>, receiver: PackReceiver) -> Result<bool> {
+        self.drain_scan_or_store(receiver, false).await
+    }
+
+    async fn drain_scan_or_store(
+        self: Arc<Self>,
+        mut receiver: PackReceiver,
+        scanning: bool,
+    ) -> Result<bool> {
         #[cfg(test)]
-        let mut queue_full = self.hooks.queue_full.clone();
+        let mut queue_full = scanning.then(|| self.hooks.queue_full.clone()).flatten();
+        let _ = scanning;
         while let Some(FinishedPack {
             spool,
             proposal,
@@ -552,9 +556,9 @@ impl PackRun {
         Ok(())
     }
 
-    // A new content has no manifest to plan from. Its chunk hashes can still
-    // select a recorded pack as soon as they are known.
-    fn need_encoding(&self, hash: ChunkHash, new: bool, handle: &Handle) -> Result<bool> {
+    // During the scan, each chunk hash can select a pack to copy as soon
+    // as it is known. The store phase has already tried that by manifest.
+    fn need_encoding(&self, hash: ChunkHash, look_for_copy: bool, handle: &Handle) -> Result<bool> {
         let active = self.active();
         if self.repair {
             return self.catalog.repair_chunk_needed(hash, &active);
@@ -562,7 +566,7 @@ impl PackRun {
         if active.is_empty() || !self.catalog.chunk_needed(hash, &active)? {
             return Ok(false);
         }
-        if new
+        if look_for_copy
             && self
                 .catalog
                 .next_pack_source(hash, 0, &self.admitted)?
@@ -668,7 +672,6 @@ impl PackRun {
         self: &Arc<Self>,
         source: PathBuf,
         id: ContentId,
-        new: bool,
         pool: &Arc<PackPool>,
         sender: &mpsc::Sender<SealJob>,
     ) -> Result<Chunked> {
@@ -681,9 +684,15 @@ impl PackRun {
                 if let Some(hook) = &run.hooks.before_seal_lookup {
                     hook()?;
                 }
-                run.need_encoding(hash, new, &handle)
+                run.need_encoding(hash, false, &handle)
             };
-            let chunks = run.sealing.seal_chunks(&source, &id, needed, &mut worker)?;
+            let chunks = run
+                .sealing
+                .seal_chunks(&source, &id, needed, &mut worker, || {
+                    #[cfg(test)]
+                    run.source_opened(&source)?;
+                    Ok(())
+                })?;
             worker.check_in();
             Ok(chunks)
         })
@@ -697,9 +706,7 @@ impl PackRun {
         sender: &mpsc::Sender<SealJob>,
         skipped_log: &Path,
     ) -> Result<Vec<PathBuf>> {
-        if let Some(content) = plan.recorded
-            && self.backfill(content).await?.is_empty()
-        {
+        if self.backfill(plan.recorded).await?.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -708,48 +715,158 @@ impl PackRun {
             .files
             .get(plan.range)
             .context("Missing scanned paths")?;
+        // The scan already supplied the bytes for this content. Backfill
+        // above can still copy packs, but it must never reopen those paths.
+        if paths.iter().any(|scanned| scanned.read) {
+            return Ok(skipped);
+        }
         for file in paths {
-            let path = &file.path;
+            let path = &file.file.path;
             let outcome = self
-                .seal_source(
-                    path.clone(),
-                    plan.hash,
-                    plan.recorded.is_none(),
-                    pool,
-                    sender,
-                )
-                .await;
+                .seal_source(path.clone(), plan.hash, pool, sender)
+                .await?;
             let why = match outcome {
-                Ok(Chunked::Manifest(manifest)) => {
-                    if plan.recorded.is_none() {
-                        match self
-                            .recorder
-                            .call(move |catalog| {
-                                catalog.record_content(&plan.hash, manifest.size(), manifest)
-                            })
-                            .await?
-                        {
-                            // Holding uses the manifest on record in either case.
-                            Recorded::New | Recorded::AlreadyOnRecord => {}
-                        }
-                    }
-                    break;
-                }
-                Ok(Chunked::Changed) => {
+                Chunked::Manifest(_manifest) => break,
+                Chunked::Changed => {
                     format!("Changed during backup, skipped: {}", escaped_path(path))
                 }
-                Ok(Chunked::Unread(err)) => {
+                Chunked::Unread(err) => {
                     format!("Read error for {}: {err}", escaped_path(path))
                 }
-                Err(err) if err.is::<PackWriterStopped>() => {
-                    format!("Cannot seal {}: {err:#}", escaped_path(path))
-                }
-                Err(err) => return Err(err),
             };
             log_skipped_entry(skipped_log, &why).await?;
             skipped.push(path.clone());
         }
         Ok(skipped)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ScanPacking {
+    run: Arc<PackRun>,
+    pool: Arc<PackPool>,
+    sender: mpsc::Sender<SealJob>,
+    handle: Handle,
+}
+
+impl ScanPacking {
+    pub(super) async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let packing = self.clone();
+        seal_job(&self.sender, move || read(&packing)).await
+    }
+
+    pub(super) fn chunk_opened(
+        &self,
+        file: &std::fs::File,
+    ) -> Result<std::io::Result<(ContentId, Manifest)>> {
+        let mut worker = self.pool.checkout().context("No pack worker available")?;
+        let needed = |hash| {
+            #[cfg(test)]
+            if let Some(hook) = &self.run.hooks.before_seal_lookup {
+                hook()?;
+            }
+            self.run.need_encoding(hash, true, &self.handle)
+        };
+        let chunked = self.run.sealing.chunk_opened(file, needed, &mut worker)?;
+        worker.check_in();
+        Ok(chunked)
+    }
+
+    pub(super) fn record(&self, id: &ContentId, manifest: Manifest) -> Result<()> {
+        self.run
+            .catalog
+            .record_content(id, manifest.size(), manifest)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn opened(&self, path: &Path) -> Result<()> {
+        self.run.source_opened(path)
+    }
+}
+
+pub(super) struct PackWriters {
+    packing: ScanPacking,
+    workers: usize,
+    writer: tokio::task::JoinHandle<Result<bool>>,
+    sealers: SealThreads,
+}
+
+impl PackWriters {
+    pub(super) fn files(&self) -> ScanPacking {
+        self.packing.clone()
+    }
+
+    /// Flush the partial packs after all file tasks return their workers.
+    /// The writer keeps draining while they finish and reports any loss.
+    pub(super) async fn finish(self) -> Result<()> {
+        let Self {
+            packing,
+            workers,
+            writer,
+            sealers,
+        } = self;
+        let pool = packing.pool.clone();
+        let finish = seal_job(&sealers.send, move || finish_workers(&pool, workers)).await;
+        let run = packing.run.clone();
+        drop(packing);
+        let drained = writer.await;
+        sealers.join().await?;
+        let lost = drained??;
+        if lost {
+            run.fail_lost(&run.admitted);
+        }
+        finish
+    }
+}
+
+impl PackRun {
+    pub(super) fn start_scan(self: &Arc<Self>) -> Result<PackWriters> {
+        self.start_writers(super::scan_worker_count().min(SEAL_WORKERS), true)
+    }
+
+    fn start_writers(self: &Arc<Self>, workers: usize, scanning: bool) -> Result<PackWriters> {
+        let (pool, receiver) = PackPool::new(
+            self.sealing.scratch.clone(),
+            self.sealing.public_key,
+            workers,
+            QUEUED_PACKS,
+        );
+        #[cfg(test)]
+        let pool = {
+            let mut pool = pool;
+            if scanning {
+                Arc::get_mut(&mut pool)
+                    .context("Pack pool already in use")?
+                    .test_queue_full = self.hooks.queue_full.clone();
+            }
+            pool
+        };
+        let _ = scanning;
+        let sealers = SealThreads::start(workers)?;
+        let writer = tokio::spawn(self.clone().drain_scan_or_store(receiver, scanning));
+        Ok(PackWriters {
+            packing: ScanPacking {
+                run: self.clone(),
+                pool,
+                sender: sealers.send.clone(),
+                handle: Handle::current(),
+            },
+            workers,
+            writer,
+            sealers,
+        })
+    }
+
+    #[cfg(test)]
+    fn source_opened(&self, path: &Path) -> Result<()> {
+        if let Some(hook) = &self.hooks.source_opened {
+            hook(path)?;
+        }
+        Ok(())
     }
 }
 
@@ -835,13 +952,16 @@ mod tests;
 #[cfg(test)]
 pub(in crate::engine) mod testing {
     use super::{Arc, PackHash, Result};
-    use std::sync::atomic::AtomicUsize;
+    use std::{path::Path, sync::atomic::AtomicUsize};
     use tokio::sync::Notify;
 
     type BeforeWrite = Arc<dyn Fn(i64, PackHash) -> Result<()> + Send + Sync>;
 
+    type SourceOpened = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
+
     #[derive(Clone, Default)]
     pub(in crate::engine) struct Hooks {
+        pub source_opened: Option<SourceOpened>,
         pub before_write: Option<BeforeWrite>,
         pub before_seal_lookup: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub source_lookups: Option<Arc<AtomicUsize>>,

@@ -399,7 +399,7 @@ impl PackRun {
                 // asking if a version needs it. A file that has changed can
                 // still supply those exact chunks without supplying a manifest.
                 let why = match self
-                    .seal_source(file.path.clone(), file.hash, false, pool, &sealers.send)
+                    .seal_source(file.path.clone(), file.hash, pool, &sealers.send)
                     .await?
                 {
                     Chunked::Manifest(_) => return Ok(()),

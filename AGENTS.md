@@ -108,11 +108,13 @@ below it against what it read; whatever it cannot tell is a
 `Walked::Unread`. A directory is told only once it is opened and checked,
 with the attributes of what was opened; a file or another entry is told with
 the descriptor of the directory it was listed in (`walk::Listed`), and the
-scan looks at it, opens it and checks it from there (`hash_observed_at`,
+scan looks at it, opens it and checks it from there (`source::SourceScan`,
 `observe_other_at`), never through its path again; a configured file is
 read from its directory opened one name at a time without a link
-(`walk::open_plainly`). The sealing pass opens the source by path again without following links and
-records the manifest only if the whole-content id matches the scan. A file takes a worker's
+(`walk::open_plainly`). The scan cuts, hashes and seals the bytes from one read
+and records their manifest, including for a torn file. Backfill may reopen a
+file the scan did not read, without following links, and checks the resulting
+whole-content id against the scan. A file takes a worker's
 place before its task is spawned, so what waits to be scanned, and the
 directories it holds open, stay as few as the workers. Each version records its mount points (`MountPoints`: the
 root of a mount where the system tells, a directory on another device than
@@ -141,7 +143,8 @@ keeps another file from taking the set's number. Within a run, a name of
 a file of more than one name is given the content of another name without
 a read (`LinkedReads` in `src/engine/run.rs`, not with `--rehash`) only
 when both looks were not racy, the read was not torn, and the two agree
-(signature and attributes); a file is kept from its first read until all
+(signature and attributes). Concurrent cache misses for names of the same
+file wait for the first reader. A file is kept from its first read until all
 its names were seen (read or given it), at most 65,536 at once. A restore goes through
 the names of a content one set at a time, and gives a name the file of the
 first name of its set it put in place on that volume (`Output::link`: the
@@ -179,7 +182,9 @@ wraps and initial `WriteIntents` together. `engine::write::write_pack` creates
 or confirms the pack and records its copy against the attempt number. Before
 further writes, reconciliation counts a matching pack after confirmation,
 discards an absent attempt, and records a foreign object as a conflict. An
-uncertain read preserves the intent and its keys. A pack with no remaining
+uncertain read preserves the intent and its keys. Run admits destinations,
+reconciles writes and resumes publications before scanning. Its pack writer
+drains during the scan, and an interrupted scan leaves no version. A pack with no remaining
 copy or intent is removed with its unused encodings and wraps when eligible
 for reclamation.
 

@@ -41,19 +41,36 @@ impl Sealing {
         &self,
         path: &Path,
         id: &ContentId,
-        mut needed: impl FnMut(ChunkHash) -> Result<bool>,
+        needed: impl FnMut(ChunkHash) -> Result<bool>,
         worker: &mut PackWorker,
+        opened: impl FnOnce() -> Result<()>,
     ) -> Result<Chunked> {
         let Some((parent, name)) = path.parent().zip(path.file_name()) else {
             return Ok(Chunked::Changed);
         };
-        let mut file = match open_plainly(parent, false)
+        let file = match open_plainly(parent, false)
             .and_then(|directory| open_plain_at(directory.as_fd(), name))
         {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(Chunked::Changed),
             Err(err) => return Ok(Chunked::Unread(err)),
         };
+        opened()?;
+        match self.chunk_opened(file, needed, worker)? {
+            Ok((found, manifest)) if found == *id => Ok(Chunked::Manifest(manifest)),
+            Ok(_) => Ok(Chunked::Changed),
+            Err(err) => Ok(Chunked::Unread(err)),
+        }
+    }
+
+    /// Cut the already-open file, hashing and sealing the same bytes that
+    /// go into its manifest. Source read failures leave no manifest.
+    pub(crate) fn chunk_opened(
+        &self,
+        mut file: impl io::Read,
+        mut needed: impl FnMut(ChunkHash) -> Result<bool>,
+        worker: &mut PackWorker,
+    ) -> Result<io::Result<(ContentId, Manifest)>> {
         let mut spool = self.scratch.bounded_spool(MANIFEST_MEMORY);
         let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
         let mut buffer = Zeroizing::new(Vec::new());
@@ -63,7 +80,7 @@ impl Sealing {
             match cutter.next_chunk(&mut file, &mut buffer) {
                 Ok(true) => {}
                 Ok(false) => break,
-                Err(err) => return Ok(Chunked::Unread(err)),
+                Err(err) => return Ok(Err(err)),
             }
             hasher.update(&buffer);
             let hash = ChunkHash::of(&buffer, &self.naming_key);
@@ -78,15 +95,15 @@ impl Sealing {
                 .context("Source content is too large")?;
             worker.seal(hash, &buffer, &self.naming_key, &mut needed)?;
         }
-        if ContentId::from_bytes(*hasher.finalize().as_bytes()) != *id {
-            return Ok(Chunked::Changed);
-        }
-        Ok(Chunked::Manifest(Manifest {
-            rows: spool.finish(),
-            size,
-            position: 0,
-            offset: 0,
-        }))
+        Ok(Ok((
+            ContentId::from_bytes(*hasher.finalize().as_bytes()),
+            Manifest {
+                rows: spool.finish(),
+                size,
+                position: 0,
+                offset: 0,
+            },
+        )))
     }
 }
 

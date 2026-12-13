@@ -1,13 +1,8 @@
 use super::*;
 use crate::engine::testing::TempRoot;
 use crate::{
-    engine::{lock::CatalogLock, run::Stop},
+    engine::lock::CatalogLock,
     storage::{Store, local::LocalStore, spool::Scratch},
-    utils::{
-        hash::blake3_keyed_bytes,
-        stat::{Observed, Unchecked},
-        tag::CatalogKey,
-    },
 };
 use std::fs;
 use x25519_dalek::PublicKey;
@@ -26,35 +21,8 @@ async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
     let bytes = b"contents";
     fs::write(&source, bytes)?;
     let naming_key = Arc::new(Zeroizing::new([7; 32]));
-    let files = vec![ScannedFile {
-        path: source,
-        hash: blake3_keyed_bytes(bytes, &naming_key),
-        observed: Observed::default(),
-        racy: false,
-        torn: false,
-        weak: Unchecked::NONE,
-    }];
     let scratch = Scratch::new(root);
     let lock = Arc::new(CatalogLock::try_acquire(root, "pack")?);
-    let mut ctx = UploadCtx {
-        catalog: &catalog,
-        config_dir: root,
-        name: "pack",
-        public_key,
-        naming_key: &naming_key,
-        catalog_key: &Arc::new(CatalogKey::from(Zeroizing::new([8; 32]))),
-        scratch: &scratch,
-        files,
-        others: Vec::new(),
-        version: 1,
-        unread: &[],
-        mounts: &[],
-        let_go: &[],
-        skipped_files_log: &root.join("skipped"),
-        progress: None,
-        stop: &Stop::default(),
-        lock: &lock,
-    };
     let targets = Arc::new(
         (1..=2)
             .map(|id| Target {
@@ -66,18 +34,29 @@ async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
             })
             .collect(),
     );
-    let failures = Failures::default();
-    assert!(
-        store(
-            &mut ctx,
-            &targets,
-            &failures,
-            &Recorder::new(catalog.clone(), lock.clone()),
-            &[1, 2],
-        )
-        .await
-        .is_err()
-    );
+    let run = Arc::new(PackRun::new(
+        Recorder::new(catalog.clone(), lock),
+        targets,
+        Sealing {
+            public_key,
+            naming_key,
+            scratch,
+        },
+        Failures::default(),
+        catalog,
+        &[1, 2],
+        false,
+    ));
+    let writers = run.start_scan()?;
+    writers
+        .files()
+        .read(move |packing| {
+            let file = fs::File::open(source)?;
+            assert!(packing.chunk_opened(&file)?.is_ok());
+            Ok(())
+        })
+        .await?;
+    assert!(writers.finish().await.is_err());
     assert_eq!(
         rusqlite::Connection::open(root.join("pack.db"))?.query_row(
             "SELECT count(*) FROM PackCopies",

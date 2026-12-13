@@ -140,20 +140,43 @@ fn hash_opened(
     key: &[u8; 32],
     at_path: impl FnOnce() -> Option<Signature>,
 ) -> Result<Hashed> {
-    let clock = SystemTime::now();
-    let before = Observed::of(&file.metadata()?);
-    let mut hasher = blake3::Hasher::new_keyed(key);
-    let read = hash_from(&mut file, &mut hasher)?;
-    let after = Observed::of(&file.metadata()?).signature;
-    let at_path = at_path();
-    let torn = is_torn(&before.signature, read, &after, at_path.as_ref());
+    let observation = ReadObservation::before(&file)?;
+    let (id, size) = hash_read(&mut file, key)?;
+    Ok(observation.finish(&file, id, size, at_path)?)
+}
 
-    Ok(Hashed {
-        id: ContentId(*hasher.finalize().as_bytes()),
-        observed: before,
-        racy: before.is_racy(clock),
-        torn,
-    })
+/// Keep the descriptor's observation from before a read and check for changes
+/// when the reader has reached EOF.
+pub(crate) struct ReadObservation {
+    pub observed: Observed,
+    clock: SystemTime,
+}
+
+impl ReadObservation {
+    pub(crate) fn before(file: &File) -> io::Result<Self> {
+        let clock = SystemTime::now();
+        Ok(Self {
+            observed: Observed::of(&file.metadata()?),
+            clock,
+        })
+    }
+
+    pub(crate) fn finish(
+        self,
+        file: &File,
+        id: ContentId,
+        size: u64,
+        at_path: impl FnOnce() -> Option<Signature>,
+    ) -> io::Result<Hashed> {
+        let after = Observed::of(&file.metadata()?).signature;
+        let at_path = at_path();
+        Ok(Hashed {
+            id,
+            observed: self.observed,
+            racy: self.observed.is_racy(self.clock),
+            torn: is_torn(&self.observed.signature, size, &after, at_path.as_ref()),
+        })
+    }
 }
 
 /// Whether a file `seen` before a read of `read` bytes changed while it was
@@ -249,22 +272,28 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<blake3::Ha
     Ok(hasher.finalize())
 }
 
+pub(crate) fn hash_read(mut file: impl Read, key: &[u8; 32]) -> io::Result<(ContentId, u64)> {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    let len = hash_from(&mut file, &mut hasher)?;
+    Ok((ContentId(*hasher.finalize().as_bytes()), len))
+}
+
 /// Feed what `file` has left to `hasher`; the number of bytes read.
-fn hash_from(file: &mut File, hasher: &mut blake3::Hasher) -> Result<u64> {
+fn hash_from(file: &mut impl Read, hasher: &mut blake3::Hasher) -> io::Result<u64> {
     let mut buf = Zeroizing::new(vec![0_u8; 65_536]);
     let mut read = 0_u64;
     loop {
         let size = match file.read(&mut buf) {
             Ok(size) => size,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         };
         if size == 0 {
             break;
         }
         let chunk = buf
             .get(..size)
-            .ok_or_else(|| anyhow::anyhow!("Invalid read buffer size"))?;
+            .ok_or_else(|| io::Error::other("Invalid read buffer size"))?;
         hasher.update(chunk);
         read = read.saturating_add(length(chunk));
     }

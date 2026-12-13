@@ -131,21 +131,20 @@ impl Scratch {
                 left.checked_sub(max)
             })
             .is_ok();
-        let body = if reserved {
+        if reserved {
             let share = PackMemory {
                 budget: self.pack_budget.clone(),
                 len: max,
             };
             // Reserve once so growing a pack never needs two allocations.
+            // An address-space limit can prevent an allocation even with
+            // room in the pack budget. Give back the reservation and spill.
             let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(max)
-                .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
-            Body::Memory(bytes, Some(share))
-        } else {
-            Body::File(self.file()?)
-        };
-        Ok(self.spool_into(body))
+            if bytes.try_reserve_exact(max).is_ok() {
+                return Ok(self.spool_into(Body::Memory(bytes, Some(share))));
+            }
+        }
+        Ok(self.spool_into(Body::File(self.file()?)))
     }
 
     fn spool_into(&self, body: Body) -> Spool {
@@ -544,6 +543,21 @@ mod tests {
             first.pack_budget.available(),
             second.pack_budget.available()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_pack_allocation_spills_and_returns_its_reservation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scratch = Scratch::with_pack_budget(dir.path(), usize::MAX);
+        let mut pack = scratch.pack_spool(usize::MAX)?;
+        pack.write_all(b"spilled pack")?;
+        let pack = pack.finish();
+        assert_eq!(pack.in_memory(), None);
+        assert_eq!(scratch.pack_memory_left(), usize::MAX);
+        let mut bytes = Vec::new();
+        pack.write_to(&mut bytes)?;
+        assert_eq!(bytes, b"spilled pack");
         Ok(())
     }
 

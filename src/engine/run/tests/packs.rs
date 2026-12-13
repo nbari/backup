@@ -5,6 +5,7 @@ use crate::{
         create::{CreateBackupRequest, created},
         pack::PackBuilder,
         recover::Recovery,
+        restore::{RestoreOptions, restore, select},
         testing::{namespace_dir, set_destinations},
     },
     storage::{
@@ -79,6 +80,25 @@ impl PackBackup {
 
     async fn run(&self) -> Result<RunBackupResult> {
         run(self.request(None)?).await
+    }
+
+    async fn restored(&self, version: i64, path: &Path) -> Result<Vec<u8>> {
+        let output = TempRoot::new()?;
+        let selection =
+            select(self.root.path(), "pack", None, Some(version))?.context("missing version")?;
+        let phrase = Mnemonic::parse_in_normalized(Language::English, &self.phrase)?;
+        let report = restore(
+            selection,
+            &phrase,
+            &RestoreOptions {
+                into: output.path().to_path_buf(),
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert_eq!(report.restored, report.selected);
+        Ok(fs::read(output.path().join(path.strip_prefix("/")?))?)
     }
 
     fn catalog(&self) -> Result<SqliteCatalog> {
@@ -579,6 +599,8 @@ async fn backfill_pages_distinct_chunks_and_skips_a_rejected_pack_read() -> Resu
     let backup = PackBackup::new(1)?;
     let path = backup.source()?.join("many repeated chunks");
     fs::File::create(&path)?.set_len(257 * 1024 * 1024)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+        .await;
     backup.run().await?;
     assert_eq!(count(&backup.raw()?, "ContentChunks")?, 257);
     assert_eq!(count(&backup.raw()?, "Chunks")?, 1);
@@ -927,6 +949,88 @@ async fn a_writer_error_wakes_the_builder_waiting_on_the_full_queue() -> Result<
 }
 
 #[tokio::test]
+async fn a_stop_mid_scan_leaves_no_version_and_the_next_run_takes_up_its_pack() -> Result<()> {
+    for put in [false, true] {
+        let backup = PackBackup::new(1)?;
+        let path = backup.source()?.join("file");
+        fs::write(&path, b"previous version")?;
+        let previous = backup.run().await?;
+        let mut bytes = Vec::new();
+        for chunk in 0..5_u8 {
+            bytes.resize(bytes.len() + 1024 * 1024, chunk);
+        }
+        fs::write(&path, &bytes)?;
+        // The first pack reaches the writer while the file is still being
+        // read. Stop before the put, or after the put but before its commit.
+        let raw = backup.raw()?;
+        if put {
+            raw.execute_batch(
+                "CREATE TRIGGER stop_mid_scan BEFORE INSERT ON PackCopies
+                 BEGIN SELECT RAISE(ABORT, 'stop mid-scan'); END",
+            )?;
+        }
+        let hook = Hooks {
+            before_write: (!put).then(|| Arc::new(|_, _| anyhow::bail!("stop mid-scan")) as _),
+            queue_full: Some(Arc::new(tokio::sync::Notify::new())),
+            ..Hooks::default()
+        };
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            HOOKS.scope(hook, backup.run()),
+        )
+        .await?;
+        assert!(matches!(stopped, Err(err) if format!("{err:#}").contains("stop mid-scan")));
+        assert_eq!((count(&raw, "Versions")?, count(&raw, "Contents")?), (1, 1));
+        let catalog = backup.catalog()?;
+        let dest = catalog
+            .destinations()?
+            .first()
+            .context("missing destination")?
+            .id;
+        let intent = catalog
+            .write_intents(&[dest])?
+            .pop()
+            .context("missing write intent")?;
+        let store = backup.store(0)?;
+        assert_eq!(
+            store
+                .list_packs()
+                .await?
+                .iter()
+                .any(|(hash, _)| *hash == intent.hash),
+            put
+        );
+        raw.execute_batch("DROP TRIGGER IF EXISTS stop_mid_scan")?;
+
+        let (hook, opens) = count_opens();
+        let result = HOOKS.scope(hook, backup.run()).await?;
+        assert_eq!(
+            (
+                result.version,
+                result.read_files,
+                opens.load(Ordering::Relaxed)
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(catalog.write_intents(&[dest])?, []);
+        assert_eq!(
+            store
+                .list_packs()
+                .await?
+                .iter()
+                .any(|(hash, _)| *hash == intent.hash),
+            put
+        );
+        assert_eq!(
+            backup.restored(previous.version, &path).await?,
+            b"previous version"
+        );
+        assert_eq!(backup.restored(result.version, &path).await?, bytes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_next_run_takes_up_stops_after_proposal_and_after_put() -> Result<()> {
     for put in [false, true] {
         let backup = PackBackup::new(1)?;
@@ -1090,21 +1194,208 @@ async fn a_carried_subtree_spanning_pages_is_backfilled_and_restorable() -> Resu
     Ok(())
 }
 
+fn count_opens() -> (Hooks, Arc<AtomicUsize>) {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let hook = Hooks {
+        source_opened: Some(Arc::new({
+            let opens = opens.clone();
+            move |_| {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })),
+        ..Hooks::default()
+    };
+    (hook, opens)
+}
+
 #[tokio::test]
-async fn a_source_changed_after_scan_is_not_recorded_as_the_scanned_content() -> Result<()> {
+async fn new_changed_and_rehashed_files_open_once_and_stable_files_stay_closed() -> Result<()> {
     let backup = PackBackup::new(1)?;
     let path = backup.source()?.join("file");
+    let other = backup.source()?.join("other");
     fs::write(&path, b"scanned")?;
+    fs::write(&other, b"another file")?;
+    let (hook, opens) = count_opens();
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+        .await;
+    let change = path.clone();
     let progress: ProgressCallback = Arc::new(move |event| {
         if matches!(event, RunProgress::StorePhaseStarted(_)) {
-            assert!(fs::write(&path, b"changed after scan").is_ok());
+            assert!(fs::write(&change, b"changed after scan").is_ok());
         }
     });
-    let result = run(backup.request(Some(progress))?).await?;
+
+    let first = HOOKS
+        .scope(hook.clone(), run(backup.request(Some(progress))?))
+        .await?;
+    assert_eq!((first.read_files, opens.swap(0, Ordering::Relaxed)), (2, 2));
+    assert_eq!(backup.restored(first.version, &path).await?, b"scanned");
+
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+        .await;
+    let changed = HOOKS.scope(hook.clone(), backup.run()).await?;
+    assert_eq!(
+        (changed.read_files, opens.swap(0, Ordering::Relaxed)),
+        (1, 1)
+    );
+    assert_eq!(
+        backup.restored(changed.version, &path).await?,
+        b"changed after scan"
+    );
+
+    let unchanged = HOOKS.scope(hook.clone(), backup.run()).await?;
+    assert_eq!(
+        (unchanged.read_files, opens.swap(0, Ordering::Relaxed)),
+        (0, 0)
+    );
+
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let rehashed = HOOKS.scope(hook, run(request)).await?;
+    assert_eq!((rehashed.read_files, opens.load(Ordering::Relaxed)), (2, 2));
+    assert_eq!(
+        backup.restored(rehashed.version, &other).await?,
+        b"another file"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_torn_file_restores_the_bytes_read_and_is_opened_again() -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("file");
+    let prefix = vec![b'a'; 1024 * 1024];
+    let mut original = prefix.clone();
+    original.extend_from_slice(b"old");
+    fs::write(&path, &original)?;
+    let opens = AtomicUsize::new(0);
+    let hook = Hooks {
+        before_seal_lookup: Some(Arc::new({
+            let (path, renamed) = (path.clone(), backup.root.path().join("renamed"));
+            move || {
+                if opens.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+                    file.seek(SeekFrom::Start(1024 * 1024))?;
+                    file.write_all(b"tail read later")?;
+                    fs::rename(&path, &renamed)?;
+                    fs::write(&path, b"replacement")?;
+                }
+                Ok(())
+            }
+        })),
+        ..Hooks::default()
+    };
+    let first = HOOKS.scope(hook, backup.run()).await?;
+    assert_eq!(
+        (first.read_files, first.torn_files, first.skipped_entries),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        backup.raw()?.query_row(
+            "SELECT Entries.torn, StatCache.size, Contents.size
+             FROM Entries JOIN StatCache USING (entry_id) JOIN Contents USING (content_id)",
+            [],
+            |row| Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?
+            )),
+        )?,
+        (
+            true,
+            i64::try_from(original.len())?,
+            i64::try_from(prefix.len() + b"tail read later".len())?
+        )
+    );
+    let mut expected = prefix;
+    expected.extend_from_slice(b"tail read later");
+    assert_eq!(backup.restored(first.version, &path).await?, expected);
+
+    let (hook, opens) = count_opens();
+    let second = HOOKS.scope(hook, backup.run()).await?;
+    assert_eq!(
+        (
+            second.read_files,
+            second.torn_files,
+            opens.load(Ordering::Relaxed)
+        ),
+        (1, 0, 1)
+    );
+    assert_eq!(
+        backup.restored(second.version, &path).await?,
+        b"replacement"
+    );
+    assert_eq!(backup.restored(first.version, &path).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_racy_file_is_opened_once_in_each_run() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("file");
+    fs::write(&path, b"with a future mtime")?;
+    fs::File::open(&path)?
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))?;
+    let (hook, opens) = count_opens();
+    for _ in 0..2 {
+        let result = HOOKS.scope(hook.clone(), backup.run()).await?;
+        assert_eq!(
+            (result.read_files, opens.swap(0, Ordering::Relaxed)),
+            (1, 1)
+        );
+        let racy = backup
+            .raw()?
+            .query_row("SELECT racy FROM StatCache", [], |row| {
+                row.get::<_, bool>(0)
+            })?;
+        assert!(racy);
+        assert_eq!(
+            backup.restored(result.version, &path).await?,
+            b"with a future mtime"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_destination_refused_before_the_scan_stays_incomplete() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("file");
+    fs::write(&path, b"new content")?;
+    let dest = backup
+        .destinations
+        .first()
+        .context("missing destination")?
+        .clone();
+    let away = backup.root.path().join("away");
+    fs::rename(&dest, &away)?;
+    let hook = Hooks {
+        source_opened: Some(Arc::new(move |_| {
+            fs::rename(&away, &dest)?;
+            Ok(())
+        })),
+        ..Hooks::default()
+    };
+    let result = HOOKS.scope(hook, backup.run()).await?;
+    let [report] = result.destinations.as_slice() else {
+        anyhow::bail!("expected one destination report");
+    };
+    assert!(matches!(report.outcome, DestinationOutcome::Failed(_)));
+    assert!(!report.held && !report.sealed);
+    assert_eq!((result.read_files, result.stored_packs), (1, 0));
     let catalog = backup.catalog()?;
-    assert_eq!(result.skipped_entries, 1);
-    assert_eq!(catalog.count_rows("Contents")?, 0);
-    assert_eq!(catalog.restore_entries(result.version)?, []);
+    assert_eq!(catalog.latest_version()?, Some(result.version));
+    assert_eq!(
+        catalog
+            .restore_entries(result.version)?
+            .first()
+            .context("missing entry")?
+            .hash,
+        blake3_keyed_bytes(b"new content", &backup.naming)
+    );
     Ok(())
 }
 
