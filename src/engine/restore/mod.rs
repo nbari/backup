@@ -18,7 +18,7 @@ mod packs;
 mod plan;
 mod planned;
 
-pub(super) use planned::scratch_root;
+pub(super) use planned::SCRATCH_PREFIX;
 
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
@@ -76,6 +76,11 @@ impl Selection {
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.files.len() + self.others.len() + self.above.len()
+    }
+
+    /// Scratch entries already present in the temporary base.
+    pub(crate) fn existing_scratch(&self, temp_dir: Option<&Path>) -> Vec<PathBuf> {
+        planned::existing_scratch(temp_dir.unwrap_or(&self.config_dir))
     }
 
     /// For each configured destination, whether it holds the version in full.
@@ -374,6 +379,7 @@ pub async fn restore(
     crate::engine::walk::raise_descriptor_limit();
 
     let (private_key, naming_key) = keys_of(&catalog, mnemonic, &name)?;
+    let temp_dir = options.temp_dir.as_deref().unwrap_or(&config_dir);
     let mut report = RestoreReport {
         version,
         selected: files.len(),
@@ -401,10 +407,6 @@ pub async fn restore(
     else {
         return Ok(report);
     };
-    let scratch = planned::prepare_scratch(
-        options.temp_dir.as_deref().unwrap_or(&config_dir),
-        !files.is_empty(),
-    )?;
     let keys = packs::PackKeys::new(public_key);
     let Place {
         output,
@@ -438,7 +440,7 @@ pub async fn restore(
     directories.sort_by(|a, b| a.path.cmp(&b.path));
     let made = make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
-    let restored = restore_with_scratch(&context, files, scratch, &mut report).await;
+    let restored = restore_with_scratch(&context, files, temp_dir, &mut report).await;
 
     // Settle directories after files, links, pipes and scratch cleanup.
     make_specials(&context, &specials, &mut report).await;
@@ -456,12 +458,13 @@ pub async fn restore(
 async fn restore_with_scratch(
     context: &Context<'_>,
     files: Vec<RestoreEntry>,
-    scratch: Option<(planned::WorkDirectory, crate::storage::spool::Scratch)>,
+    temp_dir: &Path,
     report: &mut RestoreReport,
 ) -> Result<()> {
-    let Some((directory, scratch)) = scratch else {
+    if files.is_empty() {
         return Ok(());
-    };
+    }
+    let (directory, scratch) = planned::scratch(temp_dir)?;
     let restored = planned::restore_files(context, files, directory.path(), &scratch, report).await;
     drop(scratch);
     let path = directory.path().to_path_buf();
@@ -1927,12 +1930,62 @@ mod tests {
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(look(&temp_dir)?, look(&source)?);
         assert_eq!(fs::read(temp_dir.join("file"))?, b"restored");
-        assert_eq!(
-            fs::read_dir(temp_dir.join(planned::SCRATCH_ROOT))?.count(),
-            0
-        );
+        assert_eq!(fs::read_dir(&temp_dir)?.count(), 1);
         fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(source, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_directory_only_restore_needs_no_temporary_directory() -> Result<()> {
+        let fx = backup(1)?;
+        fs::create_dir(fx.src.join("empty"))?;
+        fx.run().await?;
+
+        let out = fx.out("directory-only");
+        let temp_dir = fx.out("missing-temporary-base");
+        let selection =
+            select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
+        let report = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                temp_dir: Some(temp_dir.clone()),
+                into: out.clone(),
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.selected, 0);
+        assert!(fx.restored(&out, "empty").is_dir());
+        assert!(!temp_dir.exists());
+
+        fs::create_dir(&temp_dir)?;
+        let stale = temp_dir.join(".backup-restore-earlier");
+        fs::create_dir(&stale)?;
+        fs::write(stale.join("plan.sqlite"), b"left behind")?;
+        let selection =
+            select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
+        assert_eq!(
+            selection.existing_scratch(Some(&temp_dir)),
+            std::slice::from_ref(&stale)
+        );
+        let report = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                temp_dir: Some(temp_dir.clone()),
+                into: out,
+                overwrite: true,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(fs::read_dir(&temp_dir)?.count(), 1);
+        assert_eq!(fs::read(stale.join("plan.sqlite"))?, b"left behind");
         Ok(())
     }
 

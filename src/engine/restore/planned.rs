@@ -7,16 +7,11 @@ use super::{
     restore_content, unavailable,
 };
 use crate::{db::sqlite::RestoreEntry, storage::spool::Scratch, utils::format::escaped_path};
-use anyhow::{Context as _, Result, ensure};
-use rustix::{
-    fd::OwnedFd,
-    fs::{FlockOperation, Mode, OFlags, flock, fstat, open, openat},
-    io::Errno,
-};
+use anyhow::{Context as _, Result};
 use std::{
     collections::VecDeque,
-    fs::{self, DirBuilder, File, Permissions},
-    os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt},
+    fs::{self, File, Permissions},
+    os::unix::fs::{FileExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -24,131 +19,37 @@ use std::{
 /// Each open stage holds its file and the directories needed to publish it.
 pub(super) const STAGED_FILE_BUDGET: usize = 16;
 
-/// The name of the directory that holds restore work at its temporary base.
-pub(super) const SCRATCH_ROOT: &str = ".backup-restore";
+/// The prefix of a restore's private work directory.
+pub(in crate::engine) const SCRATCH_PREFIX: &str = ".backup-restore-";
 
-/// Where restore keeps its private work directories at this temporary base.
-pub(in crate::engine) fn scratch_root(base: &Path) -> PathBuf {
-    base.join(SCRATCH_ROOT)
-}
-
-const WORK_PREFIX: &str = "work-";
-const WORK_SUFFIX_LEN: usize = 16;
-const OPEN_DIRECTORY: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-
-pub(super) struct WorkDirectory {
-    directory: tempfile::TempDir,
-    _lock: OwnedFd,
-}
-
-impl WorkDirectory {
-    pub fn path(&self) -> &Path {
-        self.directory.path()
-    }
-
-    pub fn close(self) -> std::io::Result<()> {
-        self.directory.close()
-    }
-}
-
-pub(super) fn prepare_scratch(
-    base: &Path,
-    needed: bool,
-) -> Result<Option<(WorkDirectory, Scratch)>> {
-    let root = scratch_root(base);
-    prepare_at(&root, needed)
-        .with_context(|| format!("cannot prepare restore scratch in {}", escaped_path(&root)))
-}
-
-fn prepare_at(root: &Path, needed: bool) -> Result<Option<(WorkDirectory, Scratch)>> {
-    if needed {
-        match DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let parent = match open(root, OPEN_DIRECTORY, Mode::empty()) {
-        Ok(parent) => parent,
-        Err(Errno::NOENT) if !needed => return Ok(None),
-        Err(err) => return Err(err.into()),
+pub(super) fn existing_scratch(base: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
     };
-    let stat = fstat(&parent)?;
-    ensure!(
-        stat.st_uid == rustix::process::geteuid().as_raw()
-            && !Mode::from_raw_mode(stat.st_mode).intersects(Mode::RWXG | Mode::RWXO),
-        "the scratch directory must be private to its owner"
-    );
-
-    // A new directory is locked before another restore can look for stale work.
-    flock(&parent, FlockOperation::LockExclusive)?;
-    sweep(root, &parent)?;
-    if !needed {
-        return Ok(None);
-    }
-
-    let directory = tempfile::Builder::new()
-        .prefix(WORK_PREFIX)
-        .rand_bytes(WORK_SUFFIX_LEN)
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(root)?;
-    let lock = open(directory.path(), OPEN_DIRECTORY, Mode::empty())?;
-    flock(&lock, FlockOperation::LockExclusive)?;
-    let scratch = Scratch::ready(directory.path())?;
-    Ok(Some((
-        WorkDirectory {
-            directory,
-            _lock: lock,
-        },
-        scratch,
-    )))
+    let mut paths: Vec<_> = entries
+        .filter_map(std::io::Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(SCRATCH_PREFIX.as_bytes())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort_unstable();
+    paths
 }
 
-fn sweep(root: &Path, parent: &OwnedFd) -> Result<()> {
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .strip_prefix(WORK_PREFIX.as_bytes())
-            .is_some_and(|suffix| {
-                suffix.len() == WORK_SUFFIX_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
-            })
-        {
-            continue;
-        }
-        let child = match openat(parent, entry.file_name(), OPEN_DIRECTORY, Mode::empty()) {
-            Ok(child) => child,
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
-            Err(err) => return Err(err.into()),
-        };
-        match flock(&child, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {
-                let path = entry.path();
-                if let Err(err) = fs::remove_dir_all(&path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "cannot remove stale restore scratch {}",
-                            escaped_path(&path)
-                        )
-                    });
-                }
-            }
-            Err(Errno::WOULDBLOCK) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn scratch(base: &Path) -> Result<(WorkDirectory, Scratch)> {
-    prepare_scratch(base, true)?.context("no restore scratch was created")
+pub(super) fn scratch(base: &Path) -> Result<(tempfile::TempDir, Scratch)> {
+    let prepare = || -> Result<_> {
+        let directory = tempfile::Builder::new()
+            .prefix(SCRATCH_PREFIX)
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(base)?;
+        let scratch = Scratch::ready(directory.path())?;
+        Ok((directory, scratch))
+    };
+    prepare().with_context(|| format!("cannot prepare restore scratch in {}", escaped_path(base)))
 }
 
 pub(super) async fn restore_files(
@@ -600,25 +501,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_next_restore_sweeps_only_unlocked_scratch() -> Result<()> {
+    fn scratch_is_private_and_existing_entries_are_left_alone() -> Result<()> {
         let base = tempfile::tempdir()?;
         let (stale, _) = scratch(base.path())?;
-        let (held, _) = scratch(base.path())?;
-        let WorkDirectory {
-            directory,
-            _lock: lock,
-        } = stale;
-        let stale_path = directory.keep();
-        drop(lock);
-        fs::write(stale_path.join("plan.sqlite"), b"stale")?;
-        fs::write(held.path().join("plan.sqlite"), b"held")?;
+        let stale = stale.keep();
+        fs::write(stale.join("plan.sqlite"), b"stale")?;
+        let foreign = base.path().join(format!("{SCRATCH_PREFIX}foreign"));
+        fs::write(&foreign, b"other data")?;
+        let (live, _) = scratch(base.path())?;
 
+        let mut paths = vec![foreign.clone(), live.path().to_path_buf(), stale.clone()];
+        paths.sort_unstable();
+        assert_eq!(existing_scratch(base.path()), paths);
         let (next, _) = scratch(base.path())?;
-        assert!(!stale_path.exists());
-        assert_eq!(fs::read(held.path().join("plan.sqlite"))?, b"held");
+        assert_eq!(
+            fs::metadata(next.path())?.permissions().mode() & 0o777,
+            0o700
+        );
+        let next_path = next.path().to_path_buf();
         next.close()?;
-        held.close()?;
-        assert_eq!(fs::read_dir(base.path().join(SCRATCH_ROOT))?.count(), 0);
+        assert!(!next_path.exists());
+        assert_eq!(fs::read(stale.join("plan.sqlite"))?, b"stale");
+        assert_eq!(fs::read(foreign)?, b"other data");
+        assert!(live.path().is_dir());
         Ok(())
     }
 }

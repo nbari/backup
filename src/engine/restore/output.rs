@@ -1901,6 +1901,7 @@ fn remove_own(private: &Private, name: &OsStr, inode: Inode) -> std::result::Res
 }
 
 /// Remove an empty directory this restore made, while its name still names it.
+/// The remaining race can remove only an empty directory in a parent another user can write.
 fn remove_directory(
     parent: &OwnedFd,
     name: &OsStr,

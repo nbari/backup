@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::{fs, io::AsyncReadExt};
@@ -712,13 +712,15 @@ impl BlobStore for LocalStore {
             )));
         }
         let mut file = file.into_std().await;
+        let cancel = CancelRead::default();
+        let cancelled = Arc::clone(&cancel.0);
         tokio::task::spawn_blocking(move || {
             let len = range.end - range.start;
             file.seek(SeekFrom::Start(range.start))?;
             let mut read = file.take(len);
-            let mut buffer = vec![0; 64 * 1024];
+            let mut buffer = vec![0; READ_LEN];
             loop {
-                let n = match read.read(&mut buffer) {
+                let n = match read_block(&mut read, &mut buffer, &cancelled) {
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     result => result?,
                 };
@@ -756,26 +758,28 @@ impl BlobStore for LocalStore {
         let file = self.open_object_async(key).await?;
         let metadata = file.metadata().await?;
         if !metadata.is_file() {
-            return Err(anyhow!("not a regular file: {}", path.display()));
+            return Err(anyhow!("not a regular file: {}", escaped_path(&path)));
         }
         if metadata.len() != len {
             return Err(
                 anyhow::Error::new(OtherLength { wanted: len }).context(format!(
                     "{} is {} bytes long",
-                    path.display(),
+                    escaped_path(&path),
                     metadata.len()
                 )),
             );
         }
 
         let file = file.into_std().await;
-        let read = move || read_whole(file, len, sink);
+        let cancel = CancelRead::default();
+        let cancelled = Arc::clone(&cancel.0);
+        let read = move || read_whole(file, len, sink, &cancelled);
         tokio::task::spawn_blocking(read).await?.map_err(|err| {
             // What the sink did not take is not about this file.
             if err.is::<SinkFailed>() {
                 err
             } else {
-                err.context(format!("cannot read {}", path.display()))
+                err.context(format!("cannot read {}", escaped_path(&path)))
             }
         })
     }
@@ -854,17 +858,48 @@ fn read_exactly(mut file: std::fs::File, start: u64, length: u64) -> Result<Vec<
 /// How much of an object is read at a time.
 const READ_LEN: usize = 64 * 1024;
 
+/// Stop a blocking reader between blocks if its caller drops the read.
+#[derive(Default)]
+struct CancelRead(Arc<AtomicBool>);
+
+impl Drop for CancelRead {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_block(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    cancelled: &AtomicBool,
+) -> io::Result<usize> {
+    let stopped = || io::Error::other("the object read was cancelled");
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(stopped());
+    }
+    let read = reader.read(buffer)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(stopped());
+    }
+    Ok(read)
+}
+
 /// Read `file`, which is to be `len` bytes long, from its first byte to its
 /// end into `sink`. It is read until it ends: a file that goes on past `len`
 /// is not the object that was asked for ([`OtherLength`]), like one that ends
 /// before. So the sink is given back with the whole object in it or not at
 /// all, and no more than a part past `len` is ever read. Nothing of the bytes
 /// past `len` reaches the sink.
-fn read_whole<W: Write>(mut file: std::fs::File, len: u64, mut sink: W) -> Result<W> {
+fn read_whole<W: Write>(
+    mut file: std::fs::File,
+    len: u64,
+    mut sink: W,
+    cancelled: &AtomicBool,
+) -> Result<W> {
     let mut buffer = vec![0_u8; READ_LEN];
     let mut read = 0_u64;
     loop {
-        let size = match file.read(&mut buffer) {
+        let size = match read_block(&mut file, &mut buffer, cancelled) {
             Ok(0) => break,
             Ok(size) => size,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -2547,6 +2582,80 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn dropping_a_local_read_stops_filling_its_spool() -> Result<()> {
+        use crate::storage::spool::{Scratch, Spool};
+        use std::{sync::mpsc, time::Duration};
+        use tokio::sync::oneshot;
+
+        struct PausedSpool {
+            spool: Option<Spool>,
+            paused: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
+            finished: Option<oneshot::Sender<u64>>,
+        }
+
+        impl Write for PausedSpool {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let spool = self
+                    .spool
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("no spool"))?;
+                let written = spool.write(bytes)?;
+                if let Some((started, resume)) = self.paused.take() {
+                    let _ = started.send(());
+                    resume.recv().map_err(io::Error::other)?;
+                }
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for PausedSpool {
+            fn drop(&mut self) {
+                if let (Some(spool), Some(finished)) = (self.spool.take(), self.finished.take()) {
+                    let _ = finished.send(spool.finish().digest().len);
+                }
+            }
+        }
+
+        let (dir, store) = store()?;
+        let key = ObjectKey::Catalog(generation(1)?);
+        let bytes = vec![7; READ_LEN * 3];
+        let len = u64::try_from(bytes.len())?;
+        store.put(&key, &bytes).await?;
+        let deadline = Duration::from_secs(5);
+        for whole in [true, false] {
+            let (started, wait) = oneshot::channel();
+            let (resume, paused) = mpsc::channel();
+            let (finished, done) = oneshot::channel();
+            let sink = PausedSpool {
+                spool: Some(Scratch::new(dir.path()).keeping_in_memory(0).spool()),
+                paused: Some((started, paused)),
+                finished: Some(finished),
+            };
+            let (store, key) = (store.clone(), key.clone());
+            let read = tokio::spawn(async move {
+                if whole {
+                    store.get_whole_into(&key, len, sink).await
+                } else {
+                    store.get_range_into(&key, 0..len, sink).await
+                }
+            });
+            tokio::time::timeout(deadline, wait).await??;
+            read.abort();
+            assert!(read.await.is_err_and(|err| err.is_cancelled()));
+            resume.send(())?;
+            assert_eq!(
+                tokio::time::timeout(deadline, done).await??,
+                READ_LEN as u64
+            );
+        }
+        Ok(())
+    }
+
     /// A file that is not as long as the object when it is read is not the
     /// object, whatever its length was when it was opened: one that goes on
     /// does not give its beginning, and one that ends before gives no part.
@@ -2555,15 +2664,25 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("object");
         let other_length = |len: u64| {
-            read_whole(std::fs::File::open(&path)?, len, Vec::new())
-                .err()
-                .and_then(|error| error.downcast_ref::<OtherLength>().copied())
-                .ok_or_else(|| anyhow!("{len} bytes were read as the object"))
+            read_whole(
+                std::fs::File::open(&path)?,
+                len,
+                Vec::new(),
+                &AtomicBool::new(false),
+            )
+            .err()
+            .and_then(|error| error.downcast_ref::<OtherLength>().copied())
+            .ok_or_else(|| anyhow!("{len} bytes were read as the object"))
         };
 
         std::fs::write(&path, [7; 4096])?;
         assert_eq!(
-            read_whole(std::fs::File::open(&path)?, 4096, Vec::new())?,
+            read_whole(
+                std::fs::File::open(&path)?,
+                4096,
+                Vec::new(),
+                &AtomicBool::new(false)
+            )?,
             [7; 4096]
         );
 
@@ -2576,7 +2695,13 @@ mod tests {
         // saying so.
         std::fs::write(&path, vec![7; 5 * READ_LEN])?;
         let wanted = u64::try_from(2 * READ_LEN)?;
-        let error = read_whole(std::fs::File::open(&path)?, wanted, UpTo(wanted)).err();
+        let error = read_whole(
+            std::fs::File::open(&path)?,
+            wanted,
+            UpTo(wanted),
+            &AtomicBool::new(false),
+        )
+        .err();
         assert_eq!(
             error.and_then(|error| error.downcast_ref::<OtherLength>().copied()),
             Some(OtherLength { wanted })
@@ -2587,7 +2712,12 @@ mod tests {
             assert_eq!(other_length(4096)?, OtherLength { wanted: 4096 });
         }
         assert_eq!(
-            read_whole(std::fs::File::open(&path)?, 0, Vec::new())?,
+            read_whole(
+                std::fs::File::open(&path)?,
+                0,
+                Vec::new(),
+                &AtomicBool::new(false)
+            )?,
             Vec::<u8>::new()
         );
 

@@ -264,10 +264,12 @@ configuration directory by default).
 `Scratch::ready` checks the directory before work starts. The spool computes
 the stored-byte digest as it writes. Pack copies stream through the spool.
 Restore prefetches one pack or merged range while it decodes another. Each
-spool spills above 4 MiB. The plan and spools share a locked private directory under `.backup-restore`
-in `--temp-dir` or the configuration directory. Restore sweeps unlocked
-work directories at that location and removes its own before settling
-directory attributes. A run skips only `<config_dir>/.backup-restore`.
+spool spills above 4 MiB. Each restore that needs a plan makes a private
+`.backup-restore-*` directory in `--temp-dir` or the configuration directory,
+and removes it before settling directory attributes. A killed restore leaves
+its directory behind. The next restore reports existing entries with that
+prefix in its temporary base and leaves them in place. A run skips entries
+with that prefix directly inside the configuration directory.
 Point `--temp-dir` outside the backup sources because a run scans restore
 scratch inside a source like any other data.
 

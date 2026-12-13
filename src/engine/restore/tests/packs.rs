@@ -898,7 +898,6 @@ async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -
     let out = fx.out("refused-source");
     let context = read_context(&fx, &out, &sources)?;
     let selection = select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
-    let scratch = planned::prepare_scratch(&fx.cfg, true)?;
     let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = attempts.clone();
     let mut report = RestoreReport::default();
@@ -912,7 +911,7 @@ async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -
                         .push((hash, id));
                 }
             }),
-            restore_with_scratch(&context, selection.files, scratch, &mut report),
+            restore_with_scratch(&context, selection.files, &fx.cfg, &mut report),
         )
         .await?;
     drop(socket);

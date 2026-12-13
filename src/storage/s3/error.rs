@@ -73,6 +73,8 @@ pub enum Kind {
     Server(u16),
     /// No answer in time.
     Timeout,
+    /// A connection could not be made before sending the request.
+    Unreachable,
     /// The connection failed before a response was received.
     Transport,
     /// An object response began but its body could not be read in full.
@@ -98,6 +100,13 @@ impl Kind {
     pub fn of(err: &ClientError) -> Self {
         match err {
             ClientError::Api(api) => Self::of_status(api.status, err.code()),
+            ClientError::Http(_)
+            | ClientError::Transport { .. }
+            | ClientError::ResponseTimeout { .. }
+                if err.nothing_sent() =>
+            {
+                Self::Unreachable
+            }
             ClientError::ResponseTimeout { .. } => Self::Timeout,
             ClientError::Http(err) if err.is_timeout() => Self::Timeout,
             // A body cut short is told as one that cannot be decoded: it is
@@ -150,7 +159,8 @@ impl Kind {
     pub const fn is_transient(self) -> bool {
         matches!(
             self,
-            Self::Transport
+            Self::Unreachable
+                | Self::Transport
                 | Self::BodyInterrupted
                 | Self::Timeout
                 | Self::Throttled
@@ -187,6 +197,7 @@ impl fmt::Display for Kind {
             Self::Server(status) => write!(f, "an error of the server ({status})"),
             Self::Timeout => f.write_str("no answer in time"),
             Self::BodyInterrupted => f.write_str("the response body was interrupted"),
+            Self::Unreachable => f.write_str("the connection failed before sending the request"),
             Self::Transport => f.write_str("the connection failed"),
             Self::Protocol(what) => write!(f, "{what}"),
             Self::Precondition => f.write_str("an object is at its name already"),
@@ -283,6 +294,17 @@ mod tests {
         assert!(Kind::Server(503).is_transient() && Kind::Throttled.is_transient());
         assert!(!Kind::Server(501).is_transient() && !Kind::AccessDenied.is_transient());
         assert!(!Kind::Precondition.is_transient() && !Kind::Conflict.is_transient());
+    }
+
+    #[test]
+    fn only_a_connect_timeout_is_unreachable() {
+        for (phase, kind) in [("connect", Kind::Unreachable), ("response", Kind::Timeout)] {
+            let err = ClientError::ResponseTimeout {
+                endpoint: "127.0.0.1:1".to_string(),
+                phase,
+            };
+            assert_eq!(Kind::of(&err), kind);
+        }
     }
 
     #[test]

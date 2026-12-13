@@ -485,7 +485,7 @@ fn connection_failed(err: &anyhow::Error) -> bool {
             cause.downcast_ref::<S3Error>(),
             Some(S3Error {
                 op: Op::Get,
-                kind: Kind::Transport,
+                kind: Kind::Unreachable,
                 ..
             })
         )
@@ -680,7 +680,7 @@ mod tests {
             .context("missing request")?;
         let err = S3Error {
             op: Op::Get,
-            kind: Kind::Transport,
+            kind: Kind::Unreachable,
             destination: alternate.name.clone(),
             object: pack.hash.to_string(),
         };

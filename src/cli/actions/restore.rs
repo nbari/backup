@@ -68,6 +68,12 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         overwrite,
         wider_modes,
     };
+    for path in selection.existing_scratch(options.temp_dir.as_deref()) {
+        eprintln!(
+            "Existing restore scratch left in place: {}",
+            escaped_path(&path)
+        );
+    }
     let report = restore(selection, &mnemonic, &options).await?;
     drop(mnemonic);
 

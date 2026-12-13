@@ -63,6 +63,25 @@ pub(super) fn kind(err: &anyhow::Error) -> Option<Kind> {
 }
 
 #[tokio::test]
+async fn a_disconnect_after_the_request_is_a_transport_error() -> Result<()> {
+    let (mock, store) = store_with(Policy {
+        tries: 1,
+        ..quick()
+    })
+    .await?;
+    mock.hook(|request, _| (request.method == "GET").then_some(Answer::Disconnect));
+    let key = pack_key(b"stored bytes");
+    let err = store
+        .get_range_into(&key, 0..1, Vec::new())
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the mock did not return an object"))?;
+    assert_eq!(kind(&err), Some(Kind::Transport), "{err:#}");
+    assert_eq!(mock.state().log.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_store_keeps_the_contract() -> Result<()> {
     let (_mock, store) = store().await?;
     contract::check(&store).await

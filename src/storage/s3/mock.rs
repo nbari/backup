@@ -72,6 +72,8 @@ impl Reply {
 /// How a request is answered.
 pub enum Answer {
     Reply(Reply),
+    /// Close the connection after reading the request.
+    Disconnect,
     /// The head of `reply` and this many bytes of its body, then the
     /// connection is closed: an answer cut short.
     Cut(Reply, usize),
@@ -231,6 +233,7 @@ impl Mock {
         let head_only = request.method == "HEAD";
         let (reply, cut) = match answer {
             Answer::Reply(reply) => (reply, None),
+            Answer::Disconnect => return,
             Answer::Cut(reply, len) => (reply, Some(len)),
             Answer::Late(reply, pause) => {
                 tokio::time::sleep(pause).await;

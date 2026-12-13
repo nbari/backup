@@ -13,10 +13,10 @@ use crate::{
         destination,
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
-        restore::scratch_root,
+        restore::SCRATCH_PREFIX,
         walk::{
-            ExcludedTree, Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity,
-            open_plainly, unmounted_above, unmounted_at, volume_gone, volume_of, walk_excluding,
+            Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
+            unmounted_above, unmounted_at, volume_gone, volume_of, walk,
         },
         wkey,
         write::{Place, Recorder, Wrote, reconcile},
@@ -1103,8 +1103,8 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         .collect();
 
     for directory in directories {
-        if key_caches.scratch.contains_path(directory) {
-            log_restore_scratch(skipped_files_log, directory, &mut queued).await?;
+        if let Some(reason) = key_caches.reserved(directory) {
+            log_reserved(skipped_files_log, directory, reason, &mut queued).await?;
             continue;
         }
         walk_source(
@@ -1125,8 +1125,8 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         if file.is_absolute() && !pending_files.remove(file.as_path()) {
             continue;
         }
-        if key_caches.scratch.contains_path(file) {
-            log_restore_scratch(skipped_files_log, file, &mut queued).await?;
+        if let Some(reason) = key_caches.reserved(file) {
+            log_reserved(skipped_files_log, file, reason, &mut queued).await?;
             continue;
         }
         let mut parent_mount = None;
@@ -1231,7 +1231,8 @@ async fn walk_source(
         root_mount,
         ..mounts.clone()
     };
-    for walked in walk_excluding(directory, ignore_rules, mounts, Some(&key_caches.scratch)) {
+    let skip = |path: &Path| key_caches.reserved(path);
+    for walked in walk(directory, ignore_rules, mounts, &skip) {
         match walked {
             // Told before anything on it is: its files are compared with
             // the cache as it asks.
@@ -1248,19 +1249,15 @@ async fn walk_source(
                 pending_files.remove(path.as_path());
                 // The source itself too, `/` included: its entry is keyed by
                 // its own path (see `record_scan`).
-                if !key_caches.is_publication_directory(&path) {
-                    queued.others.push(ScannedEntry {
-                        path,
-                        special: Special::Directory,
-                        attributes,
-                    });
-                }
+                queued.others.push(ScannedEntry {
+                    path,
+                    special: Special::Directory,
+                    attributes,
+                });
             }
             Walked::Other(Listed { path, directory }) => {
                 pending_files.remove(path.as_path());
-                if !key_caches.is_publication_directory(&path) {
-                    record_other(&path, Some(directory), skipped_files_log, queued).await?;
-                }
+                record_other(&path, Some(directory), skipped_files_log, queued).await?;
             }
             Walked::File(Listed {
                 path: file_path,
@@ -1273,15 +1270,16 @@ async fn walk_source(
                 if key_caches.holds(&file_path, looked.unwrap_or_default()) {
                     log_key_cache(skipped_files_log, &file_path).await?;
                     queued.reported_entries += 1;
-                } else if key_caches.in_publication_directory(&file_path) {
-                    log_publication_file(skipped_files_log, &file_path).await?;
-                    queued.reported_entries += 1;
                 } else if let Err(err) = looked {
                     not_looked_at(file_path, err, skipped_files_log, queued).await?;
                 } else {
                     queued.queued_files += 1;
                     tasks.push(spawner.spawn(file_path, directory).await?);
                 }
+            }
+            Walked::Skipped { path, reason } => {
+                pending_files.remove(path.as_path());
+                log_reserved(skipped_files_log, &path, reason, queued).await?;
             }
             // What could not be read, nor told absent: what it had is
             // carried.
@@ -1425,8 +1423,6 @@ const OBSERVATIONS_OF_A_LINK: usize = 3;
 /// The key caches of the configuration directory ([`wkey`]), which a run
 /// never stores, not even sealed: they hold the keys a run needs.
 struct KeyCaches {
-    /// The restore scratch tree in the configuration directory.
-    scratch: ExcludedTree,
     /// The canonical configuration directory. The scan reaches a source by its
     /// canonical path, so a file in it is a key cache by its name
     /// ([`wkey::is_key_cache_name`]).
@@ -1476,7 +1472,6 @@ impl KeyCaches {
             }
         }
         Ok(Self {
-            scratch: ExcludedTree::new(scratch_root(&directory)),
             directory,
             files,
             _held: held,
@@ -1491,38 +1486,29 @@ impl KeyCaches {
             || self.is_one(identity)
     }
 
-    /// Whether `path` is in the publication directory of a backup of the
-    /// configuration directory: a catalog that is being sealed, or a sealed
-    /// one that is kept until it is published.
-    fn in_publication_directory(&self, path: &Path) -> bool {
-        path.parent()
-            .is_some_and(|parent| self.is_publication_directory(parent))
+    /// The reason to leave out a reserved name directly in the configuration
+    /// directory, or anything below it.
+    fn reserved(&self, path: &Path) -> Option<&'static str> {
+        let relative = path.strip_prefix(&self.directory).ok()?;
+        let name = relative.components().next()?.as_os_str().as_encoded_bytes();
+        if name.starts_with(SCRATCH_PREFIX.as_bytes()) {
+            Some("Restore scratch left out")
+        } else if name.starts_with(b".") && name.ends_with(b".publish") {
+            Some("Catalog being published left out")
+        } else {
+            None
+        }
     }
 
-    /// Whether `path` is the publication directory of a backup of the
-    /// configuration directory, which is not recorded either.
-    fn is_publication_directory(&self, path: &Path) -> bool {
-        use std::os::unix::ffi::OsStrExt;
-
-        path.parent() == Some(self.directory.as_path())
-            && path.file_name().is_some_and(|name| {
-                let name = name.as_bytes();
-                name.starts_with(b".") && name.ends_with(b".publish")
-            })
-    }
-
-    /// Whether a configured file is in the publication directory of a backup
-    /// of the configuration directory, whichever way its directory is named.
-    /// What cannot be told (its directory cannot be looked at) is not scanned:
-    /// the message says why.
-    async fn publishes_configured(&self, file: &Path) -> Result<bool, String> {
+    /// Check a configured file's parent by its canonical name too.
+    async fn reserved_configured(&self, file: &Path) -> Result<Option<&'static str>, String> {
         let (Some(directory), Some(name)) = (file.parent(), file.file_name()) else {
-            return Ok(false);
+            return Ok(None);
         };
         let directory = tokio::fs::canonicalize(directory)
             .await
             .map_err(|err| format!("Cannot read configured file {}: {err}", escaped_path(file)))?;
-        Ok(self.in_publication_directory(&directory.join(name)))
+        Ok(self.reserved(&directory.join(name)))
     }
 
     /// Whether a configured file, which was just found to be a regular file,
@@ -1634,7 +1620,6 @@ impl KeyCaches {
     fn none() -> Self {
         let directory = PathBuf::from("/no/configuration/directory");
         Self {
-            scratch: ExcludedTree::new(scratch_root(&directory)),
             directory,
             files: HashSet::new(),
             _held: Vec::new(),
@@ -1650,11 +1635,10 @@ async fn leave_out_configured(
     skipped_files_log: &Path,
     queued: &mut QueuedScan,
 ) -> Result<bool> {
-    match key_caches.publishes_configured(file).await {
-        Ok(false) => {}
-        Ok(true) => {
-            log_publication_file(skipped_files_log, file).await?;
-            queued.reported_entries += 1;
+    match key_caches.reserved_configured(file).await {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            log_reserved(skipped_files_log, file, reason, queued).await?;
             return Ok(true);
         }
         Err(message) => {
@@ -1678,20 +1662,16 @@ async fn leave_out_configured(
     }
 }
 
-async fn log_restore_scratch(
+async fn log_reserved(
     skipped_files_log: &Path,
     path: &Path,
+    reason: &str,
     queued: &mut QueuedScan,
 ) -> Result<()> {
-    let message = format!("Restore scratch left out: {}", escaped_path(path));
+    let message = format!("{reason}: {}", escaped_path(path));
     log_skipped_entry(skipped_files_log, &message).await?;
     queued.reported_entries += 1;
     Ok(())
-}
-
-async fn log_publication_file(skipped_files_log: &Path, path: &Path) -> Result<()> {
-    let message = format!("Catalog being published left out: {}", escaped_path(path));
-    log_skipped_entry(skipped_files_log, &message).await
 }
 
 async fn log_key_cache(skipped_files_log: &Path, path: &Path) -> Result<()> {
@@ -3061,7 +3041,7 @@ mod tests {
     }
 
     fn relative_walked_files(root: &Path, ignore_rules: IgnoreRules) -> Result<Vec<PathBuf>> {
-        let mut files = walk(root, ignore_rules, Mounts::default())
+        let mut files = walk(root, ignore_rules, Mounts::default(), &|_| None)
             .filter_map(|walked| match walked {
                 Walked::File(file) => Some(file.path),
                 _ => None,
@@ -4646,14 +4626,18 @@ mod tests {
         let tmp = TempRoot::new()?;
         let src = std::fs::canonicalize(tmp.path())?.join("src");
         let cfg = src.join("cfg");
-        let scratch = scratch_root(&cfg);
-        let work = scratch.join("work-1234567890ABCDEF");
-        let data = src.join(".backup-restore");
-        let same_named_file = src.join("files").join(".backup-restore");
+        let name = ".backup-restore-matching";
+        let scratch = cfg.join(name);
+        let work = scratch.join("nested");
+        let data = src.join(name);
+        let same_named_file = src.join("files").join(name);
+        let document = data.join("document");
+        let reserved_file = cfg.join(".backup-restore-file");
         fs::create_dir_all(&work)?;
+        fs::write(&reserved_file, b"reserved by name")?;
         fs::write(work.join("plan.sqlite"), b"restore plan")?;
         fs::create_dir_all(&data)?;
-        fs::write(data.join("document"), b"user file")?;
+        fs::write(&document, b"user file")?;
         fs::create_dir_all(src.join("files"))?;
         fs::write(&same_named_file, b"also a user file")?;
         create(CreateBackupRequest {
@@ -4663,35 +4647,74 @@ mod tests {
             files: Vec::new(),
             destinations: Vec::new(),
         })?;
-        let keys = wkey::cached_keys(&cfg, "t")?;
-        let result = run(RunBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::none(),
-            dry_run: false,
-            rehash: false,
-            unchecked: Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            temp_dir: None,
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-            progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
-        })
-        .await?;
+        SqliteCatalog::open(&cfg.join("t.db"))?.set_files(&[work.join("plan.sqlite")])?;
+        let run_backup = || async {
+            let keys = wkey::cached_keys(&cfg, "t")?;
+            run(RunBackupRequest {
+                name: "t".to_string(),
+                config_dir: cfg.clone(),
+                ignore_rules: IgnoreRules::none(),
+                dry_run: false,
+                rehash: false,
+                unchecked: Unchecked::NONE,
+                accept_unmounted: Vec::new(),
+                temp_dir: None,
+                lock: CatalogLock::try_acquire(&cfg, "t")?,
+                progress: None,
+                naming_key: keys.naming_key,
+                catalog_key: keys.catalog_key,
+            })
+            .await
+        };
+        let first = run_backup().await?.version;
+        fs::write(&same_named_file, b"updated user file")?;
+        let second = run_backup().await?.version;
         let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
-        let files = catalog.restore_entries(result.version)?;
-        let directories = catalog.other_entries(result.version)?;
-        for path in [data.join("document"), same_named_file] {
-            assert!(files.iter().any(|entry| entry.path == path), "{path:?}");
+        let mut hashes = Vec::new();
+        for version in [first, second] {
+            let files = catalog.restore_entries(version)?;
+            let directories = catalog.other_entries(version)?;
+            let hash = |path: &Path| {
+                files
+                    .iter()
+                    .find(|entry| entry.path == path)
+                    .map(|entry| entry.hash)
+                    .ok_or_else(|| {
+                        anyhow!("{} is missing in version {version}", escaped_path(path))
+                    })
+            };
+            hashes.push((hash(&document)?, hash(&same_named_file)?));
+            assert!(directories.iter().any(|entry| entry.path == data));
+            assert!(
+                files
+                    .iter()
+                    .all(|entry| !entry.path.starts_with(&scratch) && entry.path != reserved_file)
+            );
+            assert!(
+                directories
+                    .iter()
+                    .all(|entry| !entry.path.starts_with(&scratch))
+            );
         }
-        assert!(directories.iter().any(|entry| entry.path == data));
-        assert!(files.iter().all(|entry| !entry.path.starts_with(&scratch)));
-        assert!(
-            directories
-                .iter()
-                .all(|entry| !entry.path.starts_with(&scratch))
-        );
+        let [
+            (unchanged_before, changed_before),
+            (unchanged_after, changed_after),
+        ] = hashes.as_slice()
+        else {
+            return Err(anyhow!("expected two versions"));
+        };
+        assert_eq!(unchanged_before, unchanged_after);
+        assert_ne!(changed_before, changed_after);
+        let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
+        for path in [scratch, work.join("plan.sqlite"), reserved_file] {
+            assert!(
+                log.contains(&format!(
+                    "Restore scratch left out: {}",
+                    escaped_path(&path)
+                )),
+                "{log}"
+            );
+        }
         Ok(())
     }
 
@@ -4715,10 +4738,11 @@ mod tests {
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
-            files: vec![publishing.join("snapshot")],
+            files: Vec::new(),
             destinations: Vec::new(),
         })?;
 
+        SqliteCatalog::open(&cfg.join("t.db"))?.set_files(&[publishing.join("snapshot")])?;
         let naming_key: NamingKey =
             Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
         let result = run(RunBackupRequest {
@@ -4744,12 +4768,15 @@ mod tests {
             .collect();
         assert!(stored.contains(&src.join("a.txt")), "{stored:?}");
         let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
-        for file in [publishing.join("snapshot"), publishing.join("4.catalog")] {
-            assert!(!stored.contains(&file), "{stored:?}");
+        assert!(
+            stored.iter().all(|file| !file.starts_with(&publishing)),
+            "{stored:?}"
+        );
+        for entry in [publishing.join("snapshot"), publishing] {
             assert!(
                 log.contains(&format!(
                     "Catalog being published left out: {}",
-                    file.display()
+                    escaped_path(&entry)
                 )),
                 "{log}"
             );
@@ -5789,13 +5816,18 @@ mod tests {
 
         let mut files = Vec::new();
         let mut others = Vec::new();
-        for walked in walk(&root, IgnoreRules::backupignore_only(), Mounts::default()) {
+        for walked in walk(
+            &root,
+            IgnoreRules::backupignore_only(),
+            Mounts::default(),
+            &|_| None,
+        ) {
             match walked {
                 Walked::File(file) => files.push(file.path),
                 Walked::Other(Listed { path, .. }) | Walked::Directory { path, .. } => {
                     others.push(path);
                 }
-                Walked::Mount { .. } | Walked::Within { .. } => {}
+                Walked::Mount { .. } | Walked::Within { .. } | Walked::Skipped { .. } => {}
                 Walked::Unread { path, reason, .. } => {
                     return Err(anyhow!("{} was not read: {reason}", path.display()));
                 }

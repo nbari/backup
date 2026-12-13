@@ -105,6 +105,8 @@ pub(crate) enum Walked {
     /// subvolume): its files are compared as those of `parent` are (it
     /// comes before anything in it).
     Within { dev: u64, parent: u64 },
+    /// A name reserved by the caller, left out before looking at it.
+    Skipped { path: PathBuf, reason: &'static str },
     /// What could not be read, nor told absent: the entry at `path`, and
     /// everything below it when `subtree`; `reason` is why.
     Unread {
@@ -575,51 +577,16 @@ pub(crate) fn volume_of(path: &Path, mounts: &Mounts) -> Option<(PathBuf, u64, u
     None
 }
 
-/// A directory left out of a walk, even if reached at another name.
-pub(crate) struct ExcludedTree {
-    path: PathBuf,
-    // Holding the directory open keeps its file number from being reused.
-    identity: Option<((u64, u64), OwnedFd)>,
-}
-
-impl ExcludedTree {
-    pub fn new(path: PathBuf) -> Self {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let identity = openat(CWD, &path, flags, Mode::empty())
-            .ok()
-            .and_then(|fd| {
-                let stat = fstat(&fd).ok()?;
-                Some(((device_of(&stat), file_number_of(&stat)), fd))
-            });
-        Self { path, identity }
-    }
-
-    pub fn contains_path(&self, path: &Path) -> bool {
-        path.starts_with(&self.path)
-    }
-
-    fn matches_identity(&self, dev: u64, ino: u64) -> bool {
-        self.identity
-            .as_ref()
-            .is_some_and(|(id, _)| *id == (dev, ino))
-    }
-}
-
 /// Walk the directory `root`, which is the canonical path of a directory,
 /// with `rules` (and those of the directories above it). Every entry comes
 /// after the directory it is in, the directory walked first. A mount point
 /// of the version before that nothing is mounted on now is not gone into,
 /// unless it is `accepted`: what was below it is carried.
-#[cfg(test)]
-pub(crate) fn walk(root: &Path, rules: IgnoreRules, mounts: Mounts) -> Walk<'_> {
-    walk_excluding(root, rules, mounts, None)
-}
-
-pub(crate) fn walk_excluding<'a>(
+pub(crate) fn walk<'a>(
     root: &Path,
     rules: IgnoreRules,
     mounts: Mounts,
-    excluded: Option<&'a ExcludedTree>,
+    skip: &'a (dyn Fn(&Path) -> Option<&'static str> + Sync),
 ) -> Walk<'a> {
     // The way to each mount point held below the root: the names on it
     // under each directory, and every path on it, the mount point included.
@@ -642,21 +609,19 @@ pub(crate) fn walk_excluding<'a>(
     let mut walk = Walk {
         rules,
         mounts,
-        excluded,
+        skip,
         on_the_way,
         guarded,
         stack: Vec::new(),
         out: VecDeque::new(),
     };
-    if !excluded.is_some_and(|tree| tree.contains_path(root)) {
-        walk.start(root);
-    }
+    walk.start(root);
     walk
 }
 
 /// A walk in progress (see [`walk`]).
 pub(crate) struct Walk<'a> {
-    excluded: Option<&'a ExcludedTree>,
+    skip: &'a (dyn Fn(&Path) -> Option<&'static str> + Sync),
     rules: IgnoreRules,
     mounts: Mounts,
     /// Below each directory, the names on the way to a mount point held.
@@ -823,12 +788,6 @@ impl Walk<'_> {
             Err(reason) => return self.unread(path, true, reason),
         };
         let (dev, ino) = (device_of(&stat), file_number_of(&stat));
-        if self
-            .excluded
-            .is_some_and(|tree| tree.matches_identity(dev, ino))
-        {
-            return;
-        }
         let mounted = is_mount_root(&fd, path).unwrap_or(parent != Some(dev));
         if !mounted && self.mounts.held(path) && self.mounts.before.get(path) != Some(&(dev, ino)) {
             // What is there is the directory it was mounted on (not the
@@ -873,7 +832,7 @@ impl Walk<'_> {
                 .flatten()
                 .filter(|name| !entries.iter().any(|(listed, _)| listed == *name))
                 .map(|name| path.join(name))
-                .filter(|gone| !self.is_excluded_name(gone) && !rules.excludes(gone, true))
+                .filter(|gone| (self.skip)(gone).is_none() && !rules.excludes(gone, true))
                 .collect();
             for gone in gone {
                 self.unread(&gone, true, unmounted_below(&gone));
@@ -888,10 +847,6 @@ impl Walk<'_> {
         });
     }
 
-    fn is_excluded_name(&self, path: &Path) -> bool {
-        self.excluded.is_some_and(|tree| tree.path == path)
-    }
-
     /// The entry `name` of the directory on top of the stack, listed as
     /// `listed`.
     fn step(&mut self, name: &OsStr, listed: FileType) {
@@ -899,7 +854,8 @@ impl Walk<'_> {
             return;
         };
         let path = frame.path.join(name);
-        if self.is_excluded_name(&path) {
+        if let Some(reason) = (self.skip)(&path) {
+            self.out.push_back(Walked::Skipped { path, reason });
             return;
         }
         // A directory is looked at whatever the listing says, for what it
@@ -1224,33 +1180,8 @@ mod tests {
     use anyhow::Result;
     use std::fs;
 
-    #[test]
-    fn an_excluded_tree_is_known_by_its_held_identity() -> Result<()> {
-        let tmp = crate::engine::testing::TempRoot::new()?;
-        let root = tmp.path().canonicalize()?;
-        let scratch = root.join("scratch");
-        fs::create_dir(&scratch)?;
-        fs::write(scratch.join("plan.sqlite"), b"plan")?;
-        let excluded = ExcludedTree::new(scratch.clone());
-        fs::rename(scratch, root.join("renamed"))?;
-
-        let entries: Vec<_> = walk_excluding(
-            &root,
-            IgnoreRules::none(),
-            Mounts::default(),
-            Some(&excluded),
-        )
-        .filter(|entry| !matches!(entry, Walked::Mount { .. }))
-        .collect();
-        assert!(
-            matches!(entries.as_slice(), [Walked::Directory { path, .. }] if path == &root),
-            "{entries:?}"
-        );
-        Ok(())
-    }
-
     fn found(root: &Path, rules: IgnoreRules) -> Vec<Walked> {
-        let mut found: Vec<Walked> = walk(root, rules, Mounts::default())
+        let mut found: Vec<Walked> = walk(root, rules, Mounts::default(), &|_| None)
             .filter(|walked| !matches!(walked, Walked::Mount { .. }))
             .collect();
         found.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
@@ -1397,12 +1328,13 @@ mod tests {
         fs::write(root.join("d/f"), b"listed")?;
         fs::write(root.join("d/g"), b"listed too")?;
         fs::write(elsewhere.join("f"), b"elsewhere")?;
-        let mut listed: Vec<Listed> = walk(&root, IgnoreRules::none(), Mounts::default())
-            .filter_map(|walked| match walked {
-                Walked::File(file) => Some(file),
-                _ => None,
-            })
-            .collect();
+        let mut listed: Vec<Listed> =
+            walk(&root, IgnoreRules::none(), Mounts::default(), &|_| None)
+                .filter_map(|walked| match walked {
+                    Walked::File(file) => Some(file),
+                    _ => None,
+                })
+                .collect();
         listed.sort_by(|a, b| a.path.cmp(&b.path));
         let [f, g] = listed.as_slice() else {
             return Err(anyhow::anyhow!("two files listed: {listed:?}"));
@@ -1443,8 +1375,13 @@ mod tests {
         assert!(open_plainly(&top.join("link/g"), true).is_err());
 
         // A root with a link on the way to it is not walked through it.
-        let through: Vec<Walked> =
-            walk(&top.join("link"), IgnoreRules::none(), Mounts::default()).collect();
+        let through: Vec<Walked> = walk(
+            &top.join("link"),
+            IgnoreRules::none(),
+            Mounts::default(),
+            &|_| None,
+        )
+        .collect();
         assert!(
             matches!(through.as_slice(), [Walked::Unread { subtree: true, .. }]),
             "{through:?}"
@@ -1472,7 +1409,8 @@ mod tests {
             }),
             ..Mounts::default()
         };
-        let found: Vec<Walked> = walk(&top.join("a"), IgnoreRules::none(), elsewhere).collect();
+        let found: Vec<Walked> =
+            walk(&top.join("a"), IgnoreRules::none(), elsewhere, &|_| None).collect();
         assert!(
             matches!(found.as_slice(), [Walked::Unread { subtree: true, .. }]),
             "{found:?}"
@@ -1501,6 +1439,7 @@ mod tests {
                 Walked::Mount { path, .. } => ("mount", path),
                 Walked::Within { .. } => ("within", PathBuf::new()),
                 Walked::Unread { path, .. } => ("unread", path),
+                Walked::Skipped { path, .. } => ("skipped", path),
             })
             .collect();
         assert_eq!(

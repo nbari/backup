@@ -631,15 +631,11 @@ mod tests {
         writer.record_content(&hash, 0, [])?;
         let catalog = SqliteCatalog::open_to_read(&catalog_path)?;
         let (scratch, _) = super::super::planned::scratch(directory.path())?;
-        assert_eq!(
-            scratch.path().parent(),
-            Some(
-                directory
-                    .path()
-                    .join(super::super::planned::SCRATCH_ROOT)
-                    .as_path()
-            )
-        );
+        assert_eq!(scratch.path().parent(), Some(directory.path()));
+        assert!(scratch.path().file_name().is_some_and(|name| {
+            name.as_encoded_bytes()
+                .starts_with(super::super::planned::SCRATCH_PREFIX.as_bytes())
+        }));
         assert_eq!(
             scratch.path().metadata()?.permissions().mode() & 0o777,
             0o700
