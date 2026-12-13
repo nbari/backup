@@ -22,12 +22,12 @@ fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
     let stop = AtomicBool::default();
     let result = sealing.chunk_opened(
         &mut file,
-        |_| Ok(()),
-        |_| {
-            stop.store(true, Ordering::Relaxed);
-            Ok(true)
+        |hash, bytes| {
+            worker.seal(hash, bytes, &sealing.naming_key, |_| {
+                stop.store(true, Ordering::Relaxed);
+                Ok(true)
+            })
         },
-        &mut worker,
         &stop,
     )?;
     assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::Interrupted));
@@ -60,9 +60,7 @@ fn a_file_changed_during_resealing_supplies_only_matching_chunks() -> Result<()>
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (_, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
-        |_| Ok(()),
-        |_| Ok(false),
-        &mut worker,
+        |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(false)),
         &AtomicBool::default(),
     )??;
     catalog.record_content(&id, manifest.size(), manifest)?;
@@ -109,9 +107,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
-        |_| Ok(()),
-        |_| Ok(true),
-        &mut worker,
+        |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(true)),
         &AtomicBool::default(),
     )??;
     assert_eq!(found, id);
@@ -195,9 +191,7 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
-        |_| Ok(()),
-        |_| Ok(false),
-        &mut worker,
+        |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(false)),
         &AtomicBool::default(),
     )??;
     assert_eq!(found, id);
@@ -232,9 +226,7 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
             assert!(shared.checkout().is_none());
             let (found, manifest) = sealing.chunk_opened(
                 fs::File::open(&path)?,
-                |_| Ok(()),
-                |_| Ok(true),
-                &mut worker,
+                |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(true)),
                 &AtomicBool::default(),
             )??;
             assert_eq!(found, id);
@@ -275,12 +267,12 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
         let mut asked = 0;
         let (found, manifest) = sealing.chunk_opened(
             fs::File::open(&path)?,
-            |_| Ok(()),
-            |_| {
-                asked += 1;
-                Ok(false)
+            |hash, bytes| {
+                worker.seal(hash, bytes, &sealing.naming_key, |_| {
+                    asked += 1;
+                    Ok(false)
+                })
             },
-            &mut worker,
             &AtomicBool::default(),
         )??;
         assert_eq!(found, id);
@@ -331,9 +323,7 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
         let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
         let (found, manifest) = sealing.chunk_opened(
             fs::File::open(&path)?,
-            |_| Ok(()),
-            |_| Ok(true),
-            &mut worker,
+            |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(true)),
             &AtomicBool::default(),
         )??;
         assert_eq!(found, id);

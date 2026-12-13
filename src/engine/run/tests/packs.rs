@@ -466,7 +466,11 @@ async fn a_repack_put_before_a_stop_is_counted_by_the_next_run() -> Result<()> {
     // The process stopped after creating the pack and before recording its copy.
     assert!(
         catalog
-            .pack_entries(fixture.original.cursor.1, fixture.target_id, Supply::Repair)?
+            .pack_entries(
+                fixture.original.cursor.1,
+                fixture.target_id,
+                Supply::Repair(None)
+            )?
             .iter()
             .any(|entry| entry.chunk == fixture.chunk)
     );
@@ -824,19 +828,19 @@ async fn backfill_pages_distinct_chunks_and_skips_a_rejected_pack_read() -> Resu
         hash,
     )?)?;
     backup.add_destination()?;
-    let lookups = Arc::new(AtomicUsize::new(0));
+    let plans = Arc::new(AtomicUsize::new(0));
     let attempts = Arc::new(AtomicUsize::new(0));
     let hooks = Hooks {
-        source_lookups: Some(lookups.clone()),
+        pack_plans: Some(plans.clone()),
         read_attempts: Some(attempts.clone()),
         ..Hooks::default()
     };
     let request = backup.request(Some(remove_at_store_start(vec![path])))?;
     let result = HOOKS.scope(hooks, run(request)).await?;
     assert_eq!(result.stored_packs, 0);
-    // The scanned and carried passes each look up the one distinct chunk.
-    // Both see the counted candidate, but its pack is read only once.
-    assert_eq!(lookups.load(Ordering::Relaxed), 4);
+    // Both the scanned and carried passes can select this pack, even though
+    // the file repeats the same chunk. The pack is planned and read once.
+    assert_eq!(plans.load(Ordering::Relaxed), 1);
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
     Ok(())
 }
@@ -1061,6 +1065,9 @@ async fn a_foreign_object_conflicts_on_backfill_and_on_a_new_pack() -> Result<()
             anyhow::bail!("expected one pack intent");
         };
         assert!(intent.conflict);
+        assert!(result.warnings.iter().any(|warning| {
+            warning.contains(&intent.hash.to_hex()) && warning.contains("left as it is")
+        }));
         assert_eq!(
             fs::read(pack_path(&target, intent.hash)?)?,
             b"foreign object"
@@ -1873,5 +1880,142 @@ async fn assert_open_manifest(
     }
     assert_eq!(next, count);
     assert_eq!(ContentId::from_bytes(*hasher.finalize().as_bytes()), id);
+    Ok(())
+}
+
+async fn seed_pack(backup: &PackBackup, chunks: &[Vec<u8>]) -> Result<PackHash> {
+    let catalog = backup.catalog()?;
+    let mut builder = PackBuilder::new(&Scratch::new(backup.root.path()))?;
+    for chunk in chunks {
+        builder.push(chunk, &backup.naming)?;
+    }
+    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let holder = catalog
+        .destinations()?
+        .first()
+        .context("missing holder")?
+        .id;
+    let intents = catalog.propose_pack(&proposal, &[holder])?;
+    let intent = intents.first().context("missing intent")?;
+    store_pack(&backup.store(0)?, &spool).await?;
+    catalog.record_pack_copy(intent.hash, holder, intent.attempt)?;
+    Ok(intent.hash)
+}
+
+#[tokio::test]
+async fn store_backfills_twenty_small_files_in_eight_whole_packs() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let mut expected = HashSet::new();
+    for pack in 0..8_u8 {
+        let mut chunks = (0..if pack < 4 { 3 } else { 2 })
+            .map(|slot| vec![pack, slot])
+            .collect::<Vec<_>>();
+        for (slot, bytes) in chunks.iter().enumerate() {
+            fs::write(backup.source()?.join(format!("{pack}-{slot}")), bytes)?;
+        }
+        if pack == 0 {
+            // Most of this pack is needed, although one encoding is unused.
+            chunks.push(vec![100]);
+        }
+        expected.insert(seed_pack(&backup, &chunks).await?);
+    }
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let first = backup.run().await?;
+    assert_eq!((first.scanned_files, first.stored_packs), (20, 0));
+    let target = backup.add_destination()?;
+    let backfilled = backup.run().await?;
+    assert_eq!((backfilled.read_files, backfilled.stored_packs), (0, 8));
+    let packs = LocalStore::new(namespace_dir(&target)?)
+        .list_packs()
+        .await?;
+    assert_eq!(
+        packs
+            .into_iter()
+            .map(|(hash, _)| hash)
+            .collect::<HashSet<_>>(),
+        expected
+    );
+    let catalog = backup.catalog()?;
+    for version in [first.version, backfilled.version] {
+        assert!(
+            catalog
+                .version_seals(version)?
+                .iter()
+                .all(|seal| seal.sealed)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scanning_a_reread_of_twelve_chunks_copies_the_pack_once() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("large");
+    let bytes = (0..12_u8)
+        .flat_map(|byte| std::iter::repeat_n(byte, 1 << 20))
+        .collect::<Vec<_>>();
+    fs::write(&path, &bytes)?;
+    let initial = backup.run().await?;
+    assert_eq!(initial.stored_packs, 1);
+    assert_eq!(count(&backup.raw()?, "ContentChunks")?, 12);
+    let target = backup.add_destination()?;
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let result = run(request).await?;
+    assert_eq!((result.read_files, result.stored_packs), (1, 1));
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 12);
+    assert_eq!(
+        LocalStore::new(namespace_dir(&target)?)
+            .list_packs()
+            .await?,
+        backup.store(0)?.list_packs().await?
+    );
+    let holder = backup.destinations.first().context("missing holder")?;
+    set_destinations(backup.root.path(), "pack", &[&target])?;
+    fs::remove_dir_all(holder)?;
+    assert_eq!(backup.restored(result.version, &path).await?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_backfills_share_fetches_and_combine_encodings_from_many_packs() -> Result<()> {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let backup = PackBackup::new(1)?;
+    let mut random = StdRng::seed_from_u64(15);
+    for pack in 0..8_u8 {
+        let filler = (&mut random).random_iter().take(1024).collect();
+        let small = vec![pack];
+        seed_pack(&backup, &[filler, small.clone()]).await?;
+        fs::write(backup.source()?.join(pack.to_string()), small)?;
+    }
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let initial = backup.run().await?;
+    assert_eq!(initial.stored_packs, 0);
+    let holder = backup.destinations.first().context("missing holder")?;
+    let first = backup.root.path().join("first");
+    let second = backup.root.path().join("second");
+    set_destinations(backup.root.path(), "pack", &[holder, &first, &second])?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        read_attempts: Some(reads.clone()),
+        ..Hooks::default()
+    };
+    let result = HOOKS.scope(hooks, backup.run()).await?;
+    assert_eq!(result.read_files, 0);
+    assert_eq!(reads.load(Ordering::Relaxed), 8);
+    for path in [&first, &second] {
+        let packs = LocalStore::new(namespace_dir(path)?).list_packs().await?;
+        let [(hash, _)] = packs.as_slice() else {
+            anyhow::bail!("expected one batch at each destination");
+        };
+        let catalog = backup.catalog()?;
+        let pack = catalog.pack_source(*hash)?;
+        assert_eq!(catalog.pack_entries(pack.id, 0, Supply::All)?.len(), 8);
+    }
+    let changed = backup.source()?.join("0");
+    fs::write(&changed, b"changed")?;
+    let latest = backup.run().await?;
+    assert_eq!(backup.restored(initial.version, &changed).await?, [0]);
+    assert_eq!(backup.restored(latest.version, &changed).await?, b"changed");
     Ok(())
 }

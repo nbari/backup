@@ -54,14 +54,20 @@ pub(super) async fn repair(
     repair: Repair<'_>,
     depth: Depth,
     stores: &[Dest],
+    identified: &[Dest],
     report: &mut VerifyReport,
     unresolved: &mut HashSet<i64>,
     skipped_log: &Path,
 ) -> Result<()> {
     let mut copies = PackCopiesChecked::default();
     let mut targets = Vec::with_capacity(stores.len());
-    for dest in stores {
-        let writable = !unresolved.contains(&dest.id);
+    let mut checked = Vec::new();
+    for (dest, admitted) in stores
+        .iter()
+        .map(|dest| (dest, true))
+        .chain(identified.iter().map(|dest| (dest, false)))
+    {
+        let writable = admitted && !unresolved.contains(&dest.id);
         let outcome =
             check_destination(repair.catalog, depth, dest, Some(repair), writable).await?;
         report.repaired_by_copy += outcome.salvaged;
@@ -69,18 +75,22 @@ pub(super) async fn repair(
         copies.checked += outcome.copies.checked;
         copies.missing += outcome.copies.missing;
         report.damaged += outcome.damaged;
-        let readable = outcome.troubles.is_empty();
-        if !readable {
+        if outcome.readable {
+            checked.push(dest.id);
+        }
+        if !outcome.troubles.is_empty() {
             unresolved.insert(dest.id);
             report.troubles.merge(outcome.troubles);
         }
-        targets.push(RepairTarget {
-            id: dest.id,
-            name: dest.name.clone(),
-            store: dest.store.clone(),
-            writable: !unresolved.contains(&dest.id),
-            readable,
-        });
+        if admitted {
+            targets.push(RepairTarget {
+                id: dest.id,
+                name: dest.name.clone(),
+                store: dest.store.clone(),
+                writable: !unresolved.contains(&dest.id),
+                readable: outcome.readable,
+            });
+        }
     }
     let supplied = repair_packs(
         repair.catalog,
@@ -109,8 +119,10 @@ pub(super) async fn repair(
 
     // Count the debt that remains after supply. A destination whose copies
     // could not be checked is reported by its trouble.
-    for dest in stores.iter().filter(|dest| !unresolved.contains(&dest.id)) {
-        report.missing += missing_chunks(repair.catalog, dest.id)?;
+    for dest in checked {
+        if !supplied.unreadable.contains(&dest) {
+            report.missing += missing_chunks(repair.catalog, dest)?;
+        }
     }
     Ok(())
 }
@@ -121,6 +133,7 @@ struct Outcome {
     damaged: usize,
     missing_chunks: usize,
     salvaged: usize,
+    readable: bool,
     conflicts: Sample,
     troubles: Sample,
 }
@@ -137,9 +150,9 @@ async fn check_destination(
     // it can be reported as lacking all its owed chunks.
     match dest.store.head(&ObjectKey::Marker).await {
         Ok(Some(_)) => {
-            if check_copies(catalog, depth, dest, &mut outcome, repair, writable).await?
-                && repair.is_none()
-            {
+            outcome.readable =
+                check_copies(catalog, depth, dest, &mut outcome, repair, writable).await?;
+            if outcome.readable && repair.is_none() {
                 outcome.missing_chunks = missing_chunks(catalog, dest.id)?;
             }
         }
@@ -159,7 +172,7 @@ async fn check_copies(
     dest: &Dest,
     outcome: &mut Outcome,
     repair: Option<Repair<'_>>,
-    writable: bool,
+    mut writable: bool,
 ) -> Result<bool> {
     let mut readable = true;
     let mut first = i64::MIN;
@@ -188,34 +201,32 @@ async fn check_copies(
             match found? {
                 BlobCopy::Unread(err) => {
                     readable = false;
+                    writable = false;
                     outcome.troubles.push(format!(
                         "cannot check pack {hash} at {}: {err:#}",
                         dest.name
                     ));
-                    if repair.is_some() {
-                        return Ok(false);
-                    }
                 }
                 copy => {
                     outcome.copies.checked += 1;
                     if matches!(copy, BlobCopy::Gone | BlobCopy::Damaged) {
-                        outcome.copies.missing += 1;
-                        outcome.damaged += usize::from(matches!(copy, BlobCopy::Damaged));
+                        let damaged = matches!(copy, BlobCopy::Damaged);
                         if let Some(repair) = repair {
-                            if matches!(copy, BlobCopy::Damaged) {
-                                if !writable {
-                                    continue;
-                                }
-                                match Box::pin(salvage(repair, dest, &pack, outcome)).await? {
-                                    Ok(()) => {}
-                                    Err(reason) => {
-                                        outcome.troubles.push(reason);
-                                        return Ok(false);
-                                    }
-                                }
+                            if damaged
+                                && writable
+                                && let Err(err) =
+                                    Box::pin(salvage(repair, dest, &pack, outcome)).await
+                            {
+                                writable = false;
+                                outcome.troubles.push(format!(
+                                    "cannot salvage pack {hash} at {}: {err:#}",
+                                    dest.name
+                                ));
                             }
                             lose(repair, hash, dest.id).await?;
                         }
+                        outcome.copies.missing += 1;
+                        outcome.damaged += usize::from(damaged);
                     }
                 }
             }
@@ -233,25 +244,21 @@ async fn salvage(
     dest: &Dest,
     pack: &PackToCheck,
     outcome: &mut Outcome,
-) -> Result<std::result::Result<(), String>> {
+) -> Result<()> {
     let hash = pack.hash;
     let found = repack::salvage(
         repair.recorder,
         repair.scratch,
         &dest.store,
         pack.id,
+        dest.id,
         &ObjectKey::Pack(hash, pack.len),
     )
     .await?;
     let (spool, proposal) = match found {
         BlobCopy::Blob(Some(repacked)) => repacked,
-        BlobCopy::Unread(err) => {
-            return Ok(Err(format!(
-                "cannot salvage pack {hash} at {}: {err:#}",
-                dest.name
-            )));
-        }
-        _ => return Ok(Ok(())),
+        BlobCopy::Unread(err) => return Err(err),
+        _ => return Ok(()),
     };
     let new = proposal.hash;
     propose_repack(repair.recorder, dest.id, proposal).await?;
@@ -267,16 +274,11 @@ async fn salvage(
     }
     match wrote {
         Wrote::Copy => outcome.salvaged += 1,
-        Wrote::Refused(reason) => return Ok(Err(reason)),
-        Wrote::Foreign => return Ok(Err(pack_conflict(new, &dest.name))),
-        Wrote::Failed(err) => {
-            return Ok(Err(format!(
-                "cannot store salvaged pack at {}: {err:#}",
-                dest.name
-            )));
-        }
+        Wrote::Refused(reason) => anyhow::bail!("{reason}"),
+        Wrote::Foreign => anyhow::bail!("{}", pack_conflict(new, &dest.name)),
+        Wrote::Failed(err) => return Err(err),
     }
-    Ok(Ok(()))
+    Ok(())
 }
 
 async fn lose(repair: Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {

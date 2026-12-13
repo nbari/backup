@@ -128,9 +128,7 @@ impl Sealing {
     pub(crate) fn chunk_opened(
         &self,
         mut file: impl io::Read,
-        mut backfill: impl FnMut(ChunkHash) -> Result<()>,
-        mut needed: impl FnMut(ChunkHash) -> Result<bool>,
-        worker: &mut PackWorker,
+        mut supply: impl FnMut(ChunkHash, &[u8]) -> Result<()>,
         stop: &AtomicBool,
     ) -> Result<io::Result<(ContentId, Manifest)>> {
         let mut spool = self.scratch.bounded_spool(MANIFEST_MEMORY);
@@ -155,9 +153,7 @@ impl Sealing {
             size = size
                 .checked_add(len)
                 .context("Source content is too large")?;
-            // Finish any range reads before the pool claims this chunk.
-            backfill(hash)?;
-            worker.seal(hash, &buffer, &self.naming_key, &mut needed)?;
+            supply(hash, &buffer)?;
         }
         if stop.load(Ordering::Relaxed) {
             return Ok(Err(io::Error::new(

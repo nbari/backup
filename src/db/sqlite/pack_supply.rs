@@ -26,9 +26,9 @@ pub(crate) struct CopyPlan {
 /// The chunks a particular supply pass may take from a pack.
 #[derive(Clone, Copy)]
 pub(crate) enum Supply {
-    Content(i64),
-    Chunk(ChunkHash),
-    Repair,
+    Live(Option<ChunkHash>),
+    Salvage,
+    Repair(Option<i64>),
     All,
 }
 
@@ -50,6 +50,9 @@ fn destination_ids(at: &[i64]) -> String {
 // this predicate must be distinct from those in its callers.
 macro_rules! missing {
     ($chunk:literal, $dest:literal) => {
+        missing!($chunk, $dest, "")
+    };
+    ($chunk:literal, $dest:literal, $filter:literal) => {
         concat!(
             "NOT EXISTS (
                 SELECT 1 FROM Encodings AS covered_encoding
@@ -59,6 +62,7 @@ macro_rules! missing {
             $chunk,
             " AND covered_copy.dest_id = ",
             $dest,
+            $filter,
             "
                   AND covered_copy.state IN ('uploaded', 'verified')
              )"
@@ -434,74 +438,69 @@ impl SqliteCatalog {
         )?);
         work.0.pragma_update(None, "temp_store", "FILE")?;
         work.0.execute_batch(
-            "CREATE TEMP TABLE repair_late_losses (pack_id INTEGER PRIMARY KEY);
+            "CREATE TEMP TABLE repair_late_losses (
+                 pack_id INTEGER, dest_id INTEGER, PRIMARY KEY (pack_id, dest_id)
+             ) WITHOUT ROWID;
              CREATE TEMP TABLE repair_contents (content_id INTEGER PRIMARY KEY);",
         )?;
         Ok(work)
     }
 
-    pub(crate) fn can_backfill(
-        &self,
-        hash: ChunkHash,
-        at: &[i64],
-        readers: &[i64],
-    ) -> Result<bool> {
-        let conn = self.pool.get()?;
-        Ok(conn
-            .prepare_cached(concat!(
-                "SELECT EXISTS (
-              SELECT 1 FROM Chunks AS h
-              WHERE h.hash = ?1 AND EXISTS (
-                SELECT 1 FROM Encodings AS e CROSS JOIN PackEntries AS pe USING (enc_id)
-                CROSS JOIN PackCopies AS pc USING (pack_id)
-                WHERE e.chunk_id = h.chunk_id AND pc.state IN ('uploaded', 'verified')
-                  AND pc.dest_id IN (SELECT value FROM json_each(?3))
-              ) AND EXISTS (
-                SELECT 1 FROM json_each(?2) AS d WHERE ",
-                missing!("h.chunk_id", "d.value"),
-                "))"
-            ))?
-            .query_row(
-                params![
-                    hash.as_bytes().as_slice(),
-                    destination_ids(at),
-                    destination_ids(readers)
-                ],
-                |row| row.get(0),
-            )?)
-    }
-
-    pub(crate) fn next_pack_source(
+    /// Find the destinations that lack this chunk and, if any do, its next
+    /// counted source. A new chunk still needs sealing even with no source.
+    pub(crate) fn chunk_supply(
         &self,
         hash: ChunkHash,
         after: i64,
         at: &[i64],
-    ) -> Result<Option<PackSource>> {
+        readers: &[i64],
+    ) -> Result<(Vec<i64>, Option<PackSource>)> {
+        if at.is_empty() {
+            return Ok((Vec::new(), None));
+        }
         let conn = self.pool.get()?;
-        Ok(conn
-            .prepare_cached(
-                "SELECT p.pack_id, p.hash, p.len FROM Chunks AS h
-             CROSS JOIN Encodings AS e USING (chunk_id)
-             CROSS JOIN PackEntries AS pe USING (enc_id)
-             CROSS JOIN Packs AS p USING (pack_id)
-             WHERE h.hash = ?1 AND p.pack_id > ?2 AND EXISTS (
-                 SELECT 1 FROM PackCopies AS pc
-                 WHERE pc.pack_id = p.pack_id AND pc.state IN ('uploaded', 'verified')
-                   AND pc.dest_id IN (SELECT value FROM json_each(?3))
-             )
-             ORDER BY p.pack_id LIMIT 1",
-            )?
-            .query_row(
-                params![hash.as_bytes().as_slice(), after, destination_ids(at)],
-                |row| {
-                    Ok(PackSource {
-                        id: row.get(0)?,
-                        hash: PackHash::from_bytes(row.get(1)?),
-                        len: u64::from(row.get::<_, u32>(2)?),
-                    })
-                },
-            )
-            .optional()?)
+        let mut query = conn.prepare_cached(concat!(
+            "WITH chunk(id) AS MATERIALIZED (SELECT chunk_id FROM Chunks WHERE hash = ?1),
+                  lacking(dest_id) AS MATERIALIZED (
+                      SELECT d.value FROM json_each(?3) AS d WHERE ",
+            missing!("(SELECT id FROM chunk)", "d.value"),
+            "
+                  ), source AS MATERIALIZED (
+                      SELECT p.pack_id, p.hash, p.len FROM chunk
+                      CROSS JOIN Encodings AS e ON e.chunk_id = chunk.id
+                      CROSS JOIN PackEntries AS pe USING (enc_id)
+                      CROSS JOIN Packs AS p USING (pack_id)
+                      WHERE EXISTS (SELECT 1 FROM lacking) AND p.pack_id > ?2
+                        AND EXISTS (
+                            SELECT 1 FROM PackCopies AS pc
+                            WHERE pc.pack_id = p.pack_id AND pc.state IN ('uploaded', 'verified')
+                              AND pc.dest_id IN (SELECT value FROM json_each(?4))
+                        )
+                      ORDER BY p.pack_id LIMIT 1
+                  )
+             SELECT dest_id, pack_id, hash, len FROM lacking LEFT JOIN source ON 1"
+        ))?;
+        let mut rows = query.query(params![
+            hash.as_bytes().as_slice(),
+            after,
+            destination_ids(at),
+            destination_ids(readers)
+        ])?;
+        let mut lacking = Vec::new();
+        let mut source = None;
+        while let Some(row) = rows.next()? {
+            if lacking.is_empty()
+                && let Some(id) = row.get(1)?
+            {
+                source = Some(PackSource {
+                    id,
+                    hash: PackHash::from_bytes(row.get(2)?),
+                    len: u64::from(row.get::<_, u32>(3)?),
+                });
+            }
+            lacking.push(row.get(0)?);
+        }
+        Ok((lacking, source))
     }
 
     pub(crate) fn pack_entries(
@@ -511,32 +510,25 @@ impl SqliteCatalog {
         supply: Supply,
     ) -> Result<Vec<PackEntry>> {
         let conn = self.pool.get()?;
-        let (scope, content, chunk) = match supply {
-            Supply::Content(id) => (1, Some(id), None),
-            Supply::Chunk(hash) => (2, None, Some(*hash.as_bytes())),
-            Supply::Repair => (3, None, None),
-            Supply::All => (0, None, None),
+        let (all, exclude, chunk) = match supply {
+            Supply::Live(chunk) => (false, None, chunk.map(|hash| *hash.as_bytes())),
+            Supply::Repair(_) => (false, None, None),
+            Supply::Salvage => (false, Some(pack), None),
+            Supply::All => (true, None, None),
         };
         let mut query = conn.prepare_cached(concat!(
             "SELECT c.hash, c.size, k.ident, e.seq, e.codec, pe.offset, e.enc_len, e.enc_hash
              FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
              CROSS JOIN Chunks AS c USING (chunk_id) CROSS JOIN Keys AS k USING (key_id)
-             WHERE pe.pack_id = ?1 AND CASE ?3 WHEN 0 THEN 1 ELSE ",
-            missing!("e.chunk_id", "?2"),
-            " AND CASE ?3
-                 WHEN 1 THEN EXISTS (
-                     SELECT 1 FROM ContentChunks AS cc
-                     WHERE cc.content_id = ?4 AND cc.chunk_id = e.chunk_id
-                 )
-                 WHEN 2 THEN c.hash = ?5
-                 WHEN 3 THEN EXISTS (
+             WHERE pe.pack_id = ?1 AND CASE WHEN ?3 THEN 1 ELSE ",
+            missing!("e.chunk_id", "?2", " AND covered_copy.pack_id IS NOT ?4"),
+            " AND (c.hash = ?5 OR EXISTS (
                      SELECT 1 FROM ContentChunks AS cc
                      CROSS JOIN Entries AS f ON f.content_id = cc.content_id
                      WHERE cc.chunk_id = e.chunk_id
-                 )
-             END END ORDER BY pe.offset"
+                 )) END ORDER BY pe.offset"
         ))?;
-        let mut rows = query.query(params![pack, dest, scope, content, chunk])?;
+        let mut rows = query.query(params![pack, dest, all, exclude, chunk])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
             entries.push(PackEntry {
@@ -625,22 +617,24 @@ impl SqliteCatalog {
 pub(crate) struct RepairWork(Connection);
 
 impl RepairWork {
-    pub(crate) fn queue_loss(&mut self, pack_id: i64) -> Result<()> {
+    pub(crate) fn queue_loss(&mut self, pack_id: i64, dest_id: i64) -> Result<()> {
         self.0.execute(
-            "INSERT OR IGNORE INTO repair_late_losses VALUES (?1)",
-            [pack_id],
+            "INSERT OR IGNORE INTO repair_late_losses VALUES (?1, ?2)",
+            params![pack_id, dest_id],
         )?;
         Ok(())
     }
 
-    pub(crate) fn next_loss(&mut self) -> Result<Option<i64>> {
+    pub(crate) fn next_loss(&mut self) -> Result<Option<(i64, i64)>> {
         Ok(self
             .0
             .query_row(
                 "DELETE FROM repair_late_losses
-             WHERE pack_id = (SELECT min(pack_id) FROM repair_late_losses) RETURNING pack_id",
+                 WHERE (pack_id, dest_id) = (
+                     SELECT pack_id, dest_id FROM repair_late_losses ORDER BY pack_id, dest_id LIMIT 1
+                 ) RETURNING pack_id, dest_id",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?)
     }

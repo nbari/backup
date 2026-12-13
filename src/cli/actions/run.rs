@@ -357,6 +357,15 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             );
         }
 
+        if !globals.quiet {
+            for warning in &result.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            if result.warnings.more() != 0 {
+                eprintln!("{} more warnings", result.warnings.more());
+            }
+        }
+
         let failures = destination_failures(result.version, &result.destinations);
 
         if !globals.quiet {

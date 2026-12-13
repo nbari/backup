@@ -194,9 +194,10 @@ copy or intent is removed with its unused encodings and wraps when eligible
 for reclamation.
 
 Before sealing a missing chunk from source, run looks for a counted copy in
-the catalog. Backfill takes a whole pack when the target needs every encoding.
-Otherwise it reads the needed encodings in merged ranges, checks each encoding
-digest, and puts the same encoding IDs in a pack with a fresh salt. A planned
+the catalog. Backfill plans each source pack once per target and takes it
+whole when the target needs more than half its bytes. Otherwise it reads the
+needed encodings in merged ranges, checks each encoding digest, and batches
+them with encodings from other source packs under a fresh salt. A planned
 write can confirm identical bytes already at its intended name. A conflicting
 object stays in place and on record, and the same encodings are proposed again
 under a fresh pack name. Only `verify --repair` searches for pack objects with
@@ -205,10 +206,12 @@ that was removed and added again.
 Verification pages through pack copies and owed chunks. The size check reads
 a mismatched object before treating the length as damage.
 `--deep` hashes the whole pack. A sink error or an uncertain read preserves
-the record. Repair reads a damaged pack encoding by encoding and writes the
-ones whose digests match before taking the damaged copy off record. It supplies
-any remaining debt from other copies or from source. Verification also checks
-counted copies that no version uses.
+the record. A failed range needs confirmation from a whole-object check
+before repair can record damage. At a writable destination, repair salvages
+intact encodings still needed there. After confirmed damage it takes the
+copy off record even if it could not salvage it, then continues with the
+remaining copies and debt. Verification also checks counted copies that no
+version uses.
 
 The engine reaches a destination only through `BlobStore` and typed
 `ObjectKey`s. The backend builds the path or object name from the key.

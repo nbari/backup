@@ -139,6 +139,7 @@ pub struct RunBackupResult {
     /// What the run did at each configured destination, in the order they were
     /// added. Empty for a dry run.
     pub destinations: Vec<DestinationReport>,
+    pub warnings: crate::engine::verify::Sample,
 }
 
 /// What a run did at one destination.
@@ -213,6 +214,7 @@ struct UploadOutcome {
     /// could not be read as scanned.
     storable: Vec<ScannedFile>,
     stored_packs: usize,
+    warnings: crate::engine::verify::Sample,
     /// The scanned files left out because they changed or could not be read
     /// when their content was to be stored: the next run reads them.
     read_again: Vec<PathBuf>,
@@ -226,6 +228,7 @@ struct Recorded {
     destination_count: usize,
     upload_skipped: usize,
     destinations: Vec<DestinationReport>,
+    warnings: crate::engine::verify::Sample,
 }
 
 type ScanTask = tokio::task::JoinHandle<Result<Result<Scanned, Unscanned>>>;
@@ -407,6 +410,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         stored_packs: stored.stored_packs,
         destination_count: stored.destination_count,
         destinations: stored.destinations,
+        warnings: stored.warnings,
     })
 }
 
@@ -665,6 +669,7 @@ async fn store_and_record(
         destination_count: holding.len(),
         upload_skipped,
         destinations: reports,
+        warnings: upload.warnings,
     })
 }
 

@@ -317,14 +317,15 @@ pub async fn verify_to(
         .transpose()?;
     if let Some(repairing) = repairing {
         let skipped_log = config_dir.join(format!("{name}-repair-skipped_files.log"));
-        packs::repair(
+        Box::pin(packs::repair(
             repairing,
             depth,
             &stores,
+            &identified,
             &mut report,
             &mut unresolved,
             &skipped_log,
-        )
+        ))
         .await?;
     } else {
         packs::check(&catalog, depth, &stores, &mut report).await?;
@@ -880,7 +881,7 @@ async fn admit_stores(
             }),
             Err(err) => refused.push(Refusal {
                 identified: destination::identified_store(&err).map(|store| Dest { store, ..dest }),
-                why: format!("{err:#}; nothing there was checked or repaired"),
+                why: format!("{err:#}; the destination cannot be written"),
             }),
         }
     }
@@ -2083,6 +2084,36 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_damaged_pack_is_withdrawn_even_when_its_destination_is_refused() -> Result<()> {
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let copy = pack_file(&fx, 1, &id)?;
+        let mut damaged = fs::read(&copy)?;
+        *damaged.last_mut().context("empty pack")? ^= 1;
+        fs::write(copy, damaged)?;
+        let dest = fx.dests.get(1).context("missing destination")?;
+        fs::remove_file(crate::engine::testing::namespace_dir(dest)?.join("heads/1"))?;
+
+        let report = verify_to(
+            &fx.cfg,
+            "t",
+            Some(fx.lock()?),
+            Some(fx.keys.clone()),
+            Depth::Bytes,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            (report.damaged, report.pack_copies.missing, report.missing),
+            (1, 1, 1)
+        );
+        assert_eq!(fx.copies(&id)?, [true, false]);
+        assert_eq!(fx.held()?, [true, false]);
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
+        Ok(())
+    }
+
     /// A destination whose head is gone, or damaged, is refused by a repair;
     /// the catalog it published there is looked at all the same, and the
     /// credit that rested on it is taken off: the versions are not sealed
@@ -2118,7 +2149,7 @@ mod tests {
                 report
                     .troubles
                     .iter()
-                    .any(|trouble| trouble.contains("nothing there was checked or repaired")),
+                    .any(|trouble| trouble.contains("the destination cannot be written")),
                 "{:?}",
                 report.troubles
             );

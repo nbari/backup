@@ -1,8 +1,8 @@
 //! Supply the chunks owed to recorded versions after checking their copies.
 
 use super::{
-    PackPool, PackRun, PackWrites, SealThreads, Target, fail, finish_workers, log_skipped_entry,
-    seal_job,
+    PackPool, PackRun, SealThreads, Target, backfill::Batches, fail, finish_workers,
+    log_skipped_entry, seal_job,
 };
 use crate::{
     db::sqlite::{PackSource, RepairWork, SqliteCatalog, Supply},
@@ -31,6 +31,7 @@ pub(in crate::engine) struct RepairPacks {
     pub taken: usize,
     pub resealed: usize,
     pub failed: Vec<(i64, String)>,
+    pub unreadable: std::collections::HashSet<i64>,
     pub lost_copies: usize,
     pub damaged_copies: usize,
     pub conflicts: Sample,
@@ -90,6 +91,7 @@ pub(in crate::engine) async fn repair(
     result.damaged_copies = writes.damaged_copies;
     result.conflicts = std::mem::take(&mut writes.conflicts);
     result.failed = run.repair_failures();
+    result.unreadable = std::mem::take(&mut writes.unreadable_holders);
     Ok(result)
 }
 
@@ -100,17 +102,18 @@ impl PackRun {
         skipped_log: &Path,
     ) -> Result<()> {
         let mut work = self.recorder.call(SqliteCatalog::pack_repair_work).await?;
-        self.copy_for_repair(&mut work, None, false).await?;
-        while let Some(pack) = work.next_loss()? {
-            self.copy_for_repair(&mut work, Some(pack), false).await?;
-        }
+        self.copy_counted(&mut work).await?;
         result.taken = self.check_orphans().await?;
-        let lacking = self.has_missing().await?;
-        if lacking {
+        if result.taken != 0 && self.has_missing().await? {
+            // A surviving orphan can supply chunks that had no readable
+            // counted copy when repair first planned them.
+            self.copy_counted(&mut work).await?;
+        }
+        if self.has_missing().await? {
             result.taken += self.copy_for_repair(&mut work, None, true).await?;
         }
-        result.copied = self.writer.lock().await.copies.values().sum();
-        if lacking && self.has_missing().await? {
+        result.copied = self.copied().await;
+        if self.has_missing().await? {
             for latest in [true, false] {
                 work = self.collect_contents(work, latest).await?;
                 self.reseal_for_repair(&mut work, skipped_log, latest)
@@ -133,6 +136,14 @@ impl PackRun {
             }
         }
         Ok(())
+    }
+
+    async fn copy_counted(&self, work: &mut RepairWork) -> Result<()> {
+        self.copy_for_repair(work, None, false).await?;
+        while let Some(pack) = work.next_loss()? {
+            self.copy_for_repair(work, Some(pack), false).await?;
+        }
+        self.flush_backfills().await
     }
 
     async fn collect_contents(&self, mut work: RepairWork, latest: bool) -> Result<RepairWork> {
@@ -174,56 +185,70 @@ impl PackRun {
     async fn copy_for_repair(
         &self,
         work: &mut RepairWork,
-        affected: Option<i64>,
+        affected: Option<(i64, i64)>,
         unrecorded: bool,
     ) -> Result<usize> {
         let mut after = 0;
-        let mut taken = 0;
+        let before = self.copied().await;
         loop {
-            let active = self.active();
+            let mut active = self.active();
+            if let Some((_, dest)) = affected {
+                active.retain(|target| *target == dest);
+            }
             if active.is_empty() {
-                return Ok(taken);
+                break;
             }
             let page = self
                 .recorder
-                .call(move |catalog| catalog.repair_packs_page(after, &active, affected))
+                .call(move |catalog| {
+                    catalog.repair_packs_page(after, &active, affected.map(|(pack, _)| pack))
+                })
                 .await?;
             if page.is_empty() {
-                return Ok(taken);
+                break;
             }
             for pack in page {
                 after = pack.id;
+                let mut batches = self.backfills.lock().await;
                 if unrecorded {
-                    let mut writes = self.writer.lock().await;
-                    taken += self.take_pack(&mut writes, &pack, None).await?;
+                    self.take_pack(&mut batches, &pack, None).await?;
                 } else {
-                    Box::pin(self.copy_pack(&pack, Supply::Repair)).await?;
-                    if let Some(lost) = self.writer.lock().await.late_loss.take() {
-                        work.queue_loss(lost)?;
+                    let supply = Supply::Repair(affected.map(|(_, dest)| dest));
+                    Box::pin(self.copy_pack(&mut batches, &pack, supply)).await?;
+                    let mut writes = self.writer.lock().await;
+                    for (lost, dest) in writes.late_losses.drain() {
+                        work.queue_loss(lost, dest)?;
                     }
                 }
             }
         }
+        if unrecorded {
+            self.flush_backfills().await?;
+        }
+        Ok(self.copied().await - before)
+    }
+
+    async fn copied(&self) -> usize {
+        self.writer.lock().await.copies.values().sum()
     }
 
     async fn check_orphans(&self) -> Result<usize> {
         let all_configured = self.catalog.destinations()?.len() == self.targets.len();
         let mut after = 0;
-        let mut taken = 0;
+        let before = self.copied().await;
         loop {
             let page = self
                 .recorder
                 .call(move |catalog| catalog.orphan_packs_page(after))
                 .await?;
             if page.is_empty() {
-                return Ok(taken);
+                break;
             }
             for pack in page {
                 after = pack.id;
-                let mut writes = self.writer.lock().await;
-                let mut can_reclaim = all_configured && self.blocked.is_empty();
-                taken += self
-                    .take_pack(&mut writes, &pack, Some(&mut can_reclaim))
+                let mut batches = self.backfills.lock().await;
+                let mut can_reclaim = all_configured && self.active().len() == self.admitted.len();
+                self.take_pack(&mut batches, &pack, Some(&mut can_reclaim))
                     .await?;
                 if can_reclaim {
                     self.recorder
@@ -232,55 +257,85 @@ impl PackRun {
                 }
             }
         }
+        self.flush_backfills().await?;
+        Ok(self.copied().await - before)
     }
 
     async fn take_pack(
         &self,
-        writes: &mut PackWrites,
+        batches: &mut Batches,
         pack: &PackSource,
         mut reclaim_orphan: Option<&mut bool>,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let active = self.active();
         let admitted = self.admitted.clone();
         let id = pack.id;
-        let mut plan = self
+        let plan = self
             .recorder
             .call(move |catalog| catalog.plan_pack_copy(id, &active, &admitted))
             .await?;
         if reclaim_orphan.is_none() && plan.lacking.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
-        for (index, target) in self.targets.iter().enumerate() {
+        let mut lacking = plan.lacking;
+        let mut checked = None;
+        let mut confirmed = Vec::new();
+        let targets = self.targets.iter().enumerate();
+        for (index, target) in targets
+            .clone()
+            .filter(|(_, target)| lacking.contains(&target.id))
+            .chain(targets.filter(|(_, target)| !lacking.contains(&target.id)))
+        {
             if plan.holders.contains(&target.id) {
                 continue;
             }
-            let found = if writes.unreadable_holders.contains(&target.id) {
+            let owed = lacking.contains(&target.id);
+            if checked.is_some() && !owed {
+                break;
+            }
+            if self
+                .writer
+                .lock()
+                .await
+                .unreadable_holders
+                .contains(&target.id)
+            {
                 if let Some(absent) = reclaim_orphan.as_deref_mut() {
                     *absent = false;
                 }
                 continue;
-            } else {
-                self.probe_pack(pack, target).await?
-            };
-            match found {
+            }
+            match self.probe_pack(pack, target).await? {
                 BlobCopy::Blob(spool) => {
-                    let before = writes.copies.values().sum::<usize>();
+                    let orphan = reclaim_orphan.is_some();
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
-                        // Count the surviving object first, even when another
-                        // pack already supplies all of its chunks there.
-                        if self.active().contains(&target.id) {
-                            self.write_copies(writes, &spool, &[target.id]).await?;
-                            plan.lacking.retain(|&id| id != target.id);
-                        }
                     }
-                    let active = self.active();
-                    plan.lacking.retain(|id| active.contains(id));
-                    self.supply_unrecorded(writes, &spool, pack.id, &plan.lacking)
-                        .await?;
-                    let taken = writes.copies.values().sum::<usize>() - before;
-                    if taken != 0 || reclaim_orphan.is_none() {
-                        return Ok(taken);
+                    if owed || orphan {
+                        self.write_backfill(&spool, vec![target.id]).await?;
+                        confirmed.push(target.id);
+                    }
+                    checked.get_or_insert(spool);
+                }
+                BlobCopy::Damaged
+                    if reclaim_orphan.is_some() && self.active().contains(&target.id) =>
+                {
+                    // A previous repair may have recorded the loss while this
+                    // destination was unable to write the surviving extents.
+                    if let Err(err) = self.salvage_holder(pack, target).await {
+                        fail(
+                            &self.failures,
+                            index,
+                            &format!(
+                                "cannot salvage pack {} at {}: {err:#}",
+                                pack.hash, target.name
+                            ),
+                        );
+                    }
+                    if !self.active().contains(&target.id)
+                        && let Some(absent) = reclaim_orphan.as_deref_mut()
+                    {
+                        *absent = false;
                     }
                 }
                 BlobCopy::Gone | BlobCopy::Damaged => {}
@@ -296,36 +351,39 @@ impl PackRun {
                             pack.hash, target.name
                         ),
                     );
-                    writes.unreadable_holders.insert(target.id);
+                    self.writer
+                        .lock()
+                        .await
+                        .unreadable_holders
+                        .insert(target.id);
                 }
             }
         }
-        Ok(0)
+        if let Some(spool) = checked {
+            // Recompute the selection after counting the copies already in place.
+            let active = self.active();
+            lacking.retain(|id| active.contains(id) && !confirmed.contains(id));
+            self.supply_unrecorded(batches, spool, pack, lacking)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn supply_unrecorded(
         &self,
-        writes: &mut PackWrites,
-        spool: &crate::storage::spool::Spooled,
-        pack: i64,
-        targets: &[i64],
+        batches: &mut Batches,
+        spool: crate::storage::spool::Spooled,
+        pack: &PackSource,
+        targets: Vec<i64>,
     ) -> Result<()> {
-        for &dest in targets {
-            let entries = self
-                .recorder
-                .call(move |catalog| catalog.pack_entries(pack, dest, Supply::Repair))
-                .await?;
-            if entries.is_empty() {
-                continue;
-            }
-            if super::repack::covers_pack(&entries, spool.digest().len) {
-                self.write_copies(writes, spool, &[dest]).await?;
-            } else {
-                let (repacked, proposal) =
-                    super::repack::resalt(self.sealing.scratch.clone(), spool.clone(), entries)
-                        .await?;
-                super::propose_repack(&self.recorder, dest, proposal).await?;
-                self.write_copies(writes, &repacked, &[dest]).await?;
+        let (whole, partial) = self
+            .selections(batches, pack, targets, Supply::Repair(None))
+            .await?;
+        self.write_backfill(&spool, whole).await?;
+        for selection in partial {
+            for dest in selection.targets {
+                self.batch_repack(batches, dest, spool.clone(), selection.entries.clone())
+                    .await?;
             }
         }
         Ok(())

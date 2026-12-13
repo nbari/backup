@@ -190,13 +190,32 @@ impl PackWorker {
         needed: impl FnOnce(ChunkHash) -> Result<bool>,
     ) -> Result<()> {
         debug_assert_eq!(hash, ChunkHash::of(bytes, naming_key));
-        let Some(claim) = self.pool.chunks.claim(hash) else {
-            return Ok(());
-        };
-        if needed(hash)? {
-            Self::seal_claimed(&self.pool, &mut self.builder, claim, bytes)?;
-        }
+        self.seal_or_backfill::<std::convert::Infallible>(hash, bytes, || {
+            needed(hash).map(std::ops::ControlFlow::Continue)
+        })?;
         Ok(())
+    }
+
+    /// Claim the chunk while deciding whether to seal it. Give up the claim
+    /// before the caller reads any pack that can supply it.
+    pub(crate) fn seal_or_backfill<T>(
+        &mut self,
+        hash: ChunkHash,
+        bytes: &[u8],
+        decide: impl FnOnce() -> Result<std::ops::ControlFlow<T, bool>>,
+    ) -> Result<Option<T>> {
+        let Some(claim) = self.pool.chunks.claim(hash) else {
+            return Ok(None);
+        };
+        match decide()? {
+            std::ops::ControlFlow::Break(source) => Ok(Some(source)),
+            std::ops::ControlFlow::Continue(needed) => {
+                if needed {
+                    Self::seal_claimed(&self.pool, &mut self.builder, claim, bytes)?;
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn seal_claimed(

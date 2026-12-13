@@ -8,19 +8,16 @@ use super::{
     settle,
 };
 use crate::{
-    db::sqlite::{PackEntry, PackProposal, PackSource, Recorded, Supply},
+    db::sqlite::Recorded,
     engine::{
-        pack::{
-            pool::{FinishedPack, PackPool, PackReceiver},
-            repack,
-        },
+        pack::pool::{FinishedPack, PackPool, PackReceiver},
         seal::{
             Sealing,
             chunks::{Manifest, Resealed},
         },
-        write::{Place, propose_repack, write_pack_or_repack},
+        write::{Place, write_pack_or_repack},
     },
-    storage::{BlobCopy, ObjectKey, PackHash, read_pack, spool::Spooled},
+    storage::{PackHash, spool::Spooled},
     utils::chunk::ChunkHash,
 };
 use anyhow::{Context, anyhow};
@@ -38,6 +35,7 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::oneshot};
 
+mod backfill;
 mod repair;
 pub(in crate::engine) use repair::{RepairTarget, repair};
 
@@ -64,7 +62,7 @@ pub(super) struct PackRun {
     /// Serializes pack copies and writes, so one pack cannot be copied while
     /// its proposal is being written to the same targets.
     writer: tokio::sync::Mutex<PackWrites>,
-    backfills: tokio::sync::Mutex<()>,
+    backfills: tokio::sync::Mutex<backfill::Batches>,
     #[cfg(test)]
     hooks: testing::Hooks,
 }
@@ -77,8 +75,9 @@ struct PackWrites {
     damaged_copies: usize,
     /// A run avoids retrying a confirmed bad copy. A repair removes its record.
     bad_copies: HashSet<(i64, i64)>,
+    bad_ranges: HashSet<(i64, i64)>,
     unreadable_holders: HashSet<i64>,
-    late_loss: Option<i64>,
+    late_losses: HashSet<(i64, i64)>,
     conflicts: crate::engine::verify::Sample,
 }
 
@@ -144,6 +143,7 @@ impl PackRun {
         Ok(UploadOutcome {
             copies: std::mem::take(&mut writes.copies),
             stored_packs: writes.stored,
+            warnings: std::mem::take(&mut writes.conflicts),
             storable,
             read_again,
         })
@@ -255,6 +255,18 @@ impl PackRun {
         let (plans, examined) = plan_scanned(files, &mut next, self).await?;
         if let Some(progress) = ctx.progress {
             progress(RunProgress::StorePhaseStarted(groups));
+        }
+        if plans.is_empty() {
+            self.flush_backfills().await?;
+            if let Some(progress) = ctx.progress {
+                progress(RunProgress::ContentGroupsExamined(examined));
+            }
+            return Ok(Vec::new());
+        }
+        self.backfill_scanned(files, plans, next).await?;
+        next = 0;
+        let (plans, examined) = plan_scanned(files, &mut next, self).await?;
+        if let Some(progress) = ctx.progress {
             progress(RunProgress::ContentGroupsExamined(examined));
         }
         if plans.is_empty() {
@@ -287,6 +299,21 @@ impl PackRun {
         }
         writers.finish().await?;
         result
+    }
+
+    async fn backfill_scanned(
+        &self,
+        files: &Arc<Vec<Scanned>>,
+        mut plans: Vec<ContentPlan>,
+        mut next: usize,
+    ) -> Result<()> {
+        while !plans.is_empty() {
+            for plan in plans {
+                self.backfill_content(plan.recorded).await?;
+            }
+            (plans, _) = plan_scanned(files, &mut next, self).await?;
+        }
+        self.flush_backfills().await
     }
 
     async fn run_plans(
@@ -338,250 +365,6 @@ impl PackRun {
             };
             skipped.extend(joined??);
         }
-    }
-
-    async fn backfill(&self, content: i64) -> Result<Vec<i64>> {
-        let mut after = -1;
-        loop {
-            let active = self.active();
-            let admitted = self.admitted.clone();
-            let page = self
-                .recorder
-                .call(move |catalog| catalog.copyable_chunks(content, after, &active, &admitted))
-                .await?;
-            if page.is_empty() {
-                break;
-            }
-            for (chunk, hash) in page {
-                after = chunk;
-                if let Some(hash) = hash {
-                    self.copy_chunk(hash, Supply::Content(content)).await?;
-                }
-            }
-        }
-        let active = self.active();
-        self.recorder
-            .call(move |catalog| catalog.lacking_content(content, &active))
-            .await
-    }
-
-    async fn copy_chunk(&self, hash: ChunkHash, supply: Supply) -> Result<()> {
-        let _backfill = self.backfills.lock().await;
-        let recorder = &self.recorder;
-        let mut after = 0;
-        loop {
-            let active = self.active();
-            let admitted = self.admitted.clone();
-            #[cfg(test)]
-            let lookups = self.hooks.source_lookups.clone();
-            let next = recorder
-                .call(move |catalog| {
-                    if catalog.chunk_needed(hash, &active)? {
-                        #[cfg(test)]
-                        if let Some(lookups) = lookups {
-                            lookups.fetch_add(1, Ordering::Relaxed);
-                        }
-                        catalog.next_pack_source(hash, after, &admitted)
-                    } else {
-                        Ok(None)
-                    }
-                })
-                .await?;
-            let Some(source) = next else { return Ok(()) };
-            after = source.id;
-            Box::pin(self.copy_pack(&source, supply)).await?;
-        }
-    }
-
-    async fn copy_pack(&self, source: &PackSource, supply: Supply) -> Result<()> {
-        let active = self.active();
-        let admitted = self.admitted.clone();
-        let pack = source.id;
-        let holders = self
-            .recorder
-            .call(move |catalog| catalog.pack_holders(pack, &admitted))
-            .await?;
-        if holders.is_empty() {
-            return Ok(());
-        }
-        let mut whole_targets = Vec::new();
-        for dest in active {
-            let entries = self
-                .recorder
-                .call(move |catalog| catalog.pack_entries(pack, dest, supply))
-                .await?;
-            if entries.is_empty() {
-                continue;
-            }
-            if repack::covers_pack(&entries, source.len) {
-                whole_targets.push(dest);
-            } else if let Some((spool, proposal)) =
-                self.read_copy(source, &holders, &entries).await?
-            {
-                self.write_repack(dest, spool, proposal.context("No proposal for the repack")?)
-                    .await?;
-            }
-        }
-        if !whole_targets.is_empty()
-            && let Some((spool, _)) = self.read_copy(source, &holders, &[]).await?
-        {
-            let mut writes = self.writer.lock().await;
-            let active = self.active();
-            whole_targets.retain(|dest| active.contains(dest));
-            self.write_copies(&mut writes, &spool, &whole_targets)
-                .await?;
-        }
-        Ok(())
-    }
-
-    // An empty selection requests the original pack. Keep one checked
-    // spool at a time and leave the writer free while a holder is read.
-    async fn read_copy(
-        &self,
-        source: &PackSource,
-        holders: &[i64],
-        entries: &[PackEntry],
-    ) -> Result<Option<(Spooled, Option<PackProposal>)>> {
-        for &holder in holders {
-            let writes = self.writer.lock().await;
-            if writes.unreadable_holders.contains(&holder)
-                || writes.bad_copies.contains(&(source.id, holder))
-            {
-                continue;
-            }
-            drop(writes);
-            let (index, holder) = self
-                .targets
-                .iter()
-                .enumerate()
-                .find(|(_, target)| target.id == holder)
-                .context("Missing pack holder")?;
-            #[cfg(test)]
-            if let Some(attempts) = &self.hooks.read_attempts {
-                attempts.fetch_add(1, Ordering::Relaxed);
-            }
-            let scratch = &self.sealing.scratch;
-            let found = if entries.is_empty() {
-                read_pack(&holder.store, source.hash, source.len, scratch)
-                    .await?
-                    .map(|spool| Some((spool, None)))
-            } else {
-                repack::fetch(
-                    &holder.store,
-                    &ObjectKey::Pack(source.hash, source.len),
-                    entries,
-                    scratch,
-                    false,
-                )
-                .await?
-                .map(|pack| pack.map(|(spool, proposal)| (spool, Some(proposal))))
-            };
-            match found {
-                BlobCopy::Blob(pack) => return Ok(pack),
-                found => self.holder_failed(source, index, holder, found).await?,
-            }
-        }
-        Ok(None)
-    }
-
-    async fn write_repack(&self, dest: i64, spool: Spooled, proposal: PackProposal) -> Result<()> {
-        let mut writes = self.writer.lock().await;
-        if self.active().contains(&dest) {
-            propose_repack(&self.recorder, dest, proposal).await?;
-            self.write_copies(&mut writes, &spool, &[dest]).await?;
-        }
-        Ok(())
-    }
-
-    async fn holder_failed<T: Send>(
-        &self,
-        source: &PackSource,
-        index: usize,
-        holder: &Target,
-        found: BlobCopy<T>,
-    ) -> Result<()> {
-        let hash = source.hash;
-        let damaged = matches!(found, BlobCopy::Damaged);
-        let (reason, lost) = match found {
-            BlobCopy::Blob(_) => return Ok(()),
-            BlobCopy::Gone => (format!("pack {hash} is gone. Run verify --repair"), true),
-            BlobCopy::Damaged => (
-                format!("pack {hash} is damaged. Run verify --repair --deep"),
-                true,
-            ),
-            BlobCopy::Unread(err) => (format!("read error for pack {hash}: {err:#}"), false),
-        };
-        if self.repair && lost {
-            let dest_id = holder.id;
-            if damaged {
-                if !self.active().contains(&dest_id) {
-                    let mut writes = self.writer.lock().await;
-                    writes.bad_copies.insert((source.id, dest_id));
-                    writes.damaged_copies += 1;
-                    writes.lost_copies += 1;
-                    return Ok(());
-                }
-                match repack::salvage(
-                    &self.recorder,
-                    &self.sealing.scratch,
-                    &holder.store,
-                    source.id,
-                    &ObjectKey::Pack(hash, source.len),
-                )
-                .await?
-                {
-                    BlobCopy::Blob(Some((spool, proposal))) => {
-                        self.write_repack(dest_id, spool, proposal).await?;
-                    }
-                    BlobCopy::Unread(err) => {
-                        fail(
-                            &self.failures,
-                            index,
-                            &format!("cannot salvage pack {hash}: {err:#}"),
-                        );
-                        self.writer.lock().await.unreadable_holders.insert(dest_id);
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-                if !self.active().contains(&dest_id) {
-                    return Ok(());
-                }
-            }
-            self.recorder
-                .call(move |catalog| catalog.record_pack_lost(hash, dest_id))
-                .await?;
-            let mut writes = self.writer.lock().await;
-            writes.late_loss = Some(source.id);
-            writes.bad_copies.insert((source.id, dest_id));
-            writes.lost_copies += 1;
-            writes.damaged_copies += usize::from(damaged);
-            return Ok(());
-        }
-
-        let mut writes = self.writer.lock().await;
-        tracing::warn!("{}: {reason}", holder.name);
-        if lost {
-            self.failures
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pack_reads
-                .entry(index)
-                .or_insert(reason);
-        } else {
-            let reason = if self.repair {
-                format!("{}: {reason}", holder.name)
-            } else {
-                reason
-            };
-            fail(&self.failures, index, &reason);
-        }
-        if lost {
-            writes.bad_copies.insert((source.id, holder.id));
-        } else {
-            writes.unreadable_holders.insert(holder.id);
-        }
-        Ok(())
     }
 
     async fn drain(self: Arc<Self>, receiver: PackReceiver) -> Result<bool> {
@@ -663,7 +446,7 @@ impl PackRun {
                 },
             )
             .await?;
-            if repacked && self.repair {
+            if repacked {
                 writes
                     .conflicts
                     .push(crate::engine::write::pack_conflict(hash, &target.name));
@@ -721,6 +504,20 @@ impl PackRun {
             (Arc::new(storable), Arc::new(others))
         })
         .await?;
+        self.carried_pass(&roots, &files, &others, true).await?;
+        self.flush_backfills().await?;
+        self.carried_pass(&roots, &files, &others, false).await?;
+        ctx.others = Arc::try_unwrap(others).map_err(|_| anyhow!("Scan is still in use"))?;
+        Arc::try_unwrap(files).map_err(|_| anyhow!("Scan is still in use"))
+    }
+
+    async fn carried_pass(
+        &self,
+        roots: &Arc<Carried>,
+        files: &Arc<Vec<ScannedFile>>,
+        others: &Arc<Vec<ScannedEntry>>,
+        copy: bool,
+    ) -> Result<()> {
         let mut after = (0, 0);
         let mut last_carried = 0;
         while !self.active().is_empty() {
@@ -747,19 +544,22 @@ impl PackRun {
                 break;
             }
             (after, last_carried) = (next, last);
-            self.copy_carried(hashes).await?;
+            self.copy_carried(hashes, copy).await?;
         }
-        ctx.others = Arc::try_unwrap(others).map_err(|_| anyhow!("Scan is still in use"))?;
-        Arc::try_unwrap(files).map_err(|_| anyhow!("Scan is still in use"))
+        Ok(())
     }
 
-    async fn copy_carried(&self, hashes: Vec<ContentId>) -> Result<()> {
+    async fn copy_carried(&self, hashes: Vec<ContentId>, copy: bool) -> Result<()> {
         if hashes.is_empty() {
             return Ok(());
         }
         for (hash, content) in self.plan(hashes).await? {
             let content = content.context("Carried content has no manifest")?;
-            for id in self.backfill(content).await? {
+            if copy {
+                self.backfill_content(content).await?;
+                continue;
+            }
+            for id in self.lacking_content(content).await? {
                 if let Some(index) = self.targets.iter().position(|target| target.id == id) {
                     note_incomplete(
                         &self.failures,
@@ -824,7 +624,7 @@ impl PackRun {
         sender: &mpsc::Sender<SealJob>,
         skipped_log: &Path,
     ) -> Result<Vec<PathBuf>> {
-        let lacking = self.backfill(plan.recorded).await?;
+        let lacking = self.lacking_content(plan.recorded).await?;
         if lacking.is_empty() {
             return Ok(Vec::new());
         }
@@ -901,30 +701,30 @@ impl ScanPacking {
         stop: &AtomicBool,
     ) -> Result<std::io::Result<(ContentId, Manifest)>> {
         let mut worker = self.pool.checkout().context("No pack worker available")?;
-        let needed = |hash| {
-            #[cfg(test)]
-            if let Some(hook) = &self.run.hooks.before_seal_lookup {
-                hook()?;
-            }
-            self.run.need_encoding(hash)
-        };
-        let backfill = |hash| {
-            let active = self.run.active();
-            if !active.is_empty()
+        let supply = |hash, bytes: &[u8]| {
+            let source = worker.seal_or_backfill(hash, bytes, || {
+                #[cfg(test)]
+                if let Some(hook) = &self.run.hooks.before_seal_lookup {
+                    hook()?;
+                }
+                let (lacking, source) = self.run.chunk_supply(hash, 0)?;
+                Ok(match source {
+                    Some(source) => std::ops::ControlFlow::Break((lacking, source)),
+                    None => std::ops::ControlFlow::Continue(!lacking.is_empty()),
+                })
+            })?;
+            if let Some((lacking, source)) = source
                 && self
-                    .run
-                    .catalog
-                    .can_backfill(hash, &active, &self.run.admitted)?
+                    .handle
+                    .block_on(self.run.copy_chunk(hash, lacking, source))?
             {
-                self.handle
-                    .block_on(self.run.copy_chunk(hash, Supply::Chunk(hash)))?;
+                worker.seal(hash, bytes, &self.run.sealing.naming_key, |hash| {
+                    self.run.need_encoding(hash)
+                })?;
             }
             Ok(())
         };
-        let chunked = self
-            .run
-            .sealing
-            .chunk_opened(file, backfill, needed, &mut worker, stop)?;
+        let chunked = self.run.sealing.chunk_opened(file, supply, stop)?;
         worker.check_in();
         Ok(chunked)
     }
@@ -1133,7 +933,7 @@ pub(in crate::engine) mod testing {
         pub source_opened: Option<SourceOpened>,
         pub before_write: Option<BeforeWrite>,
         pub before_seal_lookup: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
-        pub source_lookups: Option<Arc<AtomicUsize>>,
+        pub pack_plans: Option<Arc<AtomicUsize>>,
         pub read_attempts: Option<Arc<AtomicUsize>>,
         pub queue_full: Option<Arc<Notify>>,
     }

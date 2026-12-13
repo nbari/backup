@@ -3,7 +3,7 @@ use crate::{
     db::sqlite::WriteIntent,
     engine::pack::PackBuilder,
     storage::{
-        Namespace, Store,
+        Namespace, Store, read_pack,
         s3::mock::{self, Reply},
         spool::Scratch,
         store_pack,
@@ -1067,4 +1067,297 @@ async fn an_unreadable_holder_is_tried_once_across_packs() -> Result<()> {
 
     deny.store(false, Ordering::Relaxed);
     backup.assert_clean().await
+}
+
+fn damage_remote_packs(prefix: &str, packs: &[PackHash]) -> Result<()> {
+    let (mock, _) = mock::shared();
+    let mut state = mock.state();
+    for hash in packs {
+        let name = hash.to_hex();
+        let (_, bytes) = state
+            .objects
+            .iter_mut()
+            .find(|(key, _)| key.starts_with(prefix) && key.ends_with(&name))
+            .context("missing remote pack")?;
+        *bytes.last_mut().context("empty remote pack")? ^= 1;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_losses_survive_failed_salvage_and_unresolved_intents() -> Result<()> {
+    for unresolved in [false, true] {
+        let prefix = format!("blocked-salvage-{:016x}", rand::random::<u64>());
+        let backup = Backup::with_destinations(0, Some(&format!("s3://mock/bucket/{prefix}")))?;
+        let content = |prefix: u8| {
+            let mut bytes = vec![prefix; 1 << 20];
+            bytes.push(prefix);
+            bytes
+        };
+        fs::write(backup.source.join("a"), content(1))?;
+        let old = backup.run().await?.version;
+        fs::write(backup.source.join("a"), content(2))?;
+        let latest = backup.run().await?.version;
+        let (remote, store) = remote_destination(&backup)?;
+        let originals = backup.copies(remote)?;
+        assert_eq!(originals.len(), 2);
+        damage_remote_packs(&prefix, &originals)?;
+
+        let pending = if unresolved {
+            let (spool, intents) = backup.propose(&[remote])?;
+            store_pack(&store, &spool).await?;
+            Some(intents.first().context("no pending intent")?.hash.to_hex())
+        } else {
+            None
+        };
+        let (mock, _) = mock::shared();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let attempts = writes.clone();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let active = blocked.clone();
+        mock.add_hook(move |req, _| {
+            if !active.load(Ordering::Relaxed)
+                || !req.key.starts_with(&prefix)
+                || !req.key.contains("/packs/")
+            {
+                return None;
+            }
+            if pending.as_ref().is_some_and(|hash| req.key.ends_with(hash)) && req.method == "GET" {
+                return Some(Reply::error(403, "AccessDenied").into());
+            }
+            if req.method == "PUT" {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                return Some(Reply::error(403, "AccessDenied").into());
+            }
+            None
+        });
+        let report = backup.repair(Depth::Bytes).await?;
+        assert_eq!(writes.load(Ordering::Relaxed), usize::from(!unresolved));
+        assert_eq!(
+            (
+                report.pack_copies.checked,
+                report.pack_copies.missing,
+                report.damaged
+            ),
+            (2, 2, 2)
+        );
+        assert_eq!((report.repaired_by_copy, report.missing), (0, 4));
+        assert_eq!(backup.copies(remote)?, []);
+        assert_eq!(backup.seals(old)?, vec![(false, false)]);
+        assert_eq!(backup.seals(latest)?, vec![(false, false)]);
+        let catalog = backup.catalog()?;
+        assert_eq!(catalog.losses()?, 2);
+        for pack in originals {
+            assert!(catalog.pack_source(pack).is_ok());
+        }
+        catalog.check()?;
+        blocked.store(false, Ordering::Relaxed);
+        fs::remove_file(backup.source.join("a"))?;
+        let retried = backup.repair(Depth::Bytes).await?;
+        assert_eq!((retried.from_unrecorded, retried.missing), (2, 2));
+        catalog.check()?;
+    }
+    Ok(())
+}
+
+async fn seed_local_pack(backup: &Backup, chunks: &[&[u8]], disk: usize) -> Result<PackHash> {
+    let catalog = backup.catalog()?;
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let mut builder = PackBuilder::new(&Scratch::new(backup.root()))?;
+    for bytes in chunks {
+        builder.push(bytes, &keys.naming_key)?;
+    }
+    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let id = *backup.ids()?.get(disk).context("missing disk")?;
+    let intents = catalog.propose_pack(&proposal, &[id])?;
+    let intent = intents.first().context("missing intent")?;
+    store_pack(&backup.store(disk)?, &spool).await?;
+    catalog.record_pack_copy(intent.hash, id, intent.attempt)?;
+    Ok(intent.hash)
+}
+
+#[tokio::test]
+async fn salvage_keeps_only_live_encodings_without_another_copy_here() -> Result<()> {
+    let backup = Backup::with_destinations(1, None)?;
+    fs::write(backup.source.join("b"), b"needed")?;
+    fs::write(backup.source.join("d"), b"bad tail")?;
+    let covered = seed_local_pack(&backup, &[CONTENT], 0).await?;
+    let damaged =
+        seed_local_pack(&backup, &[CONTENT, b"needed", b"unused", b"bad tail"], 0).await?;
+    let version = backup.run().await?.version;
+    let path = backup.pack_path(0, damaged)?;
+    let mut bytes = fs::read(&path)?;
+    *bytes.last_mut().context("empty pack")? ^= 1;
+    fs::write(path, bytes)?;
+    fs::remove_file(backup.source.join("d"))?;
+
+    let report = backup.repair(Depth::Bytes).await?;
+    assert_eq!(
+        (report.damaged, report.repaired_by_copy, report.missing),
+        (1, 1, 1)
+    );
+    let first = *backup.ids()?.first().context("missing disk")?;
+    let saved = backup
+        .copies(first)?
+        .into_iter()
+        .find(|hash| *hash != covered)
+        .context("no salvage")?;
+    let catalog = backup.catalog()?;
+    let entries = catalog.pack_entries(
+        catalog.pack_source(saved)?.id,
+        first,
+        crate::db::sqlite::Supply::All,
+    )?;
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    assert_eq!(
+        entries.iter().map(|entry| entry.chunk).collect::<Vec<_>>(),
+        [ChunkHash::of(b"needed", &keys.naming_key)]
+    );
+    assert_eq!(backup.seals(version)?, vec![(false, false)]);
+    backup.assert_restore(version, CONTENT).await
+}
+
+#[tokio::test]
+async fn a_bad_range_from_an_intact_pack_does_not_withdraw_its_copy() -> Result<()> {
+    let (backup, prefix) = remote_backup()?;
+    let mut bytes = vec![1; 1 << 20];
+    bytes.extend(b"tail");
+    fs::write(backup.source.join("a"), &bytes)?;
+    let version = backup.run().await?.version;
+    let (hash, _) = backup.pack().await?;
+    backup.lose_local_copies().await?;
+    for disk in 0..2 {
+        seed_local_pack(
+            &backup,
+            &[bytes.get(..1 << 20).context("missing prefix")?],
+            disk,
+        )
+        .await?;
+    }
+    fs::remove_file(backup.source.join("a"))?;
+    let (mock, _) = mock::shared();
+    let name = hash.to_hex();
+    let ranges = Arc::new(AtomicUsize::new(0));
+    let whole = Arc::new(AtomicUsize::new(0));
+    let (bad, confirm) = (ranges.clone(), whole.clone());
+    mock.add_hook(move |req, state| {
+        if req.method != "GET" || !req.key.starts_with(&prefix) || !req.key.ends_with(&name) {
+            return None;
+        }
+        if !req.headers.contains_key("range") {
+            confirm.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let mut reply = state.answer(req);
+        *reply.body.first_mut()? ^= 1;
+        bad.fetch_add(1, Ordering::Relaxed);
+        Some(reply.into())
+    });
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(ranges.load(Ordering::Relaxed), 1);
+    assert_eq!(whole.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        (report.damaged, report.pack_copies.missing, report.missing),
+        (0, 2, 2)
+    );
+    let (remote, _) = remote_destination(&backup)?;
+    assert_eq!(backup.copies(remote)?, [hash]);
+    assert_eq!(
+        backup.seals(version)?,
+        [(false, false), (false, false), (true, true)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repair_confirms_a_partial_pack_in_place_on_a_readded_disk() -> Result<()> {
+    use rand::RngExt;
+    let backup = Backup::new()?;
+    let large: Vec<u8> = StdRng::seed_from_u64(15).random_iter().take(1024).collect();
+    let small = b"also needed";
+    fs::write(backup.source.join("a"), &large)?;
+    fs::write(backup.source.join("b"), small)?;
+    let holder = backup.dests.first().context("missing holder")?;
+    let readded = backup.dests.last().context("missing disk")?;
+    let third = backup.root().join("third");
+    let hash = seed_local_pack(&backup, &[&large, small], 0).await?;
+    let catalog = backup.catalog()?;
+    let source = catalog.pack_source(hash)?;
+    let disk = *backup.ids()?.last().context("missing second disk")?;
+    let scratch = Scratch::new(backup.root());
+    let BlobCopy::Blob(pack) = read_pack(&backup.store(0)?, hash, source.len, &scratch).await?
+    else {
+        anyhow::bail!("expected original pack");
+    };
+    let attempt = catalog.intend_pack_write(hash, disk)?;
+    store_pack(&backup.store(1)?, &pack).await?;
+    catalog.record_pack_copy(hash, disk, attempt)?;
+    let version = backup.run().await?.version;
+
+    set_destinations(backup.root(), "t", &[holder])?;
+    set_destinations(backup.root(), "t", &[holder, readded, &third])?;
+    let covered = seed_local_pack(&backup, &[&large], 1).await?;
+    let catalog = backup.catalog()?;
+    let ids = backup.ids()?;
+    let [_, disk, other] = ids.as_slice() else {
+        anyhow::bail!("expected three disks");
+    };
+    let copy = catalog.pack_source(covered)?;
+    let BlobCopy::Blob(spool) = read_pack(
+        &backup.store(1)?,
+        covered,
+        copy.len,
+        &Scratch::new(backup.root()),
+    )
+    .await?
+    else {
+        anyhow::bail!("expected a counted copy");
+    };
+    let third_store = LocalStore::new(namespace_dir(&third)?);
+    let attempt = catalog.intend_pack_write(covered, *other)?;
+    store_pack(&third_store, &spool).await?;
+    catalog.record_pack_copy(covered, *other, attempt)?;
+
+    fs::rename(holder, backup.root().join("offline"))?;
+    fs::remove_file(backup.source.join("a"))?;
+    fs::remove_file(backup.source.join("b"))?;
+    let report = backup.repair(Depth::Bytes).await?;
+    assert_eq!((report.from_unrecorded, report.missing), (2, 0));
+    assert!(backup.copies(*disk)?.contains(&hash));
+    assert_eq!(backup.copies(*disk)?.len(), 2);
+    assert!(!backup.copies(*other)?.contains(&hash));
+    assert_eq!(backup.copies(*other)?.len(), 2);
+    assert_eq!(backup.seals(version)?, [(true, true); 3]);
+    backup.assert_restore(version, &large).await
+}
+
+#[tokio::test]
+async fn repair_combines_partial_copies_from_several_packs() -> Result<()> {
+    use rand::RngExt;
+    let backup = Backup::with_destinations(1, None)?;
+    fs::remove_file(backup.source.join("a"))?;
+    let mut random = StdRng::seed_from_u64(42);
+    for number in 0..6_u8 {
+        let unused: Vec<u8> = (&mut random).random_iter().take(1024).collect();
+        let live = [number];
+        fs::write(backup.source.join(number.to_string()), live)?;
+        seed_local_pack(&backup, &[&unused, &live], 0).await?;
+    }
+    let version = backup.run().await?.version;
+    let target = backup.root().join("new");
+    set_destinations(backup.root(), "t", &[backup.dest()?, &target])?;
+    fs::remove_dir_all(&backup.source)?;
+    let repaired = backup.repair(Depth::Bytes).await?;
+    assert_eq!(
+        (
+            repaired.repaired_by_copy,
+            repaired.repaired_by_reseal,
+            repaired.missing
+        ),
+        (1, 0, 0)
+    );
+    let store = LocalStore::new(namespace_dir(&target)?);
+    assert_eq!(store.list_packs().await?.len(), 1);
+    assert_eq!(backup.seals(version)?, [(true, true); 2]);
+    Ok(())
 }

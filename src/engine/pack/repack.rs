@@ -1,6 +1,8 @@
 //! Assemble a salted pack from authenticated encodings without opening them.
 
-use super::{CHECK_BUFFER, PACK_MAX, SALT_LEN, merge_range, start_pack};
+use super::{
+    CHECK_BUFFER, PACK_MAX, PACK_MAX_ENCODINGS, PACK_TARGET, SALT_LEN, merge_range, start_pack,
+};
 use crate::{
     db::sqlite::{PackEntry, PackProposal, Supply},
     engine::write::Recorder,
@@ -9,26 +11,23 @@ use crate::{
         s3::error::{Kind, S3Error},
         spool::{Scratch, Spool, Spooled},
     },
+    utils::chunk::ChunkHash,
 };
 use anyhow::{Context, Result, ensure};
-use std::{io::Write, ops::Range};
+use std::{collections::HashSet, io::Write, ops::Range};
 
 pub(crate) type Repacked = (Spooled, PackProposal);
 
-pub(crate) fn covers_pack(entries: &[PackEntry], len: u64) -> bool {
-    let mut end = SALT_LEN as u64;
-    entries.iter().all(|entry| {
-        if entry.offset != end {
-            return false;
-        }
-        end += entry.digest.len;
-        true
-    }) && end == len
+const WHOLE_PACK_DIVISOR: u64 = 2;
+
+pub(crate) fn needs_most(entries: &[PackEntry], len: u64) -> bool {
+    entries.iter().map(|entry| entry.digest.len).sum::<u64>() > len / WHOLE_PACK_DIVISOR
 }
 
-struct Repack {
+pub(crate) struct Repack {
     spool: Spool,
     entries: Vec<PackEntry>,
+    chunks: HashSet<ChunkHash>,
     len: u64,
     buffer: Vec<u8>,
 }
@@ -38,9 +37,18 @@ impl Repack {
         Ok(Self {
             spool: start_pack(scratch.pack_spool(PACK_MAX)?)?,
             entries: Vec::new(),
+            chunks: HashSet::new(),
             len: SALT_LEN as u64,
             buffer: vec![0; CHECK_BUFFER],
         })
+    }
+
+    pub(crate) fn contains(&self, hash: ChunkHash) -> bool {
+        self.chunks.contains(&hash)
+    }
+
+    fn would_exceed(&self, entry: PackEntry) -> bool {
+        self.entries.len() >= PACK_MAX_ENCODINGS || self.len + entry.digest.len > PACK_TARGET as u64
     }
 
     fn append(&mut self, entry: PackEntry, bytes: &Spooled, base: u64) -> Result<bool> {
@@ -64,11 +72,42 @@ impl Repack {
             offset: self.len,
             ..entry
         });
+        self.chunks.insert(entry.chunk);
         self.len += entry.digest.len;
         Ok(true)
     }
 
     fn append_spooled(&mut self, entry: PackEntry, bytes: &Spooled, offset: u64) -> Result<bool> {
+        self.append_checked(entry, offset, |out, position| bytes.read_at(out, position))
+    }
+
+    fn append_checked(
+        &mut self,
+        entry: PackEntry,
+        offset: u64,
+        mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    ) -> Result<bool> {
+        // Salvage can skip a bad extent. Check before growing the pack, then
+        // compare the bytes written too: scratch can change between reads.
+        let first = self.hash_extent(entry, offset, &mut read, false)?;
+        if first.as_bytes() != &entry.digest.hash {
+            return Ok(false);
+        }
+        let appended = self.hash_extent(entry, offset, &mut read, true)?;
+        ensure!(
+            appended.as_bytes() == &entry.digest.hash,
+            "Encoding changed while appending it from scratch"
+        );
+        Ok(true)
+    }
+
+    fn hash_extent(
+        &mut self,
+        entry: PackEntry,
+        offset: u64,
+        read: &mut impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+        append: bool,
+    ) -> Result<blake3::Hash> {
         let mut position = 0;
         let mut hash = blake3::Hasher::new();
         while position < entry.digest.len {
@@ -77,31 +116,19 @@ impl Repack {
                 .buffer
                 .get_mut(..len)
                 .context("Missing encoding buffer")?;
-            let n = bytes.read_at(out, offset + position)?;
+            let n = read(out, offset + position)?;
             ensure!(n != 0, "Short encoding at offset {}", entry.offset);
-            hash.update(out.get(..n).context("Invalid encoding read length")?);
+            let bytes = out.get(..n).context("Invalid encoding read length")?;
+            if append {
+                self.spool.write_all(bytes)?;
+            }
+            hash.update(bytes);
             position += n as u64;
         }
-        if hash.finalize().as_bytes() != &entry.digest.hash {
-            return Ok(false);
-        }
-        let mut position = 0;
-        while position < entry.digest.len {
-            let len = usize::try_from(entry.digest.len - position)?.min(self.buffer.len());
-            let out = self
-                .buffer
-                .get_mut(..len)
-                .context("Missing encoding buffer")?;
-            let n = bytes.read_at(out, offset + position)?;
-            ensure!(n != 0, "Short encoding at offset {}", entry.offset);
-            self.spool
-                .write_all(out.get(..n).context("Invalid encoding read length")?)?;
-            position += n as u64;
-        }
-        Ok(true)
+        Ok(hash.finalize())
     }
 
-    fn finish(self) -> Option<Repacked> {
+    pub(crate) fn finish(self) -> Option<Repacked> {
         if self.entries.is_empty() {
             return None;
         }
@@ -117,6 +144,43 @@ impl Repack {
             },
         ))
     }
+}
+
+/// Add checked encodings to a destination's current pack. Return full
+/// packs so the writer can put them on record before taking more input.
+pub(crate) async fn batch(
+    scratch: Scratch,
+    mut builder: Option<Repack>,
+    spool: Spooled,
+    entries: Vec<PackEntry>,
+) -> Result<(Option<Repack>, Vec<Repacked>)> {
+    tokio::task::spawn_blocking(move || {
+        let mut ready = Vec::new();
+        for entry in entries {
+            if builder
+                .as_ref()
+                .is_some_and(|pack| pack.contains(entry.chunk))
+            {
+                continue;
+            }
+            if builder
+                .as_ref()
+                .is_some_and(|pack| pack.would_exceed(entry))
+            {
+                ready.extend(builder.take().and_then(Repack::finish));
+            }
+            if builder.is_none() {
+                builder = Some(Repack::new(&scratch)?);
+            }
+            let pack = builder.as_mut().context("No repack builder")?;
+            ensure!(
+                pack.append(entry, &spool, 0)?,
+                "Invalid encoding in a checked pack"
+            );
+        }
+        Ok((builder, ready))
+    })
+    .await?
 }
 
 /// Give verified bytes a different name after a create-only conflict.
@@ -143,10 +207,11 @@ pub(crate) async fn salvage(
     scratch: &Scratch,
     store: &impl BlobStore,
     pack: i64,
+    dest: i64,
     key: &ObjectKey,
 ) -> Result<BlobCopy<Option<Repacked>>> {
     let entries = recorder
-        .call(move |catalog| catalog.pack_entries(pack, 0, Supply::All))
+        .call(move |catalog| catalog.pack_entries(pack, dest, Supply::Salvage))
         .await?;
     fetch(store, key, &entries, scratch, true).await
 }
@@ -186,13 +251,19 @@ pub(crate) async fn fetch(
             },
             Err(err) => return classify(store, key, err).await,
         };
+        if spool.digest().len != range.end - range.start {
+            if salvage {
+                continue;
+            }
+            return classify(store, key, anyhow::anyhow!("Incomplete encoding range")).await;
+        }
         let scratch = scratch.clone();
         let (next, valid) = tokio::task::spawn_blocking(move || {
             append_range(pack, &scratch, &spool, range, group, salvage)
         })
         .await??;
         if !valid {
-            return Ok(BlobCopy::Damaged);
+            return classify(store, key, anyhow::anyhow!("Encoding digest differs")).await;
         }
         pack = Some(next);
     }
@@ -211,15 +282,14 @@ fn append_range(
     group: Vec<PackEntry>,
     salvage: bool,
 ) -> Result<(Repack, bool)> {
-    ensure!(
-        spool.digest().len == range.end - range.start,
-        "Incomplete encoding range"
-    );
     let mut pack = match pack {
         Some(pack) => pack,
         None => Repack::new(scratch)?,
     };
     for entry in group {
+        if salvage && pack.contains(entry.chunk) {
+            continue;
+        }
         if !pack.append(entry, spool, range.start)? && !salvage {
             return Ok((pack, false));
         }
@@ -254,6 +324,18 @@ async fn salvage_range_error(
     }
 }
 
+/// The whole object matched after a failed range read.
+#[derive(Debug)]
+pub(crate) struct BadRange(anyhow::Error);
+
+impl std::fmt::Display for BadRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for BadRange {}
+
 async fn classify(
     store: &impl BlobStore,
     key: &ObjectKey,
@@ -262,15 +344,12 @@ async fn classify(
     let ObjectKey::Pack(hash, len) = *key else {
         return Ok(BlobCopy::Unread(err));
     };
-    match store.head(key).await {
-        Ok(None) => Ok(BlobCopy::Gone),
-        Ok(Some(meta)) if meta.size != len => Ok(match check_pack(store, hash, len).await? {
-            BlobCopy::Gone => BlobCopy::Gone,
-            BlobCopy::Damaged => BlobCopy::Damaged,
-            BlobCopy::Blob(()) | BlobCopy::Unread(_) => BlobCopy::Unread(err),
-        }),
-        _ => Ok(BlobCopy::Unread(err)),
-    }
+    Ok(match check_pack(store, hash, len).await? {
+        BlobCopy::Gone => BlobCopy::Gone,
+        BlobCopy::Damaged => BlobCopy::Damaged,
+        BlobCopy::Blob(()) => BlobCopy::Unread(BadRange(err).into()),
+        BlobCopy::Unread(_) => BlobCopy::Unread(err),
+    })
 }
 
 #[cfg(test)]
@@ -287,6 +366,72 @@ mod tests {
     use rand::RngExt;
     use std::sync::{Arc, Mutex, PoisonError};
     use x25519_dalek::{PublicKey, StaticSecret};
+
+    #[test]
+    fn a_spilled_encoding_that_changes_between_reads_is_refused() -> Result<()> {
+        let root = TempRoot::new()?;
+        let scratch = Scratch::with_pack_budget(root.path(), 0);
+        let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
+        let mut builder = PackBuilder::new(&scratch)?;
+        builder.push(b"spill", &[13; 32])?;
+        let (spool, proposal) = builder.finish(&recipient)?;
+        let entry = *proposal.entries.first().context("missing encoding")?;
+        let mut pack = Repack::new(&scratch)?;
+        let mut reads = 0;
+        let result = pack.append_checked(entry, entry.offset, |out, position| {
+            let n = spool.read_at(out, position)?;
+            if reads != 0
+                && let Some(first) = out.first_mut()
+            {
+                *first ^= 1;
+            }
+            reads += 1;
+            Ok(n)
+        });
+        assert!(matches!(result, Err(err) if err.to_string().contains("changed while appending")));
+        assert!(pack.finish().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batches_split_at_the_size_and_encoding_limits() -> Result<()> {
+        let root = TempRoot::new()?;
+        let scratch = Scratch::with_pack_budget(root.path(), 0);
+        let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
+        let mut builder = PackBuilder::new(&scratch)?;
+        builder.push(b"extent", &[13; 32])?;
+        let (_, proposal) = builder.finish(&recipient)?;
+        let template = *proposal.entries.first().context("missing encoding")?;
+
+        for (size, count) in [(1, PACK_MAX_ENCODINGS + 1), (1 << 20, 34)] {
+            let spool = Spooled::of(vec![3; size]);
+            let digest = spool.digest();
+            let entries = (0..count)
+                .map(|i| PackEntry {
+                    chunk: ChunkHash::of(&i.to_le_bytes(), &[13; 32]),
+                    offset: 0,
+                    digest,
+                    ..template
+                })
+                .collect();
+            let (last, full) = batch(scratch.clone(), None, spool, entries).await?;
+            let [(_, first)] = full.as_slice() else {
+                anyhow::bail!("expected one full batch");
+            };
+            let (_, last) = last
+                .and_then(Repack::finish)
+                .context("missing final batch")?;
+            assert_eq!(first.entries.len() + last.entries.len(), count);
+            assert!(first.len <= PACK_TARGET as u64);
+            assert!(first.entries.len() <= PACK_MAX_ENCODINGS);
+            let next = last.entries.first().context("missing later encoding")?;
+            assert!(
+                first.entries.len() == PACK_MAX_ENCODINGS
+                    || first.len + next.digest.len > PACK_TARGET as u64
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn s3_backfill_merges_only_nearby_requested_extents_and_spills() -> Result<()> {
