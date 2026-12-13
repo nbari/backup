@@ -250,6 +250,81 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn publication_state_spill_failure_is_unread() -> Result<()> {
+    use crate::{
+        db::sqlite::CreditedPublication,
+        engine::catalog_pages::{PIECE_PAGES, Piece},
+        storage::spool::SPOOL_MEMORY,
+    };
+    use std::io::Write as _;
+
+    let tmp = TempRoot::new()?;
+    let scratch_dir = tmp.path().join("scratch");
+    fs::create_dir(&scratch_dir)?;
+    let scratch = Scratch::ready(&scratch_dir)?;
+    let directory = PublicationDir::open(tmp.path(), "t", true)?
+        .ok_or_else(|| anyhow!("no publication directory"))?;
+    let publication = test_publication(1, 1);
+    let path = state::state_path(&directory, publication.dest_id, 1);
+    let pieces: Vec<_> = (0..110_u8)
+        .map(|byte| Piece {
+            sealed: BlobDigest {
+                hash: [byte; 32],
+                len: 512,
+            },
+            pages: PIECE_PAGES,
+        })
+        .collect();
+    let pages = (0..u32::try_from(pieces.len())?).flat_map(|piece| {
+        (0..PIECE_PAGES).map(move |slot| {
+            Ok(Page {
+                hash: [4; 32],
+                piece,
+                slot,
+            })
+        })
+    });
+    let mut bytes = Vec::new();
+    encode(
+        &mut bytes,
+        publication.manifest,
+        u32::try_from(pieces.len())? * u32::from(PIECE_PAGES),
+        &pieces,
+        pages,
+    )?;
+    assert!(bytes.len() > SPOOL_MEMORY);
+    fs::write(&path, &bytes)?;
+    let credit = CreditedPublication {
+        dest_id: publication.dest_id,
+        generation: 1,
+        head: publication.head,
+        catalog: publication.manifest,
+        state_digest: Some(*blake3::hash(&bytes).as_bytes()),
+        fresh_required: false,
+    };
+    let at = (tmp.path(), "t");
+    assert!(matches!(
+        credited_evidence(at, &scratch, credit).await,
+        Evidence::Valid
+    ));
+    fs::remove_dir(scratch_dir)?;
+    assert!(
+        matches!(credited_evidence(at, &scratch, credit).await, Evidence::Unread(err)
+        if err.downcast_ref::<io::Error>().is_some_and(|err| err.kind() == io::ErrorKind::NotFound))
+    );
+    // A valid header with the wrong file length is rejected before it can spill.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)?
+        .write_all(b"x")?;
+    assert!(matches!(
+        credited_evidence(at, &scratch, credit).await,
+        Evidence::Lost
+    ));
+    Ok(())
+}
+
 #[test]
 fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination() -> Result<()> {
     let tmp = TempRoot::new()?;

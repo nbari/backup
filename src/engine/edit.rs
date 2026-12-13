@@ -78,7 +78,6 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     // Resolved once: the lock and the catalog are in one directory, wherever the
     // working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
-    let ask_phrase = request.ask_phrase.take();
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
@@ -175,16 +174,18 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         .filter(|target| !existing.contains(target))
         .collect();
 
+    // The recorder keeps the lock through the final read of the labels.
+    let recorder;
     if let Some(lock) = lock {
         let idents = enroll_added(
             (&request.config_dir, &request.name),
-            ask_phrase,
+            request.ask_phrase.take(),
             &catalog,
             &added,
             &destinations,
         )?;
         catalog.set_definition(&directories, &files, &destinations, &idents)?;
-        let recorder = Recorder::new(catalog.clone(), Arc::new(lock));
+        recorder = Recorder::new(catalog.clone(), Arc::new(lock));
         cleanup_after_edit(&request.config_dir, &request.name, &recorder)?;
     }
 
@@ -267,6 +268,10 @@ fn enroll_added(
 /// The destinations of `catalog` by their labels: a stored target is never
 /// printed.
 fn labels(catalog: &SqliteCatalog) -> Result<Vec<String>> {
+    #[cfg(test)]
+    if let Some(check) = tests::BEFORE_LABELS.take() {
+        check();
+    }
     Ok(catalog
         .destinations()?
         .iter()
@@ -833,6 +838,35 @@ mod tests {
         ))?;
         assert_eq!(result.directories, vec![PathBuf::from("/c")]);
 
+        Ok(())
+    }
+
+    thread_local! {
+        pub(super) static BEFORE_LABELS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn edit_keeps_the_lock_while_reading_result_labels() -> Result<()> {
+        use crate::engine::lock::CatalogBusy;
+
+        let (temp_dir, name) = setup(&[], &[])?;
+        let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
+        let disk = temp_dir.path().join("disk");
+        let target = disk.to_string_lossy().into_owned();
+        req.add_destinations.push(target.clone());
+
+        let config = temp_dir.path().to_path_buf();
+        let backup = name.clone();
+        BEFORE_LABELS.set(Some(Box::new(move || {
+            let attempt = CatalogLock::try_acquire(&config, &backup);
+            assert!(attempt.is_err_and(|err| err.is::<CatalogBusy>()));
+        })));
+
+        let result = edit(req)?;
+        assert!(BEFORE_LABELS.take().is_none());
+        assert_eq!(result.destinations, [target]);
+        let _free = CatalogLock::try_acquire(temp_dir.path(), &name)?;
         Ok(())
     }
 

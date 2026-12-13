@@ -1360,7 +1360,10 @@ async fn a_lost_parked_seed_replays_its_chunks_into_an_independent_name() -> Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fetching_overlaps_decoding_on_disk_and_s3() -> Result<()> {
     use crate::engine::restore::packs::{Event, WATCH};
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
 
     for s3 in [false, true] {
         let fx = backup(1)?;
@@ -1373,28 +1376,30 @@ async fn fetching_overlaps_decoding_on_disk_and_s3() -> Result<()> {
         if s3 {
             watch_reads(&fx, &[&first, &second])?;
         }
-        let start = Instant::now();
-        let (signal, started) = std::sync::mpsc::channel();
-        let started = std::sync::Mutex::new(started);
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = events.clone();
+        let (decoding, wait_for_decode) = mpsc::channel();
+        let (fetched, wait_for_fetch) = mpsc::channel();
+        let wait_for_decode = Mutex::new(wait_for_decode);
+        let wait_for_fetch = Mutex::new(wait_for_fetch);
         let (first_hash, second_hash) = (first.hash, second.hash);
         let hook = Arc::new(move |event, hash| {
-            recorded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((event, hash, start.elapsed()));
+            let wait = |receiver: &Mutex<mpsc::Receiver<()>>| {
+                receiver
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv_timeout(Duration::from_secs(30))
+                    .is_ok()
+            };
+            // Let the second read run while the first pack is in the decoder.
             if event == Event::Fetching && hash == second_hash {
-                let _ = signal.send(());
-            } else if event == Event::Decoding && hash == first_hash {
-                // Observe the fetch starting even under a heavily loaded test runner.
                 assert!(
-                    started
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .recv_timeout(Duration::from_secs(5))
-                        .is_ok()
+                    wait(&wait_for_decode),
+                    "the first pack did not begin decoding"
                 );
+            } else if event == Event::Fetched && hash == second_hash {
+                let _ = fetched.send(());
+            } else if event == Event::Decoding && hash == first_hash {
+                let _ = decoding.send(());
+                assert!(wait(&wait_for_fetch), "the second pack was not prefetched");
             }
         });
         let out = fx.out("overlap");
@@ -1402,30 +1407,6 @@ async fn fetching_overlaps_decoding_on_disk_and_s3() -> Result<()> {
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(fs::read(fx.restored(&out, "first"))?, first_bytes);
         assert_eq!(fs::read(fx.restored(&out, "second"))?, second_bytes);
-        let events = events.lock().unwrap_or_else(PoisonError::into_inner);
-        let time = |which, pack| {
-            events
-                .iter()
-                .find_map(|(event, hash, at)| (*event == which && *hash == pack).then_some(*at))
-                .ok_or_else(|| anyhow!("missing {which:?}"))
-        };
-        let (decode, decoded) = (
-            time(Event::Decoding, first_hash)?,
-            time(Event::Decoded, first_hash)?,
-        );
-        let (fetch, fetched) = (
-            time(Event::Fetching, second_hash)?,
-            time(Event::Fetched, second_hash)?,
-        );
-        let overlap = decoded.min(fetched).saturating_sub(decode.max(fetch));
-        assert!(!overlap.is_zero(), "{events:?}");
-        println!(
-            "restore overlap on {}: read {:?}, decode and write {:?}, concurrent {:?}",
-            if s3 { "S3 mock" } else { "disk" },
-            fetched.saturating_sub(fetch),
-            decoded.saturating_sub(decode),
-            overlap
-        );
     }
     Ok(())
 }

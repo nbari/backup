@@ -12,11 +12,51 @@ use anyhow::{Result, ensure};
 use std::io::{Read, Write};
 
 const MAGIC: [u8; 9] = *b"backupS\0\x01";
-const HEADER_LEN: u64 = 9 + 4 + 32 + 8 + 4;
+pub(crate) const HEADER_LEN: usize = 9 + 4 + 32 + 8 + 4;
 const PIECE_LEN: u64 = 32 + 8 + 2;
 const PAGE_LEN: u64 = 32 + 4 + 2;
-pub(crate) const MAX_LEN: u64 =
-    HEADER_LEN + (super::IMAGE_MAX / super::PAGE_SIZE as u64) * (PIECE_LEN + PAGE_LEN);
+struct Header {
+    image: Image,
+    count: u32,
+}
+
+impl Header {
+    fn read(input: &mut impl Read, manifest: BlobDigest) -> Result<Self> {
+        ensure!(
+            array::<9>(input)? == MAGIC,
+            "invalid publication state format"
+        );
+        let image = Image {
+            pages: u32::from_be_bytes(array(input)?),
+            digest: [0; 32],
+        };
+        image.check()?;
+        let named = BlobDigest {
+            hash: array(input)?,
+            len: u64::from_be_bytes(array(input)?),
+        };
+        ensure!(
+            manifest == named,
+            "publication state names another manifest"
+        );
+        check_sealed_len(named.len)?;
+        let count = u32::from_be_bytes(array(input)?);
+        image.check_pieces(count)?;
+        Ok(Self { image, count })
+    }
+
+    fn page_offset(&self) -> u64 {
+        HEADER_LEN as u64 + u64::from(self.count) * PIECE_LEN
+    }
+
+    fn len(&self) -> u64 {
+        self.page_offset() + u64::from(self.image.pages) * PAGE_LEN
+    }
+}
+
+pub(crate) fn checked_len(header: &[u8; HEADER_LEN], manifest: BlobDigest) -> Result<u64> {
+    Ok(Header::read(&mut header.as_slice(), manifest)?.len())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Page {
@@ -57,32 +97,14 @@ impl State {
             "publication state digest differs"
         );
         let mut input = reader(&bytes, 0);
+        let header = Header::read(&mut input, manifest)?;
         ensure!(
-            array::<9>(&mut input)? == MAGIC,
-            "invalid publication state format"
-        );
-        let page_count = u32::from_be_bytes(array(&mut input)?);
-        let image = Image {
-            pages: page_count,
-            digest: [0; 32],
-        };
-        image.check()?;
-        let named = BlobDigest {
-            hash: array(&mut input)?,
-            len: u64::from_be_bytes(array(&mut input)?),
-        };
-        ensure!(
-            manifest == named,
-            "publication state names another manifest"
-        );
-        check_sealed_len(named.len)?;
-        let count = u32::from_be_bytes(array(&mut input)?);
-        image.check_pieces(count)?;
-        let page_offset = HEADER_LEN + u64::from(count) * PIECE_LEN;
-        ensure!(
-            bytes.digest().len == page_offset + u64::from(page_count) * PAGE_LEN,
+            bytes.digest().len == header.len(),
             "invalid publication state length"
         );
+        let (image, count) = (header.image, header.count);
+        let page_offset = header.page_offset();
+        let page_count = image.pages;
 
         let mut pieces = Vec::new();
         pieces.try_reserve_exact(usize::try_from(count)?)?;

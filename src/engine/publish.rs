@@ -47,7 +47,9 @@ mod state;
 #[cfg(test)]
 pub(in crate::engine) mod tests;
 
-pub(super) use state::{Evidence, credited_evidence, withdraw_publication_credit};
+pub(super) use state::{
+    Evidence, credited_evidence, pending_state_evidence, withdraw_publication_credit,
+};
 
 /// A destination that a publication can go to: admitted for the command,
 /// its store held to the namespace that was admitted.

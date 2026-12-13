@@ -4,15 +4,15 @@
 use super::{Outlet, PublicationDir, Publisher, Troubles, remove_file, sync_directory};
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, SqliteCatalog},
-    engine::catalog_pages::state::{MAX_LEN, State},
+    engine::catalog_pages::state::{HEADER_LEN, State, checked_len},
     storage::spool::{Scratch, Spooled},
     utils::{format::escaped_path, hash::BlobDigest},
 };
 use anyhow::{Result, anyhow};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, TryReserveError},
     fs,
-    io::{self, Read as _},
+    io::{self, Read as _, Write as _},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -48,51 +48,87 @@ async fn read_evidence(
     digest: [u8; 32],
     manifest: BlobDigest,
 ) -> Evidence {
-    let directory = match PublicationDir::open(config, name, false) {
-        Ok(Some(directory)) => directory,
-        Ok(None) => return Evidence::Lost,
-        Err(err) => return Evidence::Unread(err),
-    };
     let scratch = scratch.clone();
+    let config = config.to_path_buf();
+    let name = name.to_owned();
     tokio::task::spawn_blocking(move || {
-        let path = state_path(&directory, dest, generation);
-        let inspect = || -> io::Result<_> {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() > MAX_LEN {
-                return Ok(None);
-            }
-            let mut spool = scratch.spool();
-            io::copy(&mut file.take(MAX_LEN + 1), &mut spool)?;
-            Ok(Some(spool.finish()))
+        let directory = match PublicationDir::open(&config, &name, false) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => return Evidence::Lost,
+            Err(err) => return Evidence::Unread(err),
         };
-        match inspect() {
-            Ok(Some(bytes)) => match State::open(bytes, digest, manifest) {
-                Ok(_) => Evidence::Valid,
-                Err(err)
-                    if err
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|err| err.kind() != io::ErrorKind::UnexpectedEof) =>
-                {
-                    Evidence::Unread(err)
-                }
-                Err(_) => Evidence::Lost,
-            },
-            Ok(None) => Evidence::Lost,
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || err.raw_os_error() == Some(libc::ELOOP) =>
-            {
-                Evidence::Lost
+        let path = state_path(&directory, dest, generation);
+        match inspect(&path, &scratch, digest, manifest) {
+            Ok(evidence) => evidence,
+            Err(err) => {
+                Evidence::Unread(err.context(format!("cannot read {}", escaped_path(&path))))
             }
-            Err(err) => Evidence::Unread(anyhow!("cannot read {}: {err}", escaped_path(&path))),
         }
     })
     .await
     .unwrap_or_else(|err| Evidence::Unread(err.into()))
+}
+
+fn inspect(
+    path: &Path,
+    scratch: &Scratch,
+    digest: [u8; 32],
+    manifest: BlobDigest,
+) -> Result<Evidence> {
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(Evidence::Lost);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() < HEADER_LEN as u64 {
+        return Ok(Evidence::Lost);
+    }
+
+    let mut header = [0; HEADER_LEN];
+    file.read_exact(&mut header)?;
+    let Ok(len) = checked_len(&header, manifest) else {
+        return Ok(Evidence::Lost);
+    };
+    if metadata.len() != len {
+        return Ok(Evidence::Lost);
+    }
+
+    let mut spool = scratch.spool();
+    spool.write_all(&header)?;
+    let remaining = len - HEADER_LEN as u64;
+    if io::copy(&mut file.take(remaining + 1), &mut spool)? != remaining {
+        return Err(anyhow!("publication state length changed during the read"));
+    }
+    match State::open(spool.finish(), digest, manifest) {
+        Ok(_) => Ok(Evidence::Valid),
+        Err(err) if err.is::<io::Error>() || err.is::<TryReserveError>() => Err(err),
+        Err(_) => Ok(Evidence::Lost),
+    }
+}
+
+pub(in crate::engine) async fn pending_state_evidence(
+    at: (&Path, &str),
+    scratch: &Scratch,
+    pending: PendingPagedPublication,
+) -> Evidence {
+    let publication = pending.publication;
+    read_evidence(
+        at,
+        scratch,
+        (publication.dest_id, pending.generation),
+        publication.state_digest,
+        publication.manifest,
+    )
+    .await
 }
 
 pub(super) async fn pending_evidence(
@@ -101,15 +137,8 @@ pub(super) async fn pending_evidence(
     credits: &[CreditedPublication],
 ) -> Evidence {
     let at = (publisher.config_dir, publisher.name);
-    let (generation, publication) = (pending.generation, pending.publication);
-    let own = read_evidence(
-        at,
-        publisher.scratch,
-        (publication.dest_id, generation),
-        publication.state_digest,
-        publication.manifest,
-    )
-    .await;
+    let publication = pending.publication;
+    let own = pending_state_evidence(at, publisher.scratch, pending).await;
     let (Evidence::Valid, Some(base)) = (&own, publication.base) else {
         return own;
     };

@@ -77,7 +77,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 32 used the old names for two entry indexes.
 /// Format 33 used fixed-size cuts in content manifests.
 /// Format 34 recorded only whole-file catalog publications.
-pub(crate) const CATALOG_FORMAT: i64 = 35;
+/// Format 35 kept exact heads only while their destinations were configured.
+pub(crate) const CATALOG_FORMAT: i64 = 36;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -993,7 +994,16 @@ impl SqliteCatalog {
         let generation = i64::try_from(generation)?;
         let ours: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT head_digest FROM PublicationHeads WHERE gen = ?1 AND dest_id = ?2",
+                "SELECT head_digest FROM PublicationHeads WHERE gen = ?1 AND dest_id = ?2
+                 UNION ALL
+                 SELECT a.head_digest FROM ArchivedPublicationHeads a
+                 JOIN Destinations d ON d.ident = a.ident AND d.dest_id = ?2
+                 WHERE a.gen = ?1 AND a.layout = CASE
+                     WHEN d.kind = 'detached' AND d.target GLOB 'detached-s3:*' THEN 's3'
+                     WHEN d.kind = 'detached' THEN 'filesystem'
+                     ELSE d.kind
+                 END
+                 LIMIT 1",
                 params![generation, dest_id],
                 |row| row.get(0),
             )
@@ -1185,6 +1195,19 @@ impl SqliteCatalog {
 
     pub(crate) fn pending_paged_publications(&self) -> Result<Vec<PendingPagedPublication>> {
         let conn = self.pool.get()?;
+        Self::pending_paged_in(&conn)
+    }
+
+    /// Read both sets of evidence from one snapshot for a lock-free check.
+    pub(crate) fn publication_evidence(
+        &self,
+    ) -> Result<(Vec<CreditedPublication>, Vec<PendingPagedPublication>)> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        Ok((Self::credited_in(&tx)?, Self::pending_paged_in(&tx)?))
+    }
+
+    fn pending_paged_in(conn: &Connection) -> Result<Vec<PendingPagedPublication>> {
         let mut stmt = conn.prepare(
             "SELECT h.gen, h.dest_id, h.head_digest, h.manifest_len, h.manifest_digest,
                     h.state_digest, h.base_gen, h.base_state_digest,
@@ -1360,6 +1383,10 @@ impl SqliteCatalog {
     /// Returns an error if the catalog cannot be read.
     pub fn credited_publications(&self) -> Result<Vec<CreditedPublication>> {
         let conn = self.pool.get()?;
+        Self::credited_in(&conn)
+    }
+
+    fn credited_in(conn: &Connection) -> Result<Vec<CreditedPublication>> {
         let mut stmt = conn.prepare(
             "SELECT d.dest_id, h.gen, h.head_digest,
                     coalesce(h.manifest_len, p.catalog_len),
@@ -2366,11 +2393,13 @@ const DESTINATION_SCHEMA: &str = "
         JOIN Destinations ON Destinations.dest_id = HeldVersions.dest_id
         WHERE Destinations.acked_gen >= HeldVersions.seal_gen;
 
-    -- A catalog sealed to be published: generation `gen` of it, the length
-    -- and the BLAKE3 of the object, and the latest completed version it has.
-    -- 'pending' until every destination it was meant for has it confirmed or
-    -- is no longer configured; 'abandoned' when its object was lost before
-    -- that (its generation is never used again).
+    -- A sealed catalog generation and its latest completed version. A
+    -- whole catalog records the object length and digest. A paged catalog
+    -- records the image commitment.
+    -- An attempt starts 'pending'. Settling marks it 'published' when no heads
+    -- are pending, including when all its heads were cancelled or removed.
+    -- Recovery records a 'published' generation. Giving up a lost kept
+    -- catalog explicitly marks it 'abandoned'. No generation is used again.
     CREATE TABLE Publications (
         gen INTEGER PRIMARY KEY CHECK (gen BETWEEN 1 AND 4611686018427387904),
         catalog_len INTEGER CHECK (catalog_len > 0),
@@ -2408,6 +2437,28 @@ const DESTINATION_SCHEMA: &str = "
         FOREIGN KEY (gen) REFERENCES Publications(gen),
         FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
     ) STRICT, WITHOUT ROWID;
+
+    -- Removing a destination clears its credit and floor. Its exact heads
+    -- still identify publications made here if the same marker comes back.
+    CREATE TABLE ArchivedPublicationHeads (
+        ident BLOB NOT NULL CHECK (length(ident) = 16),
+        layout TEXT NOT NULL CHECK (layout IN ('filesystem', 's3')),
+        gen INTEGER NOT NULL REFERENCES Publications(gen),
+        head_digest BLOB NOT NULL CHECK (length(head_digest) = 32),
+        PRIMARY KEY (ident, layout, gen)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TRIGGER archive_publication_heads BEFORE DELETE ON Destinations
+    WHEN OLD.ident IS NOT NULL
+    BEGIN
+        INSERT INTO ArchivedPublicationHeads (ident, layout, gen, head_digest)
+        SELECT OLD.ident, CASE
+            WHEN OLD.kind = 'detached' AND OLD.target GLOB 'detached-s3:*' THEN 's3'
+            WHEN OLD.kind = 'detached' THEN 'filesystem'
+            ELSE OLD.kind
+        END, gen, head_digest
+        FROM PublicationHeads WHERE dest_id = OLD.dest_id;
+    END;
 
     CREATE INDEX idx_heldversions_destination
         ON HeldVersions(dest_id, version_id);

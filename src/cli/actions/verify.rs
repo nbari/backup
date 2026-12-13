@@ -184,6 +184,9 @@ fn trouble_summary(troubles: &Sample, repair: bool) -> Option<String> {
 /// The destinations where the published catalog that seals the versions is
 /// gone, damaged or out of date, and what a repair did about it.
 fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
+    for request in &report.republish_requested {
+        println!("  {request}");
+    }
     if !report.republished.is_empty() {
         println!(
             "The published catalog was gone or damaged at {} destination(s); it was published \
@@ -339,6 +342,7 @@ mod tests {
             unrecoverable: Sample::default(),
             lost_catalogs: Vec::new(),
             republished: Vec::new(),
+            republish_requested: Vec::new(),
             troubles: Sample::default(),
             scratch_warnings: Vec::new(),
         }
