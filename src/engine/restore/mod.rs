@@ -1583,7 +1583,7 @@ mod tests {
             packs::pack_path(self, index, &packs::encoding(self, content, 0)?)
         }
 
-        fn damage(&self, index: usize, content: &[u8], seq: u64) -> Result<()> {
+        pub(super) fn damage(&self, index: usize, content: &[u8], seq: u64) -> Result<()> {
             let entry = packs::encoding(self, content, seq)?;
             packs::damage_encoding(&packs::pack_path(self, index, &entry)?, &entry)
         }

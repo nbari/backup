@@ -671,9 +671,20 @@ async fn a_damaged_whole_fetch_still_restores_files_with_intact_encodings() -> R
     };
     assert_eq!(path, &fx.src.join("bad"));
     assert!(reason.contains("encoding hash does not match"), "{reason}");
+    let entry = encoding(&fx, bad, 0)?;
     assert_eq!(
         *reads.lock().unwrap_or_else(PoisonError::into_inner),
-        [(pack.hash.to_string(), None)]
+        [
+            (pack.hash.to_string(), None),
+            (
+                pack.hash.to_string(),
+                Some(format!(
+                    "bytes={}-{}",
+                    entry.offset,
+                    entry.offset + entry.digest.len - 1
+                ))
+            ),
+        ]
     );
     assert!(!fx.restored(&out, "bad").exists());
     assert_eq!(fs::read(fx.restored(&out, "good"))?, good);
@@ -717,6 +728,76 @@ async fn assert_only_a_restored(fx: &Fixture, a: &[u8]) -> Result<()> {
     );
     assert_eq!(fs::read(fx.restored(&out, "a"))?, a);
     assert!(!fx.restored(&out, "b").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_s3_bulk_bytes_are_retried_by_exact_range() -> Result<()> {
+    for merged in [false, true] {
+        let fx = backup(1)?;
+        let (a, b) = (
+            b"unchanged file".as_slice(),
+            b"first content of the changed file".as_slice(),
+        );
+        let unused: Vec<u8> = (0..4096).map(|_| rand::random()).collect();
+        let pack = if merged {
+            pack_chunks(&fx, &[a, b, &unused]).await?
+        } else {
+            pack_chunks(&fx, &[a, b]).await?
+        };
+        fx.put("a", a)?;
+        fx.put("b", b)?;
+        fx.run().await?;
+        let replacement = b"new content of the changed file";
+        let latest_pack = pack_chunks(&fx, &[replacement]).await?;
+        fx.put("b", replacement)?;
+        fx.run().await?;
+
+        let [first, damaged, ..] = pack.entries.as_slice() else {
+            return Err(anyhow!("expected two encodings"));
+        };
+        let start = if merged { first.offset } else { 0 };
+        let end = damaged.offset + damaged.digest.len - 1;
+        let bulk_range = merged.then(|| format!("bytes={start}-{end}"));
+        let retry_range = format!("bytes={}-{end}", damaged.offset);
+        let flip = usize::try_from(damaged.offset - start)?;
+        let hash = pack.hash.to_string();
+        let expected_bulk = bulk_range.clone();
+        mock::shared().0.add_hook(move |request, state| {
+            if request.method != "GET"
+                || !request.key.ends_with(&hash)
+                || request.headers.get("range") != expected_bulk.as_ref()
+            {
+                return None;
+            }
+            let mut reply = state.answer(request);
+            reply.headers.retain(|(name, _)| name == "Content-Range");
+            *reply.body.get_mut(flip)? ^= 1;
+            Some(reply.into())
+        });
+        let reads = watch_reads(&fx, &[&pack, &latest_pack])?;
+
+        let out = fx.out("original");
+        let report = fx.restore(&out, None, Some(1), false).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.restored, 2);
+        assert_eq!(fs::read(fx.restored(&out, "a"))?, a);
+        assert_eq!(fs::read(fx.restored(&out, "b"))?, b);
+        assert_eq!(
+            *reads.lock().unwrap_or_else(PoisonError::into_inner),
+            [
+                (pack.hash.to_string(), bulk_range),
+                (pack.hash.to_string(), Some(retry_range)),
+            ]
+        );
+
+        let out = fx.out("latest");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.restored, 2);
+        assert_eq!(fs::read(fx.restored(&out, "a"))?, a);
+        assert_eq!(fs::read(fx.restored(&out, "b"))?, replacement);
+    }
     Ok(())
 }
 

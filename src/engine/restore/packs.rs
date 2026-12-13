@@ -332,12 +332,27 @@ impl<'a, 'b> Reads<'a, 'b> {
             sources.push((self.down.contains(&source.id), u8::from(!recorded), source));
         }
         sources.sort_by_key(|&(down, priority, _)| (down, priority));
+        let mut prefetched_through = None;
         for (_, priority, source) in sources {
             if self.plan.bytes_needed(pack.id)? == 0 {
                 break;
             }
-            self.read_source(pack, next, source, priority, &mut consume)
-                .await?;
+            self.read_source(
+                pack,
+                next,
+                source,
+                priority,
+                &mut prefetched_through,
+                &mut consume,
+            )
+            .await?;
+            // A source that stopped early can still have a range queued for
+            // this pack. Its turn is over.
+            if self.ahead.as_ref().is_some_and(|ahead| {
+                ahead.request.pack == pack.id && ahead.request.source == source.id
+            }) {
+                self.abandon_prefetch();
+            }
         }
         if self
             .ahead
@@ -382,10 +397,15 @@ impl<'a, 'b> Reads<'a, 'b> {
         next: Option<&Pack>,
         source: &Source,
         priority: u8,
+        prefetched_through: &mut Option<(i64, u64)>,
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<()> {
-        let mut end = 0;
-        while let Some(mut request) = self.request(pack, source, end)? {
+        let mut end = prefetched_through
+            .filter(|&(id, _)| id == source.id)
+            .map_or(0, |(_, end)| end);
+        while end < pack.len
+            && let Some(mut request) = self.request(pack, source, end)?
+        {
             let fetched = if let Some(mut ahead) = self.take_prefetch(&request) {
                 let result = (&mut ahead.task)
                     .await
@@ -395,7 +415,10 @@ impl<'a, 'b> Reads<'a, 'b> {
                     request = ahead.request.clone();
                     result
                 } else if let Ok(blob) = result {
-                    self.decode_prefetch(pack, &ahead.request, &blob, consume)?;
+                    *prefetched_through = Some(
+                        self.decode_prefetch(pack, &ahead.request, &blob, consume)
+                            .await?,
+                    );
                     continue;
                 } else {
                     request.fetch(&source.store, self.scratch, None).await
@@ -413,7 +436,12 @@ impl<'a, 'b> Reads<'a, 'b> {
                             self.prefetch_next_pack(next)?;
                         }
                     }
-                    self.decode(pack, source, &request, &blob, priority, consume)?;
+                    if self
+                        .decode(pack, source, &request, &blob, priority, consume)
+                        .await?
+                    {
+                        break;
+                    }
                 }
                 Err(err) => {
                     if self.record_failure(pack, source, request.range.clone(), priority, &err)? {
@@ -421,7 +449,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                     }
                     if retry_extents(&err)
                         && self
-                            .read_extents(pack, source, request.range, priority, consume)
+                            .read_extents(pack, &request, None, (source, priority), consume)
                             .await?
                     {
                         break;
@@ -432,13 +460,13 @@ impl<'a, 'b> Reads<'a, 'b> {
         Ok(())
     }
 
-    fn decode_prefetch(
-        &self,
+    async fn decode_prefetch(
+        &mut self,
         pack: &Pack,
         request: &Request,
         blob: &Spooled,
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<(i64, u64)> {
         let source = self
             .context
             .sources
@@ -446,75 +474,92 @@ impl<'a, 'b> Reads<'a, 'b> {
             .find(|source| source.id == request.source)
             .context("the prefetched pack has no source")?;
         let priority = u8::from(!self.plan.holder(pack.id, source.id)?);
-        self.decode(pack, source, request, blob, priority, consume)
+        let down = self
+            .decode(pack, source, request, blob, priority, consume)
+            .await?;
+        // Resume after these bytes when this source's turn comes, so its exact
+        // ranges are only retried once.
+        let end = if down { pack.len } else { request.range.end };
+        Ok((source.id, end))
     }
 
-    fn decode(
-        &self,
+    async fn decode(
+        &mut self,
         pack: &Pack,
         source: &Source,
         request: &Request,
         blob: &Spooled,
         priority: u8,
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
-    ) -> Result<()> {
-        let damaged = request.whole && blob.digest().hash != *pack.hash.as_bytes();
+    ) -> Result<bool> {
         tracing::debug!(key = %request.key, range = ?request.range, prefetch = self.ahead.is_some(), "decoding restore bytes");
         #[cfg(test)]
         notify(Event::Decoding, &request.key);
-        decode(
-            self.context,
-            self.plan,
-            pack,
-            source,
-            request.range.clone(),
-            blob,
-            priority,
-            damaged,
-            consume,
-        )?;
+        let down = self
+            .read_extents(pack, request, Some(blob), (source, priority), consume)
+            .await?;
         #[cfg(test)]
         notify(Event::Decoded, &request.key);
-        Ok(())
+        Ok(down)
     }
 
     async fn read_extents(
         &mut self,
         pack: &Pack,
-        source: &Source,
-        range: Range<u64>,
-        priority: u8,
+        request: &Request,
+        bulk: Option<&Spooled>,
+        (source, priority): (&Source, u8),
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<bool> {
+        let range = &request.range;
+        let damaged =
+            request.whole && bulk.is_some_and(|blob| blob.digest().hash != *pack.hash.as_bytes());
         let mut after = (-1, 0);
+        let mut down = false;
         loop {
             let mut more = false;
-            for encoding in self.plan.encodings(pack.id, after, &range)? {
+            for encoding in self.plan.encodings(pack.id, after, range)? {
                 let encoding = encoding?;
                 after = (encoding.offset, encoding.id);
                 more = true;
                 if self.plan.done(encoding.chunk)? {
                     continue;
                 }
-                let start = u64::try_from(encoding.offset)?;
-                let request = Request::new(pack, source, start..start + encoding.digest.len, false);
-                match request.fetch(&source.store, self.scratch, None).await {
-                    Ok(blob) => accept(
+                let mut opened = bulk.map(|blob| open(self.context, blob, range.start, &encoding));
+                // Keep valid bytes from the bulk read and retry each missing
+                // or rejected encoding once with its exact range.
+                if !down && !matches!(opened, Some(Ok(_))) {
+                    let start = u64::try_from(encoding.offset)?;
+                    let end = start + encoding.digest.len;
+                    let exact = Request::new(pack, source, start..end, false);
+                    match exact.fetch(&source.store, self.scratch, None).await {
+                        Ok(blob) => opened = Some(open(self.context, &blob, start, &encoding)),
+                        Err(err) if connection_failed(&err) => {
+                            down = self.record_failure(pack, source, start..end, priority, &err)?;
+                            if bulk.is_none() {
+                                return Ok(down);
+                            }
+                        }
+                        Err(_) => {} // The bulk read already explains this extent.
+                    }
+                }
+                if let Some(result) = opened {
+                    let result = if damaged {
+                        result.context("pack digest does not match")
+                    } else {
+                        result
+                    };
+                    accept(
                         self.plan,
                         &encoding,
-                        open(self.context, &blob, start, &encoding),
+                        result,
                         (source, pack, priority),
                         consume,
-                    )?,
-                    Err(err) if connection_failed(&err) => {
-                        self.record_failure(pack, source, range, priority, &err)?;
-                        return Ok(true);
-                    }
-                    Err(_err) => {} // The failed bulk read already explains this range.
+                    )?;
                 }
             }
             if !more {
-                return Ok(false);
+                return Ok(down);
             }
         }
     }
@@ -564,42 +609,6 @@ fn connection_failed(err: &anyhow::Error) -> bool {
             })
         )
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode(
-    context: &Context<'_>,
-    plan: &Plan,
-    pack: &Pack,
-    source: &Source,
-    range: Range<u64>,
-    blob: &Spooled,
-    priority: u8,
-    damaged: bool,
-    consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
-) -> Result<()> {
-    let mut after = (-1, 0);
-    loop {
-        let mut more = false;
-        for encoding in plan.encodings(pack.id, after, &range)? {
-            let encoding = encoding?;
-            after = (encoding.offset, encoding.id);
-            more = true;
-            if plan.done(encoding.chunk)? {
-                continue;
-            }
-            let result = open(context, blob, range.start, &encoding);
-            let result = if damaged {
-                result.context("pack digest does not match")
-            } else {
-                result
-            };
-            accept(plan, &encoding, result, (source, pack, priority), consume)?;
-        }
-        if !more {
-            return Ok(());
-        }
-    }
 }
 
 fn accept(
@@ -737,6 +746,51 @@ mod tests {
             [alternate.id]
         );
         assert_eq!(plan.bytes_needed(pack.id)?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_prefetch_gets_one_exact_retry_on_its_source() -> Result<()> {
+        let fx = backed_up(&[("f", CONTENT)], 1).await?;
+        fx.damage(0, CONTENT, 0)?;
+        let sources @ [primary, alternate] = &two_sources(&fx)?;
+        let out = fx.out("out");
+        let context = read_context(&fx, &out, sources)?;
+        let (directory, scratch) = crate::engine::scratch::scratch(&fx.out("cfg"))?;
+        let (plan, pack) = one_pack(&context, directory.path())?;
+        let mut reads = Reads::new(&context, &plan, &scratch);
+        let request = reads
+            .request(&pack, alternate, 0)?
+            .context("missing request")?;
+        let attempts = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let observed = attempts.clone();
+        WATCH
+            .scope(
+                std::sync::Arc::new(move |event, _| {
+                    if let Event::Attempt(id) = event
+                        && let Ok(mut observed) = observed.lock()
+                    {
+                        observed.push(id);
+                    }
+                }),
+                async {
+                    reads.prefetch(alternate, request);
+                    reads
+                        .read_pack(&pack, None, |_, _, _| {
+                            anyhow::bail!("expected corrupt bytes")
+                        })
+                        .await
+                },
+            )
+            .await?;
+
+        assert_eq!(
+            *attempts
+                .lock()
+                .map_err(|_| anyhow::anyhow!("attempt lock failed"))?,
+            [alternate.id, alternate.id, primary.id, primary.id]
+        );
+        assert!(plan.bytes_needed(pack.id)? > 0);
         Ok(())
     }
 
