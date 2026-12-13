@@ -46,7 +46,15 @@ impl<'a> FastCdc<'a> {
 
     fn read_more(&mut self, reader: &mut dyn Read) -> io::Result<()> {
         if self.filled == self.buffer.len() {
-            self.buffer.resize(self.filled + READ_LEN, 0);
+            let needed = self.filled + READ_LEN;
+            if needed > self.buffer.capacity() {
+                // Wipe the old allocation before freeing it.
+                let capacity = (2 * self.buffer.capacity()).clamp(READ_LEN, MAX_CHUNK_LEN);
+                let mut buffer = Zeroizing::new(Vec::with_capacity(capacity));
+                buffer.extend_from_slice(&self.buffer);
+                self.buffer = buffer;
+            }
+            self.buffer.resize(needed, 0);
         }
         let end = (self.filled + READ_LEN).min(self.buffer.len());
         let out = self
@@ -124,7 +132,10 @@ fn first_cut(bytes: &[u8], gear: &[u64; 256], mask: u64, hash: &mut u64) -> Opti
 #[must_use]
 pub fn gear_table(naming_key: &[u8; 32]) -> [u64; 256] {
     let seed = Zeroizing::new(blake3::derive_key("backup gear table v1", naming_key));
-    let mut xof = blake3::Hasher::new().update(seed.as_ref()).finalize_xof();
+    let mut xof = {
+        let mut hasher = Zeroizing::new(blake3::Hasher::new());
+        Zeroizing::new(hasher.update(seed.as_ref()).finalize_xof())
+    };
     std::array::from_fn(|_| {
         let mut word = [0; 8];
         xof.fill(&mut word);
@@ -229,6 +240,64 @@ mod tests {
             }
             assert_eq!(cutter.next_chunk(&mut reader)?, None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cuts_near_the_minimum_and_average_are_known_answers() -> io::Result<()> {
+        let gear = gear_table(&[11; 32]);
+        for (seed, expected) in [(46_743_u64, 262_186), (17_454, 1_048_592)] {
+            let mut bytes = vec![0; AVG_CHUNK_LEN + 48];
+            blake3::Hasher::new()
+                .update(b"FastCDC boundary seed")
+                .update(&seed.to_le_bytes())
+                .finalize_xof()
+                .fill(&mut bytes);
+            let mut cutter = FastCdc::new(&gear);
+            assert_eq!(
+                cutter.next_chunk(&mut bytes.as_slice())?.map(<[u8]>::len),
+                Some(expected),
+                "seed {seed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_minimum_is_the_first_cut_candidate() -> io::Result<()> {
+        let bytes = vec![0; MIN_CHUNK_LEN + 2];
+        let mut cutter = FastCdc::new(&[0; 256]);
+        assert_eq!(
+            cutter.next_chunk(&mut bytes.as_slice())?.map(<[u8]>::len),
+            Some(262_144)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_zero_read_ends_the_stream() -> io::Result<()> {
+        struct BytesAfterEof {
+            reads: usize,
+        }
+
+        impl Read for BytesAfterEof {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                match self.reads {
+                    1 => b"before".as_slice().read(out),
+                    2 => Ok(0),
+                    _ => b"after".as_slice().read(out),
+                }
+            }
+        }
+
+        let gear = gear_table(&[11; 32]);
+        let mut reader = BytesAfterEof { reads: 0 };
+        let mut cutter = FastCdc::new(&gear);
+        assert_eq!(cutter.next_chunk(&mut reader)?, Some(b"before".as_slice()));
+        assert_eq!(cutter.next_chunk(&mut reader)?, None);
+        assert_eq!(cutter.next_chunk(&mut reader)?, None);
+        assert_eq!(reader.reads, 2);
         Ok(())
     }
 

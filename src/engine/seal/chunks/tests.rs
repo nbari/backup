@@ -4,7 +4,11 @@ use crate::{
     db::sqlite::{Recorded, ScanRecord, ScannedFile, SqliteCatalog},
     engine::pack::pool::PackPool,
     storage::spool::Scratch,
-    utils::{chunk::PackKey, cutter::gear_table, hash::blake3_keyed_bytes},
+    utils::{
+        chunk::PackKey,
+        cutter::{gear_table, uncut_bytes},
+        hash::blake3_keyed_bytes,
+    },
 };
 use rusqlite::Connection;
 use std::{fs, sync::Arc};
@@ -50,27 +54,25 @@ fn sealing(dir: &Path, key: &StaticSecret) -> Sealing {
 
 #[test]
 fn resealing_a_changed_file_supplies_only_matching_chunks_at_its_old_cuts() -> Result<()> {
-    const OLD_CHUNK_LEN: usize = 1 << 20;
     let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
-    let scanned = vec![1; OLD_CHUNK_LEN + 1];
+    let byte = uncut_bytes(&sealing.naming_key)
+        .next()
+        .context("No fixture byte")?;
+    let mut scanned = vec![byte; CHUNK_LEN];
+    scanned.push(b'?');
     fs::write(&path, &scanned)?;
     let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
     let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let manifest = scanned
-        .chunks(OLD_CHUNK_LEN)
-        .enumerate()
-        .map(|(seq, chunk)| {
-            Ok(ManifestChunk {
-                seq: seq as u64,
-                offset: (seq * OLD_CHUNK_LEN) as u64,
-                hash: ChunkHash::of(chunk, &sealing.naming_key),
-                size: chunk.len() as u64,
-            })
-        });
+    let (_, manifest) = sealing.chunk_opened(
+        scanned.as_slice(),
+        &gear_table(&sealing.naming_key),
+        |_, _| Ok(()),
+        &AtomicBool::default(),
+    )??;
     catalog.record_content(&id, scanned.len() as u64, manifest)?;
     let mut rewrite = Some(fs::OpenOptions::new().write(true).open(&path)?);
     let mut changed = Ok(());
@@ -82,7 +84,7 @@ fn resealing_a_changed_file_supplies_only_matching_chunks_at_its_old_cuts() -> R
             if let Some(mut file) = rewrite.take() {
                 use std::io::{Seek, SeekFrom};
                 changed = file
-                    .seek(SeekFrom::Start(OLD_CHUNK_LEN as u64))
+                    .seek(SeekFrom::Start(CHUNK_LEN as u64))
                     .and_then(|_| file.write_all(b"!"));
             }
             Ok(true)
@@ -97,7 +99,7 @@ fn resealing_a_changed_file_supplies_only_matching_chunks_at_its_old_cuts() -> R
     assert_eq!(pack.proposal.entries.len(), 1);
     assert_eq!(
         pack.proposal.entries.first().map(|entry| entry.size),
-        Some(OLD_CHUNK_LEN as u64)
+        Some(CHUNK_LEN as u64)
     );
     pack.claims.release();
     Ok(())

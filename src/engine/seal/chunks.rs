@@ -91,8 +91,8 @@ impl Sealing {
                     "Invalid manifest for {id} at chunk {seq}"
                 );
                 if len > buffer.capacity() {
-                    let additional = len.next_power_of_two() - buffer.len();
-                    buffer.reserve_exact(additional);
+                    // The next read overwrites the buffer. Wipe the old allocation on drop.
+                    buffer = Zeroizing::new(Vec::with_capacity(len.next_power_of_two()));
                 }
                 buffer.resize(len, 0);
                 if let Err(err) = file.read_exact(&mut buffer) {
@@ -189,30 +189,6 @@ pub(crate) struct Manifest {
 impl Manifest {
     pub(crate) fn size(&self) -> u64 {
         self.size
-    }
-
-    pub(crate) fn matches_recorded(
-        mut self,
-        catalog: &SqliteCatalog,
-        id: &ContentId,
-    ) -> Result<bool> {
-        let recorded = catalog.content_manifest(id)?;
-        if self.size != recorded.size || self.rows.digest().len / ROW_LEN as u64 != recorded.chunks
-        {
-            return Ok(false);
-        }
-        let mut seq = 0;
-        while seq < recorded.chunks {
-            let page = catalog.manifest_page(&recorded, seq)?;
-            ensure!(!page.is_empty(), "Incomplete manifest for {id}");
-            for chunk in page {
-                if self.next().transpose()? != Some(chunk) {
-                    return Ok(false);
-                }
-                seq += 1;
-            }
-        }
-        Ok(true)
     }
 
     fn read_row(&mut self) -> Result<ManifestChunk> {

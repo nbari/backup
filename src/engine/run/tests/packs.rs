@@ -1,6 +1,6 @@
 use super::super::packs::testing::{HOOKS, Hooks};
 use super::*;
-use crate::db::sqlite::{EncodingSource, ManifestChunk, Supply};
+use crate::db::sqlite::{EncodingSource, Idents, ManifestChunk, Supply};
 use crate::{
     engine::{
         create::{CreateBackupRequest, created},
@@ -16,7 +16,7 @@ use crate::{
     utils::{
         chunk::{ChunkHash, MAX_CHUNK_LEN, PackKey, PackKeyWrap},
         crypto::BackupKeys,
-        cutter::uncut_bytes,
+        cutter::{Cutter, FastCdc, gear_table, uncut_bytes},
     },
 };
 use rusqlite::{Connection, params};
@@ -62,6 +62,41 @@ impl PackBackup {
             keys,
             naming,
             phrase: Zeroizing::new(created.recovery_phrase),
+        })
+    }
+
+    fn with_fixed_key() -> Result<Self> {
+        let root = TempRoot::new()?;
+        let sources = TestPaths::new(root.path()).sources();
+        for source in &sources {
+            fs::create_dir(source)?;
+        }
+        let mnemonic = Mnemonic::from_entropy(&[0; 16])?;
+        let keys = backup_keys(&mnemonic)?;
+        let db_path = root.path().join("pack.db");
+        SqliteCatalog::initialize(&db_path)?.save_definition(
+            &keys.public_key,
+            &sources,
+            &[],
+            &[],
+            &Idents::new(),
+        )?;
+        wkey::write_keys(
+            root.path(),
+            "pack",
+            &keys.public_key,
+            &keys.naming_key,
+            &keys.catalog_key,
+        )?;
+        let destination = root.path().join("destination-0");
+        set_destinations(root.path(), "pack", &[&destination])?;
+        Ok(Self {
+            root,
+            sources,
+            destinations: vec![destination],
+            naming: Arc::new(keys.naming_key.clone()),
+            keys,
+            phrase: Zeroizing::new(mnemonic.to_string()),
         })
     }
 
@@ -160,9 +195,25 @@ fn count(raw: &Connection, table: &str) -> Result<i64> {
     )
 }
 
+fn version_chunks(catalog: &SqliteCatalog, version: i64) -> Result<Vec<ManifestChunk>> {
+    let files = catalog.restore_entries(version)?;
+    let [file] = files.as_slice() else {
+        anyhow::bail!("expected one versioned file");
+    };
+    let manifest = catalog.content_manifest(&file.hash)?;
+    let mut rows = Vec::new();
+    while (rows.len() as u64) < manifest.chunks {
+        let page = catalog.manifest_page(&manifest, rows.len() as u64)?;
+        anyhow::ensure!(!page.is_empty(), "incomplete fixture manifest");
+        rows.extend(page);
+    }
+    Ok(rows)
+}
+
 #[tokio::test]
 async fn inserting_bytes_reuses_existing_chunks_and_both_versions_restore() -> Result<()> {
-    let backup = PackBackup::new(1)?;
+    // Keep the gear table fixed so the edit affects exactly one chunk.
+    let backup = PackBackup::with_fixed_key()?;
     let path = backup.source()?.join("shifted");
     let mut original = vec![0; 48 << 20];
     blake3::Hasher::new()
@@ -198,6 +249,40 @@ async fn inserting_bytes_reuses_existing_chunks_and_both_versions_restore() -> R
         "Middle insertion added {new_chunks} chunks and {new_encodings} encodings to {chunks} original chunks"
     );
     assert!((1..=6).contains(&new_chunks) && new_chunks == new_encodings);
+
+    let catalog = backup.catalog()?;
+    let before = version_chunks(&catalog, first.version)?;
+    let after = version_chunks(&catalog, second.version)?;
+    let insertion = prefix.len() as u64;
+    let shift = inserted.len() as u64;
+    let extent = |row: &ManifestChunk| (row.offset, row.size, row.hash);
+    let leading = before
+        .iter()
+        .take_while(|row| row.offset + row.size <= insertion)
+        .map(extent)
+        .collect::<Vec<_>>();
+    let trailing = before
+        .iter()
+        .filter(|row| row.offset >= insertion)
+        .map(|row| (row.offset + shift, row.size, row.hash))
+        .collect::<Vec<_>>();
+    assert!(!leading.is_empty() && !trailing.is_empty());
+    assert_eq!(
+        after
+            .iter()
+            .take_while(|row| row.offset + row.size <= insertion)
+            .map(extent)
+            .collect::<Vec<_>>(),
+        leading
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|row| row.offset >= insertion + shift)
+            .map(extent)
+            .collect::<Vec<_>>(),
+        trailing
+    );
 
     assert!(backup.restored(first.version, &path).await? == original);
     assert!(backup.restored(second.version, &path).await? == edited);
@@ -1071,37 +1156,30 @@ async fn a_file_that_grows_after_partial_eof_is_read_again_when_a_destination_is
 }
 
 #[tokio::test]
-async fn rehash_supplies_the_recorded_cuts_when_the_scan_cuts_differ() -> Result<()> {
-    use crate::db::sqlite::ManifestChunk;
-
+async fn rehash_supplies_a_recorded_manifest_without_copies() -> Result<()> {
     let backup = PackBackup::new(0)?;
     let path = backup.source()?.join("file");
-    let bytes = b"abxyz";
-    fs::write(&path, bytes)?;
-    let id = blake3_keyed_bytes(bytes, &backup.naming);
-    let (left, right) = bytes.split_at(2);
-    let rows = [left, right].into_iter().enumerate().map(|(seq, chunk)| {
-        Ok(ManifestChunk {
-            seq: seq as u64,
-            offset: if seq == 0 { 0 } else { left.len() as u64 },
-            hash: ChunkHash::of(chunk, &backup.naming),
-            size: chunk.len() as u64,
-        })
-    });
+    let mut bytes = backup.uncut_prefix()?;
+    bytes.extend_from_slice(b"tail");
+    fs::write(&path, &bytes)?;
+    let id = blake3_keyed_bytes(&bytes, &backup.naming);
     let catalog = backup.catalog()?;
-    catalog.record_content(&id, bytes.len() as u64, rows)?;
     let first = backup.run().await?;
     assert_eq!(first.stored_packs, 0);
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 0);
+    assert_eq!(catalog.content_manifest(&id)?.chunks, 2);
 
     backup.add_destination()?;
     let mut request = backup.request(None)?;
     request.rehash = true;
+    request.progress = Some(remove_at_store_start(vec![path.clone()]));
     let next = run(request).await?;
     let [destination] = next.destinations.as_slice() else {
         anyhow::bail!("expected one destination");
     };
     assert!(destination.held && destination.sealed);
-    assert_eq!(catalog.content_manifest(&id)?.chunks, 2);
+    assert_eq!((next.read_files, next.stored_packs), (1, 1));
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 2);
     assert_eq!(backup.restored(first.version, &path).await?, bytes);
     assert_eq!(backup.restored(next.version, &path).await?, bytes);
     Ok(())
@@ -2160,34 +2238,54 @@ async fn run_keeps_its_lazy_pack_plan_in_the_selected_temporary_directory() -> R
 #[tokio::test]
 async fn backfill_plans_all_chunks_from_a_manifest_without_a_version() -> Result<()> {
     let backup = PackBackup::new(1)?;
-    let chunks: Vec<_> = (0..6).map(|byte| vec![byte; 1 << 20]).collect();
+    let mut bytes = vec![0; 6 << 20];
+    blake3::Hasher::new()
+        .update(b"interrupted scan")
+        .finalize_xof()
+        .fill(&mut bytes);
+    let gear = gear_table(&backup.naming);
+    let mut cutter = FastCdc::new(&gear);
+    let mut reader = bytes.as_slice();
+    let mut chunks = Vec::new();
+    let mut manifest = Vec::new();
+    let mut offset = 0;
+    while let Some(chunk) = cutter.next_chunk(&mut reader)? {
+        manifest.push(Ok(ManifestChunk {
+            seq: manifest.len() as u64,
+            offset,
+            hash: ChunkHash::of(chunk, &backup.naming),
+            size: chunk.len() as u64,
+        }));
+        chunks.push(chunk.to_vec());
+        offset += chunk.len() as u64;
+    }
     let original = seed_pack(&backup, &chunks).await?;
-    let bytes = chunks.concat();
     let path = backup.source()?.join("interrupted");
     fs::write(&path, &bytes)?;
     let catalog = backup.catalog()?;
-    let manifest = chunks.iter().enumerate().map(|(seq, bytes)| {
-        Ok(ManifestChunk {
-            seq: seq as u64,
-            offset: (seq as u64) << 20,
-            hash: ChunkHash::of(bytes, &backup.naming),
-            size: bytes.len() as u64,
-        })
-    });
-    let hash = crate::utils::hash::blake3_keyed_bytes(&bytes, &backup.naming);
+    let hash = blake3_keyed_bytes(&bytes, &backup.naming);
     catalog.record_content(&hash, bytes.len() as u64, manifest)?;
     assert_eq!(catalog.latest_version()?, None);
 
     let target = backup.add_destination()?;
-    let result = backup.run().await?;
-    assert_eq!(result.read_files, 1);
-    // The re-read may supply new cuts, but the recorded cuts still need
-    // their original pack and remain the manifest used to restore.
-    assert_eq!(catalog.content_manifest(&hash)?.chunks, 6);
+    let result = run(backup.request(Some(remove_at_store_start(vec![path.clone()])))?).await?;
+    assert_eq!((result.read_files, result.stored_packs), (1, 1));
+    assert!(
+        result
+            .destinations
+            .iter()
+            .all(|dest| dest.held && dest.sealed)
+    );
+    let recorded = catalog.content_manifest(&hash)?;
+    assert_eq!(recorded.chunks, chunks.len() as u64);
+    assert_eq!(
+        count(&backup.raw()?, "Encodings")?,
+        i64::try_from(recorded.chunks)?
+    );
     let copies = LocalStore::new(namespace_dir(&target)?)
         .list_packs()
         .await?;
-    assert!(copies.iter().any(|(hash, _)| *hash == original));
+    assert!(matches!(copies.as_slice(), [(hash, _)] if *hash == original));
     set_destinations(backup.root.path(), "pack", &[&target])?;
     assert_eq!(backup.restored(result.version, &path).await?, bytes);
     Ok(())

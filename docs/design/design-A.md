@@ -49,10 +49,10 @@ changed little publishes little (#46).
 - FastCDC with normalized chunking (level 2) over the plain bytes of the file:
   min 256 KiB, average 1 MiB, max 4 MiB. A file shorter than the minimum is one
   chunk; an empty file has no chunk (its content is the empty content, D7).
-- Keyed: the gear table is 256 64-bit words taken from the BLAKE3 XOF of
-  `derive_key("backup gear table v1", naming_key)` (2,048 bytes,
-  little-endian words). Unkeyed CDC lets whoever sees chunk lengths fingerprint
-  known files by their sequence of lengths.
+- Keyed: `derive_key("backup gear table v1", naming_key)` gives 32 bytes.
+  The plain BLAKE3 XOF of those 32 bytes gives 2,048 bytes, read as 256
+  little-endian `u64` words. Unkeyed CDC lets whoever sees chunk lengths
+  fingerprint known files by their sequence of lengths.
 - The cutter, masks, normalization, end-of-file rule and table expansion are
   the project's own code, fixed by the format, with known-answer vectors that
   are checked for several reader buffer sizes on Linux, FreeBSD and macOS.

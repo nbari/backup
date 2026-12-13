@@ -72,7 +72,8 @@ pub use packs::{PackEntry, PackProposal, WriteIntent};
 /// Format 30 still created whole-file blob catalogs by default.
 /// Format 31 retained the whole-file blob schema.
 /// Format 32 used the old names for two entry indexes.
-pub(crate) const CATALOG_FORMAT: i64 = 33;
+/// Format 33 used fixed-size cuts in content manifests.
+pub(crate) const CATALOG_FORMAT: i64 = 34;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -6121,6 +6122,47 @@ mod tests {
             expected(&[(b"/b/a", "h")])
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_format_33_catalog_with_fixed_size_cuts_is_refused() -> Result<()> {
+        use crate::utils::chunk::ChunkHash;
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("fixed-cuts.db");
+        let catalog = SqliteCatalog::initialize(&db_path)?;
+        let extent = 1 << 20;
+        let rows = [0_u64, 1].map(|seq| {
+            Ok(ManifestChunk {
+                seq,
+                offset: seq * extent,
+                hash: ChunkHash::from_bytes([42; 32]),
+                size: extent,
+            })
+        });
+        catalog.record_content(&id("fixed cuts"), 2 * extent, rows)?;
+        drop(catalog);
+        SqliteCatalog::fold_into_file(&db_path)?;
+        Connection::open(&db_path)?.pragma_update(None, "user_version", 33)?;
+        let before = std::fs::read(&db_path)?;
+
+        for open in [
+            SqliteCatalog::open as Open,
+            SqliteCatalog::open_to_read,
+            SqliteCatalog::initialize,
+        ] {
+            let error = open(&db_path)
+                .err()
+                .ok_or_else(|| anyhow!("Format 33 was opened"))?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("Catalog format 33 is not supported"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&db_path)?, before);
+        }
         Ok(())
     }
 

@@ -8,7 +8,6 @@ use super::{
     settle,
 };
 use crate::{
-    db::sqlite::Recorded,
     engine::{
         pack::pool::{FinishedPack, PackPool, PackReceiver},
         scratch::PackPlan,
@@ -56,7 +55,6 @@ pub(super) struct PackRun {
     recorder: Recorder,
     targets: Arc<Vec<Target>>,
     sealing: Sealing,
-    gear: OnceLock<Zeroizing<[u64; 256]>>,
     failures: Failures,
     repair: bool,
     pub(super) work: Arc<PackPlan>,
@@ -215,7 +213,6 @@ impl PackRun {
             recorder,
             targets,
             sealing,
-            gear: OnceLock::new(),
             failures,
             catalog,
             admitted: Arc::from(admitted),
@@ -339,7 +336,7 @@ impl PackRun {
             while tasks.len() < workers {
                 let Some(plan) = plans.next() else { break };
                 let run = self.clone();
-                let pool = writers.packing.pool.clone();
+                let pool = writers.pool.clone();
                 let sender = writers.sealers.send.clone();
                 let stop = ctx.stop.clone();
                 let progress = ctx.progress.cloned();
@@ -686,9 +683,9 @@ impl PackRun {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct ScanPacking {
     run: Arc<PackRun>,
+    gear: OnceLock<Zeroizing<[u64; 256]>>,
     pool: Arc<PackPool>,
     sender: mpsc::Sender<SealJob>,
     handle: Handle,
@@ -696,7 +693,7 @@ pub(super) struct ScanPacking {
 
 impl ScanPacking {
     pub(super) async fn read<T: Send + 'static>(
-        &self,
+        self: &Arc<Self>,
         read: impl FnOnce(&Self) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let packing = self.clone();
@@ -733,7 +730,6 @@ impl ScanPacking {
             Ok(())
         };
         let gear = self
-            .run
             .gear
             .get_or_init(|| Zeroizing::new(gear_table(&self.run.sealing.naming_key)));
         let chunked = self.run.sealing.chunk_opened(file, gear, supply, stop)?;
@@ -741,18 +737,11 @@ impl ScanPacking {
         Ok(chunked)
     }
 
-    pub(super) fn record(&self, id: ContentId, mut manifest: Manifest) -> Result<bool> {
-        let recorded = self
-            .handle
-            .block_on(self.run.recorder.call(move |catalog| {
-                let recorded = catalog.record_content(&id, manifest.size(), &mut manifest)?;
-                Ok((recorded == Recorded::AlreadyOnRecord).then_some(manifest))
-            }))?;
-        match recorded {
-            None => Ok(true),
-            Some(_) if self.run.admitted.is_empty() => Ok(false),
-            Some(manifest) => manifest.matches_recorded(&self.run.catalog, &id),
-        }
+    pub(super) fn record(&self, id: ContentId, manifest: Manifest) -> Result<()> {
+        self.handle.block_on(self.run.recorder.call(move |catalog| {
+            catalog.record_content(&id, manifest.size(), manifest)?;
+            Ok(())
+        }))
     }
 
     #[cfg(test)]
@@ -762,28 +751,34 @@ impl ScanPacking {
 }
 
 pub(super) struct PackWriters {
-    packing: ScanPacking,
+    run: Arc<PackRun>,
+    pool: Arc<PackPool>,
     workers: usize,
     writer: tokio::task::JoinHandle<Result<bool>>,
     sealers: SealThreads,
 }
 
 impl PackWriters {
-    pub(super) fn files(&self) -> ScanPacking {
-        self.packing.clone()
+    pub(super) fn files(&self) -> Arc<ScanPacking> {
+        Arc::new(ScanPacking {
+            run: self.run.clone(),
+            gear: OnceLock::new(),
+            pool: self.pool.clone(),
+            sender: self.sealers.send.clone(),
+            handle: Handle::current(),
+        })
     }
 
     /// Merge the partial packs after all file tasks return their workers.
     /// The writer keeps draining while they finish and reports any loss.
     pub(super) async fn finish(self) -> Result<()> {
         let Self {
-            packing,
+            run,
+            pool,
             workers,
             writer,
             sealers,
         } = self;
-        let pool = packing.pool.clone();
-        let run = packing.run.clone();
         #[cfg(test)]
         let before_copy = run.hooks.before_merge_copy.clone();
         let finish = seal_job(&sealers.send, move || {
@@ -796,7 +791,6 @@ impl PackWriters {
             })
         })
         .await;
-        drop(packing);
         let drained = writer.await;
         sealers.join().await?;
         let lost = drained??;
@@ -841,12 +835,8 @@ impl PackRun {
             result
         });
         Ok(PackWriters {
-            packing: ScanPacking {
-                run: self.clone(),
-                pool,
-                sender: sealers.send.clone(),
-                handle: Handle::current(),
-            },
+            run: self.clone(),
+            pool,
             workers,
             writer,
             sealers,

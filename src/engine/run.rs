@@ -551,7 +551,7 @@ struct ScanCtx<'a> {
     /// The key caches, which are never scanned.
     key_caches: &'a KeyCaches,
     naming_key: &'a NamingKey,
-    packing: Option<packs::ScanPacking>,
+    packing: Option<Arc<packs::ScanPacking>>,
     stop: &'a Stop,
     lock: &'a LockShare,
 }

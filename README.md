@@ -27,8 +27,8 @@ Implemented:
   devices as what they are
 - store version history in SQLite
 - keep enough metadata to query historical snapshots
-- split new file content into chunks, deduplicate by keyed chunk id, and
-  compress (zstd) and encrypt (ChaCha20-Poly1305) new chunks into packs
+- split new file content with keyed FastCDC, deduplicate by keyed chunk id,
+  and compress (zstd) and encrypt (ChaCha20-Poly1305) new chunks into packs
 - record each file content as an ordered list of chunks and each destination's
   pack copies, so each version says where it can be restored from
 - S3-compatible destinations (`s3://host/bucket/prefix`), reached through a host
@@ -45,7 +45,6 @@ Implemented:
 Not implemented yet:
 
 - access control lists and extended attributes
-- content-defined chunk boundaries (today chunks are cut at fixed offsets)
 - pruning: content that no version needs any more stays stored
 
 ## Usage
@@ -736,7 +735,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens catalog format 33
+The catalog carries a format number. This version opens catalog format 34
 only. A catalog in another format is refused with a message and left
 untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
 as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random

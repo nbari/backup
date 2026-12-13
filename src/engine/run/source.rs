@@ -24,7 +24,7 @@ pub(super) struct SourceScan {
     cache: Option<Arc<StatCacheReader>>,
     key_caches: HashSet<(u64, u64)>,
     naming_key: NamingKey,
-    packing: Option<ScanPacking>,
+    packing: Option<Arc<ScanPacking>>,
     stop: Stop,
     _lock: LockShare,
     linked_reads: InFlightLinks,
@@ -267,7 +267,9 @@ impl SourceScan {
             Err(err) => return Ok(ReadFile::Unread(err)),
         };
         let sealed = if let (Some(packing), Some(manifest)) = (packing, manifest) {
-            packing.record(hash, manifest)?
+            packing.record(hash, manifest)?;
+            // The catalog format fixes the cuts, including for content already on record.
+            true
         } else {
             false
         };
