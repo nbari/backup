@@ -1846,6 +1846,60 @@ async fn length_damage_and_a_wrong_digest_are_decided_in_one_repair() -> Result<
 }
 
 #[tokio::test]
+async fn intact_s3_orphans_are_adopted_with_weak_or_missing_get_tags() -> Result<()> {
+    for tag in [Some("W/\"orphan\""), None] {
+        let prefix = format!("orphan-tag-{:016x}", rand::random::<u64>());
+        let backup = Backup::with_destinations(0, Some(&format!("s3://mock/bucket/{prefix}")))?;
+        let (remote, _) = remote_destination(&backup)?;
+        let hash = seed_remote_pack(&backup, &[CONTENT]).await?;
+        let first = backup.run().await?.version;
+        let unchanged = backup.run().await?.version;
+        let changed_bytes = b"new version";
+        fs::write(backup.source.join("a"), changed_bytes)?;
+        let changed = backup.run().await?.version;
+        backup.catalog()?.record_pack_lost(hash, remote)?;
+        assert!(!backup.copies(remote)?.contains(&hash));
+        fs::remove_file(backup.source.join("a"))?;
+        let name = hash.to_hex();
+        let mut first_whole = true;
+        mock::shared().0.add_hook(move |req, state| {
+            if req.method != "GET"
+                || !req.key.starts_with(&prefix)
+                || !req.key.ends_with(&name)
+                || req.headers.contains_key("range")
+                || !std::mem::take(&mut first_whole)
+            {
+                return None;
+            }
+            let mut reply = state.answer(req);
+            reply
+                .headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+            if let Some(tag) = tag {
+                reply = reply.header("ETag", tag);
+            }
+            Some(reply.into())
+        });
+
+        let report = backup.repair(Depth::Bytes).await?;
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+        assert_eq!((report.damaged, report.missing), (0, 0));
+        let copies = backup.copies(remote)?;
+        assert_eq!(copies.len(), 2);
+        assert!(copies.contains(&hash));
+        for (version, bytes) in [
+            (first, CONTENT),
+            (unchanged, CONTENT),
+            (changed, changed_bytes),
+        ] {
+            assert_eq!(backup.seals(version)?, [(true, true)]);
+            backup.assert_restore(version, bytes).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn weak_or_missing_s3_evidence_tags_keep_the_only_copy_and_its_map() -> Result<()> {
     for weak in [true, false] {
         let prefix = format!("evidence-tag-{:016x}", rand::random::<u64>());

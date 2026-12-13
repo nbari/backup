@@ -320,10 +320,6 @@ impl LocalStore {
     /// is opened at once, for the caller to refuse). An object that is not
     /// there is an error like any other.
     fn open_object(&self, key: &ObjectKey) -> Result<std::fs::File> {
-        Ok(self.open_named_object(key)?.0)
-    }
-
-    fn open_named_object(&self, key: &ObjectKey) -> Result<(std::fs::File, OwnedFd, String)> {
         let path = self.object_path(key);
         let Some((directory, name)) = self.find_object_directory(key)? else {
             return Err(anyhow!(
@@ -331,14 +327,7 @@ impl LocalStore {
                 escaped_path(&path)
             ));
         };
-        let fd = openat(
-            &directory,
-            name.as_str(),
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| anyhow!("cannot open {}: {err}", escaped_path(&path)))?;
-        Ok((std::fs::File::from(fd), directory, name))
+        open_object_at(&directory, &name, &path)
     }
 
     /// This store without its share of the guard: what a thread is given to
@@ -812,15 +801,39 @@ impl BlobStore for LocalStore {
         let cancel = CancelRead::default();
         let cancelled = Arc::clone(&cancel.0);
         let sink = tokio::task::spawn_blocking(move || {
-            let (file, dir, name) = store.open_named_object(&key)?;
+            let (components, name) = Self::components(&key);
             let path = store.object_path(&key);
-            read_evidence(&file, &dir, &name, &path, sink, &cancelled).map_err(|err| {
-                if err.is::<SinkFailed>() {
-                    err
-                } else {
-                    Undecided(err.context(format!("cannot read {}", escaped_path(&path)))).into()
-                }
-            })
+            let Some(root) = store.open_root_to_read()? else {
+                bail!("cannot open {}: it is not there", escaped_path(&path));
+            };
+            let Some(dir) = store.find_directory(root.try_clone()?, &components)? else {
+                bail!("cannot open {}: it is not there", escaped_path(&path));
+            };
+            let file = open_object_at(&dir, &name, &path)?;
+            read_evidence(&file, sink, &cancelled)
+                .and_then(|(sink, expected)| {
+                    // Resolve the name from the held root. The original shard
+                    // descriptor still works even if its directory was moved.
+                    let again = store.find_directory(root, &components)?;
+                    let Some(again) = again else {
+                        bail!("the object directory disappeared");
+                    };
+                    let opened = rustix::fs::fstat(&dir)?;
+                    let named = rustix::fs::fstat(&again)?;
+                    if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino) {
+                        bail!("the object directory was replaced");
+                    }
+                    still_named(Some(&again), &name, &path, expected)?;
+                    Ok(sink)
+                })
+                .map_err(|err| {
+                    if err.is::<SinkFailed>() {
+                        err
+                    } else {
+                        Undecided(err.context(format!("cannot read {}", escaped_path(&path))))
+                            .into()
+                    }
+                })
         })
         .await??;
         Ok((sink, None))
@@ -967,16 +980,23 @@ fn read_whole<W: Write>(
     Ok((sink, read))
 }
 
-/// An EOF is evidence only if the bytes came from one unchanged file that
-/// still has the object name in the directory we opened it from.
+fn open_object_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<std::fs::File> {
+    let fd = openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| anyhow!("cannot open {}: {err}", escaped_path(path)))?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Read one unchanged file and return the fingerprint to check at its name.
 fn read_evidence<W: Write>(
     file: &std::fs::File,
-    directory: &OwnedFd,
-    name: &str,
-    path: &Path,
     sink: W,
     cancelled: &AtomicBool,
-) -> Result<W> {
+) -> Result<(W, Fingerprint)> {
     let before = rustix::fs::fstat(file)?;
     if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
         bail!("not a regular file");
@@ -987,8 +1007,7 @@ fn read_evidence<W: Write>(
     if u64::try_from(before.st_size)? != read || fingerprint(&after) != expected {
         bail!("the file changed while it was read");
     }
-    still_named(Some(directory), name, path, expected)?;
-    Ok(sink)
+    Ok((sink, expected))
 }
 
 /// That the name of an object created only if absent is taken by other bytes.
@@ -2803,23 +2822,23 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn evidence_is_undecided_when_the_open_file_or_its_name_changes() -> Result<()> {
-        struct ChangeOnWrite<F>(Option<F>);
+    struct ChangeOnWrite<F>(Option<F>);
 
-        impl<F: FnOnce() -> io::Result<()>> Write for ChangeOnWrite<F> {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if let Some(change) = self.0.take() {
-                    change()?;
-                }
-                Ok(bytes.len())
+    impl<F: FnOnce() -> io::Result<()>> Write for ChangeOnWrite<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(change) = self.0.take() {
+                change()?;
             }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+            Ok(bytes.len())
         }
 
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_is_undecided_when_the_open_file_or_its_name_changes() -> Result<()> {
         let (_dir, store) = store()?;
         let bytes = vec![7; READ_LEN * 3];
         let digest = crate::utils::hash::BlobDigest::of(&bytes);
@@ -2855,6 +2874,27 @@ mod tests {
             let result = store.get_complete_into(&key, sink).await;
             assert!(result.is_err_and(|err| err.is::<Undecided>()), "{change}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn evidence_is_undecided_when_the_shard_is_replaced_during_the_read() -> Result<()> {
+        let (_dir, store) = store()?;
+        let bytes = vec![7; READ_LEN * 3];
+        let digest = crate::utils::hash::BlobDigest::of(&bytes);
+        let key = ObjectKey::Pack(PackHash::from_bytes(digest.hash), digest.len);
+        let path = store.object_path(&key);
+        std::fs::create_dir_all(parent_of(&path))?;
+        std::fs::write(&path, &bytes)?;
+        let sink = ChangeOnWrite(Some(move || {
+            let shard = parent_of(&path);
+            std::fs::rename(shard, shard.with_extension("old"))?;
+            std::fs::create_dir(shard)?;
+            std::fs::write(path, b"replacement")
+        }));
+
+        let result = store.get_complete_into(&key, sink).await;
+        assert!(result.is_err_and(|err| err.is::<Undecided>()));
         Ok(())
     }
 

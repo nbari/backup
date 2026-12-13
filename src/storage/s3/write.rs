@@ -121,10 +121,12 @@ impl S3Store {
         let wanted = blob.digest();
         match self.read_digest(key, wanted.len).await {
             Ok((digest, _)) if digest == wanted => Ok(Compared::Same),
-            // Other bytes of the same length count as another object only
-            // when the listing has the object the read had (see
-            // `S3Store::listed_as`).
-            Ok((_, tag)) => match self.listed_as(key, wanted.len, tag.as_deref()).await {
+            // A matching weak tag can corroborate a create conflict. Only
+            // the matching digest above can confirm the object as ours.
+            Ok((_, tag)) => match self
+                .listed_as_for_create(key, wanted.len, tag.as_deref())
+                .await
+            {
                 Ok(true) => Ok(Compared::Other),
                 Ok(false) => Err(super::read::undecided(self.error(
                     Op::Get,

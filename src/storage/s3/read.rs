@@ -273,13 +273,32 @@ impl S3Store {
         len: u64,
         tag: Option<&str>,
     ) -> Result<bool, S3Error> {
-        let Some(tag) = tag.and_then(strong_tag) else {
+        self.listed_with_tag(key, len, tag, strong_tag).await
+    }
+
+    pub(super) async fn listed_as_for_create(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        tag: Option<&str>,
+    ) -> Result<bool, S3Error> {
+        self.listed_with_tag(key, len, tag, opaque_tag).await
+    }
+
+    async fn listed_with_tag(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        tag: Option<&str>,
+        normalize: fn(&str) -> Option<&str>,
+    ) -> Result<bool, S3Error> {
+        let Some(tag) = tag.and_then(normalize) else {
             return Ok(false);
         };
         Ok(self
             .listed_entry(key, &self.name(key))
             .await?
-            .is_some_and(|entry| entry.size == len && strong_tag(&entry.etag) == Some(tag)))
+            .is_some_and(|entry| entry.size == len && normalize(&entry.etag) == Some(tag)))
     }
 
     /// The digest of the whole object under `key`, `len` bytes long, read
@@ -442,22 +461,15 @@ impl S3Store {
                 "a read of the whole object answered with a range",
             )));
         }
-        // A whole read is the object only from an answer that describes it
-        // as a look does (its ETag and its date): any other says nothing of
-        // the copy, whatever its body.
-        if from == 0 && !described(&response) {
+        // Ordinary whole reads require the object's tag and date. An evidence
+        // read can prove the pack by its bytes, with any tag or none.
+        if from == 0 && len.is_some() && !described(&response) {
             return Err(final_error(Kind::Protocol(
                 "a read of the whole object without the ETag and the date of the object",
             )));
         }
         if from == 0 {
-            let given_tag = answer_tag(&response);
-            if len.is_none() && given_tag.and_then(strong_tag).is_none() {
-                return Err(final_error(Kind::Protocol(
-                    "an evidence read without a strong ETag",
-                )));
-            }
-            *tag = given_tag.map(str::to_string);
+            *tag = answer_tag(&response).map(str::to_string);
         }
         // Another length counts only when the body bears it out (see
         // `bears_out`: a shorter one read to its end, a longer one until a
@@ -592,10 +604,16 @@ fn one_value(response: &Response, name: header::HeaderName) -> Option<&str> {
 /// Amazon S3 gives quoted `ETags`. `RustFS` can give bare `ETags`.
 /// Compare those forms alike and reject weak tags, which need not identify bytes.
 fn strong_tag(tag: &str) -> Option<&str> {
+    opaque_tag(tag).filter(|_| !tag.trim().starts_with("W/"))
+}
+
+/// The value shared by quoted, bare and weak forms of the same tag.
+fn opaque_tag(tag: &str) -> Option<&str> {
     let tag = tag.trim();
-    if tag.starts_with("W/") || !super::is_etag(tag) {
+    if !super::is_etag(tag) {
         return None;
     }
+    let tag = tag.strip_prefix("W/").unwrap_or(tag);
     Some(
         tag.strip_prefix('"')
             .and_then(|rest| rest.strip_suffix('"'))

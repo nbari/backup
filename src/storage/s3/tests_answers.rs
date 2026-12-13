@@ -828,6 +828,37 @@ fn with_etags(body: &str, tag: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_weak_tag_can_confirm_a_create_conflict() -> Result<()> {
+    let (mock, store) = store().await?;
+    let bytes = b"original".to_vec();
+    let key = pack_key(&bytes);
+    let blob = Spooled::of(bytes.clone());
+    let name = store.name(&key);
+    mock.state().objects.insert(name.clone(), bytes);
+    mock.hook(|req, state| {
+        let tag = "W/\"x\"";
+        if is_get(req) {
+            let mut reply = state.answer(req);
+            reply
+                .headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+            return Some(reply.header("ETag", tag).into());
+        }
+        req.query.contains_key("list-type").then(|| {
+            let mut reply = state.answer(req);
+            reply.body = with_etags(&String::from_utf8_lossy(&reply.body), tag).into_bytes();
+            reply.into()
+        })
+    });
+
+    store.create_spooled(&key, &blob).await?;
+    mock.state().objects.insert(name, b"modified".to_vec());
+    let result = store.create_spooled(&key, &blob).await;
+    assert!(result.is_err_and(|err| err.is::<AlreadyThere>()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn evidence_of_damage_needs_matching_strong_get_and_list_tags() -> Result<()> {
     let (mock, store) = store().await?;
     let key = pack_key(b"original");
