@@ -23,20 +23,22 @@ fn small_backup(destinations: usize) -> Result<PackBackup> {
 }
 
 fn concurrent_scan() -> Hooks {
+    scan_with_workers(FILES.len())
+}
+
+fn scan_with_workers(workers: usize) -> Hooks {
     let gate = Arc::new((Mutex::new(0), Condvar::new()));
     Hooks {
-        scan_workers: Some(FILES.len()),
+        scan_workers: Some(workers),
         before_seal_lookup: Some(Arc::new(move || {
-            // Each file is one unique chunk. Wait here with the worker
-            // checked out so that each file is sealed under its own key.
+            // Wait here with the worker checked out so each file has
+            // its own builder and key.
             let (arrived, signal) = &*gate;
             let mut arrived = arrived.lock().unwrap_or_else(PoisonError::into_inner);
             *arrived += 1;
             signal.notify_all();
             let (_arrived, timeout) = signal
-                .wait_timeout_while(arrived, Duration::from_secs(10), |count| {
-                    *count < FILES.len()
-                })
+                .wait_timeout_while(arrived, Duration::from_secs(10), |count| *count < workers)
                 .unwrap_or_else(PoisonError::into_inner);
             anyhow::ensure!(!timeout.timed_out(), "The sealing workers did not meet");
             Ok(())
@@ -190,47 +192,61 @@ async fn a_failed_merge_writes_the_original_packs() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_failed_second_merge_batch_writes_only_the_remaining_encodings() -> Result<()> {
+async fn losing_scratch_during_a_merge_sends_the_unsent_originals_whole() -> Result<()> {
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::io::Write;
 
+    const NAMES: [&str; 4] = ["first", "second", "third", "fourth"];
+    const CHUNKS: usize = 12;
     let backup = PackBackup::new(1)?;
     let source = backup.source()?;
     let mut random = StdRng::seed_from_u64(16);
     let mut chunk = vec![0; 1 << 20];
-    for (name, _) in FILES {
+    for name in NAMES {
         let mut file = fs::File::create(source.join(name))?;
-        for _ in 0..12 {
+        for _ in 0..CHUNKS {
             random.fill_bytes(&mut chunk);
             file.write_all(&chunk)?;
         }
     }
     tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
 
+    let scratch = backup.root.path().join("pack-scratch");
+    fs::create_dir(&scratch)?;
     let copies = Arc::new(AtomicUsize::new(0));
     let hooks = Hooks {
-        scratch: Some(Scratch::with_pack_budget(backup.root.path(), 0)),
+        scratch: Some(Scratch::with_pack_budget(&scratch, 0)),
         before_merge_copy: Some(Arc::new({
             let copies = copies.clone();
             move || {
-                // The first batch fits 31 one-MiB chunks with framing.
-                anyhow::ensure!(
-                    copies.fetch_add(1, Ordering::Relaxed) < 31,
-                    "second merge batch failed"
-                );
+                if copies.fetch_add(1, Ordering::Relaxed) == CHUNKS {
+                    // Open spools still work. The next batch cannot start
+                    // its output spool, and fallback must use the originals.
+                    fs::remove_dir(&scratch)?;
+                }
                 Ok(())
             }
         })),
-        ..concurrent_scan()
+        ..scan_with_workers(NAMES.len())
     };
     let first = HOOKS.scope(hooks, backup.run()).await?;
-    assert_eq!(copies.load(Ordering::Relaxed), 32);
+    assert_eq!((first.version, first.stored_packs), (1, 3));
+    assert_eq!(copies.load(Ordering::Relaxed), CHUNKS * 2);
     let raw = backup.raw()?;
-    assert_eq!(count(&raw, "Encodings")?, 36);
+    assert_eq!(count(&raw, "Encodings")?, 48);
     assert_eq!(count(&raw, "PackEntries")?, count(&raw, "Encodings")?);
-    assert_eq!(count(&raw, "KeyWraps")?, 3);
+    assert_eq!(count(&raw, "KeyWraps")?, 4);
     assert_eq!(count(&raw, "WriteIntents")?, 0);
+    let packs = backup.store(0)?.list_packs().await?;
+    let mut key_counts = packs
+        .into_iter()
+        .map(|(hash, _)| counted_keys(&raw, hash))
+        .collect::<Result<Vec<_>>>()?;
+    key_counts.sort_unstable();
+    assert_eq!(key_counts, [1, 1, 2]);
 
+    let unchanged = backup.run().await?;
+    assert_eq!((unchanged.read_files, unchanged.stored_packs), (0, 0));
     let previous = backup.root.path().join("previous");
     fs::rename(source.join("second"), &previous)?;
     fs::write(source.join("second"), b"new bytes")?;
@@ -239,7 +255,7 @@ async fn a_failed_second_merge_batch_writes_only_the_remaining_encodings() -> Re
     for version in [first.version, second.version] {
         let output = TempRoot::new()?;
         backup.restore_into(version, output.path()).await?;
-        for (name, _) in FILES {
+        for name in NAMES {
             let expected = if name == "second" && version == first.version {
                 previous.clone()
             } else {

@@ -1,6 +1,6 @@
 //! Combine the last packs of a sealing pass before the writer sees them.
 
-use super::{FinishedPack, PackClaims, PackPool};
+use super::{FinishedPack, PackClaims, PackPool, PackWriterStopped};
 use crate::{
     engine::pack::{
         PACK_MAX_ENCODINGS, PACK_TARGET, SALT_LEN,
@@ -10,7 +10,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
+    mem,
     sync::Arc,
 };
 
@@ -22,23 +24,12 @@ pub(super) fn send(
     if partials.len() <= 1 {
         return partials.pop().map_or(Ok(()), |pack| pool.send(pack));
     }
-    let entries = partials
-        .iter()
-        .enumerate()
-        .flat_map(|(source, pack)| {
-            pack.proposal
-                .entries
-                .iter()
-                .enumerate()
-                .map(move |(index, entry)| Placement {
-                    source,
-                    index,
-                    len: entry.digest.len,
-                })
-        })
-        .collect();
-    let batches = plan(entries);
-    if batches.len() >= partials.len() {
+    let batches = plan(
+        partials
+            .iter()
+            .map(|pack| (pack.proposal.len, pack.proposal.entries.len())),
+    );
+    if batches.len() == partials.len() {
         return partials.into_iter().try_for_each(|pack| pool.send(pack));
     }
     send_batches(pool, partials, batches, &before_copy)
@@ -52,11 +43,11 @@ fn send_batches(
 ) -> Result<()> {
     let mut partials: Vec<_> = partials.into_iter().map(Some).collect();
     for batch in batches {
-        if let Some(source) = batch.take_whole_source(&mut partials) {
-            pool.send(source)?;
+        if let [source] = batch.sources.as_slice() {
+            pool.send(take_original(&mut partials, *source)?)?;
             continue;
         }
-        let (spool, proposal) = match copy(pool, &partials, &batch.entries, before_copy) {
+        let (spool, proposal) = match copy(pool, &partials, &batch.sources, before_copy) {
             Ok(pack) => pack,
             Err(err) => {
                 tracing::warn!("Cannot merge partial packs: {err:#}");
@@ -65,23 +56,13 @@ fn send_batches(
         };
         let mut claims = PackClaims {
             chunks: Arc::clone(&pool.chunks),
-            hashes: HashSet::with_capacity(batch.entries.len()),
+            hashes: HashSet::with_capacity(batch.encodings),
         };
-        for (placement, entry) in batch.entries.into_iter().zip(&proposal.entries) {
-            let slot = partials
-                .get_mut(placement.source)
-                .context("Missing partial pack")?;
-            let source = slot.as_mut().context("Missing partial pack")?;
-            ensure!(
-                source.claims.hashes.remove(&entry.chunk),
-                "Missing partial pack claim"
-            );
-            claims.hashes.insert(entry.chunk);
-            // The copied bytes now belong to the output. Release the original
-            // spool before reserving memory for another batch.
-            if source.claims.hashes.is_empty() {
-                *slot = None;
-            }
+        // Only a complete copy takes the claims. Drop each original spool
+        // before reserving memory for the next batch.
+        for source in batch.sources {
+            let mut pack = take_original(&mut partials, source)?;
+            claims.hashes.extend(mem::take(&mut pack.claims.hashes));
         }
         pool.send(FinishedPack {
             spool,
@@ -92,51 +73,31 @@ fn send_batches(
     Ok(())
 }
 
-fn send_remaining(pool: &PackPool, partials: Vec<Option<FinishedPack>>) -> Result<()> {
-    let mut first_error = None;
-    for pack in partials.into_iter().flatten() {
-        match remaining_original(pool, pack) {
-            Ok(pack) => {
-                if let Err(err) = pool.send(pack) {
-                    return Err(match first_error {
-                        Some(earlier) => err.context(format!("{earlier:#}")),
-                        None => err,
-                    });
-                }
-            }
-            Err(err) => {
-                first_error.get_or_insert(err);
-            }
-        }
-    }
-    first_error.map_or(Ok(()), Err)
+fn take_original(partials: &mut [Option<FinishedPack>], source: usize) -> Result<FinishedPack> {
+    partials
+        .get_mut(source)
+        .and_then(Option::take)
+        .context("Missing partial pack")
 }
 
-fn remaining_original(pool: &PackPool, pack: FinishedPack) -> Result<FinishedPack> {
-    if pack.claims.hashes.len() == pack.proposal.entries.len() {
-        // A bad scratch read may have failed the merge. Recheck the whole
+fn send_remaining(pool: &PackPool, partials: Vec<Option<FinishedPack>>) -> Result<()> {
+    let mut failure = None;
+    for pack in partials.into_iter().flatten() {
+        // A scratch read may have failed the merge. Recheck the whole
         // object before forwarding it unchanged.
-        check_original(&pack)?;
-        return Ok(pack);
-    }
-
-    // Earlier batches already contain the other encodings. Check only the
-    // bytes still needed and keep their original key and wrap.
-    let mut remaining = Repack::new(&pool.scratch)?;
-    for entry in &pack.proposal.entries {
-        if pack.claims.hashes.contains(&entry.chunk) {
-            remaining.append_for_merge(*entry, &pack.spool)?;
+        let Err(err) = check_original(&pack).and_then(|()| pool.send(pack)) else {
+            continue;
+        };
+        let stopped = err.is::<PackWriterStopped>();
+        failure = Some(match failure {
+            Some(earlier) => err.context(format!("{earlier:#}")),
+            None => err,
+        });
+        if stopped {
+            break;
         }
     }
-    let (spool, mut proposal) = remaining
-        .finish()
-        .context("No remaining partial encodings")?;
-    proposal.wraps = pack.proposal.wraps;
-    Ok(FinishedPack {
-        spool,
-        proposal,
-        claims: pack.claims,
-    })
+    failure.map_or(Ok(()), Err)
 }
 
 fn check_original(pack: &FinishedPack) -> Result<()> {
@@ -151,58 +112,34 @@ fn check_original(pack: &FinishedPack) -> Result<()> {
     Ok(())
 }
 
-struct Placement {
-    source: usize,
-    index: usize,
-    len: u64,
-}
-
 struct Batch {
-    entries: Vec<Placement>,
+    sources: Vec<usize>,
     len: u64,
+    encodings: usize,
 }
 
-impl Batch {
-    fn take_whole_source(&self, partials: &mut [Option<FinishedPack>]) -> Option<FinishedPack> {
-        // Batches are sorted by source and then by entry.
-        let (first, last) = (self.entries.first()?, self.entries.last()?);
-        let slot = partials.get_mut(first.source)?;
-        if first.source == last.source
-            && self.entries.len() == slot.as_ref()?.proposal.entries.len()
-        {
-            return slot.take();
-        }
-        None
-    }
-}
+fn plan(originals: impl IntoIterator<Item = (u64, usize)>) -> Vec<Batch> {
+    let mut originals: Vec<_> = originals.into_iter().enumerate().collect();
+    originals.sort_unstable_by_key(|(_, (len, _))| Reverse(*len));
 
-fn plan(mut entries: Vec<Placement>) -> Vec<Batch> {
-    let len = SALT_LEN as u64 + entries.iter().map(|entry| entry.len).sum::<u64>();
-    if entries.len() <= PACK_MAX_ENCODINGS && len <= PACK_TARGET as u64 {
-        return vec![Batch { entries, len }];
-    }
-
-    // Place the largest encodings first, then read each batch in source
-    // order. Both limits apply even when the encodings are very small.
-    entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.len));
     let mut batches: Vec<Batch> = Vec::new();
-    for entry in entries {
+    for (source, (len, encodings)) in originals {
+        // Each batch uses one salt, regardless of how many originals it holds.
+        let payload = len - SALT_LEN as u64;
         if let Some(batch) = batches.iter_mut().find(|batch| {
-            batch.entries.len() < PACK_MAX_ENCODINGS && batch.len + entry.len <= PACK_TARGET as u64
+            batch.encodings + encodings <= PACK_MAX_ENCODINGS
+                && batch.len + payload <= PACK_TARGET as u64
         }) {
-            batch.len += entry.len;
-            batch.entries.push(entry);
+            batch.len += payload;
+            batch.encodings += encodings;
+            batch.sources.push(source);
         } else {
             batches.push(Batch {
-                len: SALT_LEN as u64 + entry.len,
-                entries: vec![entry],
+                sources: vec![source],
+                len,
+                encodings,
             });
         }
-    }
-    for batch in &mut batches {
-        batch
-            .entries
-            .sort_unstable_by_key(|entry| (entry.source, entry.index));
     }
     batches
 }
@@ -210,29 +147,26 @@ fn plan(mut entries: Vec<Placement>) -> Vec<Batch> {
 fn copy(
     pool: &PackPool,
     partials: &[Option<FinishedPack>],
-    entries: &[Placement],
+    sources: &[usize],
     before_copy: &impl Fn() -> Result<()>,
 ) -> Result<Repacked> {
     let mut pack = Repack::new(&pool.scratch)?;
-    let mut wraps = HashMap::new();
-    for placement in entries {
+    let mut wraps = HashMap::with_capacity(sources.len());
+    for &index in sources {
         let source = partials
-            .get(placement.source)
+            .get(index)
             .and_then(Option::as_ref)
             .context("Missing partial pack")?;
-        let entry = *source
-            .proposal
-            .entries
-            .get(placement.index)
-            .context("Missing partial encoding")?;
         let wrap = source
             .proposal
             .wraps
             .first()
             .context("Missing partial pack wrap")?;
         wraps.entry(wrap.key_id).or_insert(wrap);
-        before_copy()?;
-        pack.append_for_merge(entry, &source.spool)?;
+        for &entry in &source.proposal.entries {
+            before_copy()?;
+            pack.append_for_merge(entry, &source.spool)?;
+        }
     }
     let (spool, mut proposal) = pack.finish().context("No encodings to merge")?;
     // The original maps checked lengths and headers. The copy checks each
@@ -275,33 +209,27 @@ mod tests {
     }
 
     #[test]
-    fn merge_batches_respect_the_byte_and_encoding_limits() -> Result<()> {
-        for (count, len) in [(36, 1 << 20), (PACK_MAX_ENCODINGS + 1, 32)] {
-            let entries = (0..count)
-                .map(|index| Placement {
-                    source: index % 3,
-                    index,
-                    len,
-                })
-                .collect();
-            let batches = plan(entries);
-            let [first, second] = batches.as_slice() else {
-                anyhow::bail!("expected two batches");
-            };
-            assert_eq!(first.entries.len() + second.entries.len(), count);
-            assert!(
-                first.entries.len() == PACK_MAX_ENCODINGS || first.len + len > PACK_TARGET as u64
-            );
-            for batch in batches {
-                assert!(batch.entries.len() <= PACK_MAX_ENCODINGS);
+    fn merge_batches_respect_the_byte_and_encoding_limits() {
+        let salt = SALT_LEN as u64;
+        let mib = 1 << 20;
+        for (sizes, groups) in [
+            (
+                [(8 * mib + salt, 8), (12 * mib + salt, 12), (24 * mib, 24)],
+                [vec![2, 0], vec![1]],
+            ),
+            (
+                [(4 * mib, 32_770), (6 * mib, 32_769), (8 * mib, 32_767)],
+                [vec![2, 1], vec![0]],
+            ),
+        ] {
+            let batches = plan(sizes);
+            assert_eq!(batches.len(), groups.len());
+            for (batch, group) in batches.into_iter().zip(groups) {
+                assert_eq!(batch.sources, group);
                 assert!(batch.len <= PACK_TARGET as u64);
-                assert_eq!(
-                    batch.len,
-                    SALT_LEN as u64 + batch.entries.len() as u64 * len
-                );
+                assert!(batch.encodings <= PACK_MAX_ENCODINGS);
             }
         }
-        Ok(())
     }
 
     #[test]
@@ -352,24 +280,14 @@ mod tests {
             .map(|i| partial(&pool, &[i]))
             .collect::<Result<Vec<_>>>()?;
         let original = partials.first().context("Missing original")?.proposal.hash;
-        let batch = |sources: &[usize]| -> Result<Batch> {
-            let mut entries = Vec::new();
-            let mut len = SALT_LEN as u64;
-            for &source in sources {
-                let entry = partials
-                    .get(source)
-                    .and_then(|pack| pack.proposal.entries.first())
-                    .context("Missing partial encoding")?;
-                entries.push(Placement {
-                    source,
-                    index: 0,
-                    len: entry.digest.len,
-                });
-                len += entry.digest.len;
-            }
-            Ok(Batch { entries, len })
-        };
-        let batches = vec![batch(&[0])?, batch(&[1, 2])?, batch(&[3, 4])?];
+        let batches = [vec![0], vec![1, 2], vec![3, 4]]
+            .into_iter()
+            .map(|sources| Batch {
+                len: 0,
+                encodings: sources.len(),
+                sources,
+            })
+            .collect();
         let before = scratch.pack_memory_left();
         let calls = Cell::new(0);
         send_batches(&pool, partials, batches, &|| {

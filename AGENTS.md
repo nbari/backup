@@ -266,6 +266,7 @@ Each worker handles one chunk at a time and at most one pack under
 construction. Pack and manifest spools keep memory bounded as file sizes
 grow. Ordinary spools, including pack copies and fetched ranges, spill above
 4 MiB by default. The scan fetches ranges before it claims a chunk.
+The best-effort merge places whole partial packs in first-fit decreasing size order and never splits them.
 New packs target 32 MiB. A builder reserves space from the process-wide
 256 MiB budget for pack bodies, including those ready to send, or starts
 on disk. Scratch also holds unencrypted chunk hashes and lengths for

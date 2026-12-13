@@ -151,8 +151,11 @@ changed little publishes little (#46).
   memory budget, so a pack is normally written once locally (to the
   destination), not twice. Finished packs waiting for a slow destination are a
   bounded queue: a full queue stops the builders, so the bound holds.
-- At the end of a run, the builders' partial packs are merged into as few
-  packs as possible (encodings are copied, no key needed).
+- At the end of a run, a best-effort merge places whole partial packs in
+  first-fit decreasing size order, up to 32 MiB and 65,536 encodings per
+  merged pack. Originals are never split. Encodings are copied and checked
+  without opening their keys. If a batch fails, the remaining originals are
+  checked and sent whole.
 - Validated before its proposal is recorded: extents start at 16 (after the
   salt), are contiguous and non-overlapping, end at the pack length; every encoding's
   length and hash match the bytes; every key has its wraps.
