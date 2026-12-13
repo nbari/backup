@@ -685,6 +685,14 @@ impl ScanDirectory {
             );
         }
         let directory = self.held.take()?;
+        // The database is unlinked and closed: what kept the directory from
+        // being removed was a name the filesystem kept for the open file
+        // (an NFS client takes it away after the close, and `rmdir` waits for
+        // that). A bare removal settles it; a foreign entry still there makes
+        // it fail, and is then refused and left in place by `close`.
+        if let Ok(true) = directory.try_remove_unlinked(true) {
+            return None;
+        }
         directory.close().err().map(|err| {
             format!(
                 "Cannot remove scan scratch at {}: {err:#}",
