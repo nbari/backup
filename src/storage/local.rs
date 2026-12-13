@@ -2179,6 +2179,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_objects_do_not_follow_links_to_matching_bytes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let (dir, store) = store()?;
+        let sealed = Spooled::of(b"good".to_vec());
+        let digest = sealed.digest();
+        for (kind, key) in [
+            (CatalogObjects::Pieces, ObjectKey::CatalogPiece(digest)),
+            (
+                CatalogObjects::Manifests,
+                ObjectKey::CatalogManifest(digest),
+            ),
+        ] {
+            store.create_spooled(&key, &sealed).await?;
+            let (shard, name) = store.place(&key);
+            let object = shard.join(name);
+            let outside = dir.path().join("elsewhere");
+            for path in [&object, &shard, &dir.path().join(kind.directory())] {
+                let suffix = object.strip_prefix(path)?;
+                let target = if suffix.as_os_str().is_empty() {
+                    outside.clone()
+                } else {
+                    outside.join(suffix)
+                };
+                std::fs::rename(path, &outside)?;
+                symlink(&outside, path)?;
+                assert_eq!(store.head(&key).await?, None);
+                assert!(store.get_whole(&key, digest.len).await.is_err());
+                assert_eq!(store.list_catalog_objects(kind).await?, Vec::new());
+                assert!(store.create_spooled(&key, &sealed).await.is_err());
+                assert_eq!(std::fs::read_link(path)?, outside);
+                assert_eq!(std::fs::read(target)?, b"good");
+                std::fs::remove_file(path)?;
+                std::fs::rename(&outside, path)?;
+            }
+            assert_eq!(store.get_whole(&key, digest.len).await?, b"good");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn only_regular_files_in_their_pack_shard_are_listed() -> Result<()> {
         let (dir, store) = store()?;
         let (hash, len) = contract::pack(b"good");

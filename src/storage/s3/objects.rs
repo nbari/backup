@@ -86,6 +86,15 @@ impl BlobStore for S3Store {
         self.read_whole_tagged_into(key, len, sink).await
     }
 
+    async fn get_whole_for_encodings<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> Result<W> {
+        self.read_for_encodings(key, len, sink).await
+    }
+
     async fn get_complete_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,

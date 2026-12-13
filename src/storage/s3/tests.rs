@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     storage::{
-        AlreadyThere, BlobStore, Namespace, NotItsEncoding, Numbered, ObjectKey, OtherLength,
-        PackHash, contract, spool::Scratch, spool::Spooled,
+        AlreadyThere, BlobStore, Namespace, NotItsEncoding, Numbered, ObjectKey, OtherDigest,
+        OtherLength, PackHash, contract, spool::Scratch, spool::Spooled,
     },
     utils::hash::BlobDigest,
 };
@@ -125,6 +125,39 @@ async fn catalog_objects_use_their_shards_and_keep_foreign_bytes() -> Result<()>
             state.objects.insert(name, b"evil".to_vec());
         }
         contract::catalog_conflict(&store, &key).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn whole_reads_check_digest_keys_without_resuming() -> Result<()> {
+    let (mock, store) = store().await?;
+    let digest = BlobDigest::of(b"good");
+    for key in [
+        pack_key(b"good"),
+        ObjectKey::CatalogPiece(digest),
+        ObjectKey::CatalogManifest(digest),
+    ] {
+        let name = store.name(&key);
+        store
+            .create_spooled(&key, &Spooled::of(b"good".to_vec()))
+            .await?;
+        assert_eq!(store.get_whole(&key, digest.len).await?, b"good");
+        mock.state().objects.insert(name.clone(), b"evil".to_vec());
+        let err = store
+            .get_whole(&key, digest.len)
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("the read accepted a different digest for {key}"))?;
+        assert!(err.is::<OtherDigest>(), "{err:#}");
+        let get = format!("GET {name}?");
+        let reads = mock
+            .state()
+            .log
+            .iter()
+            .filter(|entry| **entry == get)
+            .count();
+        assert_eq!(reads, 2);
     }
     Ok(())
 }
@@ -594,6 +627,33 @@ async fn the_sweep_aborts_only_the_uploads_of_the_backup() -> Result<()> {
     assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
     let left: Vec<String> = mock.state().uploads.keys().cloned().collect();
     assert_eq!(left, ["u2", "u3"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_sweep_aborts_stopped_catalog_uploads() -> Result<()> {
+    let (mock, store) = store().await?;
+    let digest = BlobDigest::of(b"sealed");
+    let piece = ObjectKey::CatalogPiece(digest);
+    let manifest = ObjectKey::CatalogManifest(digest);
+    let pack = pack_key(b"pack");
+    let other = Namespace::of(&x25519_dalek::PublicKey::from([8_u8; 32]));
+    let other_root = super::names::Root::new(Some("backups"), &other);
+    store.start(&piece, &store.name(&piece)).await?;
+    store.start(&manifest, &store.name(&manifest)).await?;
+    let other_name = other_root.name(&pack);
+    let other_upload = store.start(&pack, &other_name).await?;
+    assert_eq!(mock.state().uploads.len(), 3);
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
+    let state = mock.state();
+    assert_eq!(state.uploads.len(), 1);
+    assert_eq!(
+        state
+            .uploads
+            .get(&other_upload)
+            .map(|upload| upload.key.as_str()),
+        Some(other_name.as_str())
+    );
     Ok(())
 }
 

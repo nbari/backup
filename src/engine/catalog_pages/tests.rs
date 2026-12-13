@@ -303,14 +303,57 @@ fn raw_map(page_count: u32, pieces: &[Piece], runs: &[Run]) -> Result<Vec<u8>> {
 fn check_raw(raw: &[u8]) -> Result<Manifest> {
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path());
+    open_raw(raw, &scratch, &scratch)
+}
+
+fn open_raw(raw: &[u8], seal_scratch: &Scratch, open_scratch: &Scratch) -> Result<Manifest> {
     let recipient = StaticSecret::from([7; 32]);
     let public = PublicKey::from(&recipient);
     let namespace = Namespace::of(&public);
     let at = location(&namespace)?;
-    let sealed = seal(Envelope::Manifest(at), &public, &scratch, |out| {
+    let sealed = seal(Envelope::Manifest(at), &public, seal_scratch, |out| {
         Ok(out.write_all(raw)?)
     })?;
-    Manifest::open(&sealed, sealed.digest(), &recipient, at, &scratch)
+    Manifest::open(&sealed, sealed.digest(), &recipient, at, open_scratch)
+}
+
+#[test]
+fn zero_padding_is_refused_before_it_can_spill() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let seal_scratch = Scratch::new(dir.path());
+    let open_scratch = Scratch::new(dir.path().join("missing")).keeping_in_memory(128);
+    let mut raw = raw_map(1, &[piece_entry(1, 1)], &[run(0, 0, 1)])?;
+    assert!(open_raw(&raw, &seal_scratch, &open_scratch).is_ok());
+    raw.resize(256 * 1024, 0);
+    // A write beyond 128 bytes would try to spill into the missing directory.
+    let err = error(open_raw(&raw, &seal_scratch, &open_scratch))?;
+    assert!(err.contains("plaintext bound"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn a_spilled_two_piece_map_replays_its_runs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path()).keeping_in_memory(64);
+    let pieces = [piece_entry(1, 2), piece_entry(2, 4)];
+    let mut raw = raw_map(4, &pieces, &[])?;
+    raw.truncate(raw.len() - 4);
+    raw.extend(hex::decode(concat!(
+        "00000002",         // Two runs.
+        "0000000100020002", // Piece 1, slot 2, count 2.
+        "0000000000000002", // Piece 0, slot 0, count 2.
+    ))?);
+    let manifest = open_raw(&raw, &scratch, &scratch)?;
+    assert!(manifest.is_spilled());
+    assert_eq!(manifest.image().pages, 4);
+    assert_eq!(manifest.pieces(), pieces);
+    for _ in 0..2 {
+        assert_eq!(
+            manifest.runs().collect::<Result<Vec<_>>>()?,
+            [run(1, 2, 2), run(0, 0, 2)]
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -436,27 +479,47 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
         image_commitment: Head::commit_image(&key, generation, &image),
     };
     let bytes = head.encode(&key)?;
-    let decoded = Head::decode(&key, &bytes, generation)?;
+    let destination = head.destination;
+    let decoded = Head::decode(&key, &bytes, generation, destination)?;
     assert_eq!(decoded, head);
     decoded.verify_image(&key, &image)?;
     assert!(decoded.verify_image(&key, &[4; 32]).is_err());
     assert!(decoded.verify_image(&other, &image).is_err());
-    assert!(Head::decode(&other, &bytes, generation).is_err());
-    assert!(Head::decode(&key, &bytes, Generation::new(8)?).is_err());
+    assert!(Head::decode(&other, &bytes, generation, destination).is_err());
+    assert!(Head::decode(&key, &bytes, Generation::new(8)?, destination).is_err());
+    let sibling = Head {
+        destination: [18; 16],
+        ..head
+    };
+    let sibling_bytes = sibling.encode(&key)?;
+    assert_eq!(
+        Head::decode(&key, &sibling_bytes, generation, sibling.destination)?,
+        sibling
+    );
+    let err = error(Head::decode(&key, &sibling_bytes, generation, destination))?;
+    assert!(err.contains("different destination"), "{err}");
     for offset in [0, 8, 9, 17, 25, 41, 49, 81, 113] {
         let mut changed = bytes.clone();
         *changed
             .get_mut(offset)
             .ok_or_else(|| anyhow!("missing head byte"))? ^= 1;
         assert!(
-            Head::decode(&key, &changed, generation).is_err(),
+            Head::decode(&key, &changed, generation, destination).is_err(),
             "{offset}"
         );
     }
     let mut extended = bytes;
     extended.push(0);
-    assert!(Head::decode(&key, &extended, generation).is_err());
-    assert!(Head::decode(&key, extended.get(..144).unwrap_or_default(), generation).is_err());
+    assert!(Head::decode(&key, &extended, generation, destination).is_err());
+    assert!(
+        Head::decode(
+            &key,
+            extended.get(..144).unwrap_or_default(),
+            generation,
+            destination
+        )
+        .is_err()
+    );
     assert!(Head { version: 0, ..head }.encode(&key).is_err());
     assert!(
         Head {
@@ -472,9 +535,6 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
     Ok(())
 }
 
-// Recipient secret 07 repeated, ephemeral secret 13 (hex) repeated. The
-// piece uses content key 03 repeated, nonce 05 repeated and id 0d repeated.
-// The manifest uses content key 04 repeated and nonce 06 repeated.
 const PIECE_BYTES: &str = concat!(
     "6261636b75705000010d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d197fc2c567dc03ee2aadf0ed86681dac24daa76e83ca55",
     "5875dd3be7376e530602050505050505050505050505341e501685d793ce2ee8e7d3633f959d539b84de2b8399ed7ffc",
@@ -525,7 +585,7 @@ fn known_piece_manifest_and_head_open_together() -> Result<()> {
         BlobDigest::of(&head_bytes),
         known_digest(HEAD_DIGEST, HEAD_LENGTH)?
     );
-    let head = Head::decode(&key, &head_bytes, at.generation)?;
+    let head = Head::decode(&key, &head_bytes, at.generation, at.destination)?;
     assert_eq!(head.version, 3);
     assert_eq!(head.destination, at.destination);
     assert_eq!(

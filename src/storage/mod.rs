@@ -345,6 +345,7 @@ pub trait BlobStore: Send + Sync {
     /// be read, [`OtherLength`] if the object is not `len` bytes long (when
     /// it is opened, or by the time it was read), and [`SinkFailed`] if the
     /// sink did not take what was read: that says nothing about the object.
+    /// S3 returns `OtherDigest` for a confirmed digest mismatch.
     fn get_whole_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
@@ -366,6 +367,22 @@ pub trait BlobStore: Send + Sync {
     ) -> impl Future<Output = Result<(W, Option<String>)>> + Send {
         let read = self.get_whole_into(key, len, sink);
         async move { Ok((read.await?, None)) }
+    }
+
+    /// Read a pack of the expected length for restore. A complete response
+    /// can supply independently authenticated encodings if its pack digest
+    /// differs. A resumed S3 read must match the pack digest.
+    ///
+    /// # Errors
+    /// Returns an error if the pack cannot be read at the expected length
+    /// or the sink fails.
+    fn get_whole_for_encodings<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> impl Future<Output = Result<W>> + Send {
+        self.get_whole_into(key, len, sink)
     }
 
     /// Read the entire object into the sink with its tag, regardless of its length.
@@ -557,7 +574,7 @@ impl std::error::Error for SinkFailed {
 
 /// The error of [`BlobStore::get_whole_into`] for an object that is there and is
 /// not as long as was asked: it was read, or looked at, and is not the object
-/// that was asked for. Any other error says that the object could not be read.
+/// that was asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OtherLength {
     /// The length that was asked for.
@@ -571,6 +588,19 @@ impl fmt::Display for OtherLength {
 }
 
 impl std::error::Error for OtherLength {}
+
+/// A complete S3 read differed from the key's digest, and a listing confirmed
+/// that the read was of the object at that name.
+#[derive(Debug)]
+pub(crate) struct OtherDigest;
+
+impl fmt::Display for OtherDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the object's digest differs from its key")
+    }
+}
+
+impl std::error::Error for OtherDigest {}
 
 /// The error of a read of an object that the store found not there, and
 /// confirmed so: it is gone, with no need of another look.
@@ -835,7 +865,7 @@ async fn fetch<S: BlobStore, W: Write + Send + 'static>(
 ) -> Result<BlobCopy<(W, Option<String>)>> {
     match store.get_whole_tagged_into(key, len, sink).await {
         Ok(read) => Ok(BlobCopy::Blob(read)),
-        Err(err) if err.is::<OtherLength>() => Ok(BlobCopy::Damaged),
+        Err(err) if err.is::<OtherLength>() || err.is::<OtherDigest>() => Ok(BlobCopy::Damaged),
         Err(err) if err.is::<SinkFailed>() => Err(err),
         Err(err) => Ok(match failed_read(store, key, err).await {
             Some(err) => BlobCopy::Unread(err),
@@ -1166,6 +1196,18 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.get_whole_tagged_into(key, len, sink).await,
             Self::S3(store) => Box::pin(store.get_whole_tagged_into(key, len, sink)).await,
+        }
+    }
+
+    async fn get_whole_for_encodings<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> Result<W> {
+        match self {
+            Self::Local(store) => store.get_whole_for_encodings(key, len, sink).await,
+            Self::S3(store) => Box::pin(store.get_whole_for_encodings(key, len, sink)).await,
         }
     }
 

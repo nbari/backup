@@ -10,14 +10,14 @@ use super::{
     PIECE_PAGES, Piece, array, check_digest, open_body, read_format, reader, seal,
 };
 use crate::{
-    storage::spool::{Scratch, Spooled},
+    storage::spool::{Scratch, Spool, Spooled},
     utils::hash::BlobDigest,
 };
 use anyhow::{Context, Result, ensure};
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const HEADER_LEN: u64 = 4 + 4 + 32 + 4;
+const HEADER_LEN: usize = 4 + 4 + 32 + 4;
 const PIECE_LEN: u64 = 32 + 8 + 2;
 const RUN_LEN: usize = 4 + 2 + 2;
 
@@ -28,6 +28,19 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    fn read_header(input: &mut impl Read) -> Result<(Self, u32)> {
+        let page_size = u32::from_be_bytes(array(input)?);
+        ensure!(page_size == PAGE_SIZE, "invalid catalog page size");
+        let image = Self {
+            pages: u32::from_be_bytes(array(input)?),
+            digest: array(input)?,
+        };
+        image.check()?;
+        let piece_count = u32::from_be_bytes(array(input)?);
+        image.check_pieces(piece_count)?;
+        Ok((image, piece_count))
+    }
+
     fn check(self) -> Result<()> {
         ensure!(
             self.pages > 0 && u64::from(self.pages) * u64::from(PAGE_SIZE) <= IMAGE_MAX,
@@ -111,24 +124,15 @@ impl Manifest {
             Envelope::Manifest(at),
             &mut input,
             recipient,
-            MANIFEST_MAX,
-            scratch,
+            ManifestOutput::new(scratch),
         )?;
-        Self::decode(plain)
+        Self::decode(plain.spool.finish())
     }
 
     fn decode(plain: Spooled) -> Result<Self> {
         let mut input = reader(&plain, 0);
-        let page_size = u32::from_be_bytes(array(&mut input)?);
-        ensure!(page_size == PAGE_SIZE, "invalid catalog page size");
-        let image = Image {
-            pages: u32::from_be_bytes(array(&mut input)?),
-            digest: array(&mut input)?,
-        };
-        image.check()?;
-        let piece_count = u32::from_be_bytes(array(&mut input)?);
-        image.check_pieces(piece_count)?;
-        let run_offset = HEADER_LEN + u64::from(piece_count) * PIECE_LEN + 4;
+        let (image, piece_count) = Image::read_header(&mut input)?;
+        let run_offset = HEADER_LEN as u64 + u64::from(piece_count) * PIECE_LEN + 4;
         ensure!(run_offset <= plain.digest().len, "short piece dictionary");
 
         let mut pieces = Vec::new();
@@ -175,6 +179,108 @@ impl Manifest {
     pub(crate) fn runs(&self) -> impl ExactSizeIterator<Item = Result<Run>> + '_ {
         let mut input = reader(&self.plain, self.run_offset);
         (0..self.run_count).map(move |_| Run::read(&mut input))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_spilled(&self) -> bool {
+        self.plain.in_memory().is_none()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Section {
+    Header,
+    Dictionary { image: Image, left: u64 },
+    RunCount(Image),
+    Runs(u64),
+}
+
+/// Bound the spool as the counts arrive. Only the header and run count need
+/// buffering across writes. The rest goes straight to private scratch.
+struct ManifestOutput {
+    spool: Spool,
+    section: Section,
+    field: Vec<u8>,
+}
+
+impl ManifestOutput {
+    fn new(scratch: &Scratch) -> Self {
+        Self {
+            spool: scratch.spool(),
+            section: Section::Header,
+            field: Vec::with_capacity(HEADER_LEN),
+        }
+    }
+
+    fn field(&mut self, bytes: &mut &[u8], size: usize) -> bool {
+        let (part, rest) = bytes.split_at(bytes.len().min(size - self.field.len()));
+        *bytes = rest;
+        self.field.extend_from_slice(part);
+        self.field.len() == size
+    }
+}
+
+impl Write for ManifestOutput {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len();
+        while !bytes.is_empty() {
+            self.section = match self.section {
+                Section::Header => {
+                    if !self.field(&mut bytes, HEADER_LEN) {
+                        break;
+                    }
+                    let (image, count) =
+                        Image::read_header(&mut self.field.as_slice()).map_err(io::Error::other)?;
+                    self.spool.write_all(&self.field)?;
+                    self.field.clear();
+                    Section::Dictionary {
+                        image,
+                        left: u64::from(count) * PIECE_LEN,
+                    }
+                }
+                Section::Dictionary { image, left } => {
+                    let n = left.min(bytes.len() as u64);
+                    let (part, rest) =
+                        bytes.split_at(usize::try_from(n).map_err(io::Error::other)?);
+                    self.spool.write_all(part)?;
+                    bytes = rest;
+                    if n == left {
+                        Section::RunCount(image)
+                    } else {
+                        Section::Dictionary {
+                            image,
+                            left: left - n,
+                        }
+                    }
+                }
+                Section::RunCount(image) => {
+                    if !self.field(&mut bytes, 4) {
+                        break;
+                    }
+                    let count = u32::from_be_bytes(array(&mut self.field.as_slice())?);
+                    image.check_runs(count).map_err(io::Error::other)?;
+                    self.spool.write_all(&self.field)?;
+                    self.field.clear();
+                    Section::Runs(u64::from(count) * RUN_LEN as u64)
+                }
+                Section::Runs(left) => {
+                    let n = bytes.len() as u64;
+                    if n > left {
+                        return Err(io::Error::other(
+                            "trailing manifest bytes exceed its plaintext bound",
+                        ));
+                    }
+                    self.spool.write_all(bytes)?;
+                    bytes = &[];
+                    Section::Runs(left - n)
+                }
+            };
+        }
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.spool.flush()
     }
 }
 

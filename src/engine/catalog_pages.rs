@@ -152,9 +152,12 @@ pub(crate) fn open_piece(
         Envelope::Piece(namespace, id),
         &mut reader,
         recipient,
-        len,
-        scratch,
+        Limited {
+            spool: scratch.spool(),
+            left: len,
+        },
     )?;
+    let plain = plain.spool.finish();
     ensure!(
         plain.digest().len == len,
         "incorrect piece plaintext length"
@@ -184,13 +187,12 @@ fn seal(
     Ok(out.finish())
 }
 
-fn open_body(
+fn open_body<W: Write>(
     envelope: Envelope<'_>,
     reader: &mut impl Read,
     recipient: &StaticSecret,
-    max: u64,
-    scratch: &Scratch,
-) -> Result<Spooled> {
+    out: W,
+) -> Result<W> {
     let ephemeral = array(reader)?;
     let wrapped = array::<WRAPPED_LEN>(reader)?;
     let header = array(reader)?;
@@ -206,14 +208,10 @@ fn open_body(
     let key: Zeroizing<[u8; 32]> = Zeroizing::new(key.as_slice().try_into()?);
 
     // Plaintext stays in private scratch until the last frame opens.
-    let out = Limited {
-        spool: scratch.spool(),
-        left: max,
-    };
     let mut opener = Opener::new(out, &content_id, &key);
     opener.write_all(&header)?;
     io::copy(reader, &mut opener)?;
-    Ok(opener.finish()?.spool.finish())
+    opener.finish()
 }
 
 fn check_digest(sealed: &Spooled, expected: BlobDigest) -> Result<()> {

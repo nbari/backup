@@ -59,7 +59,12 @@ impl Head {
         Ok(bytes)
     }
 
-    pub(crate) fn decode(key: &CatalogKey, bytes: &[u8], named: Generation) -> Result<Self> {
+    pub(crate) fn decode(
+        key: &CatalogKey,
+        bytes: &[u8],
+        named: Generation,
+        destination: [u8; 16],
+    ) -> Result<Self> {
         ensure!(bytes.len() == HEAD_LEN, "invalid paged head length");
         let (mut body, mut tag) = bytes.split_at(BODY_LEN);
         tag_fields(key, HEAD_DOMAIN, &[body]).verify(&Tag::from_bytes(array(&mut tag)?))?;
@@ -81,6 +86,10 @@ impl Head {
             },
             image_commitment: array(&mut body)?,
         };
+        ensure!(
+            head.destination == destination,
+            "paged head is for a different destination"
+        );
         head.check()?;
         Ok(head)
     }

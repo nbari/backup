@@ -51,14 +51,15 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
 
-    created(CreateBackupRequest {
+    let phrase = created(CreateBackupRequest {
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
         files: Vec::new(),
         // One trailing slash is not part of the target.
         destinations: vec![format!("{target}/")],
-    })?;
+    })?
+    .recovery_phrase;
     let db = cfg.join("t.db");
     assert_eq!(user_version(&db)?, CATALOG_FORMAT);
     let catalog = SqliteCatalog::open_to_read(&db)?;
@@ -75,21 +76,25 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     );
 
     let keys = wkey::cached_keys(&cfg, "t")?;
-    let result = run(RunBackupRequest {
-        name: "t".to_string(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key.clone(),
-        catalog_key: keys.catalog_key.clone(),
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
+    let request = || -> Result<RunBackupRequest> {
+        Ok(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: crate::utils::stat::Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+        })
+    };
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+        .await;
+    let result = run(request()?).await?;
     let [report] = result.destinations.as_slice() else {
         return Err(anyhow!("{:?}", result.destinations));
     };
@@ -106,6 +111,27 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     let checked = verify(&cfg, "t", None, None).await?;
     assert!(checked.troubles.is_empty(), "{:?}", checked.troubles);
     assert_eq!((checked.missing, checked.damaged), (0, 0));
+
+    let unchanged = run(request()?).await?;
+    assert_eq!(unchanged.version, result.version + 1);
+    assert_eq!((unchanged.read_files, unchanged.stored_packs), (0, 0));
+    std::fs::write(src.join("a.txt"), b"changed")?;
+    let changed = run(request()?).await?;
+    assert_eq!(changed.version, unchanged.version + 1);
+    assert_eq!((changed.read_files, changed.stored_packs), (1, 1));
+    std::fs::remove_dir_all(&src)?;
+    for (version, expected) in [
+        (result.version, b"hello world".as_slice()),
+        (unchanged.version, b"hello world"),
+        (changed.version, b"changed"),
+    ] {
+        let out = tmp.path().join(format!("version-{version}"));
+        restore_version(&cfg, &phrase, &out, Some(version)).await?;
+        assert_eq!(
+            std::fs::read(out.join(src.strip_prefix("/")?).join("a.txt"))?,
+            expected
+        );
+    }
     Ok(())
 }
 
@@ -282,7 +308,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     assert_eq!(recovered.unread, vec![nowhere.clone()]);
 
     let out = tmp.path().join("out");
-    restore_all(&other, &phrase, &out).await?;
+    restore_version(&other, &phrase, &out, None).await?;
     assert_eq!(
         std::fs::read(out.join(src.strip_prefix("/")?).join("a.txt"))?,
         b"kept in a bucket"
@@ -477,12 +503,16 @@ async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<
     Ok(())
 }
 
-/// Restore every file of the latest version of `t` in `cfg` into `out`,
-/// with `phrase`.
-async fn restore_all(cfg: &std::path::Path, phrase: &str, out: &std::path::Path) -> Result<()> {
+/// Restore every file of the selected version of `t` in `cfg` into `out`.
+async fn restore_version(
+    cfg: &std::path::Path,
+    phrase: &str,
+    out: &std::path::Path,
+    version: Option<i64>,
+) -> Result<()> {
     use crate::engine::restore::{RestoreOptions, restore, select};
     use bip39::{Language, Mnemonic};
-    let selection = select(cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
+    let selection = select(cfg, "t", None, version)?.ok_or_else(|| anyhow!("no version"))?;
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)?;
     std::fs::create_dir_all(out)?;
     let report = restore(

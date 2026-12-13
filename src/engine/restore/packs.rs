@@ -175,7 +175,7 @@ impl Request {
         };
         let spool = if self.whole {
             store
-                .get_whole_into(&self.key, self.range.end, pending)
+                .get_whole_for_encodings(&self.key, self.range.end, pending)
                 .await
                 .map_err(|err| {
                     if err.is::<OtherLength>() {

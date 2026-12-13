@@ -6,15 +6,15 @@
 //! the sink its bytes from a blocking worker through a short queue, so
 //! memory does not grow with the object, and a read of a blob that is cut
 //! after bytes reached the sink goes on from where the sink is (a ranged GET);
-//! what it gave is then checked against the blob's digest, and a read that
-//! does not end as the blob is an error of the read, never damage.
+//! whole reads with a known length check the key's digest. A mismatch after
+//! a resume gives no evidence of damage.
 
 use super::{
     S3Store,
     error::{Kind, Op, S3Error},
 };
 use crate::{
-    storage::{Absent, ObjectKey, ObjectMeta, OtherLength, SinkFailed, Undecided},
+    storage::{Absent, ObjectKey, ObjectMeta, OtherDigest, OtherLength, SinkFailed, Undecided},
     utils::hash::{BlobDigest, BlobDigester},
 };
 use anyhow::{Result, anyhow, bail};
@@ -30,6 +30,13 @@ use tokio::sync::{mpsc, oneshot};
 const BATCH: usize = 1 << 20;
 /// How many batches wait for the sink at most.
 const QUEUED: usize = 2;
+
+struct WholeRead<W> {
+    sink: W,
+    digest: Option<BlobDigest>,
+    tag: Option<String>,
+    mismatch: bool,
+}
 
 impl S3Store {
     /// What is known of the object under `key`, or `None` when a listing
@@ -230,8 +237,7 @@ impl S3Store {
     /// Read the whole object under `key`, `len` bytes long, into `sink`:
     /// see [`crate::storage::BlobStore::get_whole_into`]. Besides its
     /// errors, an object that a 404 and a listing say is not there is
-    /// [`Absent`], and a read that failed otherwise is [`Undecided`]: no
-    /// look at the object would tell more.
+    /// [`Absent`], and an uncertain read is [`Undecided`].
     pub(super) async fn read_whole_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
@@ -249,8 +255,20 @@ impl S3Store {
         len: u64,
         sink: W,
     ) -> Result<(W, Option<String>)> {
-        let (sink, _, tag) = self.read_into(key, Some(len), sink, false).await?;
-        Ok((sink, tag))
+        let read = self.read_checked(key, len, sink, false).await?;
+        Ok((read.sink, read.tag))
+    }
+
+    /// Read a pack for restore, which checks each encoding against its own
+    /// digest. A complete response can supply intact encodings even when its
+    /// pack digest differs. A resumed response must match the pack digest.
+    pub(super) async fn read_for_encodings<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+    ) -> Result<W> {
+        Ok(self.read_into(key, Some(len), sink, false).await?.sink)
     }
 
     pub(super) async fn read_complete_into<W: Write + Send + 'static>(
@@ -258,8 +276,8 @@ impl S3Store {
         key: &ObjectKey,
         sink: W,
     ) -> Result<(W, Option<String>)> {
-        let (sink, _, tag) = self.read_into(key, None, sink, false).await?;
-        Ok((sink, tag))
+        let read = self.read_into(key, None, sink, false).await?;
+        Ok((read.sink, read.tag))
     }
 
     /// Whether the listing has the object `key` at `len` bytes with the
@@ -288,22 +306,48 @@ impl S3Store {
         key: &ObjectKey,
         len: u64,
     ) -> Result<(BlobDigest, Option<String>)> {
-        let (_, digest, tag) = self.read_into(key, Some(len), io::sink(), true).await?;
+        let read = self.read_checked(key, len, io::sink(), true).await?;
         Ok((
-            digest.ok_or_else(|| anyhow!("a read of {key} without its digest"))?,
-            tag,
+            read.digest
+                .ok_or_else(|| anyhow!("a read of {key} without its digest"))?,
+            read.tag,
         ))
     }
 
+    async fn read_checked<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        sink: W,
+        digesting: bool,
+    ) -> Result<WholeRead<W>> {
+        let read = self.read_into(key, Some(len), sink, digesting).await?;
+        if read.mismatch {
+            if self
+                .listed_as(key, len, read.tag.as_deref())
+                .await
+                .map_err(undecided)?
+            {
+                return Err(OtherDigest.into());
+            }
+            return Err(undecided(self.error(
+                Op::Get,
+                key,
+                Kind::Protocol("other bytes that a listing does not bear out"),
+            )));
+        }
+        Ok(read)
+    }
+
     /// Read into `sink`, and take the digest of what was read when
-    /// `digesting` or when the key names a digest and the read may resume.
+    /// `digesting` or when the key names a digest and the length is known.
     async fn read_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
         len: Option<u64>,
         sink: W,
         digesting: bool,
-    ) -> Result<(W, Option<BlobDigest>, Option<String>)> {
+    ) -> Result<WholeRead<W>> {
         let encoding = len.and_then(|_| key.encoding_digest());
         let (queue, batches) = mpsc::channel(QUEUED);
         // The worker keeps what the store keeps alive (a share of the lock)
@@ -328,21 +372,20 @@ impl S3Store {
             (Err(err), Ok(_)) => return Err(err),
             (Ok(resumed), Ok((sink, digest))) => (sink, digest, resumed),
         };
-        if resumed
-            && let (Some(given), Some(wanted)) = (digest, encoding)
-            && given != wanted
-        {
+        let mismatch = encoding.is_some_and(|wanted| digest != Some(wanted));
+        if mismatch && resumed {
             return Err(undecided(self.error(
                 Op::Get,
                 key,
-                Kind::Protocol(if matches!(key, ObjectKey::Pack(..)) {
-                    "a read that was resumed and did not give the pack"
-                } else {
-                    "a read that was resumed and did not give the blob"
-                }),
+                Kind::Protocol("a resumed read gave other bytes"),
             )));
         }
-        Ok((sink, digest, tag))
+        Ok(WholeRead {
+            sink,
+            digest,
+            tag,
+            mismatch,
+        })
     }
 
     /// Hand the object to the worker through `queue`, going on from where

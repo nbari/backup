@@ -10,7 +10,7 @@ use super::{
     error::{Kind, Op},
 };
 use crate::storage::{
-    Absent, AlreadyThere, ObjectKey, OtherLength, check_encoding, spool::Spooled,
+    Absent, AlreadyThere, ObjectKey, OtherDigest, OtherLength, check_encoding, spool::Spooled,
 };
 use anyhow::{Result, bail};
 use s3m_core::s3::{RequestOptions, actions::PutObjectReader};
@@ -127,7 +127,7 @@ impl S3Store {
                 ))),
                 Err(err) => Err(super::read::undecided(err)),
             },
-            Err(err) if err.downcast_ref::<OtherLength>().is_some() => Ok(Compared::Other),
+            Err(err) if err.is::<OtherLength>() || err.is::<OtherDigest>() => Ok(Compared::Other),
             Err(err) if err.downcast_ref::<Absent>().is_some() => Ok(Compared::Gone),
             Err(err) => Err(err),
         }
