@@ -266,20 +266,20 @@ impl S3Store {
     /// Whether the listing has the object `key` at `len` bytes with the
     /// `ETag` `tag` of the answer a read had: another word than the read's
     /// for what is at the name, which a page that stands in for the object
-    /// does not give. An `ETag` is compared without its quotes.
+    /// does not give. Only strong tags can establish byte identity.
     pub(super) async fn listed_as(
         &self,
         key: &ObjectKey,
         len: u64,
         tag: Option<&str>,
     ) -> Result<bool, S3Error> {
-        let Some(tag) = tag.and_then(opaque) else {
+        let Some(tag) = tag.and_then(strong_tag) else {
             return Ok(false);
         };
         Ok(self
             .listed_entry(key, &self.name(key))
             .await?
-            .is_some_and(|entry| entry.size == len && opaque(&entry.etag) == Some(tag)))
+            .is_some_and(|entry| entry.size == len && strong_tag(&entry.etag) == Some(tag)))
     }
 
     /// The digest of the whole object under `key`, `len` bytes long, read
@@ -451,7 +451,13 @@ impl S3Store {
             )));
         }
         if from == 0 {
-            *tag = answer_tag(&response).map(str::to_string);
+            let given_tag = answer_tag(&response);
+            if len.is_none() && given_tag.and_then(strong_tag).is_none() {
+                return Err(final_error(Kind::Protocol(
+                    "an evidence read without a strong ETag",
+                )));
+            }
+            *tag = given_tag.map(str::to_string);
         }
         // Another length counts only when the body bears it out (see
         // `bears_out`: a shorter one read to its end, a longer one until a
@@ -583,15 +589,13 @@ fn one_value(response: &Response, name: header::HeaderName) -> Option<&str> {
         .then_some(first)
 }
 
-/// The opaque part of a valid entity tag (`"x"`, `W/"x"`, or bare as some
-/// providers give it): one weak prefix and one pair of quotes taken off,
-/// `None` for a tag that is not one (see `is_etag`).
-fn opaque(tag: &str) -> Option<&str> {
-    if !super::is_etag(tag) {
+/// Amazon S3 gives quoted `ETags`. `RustFS` can give bare `ETags`.
+/// Compare those forms alike and reject weak tags, which need not identify bytes.
+fn strong_tag(tag: &str) -> Option<&str> {
+    let tag = tag.trim();
+    if tag.starts_with("W/") || !super::is_etag(tag) {
         return None;
     }
-    let tag = tag.trim();
-    let tag = tag.strip_prefix("W/").unwrap_or(tag);
     Some(
         tag.strip_prefix('"')
             .and_then(|rest| rest.strip_suffix('"'))

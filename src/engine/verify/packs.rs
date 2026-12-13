@@ -267,12 +267,12 @@ async fn repair_damaged(
     outcome: &mut Outcome,
     writable: &mut bool,
 ) -> Result<BlobCopy<bool>> {
-    let evidence = read_pack_evidence(&dest.store, pack.hash, pack.len, repair.scratch).await;
+    let evidence = read_pack_evidence(&dest.store, pack.hash, pack.len, repair.scratch).await?;
     let bytes = match evidence {
-        Ok(PackEvidence::Damaged(bytes)) => bytes,
-        Ok(PackEvidence::Intact(_)) => return Ok(BlobCopy::Blob(true)),
-        Ok(PackEvidence::Gone) => return Ok(BlobCopy::Gone),
-        Ok(PackEvidence::Unread(err)) | Err(err) => return Ok(BlobCopy::Unread(err)),
+        PackEvidence::Damaged(bytes) => bytes,
+        PackEvidence::Intact(_) => return Ok(BlobCopy::Blob(true)),
+        PackEvidence::Gone => return Ok(BlobCopy::Gone),
+        PackEvidence::Unread(err) => return Ok(BlobCopy::Unread(err)),
     };
     let salvaged = if *writable {
         salvage(repair, work, dest, pack, outcome, bytes).await

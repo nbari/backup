@@ -626,8 +626,34 @@ pub(crate) enum PackEvidence {
     Unread(anyhow::Error),
 }
 
-/// Take one complete read for repair. The received bytes give the full extent
-/// of the evidence, even when the pack is shorter or longer than expected.
+/// Keep the prefix that can contain mapped extents, but count all bytes.
+struct EvidenceSink {
+    spool: spool::Spool,
+    limit: u64,
+    received: u64,
+}
+
+impl Write for EvidenceSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let keep = usize::try_from(count.min(self.limit.saturating_sub(self.received)))
+            .map_err(io::Error::other)?;
+        self.spool
+            .write_all(bytes.get(..keep).unwrap_or_default())?;
+        self.received = self
+            .received
+            .checked_add(count)
+            .ok_or_else(|| io::Error::other("object length overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.spool.flush()
+    }
+}
+
+/// Take one complete read for repair. Only bytes within the recorded length
+/// can supply mapped extents. The full length still identifies the read.
 pub(crate) async fn read_pack_evidence<S: BlobStore>(
     store: &S,
     hash: PackHash,
@@ -635,7 +661,12 @@ pub(crate) async fn read_pack_evidence<S: BlobStore>(
     scratch: &Scratch,
 ) -> Result<PackEvidence> {
     let key = ObjectKey::Pack(hash, len);
-    let (spool, tag) = match store.get_complete_into(&key, scratch.spool()).await {
+    let sink = EvidenceSink {
+        spool: scratch.spool(),
+        limit: len,
+        received: 0,
+    };
+    let (sink, tag) = match store.get_complete_into(&key, sink).await {
         Ok(read) => read,
         Err(err) if err.is::<SinkFailed>() => return Err(err),
         Err(err) => {
@@ -645,18 +676,21 @@ pub(crate) async fn read_pack_evidence<S: BlobStore>(
             });
         }
     };
-    let blob = spool.finish();
-    let digest = blob.digest();
-    if digest.len == len && &digest.hash == hash.as_bytes() {
+    let received = sink.received;
+    let blob = sink.spool.finish();
+    if received == len && &blob.digest().hash == hash.as_bytes() {
         return Ok(PackEvidence::Intact(blob));
     }
     // Identify the S3 object by the tag of this GET and its received length.
-    Ok(match store.confirms_other(&key, digest.len, tag).await {
+    Ok(match store.confirms_other(&key, received, tag).await {
         Ok(true) => PackEvidence::Damaged(blob),
-        Ok(false) => PackEvidence::Unread(anyhow!(
-            "{key}: the store does not confirm the read was of the object at its name"
-        )),
-        Err(err) => PackEvidence::Unread(err),
+        Ok(false) => PackEvidence::Unread(
+            Undecided(anyhow!(
+                "{key}: the store does not confirm the read was of the object at its name"
+            ))
+            .into(),
+        ),
+        Err(err) => PackEvidence::Unread(Undecided(err).into()),
     })
 }
 

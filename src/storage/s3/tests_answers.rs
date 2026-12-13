@@ -12,8 +12,9 @@ use super::{
     tests::{bytes, kind, pack_key, quick, store, store_with},
 };
 use crate::storage::{
-    AlreadyThere, BlobCopy, BlobStore, ObjectKey, OtherLength, Undecided, check_object,
-    spool::Spooled,
+    AlreadyThere, BlobCopy, BlobStore, ObjectKey, OtherLength, PackEvidence, Undecided,
+    check_object, read_pack_evidence,
+    spool::{Scratch, Spooled},
 };
 use anyhow::Result;
 use std::{
@@ -824,6 +825,84 @@ fn with_etags(body: &str, tag: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[tokio::test]
+async fn evidence_of_damage_needs_matching_strong_get_and_list_tags() -> Result<()> {
+    let (mock, store) = store().await?;
+    let key = pack_key(b"original");
+    let ObjectKey::Pack(hash, len) = key else {
+        anyhow::bail!("expected a pack");
+    };
+    mock.state()
+        .objects
+        .insert(store.name(&key), b"original".to_vec());
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path());
+    for (get, listed, confirmed) in [
+        (Some("W/\"x\""), "\"x\"", false),
+        (Some("\"x\""), "W/\"x\"", false),
+        (Some("W/\"x\""), "W/\"x\"", false),
+        (None, "\"x\"", false),
+        (Some("\"x\""), "", false),
+        (Some("\"x\""), "\"y\"", false),
+        (Some("\"x\""), "\"x\"", true),
+        (Some("x"), "\"x\"", true),
+    ] {
+        mock.hook(move |req, state| {
+            if is_get(req) {
+                let mut reply = state.answer(req);
+                reply
+                    .headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+                reply.body = b"modified".to_vec();
+                if let Some(tag) = get {
+                    reply = reply.header("ETag", tag);
+                }
+                return Some(reply.into());
+            }
+            req.query.contains_key("list-type").then(|| {
+                let mut reply = state.answer(req);
+                reply.body = with_etags(&String::from_utf8_lossy(&reply.body), listed).into_bytes();
+                reply.into()
+            })
+        });
+        let evidence = read_pack_evidence(&store, hash, len, &scratch).await?;
+        if confirmed {
+            assert!(
+                matches!(evidence, PackEvidence::Damaged(_)),
+                "{get:?}/{listed}"
+            );
+        } else {
+            assert!(
+                matches!(evidence, PackEvidence::Unread(err) if err.is::<Undecided>()),
+                "{get:?}/{listed}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_overlong_s3_object_spools_only_its_recorded_length() -> Result<()> {
+    let (mock, store) = store().await?;
+    let prefix = b"recorded pack";
+    let key = pack_key(prefix);
+    let ObjectKey::Pack(hash, len) = key else {
+        anyhow::bail!("expected a pack");
+    };
+    let mut longer = prefix.to_vec();
+    longer.resize(8 << 20, 7);
+    mock.state().objects.insert(store.name(&key), longer);
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path()).keeping_in_memory(0);
+
+    let PackEvidence::Damaged(spool) = read_pack_evidence(&store, hash, len, &scratch).await?
+    else {
+        anyhow::bail!("the listing should confirm the longer object");
+    };
+    assert_eq!(spool.digest(), crate::utils::hash::BlobDigest::of(prefix));
+    Ok(())
 }
 
 /// The small whole read (`get` of the marker) takes an answer only when it

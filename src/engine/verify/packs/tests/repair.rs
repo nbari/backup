@@ -1846,6 +1846,57 @@ async fn length_damage_and_a_wrong_digest_are_decided_in_one_repair() -> Result<
 }
 
 #[tokio::test]
+async fn weak_or_missing_s3_evidence_tags_keep_the_only_copy_and_its_map() -> Result<()> {
+    for weak in [true, false] {
+        let prefix = format!("evidence-tag-{:016x}", rand::random::<u64>());
+        let backup = Backup::with_destinations(0, Some(&format!("s3://mock/bucket/{prefix}")))?;
+        let (remote, _) = remote_destination(&backup)?;
+        let hash = seed_remote_pack(&backup, &[CONTENT]).await?;
+        let version = backup.run().await?.version;
+        fs::remove_file(backup.source.join("a"))?;
+        let name = hash.to_hex();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_by_hook = reads.clone();
+        mock::shared().0.add_hook(move |req, state| {
+            if req.method != "GET" || !req.key.starts_with(&prefix) || !req.key.ends_with(&name) {
+                return None;
+            }
+            let mut reply = state.answer(req);
+            match reads_by_hook.fetch_add(1, Ordering::Relaxed) {
+                // The first whole read reports damage. The evidence GET
+                // supplies the same bytes but cannot identify them.
+                0 | 1 => *reply.body.last_mut()? ^= 1,
+                _ => return None,
+            }
+            if reads_by_hook.load(Ordering::Relaxed) == 2 {
+                if weak {
+                    let (_, tag) = reply
+                        .headers
+                        .iter_mut()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))?;
+                    tag.insert_str(0, "W/");
+                } else {
+                    reply
+                        .headers
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+                }
+            }
+            Some(reply.into())
+        });
+
+        let report = backup.repair(Depth::Bytes).await?;
+        assert_eq!((report.damaged, report.repaired_by_copy), (0, 0));
+        assert!(!report.troubles.is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(backup.copies(remote)?, [hash]);
+        assert!(backup.catalog()?.pack_source(hash).is_ok());
+        assert_eq!(backup.seals(version)?, [(true, true)]);
+        backup.assert_restore(version, CONTENT).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn deep_repair_of_intact_packs_needs_no_scratch_writes() -> Result<()> {
     let backup = Backup::new()?;
     let first = backup.run().await?.version;
@@ -1889,6 +1940,109 @@ async fn deep_repair_of_intact_packs_needs_no_scratch_writes() -> Result<()> {
     ] {
         assert_eq!(backup.seals(version)?, [(true, true); 2]);
         backup.assert_restore(version, bytes).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_evidence_sink_failure_aborts_repair_and_keeps_the_copy() -> Result<()> {
+    let backup = Backup::with_destinations(1, None)?;
+    let version = backup.run().await?.version;
+    let (hash, _) = backup.pack().await?;
+    let dest = *backup.ids()?.first().context("missing disk")?;
+    let path = backup.pack_path(0, hash)?;
+    let original = fs::read(&path)?;
+    fs::write(&path, b"short")?;
+    fs::remove_file(backup.source.join("a"))?;
+
+    let scratch = Scratch::new(backup.root().join("missing")).keeping_in_memory(0);
+    let catalog = backup.catalog()?;
+    let lock = Arc::new(CatalogLock::try_acquire(backup.root(), "t")?);
+    let recorder = Recorder::new(catalog.clone(), lock.clone());
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let (stores, refused) = usable_stores(&catalog, &catalog.destinations()?, Some(&lock))?;
+    assert!(refused.is_empty());
+    let result = repair(
+        Repair {
+            catalog: &catalog,
+            recorder: &recorder,
+            public_key: catalog.public_key()?,
+            naming_key: &keys.naming_key,
+            scratch: &scratch,
+        },
+        Depth::Size,
+        &stores,
+        &[],
+        &mut VerifyReport::of(stores.len()),
+        &mut HashSet::new(),
+        &backup.root().join("skipped"),
+    )
+    .await;
+    assert!(result.is_err_and(|err| err.is::<crate::storage::SinkFailed>()));
+    assert_eq!(backup.copies(dest)?, [hash]);
+    assert!(catalog.pack_source(hash).is_ok());
+    assert_eq!(backup.seals(version)?, [(true, true)]);
+    fs::write(path, original)?;
+    backup.assert_restore(version, CONTENT).await
+}
+
+#[tokio::test]
+async fn intact_evidence_from_the_only_holder_supplies_outstanding_ranges() -> Result<()> {
+    let prefix = format!("intact-evidence-{:016x}", rand::random::<u64>());
+    let backup = Backup::with_destinations(1, Some(&format!("s3://mock/bucket/{prefix}")))?;
+    let (remote, _) = remote_destination(&backup)?;
+    // Only the first chunk is referenced. The disk needs less than half the pack.
+    let mut padding = [0; 256];
+    StdRng::seed_from_u64(9).fill_bytes(&mut padding);
+    let hash = seed_remote_pack(&backup, &[CONTENT, &padding]).await?;
+    let first = backup.run().await?.version;
+    let unchanged = backup.run().await?.version;
+    let disk = *backup.ids()?.first().context("missing disk")?;
+    let catalog = backup.catalog()?;
+    for copy in backup.copies(disk)? {
+        fs::remove_file(backup.pack_path(0, copy)?)?;
+    }
+    fs::remove_file(backup.source.join("a"))?;
+
+    let name = hash.to_hex();
+    let whole_reads = Arc::new(AtomicUsize::new(0));
+    let range_reads = Arc::new(AtomicUsize::new(0));
+    let whole = whole_reads.clone();
+    let ranges = range_reads.clone();
+    mock::shared().0.add_hook(move |req, state| {
+        if req.method != "GET" || !req.key.starts_with(&prefix) || !req.key.ends_with(&name) {
+            return None;
+        }
+        if req.headers.contains_key("range") {
+            ranges.fetch_add(1, Ordering::Relaxed);
+            return Some(Reply::error(416, "InvalidRange").into());
+        }
+        match whole.fetch_add(1, Ordering::Relaxed) {
+            // The whole fallback sees damaged bytes. Put the intact bytes
+            // back when the evidence GET starts, before answering it.
+            0 | 1 => *state.objects.get_mut(&req.key)?.last_mut()? ^= 1,
+            _ => return Some(Reply::error(403, "AccessDenied").into()),
+        }
+        None
+    });
+
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(
+        (
+            report.repaired_by_copy,
+            report.repaired_by_reseal,
+            report.missing
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(whole_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(range_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(backup.copies(remote)?, [hash]);
+    assert!(catalog.pack_source(hash).is_ok());
+    assert_eq!(backup.copies(disk)?.len(), 1);
+    for version in [first, unchanged] {
+        assert_eq!(backup.seals(version)?, [(true, true); 2]);
+        backup.assert_restore(version, CONTENT).await?;
     }
     Ok(())
 }

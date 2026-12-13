@@ -320,9 +320,16 @@ impl LocalStore {
     /// is opened at once, for the caller to refuse). An object that is not
     /// there is an error like any other.
     fn open_object(&self, key: &ObjectKey) -> Result<std::fs::File> {
+        Ok(self.open_named_object(key)?.0)
+    }
+
+    fn open_named_object(&self, key: &ObjectKey) -> Result<(std::fs::File, OwnedFd, String)> {
         let path = self.object_path(key);
         let Some((directory, name)) = self.find_object_directory(key)? else {
-            return Err(anyhow!("cannot open {}: it is not there", path.display()));
+            return Err(anyhow!(
+                "cannot open {}: it is not there",
+                escaped_path(&path)
+            ));
         };
         let fd = openat(
             &directory,
@@ -330,8 +337,8 @@ impl LocalStore {
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|err| anyhow!("cannot open {}: {err}", path.display()))?;
-        Ok(std::fs::File::from(fd))
+        .map_err(|err| anyhow!("cannot open {}: {err}", escaped_path(&path)))?;
+        Ok((std::fs::File::from(fd), directory, name))
     }
 
     /// This store without its share of the guard: what a thread is given to
@@ -356,7 +363,7 @@ impl LocalStore {
     async fn read_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
-        len: Option<u64>,
+        len: u64,
         sink: W,
     ) -> Result<W> {
         let path = self.object_path(key);
@@ -368,33 +375,28 @@ impl LocalStore {
         if !metadata.is_file() {
             return Err(anyhow!("not a regular file: {}", escaped_path(&path)));
         }
-        if let Some(wanted) = len
-            && metadata.len() != wanted
-        {
-            return Err(anyhow::Error::new(OtherLength { wanted }).context(format!(
-                "{} is {} bytes long",
-                escaped_path(&path),
-                metadata.len()
-            )));
+        if metadata.len() != len {
+            return Err(
+                anyhow::Error::new(OtherLength { wanted: len }).context(format!(
+                    "{} is {} bytes long",
+                    escaped_path(&path),
+                    metadata.len()
+                )),
+            );
         }
 
         let file = file.into_std().await;
         let cancel = CancelRead::default();
         let cancelled = Arc::clone(&cancel.0);
-        let read = move || read_whole(file, len, sink, &cancelled);
-        tokio::task::spawn_blocking(read).await?.map_err(|err| {
-            // What the sink did not take is not about this file.
+        let read = move || read_whole(&file, Some(len), sink, &cancelled);
+        let (sink, _) = tokio::task::spawn_blocking(read).await?.map_err(|err| {
             if err.is::<SinkFailed>() {
                 err
             } else {
-                let err = err.context(format!("cannot read {}", escaped_path(&path)));
-                if len.is_none() {
-                    Undecided(err).into()
-                } else {
-                    err
-                }
+                err.context(format!("cannot read {}", escaped_path(&path)))
             }
-        })
+        })?;
+        Ok(sink)
     }
 
     /// The root, held open to write below it: the backup's namespace in the
@@ -798,7 +800,7 @@ impl BlobStore for LocalStore {
         len: u64,
         sink: W,
     ) -> Result<W> {
-        self.read_into(key, Some(len), sink).await
+        self.read_into(key, len, sink).await
     }
 
     async fn get_complete_into<W: Write + Send + 'static>(
@@ -806,7 +808,22 @@ impl BlobStore for LocalStore {
         key: &ObjectKey,
         sink: W,
     ) -> Result<(W, Option<String>)> {
-        Ok((self.read_into(key, None, sink).await?, None))
+        let (store, key) = (self.clone(), key.clone());
+        let cancel = CancelRead::default();
+        let cancelled = Arc::clone(&cancel.0);
+        let sink = tokio::task::spawn_blocking(move || {
+            let (file, dir, name) = store.open_named_object(&key)?;
+            let path = store.object_path(&key);
+            read_evidence(&file, &dir, &name, &path, sink, &cancelled).map_err(|err| {
+                if err.is::<SinkFailed>() {
+                    err
+                } else {
+                    Undecided(err.context(format!("cannot read {}", escaped_path(&path)))).into()
+                }
+            })
+        })
+        .await??;
+        Ok((sink, None))
     }
 
     /// Only a regular file is an object, and there is none below something that
@@ -916,11 +933,11 @@ fn read_block(
 /// all, and no more than a part past `len` is ever read. Nothing of the bytes
 /// past `len` reaches the sink. Without an expected length, read to EOF.
 fn read_whole<W: Write>(
-    mut file: std::fs::File,
+    mut file: &std::fs::File,
     len: Option<u64>,
     mut sink: W,
     cancelled: &AtomicBool,
-) -> Result<W> {
+) -> Result<(W, u64)> {
     let mut buffer = vec![0_u8; READ_LEN];
     let mut read = 0_u64;
     loop {
@@ -930,7 +947,9 @@ fn read_whole<W: Write>(
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
         };
-        read = read.saturating_add(u64::try_from(size)?);
+        read = read
+            .checked_add(u64::try_from(size)?)
+            .ok_or_else(|| anyhow!("object length overflow"))?;
         if let Some(wanted) = len
             && read > wanted
         {
@@ -945,6 +964,30 @@ fn read_whole<W: Write>(
         return Err(OtherLength { wanted }.into());
     }
 
+    Ok((sink, read))
+}
+
+/// An EOF is evidence only if the bytes came from one unchanged file that
+/// still has the object name in the directory we opened it from.
+fn read_evidence<W: Write>(
+    file: &std::fs::File,
+    directory: &OwnedFd,
+    name: &str,
+    path: &Path,
+    sink: W,
+    cancelled: &AtomicBool,
+) -> Result<W> {
+    let before = rustix::fs::fstat(file)?;
+    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
+        bail!("not a regular file");
+    }
+    let (sink, read) = read_whole(file, None, sink, cancelled)?;
+    let after = rustix::fs::fstat(file)?;
+    let expected = fingerprint(&before);
+    if u64::try_from(before.st_size)? != read || fingerprint(&after) != expected {
+        bail!("the file changed while it was read");
+    }
+    still_named(Some(directory), name, path, expected)?;
     Ok(sink)
 }
 
@@ -1094,14 +1137,19 @@ fn still_named(
     path: &Path,
     expected: Fingerprint,
 ) -> Result<()> {
-    let replaced = || anyhow!("{} was replaced while it was compared", path.display());
+    let replaced = || {
+        anyhow!(
+            "{} no longer names the same unchanged file",
+            escaped_path(path)
+        )
+    };
     let Some(directory) = directory else {
         return Err(replaced());
     };
     match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(named) if fingerprint(&named) == expected => Ok(()),
         Ok(_) | Err(Errno::NOENT) => Err(replaced()),
-        Err(err) => Err(anyhow!("cannot look at {}: {err}", path.display())),
+        Err(err) => Err(anyhow!("cannot look at {}: {err}", escaped_path(path))),
     }
 }
 
@@ -2694,7 +2742,7 @@ mod tests {
         let path = dir.path().join("object");
         let other_length = |len: u64| {
             read_whole(
-                std::fs::File::open(&path)?,
+                &std::fs::File::open(&path)?,
                 Some(len),
                 Vec::new(),
                 &AtomicBool::new(false),
@@ -2707,11 +2755,12 @@ mod tests {
         std::fs::write(&path, [7; 4096])?;
         assert_eq!(
             read_whole(
-                std::fs::File::open(&path)?,
+                &std::fs::File::open(&path)?,
                 Some(4096),
                 Vec::new(),
                 &AtomicBool::new(false)
-            )?,
+            )?
+            .0,
             [7; 4096]
         );
 
@@ -2725,7 +2774,7 @@ mod tests {
         std::fs::write(&path, vec![7; 5 * READ_LEN])?;
         let wanted = u64::try_from(2 * READ_LEN)?;
         let error = read_whole(
-            std::fs::File::open(&path)?,
+            &std::fs::File::open(&path)?,
             Some(wanted),
             UpTo(wanted),
             &AtomicBool::new(false),
@@ -2742,14 +2791,96 @@ mod tests {
         }
         assert_eq!(
             read_whole(
-                std::fs::File::open(&path)?,
+                &std::fs::File::open(&path)?,
                 Some(0),
                 Vec::new(),
                 &AtomicBool::new(false)
-            )?,
+            )?
+            .0,
             Vec::<u8>::new()
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn evidence_is_undecided_when_the_open_file_or_its_name_changes() -> Result<()> {
+        struct ChangeOnWrite<F>(Option<F>);
+
+        impl<F: FnOnce() -> io::Result<()>> Write for ChangeOnWrite<F> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(change) = self.0.take() {
+                    change()?;
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_dir, store) = store()?;
+        let bytes = vec![7; READ_LEN * 3];
+        let digest = crate::utils::hash::BlobDigest::of(&bytes);
+        let key = ObjectKey::Pack(PackHash::from_bytes(digest.hash), digest.len);
+        let path = store.object_path(&key);
+        std::fs::create_dir_all(parent_of(&path))?;
+        for change in ["shrink", "rewrite", "replace", "link"] {
+            std::fs::write(&path, &bytes)?;
+            std::fs::File::open(&path)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+            let path = path.clone();
+            let sink = ChangeOnWrite(Some(move || match change {
+                "shrink" => std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(1),
+                "rewrite" => {
+                    use std::os::unix::fs::FileExt;
+                    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+                    file.write_all_at(b"new", 0)?;
+                    file.write_all_at(b"now", READ_LEN as u64)
+                }
+                "replace" => {
+                    let replacement = path.with_extension("new");
+                    std::fs::copy(&path, &replacement)?;
+                    std::fs::rename(replacement, &path)
+                }
+                _ => {
+                    let old = path.with_extension("old");
+                    std::fs::rename(&path, &old)?;
+                    std::os::unix::fs::symlink(old, &path)
+                }
+            }));
+            let result = store.get_complete_into(&key, sink).await;
+            assert!(result.is_err_and(|err| err.is::<Undecided>()), "{change}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_overlong_local_object_spools_only_its_recorded_length() -> Result<()> {
+        use crate::storage::{PackEvidence, read_pack_evidence, spool::Scratch};
+
+        let (dir, store) = store()?;
+        let bytes = b"recorded pack";
+        let digest = crate::utils::hash::BlobDigest::of(bytes);
+        let hash = PackHash::from_bytes(digest.hash);
+        let path = store.object_path(&ObjectKey::Pack(hash, digest.len));
+        std::fs::create_dir_all(parent_of(&path))?;
+        std::fs::write(&path, bytes)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(digest.len + (256 << 20))?;
+
+        let scratch = Scratch::new(dir.path()).keeping_in_memory(0);
+        let PackEvidence::Damaged(spool) =
+            read_pack_evidence(&store, hash, digest.len, &scratch).await?
+        else {
+            bail!("a matching prefix does not make a longer object intact");
+        };
+        assert_eq!(spool.digest(), digest);
         Ok(())
     }
 

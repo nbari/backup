@@ -207,8 +207,12 @@ impl PackRun {
                 self.read_ranges(batches, source, holder, &mut selections, &mut failure)
                     .await?;
             }
-            if let Some(found) = failure {
-                self.holder_failed(source, index, holder, found).await?;
+            if let Some(found) = failure
+                && let Some(spool) = self.holder_failed(source, index, holder, found).await?
+            {
+                for selection in selections.drain(..) {
+                    self.supply_selection(batches, &spool, selection).await?;
+                }
             }
         }
         Ok(())
@@ -420,25 +424,30 @@ impl PackRun {
         index: usize,
         holder: &Target,
         mut found: BlobCopy<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<Spooled>> {
         let hash = source.hash;
         if self.repair && matches!(found, BlobCopy::Damaged) {
             found = match read_pack_evidence(&holder.store, hash, source.len, &self.sealing.scratch)
-                .await
+                .await?
             {
-                Ok(PackEvidence::Damaged(bytes)) => {
-                    return self.lose_holder(source, holder, Some(bytes)).await;
+                PackEvidence::Damaged(bytes) => {
+                    self.lose_holder(source, holder, Some(bytes)).await?;
+                    return Ok(None);
                 }
-                Ok(PackEvidence::Intact(_)) => return self.note_checked(source, holder),
-                Ok(PackEvidence::Gone) => BlobCopy::Gone,
-                Ok(PackEvidence::Unread(err)) | Err(err) => BlobCopy::Unread(err),
+                PackEvidence::Intact(spool) => {
+                    self.note_checked(source, holder)?;
+                    return Ok(Some(spool));
+                }
+                PackEvidence::Gone => BlobCopy::Gone,
+                PackEvidence::Unread(err) => BlobCopy::Unread(err),
             };
         }
         if self.repair && matches!(found, BlobCopy::Gone) {
-            return self.lose_holder(source, holder, None).await;
+            self.lose_holder(source, holder, None).await?;
+            return Ok(None);
         }
         let (reason, lost) = match found {
-            BlobCopy::Blob(()) => return Ok(()),
+            BlobCopy::Blob(()) => return Ok(None),
             BlobCopy::Gone => (format!("pack {hash} is gone. Run verify --repair"), true),
             BlobCopy::Damaged => (
                 format!("pack {hash} is damaged. Run verify --repair --deep"),
@@ -465,7 +474,7 @@ impl PackRun {
             fail(&self.failures, index, &reason);
             writes.unreadable_holders.insert(holder.id);
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn lose_holder(
