@@ -1211,9 +1211,8 @@ mod tests {
 
     /// A copy that was cut short is not the blob: the size that the destination
     /// gives is enough to tell, so a check that reads nothing finds it. A
-    /// repair stops counting it and does not write over it (what is there is
-    /// not the blob on record, and is left as it is); once it is moved away, a
-    /// repair writes the blob again from a copy that is whole.
+    /// repair takes the copy off record, leaves the object in place, and
+    /// puts the healthy encoding from the second destination in a new pack.
     #[tokio::test]
     async fn a_copy_cut_short_is_found_by_its_size() -> Result<()> {
         let fx = setup(2).await?;
@@ -1230,16 +1229,16 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
-        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
+        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_ne!(fx.store(0)?.get(&id)?, whole);
-        assert_eq!(fx.held()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         fx.store(0)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
-        assert_eq!(report.troubles, Vec::<String>::new());
-        assert_eq!(fx.store(0)?.get(&id)?, whole);
+        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
+        assert!(report.troubles.is_empty());
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         assert_eq!(fx.held()?, vec![true, true]);
 
         let report = deep_check(&fx).await?;
@@ -1279,14 +1278,13 @@ mod tests {
         )
         .await?;
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
-        assert_eq!(report.repaired_by_copy, 0);
+        assert_eq!(report.repaired_by_copy, 1);
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_ne!(fx.store(0)?.get(&id)?, whole);
 
         fx.store(0)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!(report.repaired_by_copy, 1);
-        assert_eq!(fx.store(0)?.get(&id)?, whole);
+        assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
@@ -1362,38 +1360,30 @@ mod tests {
         Ok((fx, id, good))
     }
 
-    /// A destination has a good copy that is not on record (a run or a repair
-    /// was stopped between writing it and recording it), and the copy that is
-    /// on record is damaged. The good copy is the only one left: a repair does
-    /// not write the damaged bytes over it. It works from the good copy, since
-    /// its bytes are those on record: it is put on disk again where it is,
-    /// which is what puts it on record. The damaged one is not written over
-    /// (nothing says what it is); once it is moved away, a repair writes the
-    /// blob there from the good one.
+    /// The only good copy is unrecorded. Repair confirms it in place
+    /// and repacks its encoding at the destination where the name is taken.
     #[tokio::test]
     async fn a_good_copy_without_a_record_is_the_one_to_work_from() -> Result<()> {
         let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
-        assert_eq!(report.missing, 1);
+        assert_eq!(report.missing, 0);
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
-        assert_eq!(report.from_unrecorded, 1);
-        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
+        assert_eq!(report.from_unrecorded, 2);
+        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (2, 0));
         assert_eq!(fx.store(1)?.get(&id)?, good);
         assert_ne!(fx.store(0)?.get(&id)?, good);
         let uploaded = true;
         assert_eq!(fx.copies(&id)?, vec![false, uploaded]);
-        assert_eq!(fx.held()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         fx.store(0)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
-        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
-        assert_eq!(fx.store(0)?.get(&id)?, good);
-        // The copy worked from was read whole: it is verified.
-        assert_eq!(fx.copies(&id)?, vec![uploaded, true]);
+        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
+        assert_eq!(fx.copies(&id)?, vec![false, uploaded]);
         assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
@@ -1479,9 +1469,9 @@ mod tests {
         );
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((report.from_unrecorded, report.repaired_by_copy), (1, 1));
+        assert_eq!((report.from_unrecorded, report.repaired_by_copy), (2, 2));
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
-        assert_eq!(fx.held()?, vec![false, true]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         // With the source, and nothing at the first: sealed again where it can
         // be written.
@@ -1552,9 +1542,8 @@ mod tests {
     }
 
     /// What is at a destination without a record is worked from only when it
-    /// is the blob on record. Anything else there is left as it is, and once
-    /// it is moved away the blob is written there from a good copy, or, when
-    /// there is none, as the content sealed again.
+    /// is the blob on record. A replacement pack can use a good copy
+    /// elsewhere or reseal the source if no destination can supply it.
     #[tokio::test]
     async fn something_else_without_a_record_is_not_worked_from() -> Result<()> {
         let fx = setup(2).await?;
@@ -1574,18 +1563,17 @@ mod tests {
         lose_second()?;
         flip_a_bit(&fx.store(1)?, &id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((report.from_unrecorded, report.repaired_by_copy), (0, 0));
+        assert_eq!((report.from_unrecorded, report.repaired_by_copy), (0, 1));
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_ne!(fx.store(1)?.get(&id)?, good);
-        fx.store(1)?.remove(&id)?;
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((report.from_unrecorded, report.repaired_by_copy), (0, 1));
-        assert_eq!(fx.store(1)?.get(&id)?, good);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         // With no good copy anywhere, the source supplies chunks in a new pack.
-        fs::write(source, b"hello world")?;
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         let path = fx.store(1)?.path(&id)?;
-        lose_second()?;
+        fx.catalog()?
+            .record_pack_lost(first_pack(&fx.catalog()?, &id)?.pack, second)?;
         flip_a_bit(&fx.store(1)?, &id)?;
         fx.store(0)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
@@ -2864,30 +2852,28 @@ mod tests {
         fs::create_dir(&blob)?;
         fx.store(2)?.remove(&id)?;
 
-        // The directory is in the way of the first destination's own repair,
-        // which is the trouble; the third destination got its copy from the second.
+        // The first destination gets a repack alongside the directory.
+        // The third destination can take the original pack.
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((report.troubles.len(), report.repaired_by_copy), (1, 1));
+        assert_eq!((report.troubles.len(), report.repaired_by_copy), (1, 2));
         assert_eq!(fx.copies(&id)?, vec![false, true, true,]);
-        assert_eq!(fx.held()?, vec![false, true, true]);
+        assert_eq!(fx.held()?, vec![true, true, true]);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
 
-        // With the directory gone, the first destination is repaired as well.
+        // Removing the directory clears the conflict without another write.
         fs::remove_dir(&blob)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(
             (report.pack_copies.missing, report.repaired_by_copy),
-            (0, 1)
+            (0, 0)
         );
         assert_eq!(fx.held()?, vec![true, true, true]);
 
         Ok(())
     }
 
-    /// A blob that is at a destination without a record of it is not counted as
-    /// stored there: a destination that was removed and added again is supplied
-    /// anew, from the one that kept its record. What is there and is not the
-    /// blob on record is left as it is, until it is moved away.
+    /// A destination added again has to earn a copy record again.
+    /// An object with other bytes stays in place beside the replacement pack.
     #[tokio::test]
     async fn a_pack_without_a_record_is_not_counted() -> Result<()> {
         let fx = setup(2).await?;
@@ -2905,19 +2891,19 @@ mod tests {
         assert_eq!(verify(&fx.cfg, "t", None, None).await?.missing, 1);
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((report.missing, report.repaired_by_copy), (1, 0));
+        assert_eq!((report.missing, report.repaired_by_copy), (0, 1));
         assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_eq!(
             fx.store(1)?.get(&id)?,
             b"not what the catalog has a key for"
         );
-        assert_eq!(fx.held()?, vec![true, false]);
+        assert_eq!(fx.held()?, vec![true, true]);
 
         fx.store(1)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(
             (report.pack_copies.missing, report.repaired_by_copy),
-            (0, 1)
+            (0, 0)
         );
         assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
@@ -3108,8 +3094,8 @@ mod tests {
     /// The copy a repair is about to work from changes after it was looked
     /// at: it goes away, or gets longer. What the read finds counts like what
     /// the look would have found: that copy stops counting, and the repair
-    /// works from the next one that is the blob. A copy that went away is
-    /// written again; one that got longer is not the blob, and is left as it is.
+    /// supplies the missing destination from a healthy copy. A missing copy
+    /// can be written again. A longer copy keeps its good encoding in a new pack.
     #[test]
     fn a_copy_that_changes_after_it_was_looked_at_is_dealt_with() -> Result<()> {
         use std::time::Duration;
@@ -3147,7 +3133,7 @@ mod tests {
 
                 let report = tokio::time::timeout(Duration::from_secs(30), repair).await???;
                 assert!(
-                    left_as_it_is(&report, usize::from(!removed)),
+                    report.troubles.is_empty(),
                     "removed: {removed}, {:?}",
                     report.troubles
                 );
@@ -3157,12 +3143,12 @@ mod tests {
                         report.damaged,
                         report.repaired_by_copy
                     ),
-                    (2, usize::from(!removed), 1 + usize::from(removed)),
+                    (2, usize::from(!removed), 2),
                     "removed: {removed}"
                 );
                 assert_eq!(fs::read(pack_file(&fx, 2, &id)?)?, good);
                 assert_eq!(fs::read(&first)? == good, removed);
-                assert_eq!(fx.held()?, vec![removed, true, true]);
+                assert_eq!(fx.held()?, vec![true, true, true]);
 
                 anyhow::Ok(())
             })?;

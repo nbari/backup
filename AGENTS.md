@@ -158,8 +158,10 @@ Each regular file names a row in `Contents`. Its ordered `ContentChunks`
 manifest covers its size with dense sequence numbers and contiguous offsets.
 `Chunks` deduplicates by keyed hash. A chunk can have several `Encodings`,
 each with its own encoding digest, pack key and sequence number. `PackEntries`
-maps those encodings to byte ranges in a pack. The catalog checks manifests,
-pack extents and key wraps before verification or publication.
+maps each encoding to its byte range in every pack that contains it. Reclaiming
+a pack preserves the encodings and wraps that another pack still uses. The
+catalog checks manifests, pack extents and key wraps before verification or
+publication.
 
 A destination holds only what the catalog records. A chunk is held when at
 least one pack containing an encoding has a counted `PackCopies` row there.
@@ -192,17 +194,21 @@ copy or intent is removed with its unused encodings and wraps when eligible
 for reclamation.
 
 Before sealing a missing chunk from source, run looks for a counted copy in
-the catalog. Backfill reads and checks the whole pack before copying it.
-A planned write can confirm identical bytes already at its intended name.
-Only `verify --repair` searches for pack objects with neither a counted copy
-nor a write intent, such as packs left on a destination that was removed and
-added again.
-A conflicting object stays in place and on record. Another pack can supply
-the chunks, or the source can be resealed into a new pack.
+the catalog. Backfill takes a whole pack when the target needs every encoding.
+Otherwise it reads the needed encodings in merged ranges, checks each encoding
+digest, and puts the same encoding IDs in a pack with a fresh salt. A planned
+write can confirm identical bytes already at its intended name. A conflicting
+object stays in place and on record, and the same encodings are proposed again
+under a fresh pack name. Only `verify --repair` searches for pack objects with
+neither a counted copy nor a write intent, such as packs left on a destination
+that was removed and added again.
 Verification pages through pack copies and owed chunks. The size check reads
 a mismatched object before treating the length as damage.
 `--deep` hashes the whole pack. A sink error or an uncertain read preserves
-the record. Verification also checks counted copies that no version uses.
+the record. Repair reads a damaged pack encoding by encoding and writes the
+ones whose digests match before taking the damaged copy off record. It supplies
+any remaining debt from other copies or from source. Verification also checks
+counted copies that no version uses.
 
 The engine reaches a destination only through `BlobStore` and typed
 `ObjectKey`s. The backend builds the path or object name from the key.
@@ -255,7 +261,8 @@ row is taken back only at a place of the kind it was.
 
 Each worker handles one chunk at a time and at most one pack under
 construction. Pack and manifest spools keep memory bounded as file sizes
-grow. Ordinary spools, including pack copies, spill above 4 MiB by default.
+grow. Ordinary spools, including pack copies and fetched ranges, spill above
+4 MiB by default. The scan fetches ranges before it claims a chunk.
 New packs target 32 MiB. A builder reserves space from the process-wide
 256 MiB budget for pack bodies, including those ready to send, or starts
 on disk. Scratch also holds unencrypted chunk hashes and lengths for

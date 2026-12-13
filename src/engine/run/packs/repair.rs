@@ -5,7 +5,7 @@ use super::{
     seal_job,
 };
 use crate::{
-    db::sqlite::{PackSource, RepairWork, SqliteCatalog},
+    db::sqlite::{PackSource, RepairWork, SqliteCatalog, Supply},
     engine::{
         seal::{Sealing, chunks::Resealed},
         verify::Sample,
@@ -193,12 +193,12 @@ impl PackRun {
             }
             for pack in page {
                 after = pack.id;
-                let mut writes = self.writer.lock().await;
                 if unrecorded {
+                    let mut writes = self.writer.lock().await;
                     taken += self.take_pack(&mut writes, &pack, None).await?;
                 } else {
-                    self.copy_pack(&mut writes, pack).await?;
-                    if let Some(lost) = writes.late_loss.take() {
+                    Box::pin(self.copy_pack(&pack, Supply::Repair)).await?;
+                    if let Some(lost) = self.writer.lock().await.late_loss.take() {
                         work.queue_loss(lost)?;
                     }
                 }
@@ -245,7 +245,7 @@ impl PackRun {
         let id = pack.id;
         let mut plan = self
             .recorder
-            .call(move |catalog| catalog.plan_pack_copy(id, &active, &admitted, true))
+            .call(move |catalog| catalog.plan_pack_copy(id, &active, &admitted))
             .await?;
         if reclaim_orphan.is_none() && plan.lacking.is_empty() {
             return Ok(0);
@@ -276,7 +276,8 @@ impl PackRun {
                     }
                     let active = self.active();
                     plan.lacking.retain(|id| active.contains(id));
-                    self.write_copies(writes, &spool, &plan.lacking).await?;
+                    self.supply_unrecorded(writes, &spool, pack.id, &plan.lacking)
+                        .await?;
                     let taken = writes.copies.values().sum::<usize>() - before;
                     if taken != 0 || reclaim_orphan.is_none() {
                         return Ok(taken);
@@ -300,6 +301,34 @@ impl PackRun {
             }
         }
         Ok(0)
+    }
+
+    async fn supply_unrecorded(
+        &self,
+        writes: &mut PackWrites,
+        spool: &crate::storage::spool::Spooled,
+        pack: i64,
+        targets: &[i64],
+    ) -> Result<()> {
+        for &dest in targets {
+            let entries = self
+                .recorder
+                .call(move |catalog| catalog.pack_entries(pack, dest, Supply::Repair))
+                .await?;
+            if entries.is_empty() {
+                continue;
+            }
+            if super::repack::covers_pack(&entries, spool.digest().len) {
+                self.write_copies(writes, spool, &[dest]).await?;
+            } else {
+                let (repacked, proposal) =
+                    super::repack::resalt(self.sealing.scratch.clone(), spool.clone(), entries)
+                        .await?;
+                super::propose_repack(&self.recorder, dest, proposal).await?;
+                self.write_copies(writes, &repacked, &[dest]).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn probe_pack(

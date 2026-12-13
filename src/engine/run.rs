@@ -3801,16 +3801,13 @@ mod tests {
         fs::write(&path, b"another object")?;
 
         let result = backup.run().await?;
-        assert_eq!(backup.held(result.version)?, vec![true, false]);
+        assert_eq!(backup.held(result.version)?, vec![true, true]);
         assert_eq!(fs::read(&path)?, b"another object");
-        assert!(
-            matches!(result.destinations.get(1).map(|dest| &dest.outcome),
-            Some(DestinationOutcome::Failed(reason)) if reason.contains("another object"))
-        );
+        assert!(matches!(
+            result.destinations.get(1).map(|dest| &dest.outcome),
+            Some(DestinationOutcome::Supplied)
+        ));
 
-        fs::remove_file(path)?;
-        let next = backup.run().await?;
-        assert_eq!(backup.held(next.version)?, vec![true, true]);
         assert!(backup.restores_from(&second, b"in the directory").await?);
         Ok(())
     }

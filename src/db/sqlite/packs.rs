@@ -147,6 +147,16 @@ pub(crate) struct EncodingSource {
 }
 
 impl SqliteCatalog {
+    pub(crate) fn last_counted_pack(&self, dest: i64) -> Result<i64> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .prepare_cached(
+                "SELECT coalesce(max(pack_id), 0) FROM PackCopies
+             WHERE dest_id = ?1 AND state IN ('uploaded', 'verified')",
+            )?
+            .query_row([dest], |row| row.get(0))?)
+    }
+
     pub(crate) fn packs_page(
         &self,
         dest_id: i64,
@@ -249,6 +259,22 @@ impl SqliteCatalog {
     /// key or recipient, an unwritable destination, or a catalog write
     /// failure. The whole proposal is rolled back on error.
     pub fn propose_pack(&self, proposal: &PackProposal, dests: &[i64]) -> Result<Vec<WriteIntent>> {
+        self.propose_pack_using(proposal, dests, false)
+    }
+
+    /// A repack can name only encodings and wraps already on record.
+    pub(crate) fn propose_repack(&self, proposal: &PackProposal, dest: i64) -> Result<()> {
+        ensure!(proposal.wraps.is_empty(), "A repack cannot bring key wraps");
+        self.propose_pack_using(proposal, &[dest], true)?;
+        Ok(())
+    }
+
+    fn propose_pack_using(
+        &self,
+        proposal: &PackProposal,
+        dests: &[i64],
+        reuse_only: bool,
+    ) -> Result<Vec<WriteIntent>> {
         ensure!(!dests.is_empty(), "A pack proposal needs a destination");
         let wraps = validate_map(proposal)?;
         let mut conn = self.pool.get()?;
@@ -279,7 +305,7 @@ impl SqliteCatalog {
                         wraps.get(&entry.key).copied(),
                     )?),
                 };
-                let enc_id = record_encoding(&tx, key_id, entry)?;
+                let enc_id = record_encoding(&tx, key_id, entry, reuse_only)?;
                 insert.execute(params![pack_id, i64::try_from(entry.offset)?, enc_id])?;
             }
         }
@@ -335,6 +361,16 @@ impl SqliteCatalog {
         };
         tx.commit()?;
         Ok(attempt)
+    }
+
+    pub(crate) fn pack_conflicted(&self, hash: PackHash, dest: i64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM Packs AS p JOIN WriteIntents AS w USING (pack_id)
+             WHERE p.hash = ?1 AND w.dest_id = ?2 AND w.state = 'conflict')",
+            )?
+            .query_row(params![hash.as_bytes().as_slice(), dest], |row| row.get(0))?)
     }
 
     /// Count a durable copy and consume the write attempt that put it there.
@@ -565,10 +601,12 @@ fn record_key(
     key: &KeyId,
     wrap: Option<&PackKeyWrap>,
 ) -> Result<i64> {
-    conn.prepare_cached(
-        "INSERT INTO Keys (ident, kind) VALUES (?1, 'pack') ON CONFLICT (ident) DO NOTHING",
-    )?
-    .execute([key.as_slice()])?;
+    if wrap.is_some() {
+        conn.prepare_cached(
+            "INSERT INTO Keys (ident, kind) VALUES (?1, 'pack') ON CONFLICT (ident) DO NOTHING",
+        )?
+        .execute([key.as_slice()])?;
+    }
     let (id, retired): (i64, bool) = conn
         .prepare_cached("SELECT key_id, retired FROM Keys WHERE ident = ?1 AND kind = 'pack'")?
         .query_row([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -599,34 +637,59 @@ fn record_key(
 }
 
 /// A repack can reuse an encoding only with the same chunk and sealed bytes.
-fn record_encoding(conn: &Connection, key_id: i64, entry: &PackEntry) -> Result<i64> {
+fn record_encoding(
+    conn: &Connection,
+    key_id: i64,
+    entry: &PackEntry,
+    reuse_only: bool,
+) -> Result<i64> {
     let seq = i64::try_from(entry.seq)?;
     let len = i64::try_from(entry.digest.len)?;
-    let chunk_id = record_chunk(conn, entry.chunk, entry.size)?;
-    let values = params![
-        key_id,
-        seq,
-        chunk_id,
-        entry.codec,
-        len,
-        entry.digest.hash.as_slice()
-    ];
-    let inserted = conn
-        .prepare_cached(
-            "INSERT INTO Encodings (key_id, seq, chunk_id, codec, enc_len, enc_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (key_id, seq) DO NOTHING RETURNING enc_id",
-        )?
-        .query_row(values, |row| row.get(0))
-        .optional()?;
-    if let Some(id) = inserted {
-        return Ok(id);
+    if !reuse_only {
+        let chunk_id = record_chunk(conn, entry.chunk, entry.size)?;
+        let inserted = conn
+            .prepare_cached(
+                "INSERT INTO Encodings (key_id, seq, chunk_id, codec, enc_len, enc_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (key_id, seq) DO NOTHING RETURNING enc_id",
+            )?
+            .query_row(
+                params![
+                    key_id,
+                    seq,
+                    chunk_id,
+                    entry.codec,
+                    len,
+                    entry.digest.hash.as_slice()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = inserted {
+            return Ok(id);
+        }
     }
     conn.prepare_cached(
-        "SELECT enc_id FROM Encodings
-         WHERE key_id = ?1 AND seq = ?2 AND chunk_id = ?3 AND codec = ?4 AND enc_len = ?5 AND enc_hash = ?6",
-    )?.query_row(values, |row| row.get(0)).optional()?
-        .ok_or_else(|| anyhow!("Pack encoding differs from the one on record for this key and sequence"))
+        "SELECT enc_id FROM Encodings AS e JOIN Chunks AS c USING (chunk_id)
+         WHERE e.key_id = ?1 AND e.seq = ?2 AND c.hash = ?3 AND c.size = ?4
+           AND e.codec = ?5 AND e.enc_len = ?6 AND e.enc_hash = ?7",
+    )?
+    .query_row(
+        params![
+            key_id,
+            seq,
+            entry.chunk.as_bytes().as_slice(),
+            i64::try_from(entry.size)?,
+            entry.codec,
+            len,
+            entry.digest.hash.as_slice()
+        ],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| {
+        anyhow!("Pack encoding differs from the one on record for this key and sequence")
+    })
 }
 
 fn pack_at(conn: &Connection, hash: PackHash) -> Result<(i64, u64)> {

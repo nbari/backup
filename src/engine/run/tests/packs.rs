@@ -1,16 +1,17 @@
 use super::super::packs::testing::{HOOKS, Hooks};
 use super::*;
+use crate::db::sqlite::{EncodingSource, Supply};
 use crate::{
     engine::{
         create::{CreateBackupRequest, created},
-        pack::PackBuilder,
+        pack::{PackBuilder, repack},
         recover::Recovery,
         restore::{RestoreOptions, restore, select},
         testing::{namespace_dir, set_destinations},
     },
     storage::{
-        BlobCopy, BlobStore, ObjectKey, PackHash, check_pack, local::LocalStore, read_range,
-        store_pack,
+        BlobCopy, BlobStore, ObjectKey, PackHash, check_pack, local::LocalStore, read_pack,
+        read_range, spool::Scratch, store_pack,
     },
     utils::{
         chunk::{ChunkHash, PackKey, PackKeyWrap},
@@ -18,7 +19,10 @@ use crate::{
     },
 };
 use rusqlite::{Connection, params};
-use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicUsize};
+use std::{
+    os::unix::fs::{FileExt, PermissionsExt},
+    sync::atomic::AtomicUsize,
+};
 
 struct PackBackup {
     root: TempRoot,
@@ -293,6 +297,214 @@ async fn a_new_target_gets_recorded_packs_once_without_reopening_the_source() ->
             .last()
             .context("missing new destination")?
             .sealed
+    );
+    Ok(())
+}
+
+struct PartialBackfill {
+    backup: PackBackup,
+    target: LocalStore,
+    target_id: i64,
+    file: PathBuf,
+    bytes: Vec<u8>,
+    original: EncodingSource,
+    original_path: PathBuf,
+    chunk: ChunkHash,
+}
+
+impl PartialBackfill {
+    async fn new() -> Result<Self> {
+        let backup = PackBackup::new(1)?;
+        let file = backup.source()?.join("two chunks");
+        let mut bytes = vec![b'a'; 1024 * 1024];
+        bytes.extend_from_slice(b"unique tail");
+        fs::write(&file, &bytes)?;
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+        backup.run().await?;
+
+        let target_path = backup.add_destination()?;
+        let target = LocalStore::new(namespace_dir(&target_path)?);
+        let catalog = backup.catalog()?;
+        let target_id = catalog.destinations()?.last().context("missing target")?.id;
+        let chunk = ChunkHash::of(b"unique tail", &backup.naming);
+        let original = catalog
+            .encoding_sources(chunk, (0, 0))?
+            .into_iter()
+            .next()
+            .context("missing original encoding")?;
+        let original_path = pack_path(
+            backup.destinations.first().context("missing holder")?,
+            original.pack,
+        )?;
+        let fixture = Self {
+            backup,
+            target,
+            target_id,
+            file,
+            bytes,
+            original,
+            original_path,
+            chunk,
+        };
+        let (spool, proposal) = fixture.repack_entry(false).await?;
+        catalog.propose_repack(&proposal, target_id)?;
+        let intents = catalog.write_intents(&[target_id])?;
+        let intent = intents.first().context("missing initial intent")?;
+        store_pack(&fixture.target, &spool).await?;
+        catalog.record_pack_copy(proposal.hash, target_id, intent.attempt)?;
+        Ok(fixture)
+    }
+
+    async fn repack_entry(&self, tail: bool) -> Result<repack::Repacked> {
+        let catalog = self.backup.catalog()?;
+        let scratch = Scratch::new(self.backup.root.path());
+        let source = catalog.pack_source(self.original.pack)?;
+        let entries = catalog.pack_entries(source.id, self.target_id, Supply::All)?;
+        let selected = entries
+            .into_iter()
+            .filter(|entry| (entry.chunk == self.chunk) == tail)
+            .collect();
+        let BlobCopy::Blob(spool) =
+            read_pack(&self.backup.store(0)?, source.hash, source.len, &scratch).await?
+        else {
+            anyhow::bail!("cannot read original pack");
+        };
+        repack::resalt(scratch, spool, selected).await
+    }
+
+    fn damage_at(&self, offset: u64) -> Result<()> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.original_path)?;
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, offset)?;
+        let [old] = byte;
+        file.write_all_at(&[old ^ 1], offset)?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn backfill_reuses_only_the_missing_encoding_and_restore_can_use_its_new_pack() -> Result<()>
+{
+    let fixture = PartialBackfill::new().await?;
+    // The other encoding is already held at the target. Corrupting it at
+    // the holder must not stop backfill of the requested tail.
+    let entries = fixture.backup.catalog()?.pack_entries(
+        fixture.original.cursor.1,
+        fixture.target_id,
+        Supply::All,
+    )?;
+    fixture.damage_at(entries.first().context("missing first entry")?.offset)?;
+    let result = fixture.backup.run().await?;
+    assert_eq!(result.stored_packs, 1);
+    assert!(
+        result
+            .destinations
+            .iter()
+            .all(|dest| dest.held && dest.sealed)
+    );
+    let catalog = fixture.backup.catalog()?;
+    let locations = catalog.encoding_sources(fixture.chunk, (0, 0))?;
+    let [original, copied] = locations.as_slice() else {
+        anyhow::bail!("expected two locations for the tail");
+    };
+    assert_eq!(original.cursor.0, copied.cursor.0);
+    assert_eq!(original.key_id, copied.key_id);
+    assert_eq!(original.digest, copied.digest);
+    assert_eq!(copied.holders, vec![fixture.target_id]);
+    assert_ne!(original.pack, copied.pack);
+    assert_eq!(copied.pack_len, copied.offset + copied.digest.len);
+    assert_eq!(count(&fixture.backup.raw()?, "Encodings")?, 2);
+    assert_eq!(count(&fixture.backup.raw()?, "KeyWraps")?, 1);
+    catalog.check()?;
+    fs::remove_file(&fixture.original_path)?;
+    assert_eq!(
+        fixture
+            .backup
+            .restored(result.version, &fixture.file)
+            .await?,
+        fixture.bytes
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bad_encoding_range_is_refused_and_the_run_preserves_the_holders_copy() -> Result<()> {
+    let fixture = PartialBackfill::new().await?;
+    fixture.damage_at(fixture.original.offset)?;
+    let request = fixture
+        .backup
+        .request(Some(remove_at_store_start(vec![fixture.file])))?;
+    let result = run(request).await?;
+    assert_eq!(result.stored_packs, 0);
+    let [holder, target] = result.destinations.as_slice() else {
+        anyhow::bail!("expected two destinations");
+    };
+    assert!(
+        matches!(&holder.outcome, DestinationOutcome::Failed(why) if why.contains("is damaged"))
+    );
+    assert!(!target.held && !target.sealed);
+    let catalog = fixture.backup.catalog()?;
+    assert_eq!(catalog.losses()?, 0);
+    let locations = catalog.encoding_sources(fixture.chunk, (0, 0))?;
+    assert!(
+        matches!(locations.as_slice(), [original] if original.holders == fixture.original.holders)
+    );
+    assert_eq!(fixture.target.list_packs().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repack_put_before_a_stop_is_counted_by_the_next_run() -> Result<()> {
+    let fixture = PartialBackfill::new().await?;
+    let (spool, proposal) = fixture.repack_entry(true).await?;
+    let catalog = fixture.backup.catalog()?;
+    catalog.propose_repack(&proposal, fixture.target_id)?;
+    store_pack(&fixture.target, &spool).await?;
+    // The process stopped after creating the pack and before recording its copy.
+    assert!(
+        catalog
+            .pack_entries(fixture.original.cursor.1, fixture.target_id, Supply::Repair)?
+            .iter()
+            .any(|entry| entry.chunk == fixture.chunk)
+    );
+    fs::remove_file(&fixture.original_path)?;
+    let opens = Arc::new(AtomicUsize::default());
+    let hooks = Hooks {
+        source_opened: Some(Arc::new({
+            let opens = opens.clone();
+            move |_| {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })),
+        ..Hooks::default()
+    };
+    let result = HOOKS.scope(hooks, fixture.backup.run()).await?;
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+    assert_eq!(result.stored_packs, 0);
+    assert!(
+        result
+            .destinations
+            .last()
+            .is_some_and(|dest| dest.held && dest.sealed)
+    );
+    assert_eq!(catalog.write_intents(&[fixture.target_id])?, []);
+    assert!(
+        catalog
+            .encoding_sources(fixture.chunk, (0, 0))?
+            .iter()
+            .any(|location| location.pack == proposal.hash
+                && location.holders == vec![fixture.target_id])
+    );
+    assert_eq!(
+        fixture
+            .backup
+            .restored(result.version, &fixture.file)
+            .await?,
+        fixture.bytes
     );
     Ok(())
 }
@@ -821,9 +1033,10 @@ async fn a_foreign_object_conflicts_on_backfill_and_on_a_new_pack() -> Result<()
             .context("missing target id")?
             .id;
         let object = target.clone();
+        let collided = AtomicUsize::default();
         let hook = Hooks {
             before_write: Some(Arc::new(move |id, hash| {
-                if id == dest {
+                if id == dest && collided.fetch_add(1, Ordering::Relaxed) == 0 {
                     let path = pack_path(&object, hash)?;
                     fs::create_dir_all(path.parent().context("missing shard")?)?;
                     fs::write(path, b"foreign object")?;
@@ -833,15 +1046,16 @@ async fn a_foreign_object_conflicts_on_backfill_and_on_a_new_pack() -> Result<()
             ..Hooks::default()
         };
         let result = HOOKS.scope(hook, backup.run()).await?;
-        let [good, bad] = result.destinations.as_slice() else {
+        let [good, repacked] = result.destinations.as_slice() else {
             anyhow::bail!("expected two targets");
         };
         assert_eq!(good.outcome, DestinationOutcome::Supplied);
         assert!(good.held && good.sealed);
-        assert!(
-            matches!(&bad.outcome, DestinationOutcome::Failed(why) if why.contains("another object is at the name of pack"))
+        assert_eq!(repacked.outcome, DestinationOutcome::Supplied);
+        assert_eq!(
+            (repacked.held, repacked.sealed, repacked.stored),
+            (true, true, 1)
         );
-        assert_eq!((bad.held, bad.sealed, bad.stored), (false, false, 0));
         let intents = catalog.write_intents(&[dest])?;
         let [intent] = intents.as_slice() else {
             anyhow::bail!("expected one pack intent");
@@ -862,7 +1076,9 @@ async fn a_foreign_object_conflicts_on_backfill_and_on_a_new_pack() -> Result<()
             fs::read(pack_path(&target, intent.hash)?)?,
             b"foreign object"
         );
-        assert_eq!(count(&backup.raw()?, "PackCopies")?, 3);
+        assert_eq!(count(&backup.raw()?, "PackCopies")?, 2);
+        assert_eq!(count(&backup.raw()?, "Encodings")?, 1);
+        assert_eq!(count(&backup.raw()?, "KeyWraps")?, 1);
     }
     Ok(())
 }
@@ -873,6 +1089,7 @@ async fn a_backfill_conflict_leaves_the_next_recipient_held_and_sealed() -> Resu
     let holder = backup.destinations.first().context("missing holder")?;
     let file = backup.source()?.join("file");
     fs::write(&file, b"contents to copy")?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
     let first = backup.run().await?;
     let conflict = backup.root.path().join("conflict");
     let recipient = backup.root.path().join("recipient");
@@ -883,14 +1100,32 @@ async fn a_backfill_conflict_leaves_the_next_recipient_held_and_sealed() -> Resu
     fs::create_dir_all(object.parent().context("missing shard")?)?;
     fs::write(&object, b"foreign object")?;
 
-    let second = run(backup.request(Some(remove_at_store_start(vec![file])))?).await?;
-    let [_, bad, good] = second.destinations.as_slice() else {
+    let opens = Arc::new(AtomicUsize::default());
+    let hooks = Hooks {
+        source_opened: Some(Arc::new({
+            let opens = opens.clone();
+            move |_| {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })),
+        ..Hooks::default()
+    };
+    let second = HOOKS
+        .scope(
+            hooks,
+            run(backup.request(Some(remove_at_store_start(vec![file])))?),
+        )
+        .await?;
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+    let [_, repacked, good] = second.destinations.as_slice() else {
         anyhow::bail!("expected three destination reports");
     };
-    assert!(
-        matches!(&bad.outcome, DestinationOutcome::Failed(why) if why.contains("another object is at the name of pack"))
+    assert_eq!(
+        (repacked.stored, repacked.held, repacked.sealed),
+        (1, true, true)
     );
-    assert!(!bad.held && !bad.sealed);
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 1);
     assert_eq!((good.stored, good.held, good.sealed), (1, true, true));
     assert_eq!(fs::read(object)?, b"foreign object");
     let store = LocalStore::new(namespace_dir(&recipient)?);

@@ -131,11 +131,10 @@ impl Backup {
             .context("missing destination")?
             .label();
         assert!(
-            report.troubles.iter().any(|trouble| {
-                trouble.contains(&label)
-                    && trouble.contains("left as it is")
-                    && trouble.contains("Move it away")
-            }),
+            report
+                .troubles
+                .iter()
+                .any(|trouble| { trouble.contains(&label) && trouble.contains("left as it is") }),
             "{:?}",
             report.troubles
         );
@@ -372,7 +371,7 @@ async fn a_damaged_pack_is_repaired_from_an_alternative_pack_at_a_holder() -> Re
     assert_ne!(damaged, intent.hash);
     assert_eq!(fs::read(&path)?, b"damaged but stays in place");
     let first = *ids.first().context("missing destination")?;
-    assert_eq!(backup.copies(first)?, vec![intent.hash]);
+    assert!(matches!(backup.copies(first)?.as_slice(), [copy] if *copy != damaged));
     assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     // Restore must use the repaired destination.
     fs::rename(
@@ -661,7 +660,7 @@ async fn a_recorded_pack_found_unrecorded_is_checked_and_counted() -> Result<()>
 }
 
 #[tokio::test]
-async fn resealing_at_a_conflict_keeps_the_healthy_encoding_and_copy() -> Result<()> {
+async fn repacking_at_a_conflict_keeps_the_healthy_encoding_and_copy() -> Result<()> {
     let backup = Backup::new()?;
     let version = backup.run().await?.version;
     let (old, path) = backup.pack().await?;
@@ -679,40 +678,80 @@ async fn resealing_at_a_conflict_keeps_the_healthy_encoding_and_copy() -> Result
             report.repaired_by_reseal,
             report.missing
         ),
-        (1, 0, 1, 0)
+        (1, 1, 0, 0)
     );
     assert_eq!(fs::read(path)?, b"damaged");
     assert_eq!(backup.copies(second)?, vec![old]);
     let current = backup.encodings()?;
     assert_eq!(current.len(), 2);
-    assert!(encodings.iter().all(|encoding| current.contains(encoding)));
+    let [(_, key)] = encodings.as_slice() else {
+        anyhow::bail!("expected one original encoding");
+    };
+    assert!(current.iter().all(|(_, current_key)| current_key == key));
     assert!(matches!(backup.copies(first)?.as_slice(), [pack] if *pack != old));
     assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     backup.assert_clean().await
 }
 
 #[tokio::test]
-async fn a_damaged_pack_loses_all_its_chunks_without_salvaging() -> Result<()> {
+async fn salvage_keeps_good_encodings_after_the_damaged_pack_map_is_reclaimed() -> Result<()> {
     let backup = Backup::new()?;
     let mut content = vec![0; 1024 * 1024];
-    content.extend_from_slice(b"different bytes");
-    fs::write(backup.source.join("a"), content)?;
+    content.extend_from_slice(b"damaged tail");
+    fs::write(backup.source.join("a"), &content)?;
     let version = backup.run().await?.version;
     let (hash, _) = backup.pack().await?;
-    let mut bytes = fs::read(backup.pack_path(0, hash)?)?;
-    *bytes.first_mut().context("no pack salt")? ^= 1;
+    let catalog = backup.catalog()?;
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let good = ChunkHash::of(&vec![0; 1024 * 1024], &keys.naming_key);
+    let bad = ChunkHash::of(b"damaged tail", &keys.naming_key);
+    let original = catalog
+        .encoding_sources(good, (0, 0))?
+        .into_iter()
+        .next()
+        .context("missing good encoding")?;
     for index in 0..2 {
-        // Only the salt changed. Both encodings are intact, but the whole
-        // object is damaged and no part is taken from it.
-        fs::write(backup.pack_path(index, hash)?, &bytes)?;
+        let path = backup.pack_path(index, hash)?;
+        let mut bytes = fs::read(&path)?;
+        *bytes.last_mut().context("no pack encoding")? ^= 1;
+        fs::write(path, &bytes)?;
     }
     fs::remove_file(backup.source.join("a"))?;
 
     let report = backup.repair(Depth::Bytes).await?;
-    assert_eq!((report.damaged, report.missing), (2, 4));
+    assert_eq!(
+        (report.damaged, report.repaired_by_copy, report.missing),
+        (2, 2, 2)
+    );
+    assert_eq!(report.repaired_by_reseal, 0);
     assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
-    assert_eq!(backup.encodings()?, []);
-    Ok(())
+    assert!(catalog.pack_source(hash).is_err());
+    let saved = catalog.encoding_sources(good, (0, 0))?;
+    assert_eq!(saved.len(), 2);
+    let ids = backup.ids()?;
+    for (location, dest) in saved.iter().zip(ids) {
+        assert_eq!(location.cursor.0, original.cursor.0);
+        assert_eq!(location.key_id, original.key_id);
+        assert_eq!(location.digest, original.digest);
+        assert_eq!(location.holders, vec![dest]);
+        assert_ne!(location.pack, hash);
+    }
+    assert!(catalog.encoding_sources(bad, (0, 0))?.is_empty());
+    catalog.check()?;
+
+    // Only the damaged chunk needs a source when its bytes become available.
+    fs::write(backup.source.join("a"), &content)?;
+    let repaired = backup.repair(Depth::Bytes).await?;
+    assert_eq!(
+        (
+            repaired.repaired_by_copy,
+            repaired.repaired_by_reseal,
+            repaired.missing
+        ),
+        (0, 2, 0)
+    );
+    assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
+    backup.assert_restore(version, &content).await
 }
 
 #[tokio::test]
@@ -809,7 +848,7 @@ async fn an_unreadable_unrecorded_copy_keeps_the_last_pack_map() -> Result<()> {
 }
 
 #[tokio::test]
-async fn repair_reports_a_conflict_even_without_a_source_for_resealing() -> Result<()> {
+async fn repair_repacks_at_a_conflict_even_without_a_source() -> Result<()> {
     let backup = Backup::new()?;
     let version = backup.run().await?.version;
     let (old, path) = backup.pack().await?;
@@ -817,7 +856,7 @@ async fn repair_reports_a_conflict_even_without_a_source_for_resealing() -> Resu
     fs::write(&path, b"damaged")?;
     fs::remove_file(backup.source.join("a"))?;
 
-    for _ in 0..2 {
+    for copied in [1, 0] {
         let report = backup.repair(Depth::Bytes).await?;
         backup.assert_conflict(&report, first)?;
         assert_eq!(
@@ -826,15 +865,15 @@ async fn repair_reports_a_conflict_even_without_a_source_for_resealing() -> Resu
                 report.repaired_by_reseal,
                 report.missing
             ),
-            (0, 0, 1)
+            (copied, 0, 0)
         );
-        assert_eq!(report.unrecoverable.len(), 1);
+        assert!(report.unrecoverable.is_empty());
         assert_eq!(fs::read(&path)?, b"damaged");
-        assert_eq!(backup.seals(version)?, vec![(false, false), (true, true)]);
+        assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     }
+    assert!(matches!(backup.copies(first)?.as_slice(), [copy] if *copy != old));
     fs::remove_file(path)?;
-    assert_eq!(backup.repair(Depth::Bytes).await?.repaired_by_copy, 1);
-    assert_eq!(backup.copies(first)?, vec![old]);
+    assert_eq!(backup.repair(Depth::Bytes).await?.repaired_by_copy, 0);
     backup.assert_restore(version, CONTENT).await?;
     backup.assert_clean().await
 }
@@ -894,21 +933,21 @@ async fn an_unrecorded_pack_is_adopted_after_the_last_holder_fails_its_read() ->
     let report = backup.repair(Depth::Size).await?;
     assert_eq!(
         (report.damaged, report.from_unrecorded, report.missing),
-        (1, 1, 1)
+        (1, 2, 0)
     );
     assert_eq!(backup.copies(first)?, vec![hash]);
     backup.assert_conflict(&report, second)?;
     assert_eq!(fs::read(&damaged)?, bytes);
-    assert_eq!(backup.seals(version)?, vec![(true, true), (false, false)]);
+    assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     backup.assert_restore(version, CONTENT).await?;
 
     fs::remove_file(damaged)?;
-    assert_eq!(backup.repair(Depth::Bytes).await?.repaired_by_copy, 1);
+    assert_eq!(backup.repair(Depth::Bytes).await?.repaired_by_copy, 0);
     backup.assert_clean().await
 }
 
 #[tokio::test]
-async fn late_loss_revisits_an_earlier_pack_sharing_the_lost_chunk() -> Result<()> {
+async fn a_pack_damaged_after_the_size_check_is_salvaged() -> Result<()> {
     let backup = Backup::new()?;
     let first_version = backup.run().await?.version;
     let (earlier, earlier_at_first) = backup.pack().await?;
@@ -935,8 +974,8 @@ async fn late_loss_revisits_an_earlier_pack_sharing_the_lost_chunk() -> Result<(
     store_pack(&backup.store(0)?, &spool).await?;
     catalog.record_pack_copy(intent.hash, first, intent.attempt)?;
 
-    // The later pack is the only one that appears to cover the first disk.
-    // The other disk's earlier pack becomes useful when that read fails.
+    // The first disk can supply the later version only through the combined
+    // pack. The size check passes it and backfill finds the bad tail.
     fs::remove_file(earlier_at_first)?;
     for index in 0..2 {
         fs::remove_file(backup.pack_path(index, newer)?)?;
@@ -953,7 +992,9 @@ async fn late_loss_revisits_an_earlier_pack_sharing_the_lost_chunk() -> Result<(
         (report.damaged, report.repaired_by_copy, report.missing),
         (1, 1, 2)
     );
-    assert_eq!(backup.copies(first)?, vec![earlier]);
+    assert!(
+        matches!(backup.copies(first)?.as_slice(), [copy] if *copy != earlier && *copy != intent.hash)
+    );
     assert_eq!(backup.seals(first_version)?, vec![(true, true); 2]);
     assert_eq!(backup.seals(latest_version)?, vec![(false, false); 2]);
     backup.assert_restore(first_version, CONTENT).await

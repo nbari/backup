@@ -31,7 +31,7 @@ mod holding;
 mod pack_supply;
 mod packs;
 pub use contents::{ManifestChunk, Recorded};
-pub(crate) use pack_supply::{PackSource, RepairWork};
+pub(crate) use pack_supply::{PackSource, RepairWork, Supply};
 #[cfg(test)]
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;

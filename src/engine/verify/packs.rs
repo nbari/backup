@@ -6,8 +6,10 @@ use super::{
 use crate::{
     db::sqlite::{PackToCheck, SqliteCatalog},
     engine::{
+        pack::repack,
         run::{RepairTarget, repair_packs},
         seal::Sealing,
+        write::{Place, Wrote, pack_conflict, propose_repack, write_pack_or_repack},
     },
     storage::{BlobCopy, BlobStore, ObjectKey, PackHash, check_pack},
 };
@@ -23,7 +25,7 @@ pub(super) async fn check(
 ) -> Result<()> {
     let mut outcomes = Vec::with_capacity(stores.len());
     for dest in stores {
-        outcomes.push(check_destination(catalog, depth, dest, None).await?);
+        outcomes.push(check_destination(catalog, depth, dest, None, false).await?);
     }
 
     // An edit can delete a destination and its copies while the check runs.
@@ -59,7 +61,11 @@ pub(super) async fn repair(
     let mut copies = PackCopiesChecked::default();
     let mut targets = Vec::with_capacity(stores.len());
     for dest in stores {
-        let outcome = check_destination(repair.catalog, depth, dest, Some(repair)).await?;
+        let writable = !unresolved.contains(&dest.id);
+        let outcome =
+            check_destination(repair.catalog, depth, dest, Some(repair), writable).await?;
+        report.repaired_by_copy += outcome.salvaged;
+        report.troubles.merge(outcome.conflicts);
         copies.checked += outcome.copies.checked;
         copies.missing += outcome.copies.missing;
         report.damaged += outcome.damaged;
@@ -91,7 +97,7 @@ pub(super) async fn repair(
     copies.missing += supplied.lost_copies;
     report.pack_copies = copies;
     report.damaged += supplied.damaged_copies;
-    report.repaired_by_copy = supplied.copied;
+    report.repaired_by_copy += supplied.copied;
     report.from_unrecorded = supplied.taken;
     report.repaired_by_reseal = supplied.resealed;
     report.troubles.merge(supplied.conflicts);
@@ -114,6 +120,8 @@ struct Outcome {
     copies: PackCopiesChecked,
     damaged: usize,
     missing_chunks: usize,
+    salvaged: usize,
+    conflicts: Sample,
     troubles: Sample,
 }
 
@@ -122,13 +130,16 @@ async fn check_destination(
     depth: Depth,
     dest: &Dest,
     repair: Option<Repair<'_>>,
+    writable: bool,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     // Even a destination with no counted copies must be reachable before
     // it can be reported as lacking all its owed chunks.
     match dest.store.head(&ObjectKey::Marker).await {
         Ok(Some(_)) => {
-            if check_copies(catalog, depth, dest, &mut outcome, repair).await? && repair.is_none() {
+            if check_copies(catalog, depth, dest, &mut outcome, repair, writable).await?
+                && repair.is_none()
+            {
                 outcome.missing_chunks = missing_chunks(catalog, dest.id)?;
             }
         }
@@ -148,18 +159,32 @@ async fn check_copies(
     dest: &Dest,
     outcome: &mut Outcome,
     repair: Option<Repair<'_>>,
+    writable: bool,
 ) -> Result<bool> {
     let mut readable = true;
     let mut first = i64::MIN;
+    let last = if repair.is_some() {
+        catalog.last_counted_pack(dest.id)?
+    } else {
+        i64::MAX
+    };
     loop {
         let page = catalog.packs_page(dest.id, first, CONTENTS_PAGE)?;
+        let page: Vec<_> = page
+            .into_iter()
+            .take_while(|pack| pack.id <= last)
+            .collect();
         let next = page.last().and_then(|pack| pack.id.checked_add(1));
         // Look by name. A full listing would take memory for every pack and
         // could not confirm absence or damage.
         let mut checked = stream::iter(page)
-            .map(|pack| async move { (pack.hash, look(&dest.store, &pack, depth).await) })
+            .map(|pack| async move {
+                let found = look(&dest.store, &pack, depth).await;
+                (pack, found)
+            })
             .buffer_unordered(scan_worker_count());
-        while let Some((hash, found)) = checked.next().await {
+        while let Some((pack, found)) = checked.next().await {
+            let hash = pack.hash;
             match found? {
                 BlobCopy::Unread(err) => {
                     readable = false;
@@ -176,7 +201,21 @@ async fn check_copies(
                     if matches!(copy, BlobCopy::Gone | BlobCopy::Damaged) {
                         outcome.copies.missing += 1;
                         outcome.damaged += usize::from(matches!(copy, BlobCopy::Damaged));
-                        lose(repair, hash, dest.id).await?;
+                        if let Some(repair) = repair {
+                            if matches!(copy, BlobCopy::Damaged) {
+                                if !writable {
+                                    continue;
+                                }
+                                match Box::pin(salvage(repair, dest, &pack, outcome)).await? {
+                                    Ok(()) => {}
+                                    Err(reason) => {
+                                        outcome.troubles.push(reason);
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                            lose(repair, hash, dest.id).await?;
+                        }
                     }
                 }
             }
@@ -189,14 +228,62 @@ async fn check_copies(
     Ok(readable)
 }
 
-async fn lose(repair: Option<Repair<'_>>, hash: PackHash, dest_id: i64) -> Result<()> {
-    if let Some(repair) = repair {
-        repair
-            .recorder
-            .call(move |catalog| catalog.record_pack_lost(hash, dest_id))
-            .await?;
+async fn salvage(
+    repair: Repair<'_>,
+    dest: &Dest,
+    pack: &PackToCheck,
+    outcome: &mut Outcome,
+) -> Result<std::result::Result<(), String>> {
+    let hash = pack.hash;
+    let found = repack::salvage(
+        repair.recorder,
+        repair.scratch,
+        &dest.store,
+        pack.id,
+        &ObjectKey::Pack(hash, pack.len),
+    )
+    .await?;
+    let (spool, proposal) = match found {
+        BlobCopy::Blob(Some(repacked)) => repacked,
+        BlobCopy::Unread(err) => {
+            return Ok(Err(format!(
+                "cannot salvage pack {hash} at {}: {err:#}",
+                dest.name
+            )));
+        }
+        _ => return Ok(Ok(())),
+    };
+    let new = proposal.hash;
+    propose_repack(repair.recorder, dest.id, proposal).await?;
+    let place = Place {
+        dest_id: dest.id,
+        name: &dest.name,
+        store: &dest.store,
+    };
+    let (wrote, conflict) =
+        write_pack_or_repack(repair.recorder, &place, repair.scratch, &spool, |_| Ok(())).await?;
+    if conflict {
+        outcome.conflicts.push(pack_conflict(new, &dest.name));
     }
-    Ok(())
+    match wrote {
+        Wrote::Copy => outcome.salvaged += 1,
+        Wrote::Refused(reason) => return Ok(Err(reason)),
+        Wrote::Foreign => return Ok(Err(pack_conflict(new, &dest.name))),
+        Wrote::Failed(err) => {
+            return Ok(Err(format!(
+                "cannot store salvaged pack at {}: {err:#}",
+                dest.name
+            )));
+        }
+    }
+    Ok(Ok(()))
+}
+
+async fn lose(repair: Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {
+    repair
+        .recorder
+        .call(move |catalog| catalog.record_pack_lost(hash, dest_id))
+        .await
 }
 
 async fn look(store: &impl BlobStore, pack: &PackToCheck, depth: Depth) -> Result<BlobCopy<()>> {

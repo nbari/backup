@@ -128,6 +128,7 @@ impl Sealing {
     pub(crate) fn chunk_opened(
         &self,
         mut file: impl io::Read,
+        mut backfill: impl FnMut(ChunkHash) -> Result<()>,
         mut needed: impl FnMut(ChunkHash) -> Result<bool>,
         worker: &mut PackWorker,
         stop: &AtomicBool,
@@ -154,6 +155,8 @@ impl Sealing {
             size = size
                 .checked_add(len)
                 .context("Source content is too large")?;
+            // Finish any range reads before the pool claims this chunk.
+            backfill(hash)?;
             worker.seal(hash, &buffer, &self.naming_key, &mut needed)?;
         }
         if stop.load(Ordering::Relaxed) {

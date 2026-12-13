@@ -12,16 +12,34 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rand::Rng;
-use std::{collections::HashSet, io::Write};
+use std::{collections::HashSet, io::Write, ops::Range};
 use x25519_dalek::PublicKey;
 
 pub(crate) mod pool;
+pub(crate) mod repack;
 
 const SALT_LEN: usize = 16;
 const PACK_TARGET: usize = 32 << 20;
 const PACK_MAX_ENCODINGS: usize = 65_536;
 const PACK_MAX: usize = PACK_TARGET + framed_len(MAX_CHUNK_LEN);
 const CHECK_BUFFER: usize = 64 << 10;
+
+/// Combine nearby encodings in one read, including the bytes between them.
+pub(crate) fn merge_range(previous: &mut Range<u64>, next: &Range<u64>) -> bool {
+    const RANGE_GAP: u64 = 256 * 1024;
+    if next.start > previous.end.saturating_add(RANGE_GAP) {
+        return false;
+    }
+    previous.end = previous.end.max(next.end);
+    true
+}
+
+fn start_pack(mut spool: Spool) -> Result<Spool> {
+    let mut salt = [0; SALT_LEN];
+    rand::rng().fill_bytes(&mut salt);
+    spool.write_all(&salt)?;
+    Ok(spool)
+}
 
 /// One pack and the only sealer that can use its key.
 pub(crate) struct PackBuilder {
@@ -37,12 +55,9 @@ impl PackBuilder {
         Self::with_spool(scratch.pack_spool(PACK_MAX)?)
     }
 
-    fn with_spool(mut spool: Spool) -> Result<Self> {
-        let mut salt = [0; SALT_LEN];
-        rand::rng().fill_bytes(&mut salt);
-        spool.write_all(&salt)?;
+    fn with_spool(spool: Spool) -> Result<Self> {
         Ok(Self {
-            spool,
+            spool: start_pack(spool)?,
             sealer: Sealer::new(),
             entries: Vec::new(),
             chunks: HashSet::new(),

@@ -7,8 +7,8 @@
 //! conflict. An uncertain read leaves the attempt on record.
 
 use crate::{
-    db::sqlite::{IntentFound, Refused, SqliteCatalog, WriteIntent},
-    engine::lock::CatalogLock,
+    db::sqlite::{IntentFound, PackProposal, Refused, SqliteCatalog, Supply, WriteIntent},
+    engine::{lock::CatalogLock, pack::repack},
     storage::{
         AlreadyThere, BlobCopy, BlobStore, ObjectKey, PackHash, Store, check_pack, read_pack,
         spool::{Scratch, Spooled},
@@ -80,6 +80,55 @@ pub(crate) async fn write_pack(
     pack: &Spooled,
 ) -> Result<Wrote> {
     write_pack_using(recorder, dest_id, pack, store_pack(store, pack)).await
+}
+
+/// Write a pack at its intended name. A conflict stays on record while the
+/// same encodings are proposed and written under a fresh salt.
+pub(crate) async fn write_pack_or_repack(
+    recorder: &Recorder,
+    place: &Place<'_>,
+    scratch: &Scratch,
+    pack: &Spooled,
+    before_write: impl Fn(PackHash) -> Result<()>,
+) -> Result<(Wrote, bool)> {
+    let hash = PackHash::from_bytes(pack.digest().hash);
+    let dest = place.dest_id;
+    before_write(hash)?;
+    let wrote = write_pack(recorder, place.store, dest, pack).await?;
+    let conflict = match wrote {
+        Wrote::Foreign => true,
+        Wrote::Refused(_) => {
+            recorder
+                .call(move |catalog| catalog.pack_conflicted(hash, dest))
+                .await?
+        }
+        _ => false,
+    };
+    if !conflict {
+        return Ok((wrote, false));
+    }
+
+    let entries = recorder
+        .call(move |catalog| {
+            let source = catalog.pack_source(hash)?;
+            catalog.pack_entries(source.id, dest, Supply::All)
+        })
+        .await?;
+    let (spool, proposal) = repack::resalt(scratch.clone(), pack.clone(), entries).await?;
+    let hash = proposal.hash;
+    propose_repack(recorder, dest, proposal).await?;
+    before_write(hash)?;
+    Ok((write_pack(recorder, place.store, dest, &spool).await?, true))
+}
+
+pub(crate) async fn propose_repack(
+    recorder: &Recorder,
+    dest: i64,
+    proposal: PackProposal,
+) -> Result<()> {
+    recorder
+        .call(move |catalog| catalog.propose_repack(&proposal, dest))
+        .await
 }
 
 async fn write_pack_using(
@@ -196,9 +245,7 @@ enum PackIssue {
 }
 
 pub(crate) fn pack_conflict(hash: PackHash, name: &str) -> String {
-    format!(
-        "another object is at the name of pack {hash} at {name}, and is left as it is. Move it away for the pack to be stored there"
-    )
+    format!("another object is at the name of pack {hash} at {name}, and is left as it is")
 }
 
 async fn reconcile_pack(

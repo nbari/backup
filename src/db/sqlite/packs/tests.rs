@@ -304,6 +304,42 @@ fn dropping_a_pack_preserves_a_shared_key_and_any_shared_encoding() -> Result<()
 }
 
 #[test]
+fn a_repack_requires_existing_encodings_and_keeps_them_findable_after_reclaim() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    let original = Proposal::new(1, 1);
+    catalog.propose_pack(&original.map(), &[a])?;
+    catalog.record_pack_copy(original.hash, a, intent(&catalog, a)?.attempt)?;
+    let chunk = original.entries.first().context("missing entry")?.chunk;
+    let original_location = catalog
+        .encoding_sources(chunk, (0, 0))?
+        .into_iter()
+        .next()
+        .context("missing original location")?;
+    let mut replacement = Proposal::new(2, 1).map();
+    replacement.wraps.clear();
+    let mut altered = Proposal::new(2, 1).map();
+    altered.wraps.clear();
+    altered.entries.first_mut().context("missing entry")?.seq += 1;
+    assert!(catalog.propose_repack(&altered, b).is_err());
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
+
+    catalog.propose_repack(&replacement, b)?;
+    catalog.record_pack_copy(replacement.hash, b, intent(&catalog, b)?.attempt)?;
+    catalog.check()?;
+    catalog.record_pack_lost(original.hash, a)?;
+    catalog.reclaim_orphan_pack(original_location.cursor.1)?;
+    let locations = catalog.encoding_sources(chunk, (0, 0))?;
+    let [survivor] = locations.as_slice() else {
+        anyhow::bail!("expected only the replacement location");
+    };
+    assert_eq!(survivor.cursor.0, original_location.cursor.0);
+    assert_eq!(survivor.pack, replacement.hash);
+    assert_eq!(survivor.holders, [b]);
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
+    catalog.check()
+}
+
+#[test]
 fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
     let proposal = Proposal::new(1, 1);

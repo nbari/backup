@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     db::sqlite::SqliteCatalog,
+    engine::pack::merge_range,
     storage::{
         BlobStore, ObjectKey, OtherLength, Store,
         s3::error::{Kind, Op, S3Error},
@@ -25,8 +26,6 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-/// Two requested ranges this close go in one request.
-const RANGE_GAP: u64 = 256 * 1024;
 const KEY_CACHE_LEN: usize = 16;
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 
@@ -119,10 +118,11 @@ fn next_range(plan: &Plan, pack: &Pack, start: u64) -> Result<Option<Range<u64>>
             let range = start..start + encoding.digest.len;
             match merged.as_mut() {
                 None => merged = Some(range),
-                Some(previous) if range.start <= previous.end.saturating_add(RANGE_GAP) => {
-                    previous.end = previous.end.max(range.end);
+                Some(previous) => {
+                    if !merge_range(previous, &range) {
+                        return Ok(merged);
+                    }
                 }
-                Some(_) => return Ok(merged),
             }
         }
         if !more {

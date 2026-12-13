@@ -8,16 +8,19 @@ use super::{
     settle,
 };
 use crate::{
-    db::sqlite::{PackSource, Recorded},
+    db::sqlite::{PackEntry, PackProposal, PackSource, Recorded, Supply},
     engine::{
-        pack::pool::{FinishedPack, PackPool, PackReceiver},
+        pack::{
+            pool::{FinishedPack, PackPool, PackReceiver},
+            repack,
+        },
         seal::{
             Sealing,
             chunks::{Manifest, Resealed},
         },
-        write::write_pack,
+        write::{Place, propose_repack, write_pack_or_repack},
     },
-    storage::{BlobCopy, PackHash, read_pack, spool::Spooled},
+    storage::{BlobCopy, ObjectKey, PackHash, read_pack, spool::Spooled},
     utils::chunk::ChunkHash,
 };
 use anyhow::{Context, anyhow};
@@ -61,6 +64,7 @@ pub(super) struct PackRun {
     /// Serializes pack copies and writes, so one pack cannot be copied while
     /// its proposal is being written to the same targets.
     writer: tokio::sync::Mutex<PackWrites>,
+    backfills: tokio::sync::Mutex<()>,
     #[cfg(test)]
     hooks: testing::Hooks,
 }
@@ -209,6 +213,7 @@ impl PackRun {
             catalog,
             admitted: Arc::from(admitted),
             writer: tokio::sync::Mutex::default(),
+            backfills: tokio::sync::Mutex::default(),
             repair,
             blocked: Vec::new(),
             #[cfg(test)]
@@ -350,7 +355,7 @@ impl PackRun {
             for (chunk, hash) in page {
                 after = chunk;
                 if let Some(hash) = hash {
-                    self.copy_chunk(hash).await?;
+                    self.copy_chunk(hash, Supply::Content(content)).await?;
                 }
             }
         }
@@ -360,8 +365,8 @@ impl PackRun {
             .await
     }
 
-    async fn copy_chunk(&self, hash: ChunkHash) -> Result<()> {
-        let mut writes = self.writer.lock().await;
+    async fn copy_chunk(&self, hash: ChunkHash, supply: Supply) -> Result<()> {
+        let _backfill = self.backfills.lock().await;
         let recorder = &self.recorder;
         let mut after = 0;
         loop {
@@ -384,55 +389,121 @@ impl PackRun {
                 .await?;
             let Some(source) = next else { return Ok(()) };
             after = source.id;
-            self.copy_pack(&mut writes, source).await?;
+            Box::pin(self.copy_pack(&source, supply)).await?;
         }
     }
 
-    async fn copy_pack(&self, writes: &mut PackWrites, source: PackSource) -> Result<()> {
+    async fn copy_pack(&self, source: &PackSource, supply: Supply) -> Result<()> {
         let active = self.active();
         let admitted = self.admitted.clone();
-        let owed_only = self.repair;
-        let mut plan = self
+        let pack = source.id;
+        let holders = self
             .recorder
-            .call(move |catalog| catalog.plan_pack_copy(source.id, &active, &admitted, owed_only))
+            .call(move |catalog| catalog.pack_holders(pack, &admitted))
             .await?;
-        plan.holders.retain(|holder| {
-            !writes.unreadable_holders.contains(holder)
-                && !writes.bad_copies.contains(&(source.id, *holder))
-        });
-        if plan.lacking.is_empty() {
+        if holders.is_empty() {
             return Ok(());
         }
-        for id in plan.holders {
-            let (index, holder) = self
-                .targets
-                .iter()
-                .enumerate()
-                .find(|(_, target)| target.id == id)
-                .context("Missing pack holder")?;
-            if let Some(pack) = self.read_holder(writes, &source, index, holder).await? {
-                return self.write_copies(writes, &pack, &plan.lacking).await;
+        let mut whole_targets = Vec::new();
+        for dest in active {
+            let entries = self
+                .recorder
+                .call(move |catalog| catalog.pack_entries(pack, dest, supply))
+                .await?;
+            if entries.is_empty() {
+                continue;
             }
+            if repack::covers_pack(&entries, source.len) {
+                whole_targets.push(dest);
+            } else if let Some((spool, proposal)) =
+                self.read_copy(source, &holders, &entries).await?
+            {
+                self.write_repack(dest, spool, proposal.context("No proposal for the repack")?)
+                    .await?;
+            }
+        }
+        if !whole_targets.is_empty()
+            && let Some((spool, _)) = self.read_copy(source, &holders, &[]).await?
+        {
+            let mut writes = self.writer.lock().await;
+            let active = self.active();
+            whole_targets.retain(|dest| active.contains(dest));
+            self.write_copies(&mut writes, &spool, &whole_targets)
+                .await?;
         }
         Ok(())
     }
 
-    async fn read_holder(
+    // An empty selection requests the original pack. Keep one checked
+    // spool at a time and leave the writer free while a holder is read.
+    async fn read_copy(
         &self,
-        writes: &mut PackWrites,
+        source: &PackSource,
+        holders: &[i64],
+        entries: &[PackEntry],
+    ) -> Result<Option<(Spooled, Option<PackProposal>)>> {
+        for &holder in holders {
+            let writes = self.writer.lock().await;
+            if writes.unreadable_holders.contains(&holder)
+                || writes.bad_copies.contains(&(source.id, holder))
+            {
+                continue;
+            }
+            drop(writes);
+            let (index, holder) = self
+                .targets
+                .iter()
+                .enumerate()
+                .find(|(_, target)| target.id == holder)
+                .context("Missing pack holder")?;
+            #[cfg(test)]
+            if let Some(attempts) = &self.hooks.read_attempts {
+                attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            let scratch = &self.sealing.scratch;
+            let found = if entries.is_empty() {
+                read_pack(&holder.store, source.hash, source.len, scratch)
+                    .await?
+                    .map(|spool| Some((spool, None)))
+            } else {
+                repack::fetch(
+                    &holder.store,
+                    &ObjectKey::Pack(source.hash, source.len),
+                    entries,
+                    scratch,
+                    false,
+                )
+                .await?
+                .map(|pack| pack.map(|(spool, proposal)| (spool, Some(proposal))))
+            };
+            match found {
+                BlobCopy::Blob(pack) => return Ok(pack),
+                found => self.holder_failed(source, index, holder, found).await?,
+            }
+        }
+        Ok(None)
+    }
+
+    async fn write_repack(&self, dest: i64, spool: Spooled, proposal: PackProposal) -> Result<()> {
+        let mut writes = self.writer.lock().await;
+        if self.active().contains(&dest) {
+            propose_repack(&self.recorder, dest, proposal).await?;
+            self.write_copies(&mut writes, &spool, &[dest]).await?;
+        }
+        Ok(())
+    }
+
+    async fn holder_failed<T: Send>(
+        &self,
         source: &PackSource,
         index: usize,
         holder: &Target,
-    ) -> Result<Option<Spooled>> {
+        found: BlobCopy<T>,
+    ) -> Result<()> {
         let hash = source.hash;
-        #[cfg(test)]
-        if let Some(attempts) = &self.hooks.read_attempts {
-            attempts.fetch_add(1, Ordering::Relaxed);
-        }
-        let found = read_pack(&holder.store, hash, source.len, &self.sealing.scratch).await?;
         let damaged = matches!(found, BlobCopy::Damaged);
         let (reason, lost) = match found {
-            BlobCopy::Blob(pack) => return Ok(Some(pack)),
+            BlobCopy::Blob(_) => return Ok(()),
             BlobCopy::Gone => (format!("pack {hash} is gone. Run verify --repair"), true),
             BlobCopy::Damaged => (
                 format!("pack {hash} is damaged. Run verify --repair --deep"),
@@ -442,15 +513,53 @@ impl PackRun {
         };
         if self.repair && lost {
             let dest_id = holder.id;
+            if damaged {
+                if !self.active().contains(&dest_id) {
+                    let mut writes = self.writer.lock().await;
+                    writes.bad_copies.insert((source.id, dest_id));
+                    writes.damaged_copies += 1;
+                    writes.lost_copies += 1;
+                    return Ok(());
+                }
+                match repack::salvage(
+                    &self.recorder,
+                    &self.sealing.scratch,
+                    &holder.store,
+                    source.id,
+                    &ObjectKey::Pack(hash, source.len),
+                )
+                .await?
+                {
+                    BlobCopy::Blob(Some((spool, proposal))) => {
+                        self.write_repack(dest_id, spool, proposal).await?;
+                    }
+                    BlobCopy::Unread(err) => {
+                        fail(
+                            &self.failures,
+                            index,
+                            &format!("cannot salvage pack {hash}: {err:#}"),
+                        );
+                        self.writer.lock().await.unreadable_holders.insert(dest_id);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                if !self.active().contains(&dest_id) {
+                    return Ok(());
+                }
+            }
             self.recorder
                 .call(move |catalog| catalog.record_pack_lost(hash, dest_id))
                 .await?;
+            let mut writes = self.writer.lock().await;
             writes.late_loss = Some(source.id);
+            writes.bad_copies.insert((source.id, dest_id));
             writes.lost_copies += 1;
             writes.damaged_copies += usize::from(damaged);
-            return Ok(None);
+            return Ok(());
         }
 
+        let mut writes = self.writer.lock().await;
         tracing::warn!("{}: {reason}", holder.name);
         if lost {
             self.failures
@@ -472,7 +581,7 @@ impl PackRun {
         } else {
             writes.unreadable_holders.insert(holder.id);
         }
-        Ok(None)
+        Ok(())
     }
 
     async fn drain(self: Arc<Self>, receiver: PackReceiver) -> Result<bool> {
@@ -534,23 +643,42 @@ impl PackRun {
             if !to.contains(&target.id) {
                 continue;
             }
-            #[cfg(test)]
-            if let Some(hook) = &self.hooks.before_write {
-                hook(target.id, hash)?;
+            let place = Place {
+                dest_id: target.id,
+                name: &target.name,
+                store: &target.store,
+            };
+            let (wrote, repacked) = write_pack_or_repack(
+                &self.recorder,
+                &place,
+                &self.sealing.scratch,
+                pack,
+                |hash| {
+                    let _ = hash;
+                    #[cfg(test)]
+                    if let Some(hook) = &self.hooks.before_write {
+                        hook(target.id, hash)?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            if repacked && self.repair {
+                writes
+                    .conflicts
+                    .push(crate::engine::write::pack_conflict(hash, &target.name));
             }
-            let why = match write_pack(&self.recorder, &target.store, target.id, pack).await? {
+            let why = match wrote {
                 Wrote::Copy => {
                     *writes.copies.entry(target.id).or_default() += 1;
-                    stored = true;
+                    if repacked {
+                        writes.stored += 1;
+                    } else {
+                        stored = true;
+                    }
                     continue;
                 }
                 Wrote::Refused(reason) => reason,
-                Wrote::Foreign if self.repair => {
-                    writes
-                        .conflicts
-                        .push(crate::engine::write::pack_conflict(hash, &target.name));
-                    continue;
-                }
                 Wrote::Foreign => format!("another object is at the name of pack {hash}"),
                 Wrote::Failed(err) => format!("cannot store pack {hash}: {err:#}"),
             };
@@ -560,26 +688,13 @@ impl PackRun {
         Ok(())
     }
 
-    // During the scan, each chunk hash can select a pack to copy as soon
-    // as it is known. The store phase has already tried that by manifest.
-    fn need_encoding(&self, hash: ChunkHash, look_for_copy: bool, handle: &Handle) -> Result<bool> {
+    fn need_encoding(&self, hash: ChunkHash) -> Result<bool> {
         let active = self.active();
         if self.repair {
-            return self.catalog.repair_chunk_needed(hash, &active);
+            self.catalog.repair_chunk_needed(hash, &active)
+        } else {
+            self.catalog.chunk_needed(hash, &active)
         }
-        if active.is_empty() || !self.catalog.chunk_needed(hash, &active)? {
-            return Ok(false);
-        }
-        if look_for_copy
-            && self
-                .catalog
-                .next_pack_source(hash, 0, &self.admitted)?
-                .is_some()
-        {
-            handle.block_on(self.copy_chunk(hash))?;
-            return self.catalog.chunk_needed(hash, &self.active());
-        }
-        Ok(true)
     }
 
     /// Keep one page of at most 128 preceding file entries and their content
@@ -680,7 +795,6 @@ impl PackRun {
         sender: &mpsc::Sender<SealJob>,
     ) -> Result<Resealed> {
         let (run, pool) = (self.clone(), pool.clone());
-        let handle = Handle::current();
         seal_job(sender, move || {
             let mut worker = pool.checkout().context("No pack worker available")?;
             let needed = |hash| {
@@ -688,7 +802,7 @@ impl PackRun {
                 if let Some(hook) = &run.hooks.before_seal_lookup {
                     hook()?;
                 }
-                run.need_encoding(hash, false, &handle)
+                run.need_encoding(hash)
             };
             let chunks =
                 run.sealing
@@ -792,12 +906,25 @@ impl ScanPacking {
             if let Some(hook) = &self.run.hooks.before_seal_lookup {
                 hook()?;
             }
-            self.run.need_encoding(hash, true, &self.handle)
+            self.run.need_encoding(hash)
+        };
+        let backfill = |hash| {
+            let active = self.run.active();
+            if !active.is_empty()
+                && self
+                    .run
+                    .catalog
+                    .can_backfill(hash, &active, &self.run.admitted)?
+            {
+                self.handle
+                    .block_on(self.run.copy_chunk(hash, Supply::Chunk(hash)))?;
+            }
+            Ok(())
         };
         let chunked = self
             .run
             .sealing
-            .chunk_opened(file, needed, &mut worker, stop)?;
+            .chunk_opened(file, backfill, needed, &mut worker, stop)?;
         worker.check_in();
         Ok(chunked)
     }

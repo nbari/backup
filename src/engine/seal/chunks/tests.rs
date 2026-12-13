@@ -22,6 +22,7 @@ fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
     let stop = AtomicBool::default();
     let result = sealing.chunk_opened(
         &mut file,
+        |_| Ok(()),
         |_| {
             stop.store(true, Ordering::Relaxed);
             Ok(true)
@@ -59,6 +60,7 @@ fn a_file_changed_during_resealing_supplies_only_matching_chunks() -> Result<()>
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (_, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
+        |_| Ok(()),
         |_| Ok(false),
         &mut worker,
         &AtomicBool::default(),
@@ -107,6 +109,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
+        |_| Ok(()),
         |_| Ok(true),
         &mut worker,
         &AtomicBool::default(),
@@ -192,6 +195,7 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
+        |_| Ok(()),
         |_| Ok(false),
         &mut worker,
         &AtomicBool::default(),
@@ -228,6 +232,7 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
             assert!(shared.checkout().is_none());
             let (found, manifest) = sealing.chunk_opened(
                 fs::File::open(&path)?,
+                |_| Ok(()),
                 |_| Ok(true),
                 &mut worker,
                 &AtomicBool::default(),
@@ -270,6 +275,7 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
         let mut asked = 0;
         let (found, manifest) = sealing.chunk_opened(
             fs::File::open(&path)?,
+            |_| Ok(()),
             |_| {
                 asked += 1;
                 Ok(false)
@@ -325,6 +331,7 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
         let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
         let (found, manifest) = sealing.chunk_opened(
             fs::File::open(&path)?,
+            |_| Ok(()),
             |_| Ok(true),
             &mut worker,
             &AtomicBool::default(),

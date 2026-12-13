@@ -575,6 +575,17 @@ pub enum BlobCopy<B> {
     Unread(anyhow::Error),
 }
 
+impl<B> BlobCopy<B> {
+    pub(crate) fn map<T>(self, f: impl FnOnce(B) -> T) -> BlobCopy<T> {
+        match self {
+            Self::Blob(bytes) => BlobCopy::Blob(f(bytes)),
+            Self::Damaged => BlobCopy::Damaged,
+            Self::Gone => BlobCopy::Gone,
+            Self::Unread(err) => BlobCopy::Unread(err),
+        }
+    }
+}
+
 /// Read and spool a whole pack, comparing both its length and hash.
 ///
 /// # Errors

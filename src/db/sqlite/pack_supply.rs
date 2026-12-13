@@ -1,9 +1,12 @@
 //! Read the recorded pack copies that can supply a run.
 
-use super::{SqliteCatalog, joined_path};
+use super::{PackEntry, SqliteCatalog, joined_path};
 use crate::{
     storage::PackHash,
-    utils::{chunk::ChunkHash, hash::ContentId},
+    utils::{
+        chunk::ChunkHash,
+        hash::{BlobDigest, ContentId},
+    },
 };
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
@@ -20,6 +23,15 @@ pub(crate) struct CopyPlan {
     pub lacking: Vec<i64>,
 }
 
+/// The chunks a particular supply pass may take from a pack.
+#[derive(Clone, Copy)]
+pub(crate) enum Supply {
+    Content(i64),
+    Chunk(ChunkHash),
+    Repair,
+    All,
+}
+
 const PAGE: i64 = 128;
 
 pub(crate) struct ActiveFile {
@@ -34,9 +46,8 @@ fn destination_ids(at: &[i64]) -> String {
     format!("[{ids}]")
 }
 
-// Every answer about coverage comes from counted copies. Intents can only
-// rule out a destination for a particular pack. The aliases in this
-// predicate must be distinct from those in its callers.
+// Every answer about coverage comes from counted copies. The aliases in
+// this predicate must be distinct from those in its callers.
 macro_rules! missing {
     ($chunk:literal, $dest:literal) => {
         concat!(
@@ -372,9 +383,6 @@ impl SqliteCatalog {
                  SELECT 1 FROM json_each(?2) AS d
                  WHERE NOT EXISTS (
                      SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id AND dest_id = d.value
-                 ) AND NOT EXISTS (
-                     SELECT 1 FROM WriteIntents
-                     WHERE pack_id = p.pack_id AND dest_id = d.value AND state = 'conflict'
                  ) AND EXISTS (
                      SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
                      WHERE pe.pack_id = p.pack_id AND EXISTS (
@@ -432,6 +440,37 @@ impl SqliteCatalog {
         Ok(work)
     }
 
+    pub(crate) fn can_backfill(
+        &self,
+        hash: ChunkHash,
+        at: &[i64],
+        readers: &[i64],
+    ) -> Result<bool> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .prepare_cached(concat!(
+                "SELECT EXISTS (
+              SELECT 1 FROM Chunks AS h
+              WHERE h.hash = ?1 AND EXISTS (
+                SELECT 1 FROM Encodings AS e CROSS JOIN PackEntries AS pe USING (enc_id)
+                CROSS JOIN PackCopies AS pc USING (pack_id)
+                WHERE e.chunk_id = h.chunk_id AND pc.state IN ('uploaded', 'verified')
+                  AND pc.dest_id IN (SELECT value FROM json_each(?3))
+              ) AND EXISTS (
+                SELECT 1 FROM json_each(?2) AS d WHERE ",
+                missing!("h.chunk_id", "d.value"),
+                "))"
+            ))?
+            .query_row(
+                params![
+                    hash.as_bytes().as_slice(),
+                    destination_ids(at),
+                    destination_ids(readers)
+                ],
+                |row| row.get(0),
+            )?)
+    }
+
     pub(crate) fn next_pack_source(
         &self,
         hash: ChunkHash,
@@ -465,14 +504,88 @@ impl SqliteCatalog {
             .optional()?)
     }
 
-    /// Take the pack once for every active target missing any of its chunks.
-    /// A known conflict at its name leaves those chunks to another pack.
+    pub(crate) fn pack_entries(
+        &self,
+        pack: i64,
+        dest: i64,
+        supply: Supply,
+    ) -> Result<Vec<PackEntry>> {
+        let conn = self.pool.get()?;
+        let (scope, content, chunk) = match supply {
+            Supply::Content(id) => (1, Some(id), None),
+            Supply::Chunk(hash) => (2, None, Some(*hash.as_bytes())),
+            Supply::Repair => (3, None, None),
+            Supply::All => (0, None, None),
+        };
+        let mut query = conn.prepare_cached(concat!(
+            "SELECT c.hash, c.size, k.ident, e.seq, e.codec, pe.offset, e.enc_len, e.enc_hash
+             FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
+             CROSS JOIN Chunks AS c USING (chunk_id) CROSS JOIN Keys AS k USING (key_id)
+             WHERE pe.pack_id = ?1 AND CASE ?3 WHEN 0 THEN 1 ELSE ",
+            missing!("e.chunk_id", "?2"),
+            " AND CASE ?3
+                 WHEN 1 THEN EXISTS (
+                     SELECT 1 FROM ContentChunks AS cc
+                     WHERE cc.content_id = ?4 AND cc.chunk_id = e.chunk_id
+                 )
+                 WHEN 2 THEN c.hash = ?5
+                 WHEN 3 THEN EXISTS (
+                     SELECT 1 FROM ContentChunks AS cc
+                     CROSS JOIN Entries AS f ON f.content_id = cc.content_id
+                     WHERE cc.chunk_id = e.chunk_id
+                 )
+             END END ORDER BY pe.offset"
+        ))?;
+        let mut rows = query.query(params![pack, dest, scope, content, chunk])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(PackEntry {
+                chunk: ChunkHash::from_bytes(row.get(0)?),
+                size: u64::from(row.get::<_, u32>(1)?),
+                key: row.get(2)?,
+                seq: u64::try_from(row.get::<_, i64>(3)?)?,
+                codec: row.get(4)?,
+                offset: u64::from(row.get::<_, u32>(5)?),
+                digest: BlobDigest {
+                    len: u64::from(row.get::<_, u32>(6)?),
+                    hash: row.get(7)?,
+                },
+            });
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn pack_source(&self, hash: PackHash) -> Result<PackSource> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .prepare_cached("SELECT pack_id, len FROM Packs WHERE hash = ?1")?
+            .query_one([hash.as_bytes().as_slice()], |row| {
+                Ok(PackSource {
+                    id: row.get(0)?,
+                    hash,
+                    len: u64::from(row.get::<_, u32>(1)?),
+                })
+            })?)
+    }
+
+    pub(crate) fn pack_holders(&self, pack: i64, readers: &[i64]) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "SELECT d.value FROM json_each(?2) AS d WHERE EXISTS (
+                SELECT 1 FROM PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
+                  AND pc.state IN ('uploaded', 'verified')
+             )",
+        )?;
+        let rows = query.query_map(params![pack, destination_ids(readers)], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Locate copies to confirm at their original name during repair.
     pub(crate) fn plan_pack_copy(
         &self,
         pack: i64,
         at: &[i64],
         readers: &[i64],
-        owed_only: bool,
     ) -> Result<CopyPlan> {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(concat!(
@@ -481,25 +594,17 @@ impl SqliteCatalog {
                    AND pc.state IN ('uploaded', 'verified')
              ), d.value IN (SELECT value FROM json_each(?2)) AND NOT EXISTS (
                  SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = d.value
-             ) AND NOT EXISTS (
-                 SELECT 1 FROM WriteIntents WHERE pack_id = ?1 AND dest_id = d.value
-                   AND state = 'conflict'
              ) AND EXISTS (
                  SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
-                 WHERE pe.pack_id = ?1 AND (NOT ?4 OR EXISTS (
+                 WHERE pe.pack_id = ?1 AND EXISTS (
                      SELECT 1 FROM ContentChunks AS c
                      CROSS JOIN Entries AS f ON f.content_id = c.content_id
                      WHERE c.chunk_id = e.chunk_id
-                 )) AND ",
+                 ) AND ",
             missing!("e.chunk_id", "d.value"),
             ") FROM json_each(?3) AS d"
         ))?;
-        let mut rows = query.query(params![
-            pack,
-            destination_ids(at),
-            destination_ids(readers),
-            owed_only
-        ])?;
+        let mut rows = query.query(params![pack, destination_ids(at), destination_ids(readers)])?;
         let mut plan = CopyPlan {
             holders: Vec::new(),
             lacking: Vec::new(),
