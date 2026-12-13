@@ -36,13 +36,10 @@ fn count(log: &[String], what: &str) -> usize {
     log.iter().filter(|entry| entry.starts_with(what)).count()
 }
 
-/// A whole read counts the object as another one only when its answer
-/// describes the object as a look would (its length, `ETag` and date) and
-/// answers the read that was sent (no range); otherwise it says nothing of
-/// the copy, and a create that finds the object at its name does not take
-/// it for a conflict.
+/// A whole read needs its length and must answer without a range. A
+/// different length needs corroboration from the body and a listing.
 #[tokio::test]
-async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> {
+async fn a_whole_read_needs_its_length_and_corroboration_for_a_mismatch() -> Result<()> {
     let (mock, store) = store().await?;
     let blob = bytes(3000);
     let key = pack_key(&blob);
@@ -76,9 +73,8 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
         .unwrap_err();
     assert!(err.downcast_ref::<AlreadyThere>().is_none(), "{err:#}");
 
-    // Another length, without the ETag or the date of the object, or
-    // answered with a range that the whole read did not ask for: nothing is
-    // told, every time.
+    // A different length the listing cannot corroborate, or a range the
+    // whole read did not ask for, leaves the read undecided.
     let longer = bytes(3005);
     let answers = [
         Reply::new(200).body(longer.clone()),
@@ -118,8 +114,7 @@ async fn a_whole_read_tells_another_object_only_as_a_look_would() -> Result<()> 
         );
     }
 
-    // Another length, described as a look describes it and borne out by
-    // its body: another object.
+    // The different length agrees with the body and the listing.
     mock.hook(|_, _| None);
     mock.state().objects.insert(store.name(&key), bytes(3005));
     assert!(matches!(
@@ -660,8 +655,8 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
 
 /// Another length counts only when the body bears it out, read no further
 /// than the blob would be (a shorter object to its end, a longer one past the
-/// blob, however long it says it is), and a listing has the object at that
-/// length: a page that stands in for the object is not another object.
+/// blob, however long it says it is), and a listing agrees on its length
+/// and strong tag.
 #[tokio::test]
 async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
     let (mock, store) = store().await?;
@@ -689,6 +684,12 @@ async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
         (described("1000000000000", 3001), 3001, 3000, false),
         (described("2000", 2000), 1000, 2000, false),
         (described("2000", 2000), 2000, 2000, true),
+        (
+            Reply::new(200).header("ETag", "W/\"t\"").body(bytes(2000)),
+            2000,
+            2000,
+            false,
+        ),
         (described("0", 0), 0, 0, true),
         // A page in front of the bucket: whole, described, and not what the
         // bucket has.
@@ -698,7 +699,17 @@ async fn another_length_is_borne_out_by_the_body_and_a_listing() -> Result<()> {
     for (answer, delivered, held, other) in cases {
         mock.state().objects.insert(name.clone(), bytes(held));
         let sent = answer.clone();
-        mock.hook(move |request, _| is_get(request).then(|| Answer::Cut(sent.clone(), delivered)));
+        mock.hook(move |request, state| {
+            if is_get(request) {
+                return Some(Answer::Cut(sent.clone(), delivered));
+            }
+            request.query.contains_key("list-type").then(|| {
+                let mut reply = state.answer(request);
+                reply.body =
+                    with_etags(&String::from_utf8_lossy(&reply.body), "\"t\"").into_bytes();
+                reply.into()
+            })
+        });
         let copy = check_object(&store, &key, digest).await?;
         let err = store
             .create_spooled(&key, &Spooled::of(blob.clone()))
@@ -828,33 +839,38 @@ fn with_etags(body: &str, tag: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_weak_tag_can_confirm_a_create_conflict() -> Result<()> {
+async fn a_weak_get_tag_leaves_mismatching_bytes_undecided() -> Result<()> {
     let (mock, store) = store().await?;
     let bytes = b"original".to_vec();
     let key = pack_key(&bytes);
     let blob = Spooled::of(bytes.clone());
-    let name = store.name(&key);
-    mock.state().objects.insert(name.clone(), bytes);
-    mock.hook(|req, state| {
-        let tag = "W/\"x\"";
-        if is_get(req) {
-            let mut reply = state.answer(req);
-            reply
-                .headers
-                .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
-            return Some(reply.header("ETag", tag).into());
+    mock.state().objects.insert(store.name(&key), bytes);
+    for stale in [false, true] {
+        mock.hook(move |req, state| {
+            if is_get(req) {
+                let mut reply = state.answer(req);
+                reply
+                    .headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+                if stale {
+                    reply.body = b"modified".to_vec();
+                }
+                return Some(reply.header("ETag", "W/\"x\"").into());
+            }
+            req.query.contains_key("list-type").then(|| {
+                let mut reply = state.answer(req);
+                reply.body =
+                    with_etags(&String::from_utf8_lossy(&reply.body), "\"x\"").into_bytes();
+                reply.into()
+            })
+        });
+        let result = store.create_spooled(&key, &blob).await;
+        if stale {
+            assert!(result.is_err_and(|err| err.is::<Undecided>()));
+        } else {
+            result?;
         }
-        req.query.contains_key("list-type").then(|| {
-            let mut reply = state.answer(req);
-            reply.body = with_etags(&String::from_utf8_lossy(&reply.body), tag).into_bytes();
-            reply.into()
-        })
-    });
-
-    store.create_spooled(&key, &blob).await?;
-    mock.state().objects.insert(name, b"modified".to_vec());
-    let result = store.create_spooled(&key, &blob).await;
-    assert!(result.is_err_and(|err| err.is::<AlreadyThere>()));
+    }
     Ok(())
 }
 
@@ -967,8 +983,8 @@ async fn a_small_whole_read_needs_a_description() -> Result<()> {
     Ok(())
 }
 
-/// A whole read is the object only from an answer that describes it (its
-/// `ETag` and date): a page of the blob's length is not other bytes there.
+/// A page of the blob's length needs a strong tag before a listing can
+/// confirm its bytes are at the pack's name.
 #[tokio::test]
 async fn a_whole_read_without_a_description_says_nothing() -> Result<()> {
     let (mock, store) = store().await?;

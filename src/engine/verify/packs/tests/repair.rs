@@ -1861,13 +1861,11 @@ async fn intact_s3_orphans_are_adopted_with_weak_or_missing_get_tags() -> Result
         assert!(!backup.copies(remote)?.contains(&hash));
         fs::remove_file(backup.source.join("a"))?;
         let name = hash.to_hex();
-        let mut first_whole = true;
         mock::shared().0.add_hook(move |req, state| {
             if req.method != "GET"
                 || !req.key.starts_with(&prefix)
                 || !req.key.ends_with(&name)
                 || req.headers.contains_key("range")
-                || !std::mem::take(&mut first_whole)
             {
                 return None;
             }
@@ -1884,6 +1882,7 @@ async fn intact_s3_orphans_are_adopted_with_weak_or_missing_get_tags() -> Result
         let report = backup.repair(Depth::Bytes).await?;
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!((report.damaged, report.missing), (0, 0));
+        assert_eq!(backup.catalog()?.write_intents(&[remote])?, []);
         let copies = backup.copies(remote)?;
         assert_eq!(copies.len(), 2);
         assert!(copies.contains(&hash));

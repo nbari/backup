@@ -196,6 +196,57 @@ async fn an_s3_stop_at_or_after_put_is_reconciled() -> Result<()> {
 }
 
 #[tokio::test]
+async fn uncertain_s3_create_keeps_the_attempt_until_tagless_confirmation() -> Result<()> {
+    let fx = Fixture::new()?;
+    let (mock, store) = s3::mocked().await?;
+    let store = Store::S3(store);
+    let (pack, key) = fx.propose()?;
+    store_pack(&store, &pack).await?;
+    let pending = fx.intent()?;
+    mock.hook(|req, state| {
+        if req.method != "GET" || req.key.is_empty() {
+            return None;
+        }
+        let mut reply = state.answer(req);
+        let (_, tag) = reply
+            .headers
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))?;
+        tag.insert_str(0, "W/");
+        *reply.body.last_mut()? ^= 1;
+        Some(reply.into())
+    });
+
+    let place = Place {
+        dest_id: fx.dest,
+        name: "destination",
+        store: &store,
+    };
+    let (wrote, resalted) =
+        write_pack_or_repack(&fx.recorder, &place, &fx.scratch, &pack, |_| Ok(())).await?;
+    assert!(matches!(wrote, Wrote::Failed(err) if err.is::<crate::storage::Undecided>()));
+    assert!(!resalted);
+    assert_eq!(fx.intent()?, pending);
+    assert_eq!(fx.copies()?, 0);
+    assert!(matches!(key, ObjectKey::Pack(hash, _) if fx.catalog.pack_source(hash).is_ok()));
+    assert_eq!(mock.state().objects.len(), 1);
+    assert_eq!(fx.reconcile(&store).await?.len(), 1);
+    assert_eq!(fx.intent()?, pending);
+
+    mock.hook(|req, state| {
+        if req.method != "GET" || req.key.is_empty() {
+            return None;
+        }
+        let mut reply = state.answer(req);
+        reply
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("etag"));
+        Some(reply.into())
+    });
+    fx.check_stop(&store, &key, true).await
+}
+
+#[tokio::test]
 async fn a_stop_before_record_leaves_a_pack_for_reconciliation() -> Result<()> {
     let (mock, s3) = s3::mocked().await?;
     for store in [None, Some(Store::S3(s3))] {

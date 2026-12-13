@@ -111,22 +111,14 @@ impl S3Store {
         }
     }
 
-    /// What is under `key` compared with `blob`, read whole. Only a read of
-    /// the same length read to its end (and, resumed, checked), or one of
-    /// another length whose body bears it out (read no further than the
-    /// blob and a chunk), tells another object,
-    /// and only a listing that confirms a 404 tells nothing; a read that
-    /// fails otherwise is that error.
+    /// What is under `key` compared with `blob`. Matching bytes prove the
+    /// object. A mismatch requires a listing with the length and strong
+    /// tag of the read, and a 404 requires a listing to confirm absence.
     pub(super) async fn compare(&self, key: &ObjectKey, blob: &Spooled) -> Result<Compared> {
         let wanted = blob.digest();
         match self.read_digest(key, wanted.len).await {
             Ok((digest, _)) if digest == wanted => Ok(Compared::Same),
-            // A matching weak tag can corroborate a create conflict. Only
-            // the matching digest above can confirm the object as ours.
-            Ok((_, tag)) => match self
-                .listed_as_for_create(key, wanted.len, tag.as_deref())
-                .await
-            {
+            Ok((_, tag)) => match self.listed_as(key, wanted.len, tag.as_deref()).await {
                 Ok(true) => Ok(Compared::Other),
                 Ok(false) => Err(super::read::undecided(self.error(
                     Op::Get,
