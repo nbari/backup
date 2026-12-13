@@ -31,7 +31,7 @@ pub(crate) struct Repack {
 }
 
 impl Repack {
-    fn new(scratch: &Scratch) -> Result<Self> {
+    pub(super) fn new(scratch: &Scratch) -> Result<Self> {
         Ok(Self {
             spool: start_pack(scratch.growing_pack_spool(PACK_MAX))?,
             entries: Vec::new(),
@@ -54,6 +54,26 @@ impl Repack {
     }
 
     fn append(&mut self, entry: PackEntry, bytes: &Spooled, base: u64) -> Result<bool> {
+        self.append_from(entry, bytes, base, false)
+    }
+
+    /// A merge discards the output on a bad extent, so it can hash as it
+    /// copies from disk without first reading the extent to check it.
+    pub(super) fn append_for_merge(&mut self, entry: PackEntry, bytes: &Spooled) -> Result<()> {
+        ensure!(
+            self.append_from(entry, bytes, 0, true)?,
+            "Invalid encoding in a partial pack"
+        );
+        Ok(())
+    }
+
+    fn append_from(
+        &mut self,
+        entry: PackEntry,
+        bytes: &Spooled,
+        base: u64,
+        discard_on_damage: bool,
+    ) -> Result<bool> {
         let offset = entry
             .offset
             .checked_sub(base)
@@ -67,8 +87,16 @@ impl Repack {
                 return Ok(false);
             }
             self.spool.write_all(encoding)?;
-        } else if !self.append_spooled(entry, bytes, offset)? {
-            return Ok(false);
+        } else {
+            let valid = if discard_on_damage {
+                let mut read = |out: &mut [u8], pos| bytes.read_at(out, pos);
+                self.hash_extent(entry, offset, &mut read, true)?.as_bytes() == &entry.digest.hash
+            } else {
+                self.append_spooled(entry, bytes, offset)?
+            };
+            if !valid {
+                return Ok(false);
+            }
         }
         self.entries.push(PackEntry {
             offset: self.len,

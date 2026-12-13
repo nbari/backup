@@ -2326,3 +2326,5 @@ async fn eight_partial_packs_share_a_batch_under_budget_pressure() -> Result<()>
     assert_eq!(backup.restored(first.version, &path).await?, [0]);
     Ok(())
 }
+
+mod merge;

@@ -6,7 +6,7 @@ use crate::{
     storage::spool::{Scratch, Spooled},
     utils::chunk::ChunkHash,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 use x25519_dalek::PublicKey;
+
+mod merge;
 
 #[derive(Debug)]
 pub(crate) struct PackWriterStopped;
@@ -107,9 +109,9 @@ impl PackPool {
     /// Set aside one worker per sealing task that can run concurrently.
     /// The writer drains the queue on its own task until `recv` returns
     /// `None`. A full queue blocks builders even when their packs spill.
-    /// Once all file tasks return their workers, check out and finish every
-    /// worker, then drop the pool to close the queue. The writer checks for
-    /// losses through the receiver after it has settled every pack.
+    /// Once all file tasks return their workers, finish the pool and drop it
+    /// to close the queue. The writer checks the receiver for losses after
+    /// it has settled every pack.
     /// Dropping the receiver lets blocked workers stop if the writer fails.
     pub(crate) fn new(
         scratch: Scratch,
@@ -149,6 +151,58 @@ impl PackPool {
             builder,
             settled: false,
         })
+    }
+
+    /// Merge the workers' unproposed partial packs after all tasks return.
+    /// Call on a dedicated thread while the writer drains the queue.
+    pub(crate) fn finish(
+        &self,
+        workers: usize,
+        before_copy: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let builders = {
+            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            ensure!(idle.len() == workers, "Some pack workers have not returned");
+            std::mem::take(&mut *idle)
+        };
+        let mut partials = Vec::new();
+        let mut result = Ok(());
+        for builder in builders.into_iter().flatten() {
+            match self.finish_builder(builder) {
+                Ok(pack) => partials.extend(pack),
+                Err(err) => result = result.and(Err(err)),
+            }
+        }
+        let sent = merge::send(self, partials, before_copy);
+        result.and(sent)
+    }
+
+    fn finish_builder(&self, mut builder: PackBuilder) -> Result<Option<FinishedPack>> {
+        if builder.entries.is_empty() {
+            return Ok(None);
+        }
+        let claims = PackClaims {
+            chunks: Arc::clone(&self.chunks),
+            hashes: std::mem::take(&mut builder.chunks),
+        };
+        let (spool, proposal) = builder.finish(&self.recipient)?;
+        Ok(Some(FinishedPack {
+            spool,
+            proposal,
+            claims,
+        }))
+    }
+
+    fn send(&self, pack: FinishedPack) -> Result<()> {
+        #[cfg(test)]
+        if let Some(signal) = &self.test_queue_full
+            && self.finished.capacity() == 0
+        {
+            signal.notify_one();
+        }
+        self.finished
+            .blocking_send(pack)
+            .map_err(|_| PackWriterStopped.into())
     }
 
     #[cfg(test)]
@@ -249,8 +303,7 @@ impl PackWorker {
             .push(self.builder.take());
     }
 
-    /// Send the last partial pack and retire the worker. Check the result.
-    /// Call from `spawn_blocking` or a dedicated thread only.
+    /// Send this worker's partial pack and retire its slot.
     pub(crate) fn finish(mut self) -> Result<()> {
         self.settled = true;
         Self::send_pack(&self.pool, &mut self.builder, None)
@@ -261,34 +314,17 @@ impl PackWorker {
         builder: &mut Option<PackBuilder>,
         claim: Option<Claim<'_>>,
     ) -> Result<()> {
-        let Some(mut builder) = builder.take() else {
+        let Some(builder) = builder.take() else {
             return Ok(());
         };
-        if builder.entries.is_empty() {
+        let Some(pack) = pool.finish_builder(builder)? else {
             return Ok(());
-        }
-        let claims = PackClaims {
-            chunks: Arc::clone(&pool.chunks),
-            hashes: std::mem::take(&mut builder.chunks),
         };
-        let (spool, proposal) = builder.finish(&pool.recipient)?;
         // The writer can release after settling the writes at all destinations.
         if let Some(claim) = claim {
             claim.complete();
         }
-        #[cfg(test)]
-        if let Some(signal) = &pool.test_queue_full
-            && pool.finished.capacity() == 0
-        {
-            signal.notify_one();
-        }
-        pool.finished
-            .blocking_send(FinishedPack {
-                spool,
-                proposal,
-                claims,
-            })
-            .map_err(|_| PackWriterStopped.into())
+        pool.send(pack)
     }
 }
 

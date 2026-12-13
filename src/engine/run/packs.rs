@@ -766,7 +766,7 @@ impl PackWriters {
         self.packing.clone()
     }
 
-    /// Flush the partial packs after all file tasks return their workers.
+    /// Merge the partial packs after all file tasks return their workers.
     /// The writer keeps draining while they finish and reports any loss.
     pub(super) async fn finish(self) -> Result<()> {
         let Self {
@@ -776,8 +776,19 @@ impl PackWriters {
             sealers,
         } = self;
         let pool = packing.pool.clone();
-        let finish = seal_job(&sealers.send, move || finish_workers(&pool, workers)).await;
         let run = packing.run.clone();
+        #[cfg(test)]
+        let before_copy = run.hooks.before_merge_copy.clone();
+        let finish = seal_job(&sealers.send, move || {
+            pool.finish(workers, || {
+                #[cfg(test)]
+                if let Some(hook) = &before_copy {
+                    hook()?;
+                }
+                Ok(())
+            })
+        })
+        .await;
         drop(packing);
         let drained = writer.await;
         sealers.join().await?;
@@ -938,6 +949,8 @@ pub(in crate::engine) mod testing {
         pub scratch: Option<crate::storage::spool::Scratch>,
         pub source_opened: Option<SourceOpened>,
         pub before_write: Option<BeforeWrite>,
+        pub before_merge_copy: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+        pub scan_workers: Option<usize>,
         pub before_seal_lookup: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub pack_plans: Option<Arc<AtomicUsize>>,
         pub read_attempts: Option<Arc<AtomicUsize>>,

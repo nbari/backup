@@ -76,6 +76,10 @@ pub use crate::engine::walk::IgnoreRules;
 
 #[must_use]
 pub fn scan_worker_count() -> usize {
+    #[cfg(test)]
+    if let Ok(Some(workers)) = packs::testing::HOOKS.try_with(|hooks| hooks.scan_workers) {
+        return workers;
+    }
     // Logical parallelism available to this process. `available_parallelism`
     // returns a `NonZeroUsize` (always ≥ 1) and respects the CPU affinity mask;
     // fall back to 1 if it can't be queried. Reserve 2 threads for the async
