@@ -802,6 +802,209 @@ async fn corrupt_s3_bulk_bytes_are_retried_by_exact_range() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_refused_exact_retry_keeps_a_completed_s3_prefetch() -> Result<()> {
+    use crate::engine::restore::packs::{Event, WATCH};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::{sync::oneshot, time::timeout};
+
+    let fx = backup(1)?;
+    let (a, b, c) = (b"alpha", b"bravo", b"charlie");
+    let gap: Vec<u8> = (0..512 * 1024).map(|_| rand::random()).collect();
+    let pack = pack_chunks(&fx, &[a, b, &gap, c]).await?;
+    fx.put("a", b"previous alpha")?;
+    fx.put("b", b)?;
+    fx.put("c", c)?;
+    fx.run().await?;
+    fx.put("a", a)?;
+    fx.run().await?;
+    let damaged = encoding(&fx, a, 0)?;
+    let path = pack_path(&fx, 0, &damaged)?;
+    damage_encoding(&path, &damaged)?;
+    let [first, second, _, distant] = pack.entries.as_slice() else {
+        return Err(anyhow!("unexpected pack layout"));
+    };
+    let ranges = [
+        first.offset..second.offset + second.digest.len,
+        distant.offset..distant.offset + distant.digest.len,
+        first.offset..first.offset + first.digest.len,
+    ];
+    let (listener, source) = loopback_source(&fx).await?;
+    let sources = [source];
+    let out = fx.out("refused-retry");
+    let context = read_context(&fx, &out, &sources)?;
+    let selection = select(&fx.cfg, "t", None, Some(2))?.ok_or_else(|| anyhow!("no version"))?;
+    let (finished, prefetched) = oneshot::channel();
+    let server = serve_ranges_until_retry_refused(listener, fs::read(path)?, ranges, prefetched);
+    let finished = std::sync::Mutex::new(Some(finished));
+    let fetched = AtomicUsize::new(0);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let mut report = RestoreReport::default();
+    let restore = WATCH.scope(
+        Arc::new(move |event, _| match event {
+            Event::Attempt(_) => {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            Event::Fetched if fetched.fetch_add(1, Ordering::Relaxed) == 1 => {
+                if let Some(finished) = finished
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = finished.send(());
+                }
+            }
+            _ => {}
+        }),
+        restore_with_scratch(
+            &context,
+            selection.files,
+            crate::engine::scratch::scratch(&fx.cfg)?,
+            &mut report,
+        ),
+    );
+    Box::pin(timeout(Duration::from_secs(10), async {
+        tokio::try_join!(server, restore)
+    }))
+    .await??;
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(report.restored, 2, "{report:?}");
+    let [(path, reason)] = report.failed.as_slice() else {
+        return Err(anyhow!("unexpected restore result: {report:?}"));
+    };
+    assert_eq!(path, &fx.src.join("a"));
+    assert!(reason.contains("the connection failed"), "{reason}");
+    assert!(!fx.restored(&out, "a").exists());
+    assert_eq!(fs::read(fx.restored(&out, "b"))?, b);
+    assert_eq!(fs::read(fx.restored(&out, "c"))?, c);
+    Ok(())
+}
+
+async fn loopback_source(fx: &Fixture) -> Result<(tokio::net::TcpListener, Source)> {
+    use crate::storage::s3::{S3Store, target::S3Target};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let config = fx.cfg.join("s3.yml");
+    fs::write(
+        &config,
+        format!(
+            "hosts:\n  loopback:\n    endpoint: http://{}\n    region: us-east-1\n    access_key: AKIA\n    secret_key: secret\n",
+            listener.local_addr()?,
+        ),
+    )?;
+    let target = S3Target::parse("s3://loopback/bucket")?;
+    let ids = fx.destination_ids()?;
+    let [id] = ids.as_slice() else {
+        return Err(anyhow!("expected one recorded destination"));
+    };
+    let store = S3Store::open(
+        &target,
+        &Namespace::of(&fx.catalog()?.public_key()?),
+        &config,
+    )?;
+    let source = Source {
+        id: *id,
+        name: target.to_string(),
+        store: Store::S3(store),
+    };
+    Ok((listener, source))
+}
+
+async fn serve_ranges_until_retry_refused(
+    listener: tokio::net::TcpListener,
+    bytes: Vec<u8>,
+    [bulk, distant, retry]: [std::ops::Range<u64>; 3],
+    prefetched: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut stream, range) = accept_range(&listener).await?;
+    assert_eq!(range, range_header(&bulk));
+    send_range(&mut stream, &bytes, bulk).await?;
+    let (first, range) = accept_range(&listener).await?;
+    let (second, other_range) = accept_range(&listener).await?;
+    let (mut prefetch, mut exact, exact_range) = if range == range_header(&distant) {
+        (first, second, other_range)
+    } else {
+        assert_eq!(other_range, range_header(&distant));
+        (second, first, range)
+    };
+    assert_eq!(exact_range, range_header(&retry));
+    send_range(&mut prefetch, &bytes, distant).await?;
+    // Let the prefetch task finish before the exact read reconnects.
+    prefetched.await?;
+    drop(listener);
+    exact
+        .write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    exact.shutdown().await?;
+    Ok(())
+}
+
+fn range_header(range: &std::ops::Range<u64>) -> String {
+    format!("bytes={}-{}", range.start, range.end - 1)
+}
+
+async fn accept_range(
+    listener: &tokio::net::TcpListener,
+) -> Result<(tokio::net::TcpStream, String)> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (stream, _) = listener.accept().await?;
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    let mut range = None;
+    loop {
+        line.clear();
+        anyhow::ensure!(stream.read_line(&mut line).await? > 0, "incomplete GET");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("range")
+        {
+            range = Some(value.trim().to_string());
+        }
+    }
+    Ok((
+        stream.into_inner(),
+        range.ok_or_else(|| anyhow!("GET has no range"))?,
+    ))
+}
+
+async fn send_range(
+    stream: &mut tokio::net::TcpStream,
+    bytes: &[u8],
+    range: std::ops::Range<u64>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let body = bytes
+        .get(usize::try_from(range.start)?..usize::try_from(range.end)?)
+        .ok_or_else(|| anyhow!("GET range is outside the pack"))?;
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                range.start,
+                range.end - 1,
+                bytes.len(),
+                body.len(),
+            )
+            .as_bytes(),
+        )
+        .await?;
+    stream.write_all(body).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_s3_bulk_bodies_are_retried_by_extent() -> Result<()> {
     use crate::storage::s3::mock::{Answer, Reply};
 

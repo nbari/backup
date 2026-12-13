@@ -337,22 +337,20 @@ impl<'a, 'b> Reads<'a, 'b> {
             if self.plan.bytes_needed(pack.id)? == 0 {
                 break;
             }
-            self.read_source(
-                pack,
-                next,
-                source,
-                priority,
-                &mut prefetched_through,
-                &mut consume,
-            )
-            .await?;
-            // A source that stopped early can still have a range queued for
-            // this pack. Its turn is over.
-            if self.ahead.as_ref().is_some_and(|ahead| {
-                ahead.request.pack == pack.id && ahead.request.source == source.id
-            }) {
-                self.abandon_prefetch();
-            }
+            let read = self
+                .read_source(
+                    pack,
+                    next,
+                    source,
+                    priority,
+                    &mut prefetched_through,
+                    &mut consume,
+                )
+                .await;
+            let settled = self
+                .settle_prefetch(pack, (source, priority), &mut consume)
+                .await;
+            read.and(settled)?;
         }
         if self
             .ahead
@@ -360,6 +358,32 @@ impl<'a, 'b> Reads<'a, 'b> {
             .is_some_and(|ahead| ahead.request.pack == pack.id)
         {
             self.abandon_prefetch();
+        }
+        Ok(())
+    }
+
+    async fn settle_prefetch(
+        &mut self,
+        pack: &Pack,
+        source: (&Source, u8),
+        consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        let Some(ahead) = self
+            .ahead
+            .as_ref()
+            .filter(|ahead| ahead.request.pack == pack.id && ahead.request.source == source.0.id)
+        else {
+            return Ok(());
+        };
+        // Use bytes that already arrived. An unfinished read is cancelled
+        // and its worker is waited for before scratch cleanup.
+        if !ahead.task.is_finished() {
+            self.abandon_prefetch();
+        } else if let Some(mut ahead) = self.ahead.take()
+            && let Ok(Ok(blob)) = (&mut ahead.task).await
+        {
+            self.decode(pack, &ahead.request, &blob, source, false, consume)
+                .await?;
         }
         Ok(())
     }
@@ -437,7 +461,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                         }
                     }
                     if self
-                        .decode(pack, source, &request, &blob, priority, consume)
+                        .decode(pack, &request, &blob, (source, priority), true, consume)
                         .await?
                     {
                         break;
@@ -449,7 +473,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                     }
                     if retry_extents(&err)
                         && self
-                            .read_extents(pack, &request, None, (source, priority), consume)
+                            .read_extents(pack, &request, None, (source, priority), true, consume)
                             .await?
                     {
                         break;
@@ -475,7 +499,7 @@ impl<'a, 'b> Reads<'a, 'b> {
             .context("the prefetched pack has no source")?;
         let priority = u8::from(!self.plan.holder(pack.id, source.id)?);
         let down = self
-            .decode(pack, source, request, blob, priority, consume)
+            .decode(pack, request, blob, (source, priority), true, consume)
             .await?;
         // Resume after these bytes when this source's turn comes, so its exact
         // ranges are only retried once.
@@ -486,17 +510,17 @@ impl<'a, 'b> Reads<'a, 'b> {
     async fn decode(
         &mut self,
         pack: &Pack,
-        source: &Source,
         request: &Request,
         blob: &Spooled,
-        priority: u8,
+        source: (&Source, u8),
+        retry: bool,
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<bool> {
         tracing::debug!(key = %request.key, range = ?request.range, prefetch = self.ahead.is_some(), "decoding restore bytes");
         #[cfg(test)]
         notify(Event::Decoding, &request.key);
         let down = self
-            .read_extents(pack, request, Some(blob), (source, priority), consume)
+            .read_extents(pack, request, Some(blob), source, retry, consume)
             .await?;
         #[cfg(test)]
         notify(Event::Decoded, &request.key);
@@ -509,6 +533,7 @@ impl<'a, 'b> Reads<'a, 'b> {
         request: &Request,
         bulk: Option<&Spooled>,
         (source, priority): (&Source, u8),
+        retry: bool,
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<bool> {
         let range = &request.range;
@@ -528,7 +553,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                 let mut opened = bulk.map(|blob| open(self.context, blob, range.start, &encoding));
                 // Keep valid bytes from the bulk read and retry each missing
                 // or rejected encoding once with its exact range.
-                if !down && !matches!(opened, Some(Ok(_))) {
+                if retry && !down && !matches!(opened, Some(Ok(_))) {
                     let start = u64::try_from(encoding.offset)?;
                     let end = start + encoding.digest.len;
                     let exact = Request::new(pack, source, start..end, false);
