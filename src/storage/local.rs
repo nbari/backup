@@ -690,6 +690,54 @@ impl BlobStore for LocalStore {
         Ok(bytes)
     }
 
+    async fn get_range_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        range: Range<u64>,
+        mut sink: W,
+    ) -> Result<W> {
+        let path = self.object_path(key);
+        let file = self.open_object_async(key).await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() || range.start > range.end || range.end > metadata.len() {
+            bail!(
+                "cannot read bytes {}..{} of the {} in {}",
+                range.start,
+                range.end,
+                metadata.len(),
+                escaped_path(&path)
+            );
+        }
+        let mut file = file.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            let len = range.end - range.start;
+            file.seek(SeekFrom::Start(range.start))?;
+            let mut read = file.take(len);
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let n = match read.read(&mut buffer) {
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if n == 0 {
+                    break;
+                }
+                sink.write_all(buffer.get(..n).unwrap_or_default())
+                    .map_err(SinkFailed)?;
+            }
+            if read.limit() != 0 {
+                bail!(
+                    "cannot read bytes {}..{} in {}",
+                    range.start,
+                    range.end,
+                    escaped_path(&path)
+                );
+            }
+            Ok(sink)
+        })
+        .await?
+    }
+
     /// The length is asked of the file that was opened, and the file is read
     /// until it ends or goes past that length: a file that grew by the time
     /// it is read is not the object that was asked for.

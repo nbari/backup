@@ -36,11 +36,12 @@
 //! and reported if it is not the file that was written, but the tree is the
 //! user's to keep unchanged while a restore runs.
 
+use super::plan::Plan;
 use crate::utils::{
     format::escaped_path,
     stat::{Attributes, Special},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use rand::Rng;
 use rustix::{
     fd::OwnedFd,
@@ -55,10 +56,10 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io,
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -159,6 +160,7 @@ pub(super) struct Output {
     /// Whether the directory restored into was made by this restore.
     root_made: bool,
     files: Mutex<Files>,
+    plan: Mutex<Weak<Plan>>,
     /// The owner each volume gives what this restore makes on it, by device,
     /// where it is not the restorer (NFS that squashes owners, a volume
     /// mounted with an owner of its own): learnt when first needed.
@@ -183,7 +185,7 @@ pub(super) struct Output {
 pub(super) struct OpenFile {
     // Closed before the staging is left: fields are dropped in order.
     file: File,
-    _staging: StagingUse,
+    staging_use: StagingUse,
 }
 
 impl std::ops::Deref for OpenFile {
@@ -199,11 +201,14 @@ impl std::ops::Deref for OpenFile {
 struct StagingUse {
     output: Arc<Output>,
     staging: Arc<Staging>,
+    remove: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for StagingUse {
     fn drop(&mut self) {
-        if let Err(err) = self.output.leave_staging(&self.staging) {
+        if self.remove.load(Ordering::Relaxed)
+            && let Err(err) = self.output.leave_staging(&self.staging)
+        {
             self.output
                 .left_behind
                 .lock()
@@ -216,6 +221,7 @@ impl Drop for StagingUse {
 /// A directory of the restore in a directory files are put in (see
 /// [`Output::staging_in`]).
 struct Staging {
+    shared: bool,
     /// The directory it is in, and what that is.
     parent: OwnedFd,
     at: Inode,
@@ -429,10 +435,40 @@ impl Output {
             sequence: AtomicU64::new(0),
             root_made,
             files: Mutex::new(files),
+            plan: Mutex::default(),
             volume_owners: Mutex::new(HashMap::new()),
             stagings: Mutex::new(HashMap::new()),
             left_behind: Mutex::new(Vec::new()),
         }))
+    }
+
+    pub(super) fn note_left_behind(&self, path: &Path, reason: String) {
+        self.left_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((path.to_path_buf(), reason));
+    }
+
+    pub(super) fn register_plan(&self, plan: &Arc<Plan>) {
+        *self.plan.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(plan);
+    }
+
+    fn is_staged(&self, files: &Files, inode: Inode) -> Result<bool> {
+        if files.staged.contains(&inode) {
+            return Ok(true);
+        }
+        self.plan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .map_or(Ok(false), |plan| plan.is_staged(inode))
+    }
+
+    pub(super) fn staged_in_plan(&self, parked: &Parked) {
+        let mut files = self.files();
+        for inode in parked.identities() {
+            files.staged.remove(&inode);
+        }
     }
 
     fn files(&self) -> std::sync::MutexGuard<'_, Files> {
@@ -457,6 +493,14 @@ impl Output {
     /// directory or is a directory of the backup, if the temporary file cannot
     /// be made, or if something that is never replaced has the name.
     pub(super) fn stage(self: &Arc<Self>, names: &[OsString]) -> Result<Stage> {
+        self.stage_with(names, false)
+    }
+
+    pub(super) fn stage_parkable(self: &Arc<Self>, names: &[OsString]) -> Result<Stage> {
+        self.stage_with(names, true)
+    }
+
+    fn stage_with(self: &Arc<Self>, names: &[OsString], parkable: bool) -> Result<Stage> {
         let Some((name, parents)) = names.split_last() else {
             return Err(anyhow!("there is no file name"));
         };
@@ -475,27 +519,140 @@ impl Output {
             return Ok(Stage::Exists);
         }
 
-        let (staging, temporary, file) = self
-            .staged_in(&directory, &so_far)
-            .map_err(|err| anyhow!("cannot create a file in its directory: {err:#}"))?;
+        let (staging, temporary, file) = if parkable {
+            self.new_parkable(&directory, &so_far)
+        } else {
+            self.staged_in(&directory, &so_far)
+        }
+        .map_err(|err| anyhow!("cannot create a file in its directory: {err:#}"))?;
+        Ok(Stage::At(self.staged(
+            directory,
+            name.clone(),
+            staging,
+            temporary,
+            file,
+        )))
+    }
 
+    fn new_parkable(
+        &self,
+        directory: &OwnedFd,
+        so_far: &Path,
+    ) -> Result<(Arc<Staging>, Temporary, OwnedFd)> {
+        let at = inode_of(&fstat(directory)?);
+        let staging = Arc::new(Staging {
+            shared: false,
+            parent: directory.try_clone()?,
+            at,
+            so_far: so_far.to_path_buf(),
+            private: self.create_private(directory)?,
+        });
+        match self.create_temporary(&staging.private.fd) {
+            Ok((temporary, file)) => Ok((staging, temporary, file)),
+            Err(err) => {
+                self.remove_private(directory, &staging.private)
+                    .map_err(|left| anyhow!("{err:#} (and {left:#})"))?;
+                Err(err)
+            }
+        }
+    }
+
+    fn staged(
+        self: &Arc<Self>,
+        directory: OwnedFd,
+        name: OsString,
+        staging: Arc<Staging>,
+        temporary: Temporary,
+        file: OwnedFd,
+    ) -> Staged {
         let file = Arc::new(OpenFile {
             file: File::from(file),
-            _staging: StagingUse {
+            staging_use: StagingUse {
                 output: self.clone(),
                 staging: staging.clone(),
+                remove: true.into(),
             },
         });
-        Ok(Stage::At(Staged {
+        Staged {
             output: self.clone(),
             directory,
+            so_far: staging.so_far.clone(),
             staging,
-            so_far,
-            name: name.clone(),
+            name,
             temporary,
             file,
             settled: false,
-        }))
+        }
+    }
+
+    /// Reopen a file by its recorded names and identities, without following links.
+    pub(super) fn reopen(self: &Arc<Self>, names: &[OsString], parked: &Parked) -> Result<Staged> {
+        let Some((name, parents)) = names.split_last() else {
+            return Err(anyhow!("there is no file name"));
+        };
+        let (directory, staging) = self.reopen_staging(parents, parked)?;
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = openat(&staging.private.fd, &parked.file.name, flags, Mode::empty())?;
+        let stat = fstat(&file)?;
+        ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && inode_of(&stat) == parked.file.inode,
+            "the temporary file changed during the restore"
+        );
+        Ok(self.staged(directory, name.clone(), staging, parked.file.clone(), file))
+    }
+
+    fn reopen_staging(
+        &self,
+        parents: &[OsString],
+        parked: &Parked,
+    ) -> Result<(OwnedFd, Arc<Staging>)> {
+        let (directory, so_far) = self.walk(parents, false)?;
+        ensure!(
+            inode_of(&fstat(&directory)?) == parked.parent,
+            "the directory of the file changed during the restore"
+        );
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = openat(&directory, &parked.private.name, flags, Mode::empty())?;
+        let stat = fstat(&fd)?;
+        ensure!(
+            inode_of(&stat) == parked.private.inode
+                && (self.wider_modes || !gives_more(permissions_of(&stat), 0o700)),
+            "the temporary directory changed during the restore"
+        );
+        let staging = Arc::new(Staging {
+            shared: false,
+            parent: directory.try_clone()?,
+            at: parked.parent,
+            so_far,
+            private: Private {
+                name: parked.private.name.clone(),
+                inode: parked.private.inode,
+                fd,
+                made_entry: false.into(),
+            },
+        });
+        Ok((directory, staging))
+    }
+
+    pub(super) fn discard_parked(&self, names: &[OsString], parked: &Parked) -> Result<()> {
+        let (_, parents) = names
+            .split_last()
+            .ok_or_else(|| anyhow!("there is no file name"))?;
+        let (directory, staging) = self.reopen_staging(parents, parked)?;
+        match remove_own(
+            &staging.private.fd,
+            &parked.file.name,
+            parked.file.inode,
+            AtFlags::empty(),
+        ) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(err) => {
+                self.files().staged.extend(parked.identities());
+                return Err(err.into());
+            }
+        }
+        self.remove_private(&directory, &staging.private)
     }
 
     /// Whether the directory restored into was made by this restore: only
@@ -533,6 +690,7 @@ impl Output {
         let _use = StagingUse {
             output: self.clone(),
             staging: staging.clone(),
+            remove: true.into(),
         };
         let temporary = Temporary {
             name: self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed)),
@@ -681,7 +839,7 @@ impl Output {
             }
             // A volume with short names (FAT) may give a directory of the
             // backup the name of one this restore makes its files in.
-            if self.files().staged.contains(&inode) {
+            if self.is_staged(&self.files(), inode)? {
                 return Err(at(anyhow!(
                     "its name is, on this filesystem, the name of a temporary directory of this \
                      restore"
@@ -839,6 +997,7 @@ impl Output {
             return Ok(staging.clone());
         }
         let staging = Arc::new(Staging {
+            shared: true,
             parent: directory.try_clone()?,
             at,
             so_far: so_far.to_path_buf(),
@@ -854,7 +1013,7 @@ impl Output {
     /// # Errors
     /// Returns an error if it was the last, and could not be removed.
     fn leave_staging(&self, staging: &Arc<Staging>) -> Result<()> {
-        {
+        if staging.shared {
             let mut stagings = self.stagings.lock().unwrap_or_else(PoisonError::into_inner);
             match stagings.get_mut(&staging.at) {
                 Some((held, users)) if Arc::ptr_eq(held, staging) => {
@@ -1362,10 +1521,13 @@ impl Output {
                 self.files().staged.remove(&private.inode);
                 Ok(())
             }
-            Err(err) => Err(anyhow!(
-                "the temporary directory {} was not removed: {err}",
-                escaped_path(Path::new(&private.name))
-            )),
+            Err(err) => {
+                self.files().staged.insert(private.inode);
+                Err(anyhow!(
+                    "the temporary directory {} was not removed: {err}",
+                    escaped_path(Path::new(&private.name))
+                ))
+            }
         }
     }
 
@@ -1590,7 +1752,7 @@ impl Output {
             ));
         }
         // Not a file that exists, and not one to replace: it is being written.
-        if files.staged.contains(&identity) {
+        if self.is_staged(files, identity)? {
             return Err(anyhow!(
                 "its name is, on this filesystem, the name of a temporary file of this restore"
             ));
@@ -1626,9 +1788,66 @@ const BELONGS_TO_THE_BACKUP: &str =
 
 /// A temporary file: its name in the directory of the file it is for, and
 /// what it is.
+#[derive(Clone)]
 struct Temporary {
     name: OsString,
     inode: Inode,
+}
+
+/// A staged file's names and identities, kept in the plan when its descriptors close.
+pub(super) struct Parked {
+    parent: Inode,
+    private: Temporary,
+    file: Temporary,
+}
+
+impl Parked {
+    pub(super) fn identities(&self) -> [Inode; 2] {
+        [self.private.inode, self.file.inode]
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(97 + self.private.name.len() + self.file.name.len());
+        for (device, inode) in [self.parent, self.private.inode, self.file.inode] {
+            bytes.extend(device.to_ne_bytes());
+            bytes.extend(inode.to_ne_bytes());
+        }
+        bytes.extend(self.private.name.as_bytes());
+        bytes.push(0);
+        bytes.extend(self.file.name.as_bytes());
+        bytes
+    }
+
+    pub(super) fn decode(mut bytes: &[u8]) -> Result<Self> {
+        let mut next = || -> Result<Inode> {
+            let (device, tail) = bytes
+                .split_first_chunk()
+                .ok_or_else(|| anyhow!("incomplete staged file identity"))?;
+            let (inode, tail) = tail
+                .split_first_chunk()
+                .ok_or_else(|| anyhow!("incomplete staged file identity"))?;
+            bytes = tail;
+            Ok((i128::from_ne_bytes(*device), i128::from_ne_bytes(*inode)))
+        };
+        let (parent, private, file) = (next()?, next()?, next()?);
+        let separator = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(|| anyhow!("incomplete staged file names"))?;
+        let (private_name, file_name) = bytes.split_at(separator);
+        let file_name = file_name.get(1..).unwrap_or_default();
+        Ok(Self {
+            parent,
+            private: Temporary {
+                inode: private,
+                name: OsString::from_vec(private_name.to_vec()),
+            },
+            file: Temporary {
+                inode: file,
+                name: OsString::from_vec(file_name.to_vec()),
+            },
+        })
+    }
 }
 
 /// A directory of the restore's own, next to the place of a link or a pipe,
@@ -1713,6 +1932,24 @@ impl Origin {
 }
 
 impl Staged {
+    pub(super) fn parked(&self) -> Parked {
+        Parked {
+            parent: self.staging.at,
+            private: Temporary {
+                name: self.staging.private.name.clone(),
+                inode: self.staging.private.inode,
+            },
+            file: self.temporary.clone(),
+        }
+    }
+
+    /// Close the descriptors, leaving the private directory and file for the plan.
+    pub(super) fn park(mut self) {
+        debug_assert!(!self.staging.shared);
+        self.settled = true;
+        self.file.staging_use.remove.store(false, Ordering::Relaxed);
+    }
+
     /// The file, to give another name once it is in place.
     ///
     /// # Errors
@@ -1827,11 +2064,12 @@ impl Staged {
             Err(Errno::EXIST) if moved => Ok(()),
             Err(err) => Err(err),
         };
-        // One that could not be removed is still a temporary file.
+        // A file left behind is still reserved after the plan is closed.
         if removed.is_ok() {
             files.staged.remove(&self.temporary.inode);
+        } else {
+            files.staged.insert(self.temporary.inode);
         }
-
         removed
     }
 }

@@ -32,7 +32,9 @@ mod pack_supply;
 mod packs;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use pack_supply::{PackSource, RepairWork};
-pub(crate) use packs::{EncodingSource, PackToCheck};
+#[cfg(test)]
+pub(crate) use packs::EncodingSource;
+pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
@@ -572,6 +574,27 @@ impl SqliteCatalog {
             db_path: db_path.clone(),
             pool,
         })
+    }
+
+    /// A dedicated reader keeps its TEMP tables for the duration of a restore.
+    pub(crate) fn restore_connection(&self) -> Result<Connection> {
+        let conn = match how_to_read(&self.db_path)? {
+            Reading::Shared => Connection::open_with_flags(&self.db_path, READ_ONLY)?,
+            Reading::Unchanging => {
+                Connection::open_with_flags(unchanging(&self.db_path), READ_UNCHANGING)?
+            }
+        };
+        Ok(conn)
+    }
+
+    /// Attach the catalog read-only when the plan must live in a scratch database.
+    pub(crate) fn attach_for_restore(&self, conn: &Connection) -> Result<()> {
+        let uri = match how_to_read(&self.db_path)? {
+            Reading::Shared => catalog_uri(&self.db_path, "?mode=ro"),
+            Reading::Unchanging => unchanging(&self.db_path),
+        };
+        conn.execute("ATTACH DATABASE ?1 AS catalog", [uri])?;
+        Ok(())
     }
 
     #[must_use]
@@ -2497,6 +2520,10 @@ const READ_UNCHANGING: OpenFlags = READ_ONLY.union(OpenFlags::SQLITE_OPEN_URI);
 /// It names no host, so that a path that begins with two slashes is not read
 /// as one.
 fn unchanging(db_path: &Path) -> String {
+    catalog_uri(db_path, "?immutable=1")
+}
+
+fn catalog_uri(db_path: &Path, options: &str) -> String {
     let mut uri = String::from("file://");
     for byte in path_bytes(db_path) {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
@@ -2508,7 +2535,7 @@ fn unchanging(db_path: &Path) -> String {
             }
         }
     }
-    uri.push_str("?immutable=1");
+    uri.push_str(options);
     uri
 }
 

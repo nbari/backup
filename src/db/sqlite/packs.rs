@@ -134,6 +134,7 @@ pub(crate) struct PackToCheck {
 }
 
 /// An encoding's location in one pack, with the copies on record for it.
+#[cfg(test)]
 pub(crate) struct EncodingSource {
     pub cursor: (i64, i64),
     pub key_id: i64,
@@ -174,6 +175,7 @@ impl SqliteCatalog {
 
     /// Page the locations before joining their holders. A pack without a
     /// recorded copy may still be found at a destination.
+    #[cfg(test)]
     pub(crate) fn encoding_sources(
         &self,
         chunk: ChunkHash,

@@ -9,20 +9,18 @@
 //! against the public key of the catalog before any content is fetched or
 //! anything is created.
 //!
-//! Restore reads the chunks of a manifest in order, trying recorded pack
-//! copies first. It checks each encoding and the keyed digest of the staged
+//! Restore plans reads by pack, trying recorded copies first. It checks each encoding and the keyed digest of the staged
 //! file before publishing it. Other names with the same content are copied
 //! from a restored file and checked again before publishing.
 
 mod output;
 mod packs;
+mod plan;
+mod planned;
 
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
-    engine::{
-        run::scan_worker_count,
-        view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
-    },
+    engine::view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
     storage::{DestinationKind, Namespace, Store},
     utils::{
         crypto::backup_keys,
@@ -33,16 +31,15 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
-use futures::stream::{FuturesUnordered, StreamExt};
 use output::{
     Found, Given, Inode, Linked, OpenFile, Origin, Output, OutputOptions, Settled, Stage, Staged,
     Taken, Written, directory_names_of, names_of,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{ErrorKind, Write},
+    io::ErrorKind,
     os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -263,8 +260,8 @@ struct Source {
 
 /// What restoring a content needs.
 struct Context<'a> {
-    catalog: Arc<SqliteCatalog>,
-    private_key: Arc<StaticSecret>,
+    catalog: SqliteCatalog,
+    private_key: StaticSecret,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
     keys: packs::PackKeys,
@@ -373,10 +370,7 @@ pub async fn restore(
     // volume, with the files the workers write.
     crate::engine::walk::raise_descriptor_limit();
 
-    // Derived once: every key of the backup is unwrapped with the private
-    // key, and what is restored is checked with the naming key.
     let (private_key, naming_key) = keys_of(&catalog, mnemonic, &name)?;
-
     let mut report = RestoreReport {
         version,
         selected: files.len(),
@@ -420,8 +414,8 @@ pub async fn restore(
     )?;
 
     let context = Context {
-        catalog: Arc::new(catalog),
-        private_key: Arc::new(private_key),
+        catalog,
+        private_key,
         naming_key,
         sources: &sources,
         keys,
@@ -431,23 +425,19 @@ pub async fn restore(
         owner: rustix::process::geteuid().is_root(),
     };
 
-    // The directories first, a directory before what is in it: an empty one
-    // is made, and one with something in it is known as made here.
-    let (mut directories, specials): (Vec<ScannedEntry>, Vec<ScannedEntry>) = others
+    // Prepare directories by path, with parents before their children.
+    let (mut directories, specials): (Vec<_>, Vec<_>) = others
         .into_iter()
         .partition(|other| other.special == Special::Directory);
-    // By components: a directory before anything below it.
     directories.sort_by(|a, b| a.path.cmp(&b.path));
     let made = make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
-    restore_files(&context, files, &mut report).await;
+    let restored = planned::restore_files(&context, files, &mut report).await;
 
-    // Links and pipes, once the files they may lead to are there; then each
-    // directory its attributes, what is in it first, since making something
-    // in a directory changes its time, and its mode may keep anything from
-    // being made in it.
+    // Settle directories after files, links and pipes, with children first.
     make_specials(&context, &specials, &mut report).await;
     settle_directories(&context, made, &mut report).await;
+    restored?;
 
     report.existing.sort();
     report.failed.sort();
@@ -456,41 +446,6 @@ pub async fn restore(
     report.wider.sort();
 
     Ok(report)
-}
-
-/// Restore up to `scan_worker_count()` contents at once. Each pack worker
-/// holds at most one encoding (up to a framed 4 MiB chunk) and one opened
-/// chunk (up to 4 MiB), regardless of the file's length.
-async fn restore_files(
-    context: &Context<'_>,
-    files: Vec<RestoreEntry>,
-    report: &mut RestoreReport,
-) {
-    // Each content once, for all the files that have it.
-    let by_content = by_content(files);
-
-    let mut contents = by_content.iter();
-    let mut restores = FuturesUnordered::new();
-    let worker_count = scan_worker_count();
-    loop {
-        while restores.len() < worker_count {
-            let Some((id, paths)) = contents.next() else {
-                break;
-            };
-            restores.push(restore_content(context, id, paths));
-        }
-        let Some(outcome) = restores.next().await else {
-            break;
-        };
-        report.restored += outcome.restored;
-        report.linked += outcome.linked;
-        report.bytes += outcome.bytes;
-        report.not_owned.extend(outcome.not_owned);
-        report.wider.extend(outcome.wider);
-        report.existing.extend(outcome.existing);
-        report.failed.extend(outcome.failed);
-        report.unrecorded += usize::from(outcome.unrecorded);
-    }
 }
 
 /// The keys a restore of backup `name` reads with: from `mnemonic`, which
@@ -547,27 +502,6 @@ fn below_one_of(directories: &HashMap<PathBuf, String>, path: &Path) -> Option<S
         .skip(1)
         .find_map(|ancestor| directories.get(ancestor))
         .cloned()
-}
-
-/// The files to restore by their content, each with its attributes.
-/// A file to restore with a content: where it was, its attributes, and the
-/// set of names of one file it is in (see [`RestoreEntry::link_group`]).
-type Named = (PathBuf, Attributes, Option<i64>);
-
-fn by_content(files: Vec<RestoreEntry>) -> BTreeMap<ContentId, Vec<Named>> {
-    let mut by_content: BTreeMap<ContentId, Vec<Named>> = BTreeMap::new();
-    for file in files {
-        by_content.entry(file.hash).or_default().push((
-            file.path,
-            file.attributes,
-            file.link_group,
-        ));
-    }
-    // The names of a set one after the other: one set at a time is held.
-    for names in by_content.values_mut() {
-        names.sort_by(|a, b| (a.2, &a.0).cmp(&(b.2, &b.0)));
-    }
-    by_content
 }
 
 /// Make each of `directories`, sorted by path: with what each one that is
@@ -1039,131 +973,132 @@ struct Kept {
     len: u64,
 }
 
-/// Why a file did not get its content.
-enum NotFilled {
-    /// No destination gave the content: so it is for every file that has it.
-    NotHad(String),
-    /// The content could not be written to this file.
-    NotWritten(String),
+/// Report the names of a content that could not be read or checked.
+async fn unavailable(
+    context: &Context<'_>,
+    paths: &[RestoreEntry],
+    reason: &str,
+) -> ContentOutcome {
+    let mut outcome = ContentOutcome::default();
+    for RestoreEntry { path, .. } in paths {
+        match taken(context, path).await {
+            Ok(true) => outcome.existing.push(path.clone()),
+            Ok(false) => outcome.failed.push((path.clone(), reason.to_owned())),
+            Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
+        }
+    }
+    outcome
 }
 
-/// Restore the content `id` to every one of `paths`.
-///
-/// The content is fetched once, into the first of the files that can take it,
-/// and the others are copies of that one. A file whose place cannot be used,
-/// or that exists, does not keep the others from getting the content.
-async fn restore_content(context: &Context<'_>, id: &ContentId, paths: &[Named]) -> ContentOutcome {
-    let mut outcome = ContentOutcome::default();
-    let mut kept: Option<Kept> = None;
-    // Why no destination gave the content, once that is known.
-    let mut not_had: Option<String> = None;
-    // The set of names of one file that is being restored, and the file of
-    // it put in place last on each volume (a link does not go across).
-    let mut set: (Option<i64>, Vec<Placed>) = (None, Vec::new());
+/// Put the verified file in place, then give the other names its content.
+async fn restore_content(
+    context: &Context<'_>,
+    id: &ContentId,
+    paths: &[RestoreEntry],
+    staged: Staged,
+    len: u64,
+    unrecorded: bool,
+) -> ContentOutcome {
+    let mut outcome = ContentOutcome {
+        unrecorded,
+        ..ContentOutcome::default()
+    };
+    let kept = Kept {
+        file: staged.file(),
+        len,
+    };
+    let mut seed = Some(staged);
+    // A link can use only another name of the same set on the same volume.
+    let mut set = (None, Vec::new());
 
-    for (path, attributes, group) in paths {
-        if *group != set.0 {
-            set = (*group, Vec::new());
-        }
-        if let Some(reason) = &not_had {
-            // Nothing is made for a file whose content no destination gave:
-            // its place is only looked at, to tell one that exists.
-            match taken(context, path).await {
-                Ok(true) => outcome.existing.push(path.clone()),
-                Ok(false) => outcome.failed.push((path.clone(), reason.clone())),
-                Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
-            }
-            continue;
+    for RestoreEntry {
+        path,
+        attributes,
+        link_group,
+        ..
+    } in paths
+    {
+        if *link_group != set.0 {
+            set = (*link_group, Vec::new());
         }
         if linked_to_one_of(context, path, attributes, &set.1, &mut outcome).await {
             continue;
         }
-        let staged = match stage(context, path).await {
-            Ok(Stage::At(staged)) => staged,
-            Ok(Stage::Exists) => {
-                outcome.existing.push(path.clone());
-                continue;
-            }
-            Err(err) => {
-                outcome.failed.push((path.clone(), format!("{err:#}")));
-                continue;
-            }
-        };
-
-        let filled = match &kept {
-            Some(kept) => copy(context, id, kept, &staged).await.map(|()| kept.len),
-            None => fetch(context, id, &staged).await.map(|(len, unrecorded)| {
-                outcome.unrecorded = unrecorded;
-                len
-            }),
-        };
-        let len = match filled {
-            Ok(len) => len,
-            Err(NotFilled::NotHad(reason)) => {
-                not_had = Some(reason.clone());
-                let reason = discarded(staged, reason).await;
-                outcome.failed.push((path.clone(), reason));
-                continue;
-            }
-            Err(NotFilled::NotWritten(reason)) => {
-                let reason = discarded(staged, reason).await;
-                outcome.failed.push((path.clone(), reason));
-                continue;
-            }
-        };
-
-        // What was written stays at hand in this file, in place or not.
-        let file = staged.file();
-        // Without it the other names are written apart.
-        let mut origin = group.and_then(|_| staged.origin().ok().map(Arc::new));
-        let (attributes, owner) = (*attributes, context.owner);
-        let published = tokio::task::spawn_blocking(move || {
-            let as_recorded = match staged.apply(&attributes, owner) {
-                Ok(as_recorded) => as_recorded,
-                // Told with what is left of it.
+        let staged = if let Some(seed) = seed.take() {
+            seed
+        } else {
+            let staged = match stage(context, path).await {
+                Ok(Stage::At(staged)) => staged,
+                Ok(Stage::Exists) => {
+                    outcome.existing.push(path.clone());
+                    continue;
+                }
                 Err(err) => {
-                    return Err(match staged.discard() {
-                        Ok(()) => err,
-                        Err(left) => anyhow!("{err:#} (and {left:#})"),
-                    });
+                    outcome.failed.push((path.clone(), format!("{err:#}")));
+                    continue;
                 }
             };
-            Ok::<_, anyhow::Error>((staged.publish(len)?, as_recorded))
-        });
-        match published.await {
-            Ok(Ok((Written::Restored(bytes), as_recorded))) => {
-                outcome.restored += 1;
-                outcome.bytes += bytes;
-                outcome.tally(path, as_recorded, &attributes);
-                if let Some(origin) = origin.take() {
-                    // One for each volume: where no link is made, the last
-                    // file written apart there.
-                    set.1
-                        .retain(|placed| placed.origin.device() != origin.device());
-                    set.1.push(Placed {
-                        origin,
-                        attributes,
-                        given: as_recorded,
-                    });
-                }
+            if let Err(err) = copy(context, id, &kept, &staged).await {
+                let reason = discarded(staged, format!("{err:#}")).await;
+                outcome.failed.push((path.clone(), reason));
+                continue;
             }
-            Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
-            Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
-            Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
-        }
-        // Not in place: closed before its staging is left.
-        drop(origin);
-        if kept.is_some() {
-            close(file).await;
-        } else {
-            kept = Some(Kept { file, len });
-        }
+            staged
+        };
+        publish(
+            context,
+            staged,
+            len,
+            (path, attributes, *link_group),
+            &mut set.1,
+            &mut outcome,
+        )
+        .await;
     }
-    if let Some(kept) = kept {
-        close(kept.file).await;
-    }
-
+    close(kept.file).await;
     outcome
+}
+
+async fn publish(
+    context: &Context<'_>,
+    staged: Staged,
+    len: u64,
+    (path, attributes, group): (&PathBuf, &Attributes, Option<i64>),
+    placed: &mut Vec<Placed>,
+    outcome: &mut ContentOutcome,
+) {
+    let origin = group.and_then(|_| staged.origin().ok().map(Arc::new));
+    let (attributes, owner) = (*attributes, context.owner);
+    let published = tokio::task::spawn_blocking(move || {
+        let given = match staged.apply(&attributes, owner) {
+            Ok(given) => given,
+            Err(err) => {
+                return Err(match staged.discard() {
+                    Ok(()) => err,
+                    Err(left) => anyhow!("{err:#} (and {left:#})"),
+                });
+            }
+        };
+        Ok::<_, anyhow::Error>((staged.publish(len)?, given))
+    });
+    match published.await {
+        Ok(Ok((Written::Restored(bytes), given))) => {
+            outcome.restored += 1;
+            outcome.bytes += bytes;
+            outcome.tally(path, given, &attributes);
+            if let Some(origin) = origin {
+                placed.retain(|placed| placed.origin.device() != origin.device());
+                placed.push(Placed {
+                    origin,
+                    attributes,
+                    given,
+                });
+            }
+        }
+        Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
+        Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
+        Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
+    }
 }
 
 /// A file in place that the other names of its file are given.
@@ -1282,47 +1217,65 @@ async fn taken(context: &Context<'_>, path: &Path) -> Result<bool> {
     tokio::task::spawn_blocking(move || output.is_taken(&names)).await?
 }
 
-/// Fill and check the staged file using the content manifest.
-async fn fetch(
-    context: &Context<'_>,
-    id: &ContentId,
-    staged: &Staged,
-) -> std::result::Result<(u64, bool), NotFilled> {
-    packs::fetch(context, id, staged, &context.keys).await
-}
-
 /// Fill `staged` with the content `id` from a file of this restore that has
 /// it. What is read is compared with the id again: the file was in the
 /// directory that is restored into since it was written.
-async fn copy(
-    context: &Context<'_>,
-    id: &ContentId,
-    kept: &Kept,
-    staged: &Staged,
-) -> std::result::Result<(), NotFilled> {
+async fn copy(context: &Context<'_>, id: &ContentId, kept: &Kept, staged: &Staged) -> Result<()> {
     let (from, to, len) = (kept.file.clone(), staged.file(), kept.len);
     let (id, naming_key) = (*id, context.naming_key.clone());
-    let copied =
-        tokio::task::spawn_blocking(move || copy_content(&from, &to, len, &id, &naming_key)).await;
-
-    match copied {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(NotFilled::NotWritten(format!("{err:#}"))),
-        Err(err) => Err(NotFilled::NotWritten(format!("{err:#}"))),
-    }
+    tokio::task::spawn_blocking(move || copy_content(&from, &to, len, &id, &naming_key)).await?
 }
 
-/// Writes to `to` what `from` holds, and fails unless that is `len` bytes
-/// with the content id `id`: a file that was put in place can be changed by
-/// whoever can write there, and what it holds by then is not from the backup.
+/// Copy the verified file, checking that it still has the expected content.
 fn copy_content(
     from: &File,
-    mut to: &File,
+    to: &File,
     len: u64,
     id: &ContentId,
     naming_key: &[u8; 32],
 ) -> Result<()> {
+    to.set_len(len)?;
+    if !check_content(from, Some(to), len, id, naming_key)? {
+        return Err(anyhow!(
+            "the file it is a copy of was changed during the restore"
+        ));
+    }
+    Ok(())
+}
+
+/// Check the length and keyed digest in one sequential pass. When copying,
+/// leave zero blocks unwritten on the already sized destination.
+fn check_content(
+    from: &File,
+    to: Option<&File>,
+    len: u64,
+    id: &ContentId,
+    naming_key: &[u8; 32],
+) -> Result<bool> {
     let mut hasher = blake3::Hasher::new_keyed(naming_key);
+    let exact = read_staged(from, len, |offset, part| {
+        hasher.update(part);
+        if let Some(to) = to {
+            write_sparse(to, offset, part)?;
+        }
+        Ok(())
+    })?;
+    Ok(exact && ContentId::from_bytes(*hasher.finalize().as_bytes()) == *id)
+}
+
+fn write_sparse(to: &File, offset: u64, bytes: &[u8]) -> Result<()> {
+    if bytes.iter().any(|byte| *byte != 0) {
+        to.write_all_at(bytes, offset)
+            .map_err(|err| anyhow!("cannot write it: {err}"))?;
+    }
+    Ok(())
+}
+
+fn read_staged(
+    from: &File,
+    len: u64,
+    mut take: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<bool> {
     let mut buffer = Zeroizing::new(vec![0_u8; COPY_LEN]);
     let mut offset = 0_u64;
     loop {
@@ -1330,21 +1283,16 @@ fn copy_content(
             Ok(0) => break,
             Ok(size) => size,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(anyhow!("cannot read the file it is a copy of: {err}")),
+            Err(err) => return Err(anyhow!("cannot read the staged content: {err}")),
         };
-        let part = buffer.get(..size).unwrap_or_default();
-        hasher.update(part);
-        to.write_all(part)
-            .map_err(|err| anyhow!("cannot write it: {err}"))?;
-        offset = offset.saturating_add(u64::try_from(size)?);
+        let end = offset + size as u64;
+        if end > len {
+            return Ok(false);
+        }
+        take(offset, buffer.get(..size).unwrap_or_default())?;
+        offset = end;
     }
-    if offset != len || ContentId::from_bytes(*hasher.finalize().as_bytes()) != *id {
-        return Err(anyhow!(
-            "the file it is a copy of was changed during the restore"
-        ));
-    }
-
-    Ok(())
+    Ok(offset == len)
 }
 
 #[cfg(test)]
@@ -1367,6 +1315,7 @@ mod tests {
     };
     use bip39::Language;
     use std::{
+        collections::BTreeMap,
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };

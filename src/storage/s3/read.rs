@@ -121,21 +121,76 @@ impl S3Store {
             .retrying(Op::Get, key, || async {
                 let request = GetObject::new(&name, None).range(range.clone())?;
                 let mut response = request.request(self.s3(), &RequestOptions::new()).await?;
-                identity(&response)?;
-                let answered = content_range(&response)
-                    .and_then(|value| {
-                        value.strip_prefix(&format!("bytes {}-{}/", range.start, range.end - 1))
-                    })
-                    .and_then(number)
-                    .is_some_and(|total| total >= range.end);
-                if !answered || response.content_length() != Some(want) {
-                    return Err(Kind::Protocol(
-                        "a read of a range answered with another range",
-                    ));
-                }
+                check_range(&response, &range)?;
                 collect(&mut response, want).await
             })
             .await?)
+    }
+
+    pub(super) async fn read_range_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        range: Range<u64>,
+        sink: W,
+    ) -> Result<W> {
+        if range.start == range.end {
+            self.read(key, Some(range)).await?;
+            return Ok(sink);
+        }
+        let name = self.name(key);
+        let request = GetObject::new(&name, None).range(range.clone())?;
+        let mut response = self
+            .retrying(Op::Get, key, || async {
+                let response = request.request(self.s3(), &RequestOptions::new()).await?;
+                check_range(&response, &range)?;
+                Ok(response)
+            })
+            .await?;
+        let (queue, batches) = mpsc::channel(QUEUED);
+        let guard = self.guard.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            drain(batches, sink, false)
+        });
+        let result = self.stream_range(key, &range, &mut response, &queue).await;
+        drop(queue);
+        let (sink, _) = worker.await?.map_err(SinkFailed)?;
+        result?;
+        Ok(sink)
+    }
+
+    async fn stream_range(
+        &self,
+        key: &ObjectKey,
+        range: &Range<u64>,
+        response: &mut Response,
+        queue: &mpsc::Sender<Batch>,
+    ) -> Result<()> {
+        let len = range.end - range.start;
+        let mut sent = 0;
+        let mut batch = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| self.error(Op::Get, key, Kind::from(err)))?
+        {
+            if chunk.len() as u64 > len - sent - batch.len() as u64 {
+                bail!("an answer longer than the requested range of {key}");
+            }
+            batch.extend_from_slice(&chunk);
+            if batch.len() >= BATCH {
+                hand(queue, &mut batch, &mut sent)
+                    .await
+                    .map_err(|_| sink_gone())?;
+            }
+        }
+        hand(queue, &mut batch, &mut sent)
+            .await
+            .map_err(|_| sink_gone())?;
+        if sent != len {
+            bail!("an answer shorter than the requested range of {key}");
+        }
+        Ok(())
     }
 
     async fn read_all(&self, key: &ObjectKey) -> Result<Vec<u8>> {
@@ -436,6 +491,20 @@ impl S3Store {
         }
         Ok(())
     }
+}
+
+fn check_range(response: &Response, range: &Range<u64>) -> Result<(), Kind> {
+    identity(response)?;
+    let answered = content_range(response)
+        .and_then(|value| value.strip_prefix(&format!("bytes {}-{}/", range.start, range.end - 1)))
+        .and_then(number)
+        .is_some_and(|total| total >= range.end);
+    if !answered || response.content_length() != Some(range.end - range.start) {
+        return Err(Kind::Protocol(
+            "a read of a range answered with another range",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the body of `response`, which says it is `given` bytes long,

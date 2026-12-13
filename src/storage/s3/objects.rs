@@ -35,6 +35,15 @@ impl BlobStore for S3Store {
         self.read(key, range).await
     }
 
+    async fn get_range_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        range: Range<u64>,
+        sink: W,
+    ) -> Result<W> {
+        self.read_range_into(key, range, sink).await
+    }
+
     async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         self.replace(key, blob).await
     }

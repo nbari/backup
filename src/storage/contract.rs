@@ -7,7 +7,7 @@ use super::{
     spool::{Scratch, Spooled},
     store_pack,
 };
-use crate::utils::hash::BlobDigest;
+use crate::utils::hash::{BlobDigest, BlobDigester};
 use anyhow::Result;
 use std::{
     io::{self, Write},
@@ -427,7 +427,19 @@ async fn pack_ranges_are_bounded<S: BlobStore>(store: &S) -> Result<()> {
             .await
             .is_err()
     );
-    store.delete(&ObjectKey::Pack(hash, len)).await
+    let key = ObjectKey::Pack(hash, len);
+    let streamed = store
+        .get_range_into(&key, 0..len, BlobDigester::default())
+        .await?;
+    assert_eq!(streamed.digest().hash, *hash.as_bytes());
+    assert_eq!(streamed.digest().len, len);
+    assert!(
+        store
+            .get_range_into(&key, len..len + 1, io::sink())
+            .await
+            .is_err()
+    );
+    store.delete(&key).await
 }
 
 /// A foreign object at a pack's name blocks creation and remains in place.

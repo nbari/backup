@@ -263,8 +263,8 @@ manifests. Spools on disk use unnamed files under `--temp-dir` (the
 configuration directory by default).
 `Scratch::ready` checks the directory before work starts. The spool computes
 the stored-byte digest as it writes. Pack copies stream through the spool.
-Restore reads a bounded range for each encoding and streams the verified
-chunks into a staged file.
+Restore streams one pack or merged range at a time into a bounded spool and
+writes verified chunks at their offsets in staged files.
 
 `engine::published` uses version-2 framing from `utils::sealing` for the
 sealed catalog body. Version 1 is refused. A zstd stream is sealed in
@@ -292,12 +292,15 @@ record (`no_move_onto_a_destination`).
 `restore` (`src/engine/restore`) reads: it takes no lock and records nothing. It
 resolves the version and the files before the mnemonic is asked for, and checks
 the mnemonic against the catalog's public key before fetching a pack range
-or creating output. It reads each manifest in order, checks the encoding
-digest and opens the chunk with its unwrapped pack key. Copies on record are
-tried first, followed by other destinations. The staged file is published
-after its keyed hash matches the content id. Other files of that content
-are copied from it and checked again. Entries are
-written only through `restore::output` (`Output::stage`, `Staged::publish`,
+or creating output. A disk-backed plan groups chunk occurrences by pack.
+Restore streams a whole pack when it needs more than half, or merges nearby
+ranges otherwise. Copies on record are tried first, followed by other
+destinations. It checks each encoding digest and chunk id, sets the staged
+file to its full length and skips writes for zero chunks. It keeps a bounded
+number of staged files open and reopens them by their recorded identities.
+The staged file is published after a sequential read matches its keyed hash
+to the content id. Other files of that content are copied from it and checked
+again. Entries are written only through `restore::output` (`Output::stage`, `Staged::publish`,
 `make_directory`, `make_special`, `settle_directory`; a file is made,
 filled and given its attributes in a private directory of the restore in its
 own directory (`Output::staging_in`, removed before directories are settled),

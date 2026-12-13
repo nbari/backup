@@ -264,6 +264,17 @@ pub trait BlobStore: Send + Sync {
         range: Option<Range<u64>>,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
+    /// Stream a byte range into a sink and return it only after a complete read.
+    ///
+    /// # Errors
+    /// Returns an error if the range cannot be read or the sink rejects bytes.
+    fn get_range_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        range: Range<u64>,
+        sink: W,
+    ) -> impl Future<Output = Result<W>> + Send;
+
     /// Store the blob `blob` under `key`, as [`BlobStore::put`] stores bytes:
     /// a blob that is in a file is read from there a part at a time, so it
     /// takes no more memory than a part of it.
@@ -957,6 +968,18 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.get(key, range).await,
             Self::S3(store) => Box::pin(store.get(key, range)).await,
+        }
+    }
+
+    async fn get_range_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        range: Range<u64>,
+        sink: W,
+    ) -> Result<W> {
+        match self {
+            Self::Local(store) => store.get_range_into(key, range, sink).await,
+            Self::S3(store) => Box::pin(store.get_range_into(key, range, sink)).await,
         }
     }
 
