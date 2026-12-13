@@ -1314,6 +1314,10 @@ async fn a_lost_parked_seed_replays_its_chunks_into_an_independent_name() -> Res
 
     let out = fx.out("lost-seed");
     let removed = fx.restored(&out, "a-lost");
+    // Moved away, not deleted: a deleted directory frees its inode, which
+    // the next directory of the restore may take, and the restore rightly
+    // refuses a directory it knows under another name.
+    let away = fx.out("a-lost-moved-away");
     let did_remove = Arc::new(std::sync::OnceLock::new());
     let done = did_remove.clone();
     let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1324,7 +1328,7 @@ async fn a_lost_parked_seed_replays_its_chunks_into_an_independent_name() -> Res
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(hash);
             if hash == second.hash {
-                done.get_or_init(|| fs::remove_dir_all(&removed));
+                done.get_or_init(|| fs::rename(&removed, &away));
             }
         }
     });
