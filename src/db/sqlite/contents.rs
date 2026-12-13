@@ -27,8 +27,8 @@ CREATE INDEX idx_contentchunks_distinct ON ContentChunks(content_id, chunk_id);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Recorded {
     New,
-    /// The content keeps its recorded manifest. Callers must not count the
-    /// chunks they sealed for the supplied manifest as needed by this content.
+    /// The content keeps its recorded manifest. Those cuts determine which
+    /// chunks are needed for this content.
     AlreadyOnRecord,
 }
 

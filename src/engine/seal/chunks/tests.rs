@@ -21,20 +21,25 @@ fn sealing(dir: &Path, key: &StaticSecret) -> Sealing {
 }
 
 #[test]
-fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
+fn a_file_changed_during_resealing_supplies_only_matching_chunks() -> Result<()> {
     let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
     let scanned = vec![1; CHUNK_LEN + 1];
     fs::write(&path, &scanned)?;
     let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
+    let (_, manifest) =
+        sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(false), &mut worker)??;
+    catalog.record_content(&id, manifest.size(), manifest)?;
     let mut rewrite = Some(fs::OpenOptions::new().write(true).open(&path)?);
     let mut changed = Ok(());
-    let outcome = sealing.seal_chunks(
+    let outcome = sealing.reseal(
         &path,
         &id,
+        &catalog,
         |_| {
             if let Some(mut file) = rewrite.take() {
                 use std::io::{Seek, SeekFrom};
@@ -48,10 +53,10 @@ fn a_file_changed_during_sealing_has_no_manifest() -> Result<()> {
         || Ok(()),
     )?;
     changed?;
-    assert!(matches!(outcome, Chunked::Changed));
+    assert!(matches!(outcome, Resealed::Changed));
     worker.finish()?;
     let pack = packs.try_recv()?;
-    assert_eq!(pack.proposal.entries.len(), 2);
+    assert_eq!(pack.proposal.entries.len(), 1);
     pack.claims.release();
     Ok(())
 }
@@ -70,23 +75,16 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let catalog = SqliteCatalog::initialize(&db_path)?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let Chunked::Manifest(manifest) =
-        sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker, || Ok(()))?
-    else {
-        anyhow::bail!("The scanned content did not seal");
-    };
+    let (found, manifest) =
+        sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(true), &mut worker)??;
+    assert_eq!(found, id);
     let size = manifest.size();
     assert_eq!(size, bytes.len() as u64);
     assert_eq!(catalog.record_content(&id, size, manifest)?, Recorded::New);
-    let Chunked::Manifest(unchanged) =
-        sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker, || Ok(()))?
-    else {
-        anyhow::bail!("The unchanged content did not seal");
-    };
-    assert_eq!(
-        catalog.record_content(&id, size, unchanged)?,
-        Recorded::AlreadyOnRecord
-    );
+    assert!(matches!(
+        sealing.reseal(&path, &id, &catalog, |_| Ok(true), &mut worker, || Ok(()))?,
+        Resealed::Matched
+    ));
     worker.finish()?;
     let pack = packs.try_recv()?;
     let proposal = &pack.proposal;
@@ -158,11 +156,9 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
     let (pool, _packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let Chunked::Manifest(manifest) =
-        sealing.seal_chunks(&path, &id, |_| Ok(false), &mut worker, || Ok(()))?
-    else {
-        anyhow::bail!("The scanned content has no manifest");
-    };
+    let (found, manifest) =
+        sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(false), &mut worker)??;
+    assert_eq!(found, id);
     assert!(manifest.rows.in_memory().is_none());
     assert_eq!(manifest.size(), bytes.len() as u64);
     let rows = manifest.collect::<Result<Vec<_>>>()?;
@@ -192,11 +188,9 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut worker = shared.checkout().context("No pack worker available")?;
             assert!(shared.checkout().is_none());
-            let Chunked::Manifest(manifest) =
-                sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker, || Ok(()))?
-            else {
-                anyhow::bail!("The scanned content did not seal");
-            };
+            let (found, manifest) =
+                sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(true), &mut worker)??;
+            assert_eq!(found, id);
             assert_eq!(manifest.size(), 3);
             worker.check_in();
             Ok(())
@@ -232,19 +226,15 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
         fs::write(&path, &bytes)?;
         let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
         let mut asked = 0;
-        let Chunked::Manifest(manifest) = sealing.seal_chunks(
-            &path,
-            &id,
+        let (found, manifest) = sealing.chunk_opened(
+            fs::File::open(&path)?,
             |_| {
                 asked += 1;
                 Ok(false)
             },
             &mut worker,
-            || Ok(()),
-        )?
-        else {
-            anyhow::bail!("The scanned content has no manifest");
-        };
+        )??;
+        assert_eq!(found, id);
         assert_eq!(manifest.size(), bytes.len() as u64);
         let rows = manifest.collect::<Result<Vec<_>>>()?;
         assert_eq!(rows.len(), bytes.len().div_ceil(CHUNK_LEN));
@@ -263,9 +253,10 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
     }
     fs::remove_file(&path)?;
     let empty = blake3_keyed_bytes(b"", &sealing.naming_key);
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
     assert!(matches!(
-        sealing.seal_chunks(&path, &empty, |_| Ok(false), &mut worker, || Ok(()))?,
-        Chunked::Unread(err) if err.kind() == io::ErrorKind::NotFound
+        sealing.reseal(&path, &empty, &catalog, |_| Ok(false), &mut worker, || Ok(()))?,
+        Resealed::Unread(err) if err.kind() == io::ErrorKind::NotFound
     ));
     worker.finish()?;
     assert!(packs.try_recv().is_err());
@@ -289,11 +280,9 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     ] {
         fs::write(&path, bytes)?;
         let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
-        let Chunked::Manifest(manifest) =
-            sealing.seal_chunks(&path, &id, |_| Ok(true), &mut worker, || Ok(()))?
-        else {
-            anyhow::bail!("The scanned content has no manifest");
-        };
+        let (found, manifest) =
+            sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(true), &mut worker)??;
+        assert_eq!(found, id);
         assert_eq!(
             catalog.record_content(&id, manifest.size(), manifest)?,
             expected

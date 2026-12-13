@@ -7,7 +7,7 @@ use super::{
 use crate::{
     db::sqlite::{PackSource, RepairWork, SqliteCatalog},
     engine::{
-        seal::{Sealing, chunks::Chunked},
+        seal::{Sealing, chunks::Resealed},
         verify::Sample,
         write::Recorder,
     },
@@ -111,20 +111,24 @@ impl PackRun {
         }
         result.copied = self.writer.lock().await.copies.values().sum();
         if lacking && self.has_missing().await? {
-            work = self.collect_contents(work, true).await?;
-            self.reseal_for_repair(&mut work, skipped_log).await?;
-            if self.has_missing().await? {
-                work = self.collect_contents(work, false).await?;
-                let mut after = 0;
-                loop {
-                    let page = work.content_page(after)?;
-                    if page.is_empty() {
-                        break;
-                    }
-                    for (content, hash) in page {
-                        after = content;
-                        result.unrecoverable.push(hash.to_hex());
-                    }
+            for latest in [true, false] {
+                work = self.collect_contents(work, latest).await?;
+                self.reseal_for_repair(&mut work, skipped_log, latest)
+                    .await?;
+                if !self.has_missing().await? {
+                    return Ok(());
+                }
+            }
+            work = self.collect_contents(work, false).await?;
+            let mut after = 0;
+            loop {
+                let page = work.content_page(after)?;
+                if page.is_empty() {
+                    break;
+                }
+                for (content, hash) in page {
+                    after = content;
+                    result.unrecoverable.push(hash.to_hex());
                 }
             }
         }
@@ -320,6 +324,7 @@ impl PackRun {
         self: &Arc<Self>,
         work: &mut RepairWork,
         skipped_log: &Path,
+        latest: bool,
     ) -> Result<()> {
         let (pool, receiver) = PackPool::new(
             self.sealing.scratch.clone(),
@@ -330,7 +335,7 @@ impl PackRun {
         let sealers = SealThreads::start(1)?;
         let writer = tokio::spawn(self.clone().drain(receiver));
         let result = self
-            .reseal_sources(&pool, &sealers, work, skipped_log)
+            .reseal_sources(&pool, &sealers, work, skipped_log, latest)
             .await;
         let finishing = pool.clone();
         let finished = seal_job(&sealers.send, move || finish_workers(&finishing, 1)).await;
@@ -352,6 +357,7 @@ impl PackRun {
         sealers: &SealThreads,
         work: &mut RepairWork,
         skipped_log: &Path,
+        latest: bool,
     ) -> Result<()> {
         let mut after = 0;
         loop {
@@ -370,7 +376,7 @@ impl PackRun {
                     .call(move |catalog| catalog.lacking_content(content, &active))
                     .await?;
                 if !lacking.is_empty() {
-                    self.reseal_content(content, pool, sealers, skipped_log)
+                    self.reseal_content(content, pool, sealers, skipped_log, latest)
                         .await?;
                 }
             }
@@ -383,31 +389,31 @@ impl PackRun {
         pool: &Arc<PackPool>,
         sealers: &SealThreads,
         skipped_log: &Path,
+        latest: bool,
     ) -> Result<()> {
         let mut after = 0;
         loop {
             let page = self
                 .recorder
-                .call(move |catalog| catalog.files_for_repair(content, after))
+                .call(move |catalog| catalog.files_for_repair(content, after, latest))
                 .await?;
             if page.is_empty() {
                 return Ok(());
             }
             for file in page {
                 after = file.entry;
-                // The worker hashes each chunk with the naming key before
-                // asking if a version needs it. A file that has changed can
-                // still supply those exact chunks without supplying a manifest.
+                // A file that has changed can still supply exact chunks at
+                // the recorded offsets.
                 let why = match self
                     .seal_source(file.path.clone(), file.hash, pool, &sealers.send)
                     .await?
                 {
-                    Chunked::Manifest(_) => return Ok(()),
-                    Chunked::Changed => format!(
+                    Resealed::Matched => return Ok(()),
+                    Resealed::Changed => format!(
                         "Changed before resealing, skipped: {}",
                         escaped_path(&file.path)
                     ),
-                    Chunked::Unread(err) => {
+                    Resealed::Unread(err) => {
                         format!("Read error for {}: {err}", escaped_path(&file.path))
                     }
                 };

@@ -8,12 +8,12 @@ use super::{
     settle,
 };
 use crate::{
-    db::sqlite::PackSource,
+    db::sqlite::{PackSource, Recorded},
     engine::{
         pack::pool::{FinishedPack, PackPool, PackReceiver},
         seal::{
             Sealing,
-            chunks::{Chunked, Manifest},
+            chunks::{Manifest, Resealed},
         },
         write::write_pack,
     },
@@ -674,7 +674,7 @@ impl PackRun {
         id: ContentId,
         pool: &Arc<PackPool>,
         sender: &mpsc::Sender<SealJob>,
-    ) -> Result<Chunked> {
+    ) -> Result<Resealed> {
         let (run, pool) = (self.clone(), pool.clone());
         let handle = Handle::current();
         seal_job(sender, move || {
@@ -686,13 +686,13 @@ impl PackRun {
                 }
                 run.need_encoding(hash, false, &handle)
             };
-            let chunks = run
-                .sealing
-                .seal_chunks(&source, &id, needed, &mut worker, || {
-                    #[cfg(test)]
-                    run.source_opened(&source)?;
-                    Ok(())
-                })?;
+            let chunks =
+                run.sealing
+                    .reseal(&source, &id, &run.catalog, needed, &mut worker, || {
+                        #[cfg(test)]
+                        run.source_opened(&source)?;
+                        Ok(())
+                    })?;
             worker.check_in();
             Ok(chunks)
         })
@@ -715,9 +715,8 @@ impl PackRun {
             .files
             .get(plan.range)
             .context("Missing scanned paths")?;
-        // The scan already supplied the bytes for this content. Backfill
-        // above can still copy packs, but it must never reopen those paths.
-        if paths.iter().any(|scanned| scanned.read) {
+        // A read at the recorded cuts already offered every needed chunk.
+        if paths.iter().any(|scanned| scanned.sealed) {
             return Ok(skipped);
         }
         for file in paths {
@@ -726,16 +725,26 @@ impl PackRun {
                 .seal_source(path.clone(), plan.hash, pool, sender)
                 .await?;
             let why = match outcome {
-                Chunked::Manifest(_manifest) => break,
-                Chunked::Changed => {
+                Resealed::Matched => break,
+                Resealed::Changed if file.read => {
+                    format!(
+                        "Changed before its recorded chunks could be supplied: {}",
+                        escaped_path(path)
+                    )
+                }
+                Resealed::Changed => {
                     format!("Changed during backup, skipped: {}", escaped_path(path))
                 }
-                Chunked::Unread(err) => {
+                Resealed::Unread(err) => {
                     format!("Read error for {}: {err}", escaped_path(path))
                 }
             };
             log_skipped_entry(skipped_log, &why).await?;
-            skipped.push(path.clone());
+            // Keep a completed scan observation even if the source changes
+            // again before the recorded cuts can be supplied.
+            if !file.read {
+                skipped.push(path.clone());
+            }
         }
         Ok(skipped)
     }
@@ -775,11 +784,18 @@ impl ScanPacking {
         Ok(chunked)
     }
 
-    pub(super) fn record(&self, id: &ContentId, manifest: Manifest) -> Result<()> {
-        self.run
-            .catalog
-            .record_content(id, manifest.size(), manifest)?;
-        Ok(())
+    pub(super) fn record(&self, id: ContentId, mut manifest: Manifest) -> Result<bool> {
+        let recorded = self
+            .handle
+            .block_on(self.run.recorder.call(move |catalog| {
+                let recorded = catalog.record_content(&id, manifest.size(), &mut manifest)?;
+                Ok((recorded == Recorded::AlreadyOnRecord).then_some(manifest))
+            }))?;
+        match recorded {
+            None => Ok(true),
+            Some(_) if self.run.admitted.is_empty() => Ok(false),
+            Some(manifest) => manifest.matches_recorded(&self.run.catalog, &id),
+        }
     }
 
     #[cfg(test)]

@@ -9,6 +9,7 @@ const FIXED_LEN: usize = 1024 * 1024;
 pub trait Cutter {
     /// Replace `chunk` with the next nonempty chunk (at most 4 MiB), reusing
     /// its allocation. Return `false` with an empty buffer at end of stream.
+    /// The first zero-byte read ends the stream, even after a partial chunk.
     ///
     /// # Errors
     /// Returns any read error other than `Interrupted`. After an error,
@@ -18,15 +19,24 @@ pub trait Cutter {
 
 /// Cuts 1 MiB chunks, except for a shorter chunk at the end.
 #[derive(Default)]
-pub struct FixedCutter;
+pub struct FixedCutter {
+    eof: bool,
+}
 
 impl Cutter for FixedCutter {
     fn next_chunk(&mut self, reader: &mut dyn Read, chunk: &mut Vec<u8>) -> io::Result<bool> {
+        if self.eof {
+            chunk.clear();
+            return Ok(false);
+        }
         chunk.resize(FIXED_LEN, 0);
         let mut filled = 0;
         while let Some(rest) = chunk.get_mut(filled..).filter(|rest| !rest.is_empty()) {
             match reader.read(rest) {
-                Ok(0) => break,
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
                 Ok(n) => filled += n,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => {
@@ -101,7 +111,7 @@ mod tests {
                 rng: StdRng::seed_from_u64(78),
                 interrupt: true,
             };
-            let mut cutter = FixedCutter;
+            let mut cutter = FixedCutter::default();
             let mut chunk = Vec::new();
             for expected in bytes.chunks(FIXED_LEN) {
                 assert!(cutter.next_chunk(&mut reader, &mut chunk)?);
@@ -116,12 +126,16 @@ mod tests {
     #[test]
     fn no_chunk_at_empty_and_one_at_short_input() -> io::Result<()> {
         let mut chunk = Vec::new();
-        let mut cutter = FixedCutter;
-        assert!(!cutter.next_chunk(&mut b"".as_slice(), &mut chunk)?);
+        let mut empty = FixedCutter::default();
+        assert!(!empty.next_chunk(&mut b"".as_slice(), &mut chunk)?);
+        let mut cutter = FixedCutter::default();
         let mut short = b"short file".as_slice();
         assert!(cutter.next_chunk(&mut short, &mut chunk)?);
         assert_eq!(chunk, b"short file");
-        assert!(!cutter.next_chunk(&mut short, &mut chunk)?);
+        let mut appended = b"appended after EOF".as_slice();
+        assert!(!cutter.next_chunk(&mut appended, &mut chunk)?);
+        assert_eq!(appended, b"appended after EOF");
+        assert_eq!(chunk, [] as [u8; 0]);
         Ok(())
     }
 }

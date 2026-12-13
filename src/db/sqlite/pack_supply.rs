@@ -158,15 +158,31 @@ impl SqliteCatalog {
     }
 
     /// Page the current names of one content, seeking by entry id.
-    pub(crate) fn files_for_repair(&self, content: i64, after: i64) -> Result<Vec<ActiveFile>> {
+    pub(crate) fn files_for_repair(
+        &self,
+        content: i64,
+        after: i64,
+        latest: bool,
+    ) -> Result<Vec<ActiveFile>> {
         let conn = self.pool.get()?;
-        let mut query = conn.prepare_cached(
+        // A path still on record can have bytes from an earlier version.
+        let entries = if latest {
+            "AND e.last_version IS NULL"
+        } else {
+            "AND e.last_version IS NOT NULL AND EXISTS (
+                SELECT 1 FROM Entries AS current
+                WHERE current.path_id = e.path_id AND current.name = e.name
+                  AND current.last_version IS NULL AND current.kind = 'file'
+                  AND current.content_id <> e.content_id
+             )"
+        };
+        let mut query = conn.prepare_cached(&format!(
             "SELECT e.entry_id, p.path, e.name, f.hash FROM Entries AS e
              CROSS JOIN Paths AS p USING (path_id)
              JOIN Contents AS f ON f.content_id = e.content_id
-             WHERE e.content_id = ?1 AND e.entry_id > ?2 AND e.last_version IS NULL
-             ORDER BY e.entry_id LIMIT ?3",
-        )?;
+             WHERE e.content_id = ?1 AND e.entry_id > ?2 AND e.kind = 'file' {entries}
+             ORDER BY e.entry_id LIMIT ?3"
+        ))?;
         let rows = query.query_map(params![content, after, PAGE], |row| {
             Ok(ActiveFile {
                 content,

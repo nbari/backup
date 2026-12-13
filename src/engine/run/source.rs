@@ -67,7 +67,11 @@ impl SourceScan {
         let cached = self.cached(&path, directory.clone()).await?;
         let result = match cached {
             CacheLook::Hit(file) if self.is_key_cache(&file.observed) => ReadFile::KeyCache,
-            CacheLook::Hit(file) => ReadFile::Found(Scanned { file, read: false }),
+            CacheLook::Hit(file) => ReadFile::Found(Scanned {
+                file,
+                read: false,
+                sealed: false,
+            }),
             look => {
                 let (scan, opened_path) = (self.clone(), path.clone());
                 let job = move |packing: Option<&ScanPacking>| {
@@ -187,6 +191,7 @@ impl SourceScan {
                     weak: Unchecked::NONE,
                 },
                 read: false,
+                sealed: false,
             }));
         }
         self.read_opened(path, directory, packing)
@@ -231,9 +236,11 @@ impl SourceScan {
             Ok(hashed) => hashed,
             Err(err) => return Ok(ReadFile::Unread(err)),
         };
-        if let (Some(packing), Some(manifest)) = (packing, manifest) {
-            packing.record(&hash, manifest)?;
-        }
+        let sealed = if let (Some(packing), Some(manifest)) = (packing, manifest) {
+            packing.record(hash, manifest)?
+        } else {
+            false
+        };
         let file = ScannedFile {
             path,
             hash: hashed.id,
@@ -245,7 +252,11 @@ impl SourceScan {
         if let Some(cache) = &self.cache {
             cache.remember(&file);
         }
-        Ok(ReadFile::Found(Scanned { file, read: true }))
+        Ok(ReadFile::Found(Scanned {
+            file,
+            read: true,
+            sealed,
+        }))
     }
 
     fn is_key_cache(&self, observed: &Observed) -> bool {

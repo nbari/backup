@@ -302,6 +302,8 @@ struct ScanResults {
 struct Scanned {
     file: ScannedFile,
     read: bool,
+    /// The scan offered chunks at the cuts of the manifest on record.
+    sealed: bool,
 }
 
 /// Run a backup metadata scan.
@@ -1023,17 +1025,21 @@ impl ScanSpawner {
             }
             // Listed as a file, a directory by now: what is below it was not
             // listed, nor told absent.
-            let directory_now = || {
-                let Some(name) = file_path.file_name() else {
-                    return false;
-                };
-                rustix::fs::statat(listed.as_fd(), name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                    .is_ok_and(|stat| {
-                        rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                            == rustix::fs::FileType::Directory
-                    })
-            };
-            Ok(scanned.ok_or_else(|| (file_path.clone(), directory_now())))
+            if let Some(scanned) = scanned {
+                return Ok(Ok(scanned));
+            }
+            let unread = tokio::task::spawn_blocking(move || {
+                let directory_now = file_path.file_name().is_some_and(|name| {
+                    rustix::fs::statat(listed.as_fd(), name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|stat| {
+                            rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                                == rustix::fs::FileType::Directory
+                        })
+                });
+                (file_path, directory_now)
+            })
+            .await?;
+            Ok(Err(unread))
         }))
     }
 }

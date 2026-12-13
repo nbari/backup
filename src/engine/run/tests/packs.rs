@@ -680,6 +680,98 @@ async fn a_pack_catalog_without_destinations_records_manifests_for_later_backfil
 }
 
 #[tokio::test]
+async fn a_file_that_grows_after_partial_eof_is_read_again_when_a_destination_is_added()
+-> Result<()> {
+    use std::io::Write;
+
+    let backup = PackBackup::new(0)?;
+    let path = backup.source()?.join("file");
+    fs::write(&path, b"a")?;
+    let appended = AtomicBool::new(false);
+    let hook = Hooks {
+        before_seal_lookup: Some(Arc::new({
+            let path = path.clone();
+            move || {
+                if !appended.swap(true, Ordering::Relaxed) {
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)?
+                        .write_all(b"b")?;
+                }
+                Ok(())
+            }
+        })),
+        ..Hooks::default()
+    };
+    let first = HOOKS.scope(hook, backup.run()).await?;
+    assert_eq!(
+        (first.read_files, first.torn_files, first.stored_packs),
+        (1, 1, 0)
+    );
+    let catalog = backup.catalog()?;
+    let prefix = blake3_keyed_bytes(b"a", &backup.naming);
+    let manifest = catalog.content_manifest(&prefix)?;
+    assert_eq!((manifest.size, manifest.chunks), (1, 1));
+    assert_eq!(
+        catalog
+            .restore_entries(first.version)?
+            .first()
+            .map(|entry| entry.hash),
+        Some(prefix)
+    );
+
+    backup.add_destination()?;
+    let second = backup.run().await?;
+    assert_eq!(
+        (second.read_files, second.torn_files, second.stored_packs),
+        (1, 0, 1)
+    );
+    let [destination] = second.destinations.as_slice() else {
+        anyhow::bail!("expected one destination");
+    };
+    assert!(destination.held && destination.sealed);
+    assert_eq!(backup.restored(second.version, &path).await?, b"ab");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rehash_supplies_the_recorded_cuts_when_the_scan_cuts_differ() -> Result<()> {
+    use crate::db::sqlite::ManifestChunk;
+
+    let backup = PackBackup::new(0)?;
+    let path = backup.source()?.join("file");
+    let bytes = b"abxyz";
+    fs::write(&path, bytes)?;
+    let id = blake3_keyed_bytes(bytes, &backup.naming);
+    let (left, right) = bytes.split_at(2);
+    let rows = [left, right].into_iter().enumerate().map(|(seq, chunk)| {
+        Ok(ManifestChunk {
+            seq: seq as u64,
+            offset: if seq == 0 { 0 } else { left.len() as u64 },
+            hash: ChunkHash::of(chunk, &backup.naming),
+            size: chunk.len() as u64,
+        })
+    });
+    let catalog = backup.catalog()?;
+    catalog.record_content(&id, bytes.len() as u64, rows)?;
+    let first = backup.run().await?;
+    assert_eq!(first.stored_packs, 0);
+
+    backup.add_destination()?;
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let next = run(request).await?;
+    let [destination] = next.destinations.as_slice() else {
+        anyhow::bail!("expected one destination");
+    };
+    assert!(destination.held && destination.sealed);
+    assert_eq!(catalog.content_manifest(&id)?.chunks, 2);
+    assert_eq!(backup.restored(first.version, &path).await?, bytes);
+    assert_eq!(backup.restored(next.version, &path).await?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_pack_target_leaves_the_other_held_and_sealed() -> Result<()> {
     let backup = PackBackup::new(2)?;
     fs::write(backup.source()?.join("file"), b"contents")?;

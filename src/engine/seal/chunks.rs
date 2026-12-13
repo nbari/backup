@@ -2,18 +2,18 @@
 
 use super::{super::walk::open_plainly, Sealing};
 use crate::{
-    db::sqlite::ManifestChunk,
+    db::sqlite::{ManifestChunk, SqliteCatalog},
     engine::pack::pool::PackWorker,
     storage::spool::Spooled,
     utils::{
-        chunk::ChunkHash,
+        chunk::{ChunkHash, MAX_CHUNK_LEN},
         cutter::{Cutter, FixedCutter},
         hash::{ContentId, open_plain_at},
     },
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     os::fd::AsFd,
     path::Path,
 };
@@ -22,44 +22,102 @@ use zeroize::Zeroizing;
 const ROW_LEN: usize = 32 + 8;
 const MANIFEST_MEMORY: usize = 1024 * ROW_LEN;
 
-pub(crate) enum Chunked {
-    Manifest(Manifest),
+pub(crate) enum Resealed {
+    Matched,
     Changed,
     Unread(io::Error),
 }
 
 impl Sealing {
-    /// A changed or unreadable file supplies no manifest. Chunks already
-    /// offered to the worker remain valid encodings of the bytes it read.
+    /// Reseal by the recorded cuts. Even a changed file can supply chunks
+    /// whose bytes still match at their recorded offsets.
     /// `needed(hash)` means some destination of the run has no recorded copy
     /// of the chunk. An in-flight claim skips that check until the pack's write
     /// is on record or has failed at every destination it goes to. A target
     /// whose pack write failed has left the run, and `needed` reads the
     /// catalog when it is called and counts only the targets still in it.
     /// Call from `spawn_blocking` or a dedicated thread only.
-    pub(crate) fn seal_chunks(
+    pub(crate) fn reseal(
         &self,
         path: &Path,
         id: &ContentId,
+        catalog: &SqliteCatalog,
         needed: impl FnMut(ChunkHash) -> Result<bool>,
         worker: &mut PackWorker,
         opened: impl FnOnce() -> Result<()>,
-    ) -> Result<Chunked> {
+    ) -> Result<Resealed> {
         let Some((parent, name)) = path.parent().zip(path.file_name()) else {
-            return Ok(Chunked::Changed);
+            return Ok(Resealed::Changed);
         };
         let file = match open_plainly(parent, false)
             .and_then(|directory| open_plain_at(directory.as_fd(), name))
         {
             Ok(Some(file)) => file,
-            Ok(None) => return Ok(Chunked::Changed),
-            Err(err) => return Ok(Chunked::Unread(err)),
+            Ok(None) => return Ok(Resealed::Changed),
+            Err(err) => return Ok(Resealed::Unread(err)),
         };
         opened()?;
-        match self.chunk_opened(file, needed, worker)? {
-            Ok((found, manifest)) if found == *id => Ok(Chunked::Manifest(manifest)),
-            Ok(_) => Ok(Chunked::Changed),
-            Err(err) => Ok(Chunked::Unread(err)),
+        self.reseal_opened(file, id, catalog, needed, worker)
+    }
+
+    fn reseal_opened(
+        &self,
+        mut file: impl Read,
+        id: &ContentId,
+        catalog: &SqliteCatalog,
+        mut needed: impl FnMut(ChunkHash) -> Result<bool>,
+        worker: &mut PackWorker,
+    ) -> Result<Resealed> {
+        let manifest = catalog.content_manifest(id)?;
+        let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
+        let mut buffer = Zeroizing::new(Vec::new());
+        let (mut seq, mut offset) = (0, 0_u64);
+        let mut matched = true;
+        while seq < manifest.chunks {
+            let page = catalog.manifest_page(&manifest, seq)?;
+            ensure!(!page.is_empty(), "Incomplete manifest for {id}");
+            for chunk in page {
+                let len = usize::try_from(chunk.size)?;
+                let end = offset
+                    .checked_add(chunk.size)
+                    .context("Manifest offset overflow")?;
+                ensure!(
+                    chunk.seq == seq
+                        && seq < manifest.chunks
+                        && chunk.offset == offset
+                        && (1..=MAX_CHUNK_LEN).contains(&len)
+                        && end <= manifest.size,
+                    "Invalid manifest for {id} at chunk {seq}"
+                );
+                buffer.resize(len, 0);
+                if let Err(err) = file.read_exact(&mut buffer) {
+                    return Ok(if err.kind() == io::ErrorKind::UnexpectedEof {
+                        Resealed::Changed
+                    } else {
+                        Resealed::Unread(err)
+                    });
+                }
+                hasher.update(&buffer);
+                if ChunkHash::of(&buffer, &self.naming_key) == chunk.hash {
+                    worker.seal(chunk.hash, &buffer, &self.naming_key, &mut needed)?;
+                } else {
+                    matched = false;
+                }
+                seq += 1;
+                offset = end;
+            }
+        }
+        ensure!(offset == manifest.size, "Incomplete manifest for {id}");
+        match file.read_exact(&mut [0]) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                if matched && ContentId::from_bytes(*hasher.finalize().as_bytes()) == *id {
+                    Ok(Resealed::Matched)
+                } else {
+                    Ok(Resealed::Changed)
+                }
+            }
+            Err(err) => Ok(Resealed::Unread(err)),
+            Ok(()) => Ok(Resealed::Changed),
         }
     }
 
@@ -74,7 +132,7 @@ impl Sealing {
         let mut spool = self.scratch.bounded_spool(MANIFEST_MEMORY);
         let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
         let mut buffer = Zeroizing::new(Vec::new());
-        let mut cutter = FixedCutter;
+        let mut cutter = FixedCutter::default();
         let mut size = 0_u64;
         loop {
             match cutter.next_chunk(&mut file, &mut buffer) {
@@ -119,6 +177,30 @@ pub(crate) struct Manifest {
 impl Manifest {
     pub(crate) fn size(&self) -> u64 {
         self.size
+    }
+
+    pub(crate) fn matches_recorded(
+        mut self,
+        catalog: &SqliteCatalog,
+        id: &ContentId,
+    ) -> Result<bool> {
+        let recorded = catalog.content_manifest(id)?;
+        if self.size != recorded.size || self.rows.digest().len / ROW_LEN as u64 != recorded.chunks
+        {
+            return Ok(false);
+        }
+        let mut seq = 0;
+        while seq < recorded.chunks {
+            let page = catalog.manifest_page(&recorded, seq)?;
+            ensure!(!page.is_empty(), "Incomplete manifest for {id}");
+            for chunk in page {
+                if self.next().transpose()? != Some(chunk) {
+                    return Ok(false);
+                }
+                seq += 1;
+            }
+        }
+        Ok(true)
     }
 
     fn read_row(&mut self) -> Result<ManifestChunk> {
