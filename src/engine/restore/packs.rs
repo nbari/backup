@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 /// Two requested ranges this close go in one request.
 const RANGE_GAP: u64 = 256 * 1024;
 const KEY_CACHE_LEN: usize = 16;
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +197,7 @@ impl Request {
 
 // The blocking worker owns the sink while it can still write to scratch.
 struct PendingRead {
+    // Drop the spool before notifying the restore that the reader is done.
     spool: Spool,
     _reader: Option<oneshot::Sender<()>>,
 }
@@ -210,33 +212,10 @@ impl Write for PendingRead {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct PrefetchStillRunning;
-
-impl std::fmt::Display for PrefetchStillRunning {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a prefetch reader did not stop in time")
-    }
-}
-
-impl std::error::Error for PrefetchStillRunning {}
-
 struct Prefetch {
     request: Request,
     task: JoinHandle<Result<Spooled>>,
-    reader: oneshot::Receiver<()>,
-}
-
-impl Prefetch {
-    async fn stop(&mut self, limit: Duration) -> Result<()> {
-        self.task.abort();
-        // Aborting the task drops the read future. The worker can still be
-        // in a blocking read or write until it drops the sink.
-        let _ = tokio::time::timeout(limit, &mut self.reader)
-            .await
-            .map_err(|_| PrefetchStillRunning)?;
-        Ok(())
-    }
+    reader: Option<oneshot::Receiver<()>>,
 }
 
 impl Drop for Prefetch {
@@ -251,6 +230,7 @@ pub(super) struct Reads<'a, 'b> {
     scratch: &'a Scratch,
     down: HashSet<i64>,
     ahead: Option<Prefetch>,
+    stopping: Vec<oneshot::Receiver<()>>,
 }
 
 impl<'a, 'b> Reads<'a, 'b> {
@@ -261,6 +241,7 @@ impl<'a, 'b> Reads<'a, 'b> {
             scratch,
             down: HashSet::new(),
             ahead: None,
+            stopping: Vec::new(),
         }
     }
 
@@ -289,7 +270,7 @@ impl<'a, 'b> Reads<'a, 'b> {
         self.ahead = Some(Prefetch {
             request,
             task,
-            reader,
+            reader: Some(reader),
         });
     }
 
@@ -323,20 +304,18 @@ impl<'a, 'b> Reads<'a, 'b> {
         Ok(range.map(|range| Request::new(pack, source, range, whole)))
     }
 
-    async fn take_prefetch(&mut self, request: &Request) -> Result<Option<Prefetch>> {
-        let Some(ahead) = self.ahead.as_ref() else {
-            return Ok(None);
-        };
+    fn take_prefetch(&mut self, request: &Request) -> Option<Prefetch> {
+        let ahead = self.ahead.as_ref()?;
         if ahead.request.pack != request.pack {
-            return Ok(None);
+            return None;
         }
         if ahead.request.range.start <= request.range.start
             && ahead.request.range.end >= request.range.end
         {
-            return Ok(self.ahead.take());
+            return self.ahead.take();
         }
-        self.stop().await?;
-        Ok(None)
+        self.abandon_prefetch();
+        None
     }
 
     /// Try reachable destinations first, with recorded holders first in each group.
@@ -365,16 +344,36 @@ impl<'a, 'b> Reads<'a, 'b> {
             .as_ref()
             .is_some_and(|ahead| ahead.request.pack == pack.id)
         {
-            self.stop().await?;
+            self.abandon_prefetch();
         }
         Ok(())
     }
 
-    pub(super) async fn stop(&mut self) -> Result<()> {
+    fn abandon_prefetch(&mut self) {
         if let Some(mut ahead) = self.ahead.take() {
-            ahead.stop(Duration::from_secs(5)).await?;
+            let reader = ahead.reader.take();
+            // Dropping the prefetch aborts its task. A blocking worker can
+            // keep writing until it drops the sink and closes this channel.
+            drop(ahead);
+            self.stopping.extend(reader);
+            self.stopping
+                .retain_mut(|reader| reader.try_recv() == Err(oneshot::error::TryRecvError::Empty));
         }
-        Ok(())
+    }
+
+    pub(super) async fn stop(&mut self) -> bool {
+        self.wait_for_readers(STOP_LIMIT).await
+    }
+
+    async fn wait_for_readers(&mut self, limit: Duration) -> bool {
+        self.abandon_prefetch();
+        tokio::time::timeout(limit, async {
+            for reader in self.stopping.drain(..) {
+                let _ = reader.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     async fn read_source(
@@ -387,7 +386,7 @@ impl<'a, 'b> Reads<'a, 'b> {
     ) -> Result<()> {
         let mut end = 0;
         while let Some(mut request) = self.request(pack, source, end)? {
-            let fetched = if let Some(mut ahead) = self.take_prefetch(&request).await? {
+            let fetched = if let Some(mut ahead) = self.take_prefetch(&request) {
                 let result = (&mut ahead.task)
                     .await
                     .map_err(anyhow::Error::from)
@@ -666,7 +665,7 @@ mod tests {
     use crate::{
         engine::{
             restore::{
-                planned,
+                RestoreReport, finish_scratch, planned,
                 tests::{Fixture, backed_up, packs::read_context},
             },
             testing::namespace_dir,
@@ -762,7 +761,7 @@ mod tests {
         reads.ahead = Some(Prefetch {
             request,
             task: tokio::spawn(async move { Err(err.into()) }),
-            reader: oneshot::channel().1,
+            reader: Some(oneshot::channel().1),
         });
 
         reads
@@ -777,12 +776,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_incompatible_prefetch_is_aborted_and_its_reader_is_waited_for() -> Result<()> {
+    async fn a_stuck_prefetch_does_not_stop_restore_and_leaves_scratch_reported() -> Result<()> {
         let fx = backed_up(&[("f", CONTENT)], 1).await?;
         let sources @ [primary, _] = &two_sources(&fx)?;
         let out = fx.out("out");
         let context = read_context(&fx, &out, sources)?;
-        let (directory, scratch) = planned::scratch(&fx.out("cfg"))?;
+        let (mut directory, scratch) = planned::scratch(&fx.out("cfg"))?;
         let (plan, pack) = one_pack(&context, directory.path())?;
         let mut reads = Reads::new(&context, &plan, &scratch);
         let mut request = reads
@@ -810,54 +809,41 @@ mod tests {
         reads.ahead = Some(Prefetch {
             request,
             task,
-            reader,
+            reader: Some(reader),
         });
 
         let deadline = Duration::from_secs(5);
-        let attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watch = attempted.clone();
-        let mut restore = Box::pin(WATCH.scope(
-            std::sync::Arc::new(move |event, _| {
-                if matches!(event, Event::Attempt(_)) {
-                    watch.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }),
+        tokio::time::timeout(
+            deadline,
             reads.read_pack(&pack, None, |_, bytes, _| {
                 assert_eq!(bytes, CONTENT);
                 Ok(())
             }),
-        ));
-        assert!(futures::poll!(&mut restore).is_pending());
+        )
+        .await??;
         assert!(tokio::time::timeout(deadline, cancelled).await?.is_err());
-        assert!(futures::poll!(&mut restore).is_pending());
-        assert!(!attempted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(plan.bytes_needed(pack.id)?, 0);
+        directory.reader_still_running = !reads.wait_for_readers(Duration::ZERO).await;
+        let mut report = RestoreReport::default();
+        finish_scratch(&directory, Ok(()), &mut report)?;
+        assert!(
+            directory
+                .path()
+                .join(super::super::plan::PLAN_FILE)
+                .is_file()
+        );
+        let [(path, reason)] = report.left_behind.as_slice() else {
+            anyhow::bail!("expected scratch to be reported as left behind");
+        };
+        assert_eq!(path, directory.path());
+        assert!(
+            reason.contains("a prefetch reader is still running"),
+            "{reason}"
+        );
         resume
             .send(())
             .map_err(|()| anyhow::anyhow!("reader stopped early"))?;
-        tokio::time::timeout(deadline, restore).await??;
         worker.await?;
-        assert_eq!(plan.bytes_needed(pack.id)?, 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn prefetch_cancellation_has_a_deadline() -> Result<()> {
-        let (_blocked, reader) = oneshot::channel();
-        let mut prefetch = Prefetch {
-            request: Request {
-                pack: 1,
-                source: 1,
-                key: ObjectKey::Marker,
-                range: 0..1,
-                whole: true,
-            },
-            task: tokio::spawn(std::future::pending()),
-            reader,
-        };
-        let Err(err) = prefetch.stop(Duration::ZERO).await else {
-            anyhow::bail!("prefetch stopped while the blocking reader was still running");
-        };
-        assert!(err.is::<PrefetchStillRunning>());
         Ok(())
     }
 }

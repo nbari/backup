@@ -476,10 +476,10 @@ pub async fn restore(
 async fn restore_with_scratch(
     context: &Context<'_>,
     files: Vec<RestoreEntry>,
-    (directory, scratch): (planned::ScratchDirectory, crate::storage::spool::Scratch),
+    (mut directory, scratch): (planned::ScratchDirectory, crate::storage::spool::Scratch),
     report: &mut RestoreReport,
 ) -> Result<()> {
-    let restored = planned::restore_files(context, files, directory.path(), &scratch, report).await;
+    let restored = planned::restore_files(context, files, &mut directory, &scratch, report).await;
     finish_scratch(&directory, restored, report)
 }
 
@@ -488,15 +488,7 @@ fn finish_scratch<T>(
     restored: Result<T>,
     report: &mut RestoreReport,
 ) -> Result<T> {
-    let cleanup = if restored
-        .as_ref()
-        .is_err_and(anyhow::Error::is::<packs::PrefetchStillRunning>)
-    {
-        Err(anyhow!("a prefetch reader is still running"))
-    } else {
-        directory.close()
-    };
-    if let Err(err) = cleanup {
+    if let Err(err) = directory.close() {
         let path = directory.path().to_path_buf();
         let message = format!("cannot remove restore scratch: {err:#}");
         if let Err(restoring) = restored {
@@ -1962,6 +1954,28 @@ mod tests {
         assert_eq!(fs::read_dir(&temp_dir)?.count(), 1);
         fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(source, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_stray_scratch_file_is_kept_and_reported() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let (directory, _) = planned::scratch(base.path())?;
+        let notes = directory.path().join("notes");
+        fs::write(&notes, b"keep these")?;
+
+        let mut report = RestoreReport::default();
+        finish_scratch(&directory, Ok(()), &mut report)?;
+
+        assert_eq!(fs::read(notes)?, b"keep these");
+        let [(reported, reason)] = report.left_behind.as_slice() else {
+            return Err(anyhow!("expected scratch to be reported as left behind"));
+        };
+        assert_eq!(reported, directory.path());
+        assert!(
+            reason.contains("unexpected entry in restore scratch: notes"),
+            "{reason}"
+        );
         Ok(())
     }
 

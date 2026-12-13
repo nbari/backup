@@ -369,7 +369,8 @@ impl S3Store {
                 Err(Failure::Transient(kind)) => {
                     interrupted |= kind == Kind::BodyInterrupted;
                     if !self.can_retry(Op::Get, kind, tried) || (sent > 0 && !resumable) {
-                        let kind = if interrupted {
+                        let kind = if interrupted && !(self.restoring && kind == Kind::Unreachable)
+                        {
                             Kind::BodyInterrupted
                         } else {
                             kind

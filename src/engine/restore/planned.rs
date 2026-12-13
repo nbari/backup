@@ -3,10 +3,14 @@
 use super::{
     ContentOutcome, Context, RestoreReport, Stage, Staged, check_content, copy_extents, discarded,
     packs, place_of,
-    plan::{FileState, Plan},
+    plan::{FileState, PLAN_FILE, Plan},
     restore_content, unavailable,
 };
-use crate::{db::sqlite::RestoreEntry, storage::spool::Scratch, utils::format::escaped_path};
+use crate::{
+    db::sqlite::{RestoreEntry, SqliteCatalog},
+    storage::spool::{FALLBACK_PREFIX, Scratch},
+    utils::format::escaped_path,
+};
 use anyhow::{Context as _, Result, ensure};
 use rustix::{
     fd::OwnedFd,
@@ -66,11 +70,30 @@ pub(super) struct ScratchDirectory {
     path: PathBuf,
     base: OwnedFd,
     directory: OwnedFd,
+    plan_file: Option<OwnedFd>,
+    pub(super) reader_still_running: bool,
 }
 
 impl ScratchDirectory {
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn create_plan_file(&mut self) -> Result<()> {
+        self.check_name()?;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        self.plan_file = Some(openat(
+            &self.directory,
+            PLAN_FILE,
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        Ok(())
+    }
+
+    fn make_plan(&mut self, catalog: &SqliteCatalog) -> Result<Plan> {
+        self.create_plan_file()?;
+        Plan::open(catalog, self.path())
     }
 
     fn check_name(&self) -> Result<&OsStr> {
@@ -93,7 +116,8 @@ impl ScratchDirectory {
                 && !Mode::from_raw_mode(stat.st_mode).intersects(Mode::RWXG | Mode::RWXO),
             "new scratch directory is not private"
         );
-        // A directory can be moved between creating and opening it.
+        // A writer of the base can substitute another empty private
+        // directory between creation and opening. Reject an occupied one.
         for entry in Dir::read_from(&self.directory)? {
             ensure!(
                 matches!(entry?.file_name().to_bytes(), b"." | b".."),
@@ -104,10 +128,13 @@ impl ScratchDirectory {
     }
 
     pub(super) fn close(&self) -> Result<()> {
+        ensure!(
+            !self.reader_still_running,
+            "a prefetch reader is still running"
+        );
         self.check_name()?;
         let mut entries = Dir::read_from(&self.directory)?;
-        // Check every entry before removing any. A directory or link can
-        // belong to someone else and is left as found.
+        // Check every entry before removing any, so unexpected files are left in place.
         for entry in &mut entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -126,8 +153,8 @@ impl ScratchDirectory {
             self.check_file(name)?;
             unlinkat(&self.directory, name, AtFlags::empty())?;
         }
-        // Only an empty directory can be removed if the name changes
-        // between this check and the removal.
+        // Someone who can write to the base can substitute an empty directory at
+        // this name between the final check and the removal.
         let name = self.check_name()?;
         unlinkat(&self.base, name, AtFlags::REMOVEDIR)?;
         Ok(())
@@ -136,17 +163,41 @@ impl ScratchDirectory {
     fn check_file(&self, name: &CStr) -> Result<()> {
         let stat = statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
         ensure!(
-            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && self.is_scratch_file(name.to_bytes(), &stat)?,
             "unexpected entry in restore scratch: {}",
             escaped_path(Path::new(OsStr::from_bytes(name.to_bytes())))
         );
         Ok(())
     }
+
+    fn is_scratch_file(&self, name: &[u8], stat: &rustix::fs::Stat) -> Result<bool> {
+        if name.starts_with(FALLBACK_PREFIX.as_bytes()) {
+            return Ok(true);
+        }
+        let Some(plan_file) = &self.plan_file else {
+            return Ok(false);
+        };
+        Ok(match name.strip_prefix(PLAN_FILE.as_bytes()) {
+            Some(b"") => {
+                let held = fstat(plan_file)?;
+                (held.st_dev, held.st_ino) == (stat.st_dev, stat.st_ino)
+            }
+            Some(b"-journal" | b"-wal" | b"-shm") => true,
+            _ => false,
+        })
+    }
 }
 
 pub(super) fn scratch(base: &Path) -> Result<(ScratchDirectory, Scratch)> {
+    prepare_scratch(base, |path| Scratch::ready(path))
+}
+
+fn prepare_scratch(
+    base: &Path,
+    probe: impl FnOnce(&Path) -> io::Result<Scratch>,
+) -> Result<(ScratchDirectory, Scratch)> {
     let prepare = || -> Result<_> {
-        Scratch::ready(base)?;
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
         let parent = open(
             base,
@@ -171,6 +222,8 @@ pub(super) fn scratch(base: &Path) -> Result<(ScratchDirectory, Scratch)> {
             path,
             base: parent,
             directory,
+            plan_file: None,
+            reader_still_running: false,
         };
         directory.check_new().with_context(|| {
             format!(
@@ -178,7 +231,7 @@ pub(super) fn scratch(base: &Path) -> Result<(ScratchDirectory, Scratch)> {
                 escaped_path(directory.path())
             )
         })?;
-        match Scratch::ready(directory.path()) {
+        match probe(directory.path()) {
             Ok(scratch) => Ok((directory, scratch)),
             Err(err) => match directory.close() {
                 Ok(()) => Err(err.into()),
@@ -195,7 +248,7 @@ pub(super) fn scratch(base: &Path) -> Result<(ScratchDirectory, Scratch)> {
 pub(super) async fn restore_files(
     context: &Context<'_>,
     mut files: Vec<RestoreEntry>,
-    directory: &Path,
+    directory: &mut ScratchDirectory,
     scratch: &Scratch,
     report: &mut RestoreReport,
 ) -> Result<()> {
@@ -207,7 +260,7 @@ pub(super) async fn restore_files(
     files.sort_unstable_by(|a, b| {
         (a.hash, a.link_group, &a.path).cmp(&(b.hash, b.link_group, &b.path))
     });
-    let plan = Arc::new(Plan::new(&context.catalog, directory)?);
+    let plan = Arc::new(directory.make_plan(&context.catalog)?);
     context.output.register_plan(&plan);
     let mut index = 0;
     for names in files.chunk_by(|a, b| a.hash == b.hash) {
@@ -235,7 +288,7 @@ pub(super) async fn restore_files(
         plan,
         open: FileCache::default(),
     };
-    execution.run(scratch, report).await
+    execution.run(directory, scratch, report).await
 }
 
 fn merge(report: &mut RestoreReport, outcome: ContentOutcome) {
@@ -279,17 +332,17 @@ impl FileCache {
 }
 
 impl Execution<'_, '_> {
-    async fn run(&mut self, scratch: &Scratch, report: &mut RestoreReport) -> Result<()> {
+    async fn run(
+        &mut self,
+        directory: &mut ScratchDirectory,
+        scratch: &Scratch,
+        report: &mut RestoreReport,
+    ) -> Result<()> {
         let plan = self.plan.clone();
         let mut reads = packs::Reads::new(self.context, &plan, scratch);
         let result = self.read(&plan, &mut reads, report).await;
-        match reads.stop().await {
-            Ok(()) => result,
-            Err(stopping) => match result {
-                Ok(()) => Err(stopping),
-                Err(reading) => Err(reading.context(packs::PrefetchStillRunning)),
-            },
-        }
+        directory.reader_still_running = !reads.stop().await;
+        result
     }
 
     async fn read(
@@ -670,13 +723,19 @@ mod tests {
         let mut paths = vec![foreign.clone(), live.path().to_path_buf(), stale.clone()];
         paths.sort_unstable();
         assert_eq!(existing_scratch(base.path(), |_| {}), paths);
-        let (next, _) = scratch(base.path())?;
+        let (mut next, _) = scratch(base.path())?;
         assert_eq!(
             fs::metadata(next.path())?.permissions().mode() & 0o777,
             0o700
         );
         let next_path = next.path().to_path_buf();
-        for name in ["plan.sqlite", ".backup-spool.left"] {
+        next.create_plan_file()?;
+        for name in [
+            "plan.sqlite-journal",
+            "plan.sqlite-wal",
+            "plan.sqlite-shm",
+            ".backup-spool.left",
+        ] {
             fs::write(next_path.join(name), b"data")?;
         }
         next.close()?;
@@ -690,17 +749,63 @@ mod tests {
     #[test]
     fn unexpected_scratch_entries_are_left_in_place() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let (directory, _) = scratch(base.path())?;
+        let (mut directory, _) = scratch(base.path())?;
+        directory.create_plan_file()?;
         let plan = directory.path().join("plan.sqlite");
         fs::write(&plan, b"plan")?;
         let target = base.path().join("target");
         fs::write(&target, b"other data")?;
-        let link = directory.path().join("link");
+        let link = directory.path().join(format!("{FALLBACK_PREFIX}link"));
         std::os::unix::fs::symlink(&target, &link)?;
         assert!(directory.close().is_err());
         assert_eq!(fs::read_link(link)?, target);
         assert_eq!(fs::read(target)?, b"other data");
         assert_eq!(fs::read(plan)?, b"plan");
+        Ok(())
+    }
+
+    #[test]
+    fn a_probe_runs_inside_private_scratch_and_failure_cleans_it_up() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let mut probed = None;
+        let result = prepare_scratch(base.path(), |path| {
+            probed = Some(path.to_path_buf());
+            Scratch::ready(path)?;
+            Err(io::Error::other("probe failed"))
+        });
+        let path = probed.context("scratch was never probed")?;
+        assert_eq!(path.parent(), Some(base.path()));
+        assert!(
+            path.file_name()
+                .is_some_and(|name| is_scratch_name(name.as_encoded_bytes()))
+        );
+        assert!(result.is_err_and(|err| format!("{err:#}").contains("probe failed")));
+        assert_eq!(fs::read_dir(base.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_that_blocked_creation_is_left_in_place() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let (mut directory, _) = scratch(base.path())?;
+        let path = directory.path().join(PLAN_FILE);
+        fs::write(&path, b"foreign plan")?;
+        assert!(directory.create_plan_file().is_err());
+        assert!(directory.close().is_err());
+        assert_eq!(fs::read(path)?, b"foreign plan");
+        Ok(())
+    }
+
+    #[test]
+    fn a_replacement_for_the_plan_is_left_in_place() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let (mut directory, _) = scratch(base.path())?;
+        directory.create_plan_file()?;
+        let path = directory.path().join(PLAN_FILE);
+        fs::remove_file(&path)?;
+        fs::write(&path, b"replacement")?;
+        assert!(directory.close().is_err());
+        assert_eq!(fs::read(path)?, b"replacement");
         Ok(())
     }
 }

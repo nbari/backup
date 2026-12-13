@@ -32,6 +32,8 @@ use std::{
 /// How much a regular spool holds in memory before it goes to a file.
 pub const SPOOL_MEMORY: usize = 4 << 20;
 
+pub(crate) const FALLBACK_PREFIX: &str = ".backup-spool.";
+
 /// How much is read of a spooled file at a time.
 const COPY_LEN: usize = 64 * 1024;
 
@@ -189,7 +191,7 @@ impl Scratch {
         // cannot be taken away is not written to: it would stay. (The name
         // is one that a process which was killed in between did not leave.)
         let name = format!(
-            ".backup-spool.{}.{}.{:016x}",
+            "{FALLBACK_PREFIX}{}.{}.{:016x}",
             std::process::id(),
             SPOOL_SEQ.fetch_add(1, Ordering::Relaxed),
             rand::random::<u64>()

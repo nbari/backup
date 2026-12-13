@@ -530,11 +530,10 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
     path.strip_prefix(config_dir)
         .ok()
         .and_then(|below| below.iter().next())
-        .and_then(|first| first.to_str())
-        .map(str::to_ascii_lowercase)
+        .map(|first| first.as_encoded_bytes().to_ascii_lowercase())
         .is_some_and(|first| {
-            first.starts_with(STAGING_PREFIX)
-                || (first.starts_with('.') && first.ends_with(".publish"))
+            first.starts_with(STAGING_PREFIX.as_bytes())
+                || super::reserved_work_name(&first).is_some()
                 || [
                     ".db",
                     ".db-journal",
@@ -545,7 +544,7 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
                     "-skipped_files.log",
                 ]
                 .iter()
-                .any(|suffix| first.ends_with(suffix))
+                .any(|suffix| first.ends_with(suffix.as_bytes()))
         })
 }
 
@@ -945,6 +944,32 @@ pub(crate) fn get_unique_dir_parents(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_names_reserve_publications_and_restore_scratch_with_names() {
+        let config = Path::new("/config");
+        for name in [
+            ".t.publish",
+            ".T.PUBLISH",
+            ".backup-restore-job",
+            ".BACKUP-RESTORE-job",
+        ] {
+            assert!(is_kept_by_a_backup(
+                &config.join(name).join("child"),
+                config
+            ));
+        }
+        for name in [".publish", "..publish", ".backup-restore-", "t.publish"] {
+            assert!(!is_kept_by_a_backup(
+                &config.join(name).join("child"),
+                config
+            ));
+        }
+        assert!(!is_kept_by_a_backup(
+            &config.join("other/.t.publish"),
+            config
+        ));
+    }
 
     /// The entries of `dir`, by name, sorted.
     fn entries(dir: &Path) -> Result<Vec<String>> {

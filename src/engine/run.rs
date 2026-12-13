@@ -13,7 +13,7 @@ use crate::{
         destination,
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
-        restore::is_scratch_name,
+        reserved_work_name,
         walk::{
             Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
             unmounted_above, unmounted_at, volume_gone, volume_of, walk,
@@ -1491,17 +1491,7 @@ impl KeyCaches {
     fn reserved(&self, path: &Path) -> Option<&'static str> {
         let relative = path.strip_prefix(&self.directory).ok()?;
         let name = relative.components().next()?.as_os_str().as_encoded_bytes();
-        if is_scratch_name(name) {
-            Some("Restore scratch left out")
-        } else if name
-            .strip_prefix(b".")
-            .and_then(|name| name.strip_suffix(b".publish"))
-            .is_some_and(|name| !name.is_empty())
-        {
-            Some("Catalog being published left out")
-        } else {
-            None
-        }
+        reserved_work_name(name)
     }
 
     /// Check a configured file's parent by its canonical name too.

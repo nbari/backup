@@ -27,11 +27,16 @@ use std::{io::Write, time::Duration};
 
 pub(super) async fn store_with(policy: Policy) -> Result<(Mock, S3Store)> {
     let mock = Mock::start().await;
+    let store = store_at(mock.endpoint(), policy)?;
+    Ok((mock, store))
+}
+
+fn store_at(endpoint: String, policy: Policy) -> Result<S3Store> {
     let target = S3Target::parse("s3://mock/bucket/backups")?;
     let credentials = Credentials::new("AKIA", &SecretString::new("secret".into()));
-    let s3 = open::with(&target, &credentials, &Region::custom("r", mock.endpoint()))?;
+    let s3 = open::with(&target, &credentials, &Region::custom("r", endpoint))?;
     let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
-    Ok((mock, S3Store::new(s3, &target, &namespace, policy)))
+    Ok(S3Store::new(s3, &target, &namespace, policy))
 }
 
 pub(super) fn quick() -> Policy {
@@ -272,9 +277,60 @@ async fn restore_does_not_retry_an_unreachable_get() -> Result<()> {
     Ok(())
 }
 
-/// A whole read that is cut: before anything reached the sink it starts
-/// again; after, a blob's read goes on from where the sink is, and is
-/// checked; any other object's read fails.
+#[tokio::test]
+async fn a_refused_resume_after_a_cut_body_makes_the_restore_source_unreachable() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let store = store_at(format!("http://{}", listener.local_addr()?), quick())?.for_restore();
+    let blob = bytes(3 << 20);
+    let key = pack_key(&blob);
+    let len = blob.len();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        drop(listener);
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = stream.read_line(&mut line).await?;
+            anyhow::ensure!(read > 0, "request ended before its headers");
+            if line == "\r\n" {
+                break;
+            }
+        }
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nETag: \"pack\"\r\n\
+             Last-Modified: Tue, 01 Dec 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let partial = blob
+            .get(..len / 2)
+            .ok_or_else(|| anyhow::anyhow!("missing partial body"))?;
+        stream.write_all(partial).await?;
+        stream.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let sink = tempfile::tempfile()?;
+    let result = store
+        .get_whole_into(&key, len as u64, sink.try_clone()?)
+        .await;
+    server.await??;
+    let Err(err) = result else {
+        anyhow::bail!("the cut read unexpectedly succeeded");
+    };
+    assert!(sink.metadata()?.len() > 0, "no bytes reached the sink");
+    assert_eq!(kind(&err), Some(Kind::Unreachable), "{err:#}");
+    Ok(())
+}
+
+/// A whole read that is cut can start again before anything reaches the sink.
+/// Afterward, a blob resumes and is checked. A read of any other object fails.
 #[tokio::test]
 async fn a_read_that_is_cut_goes_on_only_for_a_blob() -> Result<()> {
     let (mock, store) = store().await?;

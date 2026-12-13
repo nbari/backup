@@ -14,13 +14,15 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+#[cfg(test)]
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 use std::{
-    fs::OpenOptions,
     ops::Range,
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
 };
+
+pub(super) const PLAN_FILE: &str = "plan.sqlite";
 
 const SCHEMA: &str = "
 CREATE TABLE RestoreFiles (
@@ -109,15 +111,20 @@ impl Plan {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub fn new(catalog: &SqliteCatalog, scratch: &Path) -> Result<Self> {
-        let path = scratch.canonicalize()?.join("plan.sqlite");
+        let path = scratch.join(PLAN_FILE);
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
+        Self::open(catalog, scratch)
+    }
+
+    pub(super) fn open(catalog: &SqliteCatalog, scratch: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
-            &path,
+            scratch.canonicalize()?.join(PLAN_FILE),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
