@@ -1,5 +1,8 @@
 use super::*;
-use crate::engine::verify::{Depth, verify_to};
+use crate::{
+    engine::verify::{Depth, verify_to},
+    utils::stat::RACY_MARGIN,
+};
 use std::{
     sync::{Condvar, Mutex, PoisonError},
     time::Duration,
@@ -66,6 +69,7 @@ async fn assert_initial_files(backup: &PackBackup, version: i64) -> Result<()> {
 #[tokio::test]
 async fn small_worker_packs_merge_and_keep_their_keys_through_salvage() -> Result<()> {
     let backup = small_backup(2)?;
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
     let version = HOOKS.scope(concurrent_scan(), backup.run()).await?;
     let first = backup.store(0)?.list_packs().await?;
     let [(merged, _)] = first.as_slice() else {
@@ -183,6 +187,69 @@ async fn a_failed_merge_writes_the_original_packs() -> Result<()> {
     assert_eq!(count(&raw, "PackEntries")?, 3);
     assert_eq!(count(&raw, "WriteIntents")?, 0);
     assert_initial_files(&backup, result.version).await
+}
+
+#[tokio::test]
+async fn a_failed_second_merge_batch_writes_only_the_remaining_encodings() -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use std::io::Write;
+
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let mut random = StdRng::seed_from_u64(16);
+    let mut chunk = vec![0; 1 << 20];
+    for (name, _) in FILES {
+        let mut file = fs::File::create(source.join(name))?;
+        for _ in 0..12 {
+            random.fill_bytes(&mut chunk);
+            file.write_all(&chunk)?;
+        }
+    }
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+
+    let copies = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        scratch: Some(Scratch::with_pack_budget(backup.root.path(), 0)),
+        before_merge_copy: Some(Arc::new({
+            let copies = copies.clone();
+            move || {
+                // The first batch fits 31 one-MiB chunks with framing.
+                anyhow::ensure!(
+                    copies.fetch_add(1, Ordering::Relaxed) < 31,
+                    "second merge batch failed"
+                );
+                Ok(())
+            }
+        })),
+        ..concurrent_scan()
+    };
+    let first = HOOKS.scope(hooks, backup.run()).await?;
+    assert_eq!(copies.load(Ordering::Relaxed), 32);
+    let raw = backup.raw()?;
+    assert_eq!(count(&raw, "Encodings")?, 36);
+    assert_eq!(count(&raw, "PackEntries")?, count(&raw, "Encodings")?);
+    assert_eq!(count(&raw, "KeyWraps")?, 3);
+    assert_eq!(count(&raw, "WriteIntents")?, 0);
+
+    let previous = backup.root.path().join("previous");
+    fs::rename(source.join("second"), &previous)?;
+    fs::write(source.join("second"), b"new bytes")?;
+    let second = backup.run().await?;
+    assert_eq!((second.read_files, second.stored_packs), (1, 1));
+    for version in [first.version, second.version] {
+        let output = TempRoot::new()?;
+        backup.restore_into(version, output.path()).await?;
+        for (name, _) in FILES {
+            let expected = if name == "second" && version == first.version {
+                previous.clone()
+            } else {
+                source.join(name)
+            };
+            let restored = output.path().join(source.strip_prefix("/")?).join(name);
+            assert_eq!(fs::read(restored)?, fs::read(expected)?, "{name}");
+        }
+    }
+    backup.catalog()?.check()
 }
 
 #[tokio::test]
