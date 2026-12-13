@@ -248,6 +248,30 @@ async fn a_transient_failure_is_tried_again() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn restore_does_not_retry_an_unreachable_get() -> Result<()> {
+    use super::error::Op;
+
+    let (_mock, ordinary) = store().await?;
+    let restoring = ordinary.clone().for_restore();
+    for (store, kind, expected) in [
+        (&restoring, Kind::Unreachable, 1),
+        (&ordinary, Kind::Unreachable, ordinary.inner.policy.tries),
+        (&restoring, Kind::Timeout, restoring.inner.policy.tries),
+    ] {
+        let mut attempts = 0;
+        let result = store
+            .retrying(Op::Get, &ObjectKey::Marker, || {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(kind))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().kind, kind);
+        assert_eq!(attempts, expected, "{kind:?}");
+    }
+    Ok(())
+}
+
 /// A whole read that is cut: before anything reached the sink it starts
 /// again; after, a blob's read goes on from where the sink is, and is
 /// checked; any other object's read fails.

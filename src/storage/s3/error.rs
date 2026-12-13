@@ -100,13 +100,13 @@ impl Kind {
     pub fn of(err: &ClientError) -> Self {
         match err {
             ClientError::Api(api) => Self::of_status(api.status, err.code()),
-            ClientError::Http(_)
-            | ClientError::Transport { .. }
-            | ClientError::ResponseTimeout { .. }
-                if err.nothing_sent() =>
-            {
-                Self::Unreachable
-            }
+            ClientError::Http(err) if err.is_builder() => Self::Local,
+            ClientError::Http(err) if err.is_connect() => Self::Unreachable,
+            // For managed transport errors, this checks only is_connect.
+            ClientError::Transport { .. } if err.nothing_sent() => Self::Unreachable,
+            ClientError::ResponseTimeout {
+                phase: "connect", ..
+            } => Self::Unreachable,
             ClientError::ResponseTimeout { .. } => Self::Timeout,
             ClientError::Http(err) if err.is_timeout() => Self::Timeout,
             // A body cut short is told as one that cannot be decoded: it is
@@ -305,6 +305,16 @@ mod tests {
             };
             assert_eq!(Kind::of(&err), kind);
         }
+    }
+
+    #[test]
+    fn a_request_builder_error_is_local() -> anyhow::Result<()> {
+        let Err(err) = reqwest::Client::new().get("not an absolute URL").build() else {
+            anyhow::bail!("an invalid URL gave a request");
+        };
+        assert!(err.is_builder());
+        assert_eq!(Kind::of(&ClientError::Http(err)), Kind::Local);
+        Ok(())
     }
 
     #[test]

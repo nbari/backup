@@ -911,7 +911,12 @@ async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -
                         .push((hash, id));
                 }
             }),
-            restore_with_scratch(&context, selection.files, &fx.cfg, &mut report),
+            restore_with_scratch(
+                &context,
+                selection.files,
+                planned::scratch(&fx.cfg)?,
+                &mut report,
+            ),
         )
         .await?;
     drop(socket);

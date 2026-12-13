@@ -18,7 +18,7 @@ mod packs;
 mod plan;
 mod planned;
 
-pub(super) use planned::SCRATCH_PREFIX;
+pub(super) use planned::is_scratch_name;
 
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
@@ -79,8 +79,12 @@ impl Selection {
     }
 
     /// Scratch entries already present in the temporary base.
-    pub(crate) fn existing_scratch(&self, temp_dir: Option<&Path>) -> Vec<PathBuf> {
-        planned::existing_scratch(temp_dir.unwrap_or(&self.config_dir))
+    pub(crate) fn existing_scratch(
+        &self,
+        temp_dir: Option<&Path>,
+        warn: impl FnMut(String),
+    ) -> Vec<PathBuf> {
+        planned::existing_scratch(temp_dir.unwrap_or(&self.config_dir), warn)
     }
 
     /// For each configured destination, whether it holds the version in full.
@@ -407,12 +411,10 @@ pub async fn restore(
     else {
         return Ok(report);
     };
-    let keys = packs::PackKeys::new(public_key);
-    let Place {
-        output,
-        root,
-        kept_out,
-    } = open_output(
+    let scratch = (!files.is_empty())
+        .then(|| planned::scratch(temp_dir))
+        .transpose()?;
+    let place = open_output(
         &Backup {
             config_dir: &config_dir,
             name: &name,
@@ -420,14 +422,27 @@ pub async fn restore(
         },
         &destinations,
         options,
-    )?;
+    );
+    let Place {
+        output,
+        root,
+        kept_out,
+    } = match place {
+        Ok(place) => place,
+        Err(err) => {
+            return match scratch {
+                Some((directory, _)) => finish_scratch(&directory, Err(err), &mut report),
+                None => Err(err),
+            };
+        }
+    };
 
     let context = Context {
         catalog,
         private_key,
         naming_key,
         sources: &sources,
-        keys,
+        keys: packs::PackKeys::new(public_key),
         output,
         root: &root,
         kept_out: &kept_out,
@@ -440,7 +455,10 @@ pub async fn restore(
     directories.sort_by(|a, b| a.path.cmp(&b.path));
     let made = make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
-    let restored = restore_with_scratch(&context, files, temp_dir, &mut report).await;
+    let restored = match scratch {
+        Some(scratch) => restore_with_scratch(&context, files, scratch, &mut report).await,
+        None => Ok(()),
+    };
 
     // Settle directories after files, links, pipes and scratch cleanup.
     make_specials(&context, &specials, &mut report).await;
@@ -458,18 +476,29 @@ pub async fn restore(
 async fn restore_with_scratch(
     context: &Context<'_>,
     files: Vec<RestoreEntry>,
-    temp_dir: &Path,
+    (directory, scratch): (planned::ScratchDirectory, crate::storage::spool::Scratch),
     report: &mut RestoreReport,
 ) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let (directory, scratch) = planned::scratch(temp_dir)?;
     let restored = planned::restore_files(context, files, directory.path(), &scratch, report).await;
-    drop(scratch);
-    let path = directory.path().to_path_buf();
-    if let Err(err) = directory.close() {
-        let message = format!("cannot remove restore scratch: {err}");
+    finish_scratch(&directory, restored, report)
+}
+
+fn finish_scratch<T>(
+    directory: &planned::ScratchDirectory,
+    restored: Result<T>,
+    report: &mut RestoreReport,
+) -> Result<T> {
+    let cleanup = if restored
+        .as_ref()
+        .is_err_and(anyhow::Error::is::<packs::PrefetchStillRunning>)
+    {
+        Err(anyhow!("a prefetch reader is still running"))
+    } else {
+        directory.close()
+    };
+    if let Err(err) = cleanup {
+        let path = directory.path().to_path_buf();
+        let message = format!("cannot remove restore scratch: {err:#}");
         if let Err(restoring) = restored {
             return Err(restoring.context(format!("{}: {message}", escaped_path(&path))));
         }
@@ -1936,6 +1965,100 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn renamed_scratch_and_its_replacement_are_kept_and_reported() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let (directory, _) = planned::scratch(base.path())?;
+        let path = directory.path().to_path_buf();
+        let renamed = base.path().join("renamed");
+        fs::write(path.join("plan.sqlite"), b"plan")?;
+        fs::rename(&path, &renamed)?;
+        fs::create_dir_all(path.join("nested"))?;
+        fs::write(path.join("nested/data"), b"replacement data")?;
+
+        let mut report = RestoreReport::default();
+        finish_scratch(&directory, Ok(()), &mut report)?;
+
+        assert_eq!(fs::read(renamed.join("plan.sqlite"))?, b"plan");
+        assert_eq!(fs::read(path.join("nested/data"))?, b"replacement data");
+        let [(reported, reason)] = report.left_behind.as_slice() else {
+            return Err(anyhow!("expected scratch to be reported as left behind"));
+        };
+        assert_eq!(reported, &path);
+        assert!(reason.contains("no longer names the directory"), "{reason}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_scratch_base_fails_before_opening_output() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("nested/file", b"restored")?;
+        fx.run().await?;
+
+        let into = fx.out("must-stay-missing");
+        let temp_dir = fx.out("missing-temporary-base");
+        let selection =
+            select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
+        let Err(err) = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                temp_dir: Some(temp_dir.clone()),
+                into: into.clone(),
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await
+        else {
+            return Err(anyhow!("restore succeeded with a missing scratch base"));
+        };
+        assert!(format!("{err:#}").contains(&escaped_path(&temp_dir)));
+        assert!(!into.exists());
+        assert!(!temp_dir.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_can_use_a_scratch_base_it_cannot_list() -> Result<()> {
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let fx = backup(1)?;
+        fx.put("file", b"restored")?;
+        fx.run().await?;
+
+        let temp_dir = fx.out("write-only-scratch-base");
+        fs::create_dir(&temp_dir)?;
+        let selection =
+            select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
+        let out = fx.out("output-from-unlistable-base");
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o300))?;
+        let mut warnings = Vec::new();
+        let existing =
+            selection.existing_scratch(Some(&temp_dir), |warning| warnings.push(warning));
+        let result = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                temp_dir: Some(temp_dir.clone()),
+                into: out.clone(),
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await;
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700))?;
+
+        assert_eq!(existing, [] as [PathBuf; 0]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let report = result?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(fs::read(fx.restored(&out, "file"))?, b"restored");
+        assert_eq!(fs::read_dir(&temp_dir)?.count(), 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_directory_only_restore_needs_no_temporary_directory() -> Result<()> {
         let fx = backup(1)?;
@@ -1946,6 +2069,19 @@ mod tests {
         let temp_dir = fx.out("missing-temporary-base");
         let selection =
             select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
+        let mut warnings = Vec::new();
+        assert_eq!(
+            selection.existing_scratch(Some(&temp_dir), |warning| warnings.push(warning)),
+            [] as [PathBuf; 0]
+        );
+        let [warning] = warnings.as_slice() else {
+            return Err(anyhow!("expected a warning for the missing scratch base"));
+        };
+        assert!(
+            warning.contains("Cannot list existing restore scratch"),
+            "{warning}"
+        );
+        assert!(warning.contains(&escaped_path(&temp_dir)), "{warning}");
         let report = restore(
             selection,
             &fx.mnemonic,
@@ -1969,7 +2105,7 @@ mod tests {
         let selection =
             select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
         assert_eq!(
-            selection.existing_scratch(Some(&temp_dir)),
+            selection.existing_scratch(Some(&temp_dir), |_| {}),
             std::slice::from_ref(&stale)
         );
         let report = restore(

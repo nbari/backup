@@ -113,6 +113,7 @@ pub struct S3Store {
     inner: Arc<Inner>,
     /// What the store keeps alive while it is used (a share of the lock).
     guard: Option<Arc<dyn Any + Send + Sync>>,
+    restoring: bool,
 }
 
 impl fmt::Debug for S3Store {
@@ -255,6 +256,7 @@ impl S3Store {
                 parts: Arc::new(tokio::sync::Semaphore::new(PARTS_IN_FLIGHT)),
             }),
             guard: None,
+            restoring: false,
         }
     }
 
@@ -264,6 +266,18 @@ impl S3Store {
     pub fn holding(mut self, guard: Arc<dyn Any + Send + Sync>) -> Self {
         self.guard = Some(guard);
         self
+    }
+
+    /// Restore tries the other sources when a connection cannot be made.
+    pub(crate) fn for_restore(mut self) -> Self {
+        self.restoring = true;
+        self
+    }
+
+    fn can_retry(&self, op: Op, kind: Kind, tried: u32) -> bool {
+        kind.is_transient()
+            && tried < self.inner.policy.tries
+            && !(self.restoring && op == Op::Get && kind == Kind::Unreachable)
     }
 
     /// What the destination is called in a message.
@@ -312,7 +326,7 @@ impl S3Store {
             match send().await {
                 Ok(answer) => return Ok(answer),
                 Err(kind) => {
-                    if !kind.is_transient() || tried >= self.inner.policy.tries {
+                    if !self.can_retry(op, kind, tried) {
                         return Err(self.error(op, object, kind));
                     }
                     tracing::debug!(destination = %self.inner.label, %op, %kind, tried, "retrying");

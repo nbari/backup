@@ -446,7 +446,7 @@ pub(crate) fn open_plainly(path: &Path, must_list: bool) -> std::io::Result<Owne
 }
 
 /// The flags of a descriptor that a directory is only gone through with.
-fn search_only() -> OFlags {
+pub(super) fn search_only() -> OFlags {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     return OFlags::PATH;
     #[cfg(target_os = "macos")]

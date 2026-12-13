@@ -9,17 +9,19 @@ use crate::{
     storage::{
         BlobStore, ObjectKey, OtherLength, Store,
         s3::error::{Kind, Op, S3Error},
-        spool::{Scratch, Spooled},
+        spool::{Scratch, Spool, Spooled},
     },
     utils::{chunk::PackKey, hash::BlobDigest},
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
     collections::{HashSet, VecDeque},
+    io::{self, Write},
     ops::Range,
     sync::Mutex,
+    time::Duration,
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::oneshot, task::JoinHandle};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -148,13 +150,28 @@ impl Request {
         }
     }
 
-    async fn fetch(&self, store: &Store, scratch: &Scratch) -> Result<Spooled> {
+    async fn fetch(
+        &self,
+        store: &Store,
+        scratch: &Scratch,
+        reader: Option<oneshot::Sender<()>>,
+    ) -> Result<Spooled> {
         #[cfg(test)]
         {
             notify(Event::Attempt(self.source), &self.key);
             notify(Event::Fetching, &self.key);
         }
-        let pending = scratch.spool();
+        let restoring;
+        let store = if let Store::S3(s3) = store {
+            restoring = Store::S3(s3.clone().for_restore());
+            &restoring
+        } else {
+            store
+        };
+        let pending = PendingRead {
+            spool: scratch.spool(),
+            _reader: reader,
+        };
         let spool = if self.whole {
             store
                 .get_whole_into(&self.key, self.range.end, pending)
@@ -173,13 +190,53 @@ impl Request {
         }?;
         #[cfg(test)]
         notify(Event::Fetched, &self.key);
-        Ok(spool.finish())
+        Ok(spool.spool.finish())
     }
 }
+
+// The blocking worker owns the sink while it can still write to scratch.
+struct PendingRead {
+    spool: Spool,
+    _reader: Option<oneshot::Sender<()>>,
+}
+
+impl Write for PendingRead {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.spool.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.spool.flush()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PrefetchStillRunning;
+
+impl std::fmt::Display for PrefetchStillRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a prefetch reader did not stop in time")
+    }
+}
+
+impl std::error::Error for PrefetchStillRunning {}
 
 struct Prefetch {
     request: Request,
     task: JoinHandle<Result<Spooled>>,
+    reader: oneshot::Receiver<()>,
+}
+
+impl Prefetch {
+    async fn stop(&mut self, limit: Duration) -> Result<()> {
+        self.task.abort();
+        // Aborting the task drops the read future. The worker can still be
+        // in a blocking read or write until it drops the sink.
+        let _ = tokio::time::timeout(limit, &mut self.reader)
+            .await
+            .map_err(|_| PrefetchStillRunning)?;
+        Ok(())
+    }
 }
 
 impl Drop for Prefetch {
@@ -213,10 +270,11 @@ impl<'a, 'b> Reads<'a, 'b> {
         let fetch = request.clone();
         let (key, range) = (&request.key, &request.range);
         tracing::debug!(%key, ?range, "queued restore prefetch");
+        let (reader_guard, reader) = oneshot::channel();
         let fetch = async move {
             let (key, range) = (&fetch.key, &fetch.range);
             tracing::debug!(%key, ?range, "started restore prefetch");
-            let result = fetch.fetch(&store, &scratch).await;
+            let result = fetch.fetch(&store, &scratch, Some(reader_guard)).await;
             tracing::debug!(%key, ?range, "finished restore prefetch");
             result
         };
@@ -228,7 +286,11 @@ impl<'a, 'b> Reads<'a, 'b> {
             fetch,
         );
         let task = tokio::spawn(fetch);
-        self.ahead = Some(Prefetch { request, task });
+        self.ahead = Some(Prefetch {
+            request,
+            task,
+            reader,
+        });
     }
 
     fn prefetch_next_pack(&mut self, pack: &Pack) -> Result<()> {
@@ -261,14 +323,20 @@ impl<'a, 'b> Reads<'a, 'b> {
         Ok(range.map(|range| Request::new(pack, source, range, whole)))
     }
 
-    fn take_prefetch(&mut self, request: &Request) -> Option<Prefetch> {
-        let ahead = self.ahead.as_ref()?;
+    async fn take_prefetch(&mut self, request: &Request) -> Result<Option<Prefetch>> {
+        let Some(ahead) = self.ahead.as_ref() else {
+            return Ok(None);
+        };
         if ahead.request.pack != request.pack {
-            return None;
+            return Ok(None);
         }
-        let covers = ahead.request.range.start <= request.range.start
-            && ahead.request.range.end >= request.range.end;
-        self.ahead.take().filter(|_| covers)
+        if ahead.request.range.start <= request.range.start
+            && ahead.request.range.end >= request.range.end
+        {
+            return Ok(self.ahead.take());
+        }
+        self.stop().await?;
+        Ok(None)
     }
 
     /// Try reachable destinations first, with recorded holders first in each group.
@@ -297,7 +365,14 @@ impl<'a, 'b> Reads<'a, 'b> {
             .as_ref()
             .is_some_and(|ahead| ahead.request.pack == pack.id)
         {
-            self.ahead = None;
+            self.stop().await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn stop(&mut self) -> Result<()> {
+        if let Some(mut ahead) = self.ahead.take() {
+            ahead.stop(Duration::from_secs(5)).await?;
         }
         Ok(())
     }
@@ -312,7 +387,7 @@ impl<'a, 'b> Reads<'a, 'b> {
     ) -> Result<()> {
         let mut end = 0;
         while let Some(mut request) = self.request(pack, source, end)? {
-            let fetched = if let Some(mut ahead) = self.take_prefetch(&request) {
+            let fetched = if let Some(mut ahead) = self.take_prefetch(&request).await? {
                 let result = (&mut ahead.task)
                     .await
                     .map_err(anyhow::Error::from)
@@ -324,10 +399,10 @@ impl<'a, 'b> Reads<'a, 'b> {
                     self.decode_prefetch(pack, &ahead.request, &blob, consume)?;
                     continue;
                 } else {
-                    request.fetch(&source.store, self.scratch).await
+                    request.fetch(&source.store, self.scratch, None).await
                 }
             } else {
-                request.fetch(&source.store, self.scratch).await
+                request.fetch(&source.store, self.scratch, None).await
             };
             end = request.range.end;
             match fetched {
@@ -424,7 +499,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                 }
                 let start = u64::try_from(encoding.offset)?;
                 let request = Request::new(pack, source, start..start + encoding.digest.len, false);
-                match request.fetch(&source.store, self.scratch).await {
+                match request.fetch(&source.store, self.scratch, None).await {
                     Ok(blob) => accept(
                         self.plan,
                         &encoding,
@@ -687,6 +762,7 @@ mod tests {
         reads.ahead = Some(Prefetch {
             request,
             task: tokio::spawn(async move { Err(err.into()) }),
+            reader: oneshot::channel().1,
         });
 
         reads
@@ -701,7 +777,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_incompatible_prefetch_is_aborted_without_waiting_for_it() -> Result<()> {
+    async fn an_incompatible_prefetch_is_aborted_and_its_reader_is_waited_for() -> Result<()> {
         let fx = backed_up(&[("f", CONTENT)], 1).await?;
         let sources @ [primary, _] = &two_sources(&fx)?;
         let out = fx.out("out");
@@ -713,26 +789,75 @@ mod tests {
             .request(&pack, primary, 0)?
             .context("missing request")?;
         request.range.end -= 1;
-        let (active, closed) = tokio::sync::oneshot::channel::<()>();
+        let (guard, reader) = oneshot::channel();
+        let sink = PendingRead {
+            spool: scratch.spool(),
+            _reader: Some(guard),
+        };
+        let (working, started) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _sink = sink;
+            let _ = working.send(());
+            let _ = paused.blocking_recv();
+        });
+        started.await?;
+        let (aborted, cancelled) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _aborted = aborted;
+            std::future::pending().await
+        });
         reads.ahead = Some(Prefetch {
             request,
-            task: tokio::spawn(async move {
-                let _active = active;
-                std::future::pending().await
-            }),
+            task,
+            reader,
         });
 
-        let deadline = std::time::Duration::from_secs(5);
-        tokio::time::timeout(
-            deadline,
+        let deadline = Duration::from_secs(5);
+        let attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = attempted.clone();
+        let mut restore = Box::pin(WATCH.scope(
+            std::sync::Arc::new(move |event, _| {
+                if matches!(event, Event::Attempt(_)) {
+                    watch.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }),
             reads.read_pack(&pack, None, |_, bytes, _| {
                 assert_eq!(bytes, CONTENT);
                 Ok(())
             }),
-        )
-        .await??;
-        assert!(tokio::time::timeout(deadline, closed).await?.is_err());
+        ));
+        assert!(futures::poll!(&mut restore).is_pending());
+        assert!(tokio::time::timeout(deadline, cancelled).await?.is_err());
+        assert!(futures::poll!(&mut restore).is_pending());
+        assert!(!attempted.load(std::sync::atomic::Ordering::Relaxed));
+        resume
+            .send(())
+            .map_err(|()| anyhow::anyhow!("reader stopped early"))?;
+        tokio::time::timeout(deadline, restore).await??;
+        worker.await?;
         assert_eq!(plan.bytes_needed(pack.id)?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prefetch_cancellation_has_a_deadline() -> Result<()> {
+        let (_blocked, reader) = oneshot::channel();
+        let mut prefetch = Prefetch {
+            request: Request {
+                pack: 1,
+                source: 1,
+                key: ObjectKey::Marker,
+                range: 0..1,
+                whole: true,
+            },
+            task: tokio::spawn(std::future::pending()),
+            reader,
+        };
+        let Err(err) = prefetch.stop(Duration::ZERO).await else {
+            anyhow::bail!("prefetch stopped while the blocking reader was still running");
+        };
+        assert!(err.is::<PrefetchStillRunning>());
         Ok(())
     }
 }

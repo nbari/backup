@@ -13,7 +13,7 @@ use crate::{
         destination,
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
-        restore::SCRATCH_PREFIX,
+        restore::is_scratch_name,
         walk::{
             Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
             unmounted_above, unmounted_at, volume_gone, volume_of, walk,
@@ -1491,9 +1491,13 @@ impl KeyCaches {
     fn reserved(&self, path: &Path) -> Option<&'static str> {
         let relative = path.strip_prefix(&self.directory).ok()?;
         let name = relative.components().next()?.as_os_str().as_encoded_bytes();
-        if name.starts_with(SCRATCH_PREFIX.as_bytes()) {
+        if is_scratch_name(name) {
             Some("Restore scratch left out")
-        } else if name.starts_with(b".") && name.ends_with(b".publish") {
+        } else if name
+            .strip_prefix(b".")
+            .and_then(|name| name.strip_suffix(b".publish"))
+            .is_some_and(|name| !name.is_empty())
+        {
             Some("Catalog being published left out")
         } else {
             None
@@ -4733,7 +4737,12 @@ mod tests {
         fs::create_dir_all(&publishing)?;
         fs::write(publishing.join("snapshot"), b"a catalog being sealed")?;
         fs::write(publishing.join("4.catalog"), b"a sealed catalog")?;
-        fs::write(src.join("a.txt"), b"a")?;
+        let short_publication = cfg.join(".publish");
+        let empty_backup_name = cfg.join("..publish");
+        let bare_scratch_prefix = cfg.join(".backup-restore-");
+        for path in [&short_publication, &empty_backup_name, &bare_scratch_prefix] {
+            fs::write(path, b"before")?;
+        }
         create(CreateBackupRequest {
             name: "t".to_string(),
             config_dir: cfg.clone(),
@@ -4743,35 +4752,55 @@ mod tests {
         })?;
 
         SqliteCatalog::open(&cfg.join("t.db"))?.set_files(&[publishing.join("snapshot")])?;
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
-        let result = run(RunBackupRequest {
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            temp_dir: None,
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-            progress: None,
-            naming_key,
-            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
-        })
-        .await?;
-
-        let stored: Vec<PathBuf> = SqliteCatalog::open(&cfg.join("t.db"))?
-            .restore_entries(result.version)?
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect();
-        assert!(stored.contains(&src.join("a.txt")), "{stored:?}");
-        let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
-        assert!(
-            stored.iter().all(|file| !file.starts_with(&publishing)),
-            "{stored:?}"
+        let run_backup = || async {
+            let keys = wkey::cached_keys(&cfg, "t")?;
+            run(RunBackupRequest {
+                name: "t".to_string(),
+                config_dir: cfg.clone(),
+                ignore_rules: IgnoreRules::backupignore_only(),
+                dry_run: false,
+                rehash: false,
+                unchecked: Unchecked::NONE,
+                accept_unmounted: Vec::new(),
+                temp_dir: None,
+                lock: CatalogLock::try_acquire(&cfg, "t")?,
+                progress: None,
+                naming_key: keys.naming_key,
+                catalog_key: keys.catalog_key,
+            })
+            .await
+        };
+        let first = run_backup().await?.version;
+        fs::write(&short_publication, b"changed")?;
+        let second = run_backup().await?.version;
+        assert_ne!(first, second);
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let (before, after) = (
+            catalog.restore_entries(first)?,
+            catalog.restore_entries(second)?,
         );
+        let hash = |entries: &[crate::db::sqlite::RestoreEntry], path: &Path| {
+            entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .map(|entry| entry.hash)
+                .ok_or_else(|| anyhow!("{} is missing", escaped_path(path)))
+        };
+        assert_ne!(
+            hash(&before, &short_publication)?,
+            hash(&after, &short_publication)?
+        );
+        for path in [&empty_backup_name, &bare_scratch_prefix] {
+            assert_eq!(hash(&before, path)?, hash(&after, path)?);
+        }
+        for entries in [&before, &after] {
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| !entry.path.starts_with(&publishing))
+            );
+        }
+        let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
         for entry in [publishing.join("snapshot"), publishing] {
             assert!(
                 log.contains(&format!(

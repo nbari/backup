@@ -68,7 +68,9 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         overwrite,
         wider_modes,
     };
-    for path in selection.existing_scratch(options.temp_dir.as_deref()) {
+    for path in selection.existing_scratch(options.temp_dir.as_deref(), |warning| {
+        eprintln!("{warning}");
+    }) {
         eprintln!(
             "Existing restore scratch left in place: {}",
             escaped_path(&path)
