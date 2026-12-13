@@ -6,7 +6,9 @@ use super::{
 use crate::{
     db::sqlite::{PackEntry, PackProposal},
     storage::{
-        BlobCopy, BlobStore, ObjectKey, PackHash, SinkFailed, read_pack,
+        BlobCopy, BlobStore, ObjectKey, OtherLength, PackDamage, PackHash, SinkFailed,
+        read_pack_evidence,
+        s3::error::{Kind, S3Error},
         spool::{Scratch, Spool, Spooled},
     },
     utils::chunk::ChunkHash,
@@ -212,13 +214,14 @@ pub(crate) struct Salvaged {
     pub(crate) trouble: Option<anyhow::Error>,
 }
 
-/// The caller has confirmed whole-pack damage. Only a digest mismatch on
-/// an exact retry confirms damage to an encoding.
+/// Retry each rejected range. Compare a wrong exact reply with the whole
+/// read that confirmed damage before giving up on the encoding.
 pub(crate) async fn salvage(
     scratch: &Scratch,
     store: &impl BlobStore,
     key: &ObjectKey,
     entries: &[PackEntry],
+    damage: Option<&PackDamage>,
 ) -> Result<Salvaged> {
     if entries.is_empty() {
         return Ok(Salvaged {
@@ -227,7 +230,7 @@ pub(crate) async fn salvage(
         });
     }
     let ranges = Ranges::read(store, key, entries, scratch).await?;
-    let (pack, _, trouble) = ranges.retry(store, key, scratch).await?;
+    let (pack, _, trouble) = ranges.retry(store, key, scratch, damage).await?;
     Ok(Salvaged {
         pack: pack.finish(),
         trouble,
@@ -238,7 +241,7 @@ pub(crate) enum Fetched {
     Ranges {
         pack: Option<Repacked>,
         remaining: Vec<PackEntry>,
-        failure: Option<BlobCopy<()>>,
+        failure: Option<(BlobCopy<()>, Option<PackDamage>)>,
     },
     Whole(Spooled, anyhow::Error),
 }
@@ -260,23 +263,24 @@ pub(crate) async fn fetch(
             failure: None,
         });
     };
-    let failure = match Box::pin(read_pack(store, hash, len, scratch)).await? {
+    let (found, damage) = Box::pin(read_pack_evidence(store, hash, len, scratch)).await?;
+    let failure = match found {
         BlobCopy::Blob(spool) => return Ok(Fetched::Whole(spool, err)),
         BlobCopy::Gone => {
             return Ok(Fetched::Ranges {
                 pack: ranges.pack.finish(),
                 remaining: ranges.rejected,
-                failure: Some(BlobCopy::Gone),
+                failure: Some((BlobCopy::Gone, None)),
             });
         }
         BlobCopy::Damaged => BlobCopy::Damaged,
         BlobCopy::Unread(_) => BlobCopy::Unread(err),
     };
-    let (pack, rejected, _) = ranges.retry(store, &key, scratch).await?;
+    let (pack, rejected, _) = ranges.retry(store, &key, scratch, None).await?;
     Ok(Fetched::Ranges {
         pack: pack.finish(),
         remaining: rejected,
-        failure: Some(failure),
+        failure: Some((failure, damage)),
     })
 }
 
@@ -338,28 +342,94 @@ impl Ranges {
         store: &impl BlobStore,
         key: &ObjectKey,
         scratch: &Scratch,
+        damage: Option<&PackDamage>,
     ) -> Result<(Repack, Vec<PackEntry>, Option<anyhow::Error>)> {
         let mut pack = self.pack;
         let mut remaining = Vec::new();
         let mut trouble = None;
         for entry in self.rejected {
             let range = extent(entry);
-            match read_range(store, key, &range, scratch).await? {
+            let err = match read_range(store, key, &range, scratch).await? {
                 Ok(spool) => {
-                    let (next, rejected) = append_range(pack, spool, range.start, [entry]).await?;
+                    let (next, decided) = retry_encoding(pack, spool, entry, damage).await?;
                     pack = next;
-                    remaining.extend(rejected);
+                    if decided {
+                        continue;
+                    }
+                    anyhow::anyhow!("Encoding digest differs")
                 }
                 Err(err) => {
-                    remaining.push(entry);
-                    trouble.get_or_insert_with(|| {
-                        err.context(format!("cannot decide encoding at offset {}", entry.offset))
-                    });
+                    if damage.is_some()
+                        && (outside_whole(damage, range.end)
+                            || err.is::<OtherLength>()
+                            || s3_range_past_end(store, key, range.end, &err).await)
+                    {
+                        continue;
+                    }
+                    err
                 }
-            }
+            };
+            remaining.push(entry);
+            trouble.get_or_insert_with(|| {
+                err.context(format!("cannot decide encoding at offset {}", entry.offset))
+            });
         }
         Ok((pack, remaining, trouble))
     }
+}
+
+fn outside_whole(damage: Option<&PackDamage>, end: u64) -> bool {
+    match damage {
+        Some(PackDamage::Bytes(bytes)) => bytes.digest().len < end,
+        Some(PackDamage::Length(Some(len))) => *len < end,
+        _ => false,
+    }
+}
+
+async fn s3_range_past_end(
+    store: &impl BlobStore,
+    key: &ObjectKey,
+    end: u64,
+    err: &anyhow::Error,
+) -> bool {
+    // A range refusal alone does not tell the object's length.
+    if !err
+        .downcast_ref::<S3Error>()
+        .is_some_and(|err| matches!(err.kind, Kind::Status(416, _) | Kind::BodyInterrupted))
+    {
+        return false;
+    }
+    matches!(store.head(key).await, Ok(Some(meta)) if meta.size < end)
+}
+
+async fn retry_encoding(
+    mut pack: Repack,
+    spool: Spooled,
+    entry: PackEntry,
+    damage: Option<&PackDamage>,
+) -> Result<(Repack, bool)> {
+    let outside = outside_whole(damage, extent(entry).end);
+    let whole = match damage {
+        Some(PackDamage::Bytes(bytes)) if !outside => Some(bytes.clone()),
+        _ => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let decided = if pack.append(entry, &spool, entry.offset)? || outside {
+            true
+        } else if let Some(whole) = whole {
+            let hash = pack.hash_extent(
+                entry,
+                entry.offset,
+                &mut |out, position| whole.read_at(out, position),
+                false,
+            )?;
+            hash.as_bytes() != &entry.digest.hash
+        } else {
+            false
+        };
+        Ok((pack, decided))
+    })
+    .await?
 }
 
 async fn read_range(

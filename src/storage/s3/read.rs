@@ -459,7 +459,7 @@ impl S3Store {
             return Err(match bears_out(&mut response, given, len).await {
                 Ok(true) => match self.listed_entry(key, name).await {
                     Ok(Some(entry)) if entry.size == given => {
-                        Failure::Final(OtherLength { wanted: len }.into())
+                        Failure::Final(OtherLength::from_whole(len, given))
                     }
                     Ok(_) => final_error(Kind::Protocol(
                         "an answer of another length that a listing does not bear out",

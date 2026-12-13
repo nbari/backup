@@ -762,7 +762,7 @@ impl BlobStore for LocalStore {
         }
         if metadata.len() != len {
             return Err(
-                anyhow::Error::new(OtherLength { wanted: len }).context(format!(
+                OtherLength::from_whole(len, metadata.len()).context(format!(
                     "{} is {} bytes long",
                     escaped_path(&path),
                     metadata.len()
@@ -913,7 +913,7 @@ fn read_whole<W: Write>(
         sink.write_all(part).map_err(SinkFailed)?;
     }
     if read != len {
-        return Err(OtherLength { wanted: len }.into());
+        return Err(OtherLength::from_whole(len, read));
     }
 
     Ok(sink)

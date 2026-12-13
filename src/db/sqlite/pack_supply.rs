@@ -651,22 +651,54 @@ const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
 const CONTENT_PAGE: &str = "SELECT c.content_id, f.hash FROM repair_contents AS c
     CROSS JOIN catalog.Contents AS f ON f.content_id = c.content_id
     WHERE c.content_id > ?1 ORDER BY c.content_id LIMIT ?2";
+macro_rules! live_encoding {
+    () => {
+        "EXISTS (
+             SELECT 1 FROM catalog.ContentChunks AS cc
+             WHERE cc.chunk_id = e.chunk_id
+               AND EXISTS (SELECT 1 FROM catalog.Entries AS f WHERE f.content_id = cc.content_id)
+         )"
+    };
+}
+
+macro_rules! no_checked_cover {
+    ($encoding:literal) => {
+        concat!(
+            "NOT EXISTS (
+                 SELECT 1 FROM catalog.Encodings AS other
+                 CROSS JOIN catalog.PackEntries AS alternate USING (enc_id)
+                 CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
+                 CROSS JOIN catalog.Packs AS p USING (pack_id)
+                 CROSS JOIN checked AS verified ON verified.hash = p.hash
+                   AND verified.dest_id = pc.dest_id
+                 WHERE other.chunk_id = e.chunk_id AND alternate.pack_id != ?1
+                   AND pc.dest_id = ?2 AND pc.state IN ('uploaded', 'verified')",
+            $encoding,
+            ")"
+        )
+    };
+}
+
 const SALVAGE_FILTER: &str = concat!(
-    "EXISTS (
-         SELECT 1 FROM catalog.ContentChunks AS cc
-         WHERE cc.chunk_id = e.chunk_id
-           AND EXISTS (SELECT 1 FROM catalog.Entries AS f WHERE f.content_id = cc.content_id)
-     ) AND CASE WHEN ?3 THEN NOT EXISTS (
-         SELECT 1 FROM catalog.PackEntries AS alternate
-         CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
-         CROSS JOIN catalog.Packs AS p USING (pack_id)
-         CROSS JOIN checked AS verified ON verified.hash = p.hash
-           AND verified.dest_id = pc.dest_id
-         WHERE alternate.enc_id = pe.enc_id AND alternate.pack_id != ?1
-           AND pc.dest_id = ?2 AND pc.state IN ('uploaded', 'verified')
-     ) ELSE ",
+    live_encoding!(),
+    " AND CASE WHEN ?3 THEN ",
+    no_checked_cover!(" AND other.enc_id = pe.enc_id"),
+    " ELSE ",
     missing!("e.chunk_id", "?2"),
     " END"
+);
+
+const UNCHECKED_COVER: &str = concat!(
+    "SELECT EXISTS (
+         SELECT 1 FROM catalog.PackEntries AS pe
+         CROSS JOIN catalog.Encodings AS e USING (enc_id)
+         WHERE pe.pack_id = ?1 AND ",
+    live_encoding!(),
+    " AND NOT ",
+    missing!("e.chunk_id", "?2"),
+    " AND ",
+    no_checked_cover!(""),
+    ")"
 );
 
 impl PackWork {
@@ -721,6 +753,15 @@ impl PackWork {
         counted: bool,
     ) -> Result<Vec<PackEntry>> {
         pack_entries(&self.0, SALVAGE_FILTER, params![pack, dest, counted])
+    }
+
+    /// A counted copy stops repeated salvage writes, but only a whole
+    /// check of an alternative lets repair give up an orphan's map.
+    pub(crate) fn unchecked_cover(&self, pack: i64, dest: i64) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(UNCHECKED_COVER)?
+            .query_row(params![pack, dest], |row| row.get(0))?)
     }
 
     pub(crate) fn queue_loss(&self, pack_id: i64, dest_id: i64) -> Result<()> {

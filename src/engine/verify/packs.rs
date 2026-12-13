@@ -12,7 +12,10 @@ use crate::{
         seal::Sealing,
         write::{Place, Wrote, pack_conflict, propose_repack, write_pack_or_repack},
     },
-    storage::{BlobCopy, BlobStore, ObjectKey, PackHash, check_pack},
+    storage::{
+        BlobCopy, BlobStore, ObjectKey, PackDamage, PackHash, check_pack, read_pack_evidence,
+        spool::Scratch,
+    },
 };
 use anyhow::Result;
 use futures::{StreamExt, stream};
@@ -61,6 +64,10 @@ pub(super) async fn repair(
     skipped_log: &Path,
 ) -> Result<()> {
     let work = Arc::new(PackPlan::new(repair.scratch, repair.catalog));
+    // Keep whole checks from the start when orphan reclamation can use them.
+    if !repair.catalog.orphan_packs_page(0)?.is_empty() {
+        work.with(|_| Ok(()))?;
+    }
     let mut copies = PackCopiesChecked::default();
     let mut targets = Vec::with_capacity(stores.len());
     let mut checked = Vec::new();
@@ -196,13 +203,20 @@ async fn check_copies(
         // could not confirm absence or damage.
         let mut checked = stream::iter(page)
             .map(|pack| async move {
-                let found = look(&dest.store, &pack, depth).await;
+                let found = look(
+                    &dest.store,
+                    &pack,
+                    depth,
+                    repair.map(|(repair, _)| repair.scratch),
+                )
+                .await;
                 (pack, found)
             })
             .buffer_unordered(scan_worker_count());
         while let Some((pack, found)) = checked.next().await {
             let hash = pack.hash;
-            match found? {
+            let (found, damage) = found?;
+            match found {
                 BlobCopy::Unread(err) => {
                     readable = false;
                     writable = false;
@@ -223,7 +237,8 @@ async fn check_copies(
                     let damaged = matches!(copy, BlobCopy::Damaged);
                     if let Some((repair, work)) = repair {
                         let salvaged = if damaged && writable {
-                            Box::pin(salvage(repair, work, dest, &pack, outcome)).await
+                            Box::pin(salvage(repair, work, dest, &pack, outcome, damage.as_ref()))
+                                .await
                         } else {
                             Ok(None)
                         };
@@ -256,6 +271,7 @@ async fn salvage(
     dest: &Dest,
     pack: &PackToCheck,
     outcome: &mut Outcome,
+    damage: Option<&PackDamage>,
 ) -> Result<Option<anyhow::Error>> {
     let hash = pack.hash;
     let (id, at) = (pack.id, dest.id);
@@ -269,6 +285,7 @@ async fn salvage(
         &dest.store,
         &ObjectKey::Pack(hash, pack.len),
         &entries,
+        damage,
     )
     .await?;
     let complete = salvaged.trouble.is_none();
@@ -311,17 +328,28 @@ async fn lose(repair: Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {
         .await
 }
 
-async fn look(store: &impl BlobStore, pack: &PackToCheck, depth: Depth) -> Result<BlobCopy<bool>> {
+async fn look(
+    store: &impl BlobStore,
+    pack: &PackToCheck,
+    depth: Depth,
+    scratch: Option<&Scratch>,
+) -> Result<(BlobCopy<bool>, Option<PackDamage>)> {
     if depth == Depth::Size {
         match store.head(&ObjectKey::Pack(pack.hash, pack.len)).await {
-            Ok(Some(meta)) if meta.size == pack.len => return Ok(BlobCopy::Blob(false)),
+            Ok(Some(meta)) if meta.size == pack.len => return Ok((BlobCopy::Blob(false), None)),
             Ok(Some(_)) => {}
-            Ok(None) => return Ok(BlobCopy::Gone),
-            Err(err) => return Ok(BlobCopy::Unread(err)),
+            Ok(None) => return Ok((BlobCopy::Gone, None)),
+            Err(err) => return Ok((BlobCopy::Unread(err), None)),
         }
     }
     // A size from HEAD alone does not establish damage.
-    Ok(check_pack(store, pack.hash, pack.len).await?.map(|()| true))
+    if let Some(scratch) = scratch {
+        let (found, damage) = read_pack_evidence(store, pack.hash, pack.len, scratch).await?;
+        Ok((found.map(|_| true), damage))
+    } else {
+        let found = check_pack(store, pack.hash, pack.len).await?;
+        Ok((found.map(|()| true), None))
+    }
 }
 
 fn missing_chunks(catalog: &SqliteCatalog, dest_id: i64) -> Result<usize> {

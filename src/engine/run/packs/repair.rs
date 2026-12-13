@@ -12,7 +12,7 @@ use crate::{
         verify::Sample,
         write::Recorder,
     },
-    storage::{BlobCopy, BlobStore, ObjectKey, Store, read_pack},
+    storage::{BlobCopy, BlobStore, ObjectKey, PackDamage, Store, read_pack_evidence},
     utils::format::escaped_path,
 };
 use anyhow::Result;
@@ -301,7 +301,7 @@ impl PackRun {
                 continue;
             }
             match self.probe_pack(pack, target).await? {
-                BlobCopy::Blob(spool) => {
+                (BlobCopy::Blob(spool), _) => {
                     self.note_checked(pack, target)?;
                     let orphan = reclaim_orphan.is_some();
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
@@ -313,24 +313,26 @@ impl PackRun {
                     }
                     checked.get_or_insert(spool);
                 }
-                BlobCopy::Damaged
+                (BlobCopy::Damaged, damage)
                     if (owed || reclaim_orphan.is_some()) && self.active().contains(&target.id) =>
                 {
                     // A previous repair may have recorded the loss while this
                     // destination was unable to write the surviving extents.
-                    if !self.salvage_holder(pack, target, false).await?
+                    if !self
+                        .salvage_holder(pack, target, false, damage.as_ref())
+                        .await?
                         && let Some(reclaim) = reclaim_orphan.as_deref_mut()
                     {
                         *reclaim = false;
                     }
                 }
-                BlobCopy::Damaged => {
+                (BlobCopy::Damaged, _) => {
                     if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
                         *reclaim = false;
                     }
                 }
-                BlobCopy::Gone => {}
-                BlobCopy::Unread(err) => {
+                (BlobCopy::Gone, _) => {}
+                (BlobCopy::Unread(err), _) => {
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
                     }
@@ -396,17 +398,17 @@ impl PackRun {
         &self,
         pack: &PackSource,
         target: &Target,
-    ) -> Result<BlobCopy<crate::storage::spool::Spooled>> {
+    ) -> Result<(BlobCopy<crate::storage::spool::Spooled>, Option<PackDamage>)> {
         match target
             .store
             .head(&ObjectKey::Pack(pack.hash, pack.len))
             .await
         {
             Ok(Some(_)) => {
-                read_pack(&target.store, pack.hash, pack.len, &self.sealing.scratch).await
+                read_pack_evidence(&target.store, pack.hash, pack.len, &self.sealing.scratch).await
             }
-            Ok(None) => Ok(BlobCopy::Gone),
-            Err(err) => Ok(BlobCopy::Unread(err)),
+            Ok(None) => Ok((BlobCopy::Gone, None)),
+            Err(err) => Ok((BlobCopy::Unread(err), None)),
         }
     }
 
