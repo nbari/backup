@@ -554,6 +554,7 @@ impl Found {
             generation: self.head.generation.get(),
             head_digest: self.head_digest,
             catalog: self.sealed.digest(),
+            image_commitment: None,
             latest_version: self.head.version,
         })?;
         let destinations = catalog.destinations()?;

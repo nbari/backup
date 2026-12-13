@@ -15,7 +15,12 @@ use crate::{
         testing::{TempRoot, namespace_dir, set_destinations},
         wkey,
     },
-    storage::{Numbered, PackHash, local::LocalStore, s3::mock::Answer, spool::Spooled},
+    storage::{
+        Numbered, PackHash,
+        local::LocalStore,
+        s3::mock::Answer,
+        spool::{Scratch, Spooled},
+    },
     utils::{format::escaped_path, stat::Unchecked},
 };
 use anyhow::Context;
@@ -595,6 +600,7 @@ async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
         Depth::Size,
         &began,
         &mut report,
+        ((backup.root(), "t"), &Scratch::new(backup.root())),
     )
     .await?;
     assert_eq!(report.troubles.len(), 1);

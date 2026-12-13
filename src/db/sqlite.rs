@@ -76,7 +76,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 31 retained the whole-file blob schema.
 /// Format 32 used the old names for two entry indexes.
 /// Format 33 used fixed-size cuts in content manifests.
-pub(crate) const CATALOG_FORMAT: i64 = 34;
+/// Format 34 recorded only whole-file catalog publications.
+pub(crate) const CATALOG_FORMAT: i64 = 35;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -257,6 +258,8 @@ pub struct HeadEvidence {
     /// The BLAKE3 of the sealed catalog of the generation, if this catalog
     /// published it.
     pub catalog: Option<[u8; 32]>,
+    /// The commitment of a recovered paged generation, for late siblings.
+    pub image_commitment: Option<[u8; 32]>,
 }
 
 /// What a recovery took from the destination it recovers from, once it was
@@ -277,6 +280,8 @@ pub struct RecoveredFrom<'a> {
     pub head_digest: [u8; 32],
     /// The length and the BLAKE3 of the sealed catalog the head names.
     pub catalog: BlobDigest,
+    /// The image commitment of a paged head.
+    pub image_commitment: Option<[u8; 32]>,
     /// The latest completed version the head says its catalog holds.
     pub latest_version: u64,
 }
@@ -306,8 +311,37 @@ pub struct CreditedPublication {
     pub generation: u64,
     /// The BLAKE3 of the head made for the destination.
     pub head: [u8; 32],
-    /// The digest of the sealed catalog.
+    /// The digest of the sealed catalog or manifest.
     pub catalog: BlobDigest,
+    /// The anchor of the local paged state, when the head names a manifest.
+    pub state_digest: Option<[u8; 32]>,
+    /// A replacement must be built without reusing this state.
+    pub fresh_required: bool,
+}
+
+/// The credited state used to plan a paged publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublicationBase {
+    pub generation: u64,
+    pub digest: [u8; 32],
+}
+
+/// What a paged publication records for one destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PagedPublication {
+    pub dest_id: i64,
+    pub head: [u8; 32],
+    pub manifest: BlobDigest,
+    pub state_digest: [u8; 32],
+    pub base: Option<PublicationBase>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingPagedPublication {
+    pub generation: u64,
+    pub latest_version: u64,
+    pub image_commitment: [u8; 32],
+    pub publication: PagedPublication,
 }
 
 /// A publication of the catalog that is not confirmed everywhere it was
@@ -772,10 +806,10 @@ impl SqliteCatalog {
     /// the one the head names. The destination with the identity of the head
     /// is where it is now (one that was on record there is detached: its disk
     /// is at no path until `edit` points it at one). The publication of the
-    /// head, which the catalog it seals could not hold, is on record, the
-    /// head at that destination is acknowledged and is its floor, and its
-    /// credit is none: what it seals is published there again before it is
-    /// sealed there. No generation up to the head's is allocated again.
+    /// head, which the catalog it seals could not hold, is on record. Its
+    /// head raises the source's floor, and every destination starts without
+    /// credit and publishes again. Pending attempts have no kept bytes on
+    /// the recovered host. No generation up to the head's is allocated again.
     ///
     /// # Errors
     /// Returns an error if the catalog is not the one the head names (another
@@ -825,13 +859,19 @@ impl SqliteCatalog {
         rebound.held = held.map(u64::try_from).transpose()?;
 
         tx.execute(
-            "INSERT INTO Publications (gen, catalog_len, catalog_digest, latest_version, state)
-             VALUES (?1, ?2, ?3, ?4, 'published')",
+            "INSERT INTO Publications
+                 (gen, catalog_len, catalog_digest, latest_version, image_commitment, state, recovered)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'published', 1)",
             params![
                 generation,
-                i64::try_from(from.catalog.len)?,
-                from.catalog.hash.as_slice(),
-                latest_version
+                from.image_commitment
+                    .is_none()
+                    .then_some(i64::try_from(from.catalog.len)?),
+                from.image_commitment
+                    .is_none()
+                    .then_some(from.catalog.hash.as_slice()),
+                latest_version,
+                from.image_commitment.as_ref().map(<[u8; 32]>::as_slice)
             ],
         )
         .map_err(|err| anyhow!("the publication of generation {generation}: {err}"))?;
@@ -841,10 +881,20 @@ impl SqliteCatalog {
             params![generation, dest_id, from.head_digest.as_slice()],
         )?;
         tx.execute(
-            "UPDATE Destinations SET acked_gen = 0, floor_gen = ?2, floor_head = ?3
-             WHERE dest_id = ?1",
+            "UPDATE Destinations SET floor_gen = ?2, floor_head = ?3
+             WHERE dest_id = ?1 AND floor_gen < ?2",
             params![dest_id, generation, from.head_digest.as_slice()],
         )?;
+        tx.execute(
+            "UPDATE Destinations
+             SET acked_gen = 0, acked_state_digest = NULL, publication_fresh = 1",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE PublicationHeads SET state = 'cancelled' WHERE state = 'pending'",
+            [],
+        )?;
+        finish_publications(&tx)?;
         tx.execute(
             "UPDATE Generations SET catalog_gen = MAX(catalog_gen, ?1)",
             params![generation],
@@ -950,17 +1000,25 @@ impl SqliteCatalog {
             .optional()?;
         // An abandoned publication is this catalog's too: its sealed catalog
         // is gone from here, not what it was.
-        let catalog: Option<Vec<u8>> = conn
+        let (catalog, image_commitment) = conn
             .query_row(
-                "SELECT catalog_digest FROM Publications WHERE gen = ?1",
+                "SELECT catalog_digest, CASE WHEN recovered = 1 THEN image_commitment END
+                 FROM Publications WHERE gen = ?1",
                 params![generation],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get::<_, Option<Vec<u8>>>(0)?,
+                        row.get::<_, Option<Vec<u8>>>(1)?,
+                    ))
+                },
             )
-            .optional()?;
+            .optional()?
+            .unwrap_or_default();
 
         Ok(HeadEvidence {
             ours: ours.map(digest_of).transpose()?,
             catalog: catalog.map(digest_of).transpose()?,
+            image_commitment: image_commitment.map(digest_of).transpose()?,
         })
     }
 
@@ -1058,34 +1116,22 @@ impl SqliteCatalog {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "DELETE FROM PublicationHeads
+            "UPDATE PublicationHeads SET state = 'cancelled'
              WHERE state = 'pending'
                AND EXISTS (
                    SELECT 1 FROM PublicationHeads AS newer
                    WHERE newer.dest_id = PublicationHeads.dest_id
                      AND newer.gen > PublicationHeads.gen
+                     AND newer.state IN ('pending', 'acknowledged')
                )",
             [],
         )?;
-        let done = tx
-            .prepare(
-                "UPDATE Publications SET state = 'published'
-                 WHERE state = 'pending'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM PublicationHeads
-                       WHERE PublicationHeads.gen = Publications.gen
-                         AND PublicationHeads.state = 'pending'
-                   )
-                 RETURNING gen",
-            )?
-            .query_map([], |row| row.get::<_, i64>(0))?
-            .map(|generation| Ok(u64::try_from(generation?)?))
-            .collect::<Result<Vec<_>>>()?;
+        let done = finish_publications(&tx)?;
         tx.commit()?;
         Ok(done)
     }
 
-    /// The publications that are pending, oldest first, each with the heads it
+    /// The whole-file publications that are pending, oldest first, each with the heads it
     /// is still to be confirmed with.
     ///
     /// # Errors
@@ -1095,7 +1141,7 @@ impl SqliteCatalog {
         let mut publications = conn
             .prepare(
                 "SELECT gen, catalog_len, catalog_digest, latest_version
-                 FROM Publications WHERE state = 'pending' ORDER BY gen",
+                 FROM Publications WHERE state = 'pending' AND catalog_digest IS NOT NULL ORDER BY gen",
             )?
             .query_map([], |row| {
                 Ok((
@@ -1137,6 +1183,91 @@ impl SqliteCatalog {
         Ok(publications)
     }
 
+    pub(crate) fn pending_paged_publications(&self) -> Result<Vec<PendingPagedPublication>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT h.gen, h.dest_id, h.head_digest, h.manifest_len, h.manifest_digest,
+                    h.state_digest, h.base_gen, h.base_state_digest,
+                    p.latest_version, p.image_commitment
+             FROM PublicationHeads h JOIN Publications p ON p.gen = h.gen
+             WHERE h.state = 'pending' AND h.state_digest IS NOT NULL ORDER BY h.gen, h.dest_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            let base = row
+                .get::<_, Option<i64>>(6)?
+                .map(|generation| -> Result<_> {
+                    Ok(PublicationBase {
+                        generation: u64::try_from(generation)?,
+                        digest: digest_of(row.get(7)?)?,
+                    })
+                })
+                .transpose()?;
+            pending.push(PendingPagedPublication {
+                generation: u64::try_from(row.get::<_, i64>(0)?)?,
+                latest_version: u64::try_from(row.get::<_, i64>(8)?)?,
+                image_commitment: digest_of(row.get(9)?)?,
+                publication: PagedPublication {
+                    dest_id: row.get(1)?,
+                    head: digest_of(row.get(2)?)?,
+                    manifest: BlobDigest {
+                        len: u64::try_from(row.get::<_, i64>(3)?)?,
+                        hash: digest_of(row.get(4)?)?,
+                    },
+                    state_digest: digest_of(row.get(5)?)?,
+                    base,
+                },
+            });
+        }
+        Ok(pending)
+    }
+
+    /// Which per-destination files are still selected by the catalog.
+    pub(crate) fn kept_paged_publications(&self) -> Result<Vec<(i64, u64, bool)>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT dest_id, gen, 1 FROM PublicationHeads
+             WHERE state = 'pending' AND state_digest IS NOT NULL
+             UNION ALL
+             SELECT dest_id, acked_gen, 0 FROM Destinations WHERE acked_state_digest IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut kept = Vec::new();
+        while let Some(row) = rows.next()? {
+            kept.push((
+                row.get(0)?,
+                u64::try_from(row.get::<_, i64>(1)?)?,
+                row.get(2)?,
+            ));
+        }
+        Ok(kept)
+    }
+
+    /// Require a fresh publication after losing local evidence. The optional
+    /// generation singles out a pending attempt whose own files are lost.
+    /// Existing credit still describes what was confirmed at the destination.
+    pub(crate) fn require_fresh_publication(
+        &self,
+        dest_id: i64,
+        lost_pending: Option<u64>,
+    ) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE Destinations SET publication_fresh = 1 WHERE dest_id = ?1",
+            params![dest_id],
+        )?;
+        tx.execute(
+            "UPDATE PublicationHeads SET state = 'cancelled'
+             WHERE dest_id = ?1 AND state = 'pending' AND (base_gen IS NOT NULL OR gen = ?2)",
+            params![dest_id, lost_pending.map(i64::try_from).transpose()?],
+        )?;
+        finish_publications(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Give up the pending publication `generation`, whose sealed catalog is
     /// lost before it was confirmed everywhere: its heads still to be
     /// confirmed go, and its generation is never used again. The destinations
@@ -1149,7 +1280,7 @@ impl SqliteCatalog {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "DELETE FROM PublicationHeads WHERE gen = ?1 AND state = 'pending'",
+            "UPDATE PublicationHeads SET state = 'cancelled' WHERE gen = ?1 AND state = 'pending'",
             params![generation],
         )?;
         tx.execute(
@@ -1177,7 +1308,12 @@ impl SqliteCatalog {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let confirmed = tx.execute(
             "UPDATE PublicationHeads SET state = 'acknowledged'
-             WHERE gen = ?1 AND dest_id = ?2 AND state = 'pending' AND head_digest = ?3",
+             WHERE gen = ?1 AND dest_id = ?2 AND state = 'pending' AND head_digest = ?3
+               AND (base_gen IS NULL OR EXISTS (
+                   SELECT 1 FROM Destinations d WHERE d.dest_id = ?2
+                     AND d.acked_gen = base_gen AND d.acked_state_digest = base_state_digest
+                     AND d.publication_fresh = 0
+               ))",
             params![generation, dest_id, head.as_slice()],
         )?;
         if confirmed != 1 {
@@ -1203,7 +1339,12 @@ impl SqliteCatalog {
             ));
         }
         tx.execute(
-            "UPDATE Destinations SET acked_gen = max(acked_gen, ?1) WHERE dest_id = ?2",
+            "UPDATE Destinations
+             SET acked_gen = ?1,
+                 acked_state_digest = (SELECT state_digest FROM PublicationHeads
+                                       WHERE gen = ?1 AND dest_id = ?2),
+                 publication_fresh = 0
+             WHERE dest_id = ?2 AND acked_gen < ?1",
             params![generation, dest_id],
         )?;
         tx.commit()?;
@@ -1220,7 +1361,10 @@ impl SqliteCatalog {
     pub fn credited_publications(&self) -> Result<Vec<CreditedPublication>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
-            "SELECT d.dest_id, h.gen, h.head_digest, p.catalog_len, p.catalog_digest
+            "SELECT d.dest_id, h.gen, h.head_digest,
+                    coalesce(h.manifest_len, p.catalog_len),
+                    coalesce(h.manifest_digest, p.catalog_digest), d.acked_state_digest,
+                    d.publication_fresh
              FROM Destinations d
              JOIN PublicationHeads h
                ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
@@ -1234,10 +1378,12 @@ impl SqliteCatalog {
                 row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })?;
         rows.map(|row| {
-            let (dest_id, generation, head, len, hash) = row?;
+            let (dest_id, generation, head, len, hash, state_digest, fresh_required) = row?;
             Ok(CreditedPublication {
                 dest_id,
                 generation: u64::try_from(generation)?,
@@ -1246,6 +1392,8 @@ impl SqliteCatalog {
                     len: u64::try_from(len)?,
                     hash: digest_of(hash)?,
                 },
+                state_digest: state_digest.map(digest_of).transpose()?,
+                fresh_required,
             })
         })
         .collect()
@@ -1254,16 +1402,30 @@ impl SqliteCatalog {
     /// Take the credit of the publication `generation` from the destination
     /// `dest_id`, whose catalog or head was found gone or damaged there: the
     /// versions it sealed there are not sealed any more, and the destination
-    /// is owed a new publication. Its floor stays where it is.
+    /// is owed a fresh publication. Its floor stays where it is. Pending
+    /// paged attempts survive only with checked evidence of independence.
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be written.
-    pub fn withdraw_credit(&self, dest_id: i64, generation: u64) -> Result<()> {
-        let conn = self.pool.get()?;
-        conn.execute(
-            "UPDATE Destinations SET acked_gen = 0 WHERE dest_id = ?1 AND acked_gen = ?2",
+    pub(crate) fn withdraw_credit(
+        &self,
+        dest_id: i64,
+        generation: u64,
+        independent: &[u64],
+    ) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let withdrawn = tx.execute(
+            "UPDATE Destinations
+             SET acked_gen = 0, acked_state_digest = NULL, publication_fresh = 1
+             WHERE dest_id = ?1 AND acked_gen = ?2",
             params![dest_id, i64::try_from(generation)?],
         )?;
+        if withdrawn != 0 {
+            cancel_dependent_heads(&tx, dest_id, independent)?;
+            finish_publications(&tx)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1324,13 +1486,13 @@ impl SqliteCatalog {
         let Some(owed) = owed else {
             return Ok(Vec::new());
         };
-        Ok(configured_destinations(&conn)?
-            .into_iter()
-            .filter(|destination| {
-                dest_ids.contains(&destination.id) && destination.heads.acked_gen < owed
-            })
-            .map(|destination| destination.id)
-            .collect())
+        let mut stmt = conn.prepare(
+            "SELECT dest_id FROM Destinations
+             WHERE acked_gen < ?1 OR publication_fresh = 1 ORDER BY dest_id",
+        )?;
+        let rows = stmt.query_map(params![owed], |row| row.get(0))?;
+        let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids.into_iter().filter(|id| dest_ids.contains(id)).collect())
     }
 
     /// The generation a new publication takes: above every one this catalog
@@ -1400,13 +1562,7 @@ impl SqliteCatalog {
         let generation = i64::try_from(generation)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let allocated: i64 =
-            tx.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
-        if generation <= allocated {
-            return Err(anyhow!(
-                "Generation {generation} of the catalog was allocated already"
-            ));
-        }
+        allocate_publication(&tx, generation)?;
         tx.execute(
             "INSERT INTO Publications (gen, catalog_len, catalog_digest, latest_version, state)
              VALUES (?1, ?2, ?3, ?4, 'pending')",
@@ -1424,10 +1580,36 @@ impl SqliteCatalog {
                 params![generation, dest_id, head.as_slice()],
             )?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a paged generation and the exact objects and baseline at each
+    /// destination. The whole image commitment is common to all its heads.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_paged_publication(
+        &self,
+        generation: u64,
+        latest_version: u64,
+        image_commitment: &[u8; 32],
+        publications: &[PagedPublication],
+    ) -> Result<()> {
+        let generation = i64::try_from(generation)?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        allocate_publication(&tx, generation)?;
         tx.execute(
-            "UPDATE Generations SET catalog_gen = ?1",
-            params![generation],
+            "INSERT INTO Publications (gen, image_commitment, latest_version, state)
+             VALUES (?1, ?2, ?3, 'pending')",
+            params![
+                generation,
+                image_commitment.as_slice(),
+                i64::try_from(latest_version)?
+            ],
         )?;
+        for publication in publications {
+            record_paged_head(&tx, generation, publication)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -2111,7 +2293,9 @@ const DESTINATION_SCHEMA: &str = "
     --
     -- `ident` is the identity written in the destination's marker when it
     -- was enrolled. `acked_gen` is the last generation whose catalog and head
-    -- are confirmed there (0: none): the credit a seal needs. `floor_gen` and
+    -- are confirmed there (0: none): the credit a seal needs. Paged credit
+    -- also selects its state by digest. Publication debt can require a fresh
+    -- image regardless of the credit. `floor_gen` and
     -- `floor_head` are the newest authenticated head known to be there (the
     -- digest of its bytes), which the destination may never go below: a
     -- confirmation raises both, and a recovered catalog knows the floor of
@@ -2129,6 +2313,8 @@ const DESTINATION_SCHEMA: &str = "
         ident BLOB UNIQUE CHECK (length(ident) = 16),
         acked_gen INTEGER NOT NULL DEFAULT 0
             CHECK (acked_gen BETWEEN 0 AND 4611686018427387904),
+        acked_state_digest BLOB CHECK (length(acked_state_digest) = 32),
+        publication_fresh INTEGER NOT NULL DEFAULT 0 CHECK (publication_fresh IN (0, 1)),
         floor_gen INTEGER NOT NULL DEFAULT 0
             CHECK (floor_gen BETWEEN 0 AND 4611686018427387904),
         floor_head BLOB CHECK (length(floor_head) = 32),
@@ -2137,6 +2323,7 @@ const DESTINATION_SCHEMA: &str = "
         CHECK ((floor_gen = 0) = (floor_head IS NULL)),
         -- Credit is had only where a head was confirmed: never above the floor.
         CHECK (acked_gen <= floor_gen),
+        CHECK (acked_gen > 0 OR acked_state_digest IS NULL),
         CHECK (floor_gen = 0 OR ident IS NOT NULL),
         -- Only a bucket, which is not enrolled yet, is without one.
         CHECK (kind = 's3' OR ident IS NOT NULL)
@@ -2186,22 +2373,37 @@ const DESTINATION_SCHEMA: &str = "
     -- that (its generation is never used again).
     CREATE TABLE Publications (
         gen INTEGER PRIMARY KEY CHECK (gen BETWEEN 1 AND 4611686018427387904),
-        catalog_len INTEGER NOT NULL CHECK (catalog_len > 0),
-        catalog_digest BLOB NOT NULL CHECK (length(catalog_digest) = 32),
+        catalog_len INTEGER CHECK (catalog_len > 0),
+        catalog_digest BLOB CHECK (length(catalog_digest) = 32),
+        image_commitment BLOB CHECK (length(image_commitment) = 32),
         latest_version INTEGER NOT NULL CHECK (latest_version >= 1),
-        state TEXT NOT NULL CHECK (state IN ('pending', 'published', 'abandoned'))
+        state TEXT NOT NULL CHECK (state IN ('pending', 'published', 'abandoned')),
+        recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1)),
+        CHECK ((catalog_len IS NULL) = (catalog_digest IS NULL)),
+        CHECK ((catalog_digest IS NULL) != (image_commitment IS NULL))
     ) STRICT;
 
     -- The head of a publication at one destination (it binds the
     -- destination's ident): the BLAKE3 of its bytes, recorded before it is
     -- written; 'acknowledged' once the catalog and the head are confirmed
-    -- there.
+    -- there. A cancelled head still identifies an exact publication made
+    -- here. Paged heads carry a manifest and a digest for their local state.
+    -- A reused map also records its exact credit and state digest.
     CREATE TABLE PublicationHeads (
         gen INTEGER NOT NULL,
         dest_id INTEGER NOT NULL,
         head_digest BLOB NOT NULL CHECK (length(head_digest) = 32),
-        state TEXT NOT NULL CHECK (state IN ('pending', 'acknowledged')),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'acknowledged', 'cancelled')),
+        manifest_len INTEGER CHECK (manifest_len > 0),
+        manifest_digest BLOB CHECK (length(manifest_digest) = 32),
+        state_digest BLOB CHECK (length(state_digest) = 32),
+        base_gen INTEGER CHECK (base_gen > 0 AND base_gen < gen),
+        base_state_digest BLOB CHECK (length(base_state_digest) = 32),
 
+        CHECK ((manifest_len IS NULL) = (state_digest IS NULL)),
+        CHECK ((manifest_digest IS NULL) = (state_digest IS NULL)),
+        CHECK ((base_gen IS NULL) = (base_state_digest IS NULL)),
+        CHECK (base_gen IS NULL OR state_digest IS NOT NULL),
         PRIMARY KEY (gen, dest_id),
         FOREIGN KEY (gen) REFERENCES Publications(gen),
         FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
@@ -2212,6 +2414,9 @@ const DESTINATION_SCHEMA: &str = "
 
     CREATE INDEX idx_publicationheads_destination
         ON PublicationHeads(dest_id, gen);
+
+    CREATE INDEX idx_publicationheads_pending
+        ON PublicationHeads(dest_id, gen) WHERE state = 'pending';
 
 ";
 
@@ -2749,6 +2954,99 @@ fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
             })
         })
         .collect()
+}
+
+fn allocate_publication(tx: &Transaction<'_>, generation: i64) -> Result<()> {
+    let changed = tx.execute(
+        "UPDATE Generations SET catalog_gen = ?1 WHERE catalog_gen < ?1",
+        params![generation],
+    )?;
+    if changed == 0 {
+        return Err(anyhow!(
+            "Generation {generation} of the catalog was allocated already"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn record_paged_head(tx: &Transaction<'_>, generation: i64, at: &PagedPublication) -> Result<()> {
+    let (base_gen, base_digest) = match &at.base {
+        Some(base) => {
+            let base_gen = i64::try_from(base.generation)?;
+            let current: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM Destinations
+                 WHERE dest_id = ?1 AND acked_gen = ?2 AND acked_state_digest = ?3
+                   AND publication_fresh = 0)",
+                params![at.dest_id, base_gen, base.digest.as_slice()],
+                |row| row.get(0),
+            )?;
+            if !current {
+                return Err(anyhow!(
+                    "The base of generation {generation} is no longer credited"
+                ));
+            }
+            (Some(base_gen), Some(base.digest.as_slice()))
+        }
+        None => (None, None),
+    };
+    tx.execute(
+        "INSERT INTO PublicationHeads
+             (gen, dest_id, head_digest, state, manifest_len, manifest_digest,
+              state_digest, base_gen, base_state_digest)
+         VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8)",
+        params![
+            generation,
+            at.dest_id,
+            at.head.as_slice(),
+            i64::try_from(at.manifest.len)?,
+            at.manifest.hash.as_slice(),
+            at.state_digest.as_slice(),
+            base_gen,
+            base_digest,
+        ],
+    )?;
+    Ok(())
+}
+
+fn cancel_dependent_heads(tx: &Transaction<'_>, dest_id: i64, independent: &[u64]) -> Result<()> {
+    // A whole-file attempt carries its own catalog. Only a paged attempt
+    // made from fresh pieces can be kept, once its evidence was checked.
+    let mut query = tx.prepare(
+        "SELECT gen, base_gen IS NOT NULL FROM PublicationHeads
+         WHERE dest_id = ?1 AND state = 'pending' AND state_digest IS NOT NULL",
+    )?;
+    let mut rows = query.query(params![dest_id])?;
+    let mut cancelled = Vec::new();
+    while let Some(row) = rows.next()? {
+        let generation = row.get::<_, i64>(0)?;
+        if row.get::<_, bool>(1)? || !independent.contains(&u64::try_from(generation)?) {
+            cancelled.push(generation);
+        }
+    }
+    let mut cancel = tx.prepare(
+        "UPDATE PublicationHeads SET state = 'cancelled' WHERE dest_id = ?1 AND gen = ?2",
+    )?;
+    for generation in cancelled {
+        cancel.execute(params![dest_id, generation])?;
+    }
+    Ok(())
+}
+
+fn finish_publications(tx: &Transaction<'_>) -> Result<Vec<u64>> {
+    tx.prepare(
+        "UPDATE Publications SET state = 'published'
+         WHERE state = 'pending'
+           AND NOT EXISTS (
+               SELECT 1 FROM PublicationHeads
+               WHERE PublicationHeads.gen = Publications.gen
+                 AND PublicationHeads.state = 'pending'
+           )
+         RETURNING gen",
+    )?
+    .query_map([], |row| row.get::<_, i64>(0))?
+    .map(|generation| Ok(u64::try_from(generation?)?))
+    .collect()
 }
 
 /// A BLAKE3 digest as the catalog keeps it.
@@ -4617,6 +4915,119 @@ mod tests {
         assert_eq!(held(&catalog, v1)?, vec![true, true, true]);
         assert_eq!(sealed(&catalog, v1)?, vec![true, true, false]);
 
+        Ok(())
+    }
+
+    fn paged(dest_id: i64, byte: u8) -> PagedPublication {
+        PagedPublication {
+            dest_id,
+            head: [byte; 32],
+            manifest: BlobDigest {
+                len: 512,
+                hash: [byte; 32],
+            },
+            state_digest: [byte; 32],
+            base: None,
+        }
+    }
+
+    #[test]
+    fn publication_state_withdrawal_cancels_reuse_and_keeps_exact_head_evidence() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let version = u64::try_from(scan(&catalog, &[])?)?;
+        let first = paged(a, 1);
+        catalog.record_paged_publication(1, version, &[7; 32], &[first])?;
+        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
+        assert_eq!(
+            catalog
+                .pending_paged_publications()?
+                .first()
+                .map(|at| at.publication),
+            Some(first)
+        );
+        catalog.acknowledge(1, a, &first.head)?;
+        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![b]);
+        let mut reuse = paged(a, 2);
+        reuse.base = Some(PublicationBase {
+            generation: 1,
+            digest: first.state_digest,
+        });
+        let independent = paged(b, 3);
+        catalog.record_paged_publication(2, version, &[8; 32], &[reuse, independent])?;
+
+        catalog.withdraw_credit(a, 1, &[])?;
+        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
+        assert_eq!(catalog.owed_publication(&[a])?, vec![a]);
+        let pending = catalog.pending_paged_publications()?;
+        assert!(matches!(pending.as_slice(), [at] if at.publication == independent));
+        assert!(catalog.acknowledge(2, a, &reuse.head).is_err());
+        assert!(
+            catalog
+                .record_paged_publication(3, version, &[9; 32], &[reuse])
+                .is_err()
+        );
+        assert_eq!(catalog.next_generation(0)?, Some(3));
+        assert_eq!(catalog.head_evidence(a, 2)?.ours, Some(reuse.head));
+        let saved = catalog.destinations()?;
+        assert!(matches!(saved.as_slice(), [d, _] if d.heads.floor == Some((1, first.head))));
+
+        let fresh = paged(a, 4);
+        catalog.record_paged_publication(3, version, &[9; 32], &[fresh])?;
+        catalog.acknowledge(3, a, &fresh.head)?;
+        catalog.withdraw_credit(a, 1, &[])?;
+        catalog.settle_publications()?;
+        assert_eq!(catalog.owed_publication(&[a])?, Vec::<i64>::new());
+        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![b]);
+        assert_eq!(catalog.head_evidence(a, 2)?.ours, Some(reuse.head));
+        assert!(
+            matches!(catalog.credited_publications()?.as_slice(), [credit]
+            if credit.generation == 3 && credit.state_digest == Some(fresh.state_digest))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_state_adoption_clears_all_credit_and_preserves_floors() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let version = u64::try_from(scan(&catalog, &[])?)?;
+        let (one, two) = (paged(a, 1), paged(b, 2));
+        catalog.record_paged_publication(1, version, &[7; 32], &[one, two])?;
+        catalog.acknowledge(1, a, &one.head)?;
+        catalog.acknowledge(1, b, &two.head)?;
+        let pending = paged(b, 3);
+        catalog.record_paged_publication(2, version, &[8; 32], &[pending])?;
+        catalog.raise_floor(b, 2, &pending.head)?;
+        let source = "/mnt/a";
+        let ident = idents_of(&[source.to_string()])
+            .get(source)
+            .copied()
+            .ok_or_else(|| anyhow!("no marker"))?;
+        let recovered = RecoveredFrom {
+            ident,
+            target: source,
+            aliases: &[],
+            generation: 3,
+            head_digest: [4; 32],
+            catalog: one.manifest,
+            image_commitment: Some([9; 32]),
+            latest_version: version,
+        };
+        catalog.adopt_recovered(&recovered)?;
+        let destinations = catalog.destinations()?;
+        assert!(matches!(destinations.as_slice(), [first, second]
+            if first.heads.floor == Some((3, recovered.head_digest))
+            && second.heads.floor == Some((2, pending.head))
+            && first.heads.acked_gen == 0 && second.heads.acked_gen == 0));
+        assert_eq!(catalog.pending_paged_publications()?, []);
+        assert_eq!(catalog.credited_publications()?, []);
+        assert_eq!(catalog.kept_paged_publications()?, []);
+        assert_eq!(catalog.head_evidence(b, 2)?.ours, Some(pending.head));
+        assert_eq!(
+            catalog.head_evidence(b, 3)?.image_commitment,
+            recovered.image_commitment
+        );
+        assert_eq!(catalog.owed_publication(&[a, b])?, vec![a, b]);
+        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
         Ok(())
     }
 

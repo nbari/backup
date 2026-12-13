@@ -42,6 +42,13 @@ use std::{
 use tracing::warn;
 use x25519_dalek::PublicKey;
 
+mod state;
+
+#[cfg(test)]
+pub(in crate::engine) mod tests;
+
+pub(super) use state::{Evidence, credited_evidence, withdraw_publication_credit};
+
 /// A destination that a publication can go to: admitted for the command,
 /// its store held to the namespace that was admitted.
 pub(crate) struct Outlet<'a> {
@@ -99,6 +106,61 @@ impl Published {
 /// # Errors
 /// Returns an error if the catalog cannot be read or written.
 pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
+    let mut troubles = resume_paged(publisher, outlets).await?;
+    troubles.extend(resume_whole(publisher, outlets).await?);
+    Ok(troubles)
+}
+
+async fn resume_paged(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
+    let pending = publisher
+        .recorder
+        .call(SqliteCatalog::pending_paged_publications)
+        .await?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let credits = publisher
+        .recorder
+        .call(SqliteCatalog::credited_publications)
+        .await?;
+    let mut troubles = Vec::new();
+    let mut cancelled_reuse = HashSet::new();
+    for attempt in pending {
+        let dest_id = attempt.publication.dest_id;
+        let Some(outlet) = outlets.iter().find(|outlet| outlet.dest_id == dest_id) else {
+            continue;
+        };
+        if attempt.publication.base.is_some() && cancelled_reuse.contains(&dest_id) {
+            continue;
+        }
+        let generation = attempt.generation;
+        let reason = match state::pending_evidence(publisher, attempt, &credits).await {
+            // Paged ciphertext is sent once the page publisher is wired.
+            Evidence::Valid => "the paged publication awaits upload".to_string(),
+            Evidence::Unread(err) => format!("{err:#}"),
+            Evidence::Lost => {
+                publisher
+                    .recorder
+                    .call(move |records| {
+                        records.require_fresh_publication(dest_id, Some(generation))
+                    })
+                    .await?;
+                cancelled_reuse.insert(dest_id);
+                continue;
+            }
+        };
+        troubles.push((
+            dest_id,
+            format!(
+                "generation {generation} of the catalog is pending at {}: {reason}",
+                outlet.name
+            ),
+        ));
+    }
+    Ok(troubles)
+}
+
+async fn resume_whole(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
     let pending = publisher
         .recorder
         .call(SqliteCatalog::pending_publications)
@@ -136,7 +198,7 @@ pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) ->
         };
         let opened = match &directory {
             Some(opened) => opened,
-            None => match publisher.directory(true) {
+            None => match publisher.make_directory().await {
                 Ok(Some(opened)) => directory.insert(opened),
                 Ok(None) => continue,
                 Err(err) => {
@@ -198,6 +260,26 @@ pub(crate) async fn publish(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
 ) -> Result<Published> {
+    let pending = publisher
+        .recorder
+        .call(SqliteCatalog::pending_paged_publications)
+        .await?;
+    let mut eligible: Vec<_> = outlets
+        .iter()
+        .filter(|outlet| {
+            !pending
+                .iter()
+                .any(|attempt| attempt.publication.dest_id == outlet.dest_id)
+        })
+        .collect();
+    let troubles = state::check_baselines(publisher, &eligible).await?;
+    eligible.retain(|outlet| !troubles.iter().any(|(id, _)| *id == outlet.dest_id));
+    let mut outcome = publish_whole(publisher, &eligible).await?;
+    outcome.troubles.extend(troubles);
+    Ok(outcome)
+}
+
+async fn publish_whole(publisher: &Publisher<'_>, outlets: &[&Outlet<'_>]) -> Result<Published> {
     let ids: Vec<i64> = outlets.iter().map(|outlet| outlet.dest_id).collect();
     let owed = publisher
         .recorder
@@ -232,7 +314,7 @@ pub(crate) async fn publish(
     let Some(generation) = allocated else {
         return Ok(not_published("no generation of the catalog is left"));
     };
-    let directory = match publisher.directory(true) {
+    let directory = match publisher.make_directory().await {
         Ok(Some(directory)) => directory,
         Ok(None) => return Ok(not_published("no publication directory")),
         Err(err) => return Ok(not_published(&format!("{err:#}"))),
@@ -249,7 +331,7 @@ pub(crate) async fn publish(
     };
     let heads = outlets
         .iter()
-        .map(|outlet| Ok((outlet, publisher.head(&pending, outlet)?)))
+        .map(|outlet| Ok((*outlet, publisher.head(&pending, outlet)?)))
         .collect::<Result<Vec<_>>>()?;
     let digests: Vec<(i64, [u8; 32])> = heads
         .iter()
@@ -283,10 +365,12 @@ pub(crate) async fn publish(
 }
 
 impl Publisher<'_> {
-    /// The publication directory: made if it is not there when `make`, and
-    /// none when it is not there otherwise.
-    fn directory(&self, make: bool) -> Result<Option<PublicationDir>> {
-        PublicationDir::open(self.config_dir, self.name, make)
+    /// Open the publication directory, creating it under the backup lock.
+    async fn make_directory(&self) -> Result<Option<PublicationDir>> {
+        let (config, name) = (self.config_dir.to_path_buf(), self.name.to_owned());
+        self.recorder
+            .call(move |_| PublicationDir::open(&config, &name, true))
+            .await
     }
 
     /// The head of `publication` at `outlet`, as it is stored.
@@ -310,7 +394,7 @@ impl Publisher<'_> {
     async fn settle(&self, directory: Option<&PublicationDir>) -> Result<()> {
         let directory = match directory {
             Some(directory) => Some(directory.clone()),
-            None => self.directory(false).unwrap_or_else(|err| {
+            None => PublicationDir::open(self.config_dir, self.name, false).unwrap_or_else(|err| {
                 warn!("{err:#}");
                 None
             }),
@@ -325,6 +409,7 @@ impl Publisher<'_> {
                         .map(|publication| publication.generation)
                         .collect();
                     directory.sweep(&pending);
+                    sweep_paged(&directory, catalog);
                 }
                 Ok(())
             })
@@ -476,24 +561,27 @@ impl PublicationDir {
     /// disk with its name. Like every change of the directory, it is made
     /// under the backup's lock (through [`Recorder::call`]).
     fn keep(&self, generation: u64, sealed: &Spooled) -> Result<()> {
+        self.keep_file(&self.file(generation), sealed)
+    }
+
+    fn keep_file(&self, path: &Path, sealed: &Spooled) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let path = self.file(generation);
         let kept = (|| -> io::Result<()> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?;
+                .open(path)?;
             sealed.write_to(&mut file)?;
             file.flush()?;
             file.sync_all()
         })();
         kept.map_err(|err| {
             anyhow!(
-                "Cannot keep the sealed catalog {}: {err}",
-                escaped_path(&path)
+                "Cannot keep the publication file {}: {err}",
+                escaped_path(path)
             )
         })?;
         sync_directory(&self.path)
@@ -593,6 +681,30 @@ impl PublicationDir {
         if let Err(err) = swept {
             warn!("{err:#}");
         }
+    }
+}
+
+/// Clean up per-destination bytes after a configuration edit commits.
+pub(super) fn cleanup_after_edit(config: &Path, name: &str, recorder: &Recorder) -> Result<()> {
+    match PublicationDir::open(config, name, false) {
+        Ok(Some(directory)) => recorder.call_inline(|catalog| {
+            sweep_paged(&directory, catalog);
+            Ok(())
+        }),
+        Ok(None) => Ok(()),
+        Err(err) => {
+            warn!("{err:#}");
+            Ok(())
+        }
+    }
+}
+
+fn sweep_paged(directory: &PublicationDir, catalog: &SqliteCatalog) {
+    if let Err(err) = state::sweep(directory, catalog) {
+        warn!(
+            "Cannot clean up publication files in {}: {err:#}",
+            escaped_path(&directory.path)
+        );
     }
 }
 

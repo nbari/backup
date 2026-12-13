@@ -16,7 +16,7 @@ use anyhow::{Result, ensure};
 const MAGIC: [u8; 8] = *b"backuph\0";
 const FORMAT: u8 = 2;
 const BODY_LEN: usize = 113;
-const HEAD_LEN: usize = BODY_LEN + 32;
+pub(crate) const HEAD_LEN: usize = BODY_LEN + 32;
 const HEAD_DOMAIN: &[u8] = b"backup paged head v1";
 const IMAGE_DOMAIN: &[u8] = b"backup catalog image v1";
 

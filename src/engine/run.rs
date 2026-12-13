@@ -4092,6 +4092,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_burns_a_pending_paged_publication_with_missing_state() -> Result<()> {
+        use crate::engine::{
+            publish::tests::stage_paged,
+            restore::{RestoreOptions, restore, select},
+        };
+
+        let backup = FileBackup::new()?;
+        CacheBackup::settle();
+        let first = backup.run().await?;
+        let catalog = backup.catalog()?;
+        let credits = catalog.credited_publications()?;
+        assert!(
+            matches!(credits.as_slice(), [credit] if credit.generation == 1 && credit.state_digest.is_none())
+        );
+        let (paged, path) = stage_paged(&backup.cfg, 2, false).await?;
+        fs::remove_file(path)?;
+        let unchanged = backup.run().await?;
+        assert_eq!(unchanged.version, first.version + 1);
+        assert_eq!((unchanged.read_files, unchanged.stored_packs), (0, 0));
+        assert_eq!(catalog.pending_paged_publications()?, []);
+        assert_eq!(
+            catalog.head_evidence(paged.dest_id, 2)?.ours,
+            Some(paged.head)
+        );
+        let credits = catalog.credited_publications()?;
+        assert!(
+            matches!(credits.as_slice(), [credit] if credit.generation == 3 && credit.state_digest.is_none())
+        );
+
+        fs::write(backup.src.join("a.txt"), b"changed")?;
+        let changed = backup.run().await?;
+        assert_eq!(changed.version, unchanged.version + 1);
+        fs::remove_dir_all(&backup.src)?;
+        for (version, expected) in [
+            (unchanged.version, &b"in the directory"[..]),
+            (changed.version, b"changed"),
+        ] {
+            let into = backup.tmp.path().join(format!("restored-{version}"));
+            let selection =
+                select(&backup.cfg, "t", None, Some(version))?.context("missing version")?;
+            let restored = restore(
+                selection,
+                &backup.mnemonic,
+                &RestoreOptions {
+                    temp_dir: None,
+                    into: into.clone(),
+                    overwrite: false,
+                    wider_modes: false,
+                },
+            )
+            .await?;
+            assert!(restored.is_complete());
+            assert_eq!(
+                fs::read(into.join(backup.src.strip_prefix("/")?).join("a.txt"))?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn run_leaves_an_object_it_did_not_write() -> Result<()> {
         let backup = FileBackup::new()?;
         backup.run().await?;

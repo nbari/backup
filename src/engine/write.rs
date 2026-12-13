@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[derive(Clone)]
 pub(crate) struct Recorder {
     catalog: SqliteCatalog,
-    lock: Arc<CatalogLock>,
+    _lock: Arc<CatalogLock>,
     turn: Arc<Mutex<()>>,
 }
 
@@ -34,7 +34,7 @@ impl Recorder {
     pub(crate) fn new(catalog: SqliteCatalog, lock: Arc<CatalogLock>) -> Self {
         Self {
             catalog,
-            lock,
+            _lock: lock,
             turn: Arc::default(),
         }
     }
@@ -47,13 +47,14 @@ impl Recorder {
         &self,
         op: impl FnOnce(&SqliteCatalog) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let (catalog, lock, turn) = (self.catalog.clone(), self.lock.clone(), self.turn.clone());
-        tokio::task::spawn_blocking(move || {
-            let _lock = lock;
-            let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-            op(&catalog)
-        })
-        .await?
+        let recorder = self.clone();
+        tokio::task::spawn_blocking(move || recorder.call_inline(op)).await?
+    }
+
+    /// Run in the caller's thread, for a command that already runs synchronously.
+    pub(crate) fn call_inline<T>(&self, op: impl FnOnce(&SqliteCatalog) -> Result<T>) -> Result<T> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        op(&self.catalog)
     }
 }
 

@@ -18,7 +18,9 @@ use crate::{
         },
         destination,
         lock::CatalogLock,
+        publish::cleanup_after_edit,
         wkey,
+        write::Recorder,
     },
     storage::{DestinationKind, Namespace},
     utils::format::escaped_path,
@@ -27,6 +29,7 @@ use anyhow::{Result, anyhow, bail};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use zeroize::Zeroizing;
 
@@ -87,7 +90,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         && request.remove_destinations.is_empty()
         && request.remove_destination_ids.is_empty());
     // Held from before the configuration is read until the new one is written.
-    let _lock = if changes {
+    let lock = if changes {
         Some(CatalogLock::try_acquire_existing(
             &request.config_dir,
             &request.name,
@@ -157,9 +160,8 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         &request.add_destinations,
         &request.remove_destinations,
     )?;
-    let original = existing.clone();
-    let mut destinations = merge_strings(
-        existing,
+    let destinations = merge_strings(
+        existing.clone(),
         request.add_destinations,
         &request.remove_destinations,
     );
@@ -170,10 +172,10 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     // which forgets them.
     let added: Vec<&String> = destinations
         .iter()
-        .filter(|target| !original.contains(target))
+        .filter(|target| !existing.contains(target))
         .collect();
 
-    if changes {
+    if let Some(lock) = lock {
         let idents = enroll_added(
             (&request.config_dir, &request.name),
             ask_phrase,
@@ -181,8 +183,9 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             &added,
             &destinations,
         )?;
-        let reattached = catalog.set_definition(&directories, &files, &destinations, &idents)?;
-        destinations.retain(|target| !reattached.iter().any(|(detached, _)| detached == target));
+        catalog.set_definition(&directories, &files, &destinations, &idents)?;
+        let recorder = Recorder::new(catalog.clone(), Arc::new(lock));
+        cleanup_after_edit(&request.config_dir, &request.name, &recorder)?;
     }
 
     Ok(EditBackupResult {

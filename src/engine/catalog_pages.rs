@@ -7,6 +7,7 @@
 
 pub(crate) mod head;
 pub(crate) mod manifest;
+pub(crate) mod state;
 
 #[cfg(test)]
 mod tests;

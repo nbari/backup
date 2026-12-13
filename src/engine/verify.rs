@@ -17,7 +17,10 @@ use crate::{
     engine::{
         destination,
         lock::CatalogLock,
-        publish::{Outlet, Publisher, Troubles, publish, resume},
+        publish::{
+            Evidence, Outlet, Publisher, Troubles, credited_evidence, publish, resume,
+            withdraw_publication_credit,
+        },
         run::{NamingKey, scan_worker_count},
         scratch as work_scratch,
         wkey::Keys,
@@ -242,18 +245,16 @@ pub async fn verify_to(
     let config_dir = std::path::absolute(config_dir)?;
     let (catalog, lock) = open_catalog(&config_dir, name, repair)?;
     let repair = lock.is_some();
-    let checked = catalog.clone();
-    tokio::task::spawn_blocking(move || checked.check()).await??;
+    check_catalog(&catalog).await?;
 
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
     let scratch = scratch_for(repair, temp_dir.unwrap_or(&config_dir))?;
+    let local = ((config_dir.as_path(), name), &scratch);
     // Read once: the destinations a check looks at are those it compares
     // with the destinations at its end.
     let configured = catalog.destinations()?;
-    let (stores, unopened) = usable_stores(&catalog, &configured, lock.as_ref())?;
-    let (stores, mut refused) = admit_for(repair, keys.as_ref(), &catalog, stores).await?;
-    refused.extend(unopened);
+    let (stores, refused) = stores_for(&catalog, &configured, lock.as_ref(), keys.as_ref()).await?;
     let recorder = lock
         .as_ref()
         .map(|lock| Recorder::new(catalog.clone(), lock.clone()));
@@ -264,12 +265,13 @@ pub async fn verify_to(
     // A repair looks at them first, so that it publishes again where one is
     // lost; nothing else writes meanwhile. A check looks at them last, with
     // the catalog as it is then (see the module doc).
-    let lost = if repair {
+    let lost = if let Some(recorder) = &recorder {
         check_published(
             &catalog,
-            recorder.as_ref(),
+            Some(recorder),
             stores.iter().chain(&identified),
             depth,
+            local,
         )
         .await?
     } else {
@@ -347,6 +349,7 @@ pub async fn verify_to(
             depth,
             began,
             &mut report,
+            local,
         )
         .await?;
     }
@@ -359,6 +362,11 @@ pub async fn verify_to(
     }
 
     Ok(report)
+}
+
+async fn check_catalog(catalog: &SqliteCatalog) -> Result<()> {
+    let catalog = catalog.clone();
+    tokio::task::spawn_blocking(move || catalog.check()).await?
 }
 
 /// Where a repair keeps the packs it passes on while they are too long for
@@ -426,16 +434,20 @@ fn open_catalog(
 /// admits each destination before it trusts what is on record of it, let
 /// alone writes there; one that is refused is not looked at, its copies stay
 /// on record as they are, and the repair fails. A check admits none.
-async fn admit_for(
-    repair: bool,
-    keys: Option<&Keys>,
+async fn stores_for(
     catalog: &SqliteCatalog,
-    stores: Vec<Dest>,
+    configured: &[Destination],
+    lock: Option<&Arc<CatalogLock>>,
+    keys: Option<&Keys>,
 ) -> Result<(Vec<Dest>, Vec<Refusal>)> {
-    match (repair, keys) {
-        (false, _) => Ok((stores, Vec::new())),
-        (true, Some(keys)) => admit_stores(catalog, stores, &keys.catalog_key).await,
-        (true, None) => Err(anyhow!("A repair needs the keys of the backup")),
+    let (stores, unopened) = usable_stores(catalog, configured, lock)?;
+    if lock.is_some() {
+        let keys = keys.ok_or_else(|| anyhow!("A repair needs the keys of the backup"))?;
+        let (admitted, mut refused) = admit_stores(catalog, stores, &keys.catalog_key).await?;
+        refused.extend(unopened);
+        Ok((admitted, refused))
+    } else {
+        Ok((stores, unopened))
     }
 }
 
@@ -499,6 +511,7 @@ async fn check_published<'a>(
     recorder: Option<&Recorder>,
     stores: impl Iterator<Item = &'a Dest>,
     depth: Depth,
+    local: ((&Path, &str), &Scratch),
 ) -> Result<Published> {
     let head_len = u64::try_from(crate::engine::published::HEAD_LEN)?;
     let credited = catalog.credited_publications()?;
@@ -513,6 +526,10 @@ async fn check_published<'a>(
         let Some(credited) = credited.iter().find(|credited| credited.dest_id == dest.id) else {
             continue;
         };
+        if credited.state_digest.is_some() {
+            check_paged_evidence(local, recorder, dest, *credited, &mut found).await?;
+            continue;
+        }
         let generation = Generation::new(credited.generation)?;
         let objects = [
             ("catalog", ObjectKey::Catalog(generation), credited.catalog),
@@ -543,10 +560,7 @@ async fn check_published<'a>(
             continue;
         };
         if let Some(recorder) = recorder {
-            let (dest_id, generation) = (credited.dest_id, credited.generation);
-            recorder
-                .call(move |records| records.withdraw_credit(dest_id, generation))
-                .await?;
+            withdraw_publication_credit(local, recorder, *credited).await?;
         }
         found.lost.push(Lost {
             dest_id: dest.id,
@@ -555,6 +569,40 @@ async fn check_published<'a>(
         });
     }
     Ok(found)
+}
+
+async fn check_paged_evidence(
+    local: ((&Path, &str), &Scratch),
+    recorder: Option<&Recorder>,
+    dest: &Dest,
+    credit: crate::db::sqlite::CreditedPublication,
+    found: &mut Published,
+) -> Result<()> {
+    let generation = credit.generation;
+    let missing = format!(
+        "{}: local publication state for generation {generation} is missing or invalid",
+        dest.name
+    );
+    match credited_evidence(local.0, local.1, credit).await {
+        Evidence::Valid => {}
+        Evidence::Unread(err) => found.troubles.push(format!(
+            "{}: cannot read the local publication state for generation {generation}: {err:#}",
+            dest.name
+        )),
+        Evidence::Lost => {
+            if let Some(recorder) = recorder {
+                withdraw_publication_credit(local, recorder, credit).await?;
+                found.lost.push(Lost {
+                    dest_id: dest.id,
+                    generation,
+                    what: missing,
+                });
+            } else {
+                found.troubles.push(missing);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How many times a check looks at the published catalogs when the credits
@@ -580,10 +628,11 @@ async fn published_last<'a>(
     depth: Depth,
     began: &Began,
     report: &mut VerifyReport,
+    local: ((&Path, &str), &Scratch),
 ) -> Result<()> {
     let mut settled = false;
     for _ in 0..PUBLISHED_TRIES {
-        let found = check_published(catalog, None, looked_at.clone(), depth).await?;
+        let found = check_published(catalog, None, looked_at.clone(), depth, local).await?;
         let credited = found.credited;
         let lacking = unpublished(catalog, admitted, found.lost)?;
         if credits(catalog)? == credited {
@@ -1978,6 +2027,50 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn publication_state_missing_from_paged_credit_is_inconclusive_until_repair() -> Result<()>
+    {
+        use crate::engine::publish::tests::stage_paged;
+
+        let fx = setup(1).await?;
+        let (paged, path) = stage_paged(&fx.cfg, 2, true).await?;
+        let catalog = fx.catalog()?;
+        let before = catalog.credited_publications()?;
+        assert!(matches!(before.as_slice(), [credit]
+            if credit.generation == 2 && credit.state_digest == Some(paged.state_digest)));
+        assert_eq!(
+            catalog.without_latest_catalog(&[paged.dest_id])?,
+            Vec::<i64>::new()
+        );
+        fs::remove_file(path)?;
+
+        let check = verify(&fx.cfg, "t", None, None).await?;
+        assert!(
+            matches!(check.troubles.as_slice(), [trouble] if trouble.contains("local publication state"))
+        );
+        assert_eq!(check.lost_catalogs, Vec::<String>::new());
+        assert_eq!(catalog.credited_publications()?, before);
+
+        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert!(repaired.troubles.is_empty(), "{:?}", repaired.troubles);
+        assert_eq!(repaired.lost_catalogs, Vec::<String>::new());
+        assert_eq!(repaired.republished.len(), 1);
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2, 3]);
+        assert_eq!(
+            catalog.head_evidence(paged.dest_id, 2)?.ours,
+            Some(paged.head)
+        );
+        assert!(
+            matches!(catalog.credited_publications()?.as_slice(), [credit]
+            if credit.generation == 3 && credit.state_digest.is_none())
+        );
+        assert_eq!(
+            catalog.without_latest_catalog(&[paged.dest_id])?,
+            Vec::<i64>::new()
+        );
+        Ok(())
+    }
+
     /// The catalog published at a destination is checked like a blob copy:
     /// one that is gone (or, with `--deep`, has other bytes of its length)
     /// makes a check fail, since the versions it seals cannot be recovered
@@ -2667,6 +2760,8 @@ mod tests {
         let catalog = fx.catalog()?;
         let (stores, _) = usable_stores(&catalog, &catalog.destinations()?, None)?;
         let latest = catalog.latest_version()?;
+        let scratch = Scratch::new(&fx.cfg);
+        let local = ((fx.cfg.as_path(), "t"), &scratch);
         let told = |latest: Option<i64>| {
             let (catalog, stores) = (&catalog, &stores);
             async move {
@@ -2679,6 +2774,7 @@ mod tests {
                     Depth::Size,
                     &began,
                     &mut report,
+                    local,
                 )
                 .await?;
                 anyhow::Ok((report.troubles, report.lost_catalogs))
@@ -2709,6 +2805,7 @@ mod tests {
             Depth::Size,
             &began,
             &mut report,
+            local,
         )
         .await?;
         assert!(
@@ -2735,6 +2832,7 @@ mod tests {
             Depth::Size,
             &began,
             &mut report,
+            local,
         )
         .await?;
         assert!(

@@ -41,7 +41,7 @@ impl Image {
         Ok((image, piece_count))
     }
 
-    fn check(self) -> Result<()> {
+    pub(super) fn check(self) -> Result<()> {
         ensure!(
             self.pages > 0 && u64::from(self.pages) * u64::from(PAGE_SIZE) <= IMAGE_MAX,
             "invalid image page count"
@@ -49,7 +49,7 @@ impl Image {
         Ok(())
     }
 
-    fn check_pieces(self, count: u32) -> Result<()> {
+    pub(super) fn check_pieces(self, count: u32) -> Result<()> {
         ensure!(
             count > 0
                 && count <= self.pages
@@ -337,7 +337,7 @@ struct Slots {
     used: bool,
 }
 
-struct MapCheck<'a> {
+pub(super) struct MapCheck<'a> {
     image: Image,
     pieces: &'a [Piece],
     slots: Vec<Slots>,
@@ -347,7 +347,7 @@ struct MapCheck<'a> {
 }
 
 impl<'a> MapCheck<'a> {
-    fn new(image: Image, pieces: &'a [Piece]) -> Result<Self> {
+    pub(super) fn new(image: Image, pieces: &'a [Piece]) -> Result<Self> {
         let mut slots = Vec::new();
         slots.try_reserve_exact(pieces.len())?;
         let mut total = 0;
@@ -386,6 +386,17 @@ impl<'a> MapCheck<'a> {
     }
 
     fn take(&mut self, run: Run) -> Result<()> {
+        ensure!(
+            self.previous
+                .is_none_or(|prev| prev.piece != run.piece || prev.slot + prev.count != run.slot),
+            "adjacent runs can be joined"
+        );
+        self.take_slots(run)?;
+        self.previous = Some(run);
+        Ok(())
+    }
+
+    pub(super) fn take_slots(&mut self, run: Run) -> Result<()> {
         let index = usize::try_from(run.piece)?;
         let piece = self
             .pieces
@@ -398,11 +409,6 @@ impl<'a> MapCheck<'a> {
         ensure!(
             run.count > 0 && end <= piece.pages,
             "run has an invalid slot extent"
-        );
-        ensure!(
-            self.previous
-                .is_none_or(|prev| prev.piece != run.piece || prev.slot + prev.count != run.slot),
-            "adjacent runs can be joined"
         );
         self.covered += u32::from(run.count);
         ensure!(
@@ -422,11 +428,10 @@ impl<'a> MapCheck<'a> {
             ensure!(*byte & mask == 0, "runs overlap in a piece");
             *byte |= mask;
         }
-        self.previous = Some(run);
         Ok(())
     }
 
-    fn finish(self) -> Result<()> {
+    pub(super) fn finish(self) -> Result<()> {
         ensure!(
             self.covered == self.image.pages,
             "runs do not cover the image"
