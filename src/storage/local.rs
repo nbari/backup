@@ -16,7 +16,7 @@
 
 use super::{
     AlreadyThere, BlobStore, Generation, Namespace, Numbered, ObjectKey, ObjectMeta, OtherLength,
-    PackHash, SinkFailed, spool::Spooled,
+    PackHash, SinkFailed, Undecided, spool::Spooled,
 };
 use crate::utils::format::escaped_path;
 use anyhow::{Result, anyhow, bail};
@@ -351,6 +351,50 @@ impl LocalStore {
         let (store, key) = (self.unheld(), key.clone());
         let file = tokio::task::spawn_blocking(move || store.open_object(&key)).await??;
         Ok(fs::File::from_std(file))
+    }
+
+    async fn read_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        len: Option<u64>,
+        sink: W,
+    ) -> Result<W> {
+        let path = self.object_path(key);
+        let file = self.open_object_async(key).await?;
+        let metadata = file.metadata().await.map_err(|err| {
+            let err = anyhow!(err).context(format!("cannot read {}", escaped_path(&path)));
+            Undecided(err)
+        })?;
+        if !metadata.is_file() {
+            return Err(anyhow!("not a regular file: {}", escaped_path(&path)));
+        }
+        if let Some(wanted) = len
+            && metadata.len() != wanted
+        {
+            return Err(anyhow::Error::new(OtherLength { wanted }).context(format!(
+                "{} is {} bytes long",
+                escaped_path(&path),
+                metadata.len()
+            )));
+        }
+
+        let file = file.into_std().await;
+        let cancel = CancelRead::default();
+        let cancelled = Arc::clone(&cancel.0);
+        let read = move || read_whole(file, len, sink, &cancelled);
+        tokio::task::spawn_blocking(read).await?.map_err(|err| {
+            // What the sink did not take is not about this file.
+            if err.is::<SinkFailed>() {
+                err
+            } else {
+                let err = err.context(format!("cannot read {}", escaped_path(&path)));
+                if len.is_none() {
+                    Undecided(err).into()
+                } else {
+                    err
+                }
+            }
+        })
     }
 
     /// The root, held open to write below it: the backup's namespace in the
@@ -754,34 +798,15 @@ impl BlobStore for LocalStore {
         len: u64,
         sink: W,
     ) -> Result<W> {
-        let path = self.object_path(key);
-        let file = self.open_object_async(key).await?;
-        let metadata = file.metadata().await?;
-        if !metadata.is_file() {
-            return Err(anyhow!("not a regular file: {}", escaped_path(&path)));
-        }
-        if metadata.len() != len {
-            return Err(
-                OtherLength::from_whole(len, metadata.len()).context(format!(
-                    "{} is {} bytes long",
-                    escaped_path(&path),
-                    metadata.len()
-                )),
-            );
-        }
+        self.read_into(key, Some(len), sink).await
+    }
 
-        let file = file.into_std().await;
-        let cancel = CancelRead::default();
-        let cancelled = Arc::clone(&cancel.0);
-        let read = move || read_whole(file, len, sink, &cancelled);
-        tokio::task::spawn_blocking(read).await?.map_err(|err| {
-            // What the sink did not take is not about this file.
-            if err.is::<SinkFailed>() {
-                err
-            } else {
-                err.context(format!("cannot read {}", escaped_path(&path)))
-            }
-        })
+    async fn get_complete_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        sink: W,
+    ) -> Result<(W, Option<String>)> {
+        Ok((self.read_into(key, None, sink).await?, None))
     }
 
     /// Only a regular file is an object, and there is none below something that
@@ -889,10 +914,10 @@ fn read_block(
 /// is not the object that was asked for ([`OtherLength`]), like one that ends
 /// before. So the sink is given back with the whole object in it or not at
 /// all, and no more than a part past `len` is ever read. Nothing of the bytes
-/// past `len` reaches the sink.
+/// past `len` reaches the sink. Without an expected length, read to EOF.
 fn read_whole<W: Write>(
     mut file: std::fs::File,
-    len: u64,
+    len: Option<u64>,
     mut sink: W,
     cancelled: &AtomicBool,
 ) -> Result<W> {
@@ -906,14 +931,18 @@ fn read_whole<W: Write>(
             Err(err) => return Err(err.into()),
         };
         read = read.saturating_add(u64::try_from(size)?);
-        if read > len {
-            return Err(OtherLength { wanted: len }.into());
+        if let Some(wanted) = len
+            && read > wanted
+        {
+            return Err(OtherLength { wanted }.into());
         }
         let part = buffer.get(..size).unwrap_or_default();
         sink.write_all(part).map_err(SinkFailed)?;
     }
-    if read != len {
-        return Err(OtherLength::from_whole(len, read));
+    if let Some(wanted) = len
+        && read != wanted
+    {
+        return Err(OtherLength { wanted }.into());
     }
 
     Ok(sink)
@@ -2666,7 +2695,7 @@ mod tests {
         let other_length = |len: u64| {
             read_whole(
                 std::fs::File::open(&path)?,
-                len,
+                Some(len),
                 Vec::new(),
                 &AtomicBool::new(false),
             )
@@ -2679,7 +2708,7 @@ mod tests {
         assert_eq!(
             read_whole(
                 std::fs::File::open(&path)?,
-                4096,
+                Some(4096),
                 Vec::new(),
                 &AtomicBool::new(false)
             )?,
@@ -2697,7 +2726,7 @@ mod tests {
         let wanted = u64::try_from(2 * READ_LEN)?;
         let error = read_whole(
             std::fs::File::open(&path)?,
-            wanted,
+            Some(wanted),
             UpTo(wanted),
             &AtomicBool::new(false),
         )
@@ -2714,7 +2743,7 @@ mod tests {
         assert_eq!(
             read_whole(
                 std::fs::File::open(&path)?,
-                0,
+                Some(0),
                 Vec::new(),
                 &AtomicBool::new(false)
             )?,

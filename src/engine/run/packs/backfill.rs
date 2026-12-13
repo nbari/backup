@@ -7,7 +7,7 @@ use crate::{
         pack::repack::{self, Fetched, Repack},
         write::propose_repack,
     },
-    storage::{BlobCopy, ObjectKey, PackDamage, read_pack_evidence, spool::Spooled},
+    storage::{BlobCopy, PackEvidence, read_pack, read_pack_evidence, spool::Spooled},
     utils::chunk::ChunkHash,
 };
 use anyhow::Result;
@@ -181,7 +181,7 @@ impl PackRun {
             for (_, holder, failure) in &mut readers {
                 #[cfg(test)]
                 self.count_read();
-                let (found, damage) = read_pack_evidence(
+                let found = read_pack(
                     &holder.store,
                     source.hash,
                     source.len,
@@ -196,20 +196,19 @@ impl PackRun {
                         }
                         break;
                     }
-                    found => *failure = Some((found.map(|_| ()), damage)),
+                    found => *failure = Some(found.map(|_| ())),
                 }
             }
         }
         for (index, holder, mut failure) in readers {
             // Keep every selection when the whole copy could not be read.
             // An intact extent can still be supplied from a damaged pack.
-            if !selections.is_empty() && !matches!(failure, Some((BlobCopy::Gone, _))) {
+            if !selections.is_empty() && !matches!(failure, Some(BlobCopy::Gone)) {
                 self.read_ranges(batches, source, holder, &mut selections, &mut failure)
                     .await?;
             }
-            if let Some((found, damage)) = failure {
-                self.holder_failed(source, index, holder, found, damage.as_ref())
-                    .await?;
+            if let Some(found) = failure {
+                self.holder_failed(source, index, holder, found).await?;
             }
         }
         Ok(())
@@ -234,7 +233,7 @@ impl PackRun {
         source: &PackSource,
         holder: &Target,
         selections: &mut Vec<Selection>,
-        failure: &mut Option<(BlobCopy<()>, Option<PackDamage>)>,
+        failure: &mut Option<BlobCopy<()>>,
     ) -> Result<()> {
         let scratch = &self.sealing.scratch;
         let mut whole = None;
@@ -275,7 +274,7 @@ impl PackRun {
                     }
                     if let Some(found) = found
                         && (failure.is_none()
-                            || matches!(found.0, BlobCopy::Damaged | BlobCopy::Gone))
+                            || matches!(found, BlobCopy::Damaged | BlobCopy::Gone))
                     {
                         *failure = Some(found);
                     }
@@ -415,17 +414,31 @@ impl PackRun {
         self.write_copies(&mut writes, spool, &to).await
     }
 
-    async fn holder_failed<T: Send>(
+    async fn holder_failed(
         &self,
         source: &PackSource,
         index: usize,
         holder: &Target,
-        found: BlobCopy<T>,
-        damage: Option<&PackDamage>,
+        mut found: BlobCopy<()>,
     ) -> Result<()> {
         let hash = source.hash;
+        if self.repair && matches!(found, BlobCopy::Damaged) {
+            found = match read_pack_evidence(&holder.store, hash, source.len, &self.sealing.scratch)
+                .await
+            {
+                Ok(PackEvidence::Damaged(bytes)) => {
+                    return self.lose_holder(source, holder, Some(bytes)).await;
+                }
+                Ok(PackEvidence::Intact(_)) => return self.note_checked(source, holder),
+                Ok(PackEvidence::Gone) => BlobCopy::Gone,
+                Ok(PackEvidence::Unread(err)) | Err(err) => BlobCopy::Unread(err),
+            };
+        }
+        if self.repair && matches!(found, BlobCopy::Gone) {
+            return self.lose_holder(source, holder, None).await;
+        }
         let (reason, lost) = match found {
-            BlobCopy::Blob(_) => return Ok(()),
+            BlobCopy::Blob(()) => return Ok(()),
             BlobCopy::Gone => (format!("pack {hash} is gone. Run verify --repair"), true),
             BlobCopy::Damaged => (
                 format!("pack {hash} is damaged. Run verify --repair --deep"),
@@ -433,10 +446,6 @@ impl PackRun {
             ),
             BlobCopy::Unread(err) => (format!("read error for pack {hash}: {err:#}"), false),
         };
-        if self.repair && lost {
-            return self.lose_holder(source, holder, damage).await;
-        }
-
         let mut writes = self.writer.lock().await;
         tracing::warn!("{}: {reason}", holder.name);
         if lost {
@@ -463,14 +472,16 @@ impl PackRun {
         &self,
         source: &PackSource,
         holder: &Target,
-        damage: Option<&PackDamage>,
+        evidence: Option<Spooled>,
     ) -> Result<()> {
         let dest = holder.id;
         let hash = source.hash;
-        let salvage = if damage.is_some() && self.active().contains(&dest) {
-            self.salvage_holder(source, holder, true, damage).await
-        } else {
-            Ok(false)
+        let damaged = evidence.is_some();
+        let salvage = match evidence {
+            Some(bytes) if self.active().contains(&dest) => {
+                self.salvage_holder(source, holder, true, bytes).await
+            }
+            _ => Ok(false),
         };
         self.recorder
             .call(move |catalog| catalog.record_pack_lost(hash, dest))
@@ -479,7 +490,7 @@ impl PackRun {
         writes.late_losses.insert((source.id, dest));
         writes.bad_copies.insert((source.id, dest));
         writes.lost_copies += 1;
-        writes.damaged_copies += usize::from(damage.is_some());
+        writes.damaged_copies += usize::from(damaged);
         salvage?;
         Ok(())
     }
@@ -489,13 +500,9 @@ impl PackRun {
         source: &PackSource,
         holder: &Target,
         counted: bool,
-        damage: Option<&PackDamage>,
+        evidence: Spooled,
     ) -> Result<bool> {
-        let key = ObjectKey::Pack(source.hash, source.len);
         let (pack, dest, hash) = (source.id, holder.id, source.hash);
-        if !counted && let Some(complete) = self.work.with(|work| work.salvaged(hash, dest))? {
-            return Ok(complete);
-        }
         let work = self.work.clone();
         let (entries, pending_cover) = self
             .recorder
@@ -506,19 +513,12 @@ impl PackRun {
                 })
             })
             .await?;
-        let salvaged =
-            repack::salvage(&self.sealing.scratch, &holder.store, &key, &entries, damage).await?;
-        if let Some((spool, proposal)) = salvaged.pack {
+        if let Some((spool, proposal)) =
+            repack::salvage(&self.sealing.scratch, evidence, entries).await?
+        {
             self.write_repack(dest, spool, proposal).await?;
         }
-        let complete =
-            !pending_cover && salvaged.trouble.is_none() && self.active().contains(&dest);
-        if let Some(err) = salvaged.trouble {
-            self.writer.lock().await.conflicts.push(format!(
-                "cannot salvage pack {hash} at {}: {err:#}",
-                holder.name
-            ));
-        }
+        let complete = !pending_cover && self.active().contains(&dest);
         self.work
             .with(|work| work.record_salvage(hash, dest, complete))?;
         Ok(complete)

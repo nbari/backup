@@ -250,7 +250,16 @@ impl S3Store {
         sink: W,
     ) -> Result<(W, Option<String>)> {
         let digesting = matches!(key, ObjectKey::Pack(..));
-        let (sink, _, tag) = self.read_into(key, len, sink, digesting).await?;
+        let (sink, _, tag) = self.read_into(key, Some(len), sink, digesting).await?;
+        Ok((sink, tag))
+    }
+
+    pub(super) async fn read_complete_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        sink: W,
+    ) -> Result<(W, Option<String>)> {
+        let (sink, _, tag) = self.read_into(key, None, sink, false).await?;
         Ok((sink, tag))
     }
 
@@ -280,7 +289,7 @@ impl S3Store {
         key: &ObjectKey,
         len: u64,
     ) -> Result<(BlobDigest, Option<String>)> {
-        let (_, digest, tag) = self.read_into(key, len, io::sink(), true).await?;
+        let (_, digest, tag) = self.read_into(key, Some(len), io::sink(), true).await?;
         Ok((
             digest.ok_or_else(|| anyhow!("a read of {key} without its digest"))?,
             tag,
@@ -292,11 +301,11 @@ impl S3Store {
     async fn read_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
-        len: u64,
+        len: Option<u64>,
         sink: W,
         digesting: bool,
     ) -> Result<(W, Option<BlobDigest>, Option<String>)> {
-        let encoding = key.encoding_digest();
+        let encoding = len.and_then(|_| key.encoding_digest());
         let (queue, batches) = mpsc::channel(QUEUED);
         // The worker keeps what the store keeps alive (a share of the lock)
         // for as long as it writes, also when the read is dropped meanwhile.
@@ -344,7 +353,7 @@ impl S3Store {
     async fn stream(
         &self,
         key: &ObjectKey,
-        len: u64,
+        len: Option<u64>,
         resumable: bool,
         queue: &mpsc::Sender<Batch>,
         tag: &mut Option<String>,
@@ -407,7 +416,7 @@ impl S3Store {
         &self,
         key: &ObjectKey,
         name: &str,
-        len: u64,
+        len: Option<u64>,
         sent: &mut u64,
         queue: &mpsc::Sender<Batch>,
         tag: &mut Option<String>,
@@ -426,10 +435,6 @@ impl S3Store {
             Err(err) => return Err(Failure::of(self, key, Kind::of(&err))),
         };
         identity(&response).map_err(final_error)?;
-        let given = response
-            .content_length()
-            .ok_or_else(|| final_error(Kind::Protocol("an answer without its length")))?;
-        let rest = len - from;
         // A whole read asked for no range: an answer that names one is not
         // an answer to it, whatever length it gives.
         if from == 0 && response.headers().contains_key(header::CONTENT_RANGE) {
@@ -453,13 +458,21 @@ impl S3Store {
         // chunk passes the blob's length), and a listing, which a page that
         // stands in for the object does not give, has the object at that
         // length.
+        let given = response.content_length();
+        let Some(len) = len else {
+            return self
+                .body(key, &mut response, given, sent, queue, false)
+                .await;
+        };
+        let given =
+            given.ok_or_else(|| final_error(Kind::Protocol("an answer without its length")))?;
         if from == 0 && given != len {
             // A body cut on its way is a read error like any other: tried
             // again within the budget, as nothing reached the sink.
             return Err(match bears_out(&mut response, given, len).await {
                 Ok(true) => match self.listed_entry(key, name).await {
                     Ok(Some(entry)) if entry.size == given => {
-                        Failure::Final(OtherLength::from_whole(len, given))
+                        Failure::Final(OtherLength { wanted: len }.into())
                     }
                     Ok(_) => final_error(Kind::Protocol(
                         "an answer of another length that a listing does not bear out",
@@ -474,18 +487,32 @@ impl S3Store {
         }
         if from > 0 {
             let wanted = format!("bytes {from}-{}/{len}", len - 1);
-            if content_range(&response) != Some(wanted.as_str()) || given != rest {
+            if content_range(&response) != Some(wanted.as_str()) || given != len - from {
                 return Err(final_error(Kind::Protocol(
                     "a read that went on answered with another range",
                 )));
             }
         }
+        self.body(key, &mut response, Some(len), sent, queue, true)
+            .await
+    }
+
+    async fn body(
+        &self,
+        key: &ObjectKey,
+        response: &mut Response,
+        len: Option<u64>,
+        sent: &mut u64,
+        queue: &mpsc::Sender<Batch>,
+        retry: bool,
+    ) -> Result<(), Failure> {
+        let final_error = |kind| Failure::Final(undecided(self.error(Op::Get, key, kind)));
         let mut batch = Vec::new();
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    let room = rest - (*sent - from) - batch.len() as u64;
-                    if chunk.len() as u64 > room {
+                    if len.is_some_and(|len| chunk.len() as u64 > len - *sent - batch.len() as u64)
+                    {
                         return Err(final_error(Kind::Protocol("an answer longer than it says")));
                     }
                     batch.extend_from_slice(&chunk);
@@ -494,11 +521,12 @@ impl S3Store {
                     }
                 }
                 Ok(None) => break,
-                Err(err) => return Err(Failure::of(self, key, Kind::from(err))),
+                Err(err) if retry => return Err(Failure::of(self, key, Kind::from(err))),
+                Err(err) => return Err(final_error(Kind::from(err))),
             }
         }
         hand(queue, &mut batch, sent).await?;
-        if *sent != len {
+        if len.is_some_and(|len| *sent != len) {
             return Err(final_error(Kind::BodyInterrupted));
         }
         Ok(())

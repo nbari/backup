@@ -66,6 +66,14 @@ impl BlobStore for S3Store {
         self.read_whole_tagged_into(key, len, sink).await
     }
 
+    async fn get_complete_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        sink: W,
+    ) -> Result<(W, Option<String>)> {
+        self.read_complete_into(key, sink).await
+    }
+
     async fn confirms_other(&self, key: &ObjectKey, len: u64, tag: Option<String>) -> Result<bool> {
         Ok(self.listed_as(key, len, tag.as_deref()).await?)
     }

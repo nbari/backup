@@ -12,7 +12,7 @@ use crate::{
         verify::Sample,
         write::Recorder,
     },
-    storage::{BlobCopy, BlobStore, ObjectKey, PackDamage, Store, read_pack_evidence},
+    storage::{BlobStore, ObjectKey, PackEvidence, Store, read_pack_evidence},
     utils::format::escaped_path,
 };
 use anyhow::Result;
@@ -294,14 +294,28 @@ impl PackRun {
             if checked.is_some() && !owed {
                 break;
             }
-            if !self.can_probe(pack, target).await? {
+            let decided = self
+                .work
+                .if_open(|work| work.salvaged(pack.hash, target.id))?
+                .flatten();
+            if decided == Some(true) {
+                continue;
+            }
+            if decided == Some(false)
+                || self
+                    .writer
+                    .lock()
+                    .await
+                    .unreadable_holders
+                    .contains(&target.id)
+            {
                 if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
                     *reclaim = false;
                 }
                 continue;
             }
             match self.probe_pack(pack, target).await? {
-                (BlobCopy::Blob(spool), _) => {
+                PackEvidence::Intact(spool) => {
                     self.note_checked(pack, target)?;
                     let orphan = reclaim_orphan.is_some();
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
@@ -313,26 +327,16 @@ impl PackRun {
                     }
                     checked.get_or_insert(spool);
                 }
-                (BlobCopy::Damaged, damage)
-                    if (owed || reclaim_orphan.is_some()) && self.active().contains(&target.id) =>
-                {
-                    // A previous repair may have recorded the loss while this
-                    // destination was unable to write the surviving extents.
-                    if !self
-                        .salvage_holder(pack, target, false, damage.as_ref())
-                        .await?
-                        && let Some(reclaim) = reclaim_orphan.as_deref_mut()
-                    {
+                PackEvidence::Damaged(bytes) => {
+                    let complete = (owed || reclaim_orphan.is_some())
+                        && self.active().contains(&target.id)
+                        && self.salvage_holder(pack, target, false, bytes).await?;
+                    if !complete && let Some(reclaim) = reclaim_orphan.as_deref_mut() {
                         *reclaim = false;
                     }
                 }
-                (BlobCopy::Damaged, _) => {
-                    if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
-                        *reclaim = false;
-                    }
-                }
-                (BlobCopy::Gone, _) => {}
-                (BlobCopy::Unread(err), _) => {
+                PackEvidence::Gone => {}
+                PackEvidence::Unread(err) => {
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
                     }
@@ -384,21 +388,7 @@ impl PackRun {
         Ok(())
     }
 
-    async fn can_probe(&self, pack: &PackSource, target: &Target) -> Result<bool> {
-        let incomplete = self
-            .work
-            .if_open(|work| work.salvaged(pack.hash, target.id))?
-            .flatten()
-            == Some(false);
-        let writes = self.writer.lock().await;
-        Ok(!incomplete && !writes.unreadable_holders.contains(&target.id))
-    }
-
-    async fn probe_pack(
-        &self,
-        pack: &PackSource,
-        target: &Target,
-    ) -> Result<(BlobCopy<crate::storage::spool::Spooled>, Option<PackDamage>)> {
+    async fn probe_pack(&self, pack: &PackSource, target: &Target) -> Result<PackEvidence> {
         match target
             .store
             .head(&ObjectKey::Pack(pack.hash, pack.len))
@@ -407,8 +397,8 @@ impl PackRun {
             Ok(Some(_)) => {
                 read_pack_evidence(&target.store, pack.hash, pack.len, &self.sealing.scratch).await
             }
-            Ok(None) => Ok((BlobCopy::Gone, None)),
-            Err(err) => Ok((BlobCopy::Unread(err), None)),
+            Ok(None) => Ok(PackEvidence::Gone),
+            Err(err) => Ok(PackEvidence::Unread(err)),
         }
     }
 

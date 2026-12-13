@@ -327,6 +327,17 @@ pub trait BlobStore: Send + Sync {
         async move { Ok((read.await?, None)) }
     }
 
+    /// Read the entire object into the sink with its tag, regardless of its length.
+    ///
+    /// # Errors
+    /// Returns an error if the object is absent, the read does not complete,
+    /// or the sink fails. A partial read cannot be used for salvage.
+    fn get_complete_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        sink: W,
+    ) -> impl Future<Output = Result<(W, Option<String>)>> + Send;
+
     /// Whether the store, by another word than a read's, has the object
     /// `key` at `len` bytes, as the read tagged `tag` had it: asked before
     /// the bytes of a whole read that are not what is on record count as
@@ -503,17 +514,6 @@ pub struct OtherLength {
     pub wanted: u64,
 }
 
-impl OtherLength {
-    fn from_whole(wanted: u64, observed: u64) -> anyhow::Error {
-        let err = anyhow::Error::new(Self { wanted });
-        if observed < wanted {
-            err.context(ShortObject(observed))
-        } else {
-            err
-        }
-    }
-}
-
 impl fmt::Display for OtherLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "the object is not {} bytes long", self.wanted)
@@ -521,21 +521,6 @@ impl fmt::Display for OtherLength {
 }
 
 impl std::error::Error for OtherLength {}
-
-/// The length established by a whole read of a short object.
-#[derive(Debug)]
-pub(crate) struct ShortObject(pub(crate) u64);
-
-impl fmt::Display for ShortObject {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the object is {} bytes long", self.0)
-    }
-}
-
-pub(crate) enum PackDamage {
-    Bytes(Spooled),
-    Length(Option<u64>),
-}
 
 /// The error of a read of an object that the store found not there, and
 /// confirmed so: it is gone, with no need of another look.
@@ -622,20 +607,57 @@ pub async fn read_pack<S: BlobStore>(
     len: u64,
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
-    Ok(read_pack_evidence(store, hash, len, scratch).await?.0)
+    read_object(
+        store,
+        &ObjectKey::Pack(hash, len),
+        BlobDigest {
+            hash: *hash.as_bytes(),
+            len,
+        },
+        scratch,
+    )
+    .await
 }
 
+pub(crate) enum PackEvidence {
+    Intact(Spooled),
+    Damaged(Spooled),
+    Gone,
+    Unread(anyhow::Error),
+}
+
+/// Take one complete read for repair. The received bytes give the full extent
+/// of the evidence, even when the pack is shorter or longer than expected.
 pub(crate) async fn read_pack_evidence<S: BlobStore>(
     store: &S,
     hash: PackHash,
     len: u64,
     scratch: &Scratch,
-) -> Result<(BlobCopy<Spooled>, Option<PackDamage>)> {
-    let digest = BlobDigest {
-        hash: *hash.as_bytes(),
-        len,
+) -> Result<PackEvidence> {
+    let key = ObjectKey::Pack(hash, len);
+    let (spool, tag) = match store.get_complete_into(&key, scratch.spool()).await {
+        Ok(read) => read,
+        Err(err) if err.is::<SinkFailed>() => return Err(err),
+        Err(err) => {
+            return Ok(match failed_read(store, &key, err).await {
+                None => PackEvidence::Gone,
+                Some(err) => PackEvidence::Unread(err),
+            });
+        }
     };
-    read_object_evidence(store, &ObjectKey::Pack(hash, len), digest, scratch).await
+    let blob = spool.finish();
+    let digest = blob.digest();
+    if digest.len == len && &digest.hash == hash.as_bytes() {
+        return Ok(PackEvidence::Intact(blob));
+    }
+    // Identify the S3 object by the tag of this GET and its received length.
+    Ok(match store.confirms_other(&key, digest.len, tag).await {
+        Ok(true) => PackEvidence::Damaged(blob),
+        Ok(false) => PackEvidence::Unread(anyhow!(
+            "{key}: the store does not confirm the read was of the object at its name"
+        )),
+        Err(err) => PackEvidence::Unread(err),
+    })
 }
 
 /// Check a whole pack's length and hash without keeping its bytes.
@@ -661,30 +683,19 @@ pub async fn read_object<S: BlobStore>(
     digest: BlobDigest,
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
-    Ok(read_object_evidence(store, key, digest, scratch).await?.0)
-}
-
-async fn read_object_evidence<S: BlobStore>(
-    store: &S,
-    key: &ObjectKey,
-    digest: BlobDigest,
-    scratch: &Scratch,
-) -> Result<(BlobCopy<Spooled>, Option<PackDamage>)> {
-    let (found, short) = Box::pin(fetch(store, key, digest.len, scratch.spool())).await?;
+    let found = Box::pin(fetch(store, key, digest.len, scratch.spool())).await?;
     Ok(match found {
         BlobCopy::Blob((spool, tag)) => {
             let blob = spool.finish();
             if blob.digest() == digest {
-                (BlobCopy::Blob(blob), None)
+                BlobCopy::Blob(blob)
             } else {
-                let copy = Box::pin(other_bytes(store, key, digest.len, tag)).await;
-                let damage = matches!(copy, BlobCopy::Damaged).then_some(PackDamage::Bytes(blob));
-                (copy, damage)
+                Box::pin(other_bytes(store, key, digest.len, tag)).await
             }
         }
-        BlobCopy::Damaged => (BlobCopy::Damaged, Some(PackDamage::Length(short))),
-        BlobCopy::Gone => (BlobCopy::Gone, None),
-        BlobCopy::Unread(err) => (BlobCopy::Unread(err), None),
+        BlobCopy::Damaged => BlobCopy::Damaged,
+        BlobCopy::Gone => BlobCopy::Gone,
+        BlobCopy::Unread(err) => BlobCopy::Unread(err),
     })
 }
 
@@ -699,10 +710,7 @@ pub async fn check_object<S: BlobStore>(
     digest: BlobDigest,
 ) -> Result<BlobCopy<()>> {
     Ok(
-        match Box::pin(fetch(store, key, digest.len, BlobDigester::default()))
-            .await?
-            .0
-        {
+        match Box::pin(fetch(store, key, digest.len, BlobDigester::default())).await? {
             BlobCopy::Blob((digester, _)) if digester.digest() == digest => BlobCopy::Blob(()),
             BlobCopy::Blob((_, tag)) => Box::pin(other_bytes(store, key, digest.len, tag)).await,
             BlobCopy::Damaged => BlobCopy::Damaged,
@@ -740,34 +748,34 @@ async fn fetch<S: BlobStore, W: Write + Send + 'static>(
     key: &ObjectKey,
     len: u64,
     sink: W,
-) -> Result<(BlobCopy<(W, Option<String>)>, Option<u64>)> {
-    let err = match store.get_whole_tagged_into(key, len, sink).await {
-        Ok(read) => return Ok((BlobCopy::Blob(read), None)),
-        Err(err) if err.is::<OtherLength>() => {
-            let short = err.downcast_ref::<ShortObject>().map(|length| length.0);
-            return Ok((BlobCopy::Damaged, short));
-        }
-        // Not about the copy: it was not compared.
-        Err(err) if err.downcast_ref::<SinkFailed>().is_some() => return Err(err),
-        // The store told already what the read says of the copy.
-        Err(err) if err.downcast_ref::<Absent>().is_some() => return Ok((BlobCopy::Gone, None)),
-        Err(err) if err.downcast_ref::<Undecided>().is_some() => {
-            return Ok((BlobCopy::Unread(err), None));
-        }
-        Err(err) => err,
-    };
+) -> Result<BlobCopy<(W, Option<String>)>> {
+    match store.get_whole_tagged_into(key, len, sink).await {
+        Ok(read) => Ok(BlobCopy::Blob(read)),
+        Err(err) if err.is::<OtherLength>() => Ok(BlobCopy::Damaged),
+        Err(err) if err.is::<SinkFailed>() => Err(err),
+        Err(err) => Ok(match failed_read(store, key, err).await {
+            Some(err) => BlobCopy::Unread(err),
+            None => BlobCopy::Gone,
+        }),
+    }
+}
 
-    // The error of a read does not tell an object that is not there from one
-    // that cannot be reached; a look at it does: a copy that went away since
-    // it was last looked at is gone. One that is there and could not be read
-    // is unread, whatever size the look gives: a look is not the evidence of
-    // damage, a read is (a store tells another length it opened by
-    // `OtherLength`).
-    let copy = match store.head(key).await {
-        Ok(None) => BlobCopy::Gone,
-        Ok(Some(_)) | Err(_) => BlobCopy::Unread(err),
-    };
-    Ok((copy, None))
+/// The error of an uncertain read, or none when absence is confirmed.
+async fn failed_read<S: BlobStore>(
+    store: &S,
+    key: &ObjectKey,
+    err: anyhow::Error,
+) -> Option<anyhow::Error> {
+    if err.is::<Absent>() {
+        return None;
+    }
+    if err.is::<Undecided>() {
+        return Some(err);
+    }
+    match store.head(key).await {
+        Ok(None) => None,
+        Ok(Some(_)) | Err(_) => Some(err),
+    }
 }
 
 /// What kind of place a destination is.
@@ -1074,6 +1082,17 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.get_whole_tagged_into(key, len, sink).await,
             Self::S3(store) => Box::pin(store.get_whole_tagged_into(key, len, sink)).await,
+        }
+    }
+
+    async fn get_complete_into<W: Write + Send + 'static>(
+        &self,
+        key: &ObjectKey,
+        sink: W,
+    ) -> Result<(W, Option<String>)> {
+        match self {
+            Self::Local(store) => store.get_complete_into(key, sink).await,
+            Self::S3(store) => Box::pin(store.get_complete_into(key, sink)).await,
         }
     }
 
