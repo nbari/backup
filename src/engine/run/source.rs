@@ -1,7 +1,7 @@
 //! Observe each source and read its bytes only when the scan needs them.
 
 use super::{
-    LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader, Unchecked, Volumes,
+    LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader, Stop, Unchecked, Volumes,
     log_key_cache, log_skipped_entry, packs::ScanPacking,
 };
 use crate::utils::{
@@ -16,21 +16,53 @@ use std::{
     io,
     os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::SystemTime,
 };
-
-const LINK_LOCKS: usize = 64;
 
 pub(super) struct SourceScan {
     cache: Option<Arc<StatCacheReader>>,
     key_caches: HashSet<(u64, u64)>,
     naming_key: NamingKey,
     packing: Option<ScanPacking>,
+    stop: Stop,
     _lock: LockShare,
-    // Serialize concurrent cache misses for names of the same file. The
-    // stat cache hits and single-link reads never take these locks.
-    link_locks: [Mutex<()>; LINK_LOCKS],
+    linked_reads: InFlightLinks,
+}
+
+/// Coordinate cache misses for names of the same file.
+#[derive(Default)]
+struct InFlightLinks {
+    reading: Mutex<HashSet<(u64, u64)>>,
+    finished: Condvar,
+}
+
+impl InFlightLinks {
+    fn begin(&self, inode: (u64, u64)) -> LinkRead<'_> {
+        let reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut reading = self
+            .finished
+            .wait_while(reading, |reading| reading.contains(&inode))
+            .unwrap_or_else(PoisonError::into_inner);
+        reading.insert(inode);
+        LinkRead { links: self, inode }
+    }
+}
+
+struct LinkRead<'a> {
+    links: &'a InFlightLinks,
+    inode: (u64, u64),
+}
+
+impl Drop for LinkRead<'_> {
+    fn drop(&mut self) {
+        self.links
+            .reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.inode);
+        self.links.finished.notify_all();
+    }
 }
 
 enum CacheLook {
@@ -53,8 +85,9 @@ impl SourceScan {
             key_caches: ctx.key_caches.files.clone(),
             naming_key: ctx.naming_key.clone(),
             packing: ctx.packing.clone(),
+            stop: ctx.stop.clone(),
             _lock: ctx.lock.clone(),
-            link_locks: std::array::from_fn(|_| Mutex::new(())),
+            linked_reads: InFlightLinks::default(),
         }
     }
 
@@ -167,15 +200,12 @@ impl SourceScan {
         let (CacheLook::Link(listed), Some(cache)) = (look, &self.cache) else {
             return self.read_opened(path, directory, packing);
         };
-        let slot = usize::try_from(listed.signature.ino % LINK_LOCKS as u64)?;
         let _link = self
-            .link_locks
-            .get(slot)
-            .context("Invalid hard link lock")?
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+            .linked_reads
+            .begin((listed.signature.dev, listed.signature.ino));
         let clock = SystemTime::now();
         if let Ok(observed) = observe_at(&path, directory)
+            && observed.signature.dev == listed.signature.dev
             && observed.signature.ino == listed.signature.ino
             && !self.is_key_cache(&observed)
             && !observed.is_racy(clock)
@@ -220,7 +250,7 @@ impl SourceScan {
         let (hash, size, manifest) = if let Some(packing) = packing {
             #[cfg(test)]
             packing.opened(&path)?;
-            match packing.chunk_opened(&file)? {
+            match packing.chunk_opened(&file, &self.stop)? {
                 Ok((hash, manifest)) => (hash, manifest.size(), Some(manifest)),
                 Err(err) => return Ok(ReadFile::Unread(err)),
             }
@@ -274,5 +304,30 @@ fn observe_at(path: &Path, directory: &OwnedFd) -> io::Result<Observed> {
         Ok(Observed::of_stat(&stat))
     } else {
         Err(io::Error::other("not a regular file any more"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn a_link_read_leaves_other_inodes_free() -> Result<()> {
+        let links = InFlightLinks::default();
+        thread::scope(|scope| {
+            let first = links.begin((1, 1));
+            let (done, received) = mpsc::channel();
+            let links = &links;
+            scope.spawn(move || {
+                let _same_number = links.begin((2, 1));
+                let _same_previous_slot = links.begin((1, 65));
+                done.send(())
+            });
+            let completed = received.recv_timeout(Duration::from_secs(5));
+            drop(first);
+            completed.context("Unrelated inodes waited for an active read")
+        })?;
+        Ok(())
     }
 }

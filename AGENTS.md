@@ -112,11 +112,14 @@ scan looks at it, opens it and checks it from there (`source::SourceScan`,
 `observe_other_at`), never through its path again; a configured file is
 read from its directory opened one name at a time without a link
 (`walk::open_plainly`). The scan cuts, hashes and seals the bytes from one read
-and records their manifest, including for a torn file. Backfill may reopen a
-file the scan did not read, without following links, and checks the resulting
-whole-content id against the scan. A file takes a worker's
-place before its task is spawned, so what waits to be scanned, and the
-directories it holds open, stay as few as the workers. Each version records its mount points (`MountPoints`: the
+and records their manifest, including for a torn file. Manifests commit
+during the scan, before the version. A manifest can be on record without
+any version that references it, and the next read of that content finds it
+`AlreadyOnRecord`. Backfill may reopen a file the scan did not read, without
+following links, and checks the resulting whole-content id against the scan.
+A file takes a worker's place before its task is spawned, so what waits to be
+scanned, and the directories it holds open, stay as few as the workers. Each
+version records its mount points (`MountPoints`: the
 root of a mount where the system tells, a directory on another device than
 its parent where it does not, with the device and file number of the root;
 and the mount point each source and configured file is on, `volume_of`).

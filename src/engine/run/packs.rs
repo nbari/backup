@@ -3,7 +3,7 @@
 use super::{
     Carried, ContentId, Failures, HashMap, NamingKey, PathBuf, PreparedTargets, Publisher,
     Recorder, Result, RunProgress, Scanned, ScannedEntry, ScannedFile, Special, SqliteCatalog,
-    Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, acquire_worker_id,
+    Stop, Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, acquire_worker_id,
     active_target_ids, escaped_path, fail, log_skipped_entry, new_worker_pool, note_incomplete,
     settle,
 };
@@ -26,7 +26,11 @@ use std::{
     collections::HashSet,
     ops::Range,
     path::Path,
-    sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 use tokio::{runtime::Handle, sync::oneshot};
@@ -254,7 +258,7 @@ impl PackRun {
         let workers = super::scan_worker_count()
             .min(SEAL_WORKERS)
             .min(files.len());
-        let writers = self.start_writers(workers, false)?;
+        let writers = self.start_writers(workers, None)?;
         let mut tasks = Tasks::new();
         let result = async {
             let mut skipped = Vec::new();
@@ -706,7 +710,8 @@ impl PackRun {
         sender: &mpsc::Sender<SealJob>,
         skipped_log: &Path,
     ) -> Result<Vec<PathBuf>> {
-        if self.backfill(plan.recorded).await?.is_empty() {
+        let lacking = self.backfill(plan.recorded).await?;
+        if lacking.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -717,6 +722,15 @@ impl PackRun {
             .context("Missing scanned paths")?;
         // A read at the recorded cuts already offered every needed chunk.
         if paths.iter().any(|scanned| scanned.sealed) {
+            let reason = format!(
+                "missing chunks of {} after scanning and backfill",
+                plan.hash
+            );
+            for id in lacking {
+                if let Some(index) = self.targets.iter().position(|target| target.id == id) {
+                    note_incomplete(&self.failures, index, &reason);
+                }
+            }
             return Ok(skipped);
         }
         for file in paths {
@@ -770,6 +784,7 @@ impl ScanPacking {
     pub(super) fn chunk_opened(
         &self,
         file: &std::fs::File,
+        stop: &AtomicBool,
     ) -> Result<std::io::Result<(ContentId, Manifest)>> {
         let mut worker = self.pool.checkout().context("No pack worker available")?;
         let needed = |hash| {
@@ -779,7 +794,10 @@ impl ScanPacking {
             }
             self.run.need_encoding(hash, true, &self.handle)
         };
-        let chunked = self.run.sealing.chunk_opened(file, needed, &mut worker)?;
+        let chunked = self
+            .run
+            .sealing
+            .chunk_opened(file, needed, &mut worker, stop)?;
         worker.check_in();
         Ok(chunked)
     }
@@ -840,11 +858,11 @@ impl PackWriters {
 }
 
 impl PackRun {
-    pub(super) fn start_scan(self: &Arc<Self>) -> Result<PackWriters> {
-        self.start_writers(super::scan_worker_count().min(SEAL_WORKERS), true)
+    pub(super) fn start_scan(self: &Arc<Self>, stop: &Stop) -> Result<PackWriters> {
+        self.start_writers(super::scan_worker_count().min(SEAL_WORKERS), Some(stop))
     }
 
-    fn start_writers(self: &Arc<Self>, workers: usize, scanning: bool) -> Result<PackWriters> {
+    fn start_writers(self: &Arc<Self>, workers: usize, stop: Option<&Stop>) -> Result<PackWriters> {
         let (pool, receiver) = PackPool::new(
             self.sealing.scratch.clone(),
             self.sealing.public_key,
@@ -854,16 +872,24 @@ impl PackRun {
         #[cfg(test)]
         let pool = {
             let mut pool = pool;
-            if scanning {
+            if stop.is_some() {
                 Arc::get_mut(&mut pool)
                     .context("Pack pool already in use")?
                     .test_queue_full = self.hooks.queue_full.clone();
             }
             pool
         };
-        let _ = scanning;
         let sealers = SealThreads::start(workers)?;
-        let writer = tokio::spawn(self.clone().drain_scan_or_store(receiver, scanning));
+        let (run, stop) = (self.clone(), stop.cloned());
+        let writer = tokio::spawn(async move {
+            let result = run.drain_scan_or_store(receiver, stop.is_some()).await;
+            if result.is_err()
+                && let Some(stop) = stop
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+            result
+        });
         Ok(PackWriters {
             packing: ScanPacking {
                 run: self.clone(),

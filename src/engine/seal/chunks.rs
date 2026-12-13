@@ -16,6 +16,7 @@ use std::{
     io::{self, Read, Write},
     os::fd::AsFd,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroizing;
 
@@ -122,19 +123,21 @@ impl Sealing {
     }
 
     /// Cut the already-open file, hashing and sealing the same bytes that
-    /// go into its manifest. Source read failures leave no manifest.
+    /// go into its manifest. Source read failures and a stopped run leave
+    /// no manifest.
     pub(crate) fn chunk_opened(
         &self,
         mut file: impl io::Read,
         mut needed: impl FnMut(ChunkHash) -> Result<bool>,
         worker: &mut PackWorker,
+        stop: &AtomicBool,
     ) -> Result<io::Result<(ContentId, Manifest)>> {
         let mut spool = self.scratch.bounded_spool(MANIFEST_MEMORY);
         let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
         let mut buffer = Zeroizing::new(Vec::new());
         let mut cutter = FixedCutter::default();
         let mut size = 0_u64;
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             match cutter.next_chunk(&mut file, &mut buffer) {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -152,6 +155,12 @@ impl Sealing {
                 .checked_add(len)
                 .context("Source content is too large")?;
             worker.seal(hash, &buffer, &self.naming_key, &mut needed)?;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "The run stopped while reading the source",
+            )));
         }
         Ok(Ok((
             ContentId::from_bytes(*hasher.finalize().as_bytes()),

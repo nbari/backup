@@ -12,6 +12,32 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 const CHUNK_LEN: usize = 1 << 20;
 
+#[test]
+fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
+    let dir = TempRoot::new()?;
+    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let mut worker = pool.checkout().context("No pack worker available")?;
+    let mut file = io::Cursor::new(vec![7; 2 * CHUNK_LEN]);
+    let stop = AtomicBool::default();
+    let result = sealing.chunk_opened(
+        &mut file,
+        |_| {
+            stop.store(true, Ordering::Relaxed);
+            Ok(true)
+        },
+        &mut worker,
+        &stop,
+    )?;
+    assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::Interrupted));
+    assert_eq!(file.position(), CHUNK_LEN as u64);
+    worker.finish()?;
+    let pack = packs.try_recv()?;
+    assert_eq!(pack.proposal.entries.len(), 1);
+    pack.claims.release();
+    Ok(())
+}
+
 fn sealing(dir: &Path, key: &StaticSecret) -> Sealing {
     Sealing {
         public_key: PublicKey::from(key),
@@ -31,8 +57,12 @@ fn a_file_changed_during_resealing_supplies_only_matching_chunks() -> Result<()>
     let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let (_, manifest) =
-        sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(false), &mut worker)??;
+    let (_, manifest) = sealing.chunk_opened(
+        fs::File::open(&path)?,
+        |_| Ok(false),
+        &mut worker,
+        &AtomicBool::default(),
+    )??;
     catalog.record_content(&id, manifest.size(), manifest)?;
     let mut rewrite = Some(fs::OpenOptions::new().write(true).open(&path)?);
     let mut changed = Ok(());
@@ -75,8 +105,12 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let catalog = SqliteCatalog::initialize(&db_path)?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let (found, manifest) =
-        sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(true), &mut worker)??;
+    let (found, manifest) = sealing.chunk_opened(
+        fs::File::open(&path)?,
+        |_| Ok(true),
+        &mut worker,
+        &AtomicBool::default(),
+    )??;
     assert_eq!(found, id);
     let size = manifest.size();
     assert_eq!(size, bytes.len() as u64);
@@ -156,8 +190,12 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
     let (pool, _packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let (found, manifest) =
-        sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(false), &mut worker)??;
+    let (found, manifest) = sealing.chunk_opened(
+        fs::File::open(&path)?,
+        |_| Ok(false),
+        &mut worker,
+        &AtomicBool::default(),
+    )??;
     assert_eq!(found, id);
     assert!(manifest.rows.in_memory().is_none());
     assert_eq!(manifest.size(), bytes.len() as u64);
@@ -188,8 +226,12 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut worker = shared.checkout().context("No pack worker available")?;
             assert!(shared.checkout().is_none());
-            let (found, manifest) =
-                sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(true), &mut worker)??;
+            let (found, manifest) = sealing.chunk_opened(
+                fs::File::open(&path)?,
+                |_| Ok(true),
+                &mut worker,
+                &AtomicBool::default(),
+            )??;
             assert_eq!(found, id);
             assert_eq!(manifest.size(), 3);
             worker.check_in();
@@ -233,6 +275,7 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
                 Ok(false)
             },
             &mut worker,
+            &AtomicBool::default(),
         )??;
         assert_eq!(found, id);
         assert_eq!(manifest.size(), bytes.len() as u64);
@@ -280,8 +323,12 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     ] {
         fs::write(&path, bytes)?;
         let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
-        let (found, manifest) =
-            sealing.chunk_opened(fs::File::open(&path)?, |_| Ok(true), &mut worker)??;
+        let (found, manifest) = sealing.chunk_opened(
+            fs::File::open(&path)?,
+            |_| Ok(true),
+            &mut worker,
+            &AtomicBool::default(),
+        )??;
         assert_eq!(found, id);
         assert_eq!(
             catalog.record_content(&id, manifest.size(), manifest)?,

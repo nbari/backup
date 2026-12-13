@@ -47,12 +47,13 @@ async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
         &[1, 2],
         false,
     ));
-    let writers = run.start_scan()?;
+    let stop = Stop::default();
+    let writers = run.start_scan(&stop)?;
     writers
         .files()
         .read(move |packing| {
             let file = fs::File::open(source)?;
-            assert!(packing.chunk_opened(&file)?.is_ok());
+            assert!(packing.chunk_opened(&file, &stop)?.is_ok());
             Ok(())
         })
         .await?;

@@ -244,8 +244,10 @@ changed little publishes little (#46).
   `ino` and `dev` are unsigned 64-bit values stored bit-cast.
 - **Commit boundary** (review 160, High): the scan's observations are staged
   and written in the transaction that records the version (`record_scan`),
-  with the entries and contents they describe; a stopped run leaves no cache
-  row that points at content the version does not have. A manifest is checked
+  with the entries they describe. A stopped scan leaves no new version or
+  cache observations. Manifests commit during the scan, before the version.
+  A manifest can be on record without a version that references it. The next
+  read of that content finds it `AlreadyOnRecord`. A manifest is checked
   (row count against `Contents.chunks`, dense sequence numbers, offsets that
   sum to the size, the empty content) before it is recorded, so a malformed
   one never counts toward a holding.

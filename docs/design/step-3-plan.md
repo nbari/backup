@@ -331,3 +331,7 @@ while every user still runs the blob path, so `just test` stays green.
 11. Until commits 13 and 15, `copy_chunk` holds the chunk claim while it
     copies a whole pack under the writer lock. The writer waits for the copy,
     and builders can stall behind a full queue until it finishes.
+12. **Prune:** Manifests commit during the scan and may survive without a
+    version that references them. Reading the same content again finds it
+    `AlreadyOnRecord`. Prune collects these contents when no retained version
+    references them.

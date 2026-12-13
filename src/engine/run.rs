@@ -431,7 +431,7 @@ async fn scan_and_store(
     } = ctx;
     let ready = ready_targets(catalog, lock, publisher).await?;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
-    let writers = packs.start_scan()?;
+    let writers = packs.start_scan(stop)?;
     ctx.packing = Some(writers.files());
     let scanned = scan(ctx).await;
     writers.finish().await?;
