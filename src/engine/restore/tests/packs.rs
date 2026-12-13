@@ -612,8 +612,11 @@ async fn zero_chunks_restore_as_internal_and_trailing_holes() -> Result<()> {
     let report = fx.restore_all(&out).await?;
     assert!(report.is_complete(), "{report:?}");
 
-    // Some filesystems report only the implicit hole at EOF. Probe a file on
-    // the same filesystem to tell whether it reports real holes.
+    // Some filesystems report only the implicit hole at EOF, and some (APFS)
+    // report the holes of a file written this way differently. Write a probe
+    // on the same filesystem in the same pattern as the restore, sized first,
+    // data at 0 and after the first hole, and synced, and check the holes only
+    // where the probe shows them.
     let probe = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -621,7 +624,11 @@ async fn zero_chunks_restore_as_internal_and_trailing_holes() -> Result<()> {
         .open(fx.out("hole-probe"))?;
     probe.set_len(expected.len() as u64)?;
     probe.write_all_at(&a, 0)?;
-    let reports_holes = seek(&probe, SeekFrom::Hole(0)).is_ok_and(|offset| offset == BLOCK as u64);
+    probe.write_all_at(&b, (2 * BLOCK) as u64)?;
+    probe.sync_all()?;
+    let reports_holes = seek(&probe, SeekFrom::Hole(0)).is_ok_and(|offset| offset == BLOCK as u64)
+        && seek(&probe, SeekFrom::Hole((2 * BLOCK) as u64))
+            .is_ok_and(|offset| offset == (3 * BLOCK) as u64);
     for name in ["sparse", "twin"] {
         let path = fx.restored(&out, name);
         let file = File::open(&path)?;
