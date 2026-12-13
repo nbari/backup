@@ -1,6 +1,6 @@
 use super::super::packs::testing::{HOOKS, Hooks};
 use super::*;
-use crate::db::sqlite::{EncodingSource, Supply};
+use crate::db::sqlite::{EncodingSource, ManifestChunk, Supply};
 use crate::{
     engine::{
         create::{CreateBackupRequest, created},
@@ -88,6 +88,11 @@ impl PackBackup {
 
     async fn restored(&self, version: i64, path: &Path) -> Result<Vec<u8>> {
         let output = TempRoot::new()?;
+        self.restore_into(version, output.path()).await?;
+        Ok(fs::read(output.path().join(path.strip_prefix("/")?))?)
+    }
+
+    async fn restore_into(&self, version: i64, output: &Path) -> Result<()> {
         let selection =
             select(self.root.path(), "pack", None, Some(version))?.context("missing version")?;
         let phrase = Mnemonic::parse_in_normalized(Language::English, &self.phrase)?;
@@ -96,14 +101,14 @@ impl PackBackup {
             &phrase,
             &RestoreOptions {
                 temp_dir: None,
-                into: output.path().to_path_buf(),
+                into: output.to_path_buf(),
                 overwrite: false,
                 wider_modes: false,
             },
         )
         .await?;
         assert_eq!(report.restored, report.selected);
-        Ok(fs::read(output.path().join(path.strip_prefix("/")?))?)
+        Ok(())
     }
 
     fn catalog(&self) -> Result<SqliteCatalog> {
@@ -1978,6 +1983,203 @@ async fn scanning_a_reread_of_twelve_chunks_copies_the_pack_once() -> Result<()>
 }
 
 #[tokio::test]
+async fn run_keeps_its_lazy_pack_plan_in_the_selected_temporary_directory() -> Result<()> {
+    use crate::engine::scratch::{SCRATCH_PREFIX, existing_scratch};
+
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let bytes = b"backfill from the first destination";
+    let file = source.join("file");
+    fs::write(&file, bytes)?;
+    let temp = source.join("temporary");
+    fs::create_dir(&temp)?;
+    let stale = temp.join(format!("{SCRATCH_PREFIX}stale"));
+    fs::create_dir(&stale)?;
+    fs::write(stale.join("leftover"), b"leave it")?;
+    let bare = temp.join(SCRATCH_PREFIX);
+    fs::write(&bare, b"scan this")?;
+
+    for backfill in [false, true] {
+        if backfill {
+            backup.add_destination()?;
+        }
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(temp.clone());
+        let seen = Arc::new(AtomicBool::new(false));
+        let hook = Hooks {
+            before_write: Some(Arc::new({
+                let (temp, stale, seen) = (temp.clone(), stale.clone(), seen.clone());
+                move |_, _| {
+                    let live = existing_scratch(&temp, |_| {})
+                        .into_iter()
+                        .find(|path| *path != stale);
+                    assert_eq!(live.is_some(), backfill);
+                    if let Some(live) = live {
+                        assert!(live.join("packs.sqlite").is_file());
+                    }
+                    seen.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+            })),
+            ..Hooks::default()
+        };
+        let result = HOOKS.scope(hook, run(request)).await?;
+        assert!(seen.load(Ordering::Relaxed));
+        assert!(
+            result
+                .scratch_warnings
+                .iter()
+                .any(|warning| warning.contains(&escaped_path(&stale)))
+        );
+        assert_eq!(result.scanned_files, 2);
+        assert_eq!(
+            existing_scratch(&temp, |_| {}).as_slice(),
+            std::slice::from_ref(&stale)
+        );
+        assert_eq!(fs::read(stale.join("leftover"))?, b"leave it");
+        assert_eq!(backup.restored(result.version, &bare).await?, b"scan this");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn backfill_plans_all_chunks_from_a_manifest_without_a_version() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let chunks: Vec<_> = (0..6).map(|byte| vec![byte; 1 << 20]).collect();
+    let original = seed_pack(&backup, &chunks).await?;
+    let bytes = chunks.concat();
+    let path = backup.source()?.join("interrupted");
+    fs::write(&path, &bytes)?;
+    let catalog = backup.catalog()?;
+    let manifest = chunks.iter().enumerate().map(|(seq, bytes)| {
+        Ok(ManifestChunk {
+            seq: seq as u64,
+            offset: (seq as u64) << 20,
+            hash: ChunkHash::of(bytes, &backup.naming),
+            size: bytes.len() as u64,
+        })
+    });
+    let hash = crate::utils::hash::blake3_keyed_bytes(&bytes, &backup.naming);
+    catalog.record_content(&hash, bytes.len() as u64, manifest)?;
+    assert_eq!(catalog.latest_version()?, None);
+
+    let target = backup.add_destination()?;
+    let result = backup.run().await?;
+    assert_eq!((result.read_files, result.stored_packs), (1, 1));
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 6);
+    let copies = LocalStore::new(namespace_dir(&target)?)
+        .list_packs()
+        .await?;
+    assert!(matches!(copies.as_slice(), [(hash, _)] if *hash == original));
+    set_destinations(backup.root.path(), "pack", &[&target])?;
+    assert_eq!(backup.restored(result.version, &path).await?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backfill_retries_the_intact_three_quarters_of_a_damaged_pack() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let chunks: Vec<_> = (0..4_u8).map(|i| vec![i; 32]).collect();
+    let holder = backup.destinations.first().context("missing holder")?;
+    let original = seed_pack(&backup, &chunks).await?;
+    let mut files = Vec::new();
+    for (i, bytes) in chunks.iter().take(3).enumerate() {
+        let path = backup.source()?.join(i.to_string());
+        fs::write(&path, bytes)?;
+        files.push(path);
+    }
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let first = backup.run().await?;
+    let target = backup.add_destination()?;
+    let pack = pack_path(holder, original)?;
+    let mut bytes = fs::read(&pack)?;
+    *bytes.last_mut().context("empty pack")? ^= 1;
+    fs::write(pack, bytes)?;
+
+    let result = run(backup.request(Some(remove_at_store_start(files.clone())))?).await?;
+    let [holder, backfilled] = result.destinations.as_slice() else {
+        anyhow::bail!("expected two destinations");
+    };
+    assert!(
+        matches!(&holder.outcome, DestinationOutcome::Failed(why) if why.contains("is damaged"))
+    );
+    assert!(backfilled.held && backfilled.sealed);
+    assert_eq!((result.read_files, result.stored_packs), (0, 1));
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 4);
+    assert_eq!(backup.catalog()?.losses()?, 0);
+    set_destinations(backup.root.path(), "pack", &[&target])?;
+    let output = TempRoot::new()?;
+    backup.restore_into(first.version, output.path()).await?;
+    for (path, bytes) in files.iter().zip(chunks) {
+        assert_eq!(
+            fs::read(output.path().join(path.strip_prefix("/")?))?,
+            bytes
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn whole_and_partial_targets_share_a_read() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let chunks: Vec<_> = (0..4_u8).map(|i| vec![i; 32]).collect();
+    let original = seed_pack(&backup, &chunks).await?;
+    for (i, bytes) in chunks.iter().enumerate() {
+        fs::write(backup.source()?.join(i.to_string()), bytes)?;
+    }
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    backup.run().await?;
+    let holder = backup.destinations.first().context("missing holder")?;
+    let whole = backup.root.path().join("whole");
+    let partial = backup.root.path().join("partial");
+    set_destinations(backup.root.path(), "pack", &[holder, &whole, &partial])?;
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .iter()
+        .find(|dest| dest.target == escaped_path(&partial))
+        .context("missing partial target")?
+        .id;
+    let original_map = catalog.pack_source(original)?;
+    let store = LocalStore::new(namespace_dir(&partial)?);
+    let scratch = Scratch::new(backup.root.path());
+    let BlobCopy::Blob(spool) =
+        read_pack(&backup.store(0)?, original, original_map.len, &scratch).await?
+    else {
+        anyhow::bail!("missing original pack");
+    };
+    let mut entries = catalog.pack_entries(original_map.id, dest, Supply::All)?;
+    entries.truncate(3);
+    let (spool, proposal) = repack::resalt(scratch, spool, entries).await?;
+    catalog.propose_repack(&proposal, dest)?;
+    let intent = catalog
+        .write_intents(&[dest])?
+        .pop()
+        .context("missing intent")?;
+    store_pack(&store, &spool).await?;
+    catalog.record_pack_copy(proposal.hash, dest, intent.attempt)?;
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        read_attempts: Some(reads.clone()),
+        ..Hooks::default()
+    };
+    let result = HOOKS.scope(hooks, backup.run()).await?;
+    assert_eq!((result.read_files, result.stored_packs), (0, 2));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(store.list_packs().await?.len(), 2);
+    let copied = LocalStore::new(namespace_dir(&whole)?).list_packs().await?;
+    assert!(matches!(copied.as_slice(), [(hash, _)] if *hash == original));
+    assert!(
+        result
+            .destinations
+            .iter()
+            .all(|dest| dest.held && dest.sealed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn partial_backfills_share_fetches_and_combine_encodings_from_many_packs() -> Result<()> {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let backup = PackBackup::new(1)?;
@@ -2012,6 +2214,19 @@ async fn partial_backfills_share_fetches_and_combine_encodings_from_many_packs()
         let pack = catalog.pack_source(*hash)?;
         assert_eq!(catalog.pack_entries(pack.id, 0, Supply::All)?.len(), 8);
     }
+    set_destinations(backup.root.path(), "pack", &[&first])?;
+    fs::remove_dir_all(holder)?;
+    fs::remove_dir_all(second)?;
+    let output = TempRoot::new()?;
+    backup.restore_into(result.version, output.path()).await?;
+    for byte in 0..8_u8 {
+        let path = backup.source()?.join(byte.to_string());
+        assert_eq!(
+            fs::read(output.path().join(path.strip_prefix("/")?))?,
+            [byte]
+        );
+    }
+
     let changed = backup.source()?.join("0");
     fs::write(&changed, b"changed")?;
     let latest = backup.run().await?;

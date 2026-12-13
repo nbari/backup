@@ -18,8 +18,6 @@ mod packs;
 mod plan;
 mod planned;
 
-pub(super) use planned::is_scratch_name;
-
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
     engine::view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
@@ -84,7 +82,7 @@ impl Selection {
         temp_dir: Option<&Path>,
         warn: impl FnMut(String),
     ) -> Vec<PathBuf> {
-        planned::existing_scratch(temp_dir.unwrap_or(&self.config_dir), warn)
+        crate::engine::scratch::existing_scratch(temp_dir.unwrap_or(&self.config_dir), warn)
     }
 
     /// For each configured destination, whether it holds the version in full.
@@ -412,7 +410,7 @@ pub async fn restore(
         return Ok(report);
     };
     let scratch = (!files.is_empty())
-        .then(|| planned::scratch(temp_dir))
+        .then(|| crate::engine::scratch::scratch(temp_dir))
         .transpose()?;
     let place = open_output(
         &Backup {
@@ -476,7 +474,10 @@ pub async fn restore(
 async fn restore_with_scratch(
     context: &Context<'_>,
     files: Vec<RestoreEntry>,
-    (mut directory, scratch): (planned::ScratchDirectory, crate::storage::spool::Scratch),
+    (mut directory, scratch): (
+        crate::engine::scratch::ScratchDirectory,
+        crate::storage::spool::Scratch,
+    ),
     report: &mut RestoreReport,
 ) -> Result<()> {
     let restored = planned::restore_files(context, files, &mut directory, &scratch, report).await;
@@ -484,7 +485,7 @@ async fn restore_with_scratch(
 }
 
 fn finish_scratch<T>(
-    directory: &planned::ScratchDirectory,
+    directory: &crate::engine::scratch::ScratchDirectory,
     restored: Result<T>,
     report: &mut RestoreReport,
 ) -> Result<T> {
@@ -1960,7 +1961,7 @@ mod tests {
     #[test]
     fn a_stray_scratch_file_is_kept_and_reported() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let (directory, _) = planned::scratch(base.path())?;
+        let (directory, _) = crate::engine::scratch::scratch(base.path())?;
         let notes = directory.path().join("notes");
         fs::write(&notes, b"keep these")?;
 
@@ -1973,7 +1974,7 @@ mod tests {
         };
         assert_eq!(reported, directory.path());
         assert!(
-            reason.contains("unexpected entry in restore scratch: notes"),
+            reason.contains("unexpected entry in scratch: notes"),
             "{reason}"
         );
         Ok(())
@@ -1982,7 +1983,7 @@ mod tests {
     #[test]
     fn renamed_scratch_and_its_replacement_are_kept_and_reported() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let (directory, _) = planned::scratch(base.path())?;
+        let (directory, _) = crate::engine::scratch::scratch(base.path())?;
         let path = directory.path().to_path_buf();
         let renamed = base.path().join("renamed");
         fs::write(path.join("plan.sqlite"), b"plan")?;
@@ -2092,7 +2093,7 @@ mod tests {
             return Err(anyhow!("expected a warning for the missing scratch base"));
         };
         assert!(
-            warning.contains("Cannot list existing restore scratch"),
+            warning.contains("Cannot list existing scratch"),
             "{warning}"
         );
         assert!(warning.contains(&escaped_path(&temp_dir)), "{warning}");
@@ -2113,7 +2114,7 @@ mod tests {
         assert!(!temp_dir.exists());
 
         fs::create_dir(&temp_dir)?;
-        let stale = temp_dir.join(".backup-restore-earlier");
+        let stale = temp_dir.join(".backup-scratch-earlier");
         fs::create_dir(&stale)?;
         fs::write(stale.join("plan.sqlite"), b"left behind")?;
         let selection =

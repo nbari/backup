@@ -5,8 +5,9 @@ use super::{
     log_skipped_entry, seal_job,
 };
 use crate::{
-    db::sqlite::{PackSource, RepairWork, SqliteCatalog, Supply},
+    db::sqlite::{PackSource, SqliteCatalog, Supply},
     engine::{
+        scratch::PackPlan,
         seal::{Sealing, chunks::Resealed},
         verify::Sample,
         write::Recorder,
@@ -43,6 +44,7 @@ pub(in crate::engine) async fn repair(
     recorder: &Recorder,
     sealing: Sealing,
     targets: Vec<RepairTarget>,
+    work: Arc<PackPlan>,
     skipped_log: &Path,
 ) -> Result<RepairPacks> {
     let admitted: Vec<_> = targets.iter().map(|target| target.id).collect();
@@ -73,7 +75,7 @@ pub(in crate::engine) async fn repair(
         Arc::default(),
         catalog.clone(),
         &admitted,
-        true,
+        Some(work),
     );
     run.blocked = blocked;
     run.writer.get_mut().unreadable_holders = unreadable_holders;
@@ -101,31 +103,29 @@ impl PackRun {
         result: &mut RepairPacks,
         skipped_log: &Path,
     ) -> Result<()> {
-        let mut work = self.recorder.call(SqliteCatalog::pack_repair_work).await?;
-        self.copy_counted(&mut work).await?;
+        self.copy_counted().await?;
         result.taken = self.check_orphans().await?;
         if result.taken != 0 && self.has_missing().await? {
             // A surviving orphan can supply chunks that had no readable
             // counted copy when repair first planned them.
-            self.copy_counted(&mut work).await?;
+            self.copy_counted().await?;
         }
         if self.has_missing().await? {
-            result.taken += self.copy_for_repair(&mut work, None, true).await?;
+            result.taken += self.copy_for_repair(None, true).await?;
         }
         result.copied = self.copied().await;
         if self.has_missing().await? {
             for latest in [true, false] {
-                work = self.collect_contents(work, latest).await?;
-                self.reseal_for_repair(&mut work, skipped_log, latest)
-                    .await?;
+                self.collect_contents(latest).await?;
+                self.reseal_for_repair(skipped_log, latest).await?;
                 if !self.has_missing().await? {
                     return Ok(());
                 }
             }
-            work = self.collect_contents(work, false).await?;
+            self.collect_contents(false).await?;
             let mut after = 0;
             loop {
-                let page = work.content_page(after)?;
+                let page = self.work.with(|work| work.content_page(after))?;
                 if page.is_empty() {
                     break;
                 }
@@ -138,21 +138,23 @@ impl PackRun {
         Ok(())
     }
 
-    async fn copy_counted(&self, work: &mut RepairWork) -> Result<()> {
-        self.copy_for_repair(work, None, false).await?;
-        while let Some(pack) = work.next_loss()? {
-            self.copy_for_repair(work, Some(pack), false).await?;
+    async fn copy_counted(&self) -> Result<()> {
+        self.copy_for_repair(None, false).await?;
+        while let Some(pack) = self
+            .work
+            .if_open(crate::db::sqlite::PackWork::next_loss)?
+            .flatten()
+        {
+            self.copy_for_repair(Some(pack), false).await?;
         }
         self.flush_backfills().await
     }
 
-    async fn collect_contents(&self, mut work: RepairWork, latest: bool) -> Result<RepairWork> {
+    async fn collect_contents(&self, latest: bool) -> Result<()> {
         let active = self.active();
+        let work = self.work.clone();
         self.recorder
-            .call(move |catalog| {
-                work.collect_contents(catalog, &active, latest)?;
-                Ok(work)
-            })
+            .call(move |catalog| work.with(|work| work.collect_contents(catalog, &active, latest)))
             .await
     }
 
@@ -184,7 +186,6 @@ impl PackRun {
 
     async fn copy_for_repair(
         &self,
-        work: &mut RepairWork,
         affected: Option<(i64, i64)>,
         unrecorded: bool,
     ) -> Result<usize> {
@@ -217,7 +218,7 @@ impl PackRun {
                     Box::pin(self.copy_pack(&mut batches, &pack, supply)).await?;
                     let mut writes = self.writer.lock().await;
                     for (lost, dest) in writes.late_losses.drain() {
-                        work.queue_loss(lost, dest)?;
+                        self.work.with(|work| work.queue_loss(lost, dest))?;
                     }
                 }
             }
@@ -307,6 +308,7 @@ impl PackRun {
             }
             match self.probe_pack(pack, target).await? {
                 BlobCopy::Blob(spool) => {
+                    self.note_checked(pack, target)?;
                     let orphan = reclaim_orphan.is_some();
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
@@ -318,11 +320,11 @@ impl PackRun {
                     checked.get_or_insert(spool);
                 }
                 BlobCopy::Damaged
-                    if reclaim_orphan.is_some() && self.active().contains(&target.id) =>
+                    if (owed || reclaim_orphan.is_some()) && self.active().contains(&target.id) =>
                 {
                     // A previous repair may have recorded the loss while this
                     // destination was unable to write the surviving extents.
-                    if let Err(err) = self.salvage_holder(pack, target).await {
+                    if let Some(err) = self.salvage_holder(pack, target).await? {
                         fail(
                             &self.failures,
                             index,
@@ -369,6 +371,12 @@ impl PackRun {
         Ok(())
     }
 
+    pub(super) fn note_checked(&self, pack: &PackSource, target: &Target) -> Result<()> {
+        self.work
+            .if_open(|work| work.checked(pack.hash, target.id))?;
+        Ok(())
+    }
+
     async fn supply_unrecorded(
         &self,
         batches: &mut Batches,
@@ -376,15 +384,11 @@ impl PackRun {
         pack: &PackSource,
         targets: Vec<i64>,
     ) -> Result<()> {
-        let (whole, partial) = self
+        for selection in self
             .selections(batches, pack, targets, Supply::Repair(None))
-            .await?;
-        self.write_backfill(&spool, whole).await?;
-        for selection in partial {
-            for dest in selection.targets {
-                self.batch_repack(batches, dest, spool.clone(), selection.entries.clone())
-                    .await?;
-            }
+            .await?
+        {
+            self.supply_selection(batches, &spool, selection).await?;
         }
         Ok(())
     }
@@ -407,12 +411,7 @@ impl PackRun {
         }
     }
 
-    async fn reseal_for_repair(
-        self: &Arc<Self>,
-        work: &mut RepairWork,
-        skipped_log: &Path,
-        latest: bool,
-    ) -> Result<()> {
+    async fn reseal_for_repair(self: &Arc<Self>, skipped_log: &Path, latest: bool) -> Result<()> {
         let (pool, receiver) = PackPool::new(
             self.sealing.scratch.clone(),
             self.sealing.public_key,
@@ -422,7 +421,7 @@ impl PackRun {
         let sealers = SealThreads::start(1)?;
         let writer = tokio::spawn(self.clone().drain(receiver));
         let result = self
-            .reseal_sources(&pool, &sealers, work, skipped_log, latest)
+            .reseal_sources(&pool, &sealers, skipped_log, latest)
             .await;
         let finishing = pool.clone();
         let finished = seal_job(&sealers.send, move || finish_workers(&finishing, 1)).await;
@@ -442,13 +441,12 @@ impl PackRun {
         self: &Arc<Self>,
         pool: &Arc<PackPool>,
         sealers: &SealThreads,
-        work: &mut RepairWork,
         skipped_log: &Path,
         latest: bool,
     ) -> Result<()> {
         let mut after = 0;
         loop {
-            let page = work.content_page(after)?;
+            let page = self.work.with(|work| work.content_page(after))?;
             if page.is_empty() {
                 return Ok(());
             }

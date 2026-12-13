@@ -358,7 +358,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         }
 
         if !globals.quiet {
-            for warning in &result.warnings {
+            for warning in result.scratch_warnings.iter().chain(&result.warnings) {
                 eprintln!("Warning: {warning}");
             }
             if result.warnings.more() != 0 {

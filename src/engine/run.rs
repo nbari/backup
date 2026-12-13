@@ -13,7 +13,7 @@ use crate::{
         destination,
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
-        reserved_work_name,
+        reserved_work_name, scratch as work_scratch,
         walk::{
             Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
             unmounted_above, unmounted_at, volume_gone, volume_of, walk,
@@ -140,6 +140,8 @@ pub struct RunBackupResult {
     /// added. Empty for a dry run.
     pub destinations: Vec<DestinationReport>,
     pub warnings: crate::engine::verify::Sample,
+    /// Scratch entries found in the temporary base and any trouble listing it.
+    pub scratch_warnings: Vec<String>,
 }
 
 /// What a run did at one destination.
@@ -356,7 +358,9 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     )?;
     // The key caches are left out of the sources. One that cannot be looked
     // at is told before anything is changed too.
-    let key_caches = KeyCaches::of(&request.config_dir).await?;
+    let mut key_caches = KeyCaches::of(&request.config_dir).await?;
+    key_caches.scratch_base = tokio::fs::canonicalize(scratch.directory()).await.ok();
+    let scratch_warnings = work_scratch::existing_warnings(scratch.directory());
 
     // Start a new log only once there is a backup to run: a run that is refused
     // keeps the log of the last one.
@@ -411,6 +415,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         destination_count: stored.destination_count,
         destinations: stored.destinations,
         warnings: stored.warnings,
+        scratch_warnings,
     })
 }
 
@@ -441,7 +446,7 @@ async fn scan_and_store(
     let scanned = scan(ctx).await;
     writers.finish().await?;
     let (mut scan, reported) = scanned?;
-    let stored = store_and_record(
+    let mut stored = store_and_record(
         UploadCtx {
             files: std::mem::take(&mut scan.files),
             others: std::mem::take(&mut scan.others),
@@ -459,6 +464,7 @@ async fn scan_and_store(
         lock,
     )
     .await?;
+    stored.warnings.extend(packs.work.finish());
     Ok((scan, reported, stored))
 }
 
@@ -1432,6 +1438,7 @@ struct KeyCaches {
     /// canonical path, so a file in it is a key cache by its name
     /// ([`wkey::is_key_cache_name`]).
     directory: PathBuf,
+    scratch_base: Option<PathBuf>,
     /// The device and file number of each key cache in it when the run
     /// started, to know one by another name: a hard link, or the directory
     /// reached another way (a bind mount). A cache made during the run is
@@ -1441,6 +1448,17 @@ struct KeyCaches {
     /// its number even when its name is removed, so no other file takes it,
     /// and a hard link to a cache that was replaced meanwhile is still known.
     _held: Vec<std::fs::File>,
+}
+
+fn name_below<'a>(path: &'a Path, directory: &Path) -> Option<&'a [u8]> {
+    Some(
+        path.strip_prefix(directory)
+            .ok()?
+            .components()
+            .next()?
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
 }
 
 impl KeyCaches {
@@ -1478,6 +1496,7 @@ impl KeyCaches {
         }
         Ok(Self {
             directory,
+            scratch_base: None,
             files,
             _held: held,
         })
@@ -1494,9 +1513,13 @@ impl KeyCaches {
     /// The reason to leave out a reserved name directly in the configuration
     /// directory, or anything below it.
     fn reserved(&self, path: &Path) -> Option<&'static str> {
-        let relative = path.strip_prefix(&self.directory).ok()?;
-        let name = relative.components().next()?.as_os_str().as_encoded_bytes();
-        reserved_work_name(name)
+        if let Some(name) = name_below(path, &self.directory)
+            && let Some(reason) = reserved_work_name(name)
+        {
+            return Some(reason);
+        }
+        let name = name_below(path, self.scratch_base.as_deref()?)?;
+        work_scratch::is_scratch_name(name).then_some("Scratch left out")
     }
 
     /// Check a configured file's parent by its canonical name too.
@@ -1620,6 +1643,7 @@ impl KeyCaches {
         let directory = PathBuf::from("/no/configuration/directory");
         Self {
             directory,
+            scratch_base: None,
             files: HashSet::new(),
             _held: Vec::new(),
         }
@@ -4622,13 +4646,13 @@ mod tests {
         let tmp = TempRoot::new()?;
         let src = std::fs::canonicalize(tmp.path())?.join("src");
         let cfg = src.join("cfg");
-        let name = ".backup-restore-matching";
+        let name = ".backup-scratch-matching";
         let scratch = cfg.join(name);
         let work = scratch.join("nested");
         let data = src.join(name);
         let same_named_file = src.join("files").join(name);
         let document = data.join("document");
-        let reserved_file = cfg.join(".backup-restore-file");
+        let reserved_file = cfg.join(".backup-scratch-file");
         fs::create_dir_all(&work)?;
         fs::write(&reserved_file, b"reserved by name")?;
         fs::write(work.join("plan.sqlite"), b"restore plan")?;
@@ -4704,10 +4728,7 @@ mod tests {
         let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
         for path in [scratch, work.join("plan.sqlite"), reserved_file] {
             assert!(
-                log.contains(&format!(
-                    "Restore scratch left out: {}",
-                    escaped_path(&path)
-                )),
+                log.contains(&format!("Scratch left out: {}", escaped_path(&path))),
                 "{log}"
             );
         }
@@ -4731,7 +4752,7 @@ mod tests {
         fs::write(publishing.join("4.catalog"), b"a sealed catalog")?;
         let short_publication = cfg.join(".publish");
         let empty_backup_name = cfg.join("..publish");
-        let bare_scratch_prefix = cfg.join(".backup-restore-");
+        let bare_scratch_prefix = cfg.join(".backup-scratch-");
         for path in [&short_publication, &empty_backup_name, &bare_scratch_prefix] {
             fs::write(path, b"before")?;
         }
@@ -4925,7 +4946,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_damaged_copy_is_not_backfilled() -> Result<()> {
+    async fn backfill_from_a_damaged_pack_requires_intact_encodings() -> Result<()> {
         for grown in [false, true] {
             let backup = FileBackup::new()?;
             fs::remove_file(&backup.configured_file)?;
@@ -4953,11 +4974,16 @@ mod tests {
             let result = backup.run().await?;
             assert_eq!(fs::read(&copy)?, good);
             assert_eq!(fs::read(&original)?, damaged);
-            let [_, recipient] = result.destinations.as_slice() else {
+            let [holder, recipient] = result.destinations.as_slice() else {
                 return Err(anyhow!("expected two destinations"));
             };
-            assert!(!recipient.held);
-            assert!(matches!(recipient.outcome, DestinationOutcome::Failed(_)));
+            assert!(
+                matches!(&holder.outcome, DestinationOutcome::Failed(why) if why.contains("is damaged"))
+            );
+            assert_eq!((recipient.held, recipient.sealed), (grown, grown));
+            if !grown {
+                assert!(matches!(recipient.outcome, DestinationOutcome::Failed(_)));
+            }
         }
         Ok(())
     }

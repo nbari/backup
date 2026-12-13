@@ -77,9 +77,12 @@ impl Scratch {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn pack_memory_left(&self) -> usize {
         self.pack_budget.available().load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
     }
 
     /// Objects are kept in files of `directory`, which is checked: a file
@@ -137,6 +140,7 @@ impl Scratch {
             let share = PackMemory {
                 budget: self.pack_budget.clone(),
                 len: max,
+                max: None,
             };
             // Reserve once so growing a pack never needs two allocations.
             // An address-space limit can prevent an allocation even with
@@ -147,6 +151,18 @@ impl Scratch {
             }
         }
         Ok(self.spool_into(Body::File(self.file()?)))
+    }
+
+    /// A pack that takes budget as it grows, spilling if a write cannot fit.
+    pub(crate) fn growing_pack_spool(&self, max: usize) -> Spool {
+        self.spool_into(Body::Memory(
+            Vec::new(),
+            Some(PackMemory {
+                budget: self.pack_budget.clone(),
+                len: 0,
+                max: Some(max),
+            }),
+        ))
     }
 
     fn spool_into(&self, body: Body) -> Spool {
@@ -236,9 +252,47 @@ impl PackBudget {
 struct PackMemory {
     budget: PackBudget,
     len: usize,
+    max: Option<usize>,
 }
 
 impl PackMemory {
+    fn grow(&mut self, bytes: &mut Vec<u8>, needed: usize) -> bool {
+        if needed <= self.len {
+            return true;
+        }
+        let Some(max) = self.max else {
+            return false;
+        };
+        if needed > max {
+            return false;
+        }
+        // Geometric growth avoids reallocating for each small encoding. If
+        // there is only room for the next write, reserve just that much.
+        for capacity in [needed.max(self.len.saturating_mul(2).min(max)), needed] {
+            if self
+                .budget
+                .available()
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(capacity)
+                })
+                .is_ok()
+            {
+                // A reallocation can hold both buffers until the copy finishes.
+                let reserved = bytes.try_reserve_exact(capacity - bytes.len()).is_ok();
+                self.budget.available().fetch_add(
+                    if reserved { self.len } else { capacity },
+                    Ordering::Relaxed,
+                );
+                if reserved {
+                    self.len = capacity;
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+
     fn shrink_to(&mut self, len: usize) {
         self.budget
             .available()
@@ -270,6 +324,19 @@ pub struct Spool {
 }
 
 impl Spool {
+    pub(crate) fn holds_pack_memory(&self) -> bool {
+        matches!(&self.body, Body::Memory(_, Some(share)) if share.len > 0)
+    }
+
+    /// Reserve the next write so a caller can finish a batch before it spills.
+    pub(crate) fn reserve_pack_append(&mut self, len: usize) -> bool {
+        if let Body::Memory(bytes, Some(share)) = &mut self.body {
+            let needed = bytes.len().saturating_add(len);
+            return share.grow(bytes, needed);
+        }
+        true
+    }
+
     /// Append one complete encoding at the committed end of a pack. On
     /// failure the digest and logical length still describe its valid prefix.
     /// Pack encodings always use positional writes, so a partial write can
@@ -373,6 +440,7 @@ impl PartDigester {
 /// could not go to a file is as it was before.
 impl Write for Spool {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _ = self.reserve_pack_append(bytes.len());
         let taken = match &mut self.body {
             Body::Memory(held, memory)
                 if held.len().saturating_add(bytes.len())

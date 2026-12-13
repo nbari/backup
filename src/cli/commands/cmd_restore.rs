@@ -53,7 +53,7 @@ pub fn command() -> Command {
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")
-                .help("Where the private .backup-restore-* directory holds the plan and pack reads over 4 MiB. A killed restore leaves this directory behind. Choose a directory outside the backup sources [default: the configuration directory]")
+                .help("Where the private .backup-scratch-* directory holds the plan and pack reads over 4 MiB. A killed restore leaves this directory behind. Choose a directory outside the backup sources [default: the configuration directory]")
                 .value_parser(value_parser!(PathBuf)),
         )
         .arg(

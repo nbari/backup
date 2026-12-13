@@ -71,10 +71,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     for path in selection.existing_scratch(options.temp_dir.as_deref(), |warning| {
         eprintln!("{warning}");
     }) {
-        eprintln!(
-            "Existing restore scratch left in place: {}",
-            escaped_path(&path)
-        );
+        eprintln!("Existing scratch left in place: {}", escaped_path(&path));
     }
     let report = restore(selection, &mnemonic, &options).await?;
     drop(mnemonic);

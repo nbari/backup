@@ -665,7 +665,7 @@ mod tests {
     use crate::{
         engine::{
             restore::{
-                RestoreReport, finish_scratch, planned,
+                RestoreReport, finish_scratch,
                 tests::{Fixture, backed_up, packs::read_context},
             },
             testing::namespace_dir,
@@ -700,7 +700,7 @@ mod tests {
         let sources @ [_, alternate] = &two_sources(&fx)?;
         let out = fx.out("out");
         let context = read_context(&fx, &out, sources)?;
-        let (directory, scratch) = planned::scratch(&fx.out("cfg"))?;
+        let (directory, scratch) = crate::engine::scratch::scratch(&fx.out("cfg"))?;
         let (plan, pack) = one_pack(&context, directory.path())?;
         let mut reads = Reads::new(&context, &plan, &scratch);
         let request = reads
@@ -746,7 +746,7 @@ mod tests {
         let sources @ [_, alternate] = &two_sources(&fx)?;
         let out = fx.out("out");
         let context = read_context(&fx, &out, sources)?;
-        let (directory, scratch) = planned::scratch(&fx.out("cfg"))?;
+        let (directory, scratch) = crate::engine::scratch::scratch(&fx.out("cfg"))?;
         let (plan, pack) = one_pack(&context, directory.path())?;
         let mut reads = Reads::new(&context, &plan, &scratch);
         let request = reads
@@ -781,7 +781,7 @@ mod tests {
         let sources @ [primary, _] = &two_sources(&fx)?;
         let out = fx.out("out");
         let context = read_context(&fx, &out, sources)?;
-        let (mut directory, scratch) = planned::scratch(&fx.out("cfg"))?;
+        let (mut directory, scratch) = crate::engine::scratch::scratch(&fx.out("cfg"))?;
         let (plan, pack) = one_pack(&context, directory.path())?;
         let mut reads = Reads::new(&context, &plan, &scratch);
         let mut request = reads

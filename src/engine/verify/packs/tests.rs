@@ -205,7 +205,7 @@ async fn a_named_read_checks_a_pack_when_head_gives_another_size() -> Result<()>
     };
     assert!(matches!(
         look(&store, &pack, Depth::Size).await?,
-        BlobCopy::Blob(())
+        BlobCopy::Blob(true)
     ));
     Ok(())
 }

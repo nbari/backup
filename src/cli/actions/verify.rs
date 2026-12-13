@@ -51,6 +51,9 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             verify_to(&globals.home, &name, lock, keys, depth, temp_dir.as_deref()).await?;
 
         if !globals.quiet {
+            for warning in &report.scratch_warnings {
+                eprintln!("Warning: {warning}");
+            }
             print_report(&name, repair, deep, &report);
         }
         // What could not be checked or repaired makes the command fail, after
@@ -337,6 +340,7 @@ mod tests {
             lost_catalogs: Vec::new(),
             republished: Vec::new(),
             troubles: Sample::default(),
+            scratch_warnings: Vec::new(),
         }
     }
 

@@ -4,10 +4,9 @@ use super::{
     CHECK_BUFFER, PACK_MAX, PACK_MAX_ENCODINGS, PACK_TARGET, SALT_LEN, merge_range, start_pack,
 };
 use crate::{
-    db::sqlite::{PackEntry, PackProposal, Supply},
-    engine::write::Recorder,
+    db::sqlite::{PackEntry, PackProposal},
     storage::{
-        BlobCopy, BlobStore, ObjectKey, OtherLength, PackHash, SinkFailed, check_pack,
+        BlobCopy, BlobStore, ObjectKey, OtherLength, PackHash, SinkFailed, read_pack,
         s3::error::{Kind, S3Error},
         spool::{Scratch, Spool, Spooled},
     },
@@ -24,6 +23,11 @@ pub(crate) fn needs_most(entries: &[PackEntry], len: u64) -> bool {
     entries.iter().map(|entry| entry.digest.len).sum::<u64>() > len / WHOLE_PACK_DIVISOR
 }
 
+/// Leave room for a fresh scan pack when repack builders are holding budget.
+pub(crate) fn budget_short(scratch: &Scratch) -> bool {
+    scratch.pack_memory_left() < PACK_MAX
+}
+
 pub(crate) struct Repack {
     spool: Spool,
     entries: Vec<PackEntry>,
@@ -35,7 +39,7 @@ pub(crate) struct Repack {
 impl Repack {
     fn new(scratch: &Scratch) -> Result<Self> {
         Ok(Self {
-            spool: start_pack(scratch.pack_spool(PACK_MAX)?)?,
+            spool: start_pack(scratch.growing_pack_spool(PACK_MAX))?,
             entries: Vec::new(),
             chunks: HashSet::new(),
             len: SALT_LEN as u64,
@@ -47,8 +51,16 @@ impl Repack {
         self.chunks.contains(&hash)
     }
 
+    pub(crate) fn holds_pack_memory(&self) -> bool {
+        self.spool.holds_pack_memory()
+    }
+
     fn would_exceed(&self, entry: PackEntry) -> bool {
         self.entries.len() >= PACK_MAX_ENCODINGS || self.len + entry.digest.len > PACK_TARGET as u64
+    }
+
+    fn full(&self) -> bool {
+        self.entries.len() == PACK_MAX_ENCODINGS || self.len >= PACK_TARGET as u64
     }
 
     fn append(&mut self, entry: PackEntry, bytes: &Spooled, base: u64) -> Result<bool> {
@@ -163,9 +175,11 @@ pub(crate) async fn batch(
             {
                 continue;
             }
-            if builder
-                .as_ref()
-                .is_some_and(|pack| pack.would_exceed(entry))
+            if let Some(pack) = &mut builder
+                && (pack.would_exceed(entry)
+                    || !pack
+                        .spool
+                        .reserve_pack_append(usize::try_from(entry.digest.len)?))
             {
                 ready.extend(builder.take().and_then(Repack::finish));
             }
@@ -177,6 +191,9 @@ pub(crate) async fn batch(
                 pack.append(entry, &spool, 0)?,
                 "Invalid encoding in a checked pack"
             );
+            if pack.full() {
+                ready.extend(builder.take().and_then(Repack::finish));
+            }
         }
         Ok((builder, ready))
     })
@@ -202,41 +219,79 @@ pub(crate) async fn resalt(
     .await?
 }
 
-pub(crate) async fn salvage(
-    recorder: &Recorder,
-    scratch: &Scratch,
-    store: &impl BlobStore,
-    pack: i64,
-    dest: i64,
-    key: &ObjectKey,
-) -> Result<BlobCopy<Option<Repacked>>> {
-    let entries = recorder
-        .call(move |catalog| catalog.pack_entries(pack, dest, Supply::Salvage))
-        .await?;
-    fetch(store, key, &entries, scratch, true).await
+pub(crate) struct Salvaged {
+    pub(crate) pack: Option<Repacked>,
+    pub(crate) trouble: Option<anyhow::Error>,
 }
 
-/// Fetch only the selected ranges. When salvaging confirmed damage, read
-/// each surviving extent separately so a bad neighbor cannot hide it.
+/// Read each extent on its own so damage or a read error in one cannot
+/// hide the checked bytes of another.
+pub(crate) async fn salvage(
+    scratch: &Scratch,
+    store: &impl BlobStore,
+    key: &ObjectKey,
+    entries: &[PackEntry],
+) -> Result<Salvaged> {
+    let mut pack = None;
+    let mut trouble = None;
+    for &entry in entries {
+        let range = extent(entry);
+        let read = store
+            .get_range_into(key, range.clone(), scratch.spool())
+            .await;
+        let spool = match read {
+            Ok(spool) => spool.finish(),
+            Err(err) if err.is::<SinkFailed>() => return Err(err),
+            Err(err) => {
+                match salvage_range_error(store, key, range.end, err).await {
+                    ShortRead::Outside => {}
+                    ShortRead::Gone => break,
+                    ShortRead::Unread(err) => {
+                        trouble.get_or_insert(err);
+                    }
+                }
+                continue;
+            }
+        };
+        if spool.digest().len != entry.digest.len {
+            trouble.get_or_insert_with(|| anyhow::anyhow!("Incomplete encoding range"));
+            continue;
+        }
+        let scratch = scratch.clone();
+        let (next, _) = tokio::task::spawn_blocking(move || {
+            append_range(pack, &scratch, &spool, range, [entry], true)
+        })
+        .await??;
+        pack = Some(next);
+    }
+    Ok(Salvaged {
+        pack: pack.and_then(Repack::finish),
+        trouble,
+    })
+}
+
+pub(crate) enum Fetched {
+    Ranges(Repacked),
+    Whole(Spooled, anyhow::Error),
+}
+
+/// Fetch the selected ranges, keeping the verified whole read if a range fails.
 pub(crate) async fn fetch(
     store: &impl BlobStore,
     key: &ObjectKey,
     entries: &[PackEntry],
     scratch: &Scratch,
-    salvage: bool,
-) -> Result<BlobCopy<Option<Repacked>>> {
+) -> Result<BlobCopy<Fetched>> {
     let mut entries = entries.iter().copied().peekable();
     let mut pack = None;
     while let Some(first) = entries.next() {
         let mut range = extent(first);
         let mut group = vec![first];
-        if !salvage {
-            while entries
-                .peek()
-                .is_some_and(|next| merge_range(&mut range, &extent(*next)))
-            {
-                group.extend(entries.next());
-            }
+        while entries
+            .peek()
+            .is_some_and(|next| merge_range(&mut range, &extent(*next)))
+        {
+            group.extend(entries.next());
         }
         let read = store
             .get_range_into(key, range.clone(), scratch.spool())
@@ -244,30 +299,37 @@ pub(crate) async fn fetch(
         let spool = match read {
             Ok(spool) => spool.finish(),
             Err(err) if err.is::<SinkFailed>() => return Err(err),
-            Err(err) if salvage => match salvage_range_error(store, key, range.end, err).await {
-                ShortRead::Outside => continue,
-                ShortRead::Gone => break,
-                ShortRead::Unread(err) => return Ok(BlobCopy::Unread(err)),
-            },
-            Err(err) => return classify(store, key, err).await,
+            Err(err) => return classify(store, key, scratch, err).await,
         };
         if spool.digest().len != range.end - range.start {
-            if salvage {
-                continue;
-            }
-            return classify(store, key, anyhow::anyhow!("Incomplete encoding range")).await;
+            return classify(
+                store,
+                key,
+                scratch,
+                anyhow::anyhow!("Incomplete encoding range"),
+            )
+            .await;
         }
-        let scratch = scratch.clone();
+        let builder_scratch = scratch.clone();
         let (next, valid) = tokio::task::spawn_blocking(move || {
-            append_range(pack, &scratch, &spool, range, group, salvage)
+            append_range(pack, &builder_scratch, &spool, range, group, false)
         })
         .await??;
         if !valid {
-            return classify(store, key, anyhow::anyhow!("Encoding digest differs")).await;
+            return classify(
+                store,
+                key,
+                scratch,
+                anyhow::anyhow!("Encoding digest differs"),
+            )
+            .await;
         }
         pack = Some(next);
     }
-    Ok(BlobCopy::Blob(pack.and_then(Repack::finish)))
+    let repacked = pack
+        .and_then(Repack::finish)
+        .context("Missing repack map")?;
+    Ok(BlobCopy::Blob(Fetched::Ranges(repacked)))
 }
 
 fn extent(entry: PackEntry) -> Range<u64> {
@@ -279,7 +341,7 @@ fn append_range(
     scratch: &Scratch,
     spool: &Spooled,
     range: Range<u64>,
-    group: Vec<PackEntry>,
+    group: impl IntoIterator<Item = PackEntry>,
     salvage: bool,
 ) -> Result<(Repack, bool)> {
     let mut pack = match pack {
@@ -287,9 +349,6 @@ fn append_range(
         None => Repack::new(scratch)?,
     };
     for entry in group {
-        if salvage && pack.contains(entry.chunk) {
-            continue;
-        }
         if !pack.append(entry, spool, range.start)? && !salvage {
             return Ok((pack, false));
         }
@@ -324,30 +383,19 @@ async fn salvage_range_error(
     }
 }
 
-/// The whole object matched after a failed range read.
-#[derive(Debug)]
-pub(crate) struct BadRange(anyhow::Error);
-
-impl std::fmt::Display for BadRange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for BadRange {}
-
 async fn classify(
     store: &impl BlobStore,
     key: &ObjectKey,
+    scratch: &Scratch,
     err: anyhow::Error,
-) -> Result<BlobCopy<Option<Repacked>>> {
+) -> Result<BlobCopy<Fetched>> {
     let ObjectKey::Pack(hash, len) = *key else {
         return Ok(BlobCopy::Unread(err));
     };
-    Ok(match check_pack(store, hash, len).await? {
+    Ok(match read_pack(store, hash, len, scratch).await? {
         BlobCopy::Gone => BlobCopy::Gone,
         BlobCopy::Damaged => BlobCopy::Damaged,
-        BlobCopy::Blob(()) => BlobCopy::Unread(BadRange(err).into()),
+        BlobCopy::Blob(spool) => BlobCopy::Blob(Fetched::Whole(spool, err)),
         BlobCopy::Unread(_) => BlobCopy::Unread(err),
     })
 }
@@ -434,6 +482,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_reserves_as_it_grows_and_finishes_under_pressure() -> Result<()> {
+        let root = TempRoot::new()?;
+        let scratch = Scratch::with_pack_budget(root.path(), 64);
+        let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
+        let mut template = PackBuilder::new(&scratch)?;
+        template.push(b"template", &[13; 32])?;
+        let (_, proposal) = template.finish(&recipient)?;
+        let template = *proposal.entries.first().context("missing encoding")?;
+        let spool = Spooled::of(vec![3; 32]);
+        let first = PackEntry {
+            digest: spool.digest(),
+            offset: 0,
+            ..template
+        };
+        let (builder, ready) = batch(scratch.clone(), None, spool.clone(), vec![first]).await?;
+        assert!(ready.is_empty());
+        assert!(builder.as_ref().is_some_and(Repack::holds_pack_memory));
+        assert_eq!(scratch.pack_memory_left(), 16);
+
+        let second = PackEntry {
+            chunk: ChunkHash::of(b"second", &[13; 32]),
+            ..first
+        };
+        let (builder, ready) = batch(scratch.clone(), builder, spool, vec![second]).await?;
+        assert!(matches!(ready.as_slice(), [(_, old)] if old.entries.len() == 1));
+        assert!(builder.and_then(Repack::finish).is_some());
+        drop(ready);
+        assert_eq!(scratch.pack_memory_left(), 64);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn s3_backfill_merges_only_nearby_requested_extents_and_spills() -> Result<()> {
         let root = TempRoot::new()?;
         let scratch = Scratch::with_pack_budget(root.path(), 0).keeping_in_memory(0);
@@ -474,8 +554,8 @@ mod tests {
             }
             None
         });
-        let BlobCopy::Blob(Some((spool, proposal))) =
-            fetch(&store, &key, &[*first, *third, *last], &scratch, false).await?
+        let BlobCopy::Blob(Fetched::Ranges((spool, proposal))) =
+            fetch(&store, &key, &[*first, *third, *last], &scratch).await?
         else {
             anyhow::bail!("expected a repack");
         };

@@ -921,7 +921,7 @@ async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -
             restore_with_scratch(
                 &context,
                 selection.files,
-                planned::scratch(&fx.cfg)?,
+                crate::engine::scratch::scratch(&fx.cfg)?,
                 &mut report,
             ),
         )

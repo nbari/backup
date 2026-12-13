@@ -12,6 +12,7 @@ pub mod restore;
 pub mod run;
 #[cfg(test)]
 mod s3_tests;
+mod scratch;
 pub(crate) mod seal;
 pub mod show;
 #[cfg(test)]
@@ -24,8 +25,8 @@ pub(crate) mod write;
 
 /// Why an entry directly in the configuration directory is reserved.
 fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
-    if restore::is_scratch_name(name) {
-        Some("Restore scratch left out")
+    if scratch::is_scratch_name(name) {
+        Some("Scratch left out")
     } else if name
         .strip_prefix(b".")
         .and_then(|name| name.strip_suffix(b".publish"))

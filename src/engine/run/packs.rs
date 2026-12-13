@@ -11,6 +11,7 @@ use crate::{
     db::sqlite::Recorded,
     engine::{
         pack::pool::{FinishedPack, PackPool, PackReceiver},
+        scratch::PackPlan,
         seal::{
             Sealing,
             chunks::{Manifest, Resealed},
@@ -56,6 +57,7 @@ pub(super) struct PackRun {
     sealing: Sealing,
     failures: Failures,
     repair: bool,
+    pub(super) work: Arc<PackPlan>,
     blocked: Vec<i64>,
     catalog: SqliteCatalog,
     admitted: Arc<[i64]>,
@@ -75,7 +77,6 @@ struct PackWrites {
     damaged_copies: usize,
     /// A run avoids retrying a confirmed bad copy. A repair removes its record.
     bad_copies: HashSet<(i64, i64)>,
-    bad_ranges: HashSet<(i64, i64)>,
     unreadable_holders: HashSet<i64>,
     late_losses: HashSet<(i64, i64)>,
     conflicts: crate::engine::verify::Sample,
@@ -98,7 +99,7 @@ pub(super) fn for_scan(
         ready.failures.clone(),
         catalog.clone(),
         &ready.admitted,
-        false,
+        None,
     ))
 }
 
@@ -203,8 +204,11 @@ impl PackRun {
         failures: Failures,
         catalog: SqliteCatalog,
         admitted: &[i64],
-        repair: bool,
+        repair_plan: Option<Arc<PackPlan>>,
     ) -> Self {
+        let repair = repair_plan.is_some();
+        let work =
+            repair_plan.unwrap_or_else(|| Arc::new(PackPlan::new(&sealing.scratch, &catalog)));
         Self {
             recorder,
             targets,
@@ -215,6 +219,7 @@ impl PackRun {
             writer: tokio::sync::Mutex::default(),
             backfills: tokio::sync::Mutex::default(),
             repair,
+            work,
             blocked: Vec::new(),
             #[cfg(test)]
             hooks: testing::HOOKS.try_with(Clone::clone).unwrap_or_default(),

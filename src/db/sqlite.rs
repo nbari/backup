@@ -31,7 +31,7 @@ mod holding;
 mod pack_supply;
 mod packs;
 pub use contents::{ManifestChunk, Recorded};
-pub(crate) use pack_supply::{PackSource, RepairWork, Supply};
+pub(crate) use pack_supply::{PackSource, PackWork, Supply};
 #[cfg(test)]
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
@@ -576,14 +576,21 @@ impl SqliteCatalog {
         })
     }
 
-    /// Attach the catalog read-only to the restore plan.
-    pub(crate) fn attach_for_restore(&self, conn: &Connection) -> Result<()> {
+    /// Open an existing scratch file as a work database and attach the catalog read-only.
+    pub(crate) fn open_work(&self, path: &Path) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA main.journal_mode = OFF; PRAGMA main.cache_size = -2048;")?;
         let uri = match how_to_read(&self.db_path)? {
             Reading::Shared => catalog_uri(&self.db_path, "?mode=ro"),
             Reading::Unchanging => unchanging(&self.db_path),
         };
         conn.execute("ATTACH DATABASE ?1 AS catalog", [uri])?;
-        Ok(())
+        Ok(conn)
     }
 
     #[must_use]
@@ -4029,6 +4036,49 @@ fn record_unread<'a>(
             root.reason
         ])?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_indexed_queries<'a>(
+    conn: &Connection,
+    queries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    let mut failures = Vec::new();
+    for (name, query) in queries {
+        let mut explained = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .with_context(|| format!("cannot explain {name}"))?;
+        let mut rows = explained.raw_query();
+        while let Some(row) = rows.next()? {
+            let detail: String = row.get(3)?;
+            if detail.contains("USE TEMP B-TREE") {
+                failures.push(format!("{name}: {detail}"));
+            }
+        }
+        // The bytecode also exposes temporary row lists for bulk writes.
+        let mut explained = conn.prepare(&format!("EXPLAIN {query}"))?;
+        let mut rows = explained.raw_query();
+        while let Some(row) = rows.next()? {
+            let op: String = row.get(1)?;
+            if matches!(
+                op.as_str(),
+                "OpenEphemeral" | "SorterOpen" | "OpenAutoindex"
+            ) {
+                failures.push(format!("{name}: {op}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.join(
+            "
+"
+        )
+    );
     Ok(())
 }
 

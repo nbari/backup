@@ -57,7 +57,7 @@ pub fn command() -> Command {
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")
-                .help("Where a pack that is too long for memory (over 4 MiB) is kept while it is stored [default: the configuration directory]")
+                .help("Where the pack plan and packs over 4 MiB are kept [default: the configuration directory]")
                 .value_parser(clap::value_parser!(std::path::PathBuf)),
         )
         .arg(

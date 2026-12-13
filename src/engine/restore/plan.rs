@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 #[cfg(test)]
 use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 use std::{
@@ -123,14 +123,7 @@ impl Plan {
     }
 
     pub(super) fn open(catalog: &SqliteCatalog, scratch: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(
-            scratch.canonicalize()?.join(PLAN_FILE),
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.execute_batch("PRAGMA main.journal_mode = OFF; PRAGMA main.cache_size = -2048;")?;
-        catalog.attach_for_restore(&conn)?;
+        let conn = catalog.open_work(&scratch.canonicalize()?.join(PLAN_FILE))?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch("BEGIN")?;
         Ok(Self {
@@ -545,36 +538,9 @@ mod tests {
     fn every_plan_query_uses_persistent_indexes_for_ordering_and_deduplication() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&directory.path().join("backup.db"))?;
-        let (scratch, _) = super::super::planned::scratch(directory.path())?;
+        let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
         let plan = Plan::new(&catalog, scratch.path())?;
-        let conn = plan.conn();
-        let mut failures = Vec::new();
-        for (name, query) in sql::ALL {
-            let mut explained = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
-                .with_context(|| format!("cannot explain {name}"))?;
-            let mut rows = explained.raw_query();
-            while let Some(row) = rows.next()? {
-                let detail: String = row.get(3)?;
-                if detail.contains("USE TEMP B-TREE") {
-                    failures.push(format!("{name}: {detail}"));
-                }
-            }
-            // The bytecode also exposes temporary row lists for bulk writes.
-            let mut explained = conn.prepare(&format!("EXPLAIN {query}"))?;
-            let mut rows = explained.raw_query();
-            while let Some(row) = rows.next()? {
-                let op: String = row.get(1)?;
-                if matches!(
-                    op.as_str(),
-                    "OpenEphemeral" | "SorterOpen" | "OpenAutoindex"
-                ) {
-                    failures.push(format!("{name}: {op}"));
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-        Ok(())
+        crate::db::sqlite::assert_indexed_queries(&plan.conn(), sql::ALL.iter().copied())
     }
 
     #[test]
@@ -583,7 +549,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&directory.path().join("backup.db"))?;
-        let (scratch, _) = super::super::planned::scratch(directory.path())?;
+        let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
         let plan = Plan::new(&catalog, scratch.path())?;
         plan.conn().execute_batch(
             "INSERT INTO RestoreChunks(chunk, hash, size) VALUES (1, zeroblob(32), 4096);
@@ -612,7 +578,7 @@ mod tests {
     fn range_cursor_excludes_an_overlapping_encoding_before_its_start() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&directory.path().join("backup.db"))?;
-        let (scratch, _) = super::super::planned::scratch(directory.path())?;
+        let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
         let plan = Plan::new(&catalog, scratch.path())?;
         plan.conn().execute_batch(
             "INSERT INTO RestoreChunks(chunk, hash, size) VALUES (1, zeroblob(32), 32);
@@ -637,11 +603,11 @@ mod tests {
         let hash = ContentId::named("empty test content");
         writer.record_content(&hash, 0, [])?;
         let catalog = SqliteCatalog::open_to_read(&catalog_path)?;
-        let (scratch, _) = super::super::planned::scratch(directory.path())?;
+        let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
         assert_eq!(scratch.path().parent(), Some(directory.path()));
         assert!(scratch.path().file_name().is_some_and(|name| {
             name.as_encoded_bytes()
-                .starts_with(super::super::planned::SCRATCH_PREFIX.as_bytes())
+                .starts_with(crate::engine::scratch::SCRATCH_PREFIX.as_bytes())
         }));
         assert_eq!(
             scratch.path().metadata()?.permissions().mode() & 0o777,

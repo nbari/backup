@@ -19,6 +19,7 @@ use crate::{
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
         run::{NamingKey, scan_worker_count},
+        scratch as work_scratch,
         wkey::Keys,
         write::{Place, Recorder, reconcile_writes},
     },
@@ -66,6 +67,8 @@ pub struct VerifyReport {
     /// The copies concerned are on record as they were; everything else was
     /// checked (and repaired) all the same. A command that has any has failed.
     pub troubles: Sample,
+    /// Scratch directories left in place and any trouble listing them.
+    pub scratch_warnings: Vec<String>,
 }
 
 /// Copy counts for a pack catalog.
@@ -182,6 +185,7 @@ impl VerifyReport {
             lost_catalogs: Vec::new(),
             republished: Vec::new(),
             troubles: Sample::default(),
+            scratch_warnings: Vec::new(),
         }
     }
 }
@@ -288,6 +292,9 @@ pub async fn verify_to(
             scratch: &scratch,
         });
     let mut report = VerifyReport::of(stores.len() + refused.len());
+    if repair {
+        report.scratch_warnings = work_scratch::existing_warnings(scratch.directory());
+    }
     let (reconciled, resumed) = match &publisher {
         Some(publisher) => ready_stores(publisher, &stores, &mut report.troubles).await?,
         None => (Vec::new(), Vec::new()),

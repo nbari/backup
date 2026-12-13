@@ -946,20 +946,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn destination_names_reserve_publications_and_restore_scratch_with_names() {
+    fn destination_names_reserve_publications_and_scratch_with_names() {
         let config = Path::new("/config");
         for name in [
             ".t.publish",
             ".T.PUBLISH",
-            ".backup-restore-job",
-            ".BACKUP-RESTORE-job",
+            ".backup-scratch-job",
+            ".BACKUP-SCRATCH-job",
         ] {
             assert!(is_kept_by_a_backup(
                 &config.join(name).join("child"),
                 config
             ));
         }
-        for name in [".publish", "..publish", ".backup-restore-", "t.publish"] {
+        for name in [".publish", "..publish", ".backup-scratch-", "t.publish"] {
             assert!(!is_kept_by_a_backup(
                 &config.join(name).join("child"),
                 config

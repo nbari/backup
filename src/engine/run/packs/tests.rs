@@ -45,7 +45,7 @@ async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
         Failures::default(),
         catalog,
         &[1, 2],
-        false,
+        None,
     ));
     let stop = Stop::default();
     let writers = run.start_scan(&stop)?;

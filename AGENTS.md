@@ -274,15 +274,15 @@ configuration directory by default).
 `Scratch::ready` checks the directory before work starts. The spool computes
 the stored-byte digest as it writes. Pack copies stream through the spool.
 Restore prefetches one pack or merged range while it decodes another. Each
-spool spills above 4 MiB. Each restore that needs a plan makes a private
-`.backup-restore-*` directory in `--temp-dir` or the configuration directory,
-and removes it before settling directory attributes. A killed restore leaves
-its directory behind. The next restore reports existing entries with that
-prefix in its temporary base and leaves them in place. A run skips entries
-with that prefix directly inside the configuration directory.
-Point `--temp-dir` outside the backup sources because a run scans restore
-scratch inside a source like any other data. The scratch is emptied through
-the descriptor held on it and only of the files the restore made, but SQLite
+spool spills above 4 MiB. Run, repair and restore make a private
+`.backup-scratch-*` directory in `--temp-dir` or the configuration directory
+when they first need a plan. They remove it when done. Restore removes it
+before settling directory attributes. A killed command can leave its
+directory behind. The next restore, run or repair reports existing entries
+with a nonempty suffix in its temporary base and leaves them in place. A run
+skips those entries directly inside the configuration directory or its
+selected temporary base. Scratch cleanup checks the files through the held
+directory descriptor and removes only the database it created, but SQLite
 opens the plan by path, as the catalog and the key cache are opened by path
 in the configuration directory: `--temp-dir`, the configuration directory
 and the directories above them must be writable only by the user (a sticky

@@ -9,8 +9,11 @@ use crate::{
     },
 };
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
-use std::{iter, path::PathBuf};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use std::{
+    iter,
+    path::{Path, PathBuf},
+};
 
 pub(crate) struct PackSource {
     pub id: i64,
@@ -27,7 +30,6 @@ pub(crate) struct CopyPlan {
 #[derive(Clone, Copy)]
 pub(crate) enum Supply {
     Live(Option<ChunkHash>),
-    Salvage,
     Repair(Option<i64>),
     All,
 }
@@ -50,9 +52,6 @@ fn destination_ids(at: &[i64]) -> String {
 // this predicate must be distinct from those in its callers.
 macro_rules! missing {
     ($chunk:literal, $dest:literal) => {
-        missing!($chunk, $dest, "")
-    };
-    ($chunk:literal, $dest:literal, $filter:literal) => {
         concat!(
             "NOT EXISTS (
                 SELECT 1 FROM Encodings AS covered_encoding
@@ -62,7 +61,6 @@ macro_rules! missing {
             $chunk,
             " AND covered_copy.dest_id = ",
             $dest,
-            $filter,
             "
                   AND covered_copy.state IN ('uploaded', 'verified')
              )"
@@ -429,23 +427,6 @@ impl SqliteCatalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn pack_repair_work(&self) -> Result<RepairWork> {
-        // Leave the catalog pool available while the repair holds this
-        // connection, even when the pool has only one connection.
-        let work = RepairWork(Connection::open_with_flags(
-            &self.db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?);
-        work.0.pragma_update(None, "temp_store", "FILE")?;
-        work.0.execute_batch(
-            "CREATE TEMP TABLE repair_late_losses (
-                 pack_id INTEGER, dest_id INTEGER, PRIMARY KEY (pack_id, dest_id)
-             ) WITHOUT ROWID;
-             CREATE TEMP TABLE repair_contents (content_id INTEGER PRIMARY KEY);",
-        )?;
-        Ok(work)
-    }
-
     /// Find the destinations that lack this chunk and, if any do, its next
     /// counted source. A new chunk still needs sealing even with no source.
     pub(crate) fn chunk_supply(
@@ -510,41 +491,40 @@ impl SqliteCatalog {
         supply: Supply,
     ) -> Result<Vec<PackEntry>> {
         let conn = self.pool.get()?;
-        let (all, exclude, chunk) = match supply {
-            Supply::Live(chunk) => (false, None, chunk.map(|hash| *hash.as_bytes())),
-            Supply::Repair(_) => (false, None, None),
-            Supply::Salvage => (false, Some(pack), None),
-            Supply::All => (true, None, None),
+        let (all, scan, chunk) = match supply {
+            Supply::Live(chunk) => (false, true, chunk.map(|hash| *hash.as_bytes())),
+            Supply::Repair(_) => (false, false, None),
+            Supply::All => (true, false, None),
         };
-        let mut query = conn.prepare_cached(concat!(
-            "SELECT c.hash, c.size, k.ident, e.seq, e.codec, pe.offset, e.enc_len, e.enc_hash
-             FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
-             CROSS JOIN Chunks AS c USING (chunk_id) CROSS JOIN Keys AS k USING (key_id)
-             WHERE pe.pack_id = ?1 AND CASE WHEN ?3 THEN 1 ELSE ",
-            missing!("e.chunk_id", "?2", " AND covered_copy.pack_id IS NOT ?4"),
+        let filter = concat!(
+            "CASE WHEN ?3 THEN 1 ELSE ",
+            missing!("e.chunk_id", "?2"),
             " AND (c.hash = ?5 OR EXISTS (
-                     SELECT 1 FROM ContentChunks AS cc
-                     CROSS JOIN Entries AS f ON f.content_id = cc.content_id
-                     WHERE cc.chunk_id = e.chunk_id
-                 )) END ORDER BY pe.offset"
-        ))?;
-        let mut rows = query.query(params![pack, dest, all, exclude, chunk])?;
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next()? {
-            entries.push(PackEntry {
-                chunk: ChunkHash::from_bytes(row.get(0)?),
-                size: u64::from(row.get::<_, u32>(1)?),
-                key: row.get(2)?,
-                seq: u64::try_from(row.get::<_, i64>(3)?)?,
-                codec: row.get(4)?,
-                offset: u64::from(row.get::<_, u32>(5)?),
-                digest: BlobDigest {
-                    len: u64::from(row.get::<_, u32>(6)?),
-                    hash: row.get(7)?,
-                },
-            });
-        }
-        Ok(entries)
+                 SELECT 1 FROM ContentChunks AS cc WHERE cc.chunk_id = e.chunk_id
+                   AND (?4 OR EXISTS (SELECT 1 FROM Entries AS f WHERE f.content_id = cc.content_id))
+             )) END"
+        );
+        pack_entries(&conn, filter, params![pack, dest, all, scan, chunk])
+    }
+
+    pub(crate) fn pack_work(&self, path: &Path) -> Result<PackWork> {
+        let conn = self.open_work(path)?;
+        conn.execute_batch(
+            "CREATE TABLE planned (
+                 hash BLOB, dest_id INTEGER, PRIMARY KEY (hash, dest_id)
+             ) WITHOUT ROWID;
+             CREATE TABLE checked (
+                 hash BLOB, dest_id INTEGER, PRIMARY KEY (hash, dest_id)
+             ) WITHOUT ROWID;
+             CREATE TABLE salvaged (
+                 hash BLOB, dest_id INTEGER, PRIMARY KEY (hash, dest_id)
+             ) WITHOUT ROWID;
+             CREATE TABLE repair_late_losses (
+                 pack_id INTEGER, dest_id INTEGER, PRIMARY KEY (pack_id, dest_id)
+             ) WITHOUT ROWID;
+             CREATE TABLE repair_contents (content_id INTEGER PRIMARY KEY);",
+        )?;
+        Ok(PackWork(conn))
     }
 
     pub(crate) fn pack_source(&self, hash: PackHash) -> Result<PackSource> {
@@ -612,60 +592,156 @@ impl SqliteCatalog {
     }
 }
 
-// Keep work proportional to the debt on disk and a page at a time in memory.
-// The connection owns these tables for one repair.
-pub(crate) struct RepairWork(Connection);
+fn pack_entries(
+    conn: &Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<PackEntry>> {
+    let sql = pack_entries_sql(filter);
+    let mut query = conn.prepare_cached(&sql)?;
+    let mut rows = query.query(params)?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        entries.push(PackEntry {
+            chunk: ChunkHash::from_bytes(row.get(0)?),
+            size: u64::from(row.get::<_, u32>(1)?),
+            key: row.get(2)?,
+            seq: u64::try_from(row.get::<_, i64>(3)?)?,
+            codec: row.get(4)?,
+            offset: u64::from(row.get::<_, u32>(5)?),
+            digest: BlobDigest {
+                len: u64::from(row.get::<_, u32>(6)?),
+                hash: row.get(7)?,
+            },
+        });
+    }
+    Ok(entries)
+}
 
-impl RepairWork {
-    pub(crate) fn queue_loss(&mut self, pack_id: i64, dest_id: i64) -> Result<()> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO repair_late_losses VALUES (?1, ?2)",
-            params![pack_id, dest_id],
-        )?;
+fn pack_entries_sql(filter: &str) -> String {
+    format!(
+        "SELECT c.hash, c.size, k.ident, e.seq, e.codec, pe.offset, e.enc_len, e.enc_hash
+         FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
+         CROSS JOIN Chunks AS c USING (chunk_id) CROSS JOIN Keys AS k USING (key_id)
+         WHERE pe.pack_id = ?1 AND {filter} ORDER BY pe.offset"
+    )
+}
+
+// These indexes live in SQLite's scratch file for the command.
+pub(crate) struct PackWork(Connection);
+
+const PLAN: &str = "INSERT OR IGNORE INTO planned VALUES (?1, ?2)";
+const SALVAGED: &str = "SELECT 1 FROM salvaged WHERE hash = ?1 AND dest_id = ?2";
+const FINISH_SALVAGE: &str = "INSERT OR IGNORE INTO salvaged VALUES (?1, ?2)";
+const CHECKED: &str = "INSERT OR IGNORE INTO checked VALUES (?1, ?2)";
+const QUEUE_LOSS: &str = "INSERT OR IGNORE INTO repair_late_losses VALUES (?1, ?2)";
+const FIRST_LOSS: &str =
+    "SELECT pack_id, dest_id FROM repair_late_losses ORDER BY pack_id, dest_id LIMIT 1";
+const REMOVE_LOSS: &str = "DELETE FROM repair_late_losses WHERE pack_id = ?1 AND dest_id = ?2";
+const CLEAR_CONTENTS: &str = "DELETE FROM repair_contents";
+const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
+    SELECT c.content_id FROM json_each(?1) AS chunk
+    CROSS JOIN catalog.ContentChunks AS c ON c.chunk_id = chunk.value
+    WHERE EXISTS (
+        SELECT 1 FROM catalog.Entries AS e
+        WHERE e.content_id = c.content_id AND (NOT ?2 OR e.last_version IS NULL)
+    )";
+const CONTENT_PAGE: &str = "SELECT c.content_id, f.hash FROM repair_contents AS c
+    CROSS JOIN catalog.Contents AS f ON f.content_id = c.content_id
+    WHERE c.content_id > ?1 ORDER BY c.content_id LIMIT ?2";
+const SALVAGE_FILTER: &str = "EXISTS (
+         SELECT 1 FROM catalog.ContentChunks AS cc
+         WHERE cc.chunk_id = e.chunk_id
+           AND EXISTS (SELECT 1 FROM catalog.Entries AS f WHERE f.content_id = cc.content_id)
+     ) AND NOT EXISTS (
+         SELECT 1 FROM catalog.PackEntries AS alternate
+         CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
+         CROSS JOIN catalog.Packs AS p USING (pack_id)
+         CROSS JOIN checked AS verified ON verified.hash = p.hash
+           AND verified.dest_id = pc.dest_id
+         WHERE alternate.enc_id = pe.enc_id AND alternate.pack_id != ?1
+           AND pc.dest_id = ?2 AND pc.state IN ('uploaded', 'verified')
+     )";
+
+impl PackWork {
+    fn plan(&self, hash: PackHash, dest: i64) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(PLAN)?
+            .execute(params![hash.as_bytes().as_slice(), dest])?
+            != 0)
+    }
+
+    pub(crate) fn new_plans(&self, hash: PackHash, targets: &mut Vec<i64>) -> Result<()> {
+        for dest in std::mem::take(targets) {
+            if self.plan(hash, dest)? {
+                targets.push(dest);
+            }
+        }
         Ok(())
     }
 
-    pub(crate) fn next_loss(&mut self) -> Result<Option<(i64, i64)>> {
+    /// A completed salvage need not reread the same damaged extents.
+    pub(crate) fn salvaged(&self, hash: PackHash, dest: i64) -> Result<bool> {
         Ok(self
             .0
-            .query_row(
-                "DELETE FROM repair_late_losses
-                 WHERE (pack_id, dest_id) = (
-                     SELECT pack_id, dest_id FROM repair_late_losses ORDER BY pack_id, dest_id LIMIT 1
-                 ) RETURNING pack_id, dest_id",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
+            .prepare_cached(SALVAGED)?
+            .exists(params![hash.as_bytes().as_slice(), dest])?)
+    }
+
+    pub(crate) fn finish_salvage(&self, hash: PackHash, dest: i64) -> Result<()> {
+        self.0
+            .prepare_cached(FINISH_SALVAGE)?
+            .execute(params![hash.as_bytes().as_slice(), dest])?;
+        Ok(())
+    }
+
+    pub(crate) fn checked(&self, hash: PackHash, dest: i64) -> Result<()> {
+        self.0
+            .prepare_cached(CHECKED)?
+            .execute(params![hash.as_bytes().as_slice(), dest])?;
+        Ok(())
+    }
+
+    pub(crate) fn salvage_entries(&self, pack: i64, dest: i64) -> Result<Vec<PackEntry>> {
+        pack_entries(&self.0, SALVAGE_FILTER, params![pack, dest])
+    }
+
+    pub(crate) fn queue_loss(&self, pack_id: i64, dest_id: i64) -> Result<()> {
+        self.0
+            .prepare_cached(QUEUE_LOSS)?
+            .execute(params![pack_id, dest_id])?;
+        Ok(())
+    }
+
+    pub(crate) fn next_loss(&self) -> Result<Option<(i64, i64)>> {
+        let next = self
+            .0
+            .prepare_cached(FIRST_LOSS)?
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((pack, dest)) = next {
+            self.0
+                .prepare_cached(REMOVE_LOSS)?
+                .execute(params![pack, dest])?;
+        }
+        Ok(next)
     }
 
     pub(crate) fn collect_contents(
-        &mut self,
+        &self,
         catalog: &SqliteCatalog,
         at: &[i64],
         latest: bool,
     ) -> Result<()> {
-        self.0.execute("DELETE FROM repair_contents", [])?;
-        let active = if latest {
-            "AND e.last_version IS NULL"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "INSERT OR IGNORE INTO repair_contents
-             SELECT c.content_id FROM json_each(?1) AS chunk
-             CROSS JOIN ContentChunks AS c ON c.chunk_id = chunk.value
-             WHERE EXISTS (
-                 SELECT 1 FROM Entries AS e WHERE e.content_id = c.content_id {active}
-             )"
-        );
-        let mut insert = self.0.prepare_cached(&sql)?;
+        self.0.execute(CLEAR_CONTENTS, [])?;
+        let mut insert = self.0.prepare_cached(COLLECT_CONTENTS)?;
         for &destination in at {
             let mut first = i64::MIN;
             loop {
                 let page = catalog.missing_chunks_page(destination, first, PAGE.try_into()?)?;
                 let Some(last) = page.last() else { break };
-                insert.execute([destination_ids(&page)])?;
+                insert.execute(params![destination_ids(&page), latest])?;
                 let Some(next) = last.checked_add(1) else {
                     break;
                 };
@@ -675,13 +751,74 @@ impl RepairWork {
         Ok(())
     }
 
-    pub(crate) fn content_page(&mut self, after: i64) -> Result<Vec<(i64, ContentId)>> {
-        let mut query = self.0.prepare_cached(
-            "SELECT c.content_id, f.hash FROM repair_contents AS c
-             CROSS JOIN Contents AS f ON f.content_id = c.content_id
-             WHERE c.content_id > ?1 ORDER BY c.content_id LIMIT ?2",
-        )?;
+    pub(crate) fn content_page(&self, after: i64) -> Result<Vec<(i64, ContentId)>> {
+        let mut query = self.0.prepare_cached(CONTENT_PAGE)?;
         let rows = query.query_map(params![after, PAGE], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pack_plan_query_uses_persistent_indexes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+        let path = dir.path().join("plan.sqlite");
+        std::fs::File::create_new(&path)?;
+        let work = catalog.pack_work(&path)?;
+        super::super::assert_indexed_queries(
+            &work.0,
+            [
+                ("plan", PLAN),
+                ("salvaged", SALVAGED),
+                ("finish salvage", FINISH_SALVAGE),
+                ("checked", CHECKED),
+                ("queue loss", QUEUE_LOSS),
+                ("first loss", FIRST_LOSS),
+                ("remove loss", REMOVE_LOSS),
+                ("clear contents", CLEAR_CONTENTS),
+                ("collect contents", COLLECT_CONTENTS),
+                ("content page", CONTENT_PAGE),
+                ("salvage entries", &pack_entries_sql(SALVAGE_FILTER)),
+            ],
+        )
+    }
+
+    #[test]
+    fn plan_history_uses_a_file_backed_index_per_pack_and_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+        let path = dir.path().join("plan.sqlite");
+        std::fs::File::create_new(&path)?;
+        let work = catalog.pack_work(&path)?;
+        assert_eq!(
+            work.0
+                .pragma_query_value(None, "temp_store", |row| row.get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            work.0
+                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?,
+            "off"
+        );
+        assert_eq!(work.0.path().map(Path::new), Some(path.as_path()));
+        let pack = PackHash::from_bytes([1; 32]);
+        let different = PackHash::from_bytes([2; 32]);
+        let mut targets = vec![1, 2, 1];
+        work.new_plans(pack, &mut targets)?;
+        assert_eq!(targets, [1, 2]);
+        let mut targets = vec![1, 2, 3];
+        work.new_plans(pack, &mut targets)?;
+        assert_eq!(targets, [3]);
+        work.new_plans(different, &mut targets)?;
+        assert_eq!(targets, [3]);
+        let path = dir.path().join("next.sqlite");
+        std::fs::File::create_new(&path)?;
+        let next = catalog.pack_work(&path)?;
+        next.new_plans(pack, &mut targets)?;
+        assert_eq!(targets, [3]);
+        Ok(())
     }
 }
