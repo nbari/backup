@@ -271,7 +271,12 @@ its directory behind. The next restore reports existing entries with that
 prefix in its temporary base and leaves them in place. A run skips entries
 with that prefix directly inside the configuration directory.
 Point `--temp-dir` outside the backup sources because a run scans restore
-scratch inside a source like any other data.
+scratch inside a source like any other data. The scratch is emptied through
+the descriptor held on it and only of the files the restore made, but SQLite
+opens the plan by path, as the catalog and the key cache are opened by path
+in the configuration directory: `--temp-dir`, the configuration directory
+and the directories above them must be writable only by the user (a sticky
+`/tmp` is fine), or whoever can rename them can redirect what is opened.
 
 `engine::published` uses version-2 framing from `utils::sealing` for the
 sealed catalog body. Version 1 is refused. A zstd stream is sealed in
