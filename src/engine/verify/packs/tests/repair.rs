@@ -1360,7 +1360,7 @@ async fn salvage_keeps_only_live_encodings_without_another_copy_here() -> Result
     let work = PackPlan::new(&Scratch::new(backup.root()), &catalog);
     let selected = work.with(|work| {
         work.checked(covered, first)?;
-        work.salvage_entries(catalog.pack_source(damaged)?.id, first)
+        work.salvage_entries(catalog.pack_source(damaged)?.id, first, true)
     })?;
     let keys = wkey::cached_keys(backup.root(), "t")?;
     assert_eq!(
@@ -1519,4 +1519,203 @@ async fn repair_combines_partial_copies_from_several_packs() -> Result<()> {
     assert_eq!(store.list_packs().await?.len(), 1);
     assert_eq!(backup.seals(version)?, [(true, true); 2]);
     Ok(())
+}
+
+#[tokio::test]
+async fn four_repairs_do_not_repeat_salvage_of_an_unrecorded_map() -> Result<()> {
+    let backup = Backup::new()?;
+    let tail = b"corrupt tail";
+    fs::write(backup.source.join("b"), tail)?;
+    let pack = seed_local_pack(&backup, &[CONTENT, tail], 0).await?;
+    let [local, offline] = backup
+        .ids()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected two disks"))?;
+    let catalog = backup.catalog()?;
+    let attempt = catalog.intend_pack_write(pack, offline)?;
+    let second = backup.pack_path(1, pack)?;
+    fs::create_dir_all(second.parent().context("missing shard")?)?;
+    let path = backup.pack_path(0, pack)?;
+    fs::copy(&path, second)?;
+    catalog.record_pack_copy(pack, offline, attempt)?;
+    let version = backup.run().await?.version;
+    assert_eq!(backup.copies(offline)?, [pack]);
+    let mut bytes = fs::read(&path)?;
+    *bytes.last_mut().context("missing tail")? ^= 1;
+    fs::write(path, bytes)?;
+    catalog.record_pack_lost(pack, local)?;
+    fs::rename(
+        backup.dests.last().context("missing disk")?,
+        backup.root().join("offline"),
+    )?;
+    fs::remove_file(backup.source.join("a"))?;
+    fs::remove_file(backup.source.join("b"))?;
+
+    for (attempt, depth) in [Depth::Size, Depth::Size, Depth::Bytes, Depth::Size]
+        .into_iter()
+        .enumerate()
+    {
+        let report = backup.repair(depth).await?;
+        assert_eq!(
+            (
+                report.repaired_by_copy,
+                report.repaired_by_reseal,
+                report.missing
+            ),
+            (usize::from(attempt == 0), 0, 1)
+        );
+        assert_eq!(backup.copies(local)?.len(), 1);
+        assert_eq!(backup.store(0)?.list_packs().await?.len(), 2);
+    }
+    assert!(backup.catalog()?.pack_source(pack).is_ok());
+    backup.assert_restore(version, CONTENT).await
+}
+
+async fn seed_remote_pack(backup: &Backup, chunks: &[&[u8]]) -> Result<PackHash> {
+    let catalog = backup.catalog()?;
+    let (dest, store) = remote_destination(backup)?;
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let mut builder = PackBuilder::new(&Scratch::new(backup.root()))?;
+    for bytes in chunks {
+        builder.push(bytes, &keys.naming_key)?;
+    }
+    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let intents = catalog.propose_pack(&proposal, &[dest])?;
+    let intent = intents.first().context("missing intent")?;
+    store_pack(&store, &spool).await?;
+    catalog.record_pack_copy(intent.hash, dest, intent.attempt)?;
+    Ok(intent.hash)
+}
+
+#[tokio::test]
+async fn salvage_retries_rejected_extents_and_pins_an_inconclusive_map() -> Result<()> {
+    for short_retry in [false, true] {
+        let prefix = format!("salvage-exact-{:016x}", rand::random::<u64>());
+        let backup = Backup::with_destinations(0, Some(&format!("s3://mock/bucket/{prefix}")))?;
+        let (remote, _) = remote_destination(&backup)?;
+        let tail = b"damaged on the remote";
+        fs::write(backup.source.join("b"), tail)?;
+        let hash = seed_remote_pack(&backup, &[CONTENT, tail]).await?;
+        let version = backup.run().await?.version;
+        let catalog = backup.catalog()?;
+        let map = catalog.pack_source(hash)?;
+        let entries = catalog.pack_entries(map.id, remote, crate::db::sqlite::Supply::All)?;
+        let [a, b] = entries.as_slice() else {
+            anyhow::bail!("expected two extents");
+        };
+        let name = hash.to_hex();
+        let (mock, _) = mock::shared();
+        {
+            let mut state = mock.state();
+            let (_, bytes) = state
+                .objects
+                .iter_mut()
+                .find(|(key, _)| key.starts_with(&prefix) && key.ends_with(&name))
+                .context("missing remote pack")?;
+            *bytes.last_mut().context("missing tail")? ^= 1;
+        }
+        fs::remove_file(backup.source.join("a"))?;
+        fs::remove_file(backup.source.join("b"))?;
+
+        let grouped = format!("bytes={}-{}", a.offset, b.offset + b.digest.len - 1);
+        let exact = format!("bytes={}-{}", a.offset, a.offset + a.digest.len - 1);
+        let retries = Arc::new(AtomicUsize::new(0));
+        let seen = retries.clone();
+        let short = Arc::new(AtomicBool::new(short_retry));
+        let reject = short.clone();
+        let mut wrong_group = true;
+        mock.add_hook(move |req, state| {
+            if req.method != "GET" || !req.key.starts_with(&prefix) || !req.key.ends_with(&name) {
+                return None;
+            }
+            let range = req.headers.get("range")?;
+            if range == &grouped && std::mem::take(&mut wrong_group) {
+                let mut reply = state.answer(req);
+                *reply.body.first_mut()? ^= 1;
+                return Some(reply.into());
+            }
+            if range == &exact {
+                seen.fetch_add(1, Ordering::Relaxed);
+                if reject.load(Ordering::Relaxed) {
+                    return Some(Reply::error(416, "InvalidRange").into());
+                }
+            }
+            None
+        });
+        let report = backup.repair(Depth::Bytes).await?;
+        assert_eq!(report.damaged, 1);
+        assert!(retries.load(Ordering::Relaxed) > 0);
+        if short_retry {
+            assert_eq!((report.repaired_by_copy, report.missing), (0, 2));
+            assert!(!backup.copies(remote)?.contains(&hash));
+            assert!(catalog.pack_source(hash).is_ok());
+            assert!(
+                report
+                    .troubles
+                    .as_slice()
+                    .iter()
+                    .any(|line| line.contains("cannot decide encoding"))
+            );
+            short.store(false, Ordering::Relaxed);
+            let report = backup.repair(Depth::Bytes).await?;
+            assert_eq!((report.repaired_by_copy, report.missing), (1, 1));
+        } else {
+            assert_eq!((report.repaired_by_copy, report.missing), (1, 1));
+        }
+        assert!(catalog.pack_source(hash).is_err());
+        backup.assert_restore(version, CONTENT).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_verified_whole_retry_keeps_the_holder_available_for_later_packs() -> Result<()> {
+    let (backup, prefix) = remote_backup()?;
+    let first = seed_remote_pack(&backup, &[CONTENT]).await?;
+    let more = b"only the same holder has this later pack";
+    let later = seed_remote_pack(&backup, &[more]).await?;
+    fs::write(backup.source.join("b"), more)?;
+    let version = backup.run().await?.version;
+    for disk in 0..2 {
+        for hash in [first, later] {
+            fs::remove_file(backup.pack_path(disk, hash)?)?;
+        }
+    }
+    fs::remove_file(backup.source.join("a"))?;
+    fs::remove_file(backup.source.join("b"))?;
+
+    let name = first.to_hex();
+    let (mock, _) = mock::shared();
+    let mut deny_first = true;
+    mock.add_hook(move |req, state| {
+        if req.method != "GET" || !req.key.starts_with(&prefix) || !req.key.ends_with(&name) {
+            return None;
+        }
+        let mut request = req.clone();
+        if request.headers.remove("range").is_some() {
+            return Some(state.answer(&request).into());
+        }
+        if std::mem::take(&mut deny_first) {
+            return Some(Reply::error(403, "AccessDenied").into());
+        }
+        None
+    });
+
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(
+        (report.damaged, report.repaired_by_copy, report.missing),
+        (0, 4, 0)
+    );
+    assert!(
+        report
+            .troubles
+            .as_slice()
+            .iter()
+            .any(|line| line.contains("range read failed"))
+    );
+    for (id, _) in backup.ids()?.into_iter().zip(&backup.dests) {
+        assert!(backup.copies(id)?.contains(&later));
+    }
+    assert_eq!(backup.seals(version)?, [(true, true); 3]);
+    backup.assert_restore(version, CONTENT).await
 }

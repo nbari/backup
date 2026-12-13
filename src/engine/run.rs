@@ -495,6 +495,10 @@ fn let_go(catalog: &SqliteCatalog, paths: &[PathBuf]) -> Result<(Vec<PathBuf>, V
 /// Where packs that are too long for memory are kept while they are on
 /// their way. One that cannot be used is told before anything is changed.
 fn scratch_of(temp_dir: Option<&PathBuf>, config_dir: &Path, dry_run: bool) -> Result<Scratch> {
+    #[cfg(test)]
+    if let Ok(Some(scratch)) = pack_testing::HOOKS.try_with(|hooks| hooks.scratch.clone()) {
+        return Ok(scratch);
+    }
     let temp_dir = temp_dir.map_or(config_dir, PathBuf::as_path);
     Ok(if dry_run {
         Scratch::new(temp_dir)

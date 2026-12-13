@@ -1238,7 +1238,19 @@ mod tests {
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
+        assert_eq!(report.troubles.len(), 2);
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains("left as it is"))
+        );
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains("cannot decide encoding"))
+        );
         assert_ne!(fx.store(0)?.get(&id)?, whole);
         assert_eq!(fx.held()?, vec![true, true]);
 

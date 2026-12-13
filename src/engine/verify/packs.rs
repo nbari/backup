@@ -262,7 +262,7 @@ async fn salvage(
     let selections = work.clone();
     let entries = repair
         .recorder
-        .call(move |_| selections.with(|work| work.salvage_entries(id, at)))
+        .call(move |_| selections.with(|work| work.salvage_entries(id, at, true)))
         .await?;
     let salvaged = repack::salvage(
         repair.scratch,
@@ -271,11 +271,16 @@ async fn salvage(
         &entries,
     )
     .await?;
+    let complete = salvaged.trouble.is_none();
+    if let Some(err) = salvaged.trouble {
+        outcome.conflicts.push(format!(
+            "cannot salvage pack {hash} at {}: {err:#}",
+            dest.name
+        ));
+    }
     let Some((spool, proposal)) = salvaged.pack else {
-        if salvaged.trouble.is_none() {
-            work.with(|work| work.finish_salvage(hash, at))?;
-        }
-        return Ok(salvaged.trouble);
+        work.with(|work| work.record_salvage(hash, at, complete))?;
+        return Ok(None);
     };
     let new = proposal.hash;
     propose_repack(repair.recorder, dest.id, proposal).await?;
@@ -295,10 +300,8 @@ async fn salvage(
         Wrote::Foreign => return Ok(Some(anyhow::anyhow!("{}", pack_conflict(new, &dest.name)))),
         Wrote::Failed(err) => return Ok(Some(err)),
     }
-    if salvaged.trouble.is_none() {
-        work.with(|work| work.finish_salvage(hash, at))?;
-    }
-    Ok(salvaged.trouble)
+    work.with(|work| work.record_salvage(hash, at, complete))?;
+    Ok(None)
 }
 
 async fn lose(repair: Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {

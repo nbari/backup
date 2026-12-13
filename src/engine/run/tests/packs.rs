@@ -2234,3 +2234,95 @@ async fn partial_backfills_share_fetches_and_combine_encodings_from_many_packs()
     assert_eq!(backup.restored(latest.version, &changed).await?, b"changed");
     Ok(())
 }
+
+#[tokio::test]
+async fn backfill_keeps_an_intact_encoding_beside_a_corrupt_unversioned_manifest() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let a = vec![1; 64];
+    let b = vec![2; 64];
+    let file = backup.source()?.join("carried");
+    fs::write(&file, &a)?;
+    let hash = seed_pack(&backup, &[a.clone(), b.clone()]).await?;
+    let catalog = backup.catalog()?;
+    let abandoned = crate::utils::hash::blake3_keyed_bytes(&b, &backup.naming);
+    catalog.record_content(
+        &abandoned,
+        b.len() as u64,
+        [Ok(ManifestChunk {
+            seq: 0,
+            offset: 0,
+            hash: ChunkHash::of(&b, &backup.naming),
+            size: b.len() as u64,
+        })],
+    )?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let first = backup.run().await?;
+    let target = backup.add_destination()?;
+    let holder = backup.destinations.first().context("missing disk")?;
+    let path = pack_path(holder, hash)?;
+    let mut pack = fs::read(&path)?;
+    *pack.last_mut().context("missing tail")? ^= 1;
+    fs::write(path, pack)?;
+
+    let result = run(backup.request(Some(remove_at_store_start(vec![file.clone()])))?).await?;
+    assert_eq!((result.read_files, result.stored_packs), (0, 1));
+    let store = LocalStore::new(namespace_dir(&target)?);
+    let [(saved, _)] = store
+        .list_packs()
+        .await?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected one repack"))?;
+    let entries = catalog.pack_entries(catalog.pack_source(saved)?.id, 0, Supply::All)?;
+    assert!(
+        matches!(entries.as_slice(), [entry] if entry.chunk == ChunkHash::of(&a, &backup.naming))
+    );
+    set_destinations(backup.root.path(), "pack", &[&target])?;
+    assert_eq!(backup.restored(first.version, &file).await?, a);
+    assert_eq!(backup.restored(result.version, &file).await?, a);
+    Ok(())
+}
+
+#[tokio::test]
+async fn eight_partial_packs_share_a_batch_under_budget_pressure() -> Result<()> {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    let backup = PackBackup::new(1)?;
+    let mut random = StdRng::seed_from_u64(16);
+    for byte in 0..8_u8 {
+        let filler = (&mut random).random_iter().take(1024).collect();
+        let small = vec![byte];
+        seed_pack(&backup, &[filler, small.clone()]).await?;
+        fs::write(backup.source()?.join(byte.to_string()), small)?;
+    }
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let first = backup.run().await?;
+    let target = backup.add_destination()?;
+    let scratch = Scratch::with_pack_budget(backup.root.path(), 256 << 20);
+    let busy = scratch.pack_spool(240 << 20)?;
+    assert_eq!(scratch.pack_memory_left(), 16 << 20);
+    let hooks = Hooks {
+        scratch: Some(scratch),
+        ..Hooks::default()
+    };
+
+    let result = HOOKS.scope(hooks, backup.run()).await?;
+    drop(busy);
+    assert_eq!((result.read_files, result.stored_packs), (0, 1));
+    let store = LocalStore::new(namespace_dir(&target)?);
+    let [(saved, _)] = store
+        .list_packs()
+        .await?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected one repack"))?;
+    let catalog = backup.catalog()?;
+    assert_eq!(
+        catalog
+            .pack_entries(catalog.pack_source(saved)?.id, 0, Supply::All)?
+            .len(),
+        8
+    );
+    set_destinations(backup.root.path(), "pack", &[&target])?;
+    let path = backup.source()?.join("0");
+    assert_eq!(backup.restored(first.version, &path).await?, [0]);
+    Ok(())
+}

@@ -517,7 +517,8 @@ impl SqliteCatalog {
                  hash BLOB, dest_id INTEGER, PRIMARY KEY (hash, dest_id)
              ) WITHOUT ROWID;
              CREATE TABLE salvaged (
-                 hash BLOB, dest_id INTEGER, PRIMARY KEY (hash, dest_id)
+                 hash BLOB, dest_id INTEGER, complete INTEGER NOT NULL,
+                 PRIMARY KEY (hash, dest_id)
              ) WITHOUT ROWID;
              CREATE TABLE repair_late_losses (
                  pack_id INTEGER, dest_id INTEGER, PRIMARY KEY (pack_id, dest_id)
@@ -631,8 +632,9 @@ fn pack_entries_sql(filter: &str) -> String {
 pub(crate) struct PackWork(Connection);
 
 const PLAN: &str = "INSERT OR IGNORE INTO planned VALUES (?1, ?2)";
-const SALVAGED: &str = "SELECT 1 FROM salvaged WHERE hash = ?1 AND dest_id = ?2";
-const FINISH_SALVAGE: &str = "INSERT OR IGNORE INTO salvaged VALUES (?1, ?2)";
+const SALVAGED: &str = "SELECT complete FROM salvaged WHERE hash = ?1 AND dest_id = ?2";
+const RECORD_SALVAGE: &str = "INSERT INTO salvaged VALUES (?1, ?2, ?3)
+    ON CONFLICT (hash, dest_id) DO UPDATE SET complete = excluded.complete";
 const CHECKED: &str = "INSERT OR IGNORE INTO checked VALUES (?1, ?2)";
 const QUEUE_LOSS: &str = "INSERT OR IGNORE INTO repair_late_losses VALUES (?1, ?2)";
 const FIRST_LOSS: &str =
@@ -649,11 +651,12 @@ const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
 const CONTENT_PAGE: &str = "SELECT c.content_id, f.hash FROM repair_contents AS c
     CROSS JOIN catalog.Contents AS f ON f.content_id = c.content_id
     WHERE c.content_id > ?1 ORDER BY c.content_id LIMIT ?2";
-const SALVAGE_FILTER: &str = "EXISTS (
+const SALVAGE_FILTER: &str = concat!(
+    "EXISTS (
          SELECT 1 FROM catalog.ContentChunks AS cc
          WHERE cc.chunk_id = e.chunk_id
            AND EXISTS (SELECT 1 FROM catalog.Entries AS f WHERE f.content_id = cc.content_id)
-     ) AND NOT EXISTS (
+     ) AND CASE WHEN ?3 THEN NOT EXISTS (
          SELECT 1 FROM catalog.PackEntries AS alternate
          CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
          CROSS JOIN catalog.Packs AS p USING (pack_id)
@@ -661,7 +664,10 @@ const SALVAGE_FILTER: &str = "EXISTS (
            AND verified.dest_id = pc.dest_id
          WHERE alternate.enc_id = pe.enc_id AND alternate.pack_id != ?1
            AND pc.dest_id = ?2 AND pc.state IN ('uploaded', 'verified')
-     )";
+     ) ELSE ",
+    missing!("e.chunk_id", "?2"),
+    " END"
+);
 
 impl PackWork {
     fn plan(&self, hash: PackHash, dest: i64) -> Result<bool> {
@@ -681,18 +687,21 @@ impl PackWork {
         Ok(())
     }
 
-    /// A completed salvage need not reread the same damaged extents.
-    pub(crate) fn salvaged(&self, hash: PackHash, dest: i64) -> Result<bool> {
+    /// Reuse the outcome for this command. An incomplete salvage pins the map.
+    pub(crate) fn salvaged(&self, hash: PackHash, dest: i64) -> Result<Option<bool>> {
         Ok(self
             .0
             .prepare_cached(SALVAGED)?
-            .exists(params![hash.as_bytes().as_slice(), dest])?)
+            .query_row(params![hash.as_bytes().as_slice(), dest], |row| row.get(0))
+            .optional()?)
     }
 
-    pub(crate) fn finish_salvage(&self, hash: PackHash, dest: i64) -> Result<()> {
-        self.0
-            .prepare_cached(FINISH_SALVAGE)?
-            .execute(params![hash.as_bytes().as_slice(), dest])?;
+    pub(crate) fn record_salvage(&self, hash: PackHash, dest: i64, complete: bool) -> Result<()> {
+        self.0.prepare_cached(RECORD_SALVAGE)?.execute(params![
+            hash.as_bytes().as_slice(),
+            dest,
+            complete
+        ])?;
         Ok(())
     }
 
@@ -703,8 +712,15 @@ impl PackWork {
         Ok(())
     }
 
-    pub(crate) fn salvage_entries(&self, pack: i64, dest: i64) -> Result<Vec<PackEntry>> {
-        pack_entries(&self.0, SALVAGE_FILTER, params![pack, dest])
+    /// A counted pack can be the only good copy even when the catalog lists
+    /// alternatives. After its loss, retry only chunks the destination owes.
+    pub(crate) fn salvage_entries(
+        &self,
+        pack: i64,
+        dest: i64,
+        counted: bool,
+    ) -> Result<Vec<PackEntry>> {
+        pack_entries(&self.0, SALVAGE_FILTER, params![pack, dest, counted])
     }
 
     pub(crate) fn queue_loss(&self, pack_id: i64, dest_id: i64) -> Result<()> {
@@ -773,7 +789,7 @@ mod tests {
             [
                 ("plan", PLAN),
                 ("salvaged", SALVAGED),
-                ("finish salvage", FINISH_SALVAGE),
+                ("record salvage", RECORD_SALVAGE),
                 ("checked", CHECKED),
                 ("queue loss", QUEUE_LOSS),
                 ("first loss", FIRST_LOSS),

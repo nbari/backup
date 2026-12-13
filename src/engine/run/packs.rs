@@ -935,6 +935,7 @@ pub(in crate::engine) mod testing {
 
     #[derive(Clone, Default)]
     pub(in crate::engine) struct Hooks {
+        pub scratch: Option<crate::storage::spool::Scratch>,
         pub source_opened: Option<SourceOpened>,
         pub before_write: Option<BeforeWrite>,
         pub before_seal_lookup: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,

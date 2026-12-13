@@ -77,6 +77,7 @@ impl Scratch {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pack_memory_left(&self) -> usize {
         self.pack_budget.available().load(Ordering::Relaxed)
     }
@@ -324,12 +325,12 @@ pub struct Spool {
 }
 
 impl Spool {
+    #[cfg(test)]
     pub(crate) fn holds_pack_memory(&self) -> bool {
         matches!(&self.body, Body::Memory(_, Some(share)) if share.len > 0)
     }
 
-    /// Reserve the next write so a caller can finish a batch before it spills.
-    pub(crate) fn reserve_pack_append(&mut self, len: usize) -> bool {
+    fn reserve_pack_append(&mut self, len: usize) -> bool {
         if let Body::Memory(bytes, Some(share)) = &mut self.body {
             let needed = bytes.len().saturating_add(len);
             return share.grow(bytes, needed);

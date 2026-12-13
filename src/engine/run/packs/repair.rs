@@ -294,15 +294,9 @@ impl PackRun {
             if checked.is_some() && !owed {
                 break;
             }
-            if self
-                .writer
-                .lock()
-                .await
-                .unreadable_holders
-                .contains(&target.id)
-            {
-                if let Some(absent) = reclaim_orphan.as_deref_mut() {
-                    *absent = false;
+            if !self.can_probe(pack, target).await? {
+                if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
+                    *reclaim = false;
                 }
                 continue;
             }
@@ -324,23 +318,18 @@ impl PackRun {
                 {
                     // A previous repair may have recorded the loss while this
                     // destination was unable to write the surviving extents.
-                    if let Some(err) = self.salvage_holder(pack, target).await? {
-                        fail(
-                            &self.failures,
-                            index,
-                            &format!(
-                                "cannot salvage pack {} at {}: {err:#}",
-                                pack.hash, target.name
-                            ),
-                        );
-                    }
-                    if !self.active().contains(&target.id)
-                        && let Some(absent) = reclaim_orphan.as_deref_mut()
+                    if !self.salvage_holder(pack, target, false).await?
+                        && let Some(reclaim) = reclaim_orphan.as_deref_mut()
                     {
-                        *absent = false;
+                        *reclaim = false;
                     }
                 }
-                BlobCopy::Gone | BlobCopy::Damaged => {}
+                BlobCopy::Damaged => {
+                    if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
+                        *reclaim = false;
+                    }
+                }
+                BlobCopy::Gone => {}
                 BlobCopy::Unread(err) => {
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
@@ -391,6 +380,16 @@ impl PackRun {
             self.supply_selection(batches, &spool, selection).await?;
         }
         Ok(())
+    }
+
+    async fn can_probe(&self, pack: &PackSource, target: &Target) -> Result<bool> {
+        let incomplete = self
+            .work
+            .if_open(|work| work.salvaged(pack.hash, target.id))?
+            .flatten()
+            == Some(false);
+        let writes = self.writer.lock().await;
+        Ok(!incomplete && !writes.unreadable_holders.contains(&target.id))
     }
 
     async fn probe_pack(
