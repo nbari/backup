@@ -4501,6 +4501,11 @@ mod tests {
             if contents == b"changed" {
                 fs::write(&source, contents)?;
             }
+            // Past the racy margin, so an unchanged file is not read again.
+            tokio::time::sleep(
+                crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50),
+            )
+            .await;
             let mut request = backup.request(None)?;
             request.temp_dir = Some(temp.clone());
             let result = HIDDEN_SCAN_ENTRY
@@ -4617,6 +4622,9 @@ mod tests {
     #[tokio::test]
     async fn held_unchanged_run_skips_pack_planning_with_progress() -> Result<()> {
         let backup = FileBackup::new()?;
+        // Past the racy margin, so the second run reads nothing.
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+            .await;
         let first = backup.run().await?;
         let totals = Arc::new(Mutex::new(Vec::new()));
         let seen = totals.clone();
@@ -4641,6 +4649,9 @@ mod tests {
     #[tokio::test]
     async fn progress_counts_covered_contents_in_a_mixed_page_after_backfill() -> Result<()> {
         let backup = FileBackup::new()?;
+        // Past the racy margin, so each later run finds the files cached.
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+            .await;
         backup.run().await?;
 
         // Record a third file while the destination is offline, so neither
@@ -4651,6 +4662,8 @@ mod tests {
             backup.src.join("missing.txt"),
             b"must be read after backfill",
         )?;
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+            .await;
         backup.run().await?;
         fs::rename(&offline, &backup.dest)?;
         let second = backup.tmp.path().join("second");
