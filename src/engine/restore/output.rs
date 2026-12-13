@@ -33,7 +33,7 @@
 //! What this cannot do is hold the tree still. Someone else who may write
 //! below the root can move a directory that is held open here, or put another
 //! file under a temporary name. Publication checks the identity on both
-//! sides of the move and removes a substituted entry it finds.
+//! sides of the move. It removes a substituted entry only in the private stage.
 
 use super::plan::Plan;
 use crate::utils::{
@@ -74,6 +74,11 @@ const DIRECTORY_MODE: Mode = Mode::RWXU;
 
 /// How the name of every temporary file begins.
 const TEMPORARY_PREFIX: &str = ".backup-restore.";
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_MOVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = std::cell::Cell::new(None);
+}
 
 /// How many names are tried for a temporary file before giving up.
 const TEMPORARY_NAMES_TRIED: usize = 16;
@@ -546,7 +551,7 @@ impl Output {
             so_far: so_far.to_path_buf(),
             private: self.create_private(directory)?,
         });
-        match self.create_temporary(&staging.private.fd) {
+        match self.create_temporary(&staging.private) {
             Ok((temporary, file)) => Ok((staging, temporary, file)),
             Err(err) => {
                 self.remove_private(directory, &staging.private)
@@ -647,7 +652,7 @@ impl Output {
                 name: parked.private.name.clone(),
                 inode: parked.private.inode,
                 fd,
-                made_entry: false.into(),
+                entry_inode: Mutex::new(None),
             },
         });
         Ok((directory, staging))
@@ -658,12 +663,7 @@ impl Output {
             .split_last()
             .ok_or_else(|| anyhow!("there is no file name"))?;
         let (directory, staging) = self.reopen_staging(parents, parked)?;
-        match remove_own(
-            &staging.private.fd,
-            &parked.file.name,
-            parked.file.inode,
-            AtFlags::empty(),
-        ) {
+        match remove_own(&staging.private, &parked.file.name, parked.file.inode) {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(err) => {
                 self.files().staged.extend(parked.identities());
@@ -714,12 +714,12 @@ impl Output {
             name: self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed)),
             inode: origin.inode,
         };
-        let private = &staging.private.fd;
+        let private = &staging.private;
         // Not across volumes, nor past the links a file takes: written apart.
         if let Err(err) = linkat(
             &origin.directory,
             &origin.name,
-            private,
+            &private.fd,
             &temporary.name,
             AtFlags::empty(),
         ) {
@@ -727,13 +727,11 @@ impl Output {
         }
         // The name of the file may have been given to another since (not its
         // number: the file is held open).
-        match statat(private, &temporary.name, AtFlags::SYMLINK_NOFOLLOW) {
+        match statat(&private.fd, &temporary.name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) if inode_of(&stat) == origin.inode => {}
             looked => {
                 let removed = match looked {
-                    Ok(stat) => {
-                        remove_own(private, &temporary.name, inode_of(&stat), AtFlags::empty())
-                    }
+                    Ok(stat) => remove_own(private, &temporary.name, inode_of(&stat)),
                     Err(err) => Err(err),
                 };
                 let left = removed.err().map_or_else(String::new, |err| {
@@ -760,7 +758,7 @@ impl Output {
         // file leaves it, and it is removed.
         let removed = {
             let _files = self.files();
-            match remove_own(private, &temporary.name, temporary.inode, AtFlags::empty()) {
+            match remove_own(private, &temporary.name, temporary.inode) {
                 Ok(()) | Err(Errno::NOENT) => Ok(()),
                 Err(Errno::EXIST) if moved => Ok(()),
                 Err(err) => Err(err),
@@ -791,7 +789,7 @@ impl Output {
         let mut tries = 2;
         loop {
             let staging = self.staging_in(directory, so_far)?;
-            match self.create_temporary(&staging.private.fd) {
+            match self.create_temporary(&staging.private) {
                 Ok((temporary, file)) => return Ok((staging, temporary, file)),
                 Err(err) => {
                     tries -= 1;
@@ -876,7 +874,7 @@ impl Output {
             // It is removed again: a restore that tries again makes it again,
             // and checks it again.
             if made && !self.wider_modes && gives_more(permissions_of(&stat), 0o700) {
-                let left = match remove_own(&directory, parent, inode, AtFlags::REMOVEDIR) {
+                let left = match remove_directory(&directory, parent, inode) {
                     Ok(()) => String::new(),
                     Err(err) => format!(" (and it was not removed: {err})"),
                 };
@@ -1326,8 +1324,11 @@ impl Output {
             _ => return Err(anyhow!("a {} is not restored", special.kind())),
         }
         .map_err(|err| anyhow!("cannot make it: {err}"))?;
-        private.made_entry.store(true, Ordering::Relaxed);
         let inode = inode_of(&statat(&private.fd, entry, AtFlags::SYMLINK_NOFOLLOW)?);
+        *private
+            .entry_inode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(inode);
         let whole = give_attributes(&private.fd, entry, special, attributes, owner)?;
         if let Given::Wider(taken) = whole
             && !self.wider_modes
@@ -1342,15 +1343,8 @@ impl Output {
             inode,
         };
         let mut moved = false;
-        let placed = self.put_in_place(
-            &private.fd,
-            directory,
-            None,
-            &temporary,
-            name,
-            kind,
-            &mut moved,
-        )?;
+        let placed =
+            self.put_in_place(private, directory, None, &temporary, name, kind, &mut moved)?;
         Ok(match placed {
             Published::Taken => (Written::Exists, Given::Whole),
             Published::Linked | Published::Renamed => (Written::Restored(0), whole),
@@ -1374,7 +1368,7 @@ impl Output {
         let owner = if let Some(owner) = known {
             owner
         } else {
-            let (on, owner) = self.owner_of_a_new_file(directory)?;
+            let (on, owner) = self.owner_of_a_new_directory(directory)?;
             if on != device {
                 return Err(anyhow!(
                     "cannot tell who owns what is made: it is not on the volume of its directory"
@@ -1389,33 +1383,28 @@ impl Output {
         Ok(owner == stat.st_uid)
     }
 
-    /// The volume of `directory` and the owner it gives a file this restore
-    /// makes there: told by the descriptor of a file made there for that,
-    /// and removed while its name is its own.
-    fn owner_of_a_new_file(&self, directory: &OwnedFd) -> Result<(i128, u32)> {
-        let flags =
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    /// The volume of `directory` and the owner it gives a new directory.
+    fn owner_of_a_new_directory(&self, directory: &OwnedFd) -> Result<(i128, u32)> {
         for _ in 0..TEMPORARY_NAMES_TRIED {
             let name = self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed));
-            match openat(directory, &name, flags, FILE_MODE) {
-                Ok(file) => {
-                    let made = fstat(&file);
-                    let removed = match &made {
-                        Ok(stat) => remove_own(directory, &name, inode_of(stat), AtFlags::empty()),
-                        Err(_) => Err(Errno::NOENT),
-                    };
-                    return match (made, removed) {
-                        (Ok(stat), Ok(())) => Ok((inode_of(&stat).0, stat.st_uid)),
-                        (Err(err), _) => Err(anyhow!(
-                            "cannot tell who owns what is made: {err} (the temporary file {} is \
-                             left)",
+            match mkdirat(directory, &name, DIRECTORY_MODE) {
+                Ok(()) => {
+                    let flags =
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                    let (stat, _held) = openat(directory, &name, flags, Mode::empty())
+                        .and_then(|opened| Ok((fstat(&opened)?, opened)))
+                        .map_err(|err| anyhow!(
+                            "cannot tell who owns what is made: {err} (the temporary directory {} is left)",
                             escaped_path(Path::new(&name))
-                        )),
-                        (Ok(_), Err(left)) => Err(anyhow!(
-                            "the temporary file {} was not removed: {left}",
+                        ))?;
+                    let inode = inode_of(&stat);
+                    remove_directory(directory, &name, inode).map_err(|err| {
+                        anyhow!(
+                            "the temporary directory {} was not removed: {err}",
                             escaped_path(Path::new(&name))
-                        )),
-                    };
+                        )
+                    })?;
+                    return Ok((inode.0, stat.st_uid));
                 }
                 Err(Errno::EXIST) => {}
                 Err(err) => return Err(anyhow!("cannot tell who owns what is made: {err}")),
@@ -1495,7 +1484,7 @@ impl Output {
             if let Err((wide, why)) = made_alone
                 && !(wide && self.wider_modes)
             {
-                let left = match remove_own(directory, &name, inode, AtFlags::REMOVEDIR) {
+                let left = match remove_directory(directory, &name, inode) {
                     Ok(()) => String::new(),
                     Err(err) => format!(
                         " (and the temporary directory {} was not removed: {err})",
@@ -1512,7 +1501,7 @@ impl Output {
                 name,
                 inode,
                 fd,
-                made_entry: std::sync::atomic::AtomicBool::new(false),
+                entry_inode: Mutex::new(None),
             });
         }
 
@@ -1524,16 +1513,20 @@ impl Output {
     fn remove_private(&self, directory: &OwnedFd, private: &Private) -> Result<()> {
         // What it made in it, if anything, and the directory while its name
         // names it: what took the name is not the restore's to remove.
-        let inside = if private.made_entry.load(Ordering::Relaxed) {
-            match unlinkat(&private.fd, PRIVATE_ENTRY, AtFlags::empty()) {
+        let inode = *private
+            .entry_inode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let inside = if let Some(inode) = inode {
+            match remove_own(private, OsStr::new(PRIVATE_ENTRY), inode) {
                 Ok(()) | Err(Errno::NOENT) => Ok(()),
                 Err(err) => Err(err),
             }
         } else {
             Ok(())
         };
-        let removed = inside
-            .and_then(|()| remove_own(directory, &private.name, private.inode, AtFlags::REMOVEDIR));
+        let removed =
+            inside.and_then(|()| remove_directory(directory, &private.name, private.inode));
         match removed {
             Ok(()) | Err(Errno::NOENT) => {
                 self.files().staged.remove(&private.inode);
@@ -1651,7 +1644,7 @@ impl Output {
     /// Make a file in `directory` under a name that nothing has, to write what
     /// will be put in place under the name of a restored file. With the file,
     /// its name and what it is, which is known as a temporary file from now.
-    fn create_temporary(&self, directory: &OwnedFd) -> Result<(Temporary, OwnedFd)> {
+    fn create_temporary(&self, private: &Private) -> Result<(Temporary, OwnedFd)> {
         // Read as well: the content of a file that is in place is the one to
         // copy to the other files that have it.
         let flags =
@@ -1663,12 +1656,10 @@ impl Output {
         // restore, as the filesystem compares names.
         for _ in 0..TEMPORARY_NAMES_TRIED {
             let name = self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed));
-            match openat(directory, &name, flags, FILE_MODE) {
+            match openat(&private.fd, &name, flags, FILE_MODE) {
                 Ok(file) => {
                     // Asked to be its owner's alone, it is that before a byte
                     // is written, or the volume keeps no modes.
-                    // Nobody else knows its name to remove it: by the name
-                    // alone when it cannot be told.
                     let left =
                         |err: anyhow::Error, removed: std::result::Result<(), Errno>| match removed
                         {
@@ -1681,13 +1672,15 @@ impl Output {
                     let stat = match fstat(&file) {
                         Ok(stat) => stat,
                         Err(err) => {
-                            let removed = unlinkat(directory, &name, AtFlags::empty());
-                            return Err(left(anyhow!("cannot tell what was made: {err}"), removed));
+                            return Err(anyhow!(
+                                "cannot tell what was made: {err} (the temporary file {} is left)",
+                                escaped_path(Path::new(&name))
+                            ));
                         }
                     };
                     let inode = inode_of(&stat);
                     if !self.wider_modes && gives_more(permissions_of(&stat), 0o600) {
-                        let removed = remove_own(directory, &name, inode, AtFlags::empty());
+                        let removed = remove_own(private, &name, inode);
                         return Err(left(anyhow!("{WIDER}"), removed));
                     }
                     files.staged.insert(inode);
@@ -1706,7 +1699,7 @@ impl Output {
     #[allow(clippy::too_many_arguments)]
     fn put_in_place(
         &self,
-        from: &OwnedFd,
+        from: &Private,
         directory: &OwnedFd,
         file: Option<&File>,
         temporary: &Temporary,
@@ -1719,7 +1712,7 @@ impl Output {
         }
 
         let mut files = self.files();
-        let staged = statat(from, &temporary.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let staged = statat(&from.fd, &temporary.name, AtFlags::SYMLINK_NOFOLLOW)?;
         let identity = inode_of(&staged);
         if identity != temporary.inode || FileType::from_raw_mode(staged.st_mode) != kind {
             remove_substitution(from, &temporary.name, &staged)?;
@@ -1729,13 +1722,13 @@ impl Output {
         self.in_place(directory, name, kind, &files)?;
 
         let outcome = if self.overwrite {
-            renameat(from, &temporary.name, directory, name)?;
+            renameat(&from.fd, &temporary.name, directory, name)?;
             *moved = true;
             Published::Renamed
         } else {
             // Fails when the name is taken, also by what appeared after the
             // name was looked at: this is what keeps what exists.
-            match linkat(from, &temporary.name, directory, name, AtFlags::empty()) {
+            match linkat(&from.fd, &temporary.name, directory, name, AtFlags::empty()) {
                 Ok(()) => Published::Linked,
                 Err(Errno::EXIST) => return Ok(Published::Taken),
                 Err(err) => {
@@ -1747,10 +1740,16 @@ impl Output {
             }
         };
 
-        // A change can still happen between the identity check and the move.
+        // The public name can change during publication. Only the private
+        // stage is used for file cleanup.
+        #[cfg(test)]
+        AFTER_MOVE.with(|hook| {
+            if let Some(action) = hook.take() {
+                action();
+            }
+        });
         let now = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if inode_of(&now) != temporary.inode {
-            remove_substitution(directory, name, &now)?;
             return Err(anyhow!(
                 "what has its name now is not the file that was written: its directory was \
                  changed during the restore"
@@ -1880,25 +1879,39 @@ struct Private {
     name: OsString,
     inode: Inode,
     fd: OwnedFd,
-    /// Whether the link or the pipe was made in it.
-    made_entry: std::sync::atomic::AtomicBool,
+    /// The identity of the link or pipe made in it.
+    entry_inode: Mutex<Option<Inode>>,
 }
 
-fn remove_substitution(directory: &OwnedFd, name: &OsStr, stat: &rustix::fs::Stat) -> Result<()> {
-    let flags = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-        AtFlags::REMOVEDIR
+fn remove_substitution(private: &Private, name: &OsStr, stat: &rustix::fs::Stat) -> Result<()> {
+    let removed = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+        remove_directory(&private.fd, name, inode_of(stat))
     } else {
-        AtFlags::empty()
+        remove_own(private, name, inode_of(stat))
     };
-    match remove_own(directory, name, inode_of(stat), flags) {
+    match removed {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(err) => Err(anyhow!("cannot remove the substituted entry: {err}")),
     }
 }
 
+/// Remove a file in the private stage while its name still names it.
+fn remove_own(private: &Private, name: &OsStr, inode: Inode) -> std::result::Result<(), Errno> {
+    remove_checked(&private.fd, name, inode, AtFlags::empty())
+}
+
+/// Remove an empty directory this restore made, while its name still names it.
+fn remove_directory(
+    parent: &OwnedFd,
+    name: &OsStr,
+    inode: Inode,
+) -> std::result::Result<(), Errno> {
+    remove_checked(parent, name, inode, AtFlags::REMOVEDIR)
+}
+
 /// Remove `name` from `directory` while it is `inode`: what took the name
 /// since is left (as an error that says the name is taken).
-fn remove_own(
+fn remove_checked(
     directory: &OwnedFd,
     name: &OsStr,
     inode: Inode,
@@ -2036,7 +2049,7 @@ impl Staged {
         // Whether the temporary name is the file's no more: it was moved.
         let mut moved = false;
         let placed = output.put_in_place(
-            &self.staging.private.fd,
+            &self.staging.private,
             &self.directory,
             Some(&self.file),
             &self.temporary,
@@ -2091,10 +2104,9 @@ impl Staged {
         // Still there: the link left it, or a step before the move failed, or
         // the move was onto another name of the same file, which leaves it.
         let removed = match remove_own(
-            &self.staging.private.fd,
+            &self.staging.private,
             &self.temporary.name,
             self.temporary.inode,
-            AtFlags::empty(),
         ) {
             Ok(()) | Err(Errno::NOENT) => Ok(()),
             Err(Errno::EXIST) if moved => Ok(()),
@@ -2297,12 +2309,10 @@ fn open_root(
                 let stat = fstat(&made_directory)?;
                 if made && !wider_modes && gives_more(permissions_of(&stat), 0o700) {
                     // Nothing is left of a restore that does not begin.
-                    return Err(
-                        match remove_own(&directory, name, inode_of(&stat), AtFlags::REMOVEDIR) {
-                            Ok(()) => anyhow!("{WIDER}"),
-                            Err(err) => anyhow!("{WIDER} (and it was not removed: {err})"),
-                        },
-                    );
+                    return Err(match remove_directory(&directory, name, inode_of(&stat)) {
+                        Ok(()) => anyhow!("{WIDER}"),
+                        Err(err) => anyhow!("{WIDER} (and it was not removed: {err})"),
+                    });
                 }
                 root_made = made;
                 Ok(made_directory)
@@ -3490,6 +3500,43 @@ mod tests {
             assert!(fs::symlink_metadata(&temporary).is_err());
             assert!(fs::symlink_metadata(root.path().join("file")).is_err());
             assert_eq!(fs::read(&victim)?, b"unrelated");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replacement_at_the_public_name_is_reported_and_kept() -> Result<()> {
+        use std::{fs, os::unix::fs::FileExt};
+
+        for overwrite in [false, true] {
+            let root = tempfile::tempdir()?;
+            let output = open(root.path(), overwrite)?;
+            let public = root.path().join("file");
+            let replacement = root.path().join("replacement");
+            fs::write(&replacement, b"other writer")?;
+            let Stage::At(staged) = output.stage(&names(&["file"]))? else {
+                return Err(anyhow!("nothing was staged"));
+            };
+            staged.file().write_all_at(b"restored", 0)?;
+            let target = public.clone();
+            let moved = std::rc::Rc::new(std::cell::Cell::new(None));
+            let result = moved.clone();
+            AFTER_MOVE.set(Some(Box::new(move || {
+                result.set(Some(fs::rename(replacement, target)));
+            })));
+            let published = staged.publish(8);
+            moved
+                .take()
+                .ok_or_else(|| anyhow!("publication did not reach the move"))??;
+            let Err(err) = published else {
+                return Err(anyhow!("reported the replacement as restored"));
+            };
+            assert!(
+                err.to_string().contains("not the file that was written"),
+                "{err:#}"
+            );
+            assert_eq!(fs::read(&public)?, b"other writer");
+            assert_eq!(leftovers(root.path())?, Vec::<PathBuf>::new());
         }
         Ok(())
     }

@@ -18,6 +18,8 @@ mod packs;
 mod plan;
 mod planned;
 
+pub(super) use planned::scratch_root;
+
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
     engine::view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
@@ -399,9 +401,10 @@ pub async fn restore(
     else {
         return Ok(report);
     };
-    let scratch = (!files.is_empty())
-        .then(|| planned::scratch(options.temp_dir.as_deref().unwrap_or(&config_dir)))
-        .transpose()?;
+    let scratch = planned::prepare_scratch(
+        options.temp_dir.as_deref().unwrap_or(&config_dir),
+        !files.is_empty(),
+    )?;
     let keys = packs::PackKeys::new(public_key);
     let Place {
         output,
@@ -435,13 +438,9 @@ pub async fn restore(
     directories.sort_by(|a, b| a.path.cmp(&b.path));
     let made = make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
-    let restored = if let Some((directory, scratch)) = &scratch {
-        planned::restore_files(&context, files, directory.path(), scratch, &mut report).await
-    } else {
-        Ok(())
-    };
+    let restored = restore_with_scratch(&context, files, scratch, &mut report).await;
 
-    // Settle directories after files, links and pipes, with children first.
+    // Settle directories after files, links, pipes and scratch cleanup.
     make_specials(&context, &specials, &mut report).await;
     settle_directories(&context, made, &mut report).await;
     restored?;
@@ -452,6 +451,28 @@ pub async fn restore(
     report.wider.sort();
 
     Ok(report)
+}
+
+async fn restore_with_scratch(
+    context: &Context<'_>,
+    files: Vec<RestoreEntry>,
+    scratch: Option<(planned::WorkDirectory, crate::storage::spool::Scratch)>,
+    report: &mut RestoreReport,
+) -> Result<()> {
+    let Some((directory, scratch)) = scratch else {
+        return Ok(());
+    };
+    let restored = planned::restore_files(context, files, directory.path(), &scratch, report).await;
+    drop(scratch);
+    let path = directory.path().to_path_buf();
+    if let Err(err) = directory.close() {
+        let message = format!("cannot remove restore scratch: {err}");
+        if let Err(restoring) = restored {
+            return Err(restoring.context(format!("{}: {message}", escaped_path(&path))));
+        }
+        report.left_behind.push((path, message));
+    }
+    restored
 }
 
 /// The keys a restore of backup `name` reads with: from `mnemonic`, which
@@ -1340,7 +1361,7 @@ fn read_staged(
 
 #[cfg(test)]
 mod tests {
-    mod packs;
+    pub(super) mod packs;
 
     use super::*;
     use crate::{
@@ -1363,7 +1384,7 @@ mod tests {
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
 
-    struct Fixture {
+    pub(super) struct Fixture {
         tmp: TempRoot,
         cfg: PathBuf,
         src: PathBuf,
@@ -1374,7 +1395,7 @@ mod tests {
 
     /// A backup of the directory `src` with `dest_count` directories as
     /// destinations. Nothing is in the source yet, and no run was made.
-    fn backup(dest_count: usize) -> Result<Fixture> {
+    pub(super) fn backup(dest_count: usize) -> Result<Fixture> {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
@@ -1410,7 +1431,7 @@ mod tests {
 
     /// A backup whose source has `files` (names below the source, with their
     /// content), run once.
-    async fn backed_up(files: &[(&str, &[u8])], dest_count: usize) -> Result<Fixture> {
+    pub(super) async fn backed_up(files: &[(&str, &[u8])], dest_count: usize) -> Result<Fixture> {
         let fx = backup(dest_count)?;
         for (name, content) in files {
             fx.put(name, content)?;
@@ -1493,7 +1514,7 @@ mod tests {
         }
 
         /// A directory to restore into, which is not there yet.
-        fn out(&self, name: &str) -> PathBuf {
+        pub(super) fn out(&self, name: &str) -> PathBuf {
             self.tmp.path().join(name)
         }
 
@@ -1874,6 +1895,44 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scratch_inside_the_output_is_removed_before_settling_directories() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("locked/file", b"restored")?;
+        let source = fx.src.join("locked");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o555))?;
+        date(&source, 1_600_000_000, 123_456_789)?;
+        fx.run().await?;
+
+        let out = fx.out("scratch-inside-output");
+        let temp_dir = fx.restored(&out, "locked");
+        fs::create_dir_all(&temp_dir)?;
+        let selection =
+            select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
+        let report = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                temp_dir: Some(temp_dir.clone()),
+                into: out,
+                overwrite: true,
+                wider_modes: false,
+            },
+        )
+        .await?;
+
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(look(&temp_dir)?, look(&source)?);
+        assert_eq!(fs::read(temp_dir.join("file"))?, b"restored");
+        assert_eq!(
+            fs::read_dir(temp_dir.join(planned::SCRATCH_ROOT))?.count(),
+            0
+        );
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(source, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
 

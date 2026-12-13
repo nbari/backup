@@ -780,7 +780,7 @@ async fn interrupted_s3_bulk_bodies_are_retried_by_extent() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_failed_s3_source_is_skipped_for_later_packs() -> Result<()> {
+async fn a_503_leaves_the_s3_source_available_for_later_packs() -> Result<()> {
     let fx = backup(1)?;
     let a = b"in the first pack";
     let b = b"in another pack";
@@ -799,12 +799,145 @@ async fn a_failed_s3_source_is_skipped_for_later_packs() -> Result<()> {
             mock::Reply::error(503, "ServiceUnavailable").into()
         })
     });
-    let report = fx.restore_all(&fx.out("source-down")).await?;
-    assert_eq!((report.restored, report.failed.len()), (0, 2), "{report:?}");
+    let out = fx.out("one-pack-unavailable");
+    let report = fx.restore_all(&out).await?;
+    assert_eq!((report.restored, report.failed.len()), (1, 1), "{report:?}");
+    let [(path, reason)] = report.failed.as_slice() else {
+        return Err(anyhow!("expected one failed file"));
+    };
+    assert_eq!(path, &fx.src.join("a"));
+    assert!(
+        reason.contains("s3://mock/bucket/") && reason.contains("503"),
+        "{reason}"
+    );
+    assert_eq!(fs::read(fx.restored(&out, "b"))?, b);
     assert!(attempts.load(std::sync::atomic::Ordering::Relaxed) > 0);
     let requests = reads.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(requests.is_empty(), "{requests:?}");
+    assert_eq!(*requests, [(second.hash.to_string(), None)]);
 
+    Ok(())
+}
+
+pub(in crate::engine::restore) fn read_context<'a>(
+    fx: &Fixture,
+    out: &'a Path,
+    sources: &'a [Source],
+) -> Result<Context<'a>> {
+    let catalog = fx.catalog()?;
+    let (private_key, naming_key) = keys_of(&catalog, &fx.mnemonic, "t")?;
+    let keys = crate::engine::restore::packs::PackKeys::new(catalog.public_key()?);
+    Ok(Context {
+        catalog,
+        private_key,
+        naming_key,
+        sources,
+        keys,
+        output: Output::open(out, output::OutputOptions::default())?,
+        root: out,
+        kept_out: &[],
+        owner: false,
+    })
+}
+
+#[tokio::test]
+async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -> Result<()> {
+    use crate::engine::restore::packs::{Event, WATCH};
+    use crate::storage::s3::{S3Store, target::S3Target};
+    use rand::RngExt;
+
+    let fx = backup(1)?;
+    // A bound socket that never listens reliably refuses connections.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    let config = fx.cfg.join("s3.yml");
+    fs::write(
+        &config,
+        format!(
+            "hosts:\n  refused:\n    endpoint: http://{}\n    region: us-east-1\n    access_key: AKIA\n    secret_key: secret\n",
+            socket.local_addr()?,
+        ),
+    )?;
+
+    let filler: Vec<u8> = rand::rng().random_iter().take(300 * 1024).collect();
+    let a = pack_chunks(&fx, &[b"a head", &filler, b"a tail"]).await?;
+    let b = pack_chunks(&fx, &[b"b head", &filler, b"b tail"]).await?;
+    let c = pack_chunks(&fx, &[b"healthy"]).await?;
+    put_manifest(&fx, "a", &[b"a head", b"a tail"])?;
+    put_manifest(&fx, "b", &[b"b head", b"b tail"])?;
+    fx.put("c", b"healthy")?;
+    fx.run().await?;
+    let [dest] = fx.dests.as_slice() else {
+        return Err(anyhow!("expected a single destination"));
+    };
+    for pack in [&a, &b] {
+        fs::remove_file(crate::engine::testing::pack_path(dest, pack.hash)?)?;
+    }
+    let destinations = fx.destination_ids()?;
+    let [recorded] = destinations.as_slice() else {
+        return Err(anyhow!("expected one recorded destination"));
+    };
+    let primary = *recorded;
+    let local = -1;
+    let target = S3Target::parse("s3://refused/bucket")?;
+    let sources = [
+        Source {
+            id: primary,
+            name: target.to_string(),
+            store: Store::S3(S3Store::open(
+                &target,
+                &Namespace::of(&fx.catalog()?.public_key()?),
+                &config,
+            )?),
+        },
+        Source {
+            id: local,
+            name: "local copy".to_string(),
+            store: Store::Local(LocalStore::new(namespace_dir(dest)?)),
+        },
+    ];
+    let out = fx.out("refused-source");
+    let context = read_context(&fx, &out, &sources)?;
+    let selection = select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
+    let scratch = planned::prepare_scratch(&fx.cfg, true)?;
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = attempts.clone();
+    let mut report = RestoreReport::default();
+    WATCH
+        .scope(
+            Arc::new(move |event, hash| {
+                if let Event::Attempt(id) = event {
+                    observed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((hash, id));
+                }
+            }),
+            restore_with_scratch(&context, selection.files, scratch, &mut report),
+        )
+        .await?;
+    drop(socket);
+
+    assert_eq!((report.restored, report.failed.len()), (1, 2), "{report:?}");
+    let attempts = attempts.lock().unwrap_or_else(PoisonError::into_inner);
+    for (hash, expected) in [
+        (a.hash, vec![primary, local, local]),
+        (b.hash, vec![local, local, primary]),
+        (c.hash, vec![local]),
+    ] {
+        let actual: Vec<_> = attempts
+            .iter()
+            .filter_map(|&(pack, id)| (pack == hash).then_some(id))
+            .collect();
+        assert_eq!(actual, expected, "{attempts:?}");
+    }
+    let Some((_, reason)) = report.failed.iter().find(|(path, _)| path.ends_with("b")) else {
+        return Err(anyhow!("missing failed file b"));
+    };
+    assert!(
+        reason.contains("s3://refused/bucket") && reason.contains("the connection failed"),
+        "{reason}"
+    );
+    assert_eq!(fs::read(fx.restored(&out, "c"))?, b"healthy");
     Ok(())
 }
 

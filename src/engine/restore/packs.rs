@@ -8,7 +8,7 @@ use crate::{
     db::sqlite::SqliteCatalog,
     storage::{
         BlobStore, ObjectKey, OtherLength, Store,
-        s3::error::{Kind, S3Error},
+        s3::error::{Kind, Op, S3Error},
         spool::{Scratch, Spooled},
     },
     utils::{chunk::PackKey, hash::BlobDigest},
@@ -30,6 +30,7 @@ const KEY_CACHE_LEN: usize = 16;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
+    Attempt(i64),
     Fetching,
     Fetched,
     Decoding,
@@ -149,7 +150,10 @@ impl Request {
 
     async fn fetch(&self, store: &Store, scratch: &Scratch) -> Result<Spooled> {
         #[cfg(test)]
-        notify(Event::Fetching, &self.key);
+        {
+            notify(Event::Attempt(self.source), &self.key);
+            notify(Event::Fetching, &self.key);
+        }
         let pending = scratch.spool();
         let spool = if self.whole {
             store
@@ -254,84 +258,46 @@ impl<'a, 'b> Reads<'a, 'b> {
         } else {
             next_range(self.plan, pack, start)?
         };
-        Ok(range.map(|range| {
-            // Earlier chunks may have narrowed this request while it was
-            // in flight. The superset still holds every needed byte.
-            if let Some(ahead) = &self.ahead
-                && ahead.request.pack == pack.id
-                && ahead.request.source == source.id
-                && ahead.request.range.start >= start
-                && ahead.request.range.start <= range.start
-                && ahead.request.range.end >= range.end
-            {
-                return ahead.request.clone();
-            }
-            Request::new(pack, source, range, whole)
-        }))
+        Ok(range.map(|range| Request::new(pack, source, range, whole)))
     }
 
-    async fn fetch(&mut self, source: &Source, request: &Request) -> Result<Spooled> {
-        if self
-            .ahead
-            .as_ref()
-            .is_some_and(|ahead| ahead.request == *request)
-            && let Some(mut ahead) = self.ahead.take()
-        {
-            return (&mut ahead.task).await?;
+    fn take_prefetch(&mut self, request: &Request) -> Option<Prefetch> {
+        let ahead = self.ahead.as_ref()?;
+        if ahead.request.pack != request.pack {
+            return None;
         }
-        if self
-            .ahead
-            .as_ref()
-            .is_some_and(|ahead| ahead.request.pack == request.pack)
-            && let Some((id, err)) = self.settle_prefetch().await
-            && id == source.id
-        {
-            return Err(err);
-        }
-        request.fetch(&source.store, self.scratch).await
+        let covers = ahead.request.range.start <= request.range.start
+            && ahead.request.range.end >= request.range.end;
+        self.ahead.take().filter(|_| covers)
     }
 
-    async fn settle_prefetch(&mut self) -> Option<(i64, anyhow::Error)> {
-        if let Some(mut ahead) = self.ahead.take() {
-            // A blocking backend may still be filling the spool. Let it
-            // finish before another request takes its slot.
-            if let Ok(Err(err)) = (&mut ahead.task).await
-                && source_failed(&err)
-            {
-                self.down.insert(ahead.request.source);
-                return Some((ahead.request.source, err));
-            }
-        }
-        None
-    }
-
-    /// Try recorded holders before the remaining destinations.
+    /// Try reachable destinations first, with recorded holders first in each group.
     pub async fn read_pack(
         &mut self,
         pack: &Pack,
         next: Option<&Pack>,
         mut consume: impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<()> {
-        for recorded in [true, false] {
-            for source in self.context.sources {
-                if self.plan.bytes_needed(pack.id)? == 0 {
-                    break;
-                }
-                if self.down.contains(&source.id)
-                    || self.plan.holder(pack.id, source.id)? != recorded
-                {
-                    continue;
-                }
-                self.read_source(pack, next, source, u8::from(!recorded), &mut consume)
-                    .await?;
+        // Snapshot the order so a newly failed source is tried only once.
+        let mut sources = Vec::with_capacity(self.context.sources.len());
+        for source in self.context.sources {
+            let recorded = self.plan.holder(pack.id, source.id)?;
+            sources.push((self.down.contains(&source.id), u8::from(!recorded), source));
+        }
+        sources.sort_by_key(|&(down, priority, _)| (down, priority));
+        for (_, priority, source) in sources {
+            if self.plan.bytes_needed(pack.id)? == 0 {
+                break;
             }
+            self.read_source(pack, next, source, priority, &mut consume)
+                .await?;
         }
         if self
             .ahead
             .as_ref()
             .is_some_and(|ahead| ahead.request.pack == pack.id)
         {
-            let _ = self.settle_prefetch().await;
+            self.ahead = None;
         }
         Ok(())
     }
@@ -345,9 +311,26 @@ impl<'a, 'b> Reads<'a, 'b> {
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<()> {
         let mut end = 0;
-        while let Some(request) = self.request(pack, source, end)? {
+        while let Some(mut request) = self.request(pack, source, end)? {
+            let fetched = if let Some(mut ahead) = self.take_prefetch(&request) {
+                let result = (&mut ahead.task)
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(std::convert::identity);
+                if ahead.request.source == source.id {
+                    request = ahead.request.clone();
+                    result
+                } else if let Ok(blob) = result {
+                    self.decode_prefetch(pack, &ahead.request, &blob, consume)?;
+                    continue;
+                } else {
+                    request.fetch(&source.store, self.scratch).await
+                }
+            } else {
+                request.fetch(&source.store, self.scratch).await
+            };
             end = request.range.end;
-            match self.fetch(source, &request).await {
+            match fetched {
                 Ok(blob) => {
                     if self.ahead.is_none() {
                         if let Some(ahead) = self.request(pack, source, end)? {
@@ -356,39 +339,68 @@ impl<'a, 'b> Reads<'a, 'b> {
                             self.prefetch_next_pack(next)?;
                         }
                     }
-                    let damaged = request.whole && blob.digest().hash != *pack.hash.as_bytes();
-                    tracing::debug!(key = %request.key, range = ?request.range, prefetch = self.ahead.is_some(), "decoding restore bytes");
-                    #[cfg(test)]
-                    notify(Event::Decoding, &request.key);
-                    decode(
-                        self.context,
-                        self.plan,
-                        pack,
-                        source,
-                        request.range,
-                        &blob,
-                        priority,
-                        damaged,
-                        consume,
-                    )?;
-                    #[cfg(test)]
-                    notify(Event::Decoded, &request.key);
+                    self.decode(pack, source, &request, &blob, priority, consume)?;
                 }
                 Err(err) => {
-                    let retry = retry_extents(&err);
                     if self.record_failure(pack, source, request.range.clone(), priority, &err)? {
                         break;
                     }
-                    if retry {
-                        self.read_extents(pack, source, request.range, priority, consume)
-                            .await?;
-                    }
-                    if self.down.contains(&source.id) {
+                    if retry_extents(&err)
+                        && self
+                            .read_extents(pack, source, request.range, priority, consume)
+                            .await?
+                    {
                         break;
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    fn decode_prefetch(
+        &self,
+        pack: &Pack,
+        request: &Request,
+        blob: &Spooled,
+        consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        let source = self
+            .context
+            .sources
+            .iter()
+            .find(|source| source.id == request.source)
+            .context("the prefetched pack has no source")?;
+        let priority = u8::from(!self.plan.holder(pack.id, source.id)?);
+        self.decode(pack, source, request, blob, priority, consume)
+    }
+
+    fn decode(
+        &self,
+        pack: &Pack,
+        source: &Source,
+        request: &Request,
+        blob: &Spooled,
+        priority: u8,
+        consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        let damaged = request.whole && blob.digest().hash != *pack.hash.as_bytes();
+        tracing::debug!(key = %request.key, range = ?request.range, prefetch = self.ahead.is_some(), "decoding restore bytes");
+        #[cfg(test)]
+        notify(Event::Decoding, &request.key);
+        decode(
+            self.context,
+            self.plan,
+            pack,
+            source,
+            request.range.clone(),
+            blob,
+            priority,
+            damaged,
+            consume,
+        )?;
+        #[cfg(test)]
+        notify(Event::Decoded, &request.key);
         Ok(())
     }
 
@@ -399,7 +411,7 @@ impl<'a, 'b> Reads<'a, 'b> {
         range: Range<u64>,
         priority: u8,
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut after = (-1, 0);
         loop {
             let mut more = false;
@@ -412,7 +424,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                 }
                 let start = u64::try_from(encoding.offset)?;
                 let request = Request::new(pack, source, start..start + encoding.digest.len, false);
-                match self.fetch(source, &request).await {
+                match request.fetch(&source.store, self.scratch).await {
                     Ok(blob) => accept(
                         self.plan,
                         &encoding,
@@ -420,15 +432,15 @@ impl<'a, 'b> Reads<'a, 'b> {
                         (source, pack, priority),
                         consume,
                     )?,
-                    Err(err) if source_failed(&err) => {
+                    Err(err) if connection_failed(&err) => {
                         self.record_failure(pack, source, range, priority, &err)?;
-                        return Ok(());
+                        return Ok(true);
                     }
                     Err(_err) => {} // The failed bulk read already explains this range.
                 }
             }
             if !more {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -442,10 +454,12 @@ impl<'a, 'b> Reads<'a, 'b> {
         err: &anyhow::Error,
     ) -> Result<bool> {
         let reason = format!("{}: pack {}: {err:#}", source.name, pack.hash);
+        let down = connection_failed(err);
+        // A connection failure ends this source's attempt for the pack.
+        let range = if down { 0..pack.len } else { range };
         self.plan.range_error(pack.id, range, priority, &reason)?;
-        let down = source_failed(err);
         if down {
-            tracing::debug!(destination = %source.name, %reason, "skipping failed restore source");
+            tracing::debug!(destination = %source.name, %reason, "deprioritizing restore source after a connection failure");
             self.down.insert(source.id);
         }
         Ok(down)
@@ -465,11 +479,17 @@ fn retry_extents(err: &anyhow::Error) -> bool {
         )
 }
 
-fn source_failed(err: &anyhow::Error) -> bool {
-    matches!(
-        s3_kind(err),
-        Some(Kind::Transport | Kind::Timeout | Kind::Server(_) | Kind::Throttled)
-    )
+fn connection_failed(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<S3Error>(),
+            Some(S3Error {
+                op: Op::Get,
+                kind: Kind::Transport,
+                ..
+            })
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -563,4 +583,156 @@ fn open(
             Ok(opened.plaintext)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engine::{
+            restore::{
+                planned,
+                tests::{Fixture, backed_up, packs::read_context},
+            },
+            testing::namespace_dir,
+        },
+        storage::local::LocalStore,
+    };
+
+    const CONTENT: &[u8] = b"content in one prefetched pack";
+
+    fn two_sources(fx: &Fixture) -> Result<[Source; 2]> {
+        let namespace = namespace_dir(&fx.out("dest0"))?;
+        Ok([1, 2].map(|id| Source {
+            id,
+            name: format!("source {id}"),
+            store: Store::Local(LocalStore::new(namespace.clone())),
+        }))
+    }
+
+    fn one_pack(context: &Context<'_>, path: &std::path::Path) -> Result<(Plan, Pack)> {
+        let plan = Plan::new(&context.catalog, path)?;
+        let files = context.catalog.restore_entries(1)?;
+        let entry = files.first().context("missing file on record")?;
+        plan.add(0, entry.hash)?;
+        plan.build()?;
+        let pack = plan.next_pack()?.context("missing pack in plan")?;
+        Ok((plan, pack))
+    }
+
+    #[tokio::test]
+    async fn a_covering_prefetch_is_used_from_another_source() -> Result<()> {
+        let fx = backed_up(&[("f", CONTENT)], 1).await?;
+        let sources @ [_, alternate] = &two_sources(&fx)?;
+        let out = fx.out("out");
+        let context = read_context(&fx, &out, sources)?;
+        let (directory, scratch) = planned::scratch(&fx.out("cfg"))?;
+        let (plan, pack) = one_pack(&context, directory.path())?;
+        let mut reads = Reads::new(&context, &plan, &scratch);
+        let request = reads
+            .request(&pack, alternate, 0)?
+            .context("missing request")?;
+        let attempts = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let observed = attempts.clone();
+        WATCH
+            .scope(
+                std::sync::Arc::new(move |event, _| {
+                    if let Event::Attempt(id) = event
+                        && let Ok(mut observed) = observed.lock()
+                    {
+                        observed.push(id);
+                    }
+                }),
+                async {
+                    reads.prefetch(alternate, request);
+                    reads
+                        .read_pack(&pack, None, |_, bytes, unrecorded| {
+                            assert_eq!(bytes, CONTENT);
+                            assert!(unrecorded);
+                            Ok(())
+                        })
+                        .await
+                },
+            )
+            .await?;
+
+        assert_eq!(
+            *attempts
+                .lock()
+                .map_err(|_| anyhow::anyhow!("attempt lock failed"))?,
+            [alternate.id]
+        );
+        assert_eq!(plan.bytes_needed(pack.id)?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_prefetch_from_another_source_is_ignored() -> Result<()> {
+        let fx = backed_up(&[("f", CONTENT)], 1).await?;
+        let sources @ [_, alternate] = &two_sources(&fx)?;
+        let out = fx.out("out");
+        let context = read_context(&fx, &out, sources)?;
+        let (directory, scratch) = planned::scratch(&fx.out("cfg"))?;
+        let (plan, pack) = one_pack(&context, directory.path())?;
+        let mut reads = Reads::new(&context, &plan, &scratch);
+        let request = reads
+            .request(&pack, alternate, 0)?
+            .context("missing request")?;
+        let err = S3Error {
+            op: Op::Get,
+            kind: Kind::Transport,
+            destination: alternate.name.clone(),
+            object: pack.hash.to_string(),
+        };
+        reads.ahead = Some(Prefetch {
+            request,
+            task: tokio::spawn(async move { Err(err.into()) }),
+        });
+
+        reads
+            .read_pack(&pack, None, |_, bytes, _| {
+                assert_eq!(bytes, CONTENT);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(plan.bytes_needed(pack.id)?, 0);
+        assert_eq!(reads.down, HashSet::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_incompatible_prefetch_is_aborted_without_waiting_for_it() -> Result<()> {
+        let fx = backed_up(&[("f", CONTENT)], 1).await?;
+        let sources @ [primary, _] = &two_sources(&fx)?;
+        let out = fx.out("out");
+        let context = read_context(&fx, &out, sources)?;
+        let (directory, scratch) = planned::scratch(&fx.out("cfg"))?;
+        let (plan, pack) = one_pack(&context, directory.path())?;
+        let mut reads = Reads::new(&context, &plan, &scratch);
+        let mut request = reads
+            .request(&pack, primary, 0)?
+            .context("missing request")?;
+        request.range.end -= 1;
+        let (active, closed) = tokio::sync::oneshot::channel::<()>();
+        reads.ahead = Some(Prefetch {
+            request,
+            task: tokio::spawn(async move {
+                let _active = active;
+                std::future::pending().await
+            }),
+        });
+
+        let deadline = std::time::Duration::from_secs(5);
+        tokio::time::timeout(
+            deadline,
+            reads.read_pack(&pack, None, |_, bytes, _| {
+                assert_eq!(bytes, CONTENT);
+                Ok(())
+            }),
+        )
+        .await??;
+        assert!(tokio::time::timeout(deadline, closed).await?.is_err());
+        assert_eq!(plan.bytes_needed(pack.id)?, 0);
+        Ok(())
+    }
 }

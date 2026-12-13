@@ -13,9 +13,10 @@ use crate::{
         destination,
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
+        restore::scratch_root,
         walk::{
-            Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
-            unmounted_above, unmounted_at, volume_gone, volume_of, walk,
+            ExcludedTree, Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity,
+            open_plainly, unmounted_above, unmounted_at, volume_gone, volume_of, walk_excluding,
         },
         wkey,
         write::{Place, Recorder, Wrote, reconcile},
@@ -1102,6 +1103,10 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         .collect();
 
     for directory in directories {
+        if key_caches.scratch.contains_path(directory) {
+            log_restore_scratch(skipped_files_log, directory, &mut queued).await?;
+            continue;
+        }
         walk_source(
             directory,
             &mounts,
@@ -1118,6 +1123,10 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         // Already queued by a directory walk, or listed twice. A relative path is
         // never matched against the walk, so it is always reported.
         if file.is_absolute() && !pending_files.remove(file.as_path()) {
+            continue;
+        }
+        if key_caches.scratch.contains_path(file) {
+            log_restore_scratch(skipped_files_log, file, &mut queued).await?;
             continue;
         }
         let mut parent_mount = None;
@@ -1222,7 +1231,7 @@ async fn walk_source(
         root_mount,
         ..mounts.clone()
     };
-    for walked in walk(directory, ignore_rules, mounts) {
+    for walked in walk_excluding(directory, ignore_rules, mounts, Some(&key_caches.scratch)) {
         match walked {
             // Told before anything on it is: its files are compared with
             // the cache as it asks.
@@ -1416,6 +1425,8 @@ const OBSERVATIONS_OF_A_LINK: usize = 3;
 /// The key caches of the configuration directory ([`wkey`]), which a run
 /// never stores, not even sealed: they hold the keys a run needs.
 struct KeyCaches {
+    /// The restore scratch tree in the configuration directory.
+    scratch: ExcludedTree,
     /// The canonical configuration directory. The scan reaches a source by its
     /// canonical path, so a file in it is a key cache by its name
     /// ([`wkey::is_key_cache_name`]).
@@ -1465,6 +1476,7 @@ impl KeyCaches {
             }
         }
         Ok(Self {
+            scratch: ExcludedTree::new(scratch_root(&directory)),
             directory,
             files,
             _held: held,
@@ -1620,8 +1632,10 @@ impl KeyCaches {
     /// Nothing is a key cache.
     #[cfg(test)]
     fn none() -> Self {
+        let directory = PathBuf::from("/no/configuration/directory");
         Self {
-            directory: PathBuf::from("/no/configuration/directory"),
+            scratch: ExcludedTree::new(scratch_root(&directory)),
+            directory,
             files: HashSet::new(),
             _held: Vec::new(),
         }
@@ -1662,6 +1676,17 @@ async fn leave_out_configured(
             Ok(true)
         }
     }
+}
+
+async fn log_restore_scratch(
+    skipped_files_log: &Path,
+    path: &Path,
+    queued: &mut QueuedScan,
+) -> Result<()> {
+    let message = format!("Restore scratch left out: {}", escaped_path(path));
+    log_skipped_entry(skipped_files_log, &message).await?;
+    queued.reported_entries += 1;
+    Ok(())
 }
 
 async fn log_publication_file(skipped_files_log: &Path, path: &Path) -> Result<()> {
@@ -2277,6 +2302,7 @@ mod tests {
 
     use super::*;
     use crate::engine::walk::BACKUP_IGNORE_FILE;
+    use crate::engine::walk::walk;
     use crate::{
         db::sqlite::{RestoreEntry, SqliteCatalog},
         engine::testing::{TempRoot, first_pack, pack_path, record_test_contents},
@@ -4609,6 +4635,62 @@ mod tests {
         assert!(
             log.contains(&linked.join("other.wkey").display().to_string()),
             "{log}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_configuration_directory_restore_scratch_is_left_out() -> Result<()> {
+        use crate::engine::create::{CreateBackupRequest, created as create};
+
+        let tmp = TempRoot::new()?;
+        let src = std::fs::canonicalize(tmp.path())?.join("src");
+        let cfg = src.join("cfg");
+        let scratch = scratch_root(&cfg);
+        let work = scratch.join("work-1234567890ABCDEF");
+        let data = src.join(".backup-restore");
+        let same_named_file = src.join("files").join(".backup-restore");
+        fs::create_dir_all(&work)?;
+        fs::write(work.join("plan.sqlite"), b"restore plan")?;
+        fs::create_dir_all(&data)?;
+        fs::write(data.join("document"), b"user file")?;
+        fs::create_dir_all(src.join("files"))?;
+        fs::write(&same_named_file, b"also a user file")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        let result = run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::none(),
+            dry_run: false,
+            rehash: false,
+            unchecked: Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+            progress: None,
+            naming_key: keys.naming_key,
+            catalog_key: keys.catalog_key,
+        })
+        .await?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let files = catalog.restore_entries(result.version)?;
+        let directories = catalog.other_entries(result.version)?;
+        for path in [data.join("document"), same_named_file] {
+            assert!(files.iter().any(|entry| entry.path == path), "{path:?}");
+        }
+        assert!(directories.iter().any(|entry| entry.path == data));
+        assert!(files.iter().all(|entry| !entry.path.starts_with(&scratch)));
+        assert!(
+            directories
+                .iter()
+                .all(|entry| !entry.path.starts_with(&scratch))
         );
         Ok(())
     }
