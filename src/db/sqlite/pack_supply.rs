@@ -845,7 +845,8 @@ mod tests {
 
     #[test]
     fn plan_history_uses_a_file_backed_index_per_pack_and_destination() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        // SQLite names its file by the canonical path (/private/var on macOS).
+        let dir = crate::engine::testing::TempRoot::new()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
         let path = dir.path().join("plan.sqlite");
         std::fs::File::create_new(&path)?;
