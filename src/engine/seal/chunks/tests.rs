@@ -4,13 +4,13 @@ use crate::{
     db::sqlite::{Recorded, ScanRecord, ScannedFile, SqliteCatalog},
     engine::pack::pool::PackPool,
     storage::spool::Scratch,
-    utils::{chunk::PackKey, hash::blake3_keyed_bytes},
+    utils::{chunk::PackKey, cutter::gear_table, hash::blake3_keyed_bytes},
 };
 use rusqlite::Connection;
 use std::{fs, sync::Arc};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const CHUNK_LEN: usize = 1 << 20;
+const CHUNK_LEN: usize = MAX_CHUNK_LEN;
 
 #[test]
 fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
@@ -22,6 +22,7 @@ fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
     let stop = AtomicBool::default();
     let result = sealing.chunk_opened(
         &mut file,
+        &gear_table(&sealing.naming_key),
         |hash, bytes| {
             worker.seal(hash, bytes, &sealing.naming_key, |_| {
                 stop.store(true, Ordering::Relaxed);
@@ -48,22 +49,29 @@ fn sealing(dir: &Path, key: &StaticSecret) -> Sealing {
 }
 
 #[test]
-fn a_file_changed_during_resealing_supplies_only_matching_chunks() -> Result<()> {
+fn resealing_a_changed_file_supplies_only_matching_chunks_at_its_old_cuts() -> Result<()> {
+    const OLD_CHUNK_LEN: usize = 1 << 20;
     let dir = TempRoot::new()?;
     let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
-    let scanned = vec![1; CHUNK_LEN + 1];
+    let scanned = vec![1; OLD_CHUNK_LEN + 1];
     fs::write(&path, &scanned)?;
     let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
     let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
     let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
-    let (_, manifest) = sealing.chunk_opened(
-        fs::File::open(&path)?,
-        |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(false)),
-        &AtomicBool::default(),
-    )??;
-    catalog.record_content(&id, manifest.size(), manifest)?;
+    let manifest = scanned
+        .chunks(OLD_CHUNK_LEN)
+        .enumerate()
+        .map(|(seq, chunk)| {
+            Ok(ManifestChunk {
+                seq: seq as u64,
+                offset: (seq * OLD_CHUNK_LEN) as u64,
+                hash: ChunkHash::of(chunk, &sealing.naming_key),
+                size: chunk.len() as u64,
+            })
+        });
+    catalog.record_content(&id, scanned.len() as u64, manifest)?;
     let mut rewrite = Some(fs::OpenOptions::new().write(true).open(&path)?);
     let mut changed = Ok(());
     let outcome = sealing.reseal(
@@ -74,7 +82,7 @@ fn a_file_changed_during_resealing_supplies_only_matching_chunks() -> Result<()>
             if let Some(mut file) = rewrite.take() {
                 use std::io::{Seek, SeekFrom};
                 changed = file
-                    .seek(SeekFrom::Start(CHUNK_LEN as u64))
+                    .seek(SeekFrom::Start(OLD_CHUNK_LEN as u64))
                     .and_then(|_| file.write_all(b"!"));
             }
             Ok(true)
@@ -87,6 +95,10 @@ fn a_file_changed_during_resealing_supplies_only_matching_chunks() -> Result<()>
     worker.finish()?;
     let pack = packs.try_recv()?;
     assert_eq!(pack.proposal.entries.len(), 1);
+    assert_eq!(
+        pack.proposal.entries.first().map(|entry| entry.size),
+        Some(OLD_CHUNK_LEN as u64)
+    );
     pack.claims.release();
     Ok(())
 }
@@ -107,6 +119,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
+        &gear_table(&sealing.naming_key),
         |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(true)),
         &AtomicBool::default(),
     )??;
@@ -191,6 +204,7 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
+        &gear_table(&sealing.naming_key),
         |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(false)),
         &AtomicBool::default(),
     )??;
@@ -226,6 +240,7 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
             assert!(shared.checkout().is_none());
             let (found, manifest) = sealing.chunk_opened(
                 fs::File::open(&path)?,
+                &gear_table(&sealing.naming_key),
                 |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(true)),
                 &AtomicBool::default(),
             )??;
@@ -267,6 +282,7 @@ fn a_manifest_can_skip_every_encoding() -> Result<()> {
         let mut asked = 0;
         let (found, manifest) = sealing.chunk_opened(
             fs::File::open(&path)?,
+            &gear_table(&sealing.naming_key),
             |hash, bytes| {
                 worker.seal(hash, bytes, &sealing.naming_key, |_| {
                     asked += 1;
@@ -323,6 +339,7 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
         let id = blake3_keyed_bytes(bytes, &sealing.naming_key);
         let (found, manifest) = sealing.chunk_opened(
             fs::File::open(&path)?,
+            &gear_table(&sealing.naming_key),
             |hash, bytes| worker.seal(hash, bytes, &sealing.naming_key, |_| Ok(true)),
             &AtomicBool::default(),
         )??;

@@ -9,8 +9,12 @@ use crate::{
         spool::Scratch,
         store_pack,
     },
-    utils::chunk::{MAX_CHUNK_LEN, MIN_ENCODING_LEN, framed_len},
+    utils::{
+        chunk::{MAX_CHUNK_LEN, MIN_ENCODING_LEN, framed_len},
+        cutter::uncut_bytes,
+    },
 };
+use anyhow::Context as _;
 use rusqlite::{Connection, params};
 use std::sync::PoisonError;
 
@@ -84,7 +88,10 @@ async fn unchanged_and_changed_versions_restore_their_content() -> Result<()> {
 #[tokio::test]
 async fn a_tampered_pack_fails_only_files_that_need_the_damaged_chunk() -> Result<()> {
     let fx = backup(1)?;
-    let mut large = vec![b'a'; 1024 * 1024];
+    let byte = uncut_bytes(&fx.naming_key)
+        .next()
+        .context("missing fixture byte")?;
+    let mut large = vec![byte; MAX_CHUNK_LEN];
     large.extend(b"damaged tail");
     fx.put("bad", &large)?;
     fx.put("good", b"intact")?;
@@ -285,8 +292,10 @@ async fn intact_chunks_with_the_wrong_content_digest_are_not_published() -> Resu
 async fn two_chunks() -> Result<(Fixture, Vec<u8>)> {
     let fx = backup(1)?;
     // Equal lengths keep the manifest's offsets valid when the chunks swap.
-    let mut content = vec![b'a'; 1024 * 1024];
-    content.extend(std::iter::repeat_n(b'b', 1024 * 1024));
+    let mut content = Vec::with_capacity(2 * MAX_CHUNK_LEN);
+    for byte in uncut_bytes(&fx.naming_key).take(2) {
+        content.resize(content.len() + MAX_CHUNK_LEN, byte);
+    }
     fx.put("file", &content)?;
     fx.run().await?;
     let manifest = fx.catalog()?.content_manifest(&fx.id(&content))?;
@@ -392,7 +401,10 @@ async fn a_recorded_holders_damage_is_reported_when_an_unrecorded_pack_is_absent
 #[tokio::test]
 async fn a_two_destination_pack_backup_recovers_and_restores_from_b_alone() -> Result<()> {
     let fx = backup(2)?;
-    let mut large = vec![b'a'; 1024 * 1024];
+    let byte = uncut_bytes(&fx.naming_key)
+        .next()
+        .context("missing fixture byte")?;
+    let mut large = vec![byte; MAX_CHUNK_LEN];
     large.extend(b"the last chunk");
     fx.put("large", &large)?;
     fx.put("sub/small", b"some bytes")?;

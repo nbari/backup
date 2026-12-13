@@ -197,14 +197,14 @@ async fn losing_scratch_during_a_merge_sends_the_unsent_originals_whole() -> Res
     use std::io::Write;
 
     const NAMES: [&str; 4] = ["first", "second", "third", "fourth"];
-    const CHUNKS: usize = 12;
+    const FILE_MIB: usize = 12;
     let backup = PackBackup::new(1)?;
     let source = backup.source()?;
     let mut random = StdRng::seed_from_u64(16);
     let mut chunk = vec![0; 1 << 20];
     for name in NAMES {
         let mut file = fs::File::create(source.join(name))?;
-        for _ in 0..CHUNKS {
+        for _ in 0..FILE_MIB {
             random.fill_bytes(&mut chunk);
             file.write_all(&chunk)?;
         }
@@ -219,7 +219,7 @@ async fn losing_scratch_during_a_merge_sends_the_unsent_originals_whole() -> Res
         before_merge_copy: Some(Arc::new({
             let copies = copies.clone();
             move || {
-                if copies.fetch_add(1, Ordering::Relaxed) == CHUNKS {
+                if copies.fetch_add(1, Ordering::Relaxed) == 0 {
                     // Open spools still work. The next batch cannot start
                     // its output spool, and fallback must use the originals.
                     fs::remove_dir(&scratch)?;
@@ -231,9 +231,10 @@ async fn losing_scratch_during_a_merge_sends_the_unsent_originals_whole() -> Res
     };
     let first = HOOKS.scope(hooks, backup.run()).await?;
     assert_eq!((first.version, first.stored_packs), (1, 3));
-    assert_eq!(copies.load(Ordering::Relaxed), CHUNKS * 2);
     let raw = backup.raw()?;
-    assert_eq!(count(&raw, "Encodings")?, 48);
+    let encodings = count(&raw, "Encodings")?;
+    assert!((2..usize::try_from(encodings)?).contains(&copies.load(Ordering::Relaxed)));
+    assert_eq!(encodings, count(&raw, "ContentChunks")?);
     assert_eq!(count(&raw, "PackEntries")?, count(&raw, "Encodings")?);
     assert_eq!(count(&raw, "KeyWraps")?, 4);
     assert_eq!(count(&raw, "WriteIntents")?, 0);

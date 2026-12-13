@@ -11,7 +11,11 @@ use crate::{
         spool::Scratch,
         store_pack,
     },
-    utils::{chunk::ChunkHash, hash::blake3_keyed_bytes},
+    utils::{
+        chunk::{ChunkHash, MAX_CHUNK_LEN},
+        cutter::uncut_bytes,
+        hash::blake3_keyed_bytes,
+    },
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -699,14 +703,17 @@ async fn repacking_at_a_conflict_keeps_the_healthy_encoding_and_copy() -> Result
 #[tokio::test]
 async fn salvage_keeps_good_encodings_after_the_damaged_pack_map_is_reclaimed() -> Result<()> {
     let backup = Backup::new()?;
-    let mut content = vec![0; 1024 * 1024];
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let byte = uncut_bytes(&keys.naming_key)
+        .next()
+        .context("missing fixture byte")?;
+    let mut content = vec![byte; MAX_CHUNK_LEN];
+    let good = ChunkHash::of(&content, &keys.naming_key);
     content.extend_from_slice(b"damaged tail");
     fs::write(backup.source.join("a"), &content)?;
     let version = backup.run().await?.version;
     let (hash, _) = backup.pack().await?;
     let catalog = backup.catalog()?;
-    let keys = wkey::cached_keys(backup.root(), "t")?;
-    let good = ChunkHash::of(&vec![0; 1024 * 1024], &keys.naming_key);
     let bad = ChunkHash::of(b"damaged tail", &keys.naming_key);
     let original = catalog
         .encoding_sources(good, (0, 0))?
@@ -1092,14 +1099,18 @@ async fn confirmed_losses_survive_failed_salvage_and_unresolved_intents() -> Res
     for unresolved in [false, true] {
         let prefix = format!("blocked-salvage-{:016x}", rand::random::<u64>());
         let backup = Backup::with_destinations(0, Some(&format!("s3://mock/bucket/{prefix}")))?;
-        let content = |prefix: u8| {
-            let mut bytes = vec![prefix; 1 << 20];
-            bytes.push(prefix);
-            bytes
-        };
-        fs::write(backup.source.join("a"), content(1))?;
+        let keys = wkey::cached_keys(backup.root(), "t")?;
+        let mut bytes = uncut_bytes(&keys.naming_key);
+        let content = |byte| vec![byte; MAX_CHUNK_LEN + 1];
+        fs::write(
+            backup.source.join("a"),
+            content(bytes.next().context("missing first byte")?),
+        )?;
         let old = backup.run().await?.version;
-        fs::write(backup.source.join("a"), content(2))?;
+        fs::write(
+            backup.source.join("a"),
+            content(bytes.next().context("missing second byte")?),
+        )?;
         let latest = backup.run().await?.version;
         let (remote, store) = remote_destination(&backup)?;
         let originals = backup.copies(remote)?;
@@ -1464,7 +1475,11 @@ async fn salvage_keeps_only_live_encodings_without_another_copy_here() -> Result
 #[tokio::test]
 async fn repair_uses_the_whole_read_when_a_provider_ignores_range() -> Result<()> {
     let (backup, prefix) = remote_backup()?;
-    let mut bytes = vec![1; 1 << 20];
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let byte = uncut_bytes(&keys.naming_key)
+        .next()
+        .context("missing fixture byte")?;
+    let mut bytes = vec![byte; MAX_CHUNK_LEN];
     bytes.extend(b"tail");
     fs::write(backup.source.join("a"), &bytes)?;
     let version = backup.run().await?.version;
@@ -1473,7 +1488,7 @@ async fn repair_uses_the_whole_read_when_a_provider_ignores_range() -> Result<()
     for disk in 0..2 {
         seed_local_pack(
             &backup,
-            &[bytes.get(..1 << 20).context("missing prefix")?],
+            &[bytes.get(..MAX_CHUNK_LEN).context("missing prefix")?],
             disk,
         )
         .await?;

@@ -14,8 +14,9 @@ use crate::{
         read_range, spool::Scratch, store_pack,
     },
     utils::{
-        chunk::{ChunkHash, PackKey, PackKeyWrap},
+        chunk::{ChunkHash, MAX_CHUNK_LEN, PackKey, PackKeyWrap},
         crypto::BackupKeys,
+        cutter::uncut_bytes,
     },
 };
 use rusqlite::{Connection, params};
@@ -119,6 +120,13 @@ impl PackBackup {
         Ok(Connection::open(self.root.path().join("pack.db"))?)
     }
 
+    fn uncut_prefix(&self) -> Result<Vec<u8>> {
+        let byte = uncut_bytes(&self.naming)
+            .next()
+            .context("missing fixture byte")?;
+        Ok(vec![byte; MAX_CHUNK_LEN])
+    }
+
     fn source(&self) -> Result<&Path> {
         Ok(self.sources.first().context("missing source")?)
     }
@@ -153,11 +161,102 @@ fn count(raw: &Connection, table: &str) -> Result<i64> {
 }
 
 #[tokio::test]
+async fn inserting_bytes_reuses_existing_chunks_and_both_versions_restore() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("shifted");
+    let mut original = vec![0; 48 << 20];
+    blake3::Hasher::new()
+        .update(b"insert in the middle")
+        .finalize_xof()
+        .fill(&mut original);
+    fs::write(&path, &original)?;
+
+    let first = backup.run().await?;
+    assert_eq!(first.read_files, 1);
+    let raw = backup.raw()?;
+    let chunks = count(&raw, "Chunks")?;
+    let encodings = count(&raw, "Encodings")?;
+    assert!(chunks > 30);
+    assert_eq!(chunks, encodings);
+
+    let (prefix, suffix) = original.split_at(original.len() / 2);
+    let inserted = b"inserted without overwriting";
+    let mut edited = Vec::with_capacity(original.len() + inserted.len());
+    edited.extend_from_slice(prefix);
+    edited.extend_from_slice(inserted);
+    edited.extend_from_slice(suffix);
+    fs::write(&path, &edited)?;
+    let second = backup.run().await?;
+    assert_eq!(second.read_files, 1);
+    assert_eq!(second.version, first.version + 1);
+    for run in [&first, &second] {
+        assert!(run.destinations.iter().all(|dest| dest.held && dest.sealed));
+    }
+    let new_chunks = count(&raw, "Chunks")? - chunks;
+    let new_encodings = count(&raw, "Encodings")? - encodings;
+    println!(
+        "Middle insertion added {new_chunks} chunks and {new_encodings} encodings to {chunks} original chunks"
+    );
+    assert!((1..=6).contains(&new_chunks) && new_chunks == new_encodings);
+
+    assert!(backup.restored(first.version, &path).await? == original);
+    assert!(backup.restored(second.version, &path).await? == edited);
+    let unchanged = backup.run().await?;
+    assert_eq!(unchanged.stored_packs, 0);
+    assert_eq!(count(&raw, "Encodings")?, encodings + new_encodings);
+    Ok(())
+}
+
+#[tokio::test]
+async fn packing_many_small_files_uses_far_fewer_destination_objects() -> Result<()> {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    const DIRECTORIES: usize = 100;
+    const PER_DIRECTORY: usize = 100;
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let mut random = StdRng::seed_from_u64(43);
+    let mut bytes = vec![0; 20 << 10];
+    for directory in 0..DIRECTORIES {
+        let path = source.join(directory.to_string());
+        fs::create_dir(&path)?;
+        for file in 0..PER_DIRECTORY {
+            let size = random.random_range(1024..=bytes.len());
+            let contents = bytes.get_mut(..size).context("invalid fixture size")?;
+            random.fill(contents);
+            fs::write(path.join(file.to_string()), contents)?;
+        }
+    }
+
+    let run = backup.run().await?;
+    let files = DIRECTORIES * PER_DIRECTORY;
+    assert_eq!(run.scanned_files, files);
+    assert!(run.destinations.iter().all(|dest| dest.held && dest.sealed));
+    assert_eq!(usize::try_from(count(&backup.raw()?, "Chunks")?)?, files);
+
+    let destination = backup.destinations.first().context("missing destination")?;
+    let mut objects = 0;
+    for entry in ignore::WalkBuilder::new(destination)
+        .standard_filters(false)
+        .build()
+    {
+        if entry?.file_type().is_some_and(|kind| kind.is_file()) {
+            objects += 1;
+        }
+    }
+    println!(
+        "Small-file tree stored {objects} destination objects for {files} files ({files} whole-file blobs)"
+    );
+    assert!(objects > run.stored_packs && objects < files / 100);
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_pack_run_deduplicates_contents_and_chunks_and_skips_unchanged_files() -> Result<()> {
     let backup = PackBackup::new(1)?;
-    let mut first = vec![b'a'; 1024 * 1024];
+    let mut first = backup.uncut_prefix()?;
+    let mut second = first.clone();
     first.extend(b"first tail");
-    let mut second = vec![b'a'; 1024 * 1024];
     second.extend(b"second tail");
     let source = backup.source()?;
     fs::write(source.join("a"), &first)?;
@@ -252,7 +351,7 @@ async fn store_progress_counts_unchanged_content_groups_across_pages() -> Result
 #[tokio::test]
 async fn a_new_target_gets_recorded_packs_once_without_reopening_the_source() -> Result<()> {
     let backup = PackBackup::new(1)?;
-    let mut bytes = vec![b'x'; 1024 * 1024];
+    let mut bytes = backup.uncut_prefix()?;
     bytes.extend(b"tail");
     let path = backup.source()?.join("shared");
     fs::write(&path, bytes)?;
@@ -321,7 +420,7 @@ impl PartialBackfill {
     async fn new() -> Result<Self> {
         let backup = PackBackup::new(1)?;
         let file = backup.source()?.join("two chunks");
-        let mut bytes = vec![b'a'; 1024 * 1024];
+        let mut bytes = backup.uncut_prefix()?;
         bytes.extend_from_slice(b"unique tail");
         fs::write(&file, &bytes)?;
         tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
@@ -818,13 +917,28 @@ async fn complementary_holders_supply_carried_files_after_one_pack_read_fails() 
 
 #[tokio::test]
 async fn backfill_pages_distinct_chunks_and_skips_a_rejected_pack_read() -> Result<()> {
+    use std::io::Write;
+
+    const CHUNKS: usize = 129;
     let backup = PackBackup::new(1)?;
     let path = backup.source()?.join("many repeated chunks");
-    fs::File::create(&path)?.set_len(257 * 1024 * 1024)?;
+    let mut file = fs::File::create(&path)?;
+    let block = backup.uncut_prefix()?;
+    if block.first() == Some(&0) {
+        file.set_len((CHUNKS * MAX_CHUNK_LEN) as u64)?;
+    } else {
+        for _ in 0..CHUNKS {
+            file.write_all(&block)?;
+        }
+    }
+    drop(file);
     tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
         .await;
     backup.run().await?;
-    assert_eq!(count(&backup.raw()?, "ContentChunks")?, 257);
+    assert_eq!(
+        usize::try_from(count(&backup.raw()?, "ContentChunks")?)?,
+        CHUNKS
+    );
     assert_eq!(count(&backup.raw()?, "Chunks")?, 1);
     let packs = backup.store(0)?.list_packs().await?;
     let hash = packs.first().context("missing pack")?.0;
@@ -854,7 +968,7 @@ async fn backfill_pages_distinct_chunks_and_skips_a_rejected_pack_read() -> Resu
 async fn a_new_content_backfills_its_shared_chunk_before_sealing_its_new_chunk() -> Result<()> {
     let backup = PackBackup::new(1)?;
     let source = backup.source()?;
-    let mut initial = vec![b'x'; 1024 * 1024];
+    let mut initial = backup.uncut_prefix()?;
     let mut changed = initial.clone();
     initial.extend(b"old tail");
     changed.extend(b"new tail");
@@ -1232,7 +1346,7 @@ async fn a_conflict_found_at_reconcile_leaves_other_writes_holding_and_publicati
 #[tokio::test]
 async fn a_catalog_error_during_sealing_fails_a_run_that_has_lost_chunks() -> Result<()> {
     let backup = PackBackup::new(1)?;
-    let mut bytes = vec![b'a'; 1024 * 1024];
+    let mut bytes = backup.uncut_prefix()?;
     bytes.extend(b"second chunk");
     fs::write(backup.source()?.join("file"), bytes)?;
     let db = backup.root.path().join("pack.db");
@@ -1265,8 +1379,8 @@ async fn a_catalog_error_during_sealing_fails_a_run_that_has_lost_chunks() -> Re
 async fn a_writer_error_wakes_the_builder_waiting_on_the_full_queue() -> Result<()> {
     let backup = PackBackup::new(1)?;
     let mut bytes = Vec::new();
-    for chunk in 0..4_u8 {
-        bytes.resize(bytes.len() + 1024 * 1024, chunk);
+    for byte in uncut_bytes(&backup.naming).take(4) {
+        bytes.resize(bytes.len() + MAX_CHUNK_LEN, byte);
     }
     fs::write(backup.source()?.join("file"), bytes)?;
     backup.raw()?.execute_batch(
@@ -1296,8 +1410,8 @@ async fn a_stop_mid_scan_leaves_no_version_and_the_next_run_takes_up_its_pack() 
         fs::write(&path, b"previous version")?;
         let previous = backup.run().await?;
         let mut bytes = Vec::new();
-        for chunk in 0..5_u8 {
-            bytes.resize(bytes.len() + 1024 * 1024, chunk);
+        for byte in uncut_bytes(&backup.naming).take(5) {
+            bytes.resize(bytes.len() + MAX_CHUNK_LEN, byte);
         }
         fs::write(&path, &bytes)?;
         // The first pack reaches the writer while the file is still being
@@ -1607,7 +1721,7 @@ async fn a_torn_file_restores_the_bytes_read_and_is_opened_again() -> Result<()>
 
     let backup = PackBackup::new(1)?;
     let path = backup.source()?.join("file");
-    let prefix = vec![b'a'; 1024 * 1024];
+    let prefix = backup.uncut_prefix()?;
     let mut original = prefix.clone();
     original.extend_from_slice(b"old");
     fs::write(&path, &original)?;
@@ -1618,7 +1732,7 @@ async fn a_torn_file_restores_the_bytes_read_and_is_opened_again() -> Result<()>
             move || {
                 if opens.fetch_add(1, Ordering::Relaxed) == 0 {
                     let mut file = fs::OpenOptions::new().write(true).open(&path)?;
-                    file.seek(SeekFrom::Start(1024 * 1024))?;
+                    file.seek(SeekFrom::Start(MAX_CHUNK_LEN as u64))?;
                     file.write_all(b"tail read later")?;
                     fs::rename(&path, &renamed)?;
                     fs::write(&path, b"replacement")?;
@@ -1956,9 +2070,10 @@ async fn store_backfills_twenty_small_files_in_eight_whole_packs() -> Result<()>
 async fn scanning_a_reread_of_twelve_chunks_copies_the_pack_once() -> Result<()> {
     let backup = PackBackup::new(1)?;
     let path = backup.source()?.join("large");
-    let bytes = (0..12_u8)
-        .flat_map(|byte| std::iter::repeat_n(byte, 1 << 20))
-        .collect::<Vec<_>>();
+    let mut bytes = Vec::with_capacity(12 * MAX_CHUNK_LEN);
+    for byte in uncut_bytes(&backup.naming).take(12) {
+        bytes.resize(bytes.len() + MAX_CHUNK_LEN, byte);
+    }
     fs::write(&path, &bytes)?;
     let initial = backup.run().await?;
     assert_eq!(initial.stored_packs, 1);
@@ -2065,12 +2180,14 @@ async fn backfill_plans_all_chunks_from_a_manifest_without_a_version() -> Result
 
     let target = backup.add_destination()?;
     let result = backup.run().await?;
-    assert_eq!((result.read_files, result.stored_packs), (1, 1));
-    assert_eq!(count(&backup.raw()?, "Encodings")?, 6);
+    assert_eq!(result.read_files, 1);
+    // The re-read may supply new cuts, but the recorded cuts still need
+    // their original pack and remain the manifest used to restore.
+    assert_eq!(catalog.content_manifest(&hash)?.chunks, 6);
     let copies = LocalStore::new(namespace_dir(&target)?)
         .list_packs()
         .await?;
-    assert!(matches!(copies.as_slice(), [(hash, _)] if *hash == original));
+    assert!(copies.iter().any(|(hash, _)| *hash == original));
     set_destinations(backup.root.path(), "pack", &[&target])?;
     assert_eq!(backup.restored(result.version, &path).await?, bytes);
     Ok(())

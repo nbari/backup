@@ -19,7 +19,7 @@ use crate::{
         write::{Place, write_pack_or_repack},
     },
     storage::{PackHash, spool::Spooled},
-    utils::chunk::ChunkHash,
+    utils::{chunk::ChunkHash, cutter::gear_table},
 };
 use anyhow::{Context, anyhow};
 use futures::StreamExt;
@@ -28,13 +28,14 @@ use std::{
     ops::Range,
     path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
 };
 use tokio::{runtime::Handle, sync::oneshot};
+use zeroize::Zeroizing;
 
 mod backfill;
 mod repair;
@@ -55,6 +56,7 @@ pub(super) struct PackRun {
     recorder: Recorder,
     targets: Arc<Vec<Target>>,
     sealing: Sealing,
+    gear: OnceLock<Zeroizing<[u64; 256]>>,
     failures: Failures,
     repair: bool,
     pub(super) work: Arc<PackPlan>,
@@ -213,6 +215,7 @@ impl PackRun {
             recorder,
             targets,
             sealing,
+            gear: OnceLock::new(),
             failures,
             catalog,
             admitted: Arc::from(admitted),
@@ -729,7 +732,11 @@ impl ScanPacking {
             }
             Ok(())
         };
-        let chunked = self.run.sealing.chunk_opened(file, supply, stop)?;
+        let gear = self
+            .run
+            .gear
+            .get_or_init(|| Zeroizing::new(gear_table(&self.run.sealing.naming_key)));
+        let chunked = self.run.sealing.chunk_opened(file, gear, supply, stop)?;
         worker.check_in();
         Ok(chunked)
     }

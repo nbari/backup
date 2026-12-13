@@ -7,7 +7,7 @@ use crate::{
     storage::spool::Spooled,
     utils::{
         chunk::{ChunkHash, MAX_CHUNK_LEN},
-        cutter::{Cutter, FixedCutter},
+        cutter::{Cutter, FastCdc},
         hash::{ContentId, open_plain_at},
     },
 };
@@ -90,6 +90,10 @@ impl Sealing {
                         && end <= manifest.size,
                     "Invalid manifest for {id} at chunk {seq}"
                 );
+                if len > buffer.capacity() {
+                    let additional = len.next_power_of_two() - buffer.len();
+                    buffer.reserve_exact(additional);
+                }
                 buffer.resize(len, 0);
                 if let Err(err) = file.read_exact(&mut buffer) {
                     return Ok(if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -128,23 +132,23 @@ impl Sealing {
     pub(crate) fn chunk_opened(
         &self,
         mut file: impl io::Read,
+        gear: &[u64; 256],
         mut supply: impl FnMut(ChunkHash, &[u8]) -> Result<()>,
         stop: &AtomicBool,
     ) -> Result<io::Result<(ContentId, Manifest)>> {
         let mut spool = self.scratch.bounded_spool(MANIFEST_MEMORY);
         let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
-        let mut buffer = Zeroizing::new(Vec::new());
-        let mut cutter = FixedCutter::default();
+        let mut cutter = FastCdc::new(gear);
         let mut size = 0_u64;
         while !stop.load(Ordering::Relaxed) {
-            match cutter.next_chunk(&mut file, &mut buffer) {
-                Ok(true) => {}
-                Ok(false) => break,
+            let chunk = match cutter.next_chunk(&mut file) {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
                 Err(err) => return Ok(Err(err)),
-            }
-            hasher.update(&buffer);
-            let hash = ChunkHash::of(&buffer, &self.naming_key);
-            let len = buffer.len() as u64;
+            };
+            hasher.update(chunk);
+            let hash = ChunkHash::of(chunk, &self.naming_key);
+            let len = chunk.len() as u64;
             let mut row = [0; ROW_LEN];
             let (name, length) = row.split_at_mut(32);
             name.copy_from_slice(hash.as_bytes());
@@ -153,7 +157,7 @@ impl Sealing {
             size = size
                 .checked_add(len)
                 .context("Source content is too large")?;
-            supply(hash, &buffer)?;
+            supply(hash, chunk)?;
         }
         if stop.load(Ordering::Relaxed) {
             return Ok(Err(io::Error::new(
