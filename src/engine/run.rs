@@ -2891,6 +2891,7 @@ mod tests {
             selection,
             mnemonic,
             &RestoreOptions {
+                temp_dir: None,
                 into: into.clone(),
                 overwrite: false,
                 wider_modes: false,
@@ -3773,6 +3774,7 @@ mod tests {
                 selection,
                 &backup.mnemonic,
                 &crate::engine::restore::RestoreOptions {
+                    temp_dir: None,
                     into: into.clone(),
                     overwrite: false,
                     wider_modes: false,
@@ -5092,6 +5094,7 @@ mod tests {
             selection,
             &backup.mnemonic,
             &RestoreOptions {
+                temp_dir: None,
                 into: into.clone(),
                 overwrite: false,
                 wider_modes: false,

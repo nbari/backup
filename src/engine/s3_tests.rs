@@ -489,6 +489,7 @@ async fn restore_all(cfg: &std::path::Path, phrase: &str, out: &std::path::Path)
         selection,
         &mnemonic,
         &RestoreOptions {
+            temp_dir: None,
             into: out.to_path_buf(),
             overwrite: false,
             wider_modes: false,

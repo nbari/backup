@@ -73,8 +73,10 @@ pub enum Kind {
     Server(u16),
     /// No answer in time.
     Timeout,
-    /// The connection failed or was cut.
+    /// The connection failed before a response was received.
     Transport,
+    /// An object response began but its body could not be read in full.
+    BodyInterrupted,
     /// The answer does not say what it has to: what is wrong with it.
     Protocol(&'static str),
     /// `If-None-Match` failed: an object is at the name (412).
@@ -148,7 +150,11 @@ impl Kind {
     pub const fn is_transient(self) -> bool {
         matches!(
             self,
-            Self::Transport | Self::Timeout | Self::Throttled | Self::Server(500 | 502..=504)
+            Self::Transport
+                | Self::BodyInterrupted
+                | Self::Timeout
+                | Self::Throttled
+                | Self::Server(500 | 502..=504)
         )
     }
 }
@@ -163,12 +169,8 @@ impl From<ClientError> for Kind {
 /// tells a body that ends before its length as one it cannot decode, but
 /// what was cut is the connection, and the read may go on.
 impl From<reqwest::Error> for Kind {
-    fn from(err: reqwest::Error) -> Self {
-        if err.is_timeout() {
-            Self::Timeout
-        } else {
-            Self::Transport
-        }
+    fn from(_: reqwest::Error) -> Self {
+        Self::BodyInterrupted
     }
 }
 
@@ -184,6 +186,7 @@ impl fmt::Display for Kind {
             Self::Throttled => f.write_str("the server asks to slow down"),
             Self::Server(status) => write!(f, "an error of the server ({status})"),
             Self::Timeout => f.write_str("no answer in time"),
+            Self::BodyInterrupted => f.write_str("the response body was interrupted"),
             Self::Transport => f.write_str("the connection failed"),
             Self::Protocol(what) => write!(f, "{what}"),
             Self::Precondition => f.write_str("an object is at its name already"),

@@ -91,6 +91,7 @@ impl PackBackup {
             selection,
             &phrase,
             &RestoreOptions {
+                temp_dir: None,
                 into: output.path().to_path_buf(),
                 overwrite: false,
                 wider_modes: false,

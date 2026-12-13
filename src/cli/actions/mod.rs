@@ -90,6 +90,7 @@ pub enum Action {
         remove_destination_ids: Vec<i64>,
     },
     Restore {
+        temp_dir: Option<PathBuf>,
         name: String,
         target: Option<OsString>,
         /// The path of `target` as its bytes alone.

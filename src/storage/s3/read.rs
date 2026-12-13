@@ -175,7 +175,13 @@ impl S3Store {
             .map_err(|err| self.error(Op::Get, key, Kind::from(err)))?
         {
             if chunk.len() as u64 > len - sent - batch.len() as u64 {
-                bail!("an answer longer than the requested range of {key}");
+                return Err(self
+                    .error(
+                        Op::Get,
+                        key,
+                        Kind::Protocol("an answer longer than the requested range"),
+                    )
+                    .into());
             }
             batch.extend_from_slice(&chunk);
             if batch.len() >= BATCH {
@@ -188,7 +194,7 @@ impl S3Store {
             .await
             .map_err(|_| sink_gone())?;
         if sent != len {
-            bail!("an answer shorter than the requested range of {key}");
+            return Err(self.error(Op::Get, key, Kind::BodyInterrupted).into());
         }
         Ok(())
     }
@@ -346,6 +352,7 @@ impl S3Store {
         let name = self.name(key);
         let mut sent = 0_u64;
         let mut resumed = false;
+        let mut interrupted = false;
         let mut tried = 0;
         loop {
             tried += 1;
@@ -360,7 +367,13 @@ impl S3Store {
                 Err(Failure::Final(err)) => return Err(err),
                 Err(Failure::NotFound) => return Err(self.absent(key).await),
                 Err(Failure::Transient(kind)) => {
+                    interrupted |= kind == Kind::BodyInterrupted;
                     if tried >= self.inner.policy.tries || (sent > 0 && !resumable) {
+                        let kind = if interrupted {
+                            Kind::BodyInterrupted
+                        } else {
+                            kind
+                        };
                         return Err(undecided(self.error(Op::Get, key, kind)));
                     }
                     resumed |= sent > 0;
@@ -485,9 +498,7 @@ impl S3Store {
         }
         hand(queue, &mut batch, sent).await?;
         if *sent != len {
-            return Err(final_error(Kind::Protocol(
-                "an answer shorter than it says",
-            )));
+            return Err(final_error(Kind::BodyInterrupted));
         }
         Ok(())
     }

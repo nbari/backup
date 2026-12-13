@@ -333,6 +333,19 @@ async fn a_manifest_missing_its_last_chunk_is_not_published() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_manifest_with_an_extra_chunk_is_not_published() -> Result<()> {
+    let (fx, _) = two_chunks().await?;
+    Connection::open(fx.cfg.join("t.db"))?.execute(
+        "UPDATE Contents SET chunks = 1, size = (
+            SELECT c.size FROM ContentChunks w JOIN Chunks c USING (chunk_id)
+            WHERE w.content_id = Contents.content_id AND w.seq = 0
+        )",
+        [],
+    )?;
+    assert_unpublished(&fx, "manifest is incomplete").await
+}
+
+#[tokio::test]
 async fn a_location_with_another_chunks_encoding_is_not_published() -> Result<()> {
     let (fx, content) = two_chunks().await?;
     let first = encoding(&fx, &content, 0)?;
@@ -584,7 +597,8 @@ async fn a_partial_pack_merges_close_ranges_and_keeps_distant_ranges_separate() 
 async fn zero_chunks_restore_as_internal_and_trailing_holes() -> Result<()> {
     use rustix::fs::{SeekFrom, seek};
 
-    const BLOCK: usize = 1024 * 1024;
+    // A hole starts partway through a copy buffer, on a filesystem block boundary.
+    const BLOCK: usize = 96 * 1024;
     let fx = backup(1)?;
     let a = vec![b'a'; BLOCK];
     let b = vec![b'b'; BLOCK];
@@ -657,4 +671,283 @@ async fn a_damaged_whole_fetch_still_restores_files_with_intact_encodings() -> R
     assert!(!fx.restored(&out, "bad").exists());
     assert_eq!(fs::read(fx.restored(&out, "good"))?, good);
     Ok(())
+}
+
+#[tokio::test]
+async fn truncated_bulk_reads_salvage_intact_encodings_on_disk() -> Result<()> {
+    for merged in [false, true] {
+        let fx = backup(1)?;
+        let (a, b) = (b"first intact".as_slice(), b"second truncated".as_slice());
+        let mut unused = vec![0; 4096];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut unused);
+        let pack = if merged {
+            pack_chunks(&fx, &[a, b, &unused]).await?
+        } else {
+            pack_chunks(&fx, &[a, b]).await?
+        };
+        fx.put("a", a)?;
+        fx.put("b", b)?;
+        fx.run().await?;
+        let entry = encoding(&fx, b, 0)?;
+        assert_eq!(entry.pack, pack.hash);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(pack_path(&fx, 0, &entry)?)?
+            .set_len(entry.offset + entry.digest.len - 1)?;
+        assert_only_a_restored(&fx, a).await?;
+    }
+    Ok(())
+}
+
+async fn assert_only_a_restored(fx: &Fixture, a: &[u8]) -> Result<()> {
+    let out = fx.out("salvaged");
+    let report = fx.restore_all(&out).await?;
+    assert_eq!((report.selected, report.restored), (2, 1), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(
+        report.failed.first().map(|(p, _)| p),
+        Some(&fx.src.join("b"))
+    );
+    assert_eq!(fs::read(fx.restored(&out, "a"))?, a);
+    assert!(!fx.restored(&out, "b").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_s3_bulk_bodies_are_retried_by_extent() -> Result<()> {
+    use crate::storage::s3::mock::{Answer, Reply};
+
+    for merged in [false, true] {
+        let fx = backup(1)?;
+        let (a, b) = (b"first intact".as_slice(), b"second cut".as_slice());
+        let mut unused = vec![0; 4096];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut unused);
+        let pack = if merged {
+            pack_chunks(&fx, &[a, b, &unused]).await?
+        } else {
+            pack_chunks(&fx, &[a, b]).await?
+        };
+        fx.put("a", a)?;
+        fx.put("b", b)?;
+        fx.run().await?;
+        let entry = encoding(&fx, b, 0)?;
+        let start = encoding(&fx, a, 0)?.offset;
+        let reads = watch_reads(&fx, &[&pack])?;
+        let end = entry.offset + entry.digest.len;
+        let merged_header = format!("bytes={start}-{}", end - 1);
+        let b_header = format!("bytes={}-{}", entry.offset, end - 1);
+        let hash = pack.hash.to_string();
+        let (mock, _) = mock::shared();
+        mock.add_hook(move |request, state| {
+            if request.method != "GET" || !request.key.ends_with(&hash) {
+                return None;
+            }
+            let range = request.headers.get("range");
+            if range == Some(&b_header) {
+                return Some(Reply::error(416, "InvalidRange").into());
+            }
+            let bytes = state.objects.get(&request.key)?;
+            let head = if merged && range == Some(&merged_header) {
+                Reply::new(206)
+                    .header(
+                        "Content-Range",
+                        format!("bytes {start}-{}/{}", end - 1, bytes.len()),
+                    )
+                    .body(bytes.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)?)
+            } else if !merged && range.is_none() {
+                Reply::new(200)
+                    .header("ETag", "\"restore\"")
+                    .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+                    .body(bytes.clone())
+            } else {
+                return None;
+            };
+            let cut = if merged { end - start - 1 } else { end - 1 };
+            Some(Answer::Cut(head, usize::try_from(cut).ok()?))
+        });
+
+        assert_only_a_restored(&fx, a).await?;
+        let a_header = format!("bytes={start}-{}", entry.offset - 1);
+        let requests = reads.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            requests
+                .iter()
+                .any(|(_, range)| range.as_ref() == Some(&a_header)),
+            "{requests:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_s3_source_is_skipped_for_later_packs() -> Result<()> {
+    let fx = backup(1)?;
+    let a = b"in the first pack";
+    let b = b"in another pack";
+    let first = pack_chunks(&fx, &[a]).await?;
+    let second = pack_chunks(&fx, &[b]).await?;
+    fx.put("a", a)?;
+    fx.put("b", b)?;
+    fx.run().await?;
+    let reads = watch_reads(&fx, &[&first, &second])?;
+    let key = first.hash.to_string();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = attempts.clone();
+    mock::shared().0.add_hook(move |request, _| {
+        (request.method == "GET" && request.key.ends_with(&key)).then(|| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            mock::Reply::error(503, "ServiceUnavailable").into()
+        })
+    });
+    let report = fx.restore_all(&fx.out("source-down")).await?;
+    assert_eq!((report.restored, report.failed.len()), (0, 2), "{report:?}");
+    assert!(attempts.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let requests = reads.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(requests.is_empty(), "{requests:?}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_parked_seed_replays_its_chunks_into_an_independent_name() -> Result<()> {
+    use crate::engine::restore::{
+        packs::{Event, WATCH},
+        planned::STAGED_FILE_BUDGET,
+    };
+
+    let fx = backup(1)?;
+    let head = b"a shared first chunk";
+    let tails: Vec<_> = (0..STAGED_FILE_BUDGET + 3)
+        .map(|index| format!("tail {index}"))
+        .collect();
+    let mut tails: Vec<_> = tails.iter().map(String::as_bytes).collect();
+    tails.sort_by_key(|tail| fx.id(&[head.as_slice(), tail].concat()));
+    let first = pack_chunks(&fx, &[head]).await?;
+    let second = pack_chunks(&fx, &tails).await?;
+    let (tail, fillers) = tails.split_first().ok_or_else(|| anyhow!("missing tail"))?;
+    let expected = put_manifest(&fx, "a-lost/file", &[head, tail])?;
+    fx.put("z-twin/file", &expected)?;
+    for (index, tail) in fillers.iter().enumerate() {
+        put_manifest(&fx, &format!("filler-{index}/file"), &[head, tail])?;
+    }
+    fx.run().await?;
+
+    let out = fx.out("lost-seed");
+    let removed = fx.restored(&out, "a-lost");
+    let did_remove = Arc::new(std::sync::OnceLock::new());
+    let done = did_remove.clone();
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    let hook = Arc::new(move |event, hash| {
+        if event == Event::Decoding {
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(hash);
+            if hash == second.hash {
+                done.get_or_init(|| fs::remove_dir_all(&removed));
+            }
+        }
+    });
+    let report = WATCH.scope(hook, fx.restore_all(&out)).await?;
+    assert!(matches!(did_remove.get(), Some(Ok(()))));
+    assert_eq!(report.restored, tails.len(), "{report:?}");
+    let file_failures: Vec<_> = report
+        .failed
+        .iter()
+        .filter(|(path, _)| path.ends_with("file"))
+        .collect();
+    let [failure] = file_failures.as_slice() else {
+        return Err(anyhow!("expected one file failure: {report:?}"));
+    };
+    assert_eq!(failure.0, fx.src.join("a-lost/file"));
+    assert_eq!(fs::read(fx.restored(&out, "z-twin/file"))?, expected);
+    assert_eq!(
+        reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|hash| **hash == first.hash)
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetching_overlaps_decoding_on_disk_and_s3() -> Result<()> {
+    use crate::engine::restore::packs::{Event, WATCH};
+    use std::time::{Duration, Instant};
+
+    for s3 in [false, true] {
+        let fx = backup(1)?;
+        let first_bytes = random_chunks(&fx, "first")?;
+        let second_bytes = random_chunks(&fx, "second")?;
+        let first = pack_chunks(&fx, &first_bytes.chunks(1024 * 1024).collect::<Vec<_>>()).await?;
+        let second =
+            pack_chunks(&fx, &second_bytes.chunks(1024 * 1024).collect::<Vec<_>>()).await?;
+        fx.run().await?;
+        if s3 {
+            watch_reads(&fx, &[&first, &second])?;
+        }
+        let start = Instant::now();
+        let (signal, started) = std::sync::mpsc::channel();
+        let started = std::sync::Mutex::new(started);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let (first_hash, second_hash) = (first.hash, second.hash);
+        let hook = Arc::new(move |event, hash| {
+            recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((event, hash, start.elapsed()));
+            if event == Event::Fetching && hash == second_hash {
+                let _ = signal.send(());
+            } else if event == Event::Decoding && hash == first_hash {
+                // Observe the fetch starting even under a heavily loaded test runner.
+                assert!(
+                    started
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv_timeout(Duration::from_secs(5))
+                        .is_ok()
+                );
+            }
+        });
+        let out = fx.out("overlap");
+        let report = WATCH.scope(hook, fx.restore_all(&out)).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(fs::read(fx.restored(&out, "first"))?, first_bytes);
+        assert_eq!(fs::read(fx.restored(&out, "second"))?, second_bytes);
+        let events = events.lock().unwrap_or_else(PoisonError::into_inner);
+        let time = |which, pack| {
+            events
+                .iter()
+                .find_map(|(event, hash, at)| (*event == which && *hash == pack).then_some(*at))
+                .ok_or_else(|| anyhow!("missing {which:?}"))
+        };
+        let (decode, decoded) = (
+            time(Event::Decoding, first_hash)?,
+            time(Event::Decoded, first_hash)?,
+        );
+        let (fetch, fetched) = (
+            time(Event::Fetching, second_hash)?,
+            time(Event::Fetched, second_hash)?,
+        );
+        let overlap = decoded.min(fetched).saturating_sub(decode.max(fetch));
+        assert!(!overlap.is_zero(), "{events:?}");
+        println!(
+            "restore overlap on {}: read {:?}, decode and write {:?}, concurrent {:?}",
+            if s3 { "S3 mock" } else { "disk" },
+            fetched.saturating_sub(fetch),
+            decoded.saturating_sub(decode),
+            overlap
+        );
+    }
+    Ok(())
+}
+
+fn random_chunks(fx: &Fixture, name: &str) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; 6 * 1024 * 1024];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
+    put_manifest(fx, name, &bytes.chunks(1024 * 1024).collect::<Vec<_>>())
 }

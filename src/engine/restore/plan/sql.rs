@@ -1,0 +1,219 @@
+//! Queries against the restore plan and its read-only catalog.
+
+macro_rules! queries {
+    ($($name:ident = $statement:literal;)+) => {
+        $(pub(super) const $name: &str = $statement;)+
+
+        #[cfg(test)]
+        pub(super) const ALL: &[(&str, &str)] = &[$((stringify!($name), $name)),+];
+    };
+}
+
+pub(super) const MANIFESTS: &[&str] = &[FILE_SIZES, COPY_MANIFESTS];
+pub(super) const LOCATIONS: &[&str] = &[
+    COPY_CHUNKS,
+    COPY_LOCATIONS,
+    COPY_PACKS,
+    COPY_HOLDERS,
+    PREFER_PACKS,
+    RECORD_FILE_PACKS,
+    COUNT_FILE_PACKS,
+    RANK_PACKS,
+];
+
+queries! {
+    FILE_SIZES = "UPDATE RestoreFiles AS f
+        SET (size, remaining) = (SELECT size, chunks FROM Contents WHERE hash = f.hash)";
+
+    // A valid sequence has exactly the recorded number of slots, starts at
+    // zero and places each chunk directly after its predecessor.
+    COPY_MANIFESTS = "INSERT INTO RestoreWork(file, seq, offset, chunk)
+        SELECT f.id, cc.seq, cc.offset, cc.chunk_id
+        FROM RestoreFiles f CROSS JOIN Contents ct ON ct.hash = f.hash
+        CROSS JOIN ContentChunks cc USING (content_id) CROSS JOIN Chunks c USING (chunk_id)
+        WHERE cc.seq >= 0 AND (
+            (cc.seq = 0 AND cc.offset = 0) OR (cc.seq > 0 AND cc.offset = (
+                SELECT prev.offset + p.size FROM ContentChunks prev CROSS JOIN Chunks p USING (chunk_id)
+                WHERE prev.content_id = cc.content_id AND prev.seq = cc.seq - 1
+            ))
+        )";
+
+    INVALID_MANIFESTS = "SELECT f.id FROM RestoreFiles f
+        WHERE f.id > ?1 AND (size IS NULL OR (remaining, remaining - 1, size) != (
+            SELECT count(*), coalesce(max(w.seq), -1), coalesce(max(w.offset + c.size), 0)
+            FROM RestoreWork w CROSS JOIN Chunks c ON c.chunk_id = w.chunk WHERE w.file = f.id
+        )) ORDER BY f.id LIMIT 64";
+
+    REJECT_MANIFEST = "UPDATE RestoreFiles
+        SET error = CASE WHEN size IS NULL THEN 'cannot read the content manifest'
+                         ELSE 'the content manifest is incomplete or out of order' END,
+            remaining = -1 WHERE id = ?1";
+
+    COPY_CHUNKS = "INSERT INTO RestoreChunks(chunk, hash, size)
+        SELECT w.chunk, c.hash, c.size FROM RestoreWork w INDEXED BY restore_by_chunk
+        CROSS JOIN Chunks c ON c.chunk_id = w.chunk GROUP BY w.chunk";
+
+    COPY_LOCATIONS = "INSERT INTO RestoreLocations
+        SELECT pe.pack_id, pe.offset, e.enc_id, e.chunk_id, e.enc_len, e.enc_hash, e.key_id, e.seq
+        FROM RestoreChunks c CROSS JOIN Encodings e ON e.chunk_id = c.chunk
+        CROSS JOIN PackEntries pe USING (enc_id)";
+
+    COPY_PACKS = "INSERT INTO RestorePacks(id, hash, len, priority, weight)
+        SELECT p.pack_id, p.hash, p.len, 9223372036854775807, 0
+        FROM RestoreLocations loc CROSS JOIN Packs p ON p.pack_id = loc.pack GROUP BY loc.pack";
+
+    COPY_HOLDERS = "INSERT INTO RestoreHolders
+        SELECT pc.pack_id, pc.dest_id FROM RestorePacks p
+        CROSS JOIN PackCopies pc ON pc.pack_id = p.id WHERE pc.state IN ('uploaded', 'verified')";
+
+    PREFER_PACKS = "UPDATE RestoreChunks AS c SET preferred_pack = coalesce((
+            SELECT loc.pack FROM RestoreLocations loc WHERE loc.chunk = c.chunk
+                AND EXISTS (SELECT 1 FROM RestoreHolders h WHERE h.pack = loc.pack)
+            ORDER BY loc.encoding, loc.pack LIMIT 1
+        ), (
+            SELECT loc.pack FROM RestoreLocations loc WHERE loc.chunk = c.chunk
+            ORDER BY loc.encoding, loc.pack LIMIT 1
+        ))";
+
+    // The indexed pairs keep shared chunks from counting a pack twice for
+    // one file. Each pack takes its shortest file span and its single-pack count.
+    RECORD_FILE_PACKS = "INSERT OR IGNORE INTO RestoreFilePacks
+        SELECT w.file, c.preferred_pack FROM RestoreWork w
+        CROSS JOIN RestoreChunks c USING (chunk) WHERE c.preferred_pack IS NOT NULL";
+
+    COUNT_FILE_PACKS = "UPDATE RestoreFiles AS f SET packs = (
+            SELECT count(*) FROM RestoreFilePacks u WHERE u.file = f.id
+        )";
+
+    RANK_PACKS = "UPDATE RestorePacks AS p SET (priority, weight) = (
+            SELECT coalesce(min(f.packs), 9223372036854775807), coalesce(sum(f.packs = 1), 0)
+            FROM RestoreFilePacks u CROSS JOIN RestoreFiles f ON f.id = u.file WHERE u.pack = p.id
+        )";
+
+    ADD = "INSERT INTO RestoreFiles(id, hash) VALUES (?1, ?2)";
+
+    NEXT_PACK = "SELECT id, hash, len FROM RestorePacks WHERE queued ORDER BY priority, weight DESC, id LIMIT 1";
+
+    DEQUEUE_PACK = "UPDATE RestorePacks SET queued = 0 WHERE id = ?1";
+
+    HOLDER = "SELECT EXISTS (SELECT 1 FROM RestoreHolders WHERE pack = ?1 AND dest = ?2)";
+
+    BYTES_NEEDED = "SELECT coalesce(sum(len), 0) FROM (
+            SELECT DISTINCT l.offset, l.len FROM RestoreLocations l INDEXED BY restore_location_lengths
+            CROSS JOIN RestoreChunks c USING (chunk)
+            WHERE l.pack = ?1 AND NOT c.done
+        )";
+
+    ENCODINGS = "SELECT l.offset, l.encoding, l.chunk, c.hash, c.size, l.len, l.hash, l.key_id, l.seq
+        FROM RestoreLocations l JOIN RestoreChunks c USING (chunk)
+        WHERE l.pack = ?1 AND (l.offset, l.encoding) > (?2, ?3)
+          AND l.offset < ?4 AND l.offset >= ?5 AND NOT c.done
+        ORDER BY l.offset, l.encoding LIMIT 64";
+
+    RECORD_INVALID_LOCATIONS = "INSERT OR IGNORE INTO RestoreErrors
+        SELECT chunk, 2, CASE WHEN len NOT BETWEEN ?2 AND ?3
+            THEN 'invalid encoding length ' || len ELSE 'encoding range is outside pack' END
+        FROM RestoreLocations WHERE pack = ?1 AND
+           (len NOT BETWEEN ?2 AND ?3 OR offset < 0 OR offset > ?4 - len)";
+
+    DROP_INVALID_LOCATIONS = "DELETE FROM RestoreLocations WHERE pack = ?1 AND
+        (len NOT BETWEEN ?2 AND ?3 OR offset < 0 OR offset > ?4 - len)";
+
+    OCCURRENCE = "SELECT w.file, w.seq, w.offset FROM RestoreWork w
+        JOIN RestoreFiles f ON f.id = w.file
+        WHERE w.chunk = ?1 AND (w.file, w.seq) > (?2, ?3) AND f.remaining > 0 AND w.written IS NULL
+        ORDER BY w.file, w.seq LIMIT 1";
+
+    WRITE_OCCURRENCE = "UPDATE RestoreWork SET written = ?3 WHERE file = ?1 AND seq = ?2";
+
+    COUNT_WRITTEN = "UPDATE RestoreFiles SET remaining = remaining - 1, unrecorded = unrecorded OR ?2
+        WHERE id = ?1";
+
+    DATA_EXTENTS = "SELECT w.seq, w.offset, c.size FROM RestoreWork w JOIN RestoreChunks c USING (chunk)
+        WHERE w.file = ?1 AND w.seq > ?2 AND w.written ORDER BY w.seq LIMIT 64";
+
+    LOST_SEED = "UPDATE RestoreFiles SET remaining = -2, path_index = ?2, parked = NULL WHERE id = ?1";
+
+    HAS_RETRIES = "SELECT EXISTS (SELECT 1 FROM RestoreFiles WHERE remaining = -2)";
+
+    LOST_FILES = "SELECT id FROM RestoreFiles WHERE remaining = -2 AND id > ?1
+        ORDER BY id LIMIT 64";
+
+    RETRY_WORK = "UPDATE RestoreWork SET written = NULL WHERE file = ?1";
+
+    RETRY_CHUNKS = "SELECT c.chunk FROM RestoreChunks c
+        WHERE c.chunk > ?1 AND c.done AND EXISTS (
+            SELECT 1 FROM RestoreWork w CROSS JOIN RestoreFiles f ON f.id = w.file
+            WHERE w.chunk = c.chunk AND f.remaining = -2
+        ) ORDER BY c.chunk LIMIT 64";
+
+    RESET_CHUNK = "UPDATE RestoreChunks SET done = 0 WHERE chunk = ?1";
+
+    RETRY_PACKS = "SELECT p.id FROM RestorePacks p WHERE p.id > ?1 AND NOT p.queued AND EXISTS (
+            SELECT 1 FROM RestoreLocations l CROSS JOIN RestoreWork w USING (chunk)
+            CROSS JOIN RestoreFiles f ON f.id = w.file WHERE l.pack = p.id AND f.remaining = -2
+        ) ORDER BY p.id LIMIT 64";
+
+    QUEUE_PACK = "UPDATE RestorePacks SET queued = 1 WHERE id = ?1";
+
+    RETRY_FILE = "UPDATE RestoreFiles AS f SET unrecorded = 0, remaining = (
+            SELECT count(*) FROM RestoreWork WHERE file = f.id
+        ) WHERE id = ?1";
+
+    COMPLETE = "UPDATE RestoreChunks SET done = 1 WHERE chunk = ?1";
+
+    DONE = "SELECT done FROM RestoreChunks WHERE chunk = ?1";
+
+    CHUNK_ERROR = "INSERT OR IGNORE INTO RestoreErrors VALUES (?1, ?2, ?3)";
+
+    RANGE_ERROR = "INSERT OR IGNORE INTO RestoreErrors
+        SELECT l.chunk, ?4, ?5 FROM RestoreLocations l JOIN RestoreChunks c USING (chunk)
+        WHERE l.pack = ?1 AND l.offset >= ?2 AND l.offset < ?3 AND NOT c.done";
+
+    SKIP = "UPDATE RestoreFiles SET remaining = -1, path_index = ?2, parked = NULL WHERE id = ?1";
+
+    FILE_ERROR = "UPDATE RestoreFiles SET remaining = -1, error = ?2 WHERE id = ?1";
+
+    FILE_CHUNKS = "SELECT chunk FROM RestoreWork WHERE file = ?1";
+
+    RELEASE_UNUSED_CHUNK = "UPDATE RestoreChunks AS c SET done = 1
+        WHERE c.chunk = ?1 AND NOT c.done AND NOT EXISTS (
+            SELECT 1 FROM RestoreWork w CROSS JOIN RestoreFiles f ON f.id = w.file
+            WHERE w.chunk = c.chunk AND f.remaining > 0
+        )";
+
+    SEED_INODE = "INSERT INTO RestoreInodes VALUES (?1, ?2)";
+
+    SEED_FILE = "UPDATE RestoreFiles SET path_index = ?2, parked = ?3 WHERE id = ?1";
+
+    TAKE_SEED = "UPDATE RestoreFiles SET parked = NULL WHERE id = ?1";
+
+    RELEASE_INODE = "DELETE FROM RestoreInodes WHERE inode = ?1";
+
+    IS_STAGED = "SELECT EXISTS (SELECT 1 FROM RestoreInodes WHERE inode = ?1)";
+
+    FILE = "SELECT id, size, path_index, parked, unrecorded, error FROM RestoreFiles
+        WHERE id = ?1";
+
+    READY = "SELECT id, size, path_index, parked, unrecorded, error FROM RestoreFiles
+        WHERE remaining = 0 ORDER BY id LIMIT 1";
+
+    PENDING = "SELECT id, coalesce(size, 0), path_index, parked, unrecorded, error
+        FROM RestoreFiles ORDER BY id LIMIT 1";
+
+    PARKED = "SELECT id, size, path_index, parked, unrecorded, error FROM RestoreFiles
+        WHERE id > ?1 AND parked IS NOT NULL ORDER BY id LIMIT 1";
+
+    FORGET_INODES = "DELETE FROM RestoreInodes WHERE file = ?1";
+
+    FORGET_WORK = "DELETE FROM RestoreWork WHERE file = ?1";
+
+    FORGET_FILE = "DELETE FROM RestoreFiles WHERE id = ?1";
+
+    MISSING = "SELECT w.chunk, w.seq FROM RestoreWork w JOIN RestoreChunks c USING (chunk)
+        WHERE w.file = ?1 AND w.written IS NULL ORDER BY w.seq LIMIT 1";
+
+    MISSING_REASON = "SELECT group_concat(reason, '; ') FROM (
+            SELECT reason FROM RestoreErrors WHERE chunk = ?1 ORDER BY priority, reason LIMIT 16
+        )";
+}

@@ -1,21 +1,44 @@
 //! Fill output files in pack order, keeping only a bounded number open.
 
 use super::{
-    ContentOutcome, Context, RestoreReport, Stage, Staged, check_content, discarded, packs,
-    place_of,
+    ContentOutcome, Context, RestoreReport, Stage, Staged, check_content, copy_extents, discarded,
+    packs, place_of,
     plan::{FileState, Plan},
-    read_staged, restore_content, unavailable, write_sparse,
+    restore_content, unavailable,
 };
 use crate::{db::sqlite::RestoreEntry, storage::spool::Scratch};
-use anyhow::{Context as _, Result, ensure};
-use std::{collections::VecDeque, fs::File, os::unix::fs::FileExt, sync::Arc};
+use anyhow::{Context as _, Result};
+use std::{
+    collections::VecDeque,
+    fs::{File, Permissions},
+    os::unix::fs::{FileExt, PermissionsExt},
+    path::Path,
+    sync::Arc,
+};
 
 /// Each open stage holds its file and the directories needed to publish it.
 pub(super) const STAGED_FILE_BUDGET: usize = 16;
 
+pub(super) fn scratch(base: &Path) -> Result<(tempfile::TempDir, Scratch)> {
+    let directory = tempfile::Builder::new()
+        .prefix("backup-restore-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(base)
+        .with_context(|| {
+            format!(
+                "cannot make restore scratch in {}",
+                crate::utils::format::escaped_path(base)
+            )
+        })?;
+    let scratch = Scratch::ready(directory.path())?;
+    Ok((directory, scratch))
+}
+
 pub(super) async fn restore_files(
     context: &Context<'_>,
     mut files: Vec<RestoreEntry>,
+    directory: &Path,
+    scratch: &Scratch,
     report: &mut RestoreReport,
 ) -> Result<()> {
     if files.is_empty() {
@@ -26,11 +49,7 @@ pub(super) async fn restore_files(
     files.sort_unstable_by(|a, b| {
         (a.hash, a.link_group, &a.path).cmp(&(b.hash, b.link_group, &b.path))
     });
-    let temp = tempfile::Builder::new()
-        .prefix("backup-restore-")
-        .tempdir()?;
-    let scratch = Scratch::new(temp.path());
-    let plan = Arc::new(Plan::new(&context.catalog, temp.path())?);
+    let plan = Arc::new(Plan::new(&context.catalog, directory)?);
     context.output.register_plan(&plan);
     let mut index = 0;
     for names in files.chunk_by(|a, b| a.hash == b.hash) {
@@ -58,7 +77,7 @@ pub(super) async fn restore_files(
         plan,
         open: FileCache::default(),
     };
-    execution.run(&scratch, report).await
+    execution.run(scratch, report).await
 }
 
 fn merge(report: &mut RestoreReport, outcome: ContentOutcome) {
@@ -103,25 +122,29 @@ impl FileCache {
 
 impl Execution<'_, '_> {
     async fn run(&mut self, scratch: &Scratch, report: &mut RestoreReport) -> Result<()> {
-        self.publish_ready(report).await?;
-        while let Some(pack) = self.plan.next_pack()? {
-            // The callback only changes file progress and staging. Pack reads
-            // and the callback share the same disk-backed plan.
-            let mut output = Stages {
-                context: self.context,
-                files: self.files,
-                plan: &self.plan,
-                open: &mut self.open,
-            };
-            packs::read_pack(
-                self.context,
-                &self.plan,
-                scratch,
-                &pack,
-                |chunk, bytes, unrecorded| output.write(chunk, bytes, unrecorded, report),
-            )
-            .await?;
+        let plan = self.plan.clone();
+        let mut reads = packs::Reads::new(self.context, &plan, scratch);
+        loop {
             self.publish_ready(report).await?;
+            let mut next = plan.next_pack()?;
+            while let Some(pack) = next {
+                next = plan.next_pack()?;
+                let mut output = Stages {
+                    context: self.context,
+                    files: self.files,
+                    plan: &plan,
+                    open: &mut self.open,
+                };
+                reads
+                    .read_pack(&pack, next.as_ref(), |chunk, bytes, unrecorded| {
+                        output.write(chunk, bytes, unrecorded, report)
+                    })
+                    .await?;
+                self.publish_ready(report).await?;
+            }
+            if !plan.retry_lost_seeds()? {
+                break;
+            }
         }
         while let Some(file) = self.plan.pending()? {
             let id = file.id;
@@ -134,13 +157,14 @@ impl Execution<'_, '_> {
     async fn publish_ready(&mut self, report: &mut RestoreReport) -> Result<()> {
         while let Some(file) = self.plan.ready()? {
             let id = file.id;
-            self.publish(file, report).await?;
-            self.plan.forget(id)?;
+            if self.publish(file, report).await? {
+                self.plan.forget(id)?;
+            }
         }
         Ok(())
     }
 
-    async fn publish(&mut self, file: FileState, report: &mut RestoreReport) -> Result<()> {
+    async fn publish(&mut self, file: FileState, report: &mut RestoreReport) -> Result<bool> {
         let paths = content(self.files, file.id)?;
         let hash = &paths.first().context("missing content")?.hash;
         let mut output = Stages {
@@ -149,20 +173,8 @@ impl Execution<'_, '_> {
             plan: &self.plan,
             open: &mut self.open,
         };
-        let (staged, from) = match output.open(&file, paths, report) {
-            Ok(Some(found)) => found,
-            Ok(None) => return Ok(()),
-            Err(err) => {
-                self.fail(
-                    FileState {
-                        error: Some(format!("{err:#}")),
-                        ..file
-                    },
-                    report,
-                )
-                .await?;
-                return Ok(());
-            }
+        let Some((staged, from)) = output.open(&file, paths, report, true)? else {
+            return Ok(false);
         };
         self.plan.take_seed(file.id)?;
         let (handle, key, hash_to_check, size) = (
@@ -171,10 +183,9 @@ impl Execution<'_, '_> {
             *hash,
             file.size,
         );
-        let checked = tokio::task::spawn_blocking(move || {
-            check_content(&handle, None, size, &hash_to_check, &key)
-        })
-        .await?;
+        let checked =
+            tokio::task::spawn_blocking(move || check_content(&handle, size, &hash_to_check, &key))
+                .await?;
         let paths = paths.get(from..).context("missing staged file path")?;
         if paths.len() > 1 {
             // Leave a slot for a twin while the verified file is still open.
@@ -182,7 +193,16 @@ impl Execution<'_, '_> {
         }
         let outcome = match checked {
             Ok(true) => {
-                restore_content(self.context, hash, paths, staged, size, file.unrecorded).await
+                restore_content(
+                    self.context,
+                    hash,
+                    paths,
+                    staged,
+                    size,
+                    file.unrecorded,
+                    (self.plan.clone(), file.id),
+                )
+                .await
             }
             result => {
                 let reason = result.err().map_or_else(
@@ -194,7 +214,7 @@ impl Execution<'_, '_> {
             }
         };
         merge(report, outcome);
-        Ok(())
+        Ok(true)
     }
 
     async fn fail(&mut self, file: FileState, report: &mut RestoreReport) -> Result<()> {
@@ -283,10 +303,8 @@ impl Stages<'_, '_> {
             cursor = (file, occurrence.seq);
             let result = self.write_one(file, occurrence.offset, bytes, hole, report);
             match result {
-                Ok(true) => self.plan.wrote(file, unrecorded)?,
-                Ok(false) => self
-                    .plan
-                    .file_error(file, "no file could take this content")?,
+                Ok(true) => self.plan.wrote(&occurrence, unrecorded, hole)?,
+                Ok(false) => {}
                 Err(err) => self
                     .plan
                     .file_error(file, &format!("cannot write it: {err:#}"))?,
@@ -308,7 +326,7 @@ impl Stages<'_, '_> {
         } else {
             let file = self.plan.file(id)?;
             let paths = content(self.files, file.id)?;
-            let Some((staged, _)) = self.open(&file, paths, report)? else {
+            let Some((staged, _)) = self.open(&file, paths, report, false)? else {
                 return Ok(false);
             };
             staged
@@ -337,10 +355,7 @@ impl Stages<'_, '_> {
         let original = staged.file();
         self.open.make_room(1);
         let next = self.create(&file, paths, index + 1, report, |to| {
-            ensure!(
-                read_staged(&original, file.size, |at, part| write_sparse(to, at, part))?,
-                "the partial staged file changed during the restore"
-            );
+            copy_extents(self.plan, id, &original, to)?;
             to.write_all_at(bytes, offset)?;
             Ok(())
         });
@@ -364,24 +379,58 @@ impl Stages<'_, '_> {
         file: &FileState,
         paths: &[RestoreEntry],
         report: &mut RestoreReport,
+        finalizing: bool,
     ) -> Result<Option<(Staged, usize)>> {
-        if let Some(staged) = self.open.take(file.id) {
-            return Ok(Some((
-                staged,
-                file.path_index.context("missing staged file path")?,
-            )));
-        }
-        self.open.make_room(0);
+        let cached = self.open.take(file.id);
         if let Some(parked) = &file.parked {
             let index = file.path_index.context("missing staged file path")?;
             let entry = paths.get(index).context("missing staged file path")?;
-            let staged = self
-                .context
-                .output
-                .reopen(&place_of(self.context, &entry.path)?, parked)?;
-            return Ok(Some((staged, index)));
+            self.open.make_room(0);
+            let staged = place_of(self.context, &entry.path).and_then(|names| {
+                if cached.is_some() {
+                    if finalizing {
+                        self.context.output.check_parked_place(&names, parked)?;
+                    }
+                    Ok(None)
+                } else {
+                    self.context.output.reopen(&names, parked).map(Some)
+                }
+            });
+            return match staged {
+                Ok(reopened) => Ok(cached.or(reopened).map(|staged| (staged, index))),
+                Err(err) => {
+                    let cleanup = if let Some(staged) = cached {
+                        staged.discard()
+                    } else {
+                        discard_closed(self.context, paths, Some(parked), Some(index))
+                    };
+                    let mut reason = format!("cannot reopen its staged file: {err:#}");
+                    if let Err(left) = cleanup {
+                        use std::fmt::Write as _;
+                        let _ = write!(
+                            reason,
+                            " (and the temporary file could not be removed: {left:#})"
+                        );
+                    }
+                    report.failed.push((entry.path.clone(), reason));
+                    self.plan.release_identities(parked)?;
+                    if index + 1 < paths.len() {
+                        self.plan.lost_seed(file.id, index + 1)?;
+                    } else {
+                        self.plan.skip(file.id, paths.len())?;
+                    }
+                    Ok(None)
+                }
+            };
         }
-        self.create(file, paths, 0, report, |_| Ok(()))
+        self.open.make_room(0);
+        self.create(
+            file,
+            paths,
+            file.path_index.unwrap_or(0),
+            report,
+            |_| Ok(()),
+        )
     }
 
     fn create(

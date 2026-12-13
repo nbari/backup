@@ -700,13 +700,16 @@ impl BlobStore for LocalStore {
         let file = self.open_object_async(key).await?;
         let metadata = file.metadata().await?;
         if !metadata.is_file() || range.start > range.end || range.end > metadata.len() {
-            bail!(
+            return Err(anyhow::Error::new(OtherLength {
+                wanted: range.end.saturating_sub(range.start),
+            })
+            .context(format!(
                 "cannot read bytes {}..{} of the {} in {}",
                 range.start,
                 range.end,
                 metadata.len(),
                 escaped_path(&path)
-            );
+            )));
         }
         let mut file = file.into_std().await;
         tokio::task::spawn_blocking(move || {
@@ -726,11 +729,13 @@ impl BlobStore for LocalStore {
                     .map_err(SinkFailed)?;
             }
             if read.limit() != 0 {
-                bail!(
-                    "cannot read bytes {}..{} in {}",
-                    range.start,
-                    range.end,
-                    escaped_path(&path)
+                return Err(
+                    anyhow::Error::new(OtherLength { wanted: len }).context(format!(
+                        "cannot read bytes {}..{} in {}",
+                        range.start,
+                        range.end,
+                        escaped_path(&path)
+                    )),
                 );
             }
             Ok(sink)

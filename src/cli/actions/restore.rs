@@ -34,6 +34,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         into,
         overwrite,
         wider_modes,
+        temp_dir,
     } = action
     else {
         return Ok(());
@@ -62,6 +63,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
     let mnemonic = ask_for_mnemonic(&name)?;
     let options = RestoreOptions {
+        temp_dir,
         into,
         overwrite,
         wider_modes,

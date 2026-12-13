@@ -819,6 +819,7 @@ mod tests {
                 selection,
                 &mnemonic,
                 &RestoreOptions {
+                    temp_dir: None,
                     into: out.to_path_buf(),
                     overwrite: false,
                     wider_modes: false,

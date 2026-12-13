@@ -1125,6 +1125,7 @@ mod tests {
             selection,
             &fx.mnemonic,
             &RestoreOptions {
+                temp_dir: None,
                 into: into.path().to_path_buf(),
                 overwrite: false,
                 wider_modes: false,

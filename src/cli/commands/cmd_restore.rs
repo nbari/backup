@@ -50,6 +50,13 @@ pub fn command() -> Command {
                 .value_parser(value_parser!(PathBuf)),
         )
         .arg(
+            Arg::new("temp-dir")
+                .long("temp-dir")
+                .value_name("DIR")
+                .help("Where the restore plan and pack reads over 4 MiB are kept [default: the configuration directory]")
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
             Arg::new("literal")
                 .long("literal")
                 .help(
@@ -125,9 +132,15 @@ mod tests {
             "-C",
             "/tmp/out",
             "--overwrite",
+            "--temp-dir",
+            "/tmp/restore-scratch",
         ])?;
         assert_eq!(matches.get_one::<OsString>("target"), None);
         assert!(matches.get_flag("overwrite"));
+        assert_eq!(
+            matches.get_one::<PathBuf>("temp-dir"),
+            Some(&PathBuf::from("/tmp/restore-scratch"))
+        );
 
         Ok(())
     }

@@ -184,6 +184,8 @@ pub fn select_as(
 
 /// Where and how a restore writes.
 pub struct RestoreOptions {
+    /// Where the plan and spilled pack reads are kept. Defaults to the configuration directory.
+    pub temp_dir: Option<PathBuf>,
     /// The directory to restore into. A file is written below it at its whole
     /// original path.
     pub into: PathBuf,
@@ -366,8 +368,7 @@ pub async fn restore(
         above,
     } = selection;
 
-    // A set of names of one file holds its file and directory open on each
-    // volume, with the files the workers write.
+    // Each hard-link set can hold a file and directory open on each volume.
     crate::engine::walk::raise_descriptor_limit();
 
     let (private_key, naming_key) = keys_of(&catalog, mnemonic, &name)?;
@@ -398,6 +399,9 @@ pub async fn restore(
     else {
         return Ok(report);
     };
+    let scratch = (!files.is_empty())
+        .then(|| planned::scratch(options.temp_dir.as_deref().unwrap_or(&config_dir)))
+        .transpose()?;
     let keys = packs::PackKeys::new(public_key);
     let Place {
         output,
@@ -424,7 +428,6 @@ pub async fn restore(
         kept_out: &kept_out,
         owner: rustix::process::geteuid().is_root(),
     };
-
     // Prepare directories by path, with parents before their children.
     let (mut directories, specials): (Vec<_>, Vec<_>) = others
         .into_iter()
@@ -432,13 +435,16 @@ pub async fn restore(
     directories.sort_by(|a, b| a.path.cmp(&b.path));
     let made = make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
-    let restored = planned::restore_files(&context, files, &mut report).await;
+    let restored = if let Some((directory, scratch)) = &scratch {
+        planned::restore_files(&context, files, directory.path(), scratch, &mut report).await
+    } else {
+        Ok(())
+    };
 
     // Settle directories after files, links and pipes, with children first.
     make_specials(&context, &specials, &mut report).await;
     settle_directories(&context, made, &mut report).await;
     restored?;
-
     report.existing.sort();
     report.failed.sort();
     report.left_out.sort();
@@ -969,6 +975,8 @@ const COPY_LEN: usize = 64 * 1024;
 /// A content that is at hand: the file it was written to, which is in place
 /// or was removed, and how long it is.
 struct Kept {
+    plan: Arc<plan::Plan>,
+    work: i64,
     file: Arc<OpenFile>,
     len: u64,
 }
@@ -998,12 +1006,15 @@ async fn restore_content(
     staged: Staged,
     len: u64,
     unrecorded: bool,
+    (plan, work): (Arc<plan::Plan>, i64),
 ) -> ContentOutcome {
     let mut outcome = ContentOutcome {
         unrecorded,
         ..ContentOutcome::default()
     };
     let kept = Kept {
+        plan,
+        work,
         file: staged.file(),
         len,
     };
@@ -1223,52 +1234,84 @@ async fn taken(context: &Context<'_>, path: &Path) -> Result<bool> {
 async fn copy(context: &Context<'_>, id: &ContentId, kept: &Kept, staged: &Staged) -> Result<()> {
     let (from, to, len) = (kept.file.clone(), staged.file(), kept.len);
     let (id, naming_key) = (*id, context.naming_key.clone());
-    tokio::task::spawn_blocking(move || copy_content(&from, &to, len, &id, &naming_key)).await?
+    let (plan, work) = (kept.plan.clone(), kept.work);
+    tokio::task::spawn_blocking(move || {
+        copy_content(&from, &to, len, &id, &naming_key, |scan| {
+            plan.for_data_extent(work, scan)
+        })
+    })
+    .await?
 }
 
-/// Copy the verified file, checking that it still has the expected content.
+/// Copy only manifest extents that were filled with nonzero chunks.
+fn copy_extents(plan: &plan::Plan, work: i64, from: &File, to: &File) -> Result<()> {
+    let mut buffer = Zeroizing::new(vec![0; COPY_LEN]);
+    plan.for_data_extent(work, |range| {
+        let mut offset = range.start;
+        while offset < range.end {
+            let len = usize::try_from((range.end - offset).min(COPY_LEN as u64))?;
+            let part = buffer.get_mut(..len).unwrap_or_default();
+            from.read_exact_at(part, offset)?;
+            to.write_all_at(part, offset)?;
+            offset += len as u64;
+        }
+        Ok(())
+    })
+}
+
 fn copy_content(
     from: &File,
     to: &File,
     len: u64,
     id: &ContentId,
     naming_key: &[u8; 32],
+    extents: impl FnOnce(&mut dyn FnMut(std::ops::Range<u64>) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
+    let mut hasher = blake3::Hasher::new_keyed(naming_key);
+    let mut buffer = Zeroizing::new(vec![0; COPY_LEN]);
+    let mut read = 0;
     to.set_len(len)?;
-    if !check_content(from, Some(to), len, id, naming_key)? {
-        return Err(anyhow!(
-            "the file it is a copy of was changed during the restore"
-        ));
-    }
+    let mut scan = |end: u64, copy: bool| -> Result<()> {
+        while read < end {
+            let count = usize::try_from((end - read).min(COPY_LEN as u64))?;
+            let part = buffer.get_mut(..count).unwrap_or_default();
+            from.read_exact_at(part, read).map_err(|err| {
+                anyhow!("the file it is a copy of was changed during the restore: {err}")
+            })?;
+            hasher.update(part);
+            if copy {
+                to.write_all_at(part, read)?;
+            } else {
+                anyhow::ensure!(
+                    part.iter().all(|byte| *byte == 0),
+                    "the file it is a copy of was changed during the restore"
+                );
+            }
+            read += count as u64;
+        }
+        Ok(())
+    };
+    extents(&mut |range| {
+        scan(range.start, false)?;
+        scan(range.end, true)
+    })?;
+    scan(len, false)?;
+    anyhow::ensure!(
+        from.metadata()?.len() == len
+            && ContentId::from_bytes(*hasher.finalize().as_bytes()) == *id,
+        "the file it is a copy of was changed during the restore"
+    );
     Ok(())
 }
 
-/// Check the length and keyed digest in one sequential pass. When copying,
-/// leave zero blocks unwritten on the already sized destination.
-fn check_content(
-    from: &File,
-    to: Option<&File>,
-    len: u64,
-    id: &ContentId,
-    naming_key: &[u8; 32],
-) -> Result<bool> {
+/// Check the length and keyed digest in one sequential pass.
+fn check_content(from: &File, len: u64, id: &ContentId, naming_key: &[u8; 32]) -> Result<bool> {
     let mut hasher = blake3::Hasher::new_keyed(naming_key);
-    let exact = read_staged(from, len, |offset, part| {
+    let exact = read_staged(from, len, |_, part| {
         hasher.update(part);
-        if let Some(to) = to {
-            write_sparse(to, offset, part)?;
-        }
         Ok(())
     })?;
     Ok(exact && ContentId::from_bytes(*hasher.finalize().as_bytes()) == *id)
-}
-
-fn write_sparse(to: &File, offset: u64, bytes: &[u8]) -> Result<()> {
-    if bytes.iter().any(|byte| *byte != 0) {
-        to.write_all_at(bytes, offset)
-            .map_err(|err| anyhow!("cannot write it: {err}"))?;
-    }
-    Ok(())
 }
 
 fn read_staged(
@@ -1472,6 +1515,7 @@ mod tests {
             let selection = select(&self.cfg, "t", target, version)?
                 .ok_or_else(|| anyhow!("no completed version"))?;
             let options = RestoreOptions {
+                temp_dir: None,
                 into: out.to_path_buf(),
                 overwrite,
                 wider_modes: false,
@@ -2587,6 +2631,7 @@ mod tests {
         let selection =
             select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
         let options = RestoreOptions {
+            temp_dir: None,
             into: out.clone(),
             overwrite: true,
             wider_modes: false,
@@ -2883,7 +2928,9 @@ mod tests {
             fs::write(&from, held)?;
             let to = dir.path().join("to");
             let target = File::create(&to)?;
-            let copied = copy_content(&File::open(&from)?, &target, len, &id, &key);
+            let copied = copy_content(&File::open(&from)?, &target, len, &id, &key, |scan| {
+                scan(0..len)
+            });
             Ok(copied.and_then(|()| Ok(fs::read(&to)?)))
         };
 

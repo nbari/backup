@@ -32,9 +32,8 @@
 //!
 //! What this cannot do is hold the tree still. Someone else who may write
 //! below the root can move a directory that is held open here, or put another
-//! file under a temporary name; after a file is in place it is looked at again
-//! and reported if it is not the file that was written, but the tree is the
-//! user's to keep unchanged while a restore runs.
+//! file under a temporary name. Publication checks the identity on both
+//! sides of the move and removes a substituted entry it finds.
 
 use super::plan::Plan;
 use crate::utils::{
@@ -600,6 +599,25 @@ impl Output {
             "the temporary file changed during the restore"
         );
         Ok(self.staged(directory, name.clone(), staging, parked.file.clone(), file))
+    }
+
+    pub(super) fn check_parked_place(&self, names: &[OsString], parked: &Parked) -> Result<()> {
+        let (_, parents) = names
+            .split_last()
+            .ok_or_else(|| anyhow!("there is no file name"))?;
+        let (directory, _) = self.walk(parents, false)?;
+        ensure!(
+            inode_of(&fstat(&directory)?) == parked.parent,
+            "the directory of the file changed during the restore"
+        );
+        let stat = statat(&directory, &parked.private.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            inode_of(&stat) == parked.private.inode
+                && FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                && (self.wider_modes || !gives_more(permissions_of(&stat), 0o700)),
+            "the temporary directory changed during the restore"
+        );
+        Ok(())
     }
 
     fn reopen_staging(
@@ -1701,6 +1719,13 @@ impl Output {
         }
 
         let mut files = self.files();
+        let staged = statat(from, &temporary.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let identity = inode_of(&staged);
+        if identity != temporary.inode || FileType::from_raw_mode(staged.st_mode) != kind {
+            remove_substitution(from, &temporary.name, &staged)?;
+            return Err(anyhow!("the temporary file changed during the restore"));
+        }
+
         self.in_place(directory, name, kind, &files)?;
 
         let outcome = if self.overwrite {
@@ -1722,11 +1747,10 @@ impl Output {
             }
         };
 
-        // The temporary name was this file when it was made. If someone gave
-        // the name to another file since, that one is in place now: this
-        // tells, it does not undo.
+        // A change can still happen between the identity check and the move.
         let now = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if inode_of(&now) != temporary.inode {
+            remove_substitution(directory, name, &now)?;
             return Err(anyhow!(
                 "what has its name now is not the file that was written: its directory was \
                  changed during the restore"
@@ -1858,6 +1882,18 @@ struct Private {
     fd: OwnedFd,
     /// Whether the link or the pipe was made in it.
     made_entry: std::sync::atomic::AtomicBool,
+}
+
+fn remove_substitution(directory: &OwnedFd, name: &OsStr, stat: &rustix::fs::Stat) -> Result<()> {
+    let flags = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
+    match remove_own(directory, name, inode_of(stat), flags) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(err) => Err(anyhow!("cannot remove the substituted entry: {err}")),
+    }
 }
 
 /// Remove `name` from `directory` while it is `inode`: what took the name
@@ -3427,6 +3463,37 @@ mod tests {
     /// A staging is held only while a file is in it: files in many
     /// directories, done one after another, hold none open after, and leave
     /// nothing.
+    #[test]
+    fn a_substituted_temporary_name_is_removed_before_publication() -> Result<()> {
+        use std::{
+            fs,
+            os::unix::fs::{FileExt, symlink},
+        };
+
+        let root = tempfile::tempdir()?;
+        let victim = root.path().join("victim");
+        fs::write(&victim, b"unrelated")?;
+        for overwrite in [false, true] {
+            let output = open(root.path(), overwrite)?;
+            let Stage::At(staged) = output.stage_parkable(&names(&["file"]))? else {
+                return Err(anyhow!("expected a new stage"));
+            };
+            let temporary = root.path().join(staged.temporary_path());
+            staged.file().write_all_at(b"restored", 0)?;
+            fs::remove_file(&temporary)?;
+            symlink(&victim, &temporary)?;
+            let err = staged
+                .publish(8)
+                .err()
+                .ok_or_else(|| anyhow!("published a replacement"))?;
+            assert!(format!("{err:#}").contains("temporary file changed"));
+            assert!(fs::symlink_metadata(&temporary).is_err());
+            assert!(fs::symlink_metadata(root.path().join("file")).is_err());
+            assert_eq!(fs::read(&victim)?, b"unrelated");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_staging_lives_while_a_file_is_in_it() -> Result<()> {
         let dir = tempfile::tempdir()?;

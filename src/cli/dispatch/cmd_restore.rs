@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
     Ok(Action::Restore {
+        temp_dir: matches.get_one("temp-dir").cloned(),
         name: matches
             .get_one("name")
             .cloned()

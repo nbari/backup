@@ -305,6 +305,7 @@ async fn uncopied_chunks_of_old_and_new_versions_are_owed_once_each() -> Result<
             selection,
             &backup.mnemonic,
             &RestoreOptions {
+                temp_dir: None,
                 into: into.clone(),
                 overwrite: false,
                 wider_modes: false,
@@ -472,6 +473,7 @@ async fn an_empty_file_and_an_empty_source_pass_and_seal() -> Result<()> {
                 selection,
                 &backup.mnemonic,
                 &RestoreOptions {
+                    temp_dir: None,
                     into: output.path().to_path_buf(),
                     overwrite: false,
                     wider_modes: false,
