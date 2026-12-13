@@ -1,8 +1,10 @@
 //! Local filesystem store.
 //!
 //! Each backup has a namespace under the destination. Packs live under
-//! `packs/<shard>/<hash>`, sealed catalogs under `catalog/<generation>`,
-//! heads under `heads/<generation>`, and the marker at `destination`.
+//! `packs/<shard>/<hash>`. Catalog pieces and manifests have their own
+//! sharded digest directories. Whole catalogs and heads live under
+//! `catalog/<generation>` and `heads/<generation>`. The marker is at
+//! `destination`.
 //! Enrollment makes the destination directory and the namespace. Operations
 //! open the destination relative to its directory handle and report a missing
 //! namespace as a store error.
@@ -15,10 +17,11 @@
 //! component below the root without following links.
 
 use super::{
-    AlreadyThere, BlobStore, Generation, Namespace, Numbered, ObjectKey, ObjectMeta, OtherLength,
-    PackHash, SinkFailed, Undecided, spool::Spooled,
+    AlreadyThere, BlobStore, CatalogObjects, Generation, Namespace, Numbered, ObjectKey,
+    ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided, digest_from_name,
+    pack_listing, spool::Spooled,
 };
-use crate::utils::format::escaped_path;
+use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Result, anyhow, bail};
 use rustix::{
     fd::OwnedFd,
@@ -41,8 +44,6 @@ use tokio::{fs, io::AsyncReadExt};
 /// Per-process counter making temp filenames unique, so two writers targeting the
 /// same object key never share a temp path (which would defeat the atomic rename).
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-const PACK_DIR: &str = "packs";
 
 /// The directory of the sealed catalogs, under the root.
 const CATALOG_DIR: &str = "catalog";
@@ -199,18 +200,15 @@ impl LocalStore {
     }
 
     /// Where the object of `key` is: its directory, and its name there.
-    ///
-    /// A pack lives under its shard in `packs/`.
     fn place(&self, key: &ObjectKey) -> (PathBuf, String) {
-        match key {
-            ObjectKey::Pack(hash, _) => {
-                let name = hash.to_hex();
-                (self.root.join(PACK_DIR).join(shard(&name)), name)
-            }
-            ObjectKey::Catalog(generation) => (self.root.join(CATALOG_DIR), generation.to_string()),
-            ObjectKey::Head(generation) => (self.root.join(HEADS_DIR), generation.to_string()),
-            ObjectKey::Marker => (self.root.clone(), MARKER_NAME.to_string()),
-        }
+        let (components, name) = Self::components(key);
+        (self.path_for_components(&components), name)
+    }
+
+    fn path_for_components(&self, components: &[String]) -> PathBuf {
+        let mut path = self.root.clone();
+        path.extend(components);
+        path
     }
 
     fn object_path(&self, key: &ObjectKey) -> PathBuf {
@@ -221,11 +219,17 @@ impl LocalStore {
     /// The directories under the root that lead to the object of `key`, and
     /// its name there.
     fn components(key: &ObjectKey) -> (Vec<String>, String) {
+        let sharded =
+            |dir: &str, name: String| (vec![dir.to_string(), shard(&name).to_string()], name);
         match key {
-            ObjectKey::Pack(hash, _) => {
-                let name = hash.to_hex();
-                (vec![PACK_DIR.to_string(), shard(&name).to_string()], name)
+            ObjectKey::Pack(hash, _) => sharded(PACK_DIR, hash.to_hex()),
+            ObjectKey::CatalogPiece(digest) => {
+                sharded(CatalogObjects::Pieces.directory(), hex::encode(digest.hash))
             }
+            ObjectKey::CatalogManifest(digest) => sharded(
+                CatalogObjects::Manifests.directory(),
+                hex::encode(digest.hash),
+            ),
             ObjectKey::Catalog(generation) => {
                 (vec![CATALOG_DIR.to_string()], generation.to_string())
             }
@@ -573,6 +577,19 @@ fn sync_directory_fd(directory: &OwnedFd, path: &Path, durability: Durability) -
     }
 }
 
+impl LocalStore {
+    async fn list_sharded(&self, dir: &'static str) -> Result<Vec<BlobDigest>> {
+        let store = self.unheld();
+        tokio::task::spawn_blocking(move || {
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(Vec::new());
+            };
+            sharded_under(&root, &store.root, dir)
+        })
+        .await?
+    }
+}
+
 impl BlobStore for LocalStore {
     async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
         self.put_spooled(key, &Spooled::of(bytes.to_vec())).await
@@ -586,11 +603,11 @@ impl BlobStore for LocalStore {
     /// in place: a put whose caller is dropped meanwhile still goes through or
     /// leaves nothing, while the guard is held.
     async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        if matches!(key, ObjectKey::Pack(..)) {
+        if key.encoding_digest().is_some() {
             bail!("{key} must be created with create_spooled");
         }
         let (components, name) = Self::components(key);
-        let (directory, _) = self.place(key);
+        let directory = self.path_for_components(&components);
         let (store, blob, hold) = (self.unheld(), blob.clone(), self.hold.clone());
 
         tokio::task::spawn_blocking(move || {
@@ -617,7 +634,7 @@ impl BlobStore for LocalStore {
     async fn create_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         super::check_encoding(key, blob)?;
         let (components, name) = Self::components(key);
-        let (directory, _) = self.place(key);
+        let directory = self.path_for_components(&components);
         let (store, blob, key, hold) =
             (self.unheld(), blob.clone(), key.clone(), self.hold.clone());
         let durability = if matches!(key, ObjectKey::Pack(..)) {
@@ -862,14 +879,16 @@ impl BlobStore for LocalStore {
     }
 
     async fn list_packs(&self) -> Result<Vec<(PackHash, ObjectMeta)>> {
-        let store = self.unheld();
-        tokio::task::spawn_blocking(move || {
-            let Some(root) = store.open_root_to_read()? else {
-                return Ok(Vec::new());
-            };
-            packs_under(&root, &store.root)
-        })
-        .await?
+        Ok(self
+            .list_sharded(PACK_DIR)
+            .await?
+            .into_iter()
+            .map(pack_listing)
+            .collect())
+    }
+
+    async fn list_catalog_objects(&self, kind: CatalogObjects) -> Result<Vec<BlobDigest>> {
+        self.list_sharded(kind.directory()).await
     }
 
     /// Whatever has the name of the object is removed, so that nothing is there
@@ -1375,35 +1394,33 @@ fn shard(name: &str) -> &str {
     name.get(..2).unwrap_or(name)
 }
 
-/// List the packs in their shards, using the same names and file types as
+/// List digest-named objects in their shards, using the same names and file types as
 /// `head`. A shard that cannot be read fails the entire listing.
-fn packs_under(root: &OwnedFd, root_path: &Path) -> Result<Vec<(PackHash, ObjectMeta)>> {
-    let path = root_path.join(PACK_DIR);
-    let Some(packs) = directory_in(root, PACK_DIR, &path)? else {
+fn sharded_under(root: &OwnedFd, root_path: &Path, dir: &str) -> Result<Vec<BlobDigest>> {
+    let path = root_path.join(dir);
+    let Some(objects) = directory_in(root, dir, &path)? else {
         return Ok(Vec::new());
     };
     let mut found = Vec::new();
-    for shard in shard_names(&packs, &path)? {
+    for shard in shard_names(&objects, &path)? {
         let path = path.join(&shard);
-        let Some(directory) = directory_in(&packs, &shard, &path)? else {
+        let Some(directory) = directory_in(&objects, &shard, &path)? else {
             continue;
         };
         let hashes: BTreeSet<_> = names(&directory, &path)?
             .into_iter()
             .map(|name| name.to_ascii_lowercase())
             .filter(|name| name.starts_with(&shard))
-            .filter_map(|name| PackHash::from_name(&name))
+            .filter_map(|name| digest_from_name(&name))
             .collect();
         for hash in hashes {
-            let name = hash.to_hex();
+            let name = hex::encode(hash);
             match rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
-                    found.push((
+                    found.push(BlobDigest {
                         hash,
-                        ObjectMeta {
-                            size: u64::try_from(stat.st_size)?,
-                        },
-                    ));
+                        len: u64::try_from(stat.st_size)?,
+                    });
                 }
                 Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => {}
                 Err(err) => {
@@ -1424,7 +1441,7 @@ fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<Owne
     match open_directory_below(parent, name) {
         Ok(directory) => Ok(Some(directory)),
         Err(err) if not_a_directory(err) => Ok(None),
-        Err(err) => Err(anyhow!("cannot open {}: {err}", path.display())),
+        Err(err) => Err(anyhow!("cannot open {}: {err}", escaped_path(path))),
     }
 }
 
@@ -2139,6 +2156,26 @@ mod tests {
     async fn the_local_store_does_what_a_backend_does() -> Result<()> {
         let (_dir, store) = store()?;
         contract::check(&store).await
+    }
+
+    #[tokio::test]
+    async fn catalog_objects_use_their_shards_and_keep_foreign_bytes() -> Result<()> {
+        let (dir, store) = store()?;
+        let digest = BlobDigest::of(b"good");
+        let hash = hex::encode(digest.hash);
+        for (prefix, key) in [
+            ("catalog-pieces", ObjectKey::CatalogPiece(digest)),
+            ("catalog-manifests", ObjectKey::CatalogManifest(digest)),
+        ] {
+            store
+                .create_spooled(&key, &Spooled::of(b"good".to_vec()))
+                .await?;
+            let path = dir.path().join(prefix).join(shard(&hash)).join(&hash);
+            assert_eq!(std::fs::read(&path)?, b"good");
+            std::fs::write(path, b"evil")?;
+            contract::catalog_conflict(&store, &key).await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

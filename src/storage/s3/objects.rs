@@ -7,8 +7,10 @@ use super::{
     error::{Kind, Op},
 };
 use crate::storage::{
-    BlobStore, Generation, Numbered, ObjectKey, ObjectMeta, PackHash, spool::Spooled,
+    BlobStore, CatalogObjects, Generation, Numbered, ObjectKey, ObjectMeta, PACK_DIR, PackHash,
+    pack_listing, spool::Spooled,
 };
+use crate::utils::hash::BlobDigest;
 use anyhow::Result;
 use s3m_core::s3::{
     actions::{AbortMultipartUpload, DeleteObject, ListMultipartUploads},
@@ -22,6 +24,24 @@ struct Listing(&'static str);
 impl fmt::Display for Listing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
+    }
+}
+
+impl S3Store {
+    async fn list_sharded(&self, dir: &'static str) -> Result<Vec<BlobDigest>> {
+        let mut found = Vec::new();
+        let prefix = self.root().sharded_prefix(dir);
+        self.list(&prefix, self.inner.policy.page, &Listing(dir), |entry| {
+            if let Some(hash) = super::names::Root::sharded_hash(&prefix, &entry.key) {
+                found.push(BlobDigest {
+                    hash,
+                    len: entry.size,
+                });
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(found)
     }
 }
 
@@ -83,21 +103,16 @@ impl BlobStore for S3Store {
     }
 
     async fn list_packs(&self) -> Result<Vec<(PackHash, ObjectMeta)>> {
-        let mut packs = Vec::new();
-        let root = self.root();
-        self.list(
-            &root.packs(),
-            self.inner.policy.page,
-            &Listing("the packs"),
-            |entry| {
-                if let Some(hash) = root.pack(&entry.key) {
-                    packs.push((hash, ObjectMeta { size: entry.size }));
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        Ok(packs)
+        Ok(self
+            .list_sharded(PACK_DIR)
+            .await?
+            .into_iter()
+            .map(pack_listing)
+            .collect())
+    }
+
+    async fn list_catalog_objects(&self, kind: CatalogObjects) -> Result<Vec<BlobDigest>> {
+        self.list_sharded(kind.directory()).await
     }
 
     async fn create_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {

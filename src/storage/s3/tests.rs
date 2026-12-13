@@ -99,6 +99,37 @@ async fn the_contract_holds_across_pages() -> Result<()> {
 }
 
 #[tokio::test]
+async fn catalog_objects_use_their_shards_and_keep_foreign_bytes() -> Result<()> {
+    let (mock, store) = store().await?;
+    let digest = BlobDigest::of(b"good");
+    let hash = hex::encode(digest.hash);
+    let shard = hash
+        .get(..2)
+        .ok_or_else(|| anyhow::anyhow!("missing shard"))?;
+    for (prefix, key) in [
+        ("catalog-pieces", ObjectKey::CatalogPiece(digest)),
+        ("catalog-manifests", ObjectKey::CatalogManifest(digest)),
+    ] {
+        store
+            .create_spooled(&key, &Spooled::of(b"good".to_vec()))
+            .await?;
+        let root = store.root();
+        let name = format!("{}{prefix}/{shard}/{hash}", root.as_str());
+        assert!(root.is_ours(&name));
+        {
+            let mut state = mock.state();
+            assert_eq!(
+                state.objects.get(&name).map(Vec::as_slice),
+                Some(b"good".as_slice())
+            );
+            state.objects.insert(name, b"evil".to_vec());
+        }
+        contract::catalog_conflict(&store, &key).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_pack_listing_filters_names_and_requires_every_page() -> Result<()> {
     let (mock, store) = store_with(Policy { page: 1, ..quick() }).await?;
     let (hash, len) = contract::pack(b"good");

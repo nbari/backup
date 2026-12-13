@@ -249,8 +249,7 @@ impl S3Store {
         len: u64,
         sink: W,
     ) -> Result<(W, Option<String>)> {
-        let digesting = matches!(key, ObjectKey::Pack(..));
-        let (sink, _, tag) = self.read_into(key, Some(len), sink, digesting).await?;
+        let (sink, _, tag) = self.read_into(key, Some(len), sink, false).await?;
         Ok((sink, tag))
     }
 
@@ -297,7 +296,7 @@ impl S3Store {
     }
 
     /// Read into `sink`, and take the digest of what was read when
-    /// `digesting` (always for a pack, whose read may go on after a cut).
+    /// `digesting` or when the key names a digest and the read may resume.
     async fn read_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,
@@ -442,12 +441,8 @@ impl S3Store {
                 "a read of the whole object answered with a range",
             )));
         }
-        // A pack's length and digest can prove its bytes with any tag or none.
-        if from == 0
-            && len.is_some()
-            && !matches!(key, ObjectKey::Pack(..))
-            && !described(&response)
-        {
+        // A digest key can prove the object's bytes with any tag or none.
+        if from == 0 && len.is_some() && key.encoding_digest().is_none() && !described(&response) {
             return Err(final_error(Kind::Protocol(
                 "a read of the whole object without the ETag and the date of the object",
             )));

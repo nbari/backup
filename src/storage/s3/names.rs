@@ -1,14 +1,16 @@
 //! The names of a backup's objects in a bucket: everything under
 //! `<prefix>/<namespace>/`, with packs named by BLAKE3 (`packs/<ab>/<hash>`),
-//! catalogs and heads by generation,
+//! catalog pieces and manifests by BLAKE3 in their own sharded directories,
+//! whole catalogs and heads by generation,
 //! the marker, and the probes of an enrollment (`.tmp/probe-<128 bits in
 //! hex>`). Only these names are made, and only these are read back from a
 //! listing.
 
-use crate::storage::{Generation, Namespace, Numbered, ObjectKey, PackHash};
+use crate::storage::{
+    CatalogObjects, Generation, Namespace, Numbered, ObjectKey, PACK_DIR, digest_from_name,
+};
 use anyhow::{Result, anyhow};
 
-const PACKS: &str = "packs/";
 const CATALOGS: &str = "catalog/";
 const HEADS: &str = "heads/";
 const MARKER: &str = "destination";
@@ -39,33 +41,42 @@ impl Root {
     #[must_use]
     pub fn name(&self, key: &ObjectKey) -> String {
         let root = &self.0;
+        let sharded = |dir: &str, name: String| {
+            let shard = name.get(..2).unwrap_or_default();
+            format!("{root}{dir}/{shard}/{name}")
+        };
         match key {
-            ObjectKey::Pack(hash, _) => {
-                let name = hash.to_hex();
-                let shard = name.get(..2).unwrap_or_default();
-                format!("{root}{PACKS}{shard}/{name}")
+            ObjectKey::Pack(hash, _) => sharded(PACK_DIR, hash.to_hex()),
+            ObjectKey::CatalogPiece(digest) => {
+                sharded(CatalogObjects::Pieces.directory(), hex::encode(digest.hash))
             }
+            ObjectKey::CatalogManifest(digest) => sharded(
+                CatalogObjects::Manifests.directory(),
+                hex::encode(digest.hash),
+            ),
             ObjectKey::Catalog(generation) => format!("{root}{CATALOGS}{generation}"),
             ObjectKey::Head(generation) => format!("{root}{HEADS}{generation}"),
             ObjectKey::Marker => format!("{root}{MARKER}"),
         }
     }
 
-    /// The prefix that every pack name has.
-    #[must_use]
-    pub fn packs(&self) -> String {
-        format!("{}{PACKS}", self.0)
+    #[cfg(test)]
+    pub(super) fn packs(&self) -> String {
+        self.sharded_prefix(PACK_DIR)
     }
 
-    /// The hash spelled by a pack name under its own shard.
-    #[must_use]
-    pub fn pack(&self, name: &str) -> Option<PackHash> {
-        let rest = name.strip_prefix(&self.packs())?;
+    pub(super) fn sharded_prefix(&self, dir: &str) -> String {
+        format!("{}{dir}/", self.0)
+    }
+
+    /// The digest spelled by a name under its own shard and prefix.
+    pub(super) fn sharded_hash(prefix: &str, name: &str) -> Option<[u8; 32]> {
+        let rest = name.strip_prefix(prefix)?;
         let (shard, hash) = rest.split_once('/')?;
         if Some(shard) != hash.get(..2) {
             return None;
         }
-        PackHash::from_name(hash)
+        digest_from_name(hash)
     }
 
     /// The prefix that every name of `numbered` has.
@@ -108,7 +119,13 @@ impl Root {
     pub fn is_ours(&self, name: &str) -> bool {
         name == self.name(&ObjectKey::Marker)
             || self.is_probe(name)
-            || self.pack(name).is_some()
+            || [
+                PACK_DIR,
+                CatalogObjects::Pieces.directory(),
+                CatalogObjects::Manifests.directory(),
+            ]
+            .into_iter()
+            .any(|dir| Self::sharded_hash(&self.sharded_prefix(dir), name).is_some())
             || [Numbered::Heads, Numbered::Catalogs]
                 .into_iter()
                 .any(|numbered| self.generation(numbered, name).is_ok())
@@ -155,12 +172,12 @@ mod tests {
     #[test]
     fn a_pack_name_round_trips_under_its_shard() {
         let root = root(Some("backups/home"));
-        let hash = PackHash::from_bytes([0xab; 32]);
+        let hash = crate::storage::PackHash::from_bytes([0xab; 32]);
         let hex = "ab".repeat(32);
         let prefix = root.packs();
         let name = root.name(&ObjectKey::Pack(hash, 42));
         assert_eq!(name, format!("{prefix}ab/{hex}"));
-        assert_eq!(root.pack(&name), Some(hash));
+        assert_eq!(Root::sharded_hash(&prefix, &name), Some(*hash.as_bytes()));
         assert!(root.is_ours(&name));
         for stray in [
             format!("{prefix}{hex}"),
@@ -169,7 +186,7 @@ mod tests {
             format!("{prefix}ab/{hex}.tmp"),
             format!("{prefix}ab/sub/{hex}"),
         ] {
-            assert_eq!(root.pack(&stray), None);
+            assert_eq!(Root::sharded_hash(&prefix, &stray), None);
             assert!(!root.is_ours(&stray));
         }
     }

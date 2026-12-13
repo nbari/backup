@@ -52,15 +52,7 @@ impl PackHash {
     /// Read a name spelled in exactly 64 lowercase hex digits.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        let mut bytes = [0; 32];
-        if !name
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return None;
-        }
-        hex::decode_to_slice(name, &mut bytes).ok()?;
-        Some(Self(bytes))
+        digest_from_name(name).map(Self)
     }
 
     #[must_use]
@@ -73,6 +65,18 @@ impl fmt::Display for PackHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
     }
+}
+
+fn digest_from_name(name: &str) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    hex::decode_to_slice(name, &mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Where the objects of a backup are at a destination: `b` and 32 hex digits,
@@ -160,6 +164,10 @@ impl fmt::Display for Generation {
 pub enum ObjectKey {
     /// A pack, named by its hash, with its expected length in bytes.
     Pack(PackHash, u64),
+    /// Sealed SQLite pages, named by their sealed digest.
+    CatalogPiece(BlobDigest),
+    /// A sealed catalog page map, named by its sealed digest.
+    CatalogManifest(BlobDigest),
     /// The sealed catalog of a publication.
     Catalog(Generation),
     /// The head of a publication: which catalog it is, and its tag.
@@ -175,7 +183,28 @@ impl ObjectKey {
                 hash: *hash.as_bytes(),
                 len: *len,
             }),
+            Self::CatalogPiece(digest) | Self::CatalogManifest(digest) => Some(*digest),
             _ => None,
+        }
+    }
+}
+
+const PACK_DIR: &str = "packs";
+
+/// The digest-named catalog objects to list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogObjects {
+    /// The sealed pieces.
+    Pieces,
+    /// The sealed manifests.
+    Manifests,
+}
+
+impl CatalogObjects {
+    const fn directory(self) -> &'static str {
+        match self {
+            Self::Pieces => "catalog-pieces",
+            Self::Manifests => "catalog-manifests",
         }
     }
 }
@@ -190,10 +219,14 @@ pub enum Numbered {
 }
 
 impl fmt::Display for ObjectKey {
-    /// A pack is named by its hash, and a catalog or head by its generation.
+    /// Digest names use their hash, and numbered objects use their generation.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pack(hash, _) => write!(f, "pack {hash}"),
+            Self::CatalogPiece(digest) => write!(f, "catalog piece {}", hex::encode(digest.hash)),
+            Self::CatalogManifest(digest) => {
+                write!(f, "catalog manifest {}", hex::encode(digest.hash))
+            }
             Self::Catalog(generation) => write!(f, "catalog {generation}"),
             Self::Head(generation) => write!(f, "head {generation}"),
             Self::Marker => f.write_str("the destination marker"),
@@ -201,7 +234,7 @@ impl fmt::Display for ObjectKey {
     }
 }
 
-/// The error of [`BlobStore::create_spooled`] for a pack whose bytes are not
+/// The error of [`BlobStore::create_spooled`] for an object whose bytes are not
 /// the encoding its key names: nothing is sent or written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotItsEncoding {
@@ -217,7 +250,7 @@ impl fmt::Display for NotItsEncoding {
 
 impl std::error::Error for NotItsEncoding {}
 
-/// Check the bytes against the digest named by a pack key before
+/// Check the bytes against the digest named by an object key before
 /// writing anything.
 ///
 /// # Errors
@@ -239,12 +272,20 @@ pub struct ObjectMeta {
     pub size: u64,
 }
 
+fn pack_listing(digest: BlobDigest) -> (PackHash, ObjectMeta) {
+    (
+        PackHash::from_bytes(digest.hash),
+        ObjectMeta { size: digest.len },
+    )
+}
+
 /// What a storage backend does. Every backend passes the same tests
 /// (`storage::contract`).
 pub trait BlobStore: Send + Sync {
     /// Store `bytes` under `key`, in the place of an object that is there
     /// already. A reader gets the object as it was or as it is now, never a part
-    /// of one. Packs are written only through [`BlobStore::create_spooled`].
+    /// of one. Digest-named objects are written only through
+    /// [`BlobStore::create_spooled`].
     ///
     /// # Errors
     /// Returns an error if the object cannot be stored.
@@ -379,11 +420,20 @@ pub trait BlobStore: Send + Sync {
     /// Returns an error if any part of the store cannot be listed.
     fn list_packs(&self) -> impl Future<Output = Result<Vec<(PackHash, ObjectMeta)>>> + Send;
 
+    /// The named digests and observed sizes in one catalog object directory.
+    ///
+    /// # Errors
+    /// Returns an error if the listing cannot be completed.
+    fn list_catalog_objects(
+        &self,
+        kind: CatalogObjects,
+    ) -> impl Future<Output = Result<Vec<BlobDigest>>> + Send;
+
     /// Store `blob` under `key` only if nothing is there: an object is never
     /// replaced. An object that is there already with exactly these bytes is
     /// taken as this one, once it is on disk with its name (it is synced again,
     /// so a write that stopped before that counts only now). A reader gets the
-    /// whole object or none. A pack key names the encoding it accepts
+    /// whole object or none. A digest key names the encoding it accepts
     /// ([`check_encoding`]).
     ///
     /// # Errors
@@ -1169,6 +1219,13 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.list_packs().await,
             Self::S3(store) => Box::pin(store.list_packs()).await,
+        }
+    }
+
+    async fn list_catalog_objects(&self, kind: CatalogObjects) -> Result<Vec<BlobDigest>> {
+        match self {
+            Self::Local(store) => store.list_catalog_objects(kind).await,
+            Self::S3(store) => Box::pin(store.list_catalog_objects(kind)).await,
         }
     }
 

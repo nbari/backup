@@ -2,8 +2,8 @@
 //! its own that holds nothing yet.
 
 use super::{
-    AlreadyThere, BlobCopy, BlobStore, Generation, NotItsEncoding, Numbered, ObjectKey, ObjectMeta,
-    OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
+    AlreadyThere, BlobCopy, BlobStore, CatalogObjects, Generation, NotItsEncoding, Numbered,
+    ObjectKey, ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
     spool::{Scratch, Spooled},
     store_pack,
 };
@@ -24,6 +24,7 @@ pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
     a_whole_object_goes_to_a_sink(store).await?;
     a_spooled_object_is_stored_as_its_bytes(store).await?;
     only_packs_are_listed(store).await?;
+    catalog_digest_objects(store).await?;
     pack_ranges_are_bounded(store).await?;
     delete_removes_once(store).await?;
     create_never_replaces(store).await?;
@@ -398,6 +399,101 @@ async fn only_packs_are_listed<S: BlobStore>(store: &S) -> Result<()> {
     }
     assert_eq!(store.list_packs().await?, Vec::new());
     store.delete(&head).await
+}
+
+async fn catalog_digest_objects<S: BlobStore>(store: &S) -> Result<()> {
+    let sealed = Spooled::of(b"sealed object".to_vec());
+    let digest = sealed.digest();
+    let piece = ObjectKey::CatalogPiece(digest);
+    let manifest = ObjectKey::CatalogManifest(digest);
+    let pack = pack_key(b"sealed object");
+    let head = ObjectKey::Head(generation(7)?);
+    store.put(&head, b"head").await?;
+    store.create_spooled(&pack, &sealed).await?;
+    for (key, kind, other) in [
+        (&piece, CatalogObjects::Pieces, CatalogObjects::Manifests),
+        (&manifest, CatalogObjects::Manifests, CatalogObjects::Pieces),
+    ] {
+        assert_eq!(store.list_catalog_objects(kind).await?, Vec::new());
+        assert_eq!(store.list_catalog_objects(other).await?, Vec::new());
+        assert!(store.put(key, b"sealed object").await.is_err());
+        assert!(store.put_spooled(key, &sealed).await.is_err());
+        let wrong = Spooled::of(b"foreign bytes".to_vec());
+        for bytes in [&wrong, &Spooled::of(b"short".to_vec())] {
+            let err = store.create_spooled(key, bytes).await.err();
+            assert_eq!(
+                err.as_ref()
+                    .and_then(|err| err.downcast_ref::<NotItsEncoding>())
+                    .map(|err| &err.key),
+                Some(key)
+            );
+        }
+        assert_eq!(store.head(key).await?, None);
+        store.create_spooled(key, &sealed).await?;
+        store.create_spooled(key, &sealed).await?;
+        assert_eq!(store.get_whole(key, digest.len).await?, b"sealed object");
+        assert_eq!(store.list_catalog_objects(kind).await?, vec![digest]);
+        assert_eq!(store.list_catalog_objects(other).await?, Vec::new());
+        assert_eq!(
+            store.list_packs().await?,
+            vec![(
+                PackHash::from_bytes(digest.hash),
+                ObjectMeta { size: digest.len }
+            )]
+        );
+        assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(7)?));
+        assert_eq!(store.highest(Numbered::Catalogs).await?, None);
+        store.delete(key).await?;
+    }
+    // Identical digests in all three directories can coexist.
+    store.create_spooled(&piece, &sealed).await?;
+    store.create_spooled(&manifest, &sealed).await?;
+    assert_eq!(
+        store.list_catalog_objects(CatalogObjects::Pieces).await?,
+        vec![digest]
+    );
+    assert_eq!(
+        store
+            .list_catalog_objects(CatalogObjects::Manifests)
+            .await?,
+        vec![digest]
+    );
+    let mut expected = vec![digest];
+    for bytes in [b"second".as_slice(), b"third"] {
+        let sealed = Spooled::of(bytes.to_vec());
+        let digest = sealed.digest();
+        store
+            .create_spooled(&ObjectKey::CatalogManifest(digest), &sealed)
+            .await?;
+        expected.push(digest);
+    }
+    let mut found = store
+        .list_catalog_objects(CatalogObjects::Manifests)
+        .await?;
+    expected.sort_unstable_by_key(|digest| digest.hash);
+    found.sort_unstable_by_key(|digest| digest.hash);
+    assert_eq!(found, expected);
+    for extra in expected.into_iter().filter(|item| *item != digest) {
+        store.delete(&ObjectKey::CatalogManifest(extra)).await?;
+    }
+    for key in [piece, manifest, pack, head] {
+        store.delete(&key).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn catalog_conflict<S: BlobStore>(store: &S, key: &ObjectKey) -> Result<()> {
+    let err = store
+        .create_spooled(key, &Spooled::of(b"good".to_vec()))
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("foreign bytes were confirmed as {key}"))?;
+    assert_eq!(
+        err.downcast_ref::<AlreadyThere>().map(|err| &err.key),
+        Some(key)
+    );
+    assert_eq!(store.get(key, None).await?, b"evil");
+    Ok(())
 }
 
 async fn pack_ranges_are_bounded<S: BlobStore>(store: &S) -> Result<()> {

@@ -56,7 +56,7 @@ impl CatalogKey {
         &self.0
     }
 
-    fn hasher(&self, domain: &[u8]) -> blake3::Hasher {
+    pub(crate) fn hasher(&self, domain: &[u8]) -> blake3::Hasher {
         let mut hasher = blake3::Hasher::new_keyed(&self.0);
         field(&mut hasher, domain);
         hasher
@@ -115,7 +115,7 @@ impl CatalogKey {
 }
 
 /// The length of a field, then the field.
-fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+pub(crate) fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
 }
@@ -183,9 +183,7 @@ impl CatalogTagger {
     }
 }
 
-/// A tag. Tags are only compared by [`CatalogKey::verify_head`],
-/// [`CatalogKey::verify_marker`] and [`CatalogTagger::verify`], in constant
-/// time.
+/// A tag. Tags are compared in constant time through [`Tag::verify`].
 #[derive(Clone, Debug)]
 pub struct Tag(blake3::Hash);
 
@@ -202,7 +200,7 @@ impl Tag {
         self.0.as_bytes()
     }
 
-    fn verify(&self, given: &Self) -> Result<()> {
+    pub(crate) fn verify(&self, given: &Self) -> Result<()> {
         // `blake3::Hash` compares in constant time.
         if self.0 == given.0 {
             Ok(())
