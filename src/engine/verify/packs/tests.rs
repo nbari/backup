@@ -392,6 +392,10 @@ async fn invalid_catalogs_fail_verify_and_publication_at_every_destination() -> 
             StdRng::seed_from_u64(7).fill_bytes(&mut bytes);
             fs::write(backup.source.join("a"), bytes)?;
         }
+        // Let the source age past the racy margin: a racy file is read again
+        // by the second run, which then stops at a size changed on record
+        // before the catalog check this test is about.
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN * 2).await;
         backup.run().await?;
         if large {
             let raw = backup.raw()?;
