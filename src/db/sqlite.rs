@@ -160,6 +160,10 @@ pub struct ScannedFile {
 }
 
 impl ScannedFile {
+    pub(crate) fn link_candidate(&self) -> bool {
+        self.observed.signature.nlink > 1 && !self.torn
+    }
+
     /// A file a test records: nothing observed, and to be read again.
     #[cfg(test)]
     #[must_use]
@@ -443,11 +447,9 @@ impl Carried {
             .any(|root| root.starts_with(path))
     }
 
-    /// What `unread` covers, given what the scan saw: its regular files,
-    /// and its other entries.
+    /// What `unread` covers, given the special entries the scan saw.
     pub fn new<'a>(
         unread: impl IntoIterator<Item = &'a UnreadRoot>,
-        files: &[ScannedFile],
         others: &[ScannedEntry],
     ) -> Self {
         let mut carried = Self::default();
@@ -460,15 +462,10 @@ impl Carried {
             roots.insert(root.path.clone());
         }
         if !carried.is_empty() {
-            carried.not_directories = files
+            carried.not_directories = others
                 .iter()
-                .map(|file| file.path.clone())
-                .chain(
-                    others
-                        .iter()
-                        .filter(|other| other.special != Special::Directory)
-                        .map(|other| other.path.clone()),
-                )
+                .filter(|other| other.special != Special::Directory)
+                .map(|other| other.path.clone())
                 .collect();
         }
         carried
@@ -480,18 +477,34 @@ impl Carried {
         self.exact.is_empty() && self.subtrees.is_empty()
     }
 
-    fn carries_after_scan(&self, path: &Path, files: Option<&ScanFiles>) -> Result<bool> {
+    fn carries_after_scan(
+        &self,
+        path: &Path,
+        files: &Connection,
+        last_parent: &mut Option<(PathBuf, bool)>,
+    ) -> Result<bool> {
         if !self.carries(path) {
             return Ok(false);
         }
-        if let Some(files) = files {
-            for ancestor in path.ancestors().skip(1) {
-                if files.contains(ancestor)? {
-                    return Ok(false);
-                }
+        let Some(parent) = path.parent() else {
+            return Ok(true);
+        };
+        // Siblings share their ancestors. Keep the last answer as recording
+        // walks a directory without storing anything per carried file.
+        if let Some((cached, blocked)) = last_parent
+            && cached == parent
+        {
+            return Ok(!*blocked);
+        }
+        let mut blocked = false;
+        for ancestor in parent.ancestors() {
+            if scan_files::contains(files, ancestor)? {
+                blocked = true;
+                break;
             }
         }
-        Ok(true)
+        *last_parent = Some((parent.to_path_buf(), blocked));
+        Ok(!blocked)
     }
 
     /// Whether the entry at `path`, if the scan did not see it, is carried.
@@ -1512,29 +1525,27 @@ impl SqliteCatalog {
         record: &ScanRecord<'_>,
         progress: Option<&dyn Fn(usize)>,
     ) -> Result<()> {
-        self.record_scan_impl(record, None, record.scanned_files.len(), progress)
+        let files = ScanFiles::of_slice(record.scanned_files)?;
+        self.record_scan_files(
+            record,
+            &files,
+            record.scanned_files.len(),
+            record.scanned_files.iter().any(ScannedFile::link_candidate),
+            progress,
+        )
     }
 
     pub(crate) fn record_scan_files(
         &self,
         record: &ScanRecord<'_>,
         files: &ScanFiles,
-        count: usize,
-        progress: Option<&dyn Fn(usize)>,
-    ) -> Result<()> {
-        self.record_scan_impl(record, Some(files), count, progress)
-    }
-
-    fn record_scan_impl(
-        &self,
-        record: &ScanRecord<'_>,
-        files: Option<&ScanFiles>,
         scanned_file_count: usize,
+        has_links: bool,
         progress: Option<&dyn Fn(usize)>,
     ) -> Result<()> {
         let ScanRecord {
             version,
-            scanned_files,
+            scanned_files: _,
             others,
             unread,
             mounts,
@@ -1542,6 +1553,7 @@ impl SqliteCatalog {
             read_again,
             admitted,
         } = *record;
+        let files = files.db();
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1556,27 +1568,17 @@ impl SqliteCatalog {
                 reason: "left out: it was not the content scanned".to_string(),
             })
             .collect();
-        let carried = Carried::new(unread.iter().chain(&left_out), scanned_files, others);
+        let carried = Carried::new(unread.iter().chain(&left_out), others);
         // The directories the scan was given: each one's own entry is keyed
         // by its own path (see [`entry_key`]).
         let roots: HashSet<PathBuf> = configured_directories(&tx)?.into_iter().collect();
-        let found = found_entries(scanned_files, others, &roots)?;
-        let linked = files
-            .map(ScanFiles::linked)
-            .transpose()?
-            .unwrap_or_default();
-        let linked_found = found_entries(&linked, &[], &roots)?;
-        let groups = link_groups(
-            &tx,
-            version,
-            if files.is_some() {
-                &linked_found
-            } else {
-                &found
-            },
-            &carried,
-            files,
-        )?;
+        let found = found_others(others, &roots)?;
+        let linked = if has_links {
+            ScanFiles::linked(&files)?
+        } else {
+            Vec::new()
+        };
+        let groups = link_groups(&tx, version, &linked, &carried, &files)?;
 
         // One directory at a time: what is active in it, and what was seen of
         // each of its names, is read once, and only what differs is written.
@@ -1585,7 +1587,8 @@ impl SqliteCatalog {
             version,
             groups,
             carried: &carried,
-            scan_files: files,
+            scan_files: &files,
+            carried_parent: None,
             // Read only where something is carried (see [`Recording::end`]).
             others: if carried.is_empty() {
                 HashSet::new()
@@ -1597,13 +1600,9 @@ impl SqliteCatalog {
             files: scanned_file_count,
             progress,
         };
-        if let Some(files) = files {
-            recording.scan_files(files, &found)?;
-        } else {
-            recording.scan(&found)?;
-        }
+        recording.scan_files(&found)?;
         recording.close_unvisited()?;
-        record_mounts(&tx, version, mounts, let_go, &carried, files)?;
+        record_mounts(&tx, version, mounts, let_go, &carried, &files)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -3308,27 +3307,11 @@ enum FoundEntry<'a> {
 
 /// What the scan saw, one name each, sorted by the key of its entry. One name
 /// cannot hold two entries: a scan that saw it twice is refused.
-fn found_entries<'a>(
-    files: &'a [ScannedFile],
+fn found_others<'a>(
     others: &'a [ScannedEntry],
     roots: &HashSet<PathBuf>,
 ) -> Result<Vec<Found<'a>>> {
-    let mut found = Vec::with_capacity(files.len() + others.len());
-    for file in files {
-        let parent = file
-            .path
-            .parent()
-            .ok_or_else(|| anyhow!("Invalid file path"))?;
-        let name = file
-            .path
-            .file_name()
-            .ok_or_else(|| anyhow!("Invalid file name"))?;
-        found.push(Found {
-            directory: path_bytes(parent),
-            name: name.as_bytes(),
-            entry: FoundEntry::File(file),
-        });
-    }
+    let mut found = Vec::with_capacity(others.len());
     for other in others {
         let Some((directory, name)) = entry_key(&other.path, roots) else {
             return Err(anyhow!("{} names no entry", escaped_path(&other.path)));
@@ -3363,7 +3346,8 @@ struct Recording<'a> {
     /// The set of names each file of more than one name is in.
     groups: HashMap<&'a Path, i64>,
     carried: &'a Carried,
-    scan_files: Option<&'a ScanFiles>,
+    scan_files: &'a Connection,
+    carried_parent: Option<(PathBuf, bool)>,
     /// The paths of the entries that are not regular files the scan saw: one
     /// it saw under a key other than the one it is carried under is not kept
     /// under that key too (see [`Recording::end`]).
@@ -3379,7 +3363,7 @@ struct Recording<'a> {
 impl Recording<'_> {
     /// Record what the scan saw, one directory at a time, in the order of the
     /// keys of its names.
-    fn scan(&mut self, found: &[Found<'_>]) -> Result<()> {
+    fn scan_others(&mut self, found: &[Found<'_>]) -> Result<()> {
         let mut rest = found;
         while let Some((first, tail)) = rest.split_first() {
             let names = tail.partition_point(|entry| entry.directory == first.directory) + 1;
@@ -3391,16 +3375,15 @@ impl Recording<'_> {
     }
 
     /// Merge regular files and special entries in catalog key order.
-    fn scan_files(&mut self, files: &ScanFiles, mut others: &[Found<'_>]) -> Result<()> {
-        let reader = files.reader()?;
-        let mut stmt = reader.prepare("SELECT * FROM files ORDER BY directory, name")?;
+    fn scan_files(&mut self, mut others: &[Found<'_>]) -> Result<()> {
+        let mut stmt = self.scan_files.prepare(scan_files::BY_NAME)?;
         let mut scanned = stmt.query([])?;
         let mut row = scanned.next()?;
         while let Some(first) = row {
             let directory: Vec<u8> = first.get(0)?;
             let before = others.partition_point(|entry| entry.directory < directory.as_slice());
             let (earlier, rest) = others.split_at(before);
-            self.scan(earlier)?;
+            self.scan_others(earlier)?;
             let here = rest.partition_point(|entry| entry.directory == directory.as_slice());
             let (mut here, rest) = rest.split_at(here);
             let active = active_entries(self.conn, &directory)?;
@@ -3441,7 +3424,7 @@ impl Recording<'_> {
             names.finish(self, &directory)?;
             others = rest;
         }
-        self.scan(others)
+        self.scan_others(others)
     }
 
     /// Record one directory: what the scan saw there against what is active
@@ -3578,12 +3561,16 @@ impl Recording<'_> {
 
     /// End what the scan did not find in a directory: its name was confirmed
     /// absent, unless it is carried and was not seen under another key.
-    fn end(&self, directory: &[u8], name: &[u8], entry_id: i64) -> Result<()> {
+    fn end(&mut self, directory: &[u8], name: &[u8], entry_id: i64) -> Result<()> {
         if !self.carried.is_empty() {
             // A source root's own entry is at its directory's path.
             let path = joined_path(directory.to_vec(), name.to_vec());
-            if self.carried.carries_after_scan(&path, self.scan_files)?
-                && !self.others.contains(path.as_path())
+            if !self.others.contains(path.as_path())
+                && self.carried.carries_after_scan(
+                    &path,
+                    self.scan_files,
+                    &mut self.carried_parent,
+                )?
             {
                 return Ok(());
             }
@@ -3593,7 +3580,7 @@ impl Recording<'_> {
 
     /// End what is active in a directory the scan did not name: what is at or
     /// below a directory that is gone is confirmed absent.
-    fn close_unvisited(&self) -> Result<()> {
+    fn close_unvisited(&mut self) -> Result<()> {
         // Collected before anything is ended: the walk reads the index that
         // ending an entry changes. Only the ids of the directories the scan
         // did not name are kept.
@@ -3933,25 +3920,21 @@ fn insert_entry(
 fn link_groups<'a>(
     conn: &Connection,
     version: i64,
-    found: &[Found<'a>],
+    linked: &'a [ScannedFile],
     carried: &Carried,
-    files: Option<&ScanFiles>,
+    files: &Connection,
 ) -> Result<HashMap<&'a Path, i64>> {
     type Key = (u64, u64, ContentId, Attributes);
     let mut sets: HashMap<Key, Vec<&'a Path>> = HashMap::new();
-    for entry in found {
-        if let FoundEntry::File(file) = entry.entry {
-            let signature = file.observed.signature;
-            if signature.nlink > 1 && !file.torn {
-                let key = (
-                    signature.dev,
-                    signature.ino,
-                    file.hash,
-                    file.observed.attributes,
-                );
-                sets.entry(key).or_default().push(file.path.as_path());
-            }
-        }
+    for file in linked {
+        let signature = file.observed.signature;
+        let key = (
+            signature.dev,
+            signature.ino,
+            file.hash,
+            file.observed.attributes,
+        );
+        sets.entry(key).or_default().push(file.path.as_path());
     }
     let mut sets: Vec<((u64, u64), Vec<&Path>)> = sets
         .into_iter()
@@ -3964,6 +3947,7 @@ fn link_groups<'a>(
 
     let mut groups = HashMap::new();
     let mut taken = HashSet::new();
+    let mut last_parent = None;
     for (file, set) in sets {
         let mut had: Vec<(usize, i64)> = previous_groups(conn, &set)?
             .into_iter()
@@ -3973,7 +3957,8 @@ fn link_groups<'a>(
         let mut kept = None;
         for (_, group) in had {
             // None: a carried name of another file has it.
-            if let Some(carried) = carried_names(conn, group, file, found, carried, files)?
+            if let Some(carried) =
+                carried_names(conn, group, file, carried, files, &mut last_parent)?
                 && set.len() + carried > 1
             {
                 kept = Some(group);
@@ -4026,16 +4011,6 @@ fn previous_groups(conn: &Connection, set: &[&Path]) -> Result<Vec<(usize, i64)>
         .collect())
 }
 
-/// Whether the scan saw the name at `directory` and `name` as a regular
-/// file: it was read then, so it is not among what is carried.
-fn saw_file(found: &[Found<'_>], directory: &[u8], name: &[u8]) -> bool {
-    found
-        .binary_search_by(|entry| (entry.directory, entry.name).cmp(&(directory, name)))
-        .ok()
-        .and_then(|at| found.get(at))
-        .is_some_and(|entry| matches!(entry.entry, FoundEntry::File(_)))
-}
-
 /// How many names that are `carried` have the number `group` and were last
 /// seen as `file` (its device and file number); `None` when one of them was
 /// last seen as another file, or cannot be told: the number is not given
@@ -4045,9 +4020,9 @@ fn carried_names(
     conn: &Connection,
     group: i64,
     file: (u64, u64),
-    found: &[Found<'_>],
     carried: &Carried,
-    files: Option<&ScanFiles>,
+    files: &Connection,
+    last_parent: &mut Option<(PathBuf, bool)>,
 ) -> Result<Option<usize>> {
     // Where each name is, and the device and file number it was last seen as.
     type Seen = (Vec<u8>, Vec<u8>, Option<i64>, Option<i64>);
@@ -4066,15 +4041,11 @@ fn carried_names(
     let mut count = 0;
     for (parent, name, dev, ino) in names {
         // The names of `set` were read as well.
-        let seen = match files {
-            Some(files) => files.has_name(&parent, &name)?,
-            None => saw_file(found, &parent, &name),
-        };
-        if seen {
+        if scan_files::has_name(files, &parent, &name)? {
             continue;
         }
         let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
-        if !carried.carries_after_scan(&path, files)? {
+        if !carried.carries_after_scan(&path, files, last_parent)? {
             continue;
         }
         match (dev, ino) {
@@ -4120,7 +4091,7 @@ fn record_mounts(
     mounts: &[MountPoint],
     let_go: &[PathBuf],
     carried: &Carried,
-    files: Option<&ScanFiles>,
+    files: &Connection,
 ) -> Result<()> {
     let before: HashMap<PathBuf, MountPoint> = conn
         .prepare_cached(
@@ -4146,12 +4117,13 @@ fn record_mounts(
         .collect::<rusqlite::Result<_>>()?;
     let found: HashSet<&Path> = mounts.iter().map(|mount| mount.path.as_path()).collect();
     let mut kept = Vec::new();
+    let mut last_parent = None;
     for mount in before.values() {
         let path = &mount.path;
         // Carried, or above what was not read: what may be on it is not
         // told by this run (a volume that went away as it was looked at).
-        let kept_here =
-            carried.carries_after_scan(path, files)? || carried.unread_at_or_below(path);
+        let kept_here = carried.carries_after_scan(path, files, &mut last_parent)?
+            || carried.unread_at_or_below(path);
         if !found.contains(path.as_path()) && !let_go.contains(path) && kept_here {
             kept.push(mount);
         }
@@ -5718,7 +5690,7 @@ mod tests {
     /// What is carried: what a root covers, unless a path above it was
     /// found to be something other than a directory.
     #[test]
-    fn nothing_is_carried_below_what_is_no_directory_now() {
+    fn nothing_is_carried_below_what_is_no_directory_now() -> Result<()> {
         let unread = [
             UnreadRoot {
                 path: PathBuf::from("/src"),
@@ -5737,13 +5709,19 @@ mod tests {
             special: Special::Directory,
             attributes: Attributes::default(),
         }];
-        let carried = Carried::new(&unread, &files, &others);
+        let files = ScanFiles::of_slice(&files)?;
+        let carried = Carried::new(&unread, &others);
         assert!(carried.carries(Path::new("/src/a/b")));
         assert!(carried.carries(Path::new("/src/still-a-directory/c")));
-        assert!(!carried.carries(Path::new("/src/now-a-file/c")));
+        assert!(!carried.carries_after_scan(
+            Path::new("/src/now-a-file/c"),
+            &files.db(),
+            &mut None
+        )?);
         assert!(carried.carries(Path::new("/other/file")));
         assert!(!carried.carries(Path::new("/other/file2")));
         assert!(!carried.carries(Path::new("/elsewhere")));
+        Ok(())
     }
 
     /// A source root is keyed by its own path and the empty name, `/`

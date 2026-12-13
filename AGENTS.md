@@ -282,7 +282,10 @@ before settling directory attributes. A killed command can leave its
 directory behind. The next restore, run or repair reports existing entries
 with a nonempty suffix in its temporary base and leaves them in place. A run
 skips those entries directly inside the configuration directory or its
-selected temporary base. Scratch cleanup checks the files through the held
+selected temporary base. A run records its scan through one connection to a
+private scan database in scratch. It unlinks the database once opened and
+removes the directory before walking the sources.
+Scratch cleanup checks the files through the held
 directory descriptor and removes only the database it created, but SQLite
 opens the plan by path, as the catalog and the key cache are opened by path
 in the configuration directory: `--temp-dir`, the configuration directory

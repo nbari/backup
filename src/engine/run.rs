@@ -29,7 +29,7 @@ use crate::{
         tag::CatalogKey,
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rustix::io::Errno;
 use std::{
@@ -306,6 +306,7 @@ struct ScanResults {
     /// How many of `files` were read for their content.
     read_files: usize,
     cached_files: usize,
+    has_links: bool,
     /// How many of `files` changed while they were read.
     torn_files: usize,
 }
@@ -440,18 +441,20 @@ async fn scan_and_store(
         stop,
         ..
     } = ctx;
+    let files = ScanWork::open(temp, lock.clone())?;
     let ready = ready_targets(catalog, lock, publisher).await?;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
-    let files = ScanWork::open(temp, lock.clone())?;
     let writers = packs.start_scan(stop)?;
     ctx.packing = Some(writers.files());
     let scanned = scan(ctx, Some(&files)).await;
     writers.finish().await?;
     let (mut scan, reported) = scanned?;
+    scan.others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut stored = store_and_record(
         UploadCtx {
             files,
             file_count: scan.file_count,
+            has_links: scan.has_links,
             all_cached: scan.cached_files == scan.file_count,
             others: std::mem::take(&mut scan.others),
             unread: &scan.unread,
@@ -655,35 +658,35 @@ impl ScanQueue<'_> {
 
 struct ScanWork {
     files: ScanFiles,
-    _directory: ScanDirectory,
     _lock: LockShare,
-}
-
-struct ScanDirectory(work_scratch::ScratchDirectory);
-
-impl Drop for ScanDirectory {
-    fn drop(&mut self) {
-        if let Err(err) = self.0.close() {
-            warn!(
-                "Cannot remove scan scratch at {}: {err:#}",
-                escaped_path(self.0.path())
-            );
-        }
-    }
 }
 
 impl ScanWork {
     fn open(base: &Path, lock: LockShare) -> Result<Arc<Self>> {
         const NAME: &str = "scan.sqlite";
-        let (directory, _) = work_scratch::scratch(base)?;
-        let mut directory = ScanDirectory(directory);
-        directory.0.create_database_file(NAME)?;
-        let files = ScanFiles::open(&directory.0.path().join(NAME))?;
-        Ok(Arc::new(Self {
-            files,
-            _directory: directory,
-            _lock: lock,
-        }))
+        let shorter = || {
+            format!(
+                "Cannot open scan scratch under {}; try a shorter --temp-dir",
+                escaped_path(base)
+            )
+        };
+        let (mut directory, _) = work_scratch::scratch(base).with_context(shorter)?;
+        let path = directory.path().join(NAME);
+        let opened = (|| {
+            directory.create_database_file(NAME)?;
+            ScanFiles::open(&path, || directory.unlink_database_file(NAME))
+        })();
+        // Once unlinked, the database needs neither a name nor a directory.
+        // Remove the directory before walking a source that may contain it.
+        let cleanup = directory.close();
+        let files = opened.with_context(shorter)?;
+        cleanup.with_context(|| {
+            format!(
+                "Cannot remove scan scratch at {}",
+                escaped_path(directory.path())
+            )
+        })?;
+        Ok(Arc::new(Self { files, _lock: lock }))
     }
 }
 
@@ -700,6 +703,7 @@ struct UploadCtx<'a> {
     files: Arc<ScanWork>,
     file_count: usize,
     all_cached: bool,
+    has_links: bool,
     others: Vec<ScannedEntry>,
     /// What the scan could not read.
     unread: &'a [UnreadRoot],
@@ -758,6 +762,7 @@ async fn store_and_record(
         ScanRecordOwned {
             files: ctx.files,
             file_count: ctx.file_count - upload_skipped,
+            has_links: ctx.has_links,
             others: ctx.others,
             unread: ctx.unread.to_vec(),
             mounts: ctx.mounts.to_vec(),
@@ -878,6 +883,7 @@ fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
 struct ScanRecordOwned {
     files: Arc<ScanWork>,
     file_count: usize,
+    has_links: bool,
     others: Vec<ScannedEntry>,
     unread: Vec<UnreadRoot>,
     mounts: Vec<MountPoint>,
@@ -919,6 +925,7 @@ async fn record_version(
             },
             &record.files,
             record.file_count,
+            record.has_links,
             progress_callback.as_deref(),
         );
         debug!(
@@ -2051,6 +2058,7 @@ impl ScanResults {
                 self.file_count += 1;
                 self.read_files += usize::from(scanned.read);
                 self.cached_files += usize::from(scanned.cached);
+                self.has_links |= scanned.file.link_candidate();
                 self.torn_files += usize::from(scanned.file.torn);
                 Some(scanned)
             }
@@ -4344,6 +4352,126 @@ mod tests {
         // The first version keeps what it had.
         assert!(kinds(first.version)?.contains(&(pipe, Special::Fifo, 0o640)));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_scratch_inside_a_source_is_not_reported() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let temp = backup.src.join("work");
+        fs::create_dir(&temp)?;
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(temp.clone());
+        let first = run(request).await?;
+        assert_eq!(first.skipped_entries, 0);
+        assert_eq!(first.scratch_warnings, Vec::<String>::new());
+        assert_eq!(fs::read_dir(&temp)?.count(), 0);
+
+        let old = temp.join(".backup-scratch-left-behind");
+        fs::create_dir(&old)?;
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(temp);
+        let second = run(request).await?;
+        assert_eq!(second.skipped_entries, 1);
+        assert_eq!(
+            second.scratch_warnings,
+            [format!(
+                "Existing scratch left in place: {}",
+                escaped_path(&old)
+            )]
+        );
+        assert!(old.is_dir());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_scratch_path_too_long_suggests_a_shorter_temp_dir() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let component = "x".repeat(180);
+        let path = backup
+            .tmp
+            .path()
+            .join(&component)
+            .join(&component)
+            .join(&component);
+        fs::create_dir_all(&path)?;
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(path.clone());
+        let err = run(request)
+            .await
+            .err()
+            .context("scan unexpectedly opened")?;
+        assert!(err.to_string().contains("try a shorter --temp-dir"));
+        assert_eq!(fs::read_dir(path)?.count(), 0);
+        assert_eq!(backup.catalog()?.latest_version()?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn held_unchanged_run_skips_pack_planning_with_progress() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+        let totals = Arc::new(Mutex::new(Vec::new()));
+        let seen = totals.clone();
+        let second = backup
+            .run_with(Some(Arc::new(move |event| {
+                if let RunProgress::StorePhaseStarted(total) = event {
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(total);
+                }
+            })))
+            .await?;
+        assert_eq!(*totals.lock().unwrap_or_else(PoisonError::into_inner), [0]);
+        assert_eq!(second.read_files, 0);
+        assert_eq!(
+            backup.catalog()?.restore_entries(first.version)?,
+            backup.catalog()?.restore_entries(second.version)?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn progress_counts_covered_contents_in_a_mixed_page_after_backfill() -> Result<()> {
+        let backup = FileBackup::new()?;
+        backup.run().await?;
+
+        // Record a third file while the destination is offline, so neither
+        // destination will have its bytes when this file is next a cache hit.
+        let offline = backup.tmp.path().join("offline");
+        fs::rename(&backup.dest, &offline)?;
+        fs::write(
+            backup.src.join("missing.txt"),
+            b"must be read after backfill",
+        )?;
+        backup.run().await?;
+        fs::rename(&offline, &backup.dest)?;
+        let second = backup.tmp.path().join("second");
+        backup.set_destinations(&[&backup.dest, &second])?;
+
+        let examined = Arc::new(Mutex::new(Vec::new()));
+        let events = examined.clone();
+        let result = backup
+            .run_with(Some(Arc::new(move |event| {
+                if let RunProgress::ContentGroupsExamined(count) = event {
+                    events
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(count);
+                }
+            })))
+            .await?;
+        assert_eq!(result.read_files, 0);
+        assert_eq!(
+            *examined.lock().unwrap_or_else(PoisonError::into_inner),
+            [2, 0]
+        );
+        assert_eq!(backup.held(result.version)?, [true, true]);
+        assert!(
+            backup
+                .restores_from(&second, b"must be read after backfill")
+                .await?
+        );
         Ok(())
     }
 

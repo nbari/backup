@@ -156,8 +156,7 @@ impl SqliteCatalog {
              FROM page
              CROSS JOIN Entries AS e USING (entry_id)
              CROSS JOIN Paths AS p USING (path_id)
-             JOIN Contents AS f ON f.content_id = page.content_id
-             ORDER BY page.content_id, page.entry_id",
+             CROSS JOIN Contents AS f ON f.content_id = page.content_id",
         )?;
         let rows = query.query_map(params![after.0, after.1, PAGE], |row| {
             Ok(ActiveFile {
@@ -167,7 +166,11 @@ impl SqliteCatalog {
                 hash: row.get(4)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        // Only this bounded page needs ordering. Keep wide paths out of
+        // SQLite's temporary sorter.
+        let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        page.sort_unstable_by_key(|file| (file.content, file.entry));
+        Ok(page)
     }
 
     /// Page the current names of one content, seeking by entry id.

@@ -128,7 +128,7 @@ impl PackRun {
 
     async fn supply_scan(self: &Arc<Self>, ctx: &UploadCtx<'_>) -> Result<Vec<PathBuf>> {
         let show_progress = ctx.progress.is_some();
-        if ctx.all_cached && !show_progress {
+        if ctx.all_cached {
             let active = self.active();
             let unheld = self
                 .recorder
@@ -137,6 +137,9 @@ impl PackRun {
             // A cache hit has an active entry and manifest. The preceding
             // version already proves coverage at every remaining target.
             if unheld.is_empty() {
+                if let Some(progress) = ctx.progress {
+                    progress(RunProgress::StorePhaseStarted(0));
+                }
                 return Ok(Vec::new());
             }
         }
@@ -183,6 +186,7 @@ async fn plan_scanned(
             return Ok((Vec::new(), examined));
         };
         *after = Some(last);
+        examined += count - needed.len();
         if !needed.is_empty() {
             let plans = needed
                 .into_iter()
@@ -196,7 +200,6 @@ async fn plan_scanned(
                 .collect::<Result<Vec<_>>>()?;
             return Ok((plans, examined));
         }
-        examined += count;
     }
 }
 
@@ -506,48 +509,42 @@ impl PackRun {
                 reason: String::new(),
             })
             .collect::<Vec<_>>();
-        let roots = Arc::new(Carried::new(ctx.unread.iter().chain(&left_out), &[], &[]));
-        let mut others = ctx.others.clone();
-        others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let others = Arc::new(others);
-        self.carried_pass(&roots, &ctx.files, &others, true).await?;
+        let roots = Carried::new(ctx.unread.iter().chain(&left_out), &[]);
+        self.carried_pass(&roots, &ctx.files, &ctx.others, true)
+            .await?;
         self.flush_backfills().await?;
-        self.carried_pass(&roots, &ctx.files, &others, false).await
+        self.carried_pass(&roots, &ctx.files, &ctx.others, false)
+            .await
     }
 
     async fn carried_pass(
         &self,
-        roots: &Arc<Carried>,
-        files: &Arc<ScanWork>,
-        others: &Arc<Vec<ScannedEntry>>,
+        roots: &Carried,
+        files: &ScanFiles,
+        others: &[ScannedEntry],
         copy: bool,
     ) -> Result<()> {
         let mut after = (0, 0);
         let mut last_carried = 0;
         while !self.active().is_empty() {
-            let (roots, files, others) = (roots.clone(), files.clone(), others.clone());
-            let (next, last, hashes) = self
+            let page = self
                 .recorder
-                .call(move |catalog| {
-                    let page = catalog.active_files_page(after)?;
-                    let mut hashes = Vec::new();
-                    for file in page {
-                        after = (file.content, file.entry);
-                        if file.content != last_carried
-                            && roots.carries(&file.path)
-                            && still_carried(&file.path, &files, &others)?
-                        {
-                            last_carried = file.content;
-                            hashes.push(file.hash);
-                        }
-                    }
-                    Ok((after, last_carried, hashes))
-                })
+                .call(move |catalog| catalog.active_files_page(after))
                 .await?;
-            if next == after {
+            if page.is_empty() {
                 break;
             }
-            (after, last_carried) = (next, last);
+            let mut hashes = Vec::new();
+            for file in page {
+                after = (file.content, file.entry);
+                if file.content != last_carried
+                    && roots.carries(&file.path)
+                    && still_carried(&file.path, files, others)?
+                {
+                    last_carried = file.content;
+                    hashes.push(file.hash);
+                }
+            }
             self.copy_carried(hashes, copy).await?;
         }
         Ok(())

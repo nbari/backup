@@ -11,7 +11,7 @@ use rustix::{
     fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat, unlinkat},
 };
 use std::{
-    ffi::{CStr, OsStr},
+    ffi::{CStr, CString, OsStr},
     fs::{self, Permissions},
     io,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
@@ -83,6 +83,14 @@ impl ScratchDirectory {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let file = openat(&self.directory, name, flags, Mode::RUSR | Mode::WUSR)?;
         self.database = Some((name, file));
+        Ok(())
+    }
+
+    pub(super) fn unlink_database_file(&mut self, name: &str) -> Result<()> {
+        self.check_name()?;
+        self.check_file(CString::new(name)?.as_c_str())?;
+        unlinkat(&self.directory, name, AtFlags::empty())?;
+        self.database = None;
         Ok(())
     }
 
