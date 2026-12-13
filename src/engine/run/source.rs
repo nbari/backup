@@ -103,6 +103,7 @@ impl SourceScan {
             CacheLook::Hit(file) => ReadFile::Found(Scanned {
                 file,
                 read: false,
+                cached: true,
                 sealed: false,
             }),
             look => {
@@ -221,6 +222,7 @@ impl SourceScan {
                     weak: Unchecked::NONE,
                 },
                 read: false,
+                cached: false,
                 sealed: false,
             }));
         }
@@ -287,6 +289,7 @@ impl SourceScan {
         Ok(ReadFile::Found(Scanned {
             file,
             read: true,
+            cached: false,
             sealed,
         }))
     }

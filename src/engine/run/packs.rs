@@ -2,8 +2,8 @@
 
 use super::{
     Carried, ContentId, Failures, HashMap, NamingKey, PathBuf, PreparedTargets, Publisher,
-    Recorder, Result, RunProgress, Scanned, ScannedEntry, ScannedFile, Special, SqliteCatalog,
-    Stop, Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, acquire_worker_id,
+    Recorder, Result, RunProgress, ScanFiles, ScanWork, ScannedEntry, Special, SqliteCatalog, Stop,
+    Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, acquire_worker_id,
     active_target_ids, escaped_path, fail, log_skipped_entry, new_worker_pool, note_incomplete,
     settle,
 };
@@ -25,7 +25,6 @@ use anyhow::{Context, anyhow, ensure};
 use futures::StreamExt;
 use std::{
     collections::HashSet,
-    ops::Range,
     path::Path,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -48,8 +47,7 @@ const QUEUED_PACKS: usize = 2;
 struct ContentPlan {
     hash: ContentId,
     recorded: i64,
-    files: Arc<Vec<Scanned>>,
-    range: Range<usize>,
+    files: Arc<ScanWork>,
 }
 
 pub(super) struct PackRun {
@@ -105,96 +103,101 @@ pub(super) fn for_scan(
 }
 
 impl PackRun {
-    pub(super) async fn store(self: &Arc<Self>, ctx: &mut UploadCtx<'_>) -> Result<UploadOutcome> {
-        let mut files = std::mem::take(&mut ctx.files);
-        let show_progress = ctx.progress.is_some();
-        let (files, groups) = tokio::task::spawn_blocking(move || {
-            files.sort_unstable_by_key(|file| file.file.hash);
-            let groups = if show_progress {
-                files.chunk_by(|a, b| a.file.hash == b.file.hash).count()
-            } else {
-                0
-            };
-            (Arc::new(files), groups)
-        })
-        .await?;
-        let mut read_again = self.seal_plans(ctx, &files, groups).await?;
-        let mut storable = tokio::task::spawn_blocking(move || {
-            let files = Arc::try_unwrap(files).map_err(|_| anyhow!("Scan is still in use"))?;
-            Ok::<_, anyhow::Error>(
-                files
-                    .into_iter()
-                    .map(|scanned| scanned.file)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .await??;
+    pub(super) async fn store(self: &Arc<Self>, ctx: &UploadCtx<'_>) -> Result<UploadOutcome> {
+        let mut read_again = self.supply_scan(ctx).await?;
         if !read_again.is_empty() {
-            (storable, read_again) = tokio::task::spawn_blocking(move || {
-                read_again.sort_unstable();
-                storable.retain(|file| read_again.binary_search(&file.path).is_err());
-                (storable, read_again)
+            read_again.sort_unstable();
+            let files = ctx.files.clone();
+            read_again = tokio::task::spawn_blocking(move || {
+                files.remove(&read_again)?;
+                Ok::<_, anyhow::Error>(read_again)
             })
-            .await?;
+            .await??;
         }
-
         if (!ctx.unread.is_empty() || !read_again.is_empty()) && !self.active().is_empty() {
-            storable = self.supply_carried(ctx, storable, &read_again).await?;
+            self.supply_carried(ctx, &read_again).await?;
         }
         let mut writes = self.writer.lock().await;
         Ok(UploadOutcome {
             copies: std::mem::take(&mut writes.copies),
             stored_packs: writes.stored,
             warnings: std::mem::take(&mut writes.conflicts),
-            storable,
             read_again,
         })
     }
+
+    async fn supply_scan(self: &Arc<Self>, ctx: &UploadCtx<'_>) -> Result<Vec<PathBuf>> {
+        let show_progress = ctx.progress.is_some();
+        if ctx.all_cached && !show_progress {
+            let active = self.active();
+            let unheld = self
+                .recorder
+                .call(move |catalog| catalog.latest_unheld(&active))
+                .await?;
+            // A cache hit has an active entry and manifest. The preceding
+            // version already proves coverage at every remaining target.
+            if unheld.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        let files = ctx.files.clone();
+        let groups = tokio::task::spawn_blocking(move || {
+            files.index_contents()?;
+            if show_progress {
+                files.content_count()
+            } else {
+                Ok(0)
+            }
+        })
+        .await??;
+        self.seal_plans(ctx, &ctx.files, groups).await
+    }
 }
 
-/// Plan at most 256 content groups at a time. Alternate paths are ranges in
-/// the scan sorted in place, so even a group with many paths needs one plan.
+/// Read content ids in index order. Paths are read only for content that
+/// still needs to be supplied after backfill.
 async fn plan_scanned(
-    files: &Arc<Vec<Scanned>>,
-    next: &mut usize,
+    files: &Arc<ScanWork>,
+    after: &mut Option<ContentId>,
     run: &PackRun,
 ) -> Result<(Vec<ContentPlan>, usize)> {
     let mut examined = 0;
-    while let Some(tail) = files.get(*next..).filter(|tail| !tail.is_empty()) {
-        let mut hashes = Vec::with_capacity(CONTENT_BATCH);
-        let mut ranges = HashMap::with_capacity(CONTENT_BATCH);
-        let mut tail = tail;
-        for _ in 0..CONTENT_BATCH {
-            let Some(first) = tail.first() else { break };
-            let hash = first.file.hash;
-            let len = if tail.get(1).is_some_and(|file| file.file.hash == hash) {
-                tail.partition_point(|file| file.file.hash == hash)
-            } else {
-                1
-            };
-            hashes.push(hash);
-            ranges.insert(hash, *next..*next + len);
-            *next += len;
-            tail = tail.get(len..).context("Invalid content group")?;
-        }
-        let needed = run.plan(hashes).await?;
-        let plans = needed
-            .into_iter()
-            .map(|(hash, recorded)| {
-                Ok(ContentPlan {
-                    hash,
-                    recorded: recorded.context("Scanned content has no manifest")?,
-                    files: files.clone(),
-                    range: ranges.remove(&hash).context("Missing content group")?,
-                })
+    loop {
+        let scan = files.clone();
+        let start = *after;
+        let active = run.active();
+        let (last, count, needed) = run
+            .recorder
+            .call(move |catalog| {
+                let hashes = scan.hashes(start, CONTENT_BATCH)?;
+                let previously_unheld = catalog.latest_unheld(&active)?;
+                let needed = if hashes.is_empty() {
+                    Vec::new()
+                } else {
+                    catalog.contents_to_supply(&hashes, &active, &previously_unheld)?
+                };
+                Ok((hashes.last().copied(), hashes.len(), needed))
             })
-            .collect::<Result<Vec<_>>>()?;
-        examined += ranges.len();
-        if !plans.is_empty() {
+            .await?;
+        let Some(last) = last else {
+            return Ok((Vec::new(), examined));
+        };
+        *after = Some(last);
+        if !needed.is_empty() {
+            let plans = needed
+                .into_iter()
+                .map(|(hash, recorded)| {
+                    Ok(ContentPlan {
+                        hash,
+                        recorded: recorded.context("Scanned content has no manifest")?,
+                        files: files.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             return Ok((plans, examined));
         }
+        examined += count;
     }
-    Ok((Vec::new(), examined))
 }
 
 impl PackRun {
@@ -254,10 +257,10 @@ impl PackRun {
     async fn seal_plans(
         self: &Arc<Self>,
         ctx: &UploadCtx<'_>,
-        files: &Arc<Vec<Scanned>>,
+        files: &Arc<ScanWork>,
         groups: usize,
     ) -> Result<Vec<PathBuf>> {
-        let mut next = 0;
+        let mut next = None;
         let (plans, examined) = plan_scanned(files, &mut next, self).await?;
         if let Some(progress) = ctx.progress {
             progress(RunProgress::StorePhaseStarted(groups));
@@ -270,7 +273,7 @@ impl PackRun {
             return Ok(Vec::new());
         }
         self.backfill_scanned(files, plans, next).await?;
-        next = 0;
+        next = None;
         let (plans, examined) = plan_scanned(files, &mut next, self).await?;
         if let Some(progress) = ctx.progress {
             progress(RunProgress::ContentGroupsExamined(examined));
@@ -280,7 +283,7 @@ impl PackRun {
         }
         let workers = super::scan_worker_count()
             .min(SEAL_WORKERS)
-            .min(files.len());
+            .min(ctx.file_count);
         let writers = self.start_writers(workers, None)?;
         let mut tasks = Tasks::new();
         let result = async {
@@ -309,9 +312,9 @@ impl PackRun {
 
     async fn backfill_scanned(
         &self,
-        files: &Arc<Vec<Scanned>>,
+        files: &Arc<ScanWork>,
         mut plans: Vec<ContentPlan>,
-        mut next: usize,
+        mut next: Option<ContentId>,
     ) -> Result<()> {
         while !plans.is_empty() {
             for plan in plans {
@@ -349,10 +352,16 @@ impl PackRun {
                         "The run stopped before storing the content"
                     );
                     let worker = acquire_worker_id(&available)?;
-                    if let (Some(progress), Some(path)) = (
-                        &progress,
-                        plan.files.get(plan.range.start).map(|file| &file.file.path),
-                    ) {
+                    let progress_path = if progress.is_some() {
+                        plan.files
+                            .sources(plan.hash, None)?
+                            .into_iter()
+                            .next()
+                            .map(|(path, _)| path)
+                    } else {
+                        None
+                    };
+                    if let (Some(progress), Some(path)) = (&progress, &progress_path) {
                         progress(RunProgress::ProcessingFile {
                             worker_id: worker.id(),
                             path: path.clone(),
@@ -488,13 +497,7 @@ impl PackRun {
 
     /// Keep one page of at most 128 preceding file entries and their content
     /// ids, plus the unread roots. Use the scan itself for path membership.
-    async fn supply_carried(
-        &self,
-        ctx: &mut UploadCtx<'_>,
-        mut storable: Vec<ScannedFile>,
-        read_again: &[PathBuf],
-    ) -> Result<Vec<ScannedFile>> {
-        let mut others = std::mem::take(&mut ctx.others);
+    async fn supply_carried(&self, ctx: &UploadCtx<'_>, read_again: &[PathBuf]) -> Result<()> {
         let left_out = read_again
             .iter()
             .map(|path| UnreadRoot {
@@ -504,23 +507,18 @@ impl PackRun {
             })
             .collect::<Vec<_>>();
         let roots = Arc::new(Carried::new(ctx.unread.iter().chain(&left_out), &[], &[]));
-        let (files, others) = tokio::task::spawn_blocking(move || {
-            storable.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            (Arc::new(storable), Arc::new(others))
-        })
-        .await?;
-        self.carried_pass(&roots, &files, &others, true).await?;
+        let mut others = ctx.others.clone();
+        others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let others = Arc::new(others);
+        self.carried_pass(&roots, &ctx.files, &others, true).await?;
         self.flush_backfills().await?;
-        self.carried_pass(&roots, &files, &others, false).await?;
-        ctx.others = Arc::try_unwrap(others).map_err(|_| anyhow!("Scan is still in use"))?;
-        Arc::try_unwrap(files).map_err(|_| anyhow!("Scan is still in use"))
+        self.carried_pass(&roots, &ctx.files, &others, false).await
     }
 
     async fn carried_pass(
         &self,
         roots: &Arc<Carried>,
-        files: &Arc<Vec<ScannedFile>>,
+        files: &Arc<ScanWork>,
         others: &Arc<Vec<ScannedEntry>>,
         copy: bool,
     ) -> Result<()> {
@@ -537,7 +535,7 @@ impl PackRun {
                         after = (file.content, file.entry);
                         if file.content != last_carried
                             && roots.carries(&file.path)
-                            && still_carried(&file.path, &files, &others)
+                            && still_carried(&file.path, &files, &others)?
                         {
                             last_carried = file.content;
                             hashes.push(file.hash);
@@ -579,17 +577,19 @@ impl PackRun {
     }
 }
 
-fn still_carried(path: &Path, files: &[ScannedFile], others: &[ScannedEntry]) -> bool {
-    path.ancestors().enumerate().all(|(depth, at)| {
-        files
-            .binary_search_by(|file| file.path.as_path().cmp(at))
-            .is_err()
-            && others
+fn still_carried(path: &Path, files: &ScanFiles, others: &[ScannedEntry]) -> Result<bool> {
+    for (depth, at) in path.ancestors().enumerate() {
+        if files.contains(at)?
+            || others
                 .binary_search_by(|entry| entry.path.as_path().cmp(at))
                 .ok()
                 .and_then(|index| others.get(index))
-                .is_none_or(|entry| depth > 0 && entry.special == Special::Directory)
-    })
+                .is_some_and(|entry| depth == 0 || entry.special != Special::Directory)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl PackRun {
@@ -636,12 +636,8 @@ impl PackRun {
         }
 
         let mut skipped = Vec::new();
-        let paths = plan
-            .files
-            .get(plan.range)
-            .context("Missing scanned paths")?;
         // A read at the recorded cuts already offered every needed chunk.
-        if paths.iter().any(|scanned| scanned.sealed) {
+        if plan.files.any_sealed(plan.hash)? {
             let reason = format!(
                 "missing chunks of {} after scanning and backfill",
                 plan.hash
@@ -653,31 +649,38 @@ impl PackRun {
             }
             return Ok(skipped);
         }
-        for file in paths {
-            let path = &file.file.path;
-            let outcome = self
-                .seal_source(path.clone(), plan.hash, pool, sender)
-                .await?;
-            let why = match outcome {
-                Resealed::Matched => break,
-                Resealed::Changed if file.read => {
-                    format!(
-                        "Changed before its recorded chunks could be supplied: {}",
-                        escaped_path(path)
-                    )
+        let mut after = None;
+        loop {
+            let paths = plan.files.sources(plan.hash, after.as_deref())?;
+            if paths.is_empty() {
+                break;
+            }
+            for (path, read) in paths {
+                let outcome = self
+                    .seal_source(path.clone(), plan.hash, pool, sender)
+                    .await?;
+                let why = match outcome {
+                    Resealed::Matched => return Ok(skipped),
+                    Resealed::Changed if read => {
+                        format!(
+                            "Changed before its recorded chunks could be supplied: {}",
+                            escaped_path(&path)
+                        )
+                    }
+                    Resealed::Changed => {
+                        format!("Changed during backup, skipped: {}", escaped_path(&path))
+                    }
+                    Resealed::Unread(err) => {
+                        format!("Read error for {}: {err}", escaped_path(&path))
+                    }
+                };
+                log_skipped_entry(skipped_log, &why).await?;
+                // Keep a completed scan observation even if the source changes
+                // again before the recorded cuts can be supplied.
+                if !read {
+                    skipped.push(path.clone());
                 }
-                Resealed::Changed => {
-                    format!("Changed during backup, skipped: {}", escaped_path(path))
-                }
-                Resealed::Unread(err) => {
-                    format!("Read error for {}: {err}", escaped_path(path))
-                }
-            };
-            log_skipped_entry(skipped_log, &why).await?;
-            // Keep a completed scan observation even if the source changes
-            // again before the recorded cuts can be supplied.
-            if !file.read {
-                skipped.push(path.clone());
+                after = Some(path);
             }
         }
         Ok(skipped)

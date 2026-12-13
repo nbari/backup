@@ -6,8 +6,8 @@ pub(super) use packs::{RepairTarget, repair as repair_packs};
 
 use crate::{
     db::sqlite::{
-        CachedFiles, Carried, Destination, DestinationSeal, MountPoint, ScanRecord, ScannedEntry,
-        ScannedFile, SqliteCatalog, UnreadRoot,
+        CachedFiles, Carried, Destination, DestinationSeal, MountPoint, SCAN_BATCH, ScanFile,
+        ScanFiles, ScanRecord, ScannedEntry, ScannedFile, SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
@@ -216,9 +216,7 @@ type Failures = Arc<Mutex<Trouble>>;
 struct UploadOutcome {
     /// Number of copies written and recorded at each destination.
     copies: HashMap<i64, usize>,
-    /// The scanned files that can be recorded: all but those whose content
-    /// could not be read as scanned.
-    storable: Vec<ScannedFile>,
+    /// Packs newly stored during this run.
     stored_packs: usize,
     warnings: crate::engine::verify::Sample,
     /// The scanned files left out because they changed or could not be read
@@ -264,6 +262,7 @@ async fn settle<T>(stop: &Stop, tasks: &mut Tasks<T>) {
     while tasks.next().await.is_some() {}
 }
 
+#[derive(Default)]
 struct QueuedScan {
     queued_files: usize,
     /// The entries that are not regular files, recorded as they were found.
@@ -293,7 +292,9 @@ impl QueuedScan {
     }
 }
 
+#[derive(Default)]
 struct ScanResults {
+    #[cfg(test)]
     files: Vec<Scanned>,
     file_count: usize,
     others: Vec<ScannedEntry>,
@@ -304,17 +305,13 @@ struct ScanResults {
     mounts: Vec<MountPoint>,
     /// How many of `files` were read for their content.
     read_files: usize,
+    cached_files: usize,
     /// How many of `files` changed while they were read.
     torn_files: usize,
 }
 
 /// A file as the scan has it, and whether it was read for that.
-struct Scanned {
-    file: ScannedFile,
-    read: bool,
-    /// The scan offered chunks at the cuts of the manifest on record.
-    sealed: bool,
-}
+type Scanned = ScanFile;
 
 /// Run a backup metadata scan.
 ///
@@ -355,11 +352,9 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     // A walk holds a descriptor for each level of the directory it is in.
     crate::engine::walk::raise_descriptor_limit();
 
-    let scratch = scratch_of(
-        request.temp_dir.as_ref(),
-        &request.config_dir,
-        request.dry_run,
-    )?;
+    let temp = request.temp_dir.as_deref().unwrap_or(&request.config_dir);
+    let temp = std::path::absolute(temp)?;
+    let scratch = scratch_of(&temp, request.dry_run)?;
     // The key caches are left out of the sources. One that cannot be looked
     // at is told before anything is changed too.
     let mut key_caches = KeyCaches::of(&request.config_dir).await?;
@@ -398,7 +393,8 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         public_key: catalog.public_key()?,
         scratch: &scratch,
     };
-    let (scan, reported_entries, stored) = scan_and_store(ctx, &publisher, request.dry_run).await?;
+    let (scan, reported_entries, stored) =
+        scan_and_store(ctx, &publisher, &temp, request.dry_run).await?;
     let scanned_file_count = scan.file_count;
     let mut skipped_entries = scan.skipped_entries + stored.upload_skipped;
     // Counted after the decision to close deleted files, which they must not block.
@@ -426,10 +422,11 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
 async fn scan_and_store(
     mut ctx: ScanCtx<'_>,
     publisher: &Publisher<'_>,
+    temp: &Path,
     dry_run: bool,
 ) -> Result<(ScanResults, usize, Recorded)> {
     if dry_run {
-        let (scan, reported) = scan(ctx).await?;
+        let (scan, reported) = scan(ctx, None).await?;
         return Ok((scan, reported, Recorded::default()));
     }
 
@@ -445,14 +442,17 @@ async fn scan_and_store(
     } = ctx;
     let ready = ready_targets(catalog, lock, publisher).await?;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
+    let files = ScanWork::open(temp, lock.clone())?;
     let writers = packs.start_scan(stop)?;
     ctx.packing = Some(writers.files());
-    let scanned = scan(ctx).await;
+    let scanned = scan(ctx, Some(&files)).await;
     writers.finish().await?;
     let (mut scan, reported) = scanned?;
     let mut stored = store_and_record(
         UploadCtx {
-            files: std::mem::take(&mut scan.files),
+            files,
+            file_count: scan.file_count,
+            all_cached: scan.cached_files == scan.file_count,
             others: std::mem::take(&mut scan.others),
             unread: &scan.unread,
             mounts: &scan.mounts,
@@ -498,16 +498,15 @@ fn let_go(catalog: &SqliteCatalog, paths: &[PathBuf]) -> Result<(Vec<PathBuf>, V
 
 /// Where packs that are too long for memory are kept while they are on
 /// their way. One that cannot be used is told before anything is changed.
-fn scratch_of(temp_dir: Option<&PathBuf>, config_dir: &Path, dry_run: bool) -> Result<Scratch> {
+fn scratch_of(temp: &Path, dry_run: bool) -> Result<Scratch> {
     #[cfg(test)]
     if let Ok(Some(scratch)) = pack_testing::HOOKS.try_with(|hooks| hooks.scratch.clone()) {
         return Ok(scratch);
     }
-    let temp_dir = temp_dir.map_or(config_dir, PathBuf::as_path);
     Ok(if dry_run {
-        Scratch::new(temp_dir)
+        Scratch::new(temp)
     } else {
-        Scratch::ready(std::path::absolute(temp_dir)?)?
+        Scratch::ready(temp)?
     })
 }
 
@@ -559,37 +558,148 @@ struct ScanCtx<'a> {
 /// Scan the sources ([`scan_sources`]); when that fails, the tasks
 /// still at work are waited for before the error is returned (see
 /// [`settle`]).
-async fn scan(ctx: ScanCtx<'_>) -> Result<(ScanResults, usize)> {
-    let stop = ctx.stop;
-    let mut tasks: ScanTasks = Tasks::new();
-    let scanned = scan_sources(&mut tasks, ctx).await;
+async fn scan(ctx: ScanCtx<'_>, files: Option<&Arc<ScanWork>>) -> Result<(ScanResults, usize)> {
+    let writer = files.map(|files| {
+        let files = files.clone();
+        let (send, mut receive) = tokio::sync::mpsc::channel::<Vec<Scanned>>(2);
+        let writer = tokio::spawn(async move {
+            while let Some(batch) = receive.recv().await {
+                let files = files.clone();
+                tokio::task::spawn_blocking(move || files.append(&batch)).await??;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        (send, writer)
+    });
+    let mut tasks = ScanTasks::new();
+    let mut queue = ScanQueue {
+        tasks: &mut tasks,
+        results: Some(ScanResults::default()),
+        files: writer.as_ref().map(|(send, _)| send),
+    };
+    let scanned = scan_sources(&mut queue, &ctx).await;
     if scanned.is_err() {
-        settle(stop, &mut tasks).await;
+        settle(ctx.stop, &mut tasks).await;
+    }
+    if let Some((send, writer)) = writer {
+        drop(send);
+        writer.await??;
     }
     scanned
 }
 
-/// Scan the sources, with the tasks kept in `tasks`: when this fails, the
-/// caller waits for the ones still at work (see [`settle`]). Returns the scan
-/// results and the number of entries that are only reported.
-async fn scan_sources(tasks: &mut ScanTasks, ctx: ScanCtx<'_>) -> Result<(ScanResults, usize)> {
-    let queued_scan = queue_scan_tasks(tasks, &ctx).await?;
-
+async fn scan_sources(
+    queue: &mut ScanQueue<'_>,
+    ctx: &ScanCtx<'_>,
+) -> Result<(ScanResults, usize)> {
+    let queued = queue_scan_tasks(queue, ctx).await?;
     if let Some(progress) = ctx.progress {
-        progress(RunProgress::FilesDiscovered(queued_scan.queued_files));
+        progress(RunProgress::FilesDiscovered(queued.queued_files));
+    }
+    while !queue.tasks.is_empty() {
+        queue.drain().await?;
+    }
+    let mut scan = queue
+        .results
+        .take()
+        .ok_or_else(|| anyhow!("No scan results"))?;
+    scan.skipped_entries += queued.skipped_entries;
+    scan.unread.extend(queued.unread);
+    scan.others = queued.others;
+    scan.mounts = queued.mounts;
+    Ok((scan, queued.reported_entries))
+}
+
+struct ScanQueue<'a> {
+    tasks: &'a mut ScanTasks,
+    results: Option<ScanResults>,
+    files: Option<&'a tokio::sync::mpsc::Sender<Vec<Scanned>>>,
+}
+
+impl ScanQueue<'_> {
+    async fn push(&mut self, task: ScanTask) -> Result<()> {
+        self.tasks.push(task);
+        if self.tasks.len() >= SCAN_BATCH * 2 && self.results.is_some() {
+            self.drain().await?;
+        }
+        Ok(())
     }
 
-    let mut scan_results =
-        collect_scan_results(tasks, queued_scan.skipped_entries, queued_scan.unread).await?;
-    scan_results.others = queued_scan.others;
-    scan_results.mounts = queued_scan.mounts;
+    async fn drain(&mut self) -> Result<()> {
+        let mut batch = Vec::with_capacity(SCAN_BATCH);
+        let results = self
+            .results
+            .as_mut()
+            .ok_or_else(|| anyhow!("No scan results"))?;
+        for _ in 0..SCAN_BATCH {
+            let Some(result) = self.tasks.next().await else {
+                break;
+            };
+            if let Some(scanned) = results.accept(result??)
+                && self.files.is_some()
+            {
+                batch.push(scanned);
+            }
+        }
+        if let Some(files) = self.files
+            && !batch.is_empty()
+        {
+            files
+                .send(batch)
+                .await
+                .map_err(|_| anyhow!("Scan writer stopped"))?;
+        }
+        Ok(())
+    }
+}
 
-    Ok((scan_results, queued_scan.reported_entries))
+struct ScanWork {
+    files: ScanFiles,
+    _directory: ScanDirectory,
+    _lock: LockShare,
+}
+
+struct ScanDirectory(work_scratch::ScratchDirectory);
+
+impl Drop for ScanDirectory {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.close() {
+            warn!(
+                "Cannot remove scan scratch at {}: {err:#}",
+                escaped_path(self.0.path())
+            );
+        }
+    }
+}
+
+impl ScanWork {
+    fn open(base: &Path, lock: LockShare) -> Result<Arc<Self>> {
+        const NAME: &str = "scan.sqlite";
+        let (directory, _) = work_scratch::scratch(base)?;
+        let mut directory = ScanDirectory(directory);
+        directory.0.create_database_file(NAME)?;
+        let files = ScanFiles::open(&directory.0.path().join(NAME))?;
+        Ok(Arc::new(Self {
+            files,
+            _directory: directory,
+            _lock: lock,
+        }))
+    }
+}
+
+impl std::ops::Deref for ScanWork {
+    type Target = ScanFiles;
+
+    fn deref(&self) -> &Self::Target {
+        &self.files
+    }
 }
 
 /// Inputs to [`store_and_record`].
 struct UploadCtx<'a> {
-    files: Vec<Scanned>,
+    files: Arc<ScanWork>,
+    file_count: usize,
+    all_cached: bool,
     others: Vec<ScannedEntry>,
     /// What the scan could not read.
     unread: &'a [UnreadRoot],
@@ -611,14 +721,14 @@ struct UploadCtx<'a> {
 /// A destination that fails does not stop the run: the others are still
 /// supplied, the version is recorded, and it is held where it is complete.
 async fn store_and_record(
-    mut ctx: UploadCtx<'_>,
+    ctx: UploadCtx<'_>,
     publisher: &Publisher<'_>,
     ready: &PreparedTargets,
     packs: &Arc<packs::PackRun>,
     catalog: &SqliteCatalog,
     lock: &LockShare,
 ) -> Result<Recorded> {
-    let upload = packs.store(&mut ctx).await?;
+    let upload = packs.store(&ctx).await?;
     let PreparedTargets {
         destinations,
         targets,
@@ -635,7 +745,9 @@ async fn store_and_record(
 
     let progress = ctx.progress.cloned();
     if let Some(progress) = &progress {
-        progress(RunProgress::MetadataWriteStarted(upload.storable.len()));
+        progress(RunProgress::MetadataWriteStarted(
+            ctx.file_count - upload_skipped,
+        ));
     }
 
     let copies = upload.copies;
@@ -644,7 +756,8 @@ async fn store_and_record(
         lock,
         progress,
         ScanRecordOwned {
-            scanned_files: upload.storable,
+            files: ctx.files,
+            file_count: ctx.file_count - upload_skipped,
             others: ctx.others,
             unread: ctx.unread.to_vec(),
             mounts: ctx.mounts.to_vec(),
@@ -763,7 +876,8 @@ fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
 
 /// What [`record_version`] records: a [`ScanRecord`] that owns what it has.
 struct ScanRecordOwned {
-    scanned_files: Vec<ScannedFile>,
+    files: Arc<ScanWork>,
+    file_count: usize,
     others: Vec<ScannedEntry>,
     unread: Vec<UnreadRoot>,
     mounts: Vec<MountPoint>,
@@ -792,10 +906,10 @@ async fn record_version(
 
         let version = catalog.create_version()?;
         let started = std::time::Instant::now();
-        let recorded = catalog.record_scan(
+        let recorded = catalog.record_scan_files(
             &ScanRecord {
                 version,
-                scanned_files: &record.scanned_files,
+                scanned_files: &[],
                 others: &record.others,
                 unread: &record.unread,
                 mounts: &record.mounts,
@@ -803,6 +917,8 @@ async fn record_version(
                 read_again: &record.read_again,
                 admitted: Some(&record.admitted),
             },
+            &record.files,
+            record.file_count,
             progress_callback.as_deref(),
         );
         debug!(
@@ -1085,7 +1201,7 @@ fn mounts_on_record(ctx: &ScanCtx<'_>) -> Result<(Mounts, Arc<Volumes>)> {
 ///
 /// Ignore rules apply to the directory walks only: a configured file is an
 /// explicit choice and is always scanned.
-async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<QueuedScan> {
+async fn queue_scan_tasks(tasks: &mut ScanQueue<'_>, ctx: &ScanCtx<'_>) -> Result<QueuedScan> {
     let ScanCtx {
         directories,
         files,
@@ -1093,8 +1209,8 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         key_caches,
         ..
     } = *ctx;
-    let worker_count = scan_worker_count();
     let (mounts, volumes) = mounts_on_record(ctx)?;
+    let worker_count = scan_worker_count();
     let spawner = ScanSpawner {
         sources: Arc::new(source::SourceScan::new(ctx, volumes.clone())),
         volumes,
@@ -1105,14 +1221,7 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
         stop: ctx.stop.clone(),
         found: std::sync::atomic::AtomicUsize::new(0),
     };
-    let mut queued = QueuedScan {
-        queued_files: 0,
-        others: Vec::new(),
-        skipped_entries: 0,
-        unread: Vec::new(),
-        mounts: Vec::new(),
-        reported_entries: 0,
-    };
+    let mut queued = QueuedScan::default();
     // Configured files not queued yet; a directory walk that reaches one takes it
     // out, so no file is scanned twice.
     let mut pending_files: HashSet<&Path> = files
@@ -1172,10 +1281,13 @@ async fn queue_scan_tasks(tasks: &mut ScanTasks, ctx: &ScanCtx<'_>) -> Result<Qu
             // Known to be a regular file now: whether it is a key cache is
             // told from what is there now too.
             ConfiguredFile::Regular(parent) => {
-                if !leave_out_configured(key_caches, file, skipped_files_log, &mut queued).await? {
-                    queued.queued_files += 1;
-                    tasks.push(spawner.spawn(file.clone(), parent).await?);
+                if leave_out_configured(key_caches, file, skipped_files_log, &mut queued).await? {
+                    continue;
                 }
+                queued.queued_files += 1;
+                tasks
+                    .push(spawner.spawn(file.clone(), parent).await?)
+                    .await?;
             }
             ConfiguredFile::Deleted => {
                 let message = format!("Missing configured file: {}", escaped_path(file));
@@ -1202,7 +1314,7 @@ async fn walk_source(
     mounts: &Mounts,
     ctx: &ScanCtx<'_>,
     spawner: &ScanSpawner,
-    tasks: &mut ScanTasks,
+    tasks: &mut ScanQueue<'_>,
     queued: &mut QueuedScan,
     pending_files: &mut HashSet<&Path>,
 ) -> Result<()> {
@@ -1293,7 +1405,9 @@ async fn walk_source(
                     not_looked_at(file_path, err, skipped_files_log, queued).await?;
                 } else {
                     queued.queued_files += 1;
-                    tasks.push(spawner.spawn(file_path, directory).await?);
+                    tasks
+                        .push(spawner.spawn(file_path, directory).await?)
+                        .await?;
                 }
             }
             Walked::Skipped { path, reason } => {
@@ -1930,49 +2044,51 @@ fn acquire_worker_id(pool: &WorkerPool) -> Result<WorkerId> {
     })
 }
 
-async fn collect_scan_results(
-    tasks: &mut ScanTasks,
-    initial_skipped_entries: usize,
-    mut unread: Vec<UnreadRoot>,
-) -> Result<ScanResults> {
-    let mut scanned_files = Vec::new();
-    let mut skipped_entries = initial_skipped_entries;
-    let mut read_files = 0;
-    let mut torn_files = 0;
-
-    while let Some(result) = tasks.next().await {
-        match result?? {
+impl ScanResults {
+    fn accept(&mut self, result: Result<Scanned, Unscanned>) -> Option<Scanned> {
+        match result {
             Ok(scanned) => {
-                read_files += usize::from(scanned.read);
-                torn_files += usize::from(scanned.file.torn);
-                scanned_files.push(scanned);
+                self.file_count += 1;
+                self.read_files += usize::from(scanned.read);
+                self.cached_files += usize::from(scanned.cached);
+                self.torn_files += usize::from(scanned.file.torn);
+                Some(scanned)
             }
             Err((path, subtree)) => {
-                skipped_entries += 1;
+                self.skipped_entries += 1;
                 let reason = if subtree {
                     "it changed into a directory as it was read"
                 } else {
                     "it could not be read"
                 };
-                unread.push(UnreadRoot {
+                self.unread.push(UnreadRoot {
                     path,
                     subtree,
                     reason: reason.to_string(),
                 });
+                None
             }
         }
     }
+}
 
-    Ok(ScanResults {
-        file_count: scanned_files.len(),
-        files: scanned_files,
-        others: Vec::new(),
-        skipped_entries,
+#[cfg(test)]
+async fn collect_scan_results(
+    tasks: &mut ScanTasks,
+    initial_skipped_entries: usize,
+    unread: Vec<UnreadRoot>,
+) -> Result<ScanResults> {
+    let mut scan = ScanResults {
+        skipped_entries: initial_skipped_entries,
         unread,
-        mounts: Vec::new(),
-        read_files,
-        torn_files,
-    })
+        ..ScanResults::default()
+    };
+    while let Some(result) = tasks.next().await {
+        if let Some(file) = scan.accept(result??) {
+            scan.files.push(file);
+        }
+    }
+    Ok(scan)
 }
 
 /// Scan one file: its content id, and what it is. A file that is as the last
@@ -2356,7 +2472,46 @@ mod tests {
                 "queue",
             )?),
         };
-        queue_scan_tasks(tasks, &ctx).await
+        queue_scan_tasks(
+            &mut ScanQueue {
+                tasks,
+                results: None,
+                files: None,
+            },
+            &ctx,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_scan_drains_completed_tasks_before_queuing_more() -> Result<()> {
+        let mut tasks = ScanTasks::new();
+        let mut queue = ScanQueue {
+            tasks: &mut tasks,
+            results: Some(ScanResults::default()),
+            files: None,
+        };
+        let files = SCAN_BATCH * 4;
+        for _ in 0..files {
+            queue
+                .push(tokio::spawn(async {
+                    Ok(Ok(Scanned {
+                        file: ScannedFile::of("/source/file", ContentId::from_bytes([0; 32])),
+                        read: false,
+                        cached: true,
+                        sealed: false,
+                    }))
+                }))
+                .await?;
+            assert!(queue.tasks.len() < SCAN_BATCH * 2);
+        }
+        while !queue.tasks.is_empty() {
+            queue.drain().await?;
+        }
+        let results = queue.results.context("no scan results")?;
+        assert_eq!(results.file_count, files);
+        assert_eq!(results.cached_files, files);
+        Ok(())
     }
 
     struct ExpectedVersion {

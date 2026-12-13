@@ -30,6 +30,7 @@ mod contents;
 mod holding;
 mod pack_supply;
 mod packs;
+mod scan_files;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use pack_supply::{PackSource, PackWork, Supply};
@@ -37,6 +38,7 @@ pub(crate) use pack_supply::{PackSource, PackWork, Supply};
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
+pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
 /// other number is refused: there are no migrations yet, and a format this
@@ -476,6 +478,20 @@ impl Carried {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty() && self.subtrees.is_empty()
+    }
+
+    fn carries_after_scan(&self, path: &Path, files: Option<&ScanFiles>) -> Result<bool> {
+        if !self.carries(path) {
+            return Ok(false);
+        }
+        if let Some(files) = files {
+            for ancestor in path.ancestors().skip(1) {
+                if files.contains(ancestor)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the entry at `path`, if the scan did not see it, is carried.
@@ -1331,6 +1347,7 @@ impl SqliteCatalog {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        catalog_cache(&snapshot)?;
         {
             let backup = rusqlite::backup::Backup::new(&conn, &mut snapshot)?;
             backup.run_to_completion(1024, std::time::Duration::ZERO, None)?;
@@ -1495,6 +1512,26 @@ impl SqliteCatalog {
         record: &ScanRecord<'_>,
         progress: Option<&dyn Fn(usize)>,
     ) -> Result<()> {
+        self.record_scan_impl(record, None, record.scanned_files.len(), progress)
+    }
+
+    pub(crate) fn record_scan_files(
+        &self,
+        record: &ScanRecord<'_>,
+        files: &ScanFiles,
+        count: usize,
+        progress: Option<&dyn Fn(usize)>,
+    ) -> Result<()> {
+        self.record_scan_impl(record, Some(files), count, progress)
+    }
+
+    fn record_scan_impl(
+        &self,
+        record: &ScanRecord<'_>,
+        files: Option<&ScanFiles>,
+        scanned_file_count: usize,
+        progress: Option<&dyn Fn(usize)>,
+    ) -> Result<()> {
         let ScanRecord {
             version,
             scanned_files,
@@ -1510,7 +1547,6 @@ impl SqliteCatalog {
 
         check_open_scan_version(&tx, version)?;
 
-        let scanned_file_count = scanned_files.len();
         // A file left out of the version was not read either.
         let left_out: Vec<UnreadRoot> = read_again
             .iter()
@@ -1525,7 +1561,22 @@ impl SqliteCatalog {
         // by its own path (see [`entry_key`]).
         let roots: HashSet<PathBuf> = configured_directories(&tx)?.into_iter().collect();
         let found = found_entries(scanned_files, others, &roots)?;
-        let groups = link_groups(&tx, version, &found, &carried)?;
+        let linked = files
+            .map(ScanFiles::linked)
+            .transpose()?
+            .unwrap_or_default();
+        let linked_found = found_entries(&linked, &[], &roots)?;
+        let groups = link_groups(
+            &tx,
+            version,
+            if files.is_some() {
+                &linked_found
+            } else {
+                &found
+            },
+            &carried,
+            files,
+        )?;
 
         // One directory at a time: what is active in it, and what was seen of
         // each of its names, is read once, and only what differs is written.
@@ -1534,6 +1585,7 @@ impl SqliteCatalog {
             version,
             groups,
             carried: &carried,
+            scan_files: files,
             // Read only where something is carried (see [`Recording::end`]).
             others: if carried.is_empty() {
                 HashSet::new()
@@ -1545,9 +1597,13 @@ impl SqliteCatalog {
             files: scanned_file_count,
             progress,
         };
-        recording.scan(&found)?;
+        if let Some(files) = files {
+            recording.scan_files(files, &found)?;
+        } else {
+            recording.scan(&found)?;
+        }
         recording.close_unvisited()?;
-        record_mounts(&tx, version, mounts, let_go, &carried)?;
+        record_mounts(&tx, version, mounts, let_go, &carried, files)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -2367,6 +2423,15 @@ fn public_key_in(conn: &Connection) -> Result<PublicKey> {
     Ok(PublicKey::from(key_array))
 }
 
+// Keep caches and temporary query results bounded on every catalog connection.
+fn catalog_cache(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA main.cache_size = -2048;
+         PRAGMA temp_store = FILE;
+         PRAGMA temp.cache_size = -2048;",
+    )
+}
+
 fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionManager>>> {
     // A commit is on disk when it returns (`synchronous = FULL`): what a command
     // does next relies on it. The pack map, wraps and write intent must survive
@@ -2375,6 +2440,7 @@ fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionMan
     // On macOS a sync reaches the disk only with `fullfsync` (elsewhere the
     // setting does nothing).
     let manager = SqliteConnectionManager::file(db_file).with_init(|conn| {
+        catalog_cache(conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -2549,7 +2615,10 @@ fn create_reading_pool(
             SqliteConnectionManager::file(unchanging(db_file)).with_flags(READ_UNCHANGING)
         }
     };
-    pool_of(manager, Arc::new(pool_threads()))
+    pool_of(
+        manager.with_init(|conn| catalog_cache(conn)),
+        Arc::new(pool_threads()),
+    )
 }
 
 /// How many threads keep a connection pool supplied, as the pool has by
@@ -3272,9 +3341,8 @@ fn found_entries<'a>(
     }
     found.sort_by(|a, b| (a.directory, a.name).cmp(&(b.directory, b.name)));
 
-    let mut kept: Vec<Found<'a>> = Vec::with_capacity(found.len());
-    for entry in found {
-        if let Some(previous) = kept.last()
+    for pair in found.windows(2) {
+        if let [previous, entry] = pair
             && (previous.directory, previous.name) == (entry.directory, entry.name)
         {
             return Err(anyhow!(
@@ -3282,9 +3350,8 @@ fn found_entries<'a>(
                 escaped_path(&joined_path(entry.directory.to_vec(), entry.name.to_vec()))
             ));
         }
-        kept.push(entry);
     }
-    Ok(kept)
+    Ok(found)
 }
 
 /// What one version's recording holds while it compares what a scan saw with
@@ -3296,6 +3363,7 @@ struct Recording<'a> {
     /// The set of names each file of more than one name is in.
     groups: HashMap<&'a Path, i64>,
     carried: &'a Carried,
+    scan_files: Option<&'a ScanFiles>,
     /// The paths of the entries that are not regular files the scan saw: one
     /// it saw under a key other than the one it is carried under is not kept
     /// under that key too (see [`Recording::end`]).
@@ -3322,38 +3390,69 @@ impl Recording<'_> {
         Ok(())
     }
 
+    /// Merge regular files and special entries in catalog key order.
+    fn scan_files(&mut self, files: &ScanFiles, mut others: &[Found<'_>]) -> Result<()> {
+        let reader = files.reader()?;
+        let mut stmt = reader.prepare("SELECT * FROM files ORDER BY directory, name")?;
+        let mut scanned = stmt.query([])?;
+        let mut row = scanned.next()?;
+        while let Some(first) = row {
+            let directory: Vec<u8> = first.get(0)?;
+            let before = others.partition_point(|entry| entry.directory < directory.as_slice());
+            let (earlier, rest) = others.split_at(before);
+            self.scan(earlier)?;
+            let here = rest.partition_point(|entry| entry.directory == directory.as_slice());
+            let (mut here, rest) = rest.split_at(here);
+            let active = active_entries(self.conn, &directory)?;
+            let mut names = DirectoryRecording::new(&active);
+            while let Some(file) = row {
+                if file.get_ref(0)?.as_blob()? != directory {
+                    break;
+                }
+                let name = file.get_ref(1)?.as_blob()?;
+                while let Some((first, tail)) = here.split_first() {
+                    match first.name.cmp(name) {
+                        cmp::Ordering::Less => {
+                            names.record(self, first)?;
+                            here = tail;
+                        }
+                        cmp::Ordering::Equal => {
+                            return Err(anyhow!(
+                                "{} is held by two entries of one scan",
+                                escaped_path(&joined_path(directory, name.to_vec()))
+                            ));
+                        }
+                        cmp::Ordering::Greater => break,
+                    }
+                }
+                names.record(
+                    self,
+                    &Found {
+                        directory: &directory,
+                        name,
+                        entry: FoundEntry::File(&scan_files::scanned(file)?),
+                    },
+                )?;
+                row = scanned.next()?;
+            }
+            for entry in here {
+                names.record(self, entry)?;
+            }
+            names.finish(self, &directory)?;
+            others = rest;
+        }
+        self.scan(others)
+    }
+
     /// Record one directory: what the scan saw there against what is active
     /// there, and what is left as confirmed absent.
     fn directory(&mut self, directory: &[u8], names: &[Found<'_>]) -> Result<()> {
-        let there = active_entries(self.conn, directory)?;
-        let mut path_id = there.first().map(|row| row.path_id);
-        let mut rows = there.iter();
-        let mut row = rows.next();
+        let active = active_entries(self.conn, directory)?;
+        let mut recording = DirectoryRecording::new(&active);
         for entry in names {
-            // A name that comes before this one is not there any more.
-            while let Some(active) = row {
-                if active.name.as_slice() >= entry.name {
-                    break;
-                }
-                self.end(directory, &active.name, active.entry_id)?;
-                row = rows.next();
-            }
-            match row {
-                Some(active) if active.name.as_slice() == entry.name => {
-                    self.seen(&mut path_id, active, entry)?;
-                    row = rows.next();
-                }
-                _ => self.unseen(&mut path_id, entry)?,
-            }
+            recording.record(self, entry)?;
         }
-        while let Some(active) = row {
-            self.end(directory, &active.name, active.entry_id)?;
-            row = rows.next();
-        }
-        if let Some(path_id) = path_id {
-            self.visited.insert(path_id);
-        }
-        Ok(())
+        recording.finish(self, directory)
     }
 
     /// The name the scan saw is active already: its entry goes on while it is
@@ -3483,7 +3582,9 @@ impl Recording<'_> {
         if !self.carried.is_empty() {
             // A source root's own entry is at its directory's path.
             let path = joined_path(directory.to_vec(), name.to_vec());
-            if self.carried.carries(&path) && !self.others.contains(path.as_path()) {
+            if self.carried.carries_after_scan(&path, self.scan_files)?
+                && !self.others.contains(path.as_path())
+            {
                 return Ok(());
             }
         }
@@ -3521,6 +3622,48 @@ impl Recording<'_> {
         {
             progress(self.written);
         }
+    }
+}
+
+struct DirectoryRecording<'a> {
+    path_id: Option<i64>,
+    active: &'a [Active],
+}
+
+impl<'a> DirectoryRecording<'a> {
+    fn new(active: &'a [Active]) -> Self {
+        Self {
+            path_id: active.first().map(|row| row.path_id),
+            active,
+        }
+    }
+
+    fn record(&mut self, recording: &mut Recording<'_>, entry: &Found<'_>) -> Result<()> {
+        while let Some((active, rest)) = self.active.split_first() {
+            match active.name.as_slice().cmp(entry.name) {
+                cmp::Ordering::Less => {
+                    recording.end(entry.directory, &active.name, active.entry_id)?;
+                    self.active = rest;
+                }
+                cmp::Ordering::Equal => {
+                    recording.seen(&mut self.path_id, active, entry)?;
+                    self.active = rest;
+                    return Ok(());
+                }
+                cmp::Ordering::Greater => break,
+            }
+        }
+        recording.unseen(&mut self.path_id, entry)
+    }
+
+    fn finish(self, recording: &mut Recording<'_>, directory: &[u8]) -> Result<()> {
+        for active in self.active {
+            recording.end(directory, &active.name, active.entry_id)?;
+        }
+        if let Some(path_id) = self.path_id {
+            recording.visited.insert(path_id);
+        }
+        Ok(())
     }
 }
 
@@ -3792,6 +3935,7 @@ fn link_groups<'a>(
     version: i64,
     found: &[Found<'a>],
     carried: &Carried,
+    files: Option<&ScanFiles>,
 ) -> Result<HashMap<&'a Path, i64>> {
     type Key = (u64, u64, ContentId, Attributes);
     let mut sets: HashMap<Key, Vec<&'a Path>> = HashMap::new();
@@ -3829,7 +3973,7 @@ fn link_groups<'a>(
         let mut kept = None;
         for (_, group) in had {
             // None: a carried name of another file has it.
-            if let Some(carried) = carried_names(conn, group, file, found, carried)?
+            if let Some(carried) = carried_names(conn, group, file, found, carried, files)?
                 && set.len() + carried > 1
             {
                 kept = Some(group);
@@ -3903,6 +4047,7 @@ fn carried_names(
     file: (u64, u64),
     found: &[Found<'_>],
     carried: &Carried,
+    files: Option<&ScanFiles>,
 ) -> Result<Option<usize>> {
     // Where each name is, and the device and file number it was last seen as.
     type Seen = (Vec<u8>, Vec<u8>, Option<i64>, Option<i64>);
@@ -3921,11 +4066,15 @@ fn carried_names(
     let mut count = 0;
     for (parent, name, dev, ino) in names {
         // The names of `set` were read as well.
-        if saw_file(found, &parent, &name) {
+        let seen = match files {
+            Some(files) => files.has_name(&parent, &name)?,
+            None => saw_file(found, &parent, &name),
+        };
+        if seen {
             continue;
         }
         let path = Path::new(OsStr::from_bytes(&parent)).join(OsStr::from_bytes(&name));
-        if !carried.carries(&path) {
+        if !carried.carries_after_scan(&path, files)? {
             continue;
         }
         match (dev, ino) {
@@ -3971,6 +4120,7 @@ fn record_mounts(
     mounts: &[MountPoint],
     let_go: &[PathBuf],
     carried: &Carried,
+    files: Option<&ScanFiles>,
 ) -> Result<()> {
     let before: HashMap<PathBuf, MountPoint> = conn
         .prepare_cached(
@@ -3995,13 +4145,17 @@ fn record_mounts(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let found: HashSet<&Path> = mounts.iter().map(|mount| mount.path.as_path()).collect();
-    let kept = before.values().filter(|mount| {
+    let mut kept = Vec::new();
+    for mount in before.values() {
         let path = &mount.path;
         // Carried, or above what was not read: what may be on it is not
         // told by this run (a volume that went away as it was looked at).
-        let kept = carried.carries(path) || carried.unread_at_or_below(path);
-        !found.contains(path.as_path()) && !let_go.contains(path) && kept
-    });
+        let kept_here =
+            carried.carries_after_scan(path, files)? || carried.unread_at_or_below(path);
+        if !found.contains(path.as_path()) && !let_go.contains(path) && kept_here {
+            kept.push(mount);
+        }
+    }
     for mount in mounts.iter().chain(kept) {
         conn.prepare_cached(
             "INSERT OR REPLACE INTO MountPoints (version_id, path, dev, ino, volume_id)

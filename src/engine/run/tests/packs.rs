@@ -2274,15 +2274,12 @@ async fn run_keeps_its_lazy_pack_plan_in_the_selected_temporary_directory() -> R
         let seen = Arc::new(AtomicBool::new(false));
         let hook = Hooks {
             before_write: Some(Arc::new({
-                let (temp, stale, seen) = (temp.clone(), stale.clone(), seen.clone());
+                let (temp, seen) = (temp.clone(), seen.clone());
                 move |_, _| {
                     let live = existing_scratch(&temp, |_| {})
                         .into_iter()
-                        .find(|path| *path != stale);
+                        .find(|path| path.join("packs.sqlite").is_file());
                     assert_eq!(live.is_some(), backfill);
-                    if let Some(live) = live {
-                        assert!(live.join("packs.sqlite").is_file());
-                    }
                     seen.store(true, Ordering::Relaxed);
                     Ok(())
                 }
@@ -2616,3 +2613,54 @@ async fn eight_partial_packs_share_a_batch_under_budget_pressure() -> Result<()>
 }
 
 mod merge;
+
+#[tokio::test]
+async fn scan_records_multiple_batches_and_restores_each_version() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    for index in 0..=(2 * SCAN_BATCH) {
+        fs::write(source.join(format!("file-{index:04}")), b"original")?;
+    }
+    let changed = source.join("file-0000");
+    let deleted = source.join("file-0001");
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+
+    let first = backup.run().await?;
+    let unchanged = backup.run().await?;
+    assert_eq!(
+        (first.version, unchanged.version, unchanged.read_files),
+        (1, 2, 0)
+    );
+    assert_eq!(unchanged.scanned_files, 2 * SCAN_BATCH + 1);
+    fs::write(&changed, b"replacement")?;
+    fs::remove_file(&deleted)?;
+    let edited = backup.run().await?;
+    assert_eq!(
+        (edited.version, edited.read_files, edited.scanned_files),
+        (3, 1, 2 * SCAN_BATCH)
+    );
+    assert!(
+        edited
+            .destinations
+            .iter()
+            .all(|dest| dest.held && dest.sealed)
+    );
+
+    for (version, expected) in [
+        (1, b"original".as_slice()),
+        (2, b"original"),
+        (3, b"replacement"),
+    ] {
+        let output = TempRoot::new()?;
+        backup.restore_into(version, output.path()).await?;
+        assert_eq!(
+            fs::read(output.path().join(changed.strip_prefix("/")?))?,
+            expected
+        );
+        assert_eq!(
+            output.path().join(deleted.strip_prefix("/")?).exists(),
+            version < 3
+        );
+    }
+    Ok(())
+}
