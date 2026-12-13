@@ -581,12 +581,14 @@ pub(crate) fn volume_of(path: &Path, mounts: &Mounts) -> Option<(PathBuf, u64, u
 /// with `rules` (and those of the directories above it). Every entry comes
 /// after the directory it is in, the directory walked first. A mount point
 /// of the version before that nothing is mounted on now is not gone into,
-/// unless it is `accepted`: what was below it is carried.
+/// unless it is `accepted`: what was below it is carried. The live scan
+/// scratch directory is left out silently wherever it is reached.
 pub(crate) fn walk<'a>(
     root: &Path,
     rules: IgnoreRules,
     mounts: Mounts,
     skip: &'a (dyn Fn(&Path) -> Option<&'static str> + Sync),
+    live_scratch: Option<(u64, u64)>,
 ) -> Walk<'a> {
     // The way to each mount point held below the root: the names on it
     // under each directory, and every path on it, the mount point included.
@@ -610,6 +612,7 @@ pub(crate) fn walk<'a>(
         rules,
         mounts,
         skip,
+        live_scratch,
         on_the_way,
         guarded,
         stack: Vec::new(),
@@ -622,6 +625,7 @@ pub(crate) fn walk<'a>(
 /// A walk in progress (see [`walk`]).
 pub(crate) struct Walk<'a> {
     skip: &'a (dyn Fn(&Path) -> Option<&'static str> + Sync),
+    live_scratch: Option<(u64, u64)>,
     rules: IgnoreRules,
     mounts: Mounts,
     /// Below each directory, the names on the way to a mount point held.
@@ -787,7 +791,10 @@ impl Walk<'_> {
             Ok(opened) => opened,
             Err(reason) => return self.unread(path, true, reason),
         };
-        let (dev, ino) = (device_of(&stat), file_number_of(&stat));
+        let (dev, ino) = directory_identity(&stat);
+        if self.live_scratch == Some((dev, ino)) {
+            return;
+        }
         let mounted = is_mount_root(&fd, path).unwrap_or(parent != Some(dev));
         if !mounted && self.mounts.held(path) && self.mounts.before.get(path) != Some(&(dev, ino)) {
             // What is there is the directory it was mounted on (not the
@@ -855,6 +862,17 @@ impl Walk<'_> {
         };
         let path = frame.path.join(name);
         if let Some(reason) = (self.skip)(&path) {
+            // A reserved name is usually reported without looking at what it
+            // names. With live scratch, check directories before reporting them.
+            if let Some(identity) = self.live_scratch
+                && matches!(listed, FileType::Directory | FileType::Unknown)
+                && statat(frame.fd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                        && directory_identity(&stat) == identity
+                })
+            {
+                return;
+            }
             self.out.push_back(Walked::Skipped { path, reason });
             return;
         }
@@ -941,6 +959,10 @@ impl Walk<'_> {
             git,
         }))
     }
+}
+
+pub(super) fn directory_identity(stat: &Stat) -> (u64, u64) {
+    (device_of(stat), file_number_of(stat))
 }
 
 /// The device of what `stat` tells of, as the standard library gives it.
@@ -1181,11 +1203,51 @@ mod tests {
     use std::fs;
 
     fn found(root: &Path, rules: IgnoreRules) -> Vec<Walked> {
-        let mut found: Vec<Walked> = walk(root, rules, Mounts::default(), &|_| None)
+        let mut found: Vec<Walked> = walk(root, rules, Mounts::default(), &|_| None, None)
             .filter(|walked| !matches!(walked, Walked::Mount { .. }))
             .collect();
         found.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         found
+    }
+
+    #[test]
+    fn the_walk_skips_live_scratch_even_under_another_name() -> Result<()> {
+        let root = crate::engine::testing::TempRoot::new()?;
+        let scratch = root.path().join(".backup-scratch-live");
+        fs::create_dir(&scratch)?;
+        fs::write(scratch.join(".nfs000000000001"), b"hidden")?;
+        let fd = open_plainly(&scratch, true)?;
+        let identity = directory_identity(&fstat(&fd)?);
+        let renamed = root.path().join("renamed");
+        fs::rename(&scratch, &renamed)?;
+        fs::create_dir(&scratch)?;
+        fs::write(scratch.join("ordinary"), b"ordinary")?;
+
+        let files: Vec<_> = walk(
+            root.path(),
+            IgnoreRules::none(),
+            Mounts::default(),
+            &|_| None,
+            Some(identity),
+        )
+        .filter_map(|entry| match entry {
+            Walked::File(file) => Some(file.path),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(files, [scratch.join("ordinary")]);
+        assert!(
+            walk(
+                &renamed,
+                IgnoreRules::none(),
+                Mounts::default(),
+                &|_| None,
+                Some(identity),
+            )
+            .next()
+            .is_none()
+        );
+        Ok(())
     }
 
     /// The nearest rule wins, `.backupignore` over `.gitignore`, and rules
@@ -1328,13 +1390,18 @@ mod tests {
         fs::write(root.join("d/f"), b"listed")?;
         fs::write(root.join("d/g"), b"listed too")?;
         fs::write(elsewhere.join("f"), b"elsewhere")?;
-        let mut listed: Vec<Listed> =
-            walk(&root, IgnoreRules::none(), Mounts::default(), &|_| None)
-                .filter_map(|walked| match walked {
-                    Walked::File(file) => Some(file),
-                    _ => None,
-                })
-                .collect();
+        let mut listed: Vec<Listed> = walk(
+            &root,
+            IgnoreRules::none(),
+            Mounts::default(),
+            &|_| None,
+            None,
+        )
+        .filter_map(|walked| match walked {
+            Walked::File(file) => Some(file),
+            _ => None,
+        })
+        .collect();
         listed.sort_by(|a, b| a.path.cmp(&b.path));
         let [f, g] = listed.as_slice() else {
             return Err(anyhow::anyhow!("two files listed: {listed:?}"));
@@ -1380,6 +1447,7 @@ mod tests {
             IgnoreRules::none(),
             Mounts::default(),
             &|_| None,
+            None,
         )
         .collect();
         assert!(
@@ -1409,8 +1477,14 @@ mod tests {
             }),
             ..Mounts::default()
         };
-        let found: Vec<Walked> =
-            walk(&top.join("a"), IgnoreRules::none(), elsewhere, &|_| None).collect();
+        let found: Vec<Walked> = walk(
+            &top.join("a"),
+            IgnoreRules::none(),
+            elsewhere,
+            &|_| None,
+            None,
+        )
+        .collect();
         assert!(
             matches!(found.as_slice(), [Walked::Unread { subtree: true, .. }]),
             "{found:?}"

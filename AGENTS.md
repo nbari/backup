@@ -284,7 +284,9 @@ with a nonempty suffix in its temporary base and leaves them in place. A run
 skips those entries directly inside the configuration directory or its
 selected temporary base. A run records its scan through one connection to a
 private scan database in scratch. It unlinks the database once opened and
-removes the directory before walking the sources.
+tries to remove the directory before walking the sources. If the filesystem
+keeps a name until SQLite closes, the walk silently skips the live directory
+by device and file number, and cleanup removes it once it is empty.
 Scratch cleanup checks the files through the held
 directory descriptor and removes only the database it created, but SQLite
 opens the plan by path, as the catalog and the key cache are opened by path

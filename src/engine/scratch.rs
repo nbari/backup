@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use rustix::{
     fd::OwnedFd,
     fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat, unlinkat},
+    io::Errno,
 };
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -86,12 +87,34 @@ impl ScratchDirectory {
         Ok(())
     }
 
-    pub(super) fn unlink_database_file(&mut self, name: &str) -> Result<()> {
+    pub(super) fn identity(&self) -> Result<(u64, u64)> {
+        Ok(crate::engine::walk::directory_identity(&fstat(
+            &self.directory,
+        )?))
+    }
+
+    /// Unlink the database and tell whether its last name is gone.
+    pub(super) fn unlink_database_file(&mut self, name: &str) -> Result<bool> {
         self.check_name()?;
+        self.check_entries(&mut Dir::read_from(&self.directory)?)?;
         self.check_file(CString::new(name)?.as_c_str())?;
         unlinkat(&self.directory, name, AtFlags::empty())?;
-        self.database = None;
-        Ok(())
+        let (_, file) = self
+            .database
+            .take()
+            .context("scratch database is missing")?;
+        Ok(fstat(&file)?.st_nlink == 0)
+    }
+
+    /// An open database can keep a hidden name until its last descriptor closes.
+    pub(super) fn try_remove_unlinked(&self, last_name_gone: bool) -> Result<bool> {
+        let name = self.check_name()?;
+        match unlinkat(&self.base, name, AtFlags::REMOVEDIR) {
+            Ok(()) => Ok(true),
+            Err(Errno::NOTEMPTY | Errno::EXIST) => Ok(false),
+            Err(Errno::BUSY) if !last_name_gone => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn check_name(&self) -> Result<&OsStr> {
@@ -133,14 +156,7 @@ impl ScratchDirectory {
         self.check_name()?;
         let mut entries = Dir::read_from(&self.directory)?;
         // Check every entry before removing any, so unexpected files are left in place.
-        for entry in &mut entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            self.check_file(name)?;
-        }
+        self.check_entries(&mut entries)?;
         entries.rewind();
         for entry in entries {
             let entry = entry?;
@@ -155,6 +171,17 @@ impl ScratchDirectory {
         // this name between the final check and the removal.
         let name = self.check_name()?;
         unlinkat(&self.base, name, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    fn check_entries(&self, entries: &mut Dir) -> Result<()> {
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                self.check_file(name)?;
+            }
+        }
         Ok(())
     }
 
@@ -392,6 +419,25 @@ mod tests {
         assert_eq!(fs::read_link(link)?, target);
         assert_eq!(fs::read(target)?, b"other data");
         assert_eq!(fs::read(plan)?, b"plan");
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreign_entry_before_the_database_unlink_is_refused() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let (mut directory, _) = scratch(base.path())?;
+        directory.create_database_file(PLAN_FILE)?;
+        let hidden = directory.path().join(".nfs000000000001");
+        fs::write(&hidden, b"foreign")?;
+        let err = directory
+            .unlink_database_file(PLAN_FILE)
+            .err()
+            .context("unlinked the database")?;
+        assert!(err.to_string().contains("unexpected entry in scratch"));
+        assert_eq!(fs::read(&hidden)?, b"foreign");
+        assert!(directory.path().join(PLAN_FILE).is_file());
+        fs::remove_file(hidden)?;
+        directory.close()?;
         Ok(())
     }
 

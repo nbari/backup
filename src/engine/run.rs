@@ -380,6 +380,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         progress: request.progress.as_ref(),
         skipped_files_log: &skipped_files_log,
         key_caches: &key_caches,
+        live_scratch: None,
         naming_key: &request.naming_key,
         packing: None,
         stop: &stop,
@@ -442,6 +443,7 @@ async fn scan_and_store(
         ..
     } = ctx;
     let files = ScanWork::open(temp, lock.clone())?;
+    ctx.live_scratch = files.directory_identity;
     let ready = ready_targets(catalog, lock, publisher).await?;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
     let writers = packs.start_scan(stop)?;
@@ -552,6 +554,7 @@ struct ScanCtx<'a> {
     skipped_files_log: &'a Path,
     /// The key caches, which are never scanned.
     key_caches: &'a KeyCaches,
+    live_scratch: Option<(u64, u64)>,
     naming_key: &'a NamingKey,
     packing: Option<Arc<packs::ScanPacking>>,
     stop: &'a Stop,
@@ -657,8 +660,58 @@ impl ScanQueue<'_> {
 }
 
 struct ScanWork {
+    // Close SQLite before removing the directory, and keep the lock through both.
     files: ScanFiles,
+    directory: ScanDirectory,
+    directory_identity: Option<(u64, u64)>,
     _lock: LockShare,
+}
+
+struct ScanDirectory {
+    held: Option<work_scratch::ScratchDirectory>,
+    #[cfg(test)]
+    remove_on_close: Option<PathBuf>,
+}
+
+impl ScanDirectory {
+    fn finish(&mut self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(path) = self.remove_on_close.take()
+            && let Err(err) = std::fs::remove_file(&path)
+        {
+            warn!(
+                "Cannot remove simulated hidden entry {}: {err}",
+                escaped_path(&path)
+            );
+        }
+        let directory = self.held.take()?;
+        directory.close().err().map(|err| {
+            format!(
+                "Cannot remove scan scratch at {}: {err:#}",
+                escaped_path(directory.path())
+            )
+        })
+    }
+}
+
+impl Drop for ScanDirectory {
+    fn drop(&mut self) {
+        if let Some(warning) = self.finish() {
+            warn!("{warning}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum HiddenScanEntry {
+    UntilClose,
+    Persistent,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static HIDDEN_SCAN_ENTRY: HiddenScanEntry;
 }
 
 impl ScanWork {
@@ -670,23 +723,60 @@ impl ScanWork {
                 escaped_path(base)
             )
         };
-        let (mut directory, _) = work_scratch::scratch(base).with_context(shorter)?;
+        let (directory, _) = work_scratch::scratch(base).with_context(shorter)?;
         let path = directory.path().join(NAME);
-        let opened = (|| {
-            directory.create_database_file(NAME)?;
-            ScanFiles::open(&path, || directory.unlink_database_file(NAME))
-        })();
-        // Once unlinked, the database needs neither a name nor a directory.
-        // Remove the directory before walking a source that may contain it.
-        let cleanup = directory.close();
-        let files = opened.with_context(shorter)?;
-        cleanup.with_context(|| {
-            format!(
-                "Cannot remove scan scratch at {}",
-                escaped_path(directory.path())
-            )
-        })?;
-        Ok(Arc::new(Self { files, _lock: lock }))
+        let mut work = ScanDirectory {
+            held: Some(directory),
+            #[cfg(test)]
+            remove_on_close: None,
+        };
+        let directory = work.held.as_mut().context("scan scratch is missing")?;
+        directory.create_database_file(NAME).with_context(shorter)?;
+        let mut last_name_gone = false;
+        let files = ScanFiles::open(&path, || {
+            last_name_gone = directory.unlink_database_file(NAME)?;
+            #[cfg(test)]
+            if let Ok(entry) = HIDDEN_SCAN_ENTRY.try_with(|entry| *entry) {
+                let path = directory.path().join(".nfs000000000001");
+                std::fs::File::create_new(&path)?;
+                if matches!(entry, HiddenScanEntry::UntilClose) {
+                    work.remove_on_close = Some(path);
+                }
+            }
+            Ok(())
+        })
+        .with_context(shorter)?;
+        let removed = directory
+            .try_remove_unlinked(last_name_gone)
+            .with_context(|| {
+                format!(
+                    "Cannot remove scan scratch at {}",
+                    escaped_path(directory.path())
+                )
+            })?;
+        let directory_identity = if removed {
+            work.held.take();
+            None
+        } else {
+            Some(directory.identity()?)
+        };
+        Ok(Arc::new(Self {
+            files,
+            directory: work,
+            directory_identity,
+            _lock: lock,
+        }))
+    }
+
+    fn finish(self) -> Option<String> {
+        let Self {
+            files,
+            mut directory,
+            _lock,
+            ..
+        } = self;
+        drop(files);
+        directory.finish()
     }
 }
 
@@ -755,7 +845,7 @@ async fn store_and_record(
     }
 
     let copies = upload.copies;
-    let version = record_version(
+    let (version, scratch_warning) = record_version(
         catalog,
         lock,
         progress,
@@ -795,13 +885,15 @@ async fn store_and_record(
         &catalog.version_seals(version)?,
     );
 
+    let mut warnings = upload.warnings;
+    warnings.extend(scratch_warning);
     Ok(Recorded {
         version,
         stored_packs,
         destination_count: holding.len(),
         upload_skipped,
         destinations: reports,
-        warnings: upload.warnings,
+        warnings,
     })
 }
 
@@ -900,7 +992,7 @@ async fn record_version(
     lock: &LockShare,
     progress: Option<ProgressCallback>,
     record: ScanRecordOwned,
-) -> Result<i64> {
+) -> Result<(i64, Option<String>)> {
     let catalog = catalog.clone();
     let lock = lock.clone();
     tokio::task::spawn_blocking(move || {
@@ -934,7 +1026,8 @@ async fn record_version(
             started.elapsed()
         );
         recorded?;
-        Ok(version)
+        let scratch_warning = Arc::into_inner(record.files).and_then(ScanWork::finish);
+        Ok((version, scratch_warning))
     })
     .await?
 }
@@ -1370,7 +1463,7 @@ async fn walk_source(
         ..mounts.clone()
     };
     let skip = |path: &Path| key_caches.reserved(path);
-    for walked in walk(directory, ignore_rules, mounts, &skip) {
+    for walked in walk(directory, ignore_rules, mounts, &skip, ctx.live_scratch) {
         match walked {
             // Told before anything on it is: its files are compared with
             // the cache as it asks.
@@ -2472,6 +2565,7 @@ mod tests {
             progress: None,
             skipped_files_log: log,
             key_caches: &KeyCaches::none(),
+            live_scratch: None,
             naming_key,
             packing: None,
             stop: &Stop::default(),
@@ -3235,7 +3329,7 @@ mod tests {
     }
 
     fn relative_walked_files(root: &Path, ignore_rules: IgnoreRules) -> Result<Vec<PathBuf>> {
-        let mut files = walk(root, ignore_rules, Mounts::default(), &|_| None)
+        let mut files = walk(root, ignore_rules, Mounts::default(), &|_| None, None)
             .filter_map(|walked| match walked {
                 Walked::File(file) => Some(file.path),
                 _ => None,
@@ -4381,6 +4475,111 @@ mod tests {
             )]
         );
         assert!(old.is_dir());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_scratch_is_removed_when_the_hidden_entry_goes_at_close() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let temp = backup.src.join("work");
+        fs::create_dir(&temp)?;
+        let source = backup.src.join("a.txt");
+        let mut versions = Vec::new();
+        for contents in [
+            b"in the directory".as_slice(),
+            b"in the directory",
+            b"changed",
+        ] {
+            if contents == b"changed" {
+                fs::write(&source, contents)?;
+            }
+            let mut request = backup.request(None)?;
+            request.temp_dir = Some(temp.clone());
+            let result = HIDDEN_SCAN_ENTRY
+                .scope(HiddenScanEntry::UntilClose, run(request))
+                .await?;
+            assert_eq!(result.skipped_entries, 0);
+            assert_eq!(result.scratch_warnings, Vec::<String>::new());
+            assert_eq!(result.warnings.iter().count(), 0);
+            assert_eq!(fs::read_dir(&temp)?.count(), 0);
+            let read = if versions.is_empty() {
+                2
+            } else {
+                usize::from(contents == b"changed")
+            };
+            assert_eq!(result.read_files, read);
+            assert_eq!(backup.catalog()?.latest_version()?, Some(result.version));
+            assert_eq!(
+                backup.restored_paths(result.version)?,
+                [backup.configured_file.clone(), source.clone()]
+            );
+            versions.push(ExpectedVersion {
+                version: result.version,
+                label: "deferred scan scratch cleanup",
+                entries: vec![
+                    (
+                        source.clone(),
+                        blake3_keyed_bytes(contents, &backup.naming_key),
+                    ),
+                    (
+                        backup.configured_file.clone(),
+                        blake3_keyed_bytes(b"only by file", &backup.naming_key),
+                    ),
+                ],
+            });
+        }
+        for expected in &versions {
+            let into = backup
+                .tmp
+                .path()
+                .join(format!("restore-{}", expected.version));
+            assert_restored_snapshot(
+                &backup.cfg,
+                "t",
+                &backup.mnemonic,
+                &backup.naming_key,
+                expected,
+                into,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_scratch_with_a_persistent_hidden_entry_is_left_and_reported() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let temp = backup.src.join("work");
+        fs::create_dir(&temp)?;
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(temp.clone());
+        let result = HIDDEN_SCAN_ENTRY
+            .scope(HiddenScanEntry::Persistent, run(request))
+            .await?;
+        assert_eq!(backup.catalog()?.latest_version()?, Some(result.version));
+        assert_eq!(result.skipped_entries, 0);
+        let paths = work_scratch::existing_scratch(&temp, |_| {});
+        let [remaining] = paths.as_slice() else {
+            anyhow::bail!("expected one directory left in scratch");
+        };
+        assert!(remaining.join(".nfs000000000001").is_file());
+        assert!(result.warnings.iter().any(|warning| {
+            warning.contains(&escaped_path(remaining))
+                && warning.contains("unexpected entry in scratch: .nfs000000000001")
+        }));
+
+        let mut request = backup.request(None)?;
+        request.temp_dir = Some(temp);
+        let next = run(request).await?;
+        assert_eq!(next.skipped_entries, 1);
+        assert_eq!(
+            next.scratch_warnings,
+            [format!(
+                "Existing scratch left in place: {}",
+                escaped_path(remaining)
+            )]
+        );
+        assert!(remaining.join(".nfs000000000001").is_file());
         Ok(())
     }
 
@@ -6159,6 +6358,7 @@ mod tests {
             IgnoreRules::backupignore_only(),
             Mounts::default(),
             &|_| None,
+            None,
         ) {
             match walked {
                 Walked::File(file) => files.push(file.path),
