@@ -19,9 +19,15 @@ use std::{
     },
 };
 
+mod dependencies;
+
 fn pad(fx: &Fixture) -> Result<()> {
-    let _lock = fx.lock()?;
-    let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+    pad_catalog(&fx.cfg)
+}
+
+fn pad_catalog(cfg: &Path) -> Result<()> {
+    let _lock = CatalogLock::try_acquire(cfg, "t")?;
+    let db = rusqlite::Connection::open(cfg.join("t.db"))?;
     db.execute_batch(
         "CREATE TABLE Padding (bytes BLOB); INSERT INTO Padding VALUES (zeroblob(5242880));",
     )?;

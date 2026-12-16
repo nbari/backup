@@ -7,9 +7,16 @@ use super::{
     manifest::{Image, MapCheck, Run, check_sealed_len},
     reader,
 };
-use crate::{storage::spool::Spooled, utils::hash::BlobDigest};
+use crate::{
+    storage::spool::{Scratch, Spooled},
+    utils::hash::BlobDigest,
+};
 use anyhow::{Result, ensure};
-use std::io::{Read, Write};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    os::unix::fs::FileExt as _,
+};
 
 const MAGIC: [u8; 9] = *b"backupS\0\x01";
 pub(crate) const HEADER_LEN: usize = 9 + 4 + 32 + 8 + 4;
@@ -83,6 +90,163 @@ impl Page {
     }
 }
 
+fn read_piece(input: &mut impl Read) -> Result<Piece> {
+    Ok(Piece {
+        sealed: BlobDigest {
+            hash: array(input)?,
+            len: u64::from_be_bytes(array(input)?),
+        },
+        pages: u16::from_be_bytes(array(input)?),
+    })
+}
+
+/// An authenticated, checked state for verification, with the dictionary
+/// and map on disk.
+pub(crate) struct Closure {
+    bytes: Spooled,
+    count: u32,
+}
+
+impl Closure {
+    pub(crate) fn open(
+        bytes: Spooled,
+        anchor: [u8; 32],
+        manifest: BlobDigest,
+        scratch: &Scratch,
+    ) -> Result<Self> {
+        ensure!(
+            bytes.digest().hash == anchor,
+            "publication state digest differs"
+        );
+        let header = Header::read(&mut reader(&bytes, 0), manifest)?;
+        ensure!(
+            bytes.digest().len == header.len(),
+            "invalid publication state length"
+        );
+        let closure = Self {
+            bytes,
+            count: header.count,
+        };
+        closure.check_dictionary(header.image)?;
+        closure.check_map(&header, scratch)?;
+        Ok(closure)
+    }
+
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = Result<Piece>> + '_ {
+        let mut input = reader(&self.bytes, HEADER_LEN as u64);
+        (0..self.count).map(move |_| read_piece(&mut input))
+    }
+
+    /// Both streams are ordered by digest.
+    pub(crate) fn uses_lost_piece(&self, lost: &Spooled) -> Result<bool> {
+        let mut input = reader(lost, 0);
+        let mut lost = (0..lost.digest().len / 32).map(|_| array::<32>(&mut input));
+        let mut next = lost.next().transpose()?;
+        for piece in self.pieces() {
+            let hash = piece?.sealed.hash;
+            while next.is_some_and(|missing| missing < hash) {
+                next = lost.next().transpose()?;
+            }
+            match next {
+                None => return Ok(false),
+                Some(missing) if missing == hash => return Ok(true),
+                Some(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn check_dictionary(&self, image: Image) -> Result<()> {
+        let mut previous = None;
+        let mut total = 0;
+        for piece in self.pieces() {
+            let piece = piece?;
+            piece.check()?;
+            ensure!(
+                previous.is_none_or(|hash| hash < piece.sealed.hash),
+                "unordered or duplicate piece digest"
+            );
+            previous = Some(piece.sealed.hash);
+            total += u32::from(piece.pages);
+            ensure!(
+                total <= 2 * image.pages,
+                "pieces exceed the plaintext fetch bound"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_map(&self, header: &Header, scratch: &Scratch) -> Result<()> {
+        let seen = scratch.file()?;
+        seen.set_len(u64::from(self.count) * SLOT_BYTES as u64)?;
+        let mut slots = Slots::default();
+        let mut used = 0;
+        let mut input = reader(&self.bytes, header.page_offset());
+        for _ in 0..header.image.pages {
+            let page = Page::read(&mut input)?;
+            ensure!(page.piece < self.count, "unknown piece in page map");
+            if slots.piece != Some(page.piece) {
+                slots.load(page.piece, &seen, &self.bytes)?;
+            }
+            used += u32::from(slots.mark(page.slot)?);
+        }
+        ensure!(used == self.count, "unreferenced dictionary piece");
+        Ok(())
+    }
+}
+
+const SLOT_BYTES: usize = super::PIECE_PAGES as usize / 8;
+
+// Keep one piece's slot bits in memory. Consecutive pages from that piece
+// need no extra reads or writes of the bitmap.
+struct Slots {
+    piece: Option<u32>,
+    pages: u16,
+    bits: [u8; SLOT_BYTES],
+    used: bool,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self {
+            piece: None,
+            pages: 0,
+            bits: [0; SLOT_BYTES],
+            used: false,
+        }
+    }
+}
+
+impl Slots {
+    fn load(&mut self, piece: u32, seen: &File, state: &Spooled) -> Result<()> {
+        if let Some(previous) = self.piece {
+            seen.write_all_at(&self.bits, u64::from(previous) * SLOT_BYTES as u64)?;
+        }
+        seen.read_exact_at(&mut self.bits, u64::from(piece) * SLOT_BYTES as u64)?;
+        let offset = HEADER_LEN as u64 + u64::from(piece) * PIECE_LEN as u64;
+        self.pages = read_piece(&mut super::Reader {
+            blob: state,
+            offset,
+        })?
+        .pages;
+        self.piece = Some(piece);
+        self.used = self.bits.iter().any(|&byte| byte != 0);
+        Ok(())
+    }
+
+    fn mark(&mut self, slot: u16) -> Result<bool> {
+        ensure!(slot < self.pages, "page slot outside its piece");
+        let byte = self
+            .bits
+            .get_mut(usize::from(slot / 8))
+            .ok_or_else(|| anyhow::anyhow!("missing piece slot bit"))?;
+        let bit = 1 << (slot % 8);
+        ensure!(*byte & bit == 0, "page slots overlap in a piece");
+        *byte |= bit;
+        Ok(!std::mem::replace(&mut self.used, true))
+    }
+}
+
 pub(crate) struct State {
     bytes: Spooled,
     pieces: Vec<Piece>,
@@ -118,14 +282,7 @@ impl State {
         for _ in 0..count {
             let record = array::<PIECE_LEN>(&mut input)?;
             digest.update(&record);
-            let mut record = record.as_slice();
-            pieces.push(Piece {
-                sealed: BlobDigest {
-                    hash: array(&mut record)?,
-                    len: u64::from_be_bytes(array(&mut record)?),
-                },
-                pages: u16::from_be_bytes(array(&mut record)?),
-            });
+            pieces.push(read_piece(&mut record.as_slice())?);
         }
         let mut map = MapCheck::new(image, &pieces)?;
         for _ in 0..page_count {

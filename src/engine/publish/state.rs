@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, SqliteCatalog},
-    engine::catalog_pages::state::{HEADER_LEN, State, checked_len},
+    engine::catalog_pages::state::{Closure, HEADER_LEN, State, checked_len},
     storage::{
         Generation,
         spool::{Scratch, Spooled},
@@ -21,22 +21,33 @@ use std::{
     path::Path,
 };
 
-pub(in crate::engine) enum Evidence {
-    Valid,
+pub(in crate::engine) enum Evidence<T = ()> {
+    Valid(T),
     Lost,
     Unread(anyhow::Error),
 }
 
-pub(in crate::engine) async fn credited_evidence(
-    (config, name): (&Path, &str),
+pub(super) async fn credited_evidence(
+    at: (&Path, &str),
     scratch: &Scratch,
     credit: CreditedPublication,
 ) -> Evidence {
     let Some(digest) = credit.state_digest else {
-        return Evidence::Valid;
+        return Evidence::Valid(());
     };
+    credited_closure(at, scratch, credit, digest)
+        .await
+        .without_closure()
+}
+
+pub(in crate::engine) async fn credited_closure(
+    at: (&Path, &str),
+    scratch: &Scratch,
+    credit: CreditedPublication,
+    digest: [u8; 32],
+) -> Evidence<Closure> {
     read_evidence(
-        (config, name),
+        at,
         scratch,
         (credit.dest_id, credit.generation),
         digest,
@@ -45,13 +56,23 @@ pub(in crate::engine) async fn credited_evidence(
     .await
 }
 
+impl Evidence<Closure> {
+    fn without_closure(self) -> Evidence {
+        match self {
+            Self::Valid(_) => Evidence::Valid(()),
+            Self::Lost => Evidence::Lost,
+            Self::Unread(err) => Evidence::Unread(err),
+        }
+    }
+}
+
 async fn read_evidence(
     (config, name): (&Path, &str),
     scratch: &Scratch,
     (dest, generation): (i64, u64),
     digest: [u8; 32],
     manifest: BlobDigest,
-) -> Evidence {
+) -> Evidence<Closure> {
     let scratch = scratch.clone();
     let config = config.to_path_buf();
     let name = name.to_owned();
@@ -62,8 +83,13 @@ async fn read_evidence(
             Err(err) => return Evidence::Unread(err),
         };
         let path = state_path(&directory, dest, generation);
-        match load_state(&path, &scratch, digest, manifest) {
-            Ok(Some(_)) => Evidence::Valid,
+        let closure = read_state(&path, &scratch, manifest).and_then(|bytes| {
+            checked_state(bytes, |bytes| {
+                Closure::open(bytes, digest, manifest, &scratch)
+            })
+        });
+        match closure {
+            Ok(Some(closure)) => Evidence::Valid(closure),
             Ok(None) => Evidence::Lost,
             Err(err) => {
                 Evidence::Unread(err.context(format!("cannot read {}", escaped_path(&path))))
@@ -81,6 +107,12 @@ pub(super) fn load_state(
     digest: [u8; 32],
     manifest: BlobDigest,
 ) -> Result<Option<State>> {
+    checked_state(read_state(path, scratch, manifest)?, |bytes| {
+        State::open(bytes, digest, manifest)
+    })
+}
+
+fn read_state(path: &Path, scratch: &Scratch, manifest: BlobDigest) -> Result<Option<Spooled>> {
     let Some((mut file, file_len)) = open_kept_file(path)? else {
         return Ok(None);
     };
@@ -103,7 +135,15 @@ pub(super) fn load_state(
     if io::copy(&mut file.take(remaining + 1), &mut spool)? != remaining {
         return Err(anyhow!("publication state length changed during the read"));
     }
-    match State::open(spool.finish(), digest, manifest) {
+    Ok(Some(spool.finish()))
+}
+
+fn checked_state<T>(
+    bytes: Option<Spooled>,
+    open: impl FnOnce(Spooled) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some(bytes) = bytes else { return Ok(None) };
+    match open(bytes) {
         Ok(state) => Ok(Some(state)),
         Err(err) if err.is::<io::Error>() || err.is::<TryReserveError>() => Err(err),
         Err(_) => Ok(None),
@@ -124,14 +164,17 @@ pub(in crate::engine) async fn pending_state_evidence(
         publication.manifest,
     )
     .await
+    .without_closure()
 }
 
-/// Take off credit, preserving pending attempts whose checked state was
-/// built from fresh pieces. The ledger cancels the rest with the withdrawal.
+/// Take off credit, preserving pending attempts whose checked state uses
+/// fresh pieces and names none of the confirmed losses. The ledger cancels
+/// the rest with the withdrawal.
 pub(in crate::engine) async fn withdraw_publication_credit(
     ((config, name), scratch): ((&Path, &str), &Scratch),
     recorder: &super::Recorder,
     credit: CreditedPublication,
+    lost_pieces: Option<&Spooled>,
 ) -> Result<()> {
     let pending = recorder
         .call(SqliteCatalog::pending_paged_publications)
@@ -141,8 +184,9 @@ pub(in crate::engine) async fn withdraw_publication_credit(
         at.generation > credit.generation
             && at.publication.dest_id == credit.dest_id
             && at.publication.base.is_none()
+            && lost_pieces.is_some()
     }) {
-        if let Evidence::Valid = read_evidence(
+        if let Evidence::Valid(closure) = read_evidence(
             (config, name),
             scratch,
             (credit.dest_id, at.generation),
@@ -150,6 +194,7 @@ pub(in crate::engine) async fn withdraw_publication_credit(
             at.publication.manifest,
         )
         .await
+            && lost_pieces.is_some_and(|lost| matches!(closure.uses_lost_piece(lost), Ok(false)))
         {
             independent.push(at.generation);
         }
@@ -183,7 +228,7 @@ pub(super) async fn check_baselines(
         };
         let at = (publisher.config_dir, publisher.name);
         match credited_evidence(at, publisher.scratch, credit).await {
-            Evidence::Valid => {}
+            Evidence::Valid(()) => {}
             Evidence::Lost => {
                 publisher
                     .recorder

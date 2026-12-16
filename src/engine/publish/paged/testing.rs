@@ -15,6 +15,8 @@ pub(in crate::engine) enum Event {
     Head(i64),
     Acknowledged(i64),
     Cleaned,
+    CheckedCredit(i64, u64),
+    WithdrewCredit(i64),
 }
 
 pub(super) type Hook = Arc<dyn Fn(Event) -> Result<()> + Send + Sync>;
@@ -44,6 +46,6 @@ pub(super) fn hook() -> Hook {
         .unwrap_or_else(|_| Arc::new(|_| Ok(())))
 }
 
-pub(super) fn hit(event: Event) -> Result<()> {
+pub(in crate::engine) fn hit(event: Event) -> Result<()> {
     PAGED.try_with(|hook| hook(event)).unwrap_or(Ok(()))
 }

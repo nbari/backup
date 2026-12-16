@@ -51,7 +51,7 @@ pub(in crate::engine) mod tests;
 pub(in crate::engine) use paged::testing as paged_testing;
 
 pub(super) use state::{
-    Evidence, credited_evidence, pending_state_evidence, withdraw_publication_credit,
+    Evidence, credited_closure, pending_state_evidence, withdraw_publication_credit,
 };
 
 /// A destination that a publication can go to: admitted for the command,

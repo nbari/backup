@@ -3,8 +3,9 @@
 //! before calling it damaged. A check reads catalog pages without the backup
 //! lock.
 //!
-//! With `--deep`, read and hash every recorded pack copy in full, including
-//! copies that no version uses.
+//! Check the head and each object of every credited catalog publication.
+//! With `--deep`, read and hash these objects and every recorded pack copy
+//! in full, including pack copies that no version uses.
 //!
 //! With `--repair`, hold the backup lock, reconcile pending writes, record
 //! confirmed losses, and supply missing chunks for current and older versions.
@@ -19,7 +20,7 @@ use crate::{
         destination,
         lock::CatalogLock,
         publish::{
-            Evidence, Outlet, Publisher, Troubles, credited_evidence, pending_state_evidence,
+            Evidence, Outlet, Publisher, Troubles, credited_closure, pending_state_evidence,
             publish, resume, withdraw_publication_credit,
         },
         run::{NamingKey, scan_worker_count},
@@ -28,12 +29,13 @@ use crate::{
         write::{Place, Recorder, reconcile_writes},
     },
     storage::{
-        BlobCopy, BlobStore, Generation, Namespace, ObjectKey, Store, check_object, spool::Scratch,
+        BlobCopy, BlobStore, Generation, Namespace, ObjectKey, Store, check_object,
+        spool::{Scratch, Spool},
     },
     utils::{hash::BlobDigest, tag::CatalogKey},
 };
 use anyhow::{Result, anyhow};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, io::Write as _, path::Path, sync::Arc};
 use x25519_dalek::PublicKey;
 
 mod packs;
@@ -298,11 +300,9 @@ pub async fn verify_to(
             scratch: &scratch,
         });
     let mut report = VerifyReport::of(stores.len() + refused.len());
-    if repair {
-        report.scratch_warnings = work_scratch::existing_warnings(scratch.directory());
-    }
+    let outlets = outlets(&stores, &publications.blocked);
     let (reconciled, resumed) = match &publisher {
-        Some(publisher) => ready_stores(publisher, &stores, &mut report.troubles).await?,
+        Some(publisher) => ready_stores(publisher, &stores, &outlets, &mut report).await?,
         None => (Vec::new(), Vec::new()),
     };
 
@@ -312,7 +312,7 @@ pub async fn verify_to(
         report.troubles.push(trouble);
         unresolved.insert(dest_id);
     }
-    report.troubles.extend(publications.troubles);
+    report.troubles.merge(publications.troubles);
     report.republish_requested = publications.republish_requested;
     let repairing = keys
         .as_ref()
@@ -362,7 +362,7 @@ pub async fn verify_to(
         hold_checked(lock, catalog, &stores, &unresolved).await?;
     }
     if let Some(publisher) = &publisher {
-        publish_repair(publisher, &stores, resumed, publications.lost, &mut report).await?;
+        publish_repair(publisher, &outlets, resumed, publications.lost, &mut report).await?;
     }
 
     Ok(report)
@@ -486,16 +486,15 @@ struct Published {
     /// The destinations whose published catalog or head is gone or damaged.
     lost: Vec<Lost>,
     /// What could not be looked at.
-    troubles: Vec<String>,
+    troubles: Sample,
+    /// Paged credits that could not be checked far enough to publish again.
+    blocked: HashSet<i64>,
     /// Where local evidence is missing and repair requested a fresh publication.
     republish_requested: Vec<String>,
 }
 
-/// Check the credited catalog or manifest and head at each of `stores`
-/// as far as `depth` says. Check the local state of paged credits too.
-/// A repair withdraws credit and seals if a remote object is gone or
-/// damaged. An uncertain check preserves credit. The stores also include
-/// destinations refused for writing whose markers were confirmed.
+/// Check the head and closure of each credit, including at marker-identified
+/// destinations refused for writing.
 async fn check_published<'a>(
     credits: &[CreditedPublication],
     recorder: Option<&Recorder>,
@@ -505,66 +504,165 @@ async fn check_published<'a>(
 ) -> Result<Published> {
     let mut found = Published::default();
     for dest in stores {
-        let Some(credit) = credits.iter().find(|credit| credit.dest_id == dest.id) else {
-            continue;
-        };
-        let generation = Generation::new(credit.generation)?;
-        let (what, key, head_len) = if credit.state_digest.is_some() {
-            check_paged_evidence(local, recorder, dest, *credit, &mut found).await?;
-            (
-                "manifest",
-                ObjectKey::CatalogManifest(credit.catalog),
-                PAGED_HEAD_LEN,
-            )
-        } else {
-            (
-                "catalog",
-                ObjectKey::Catalog(generation),
-                crate::engine::published::HEAD_LEN,
-            )
-        };
-        let objects = [
-            (what, key, credit.catalog),
-            (
-                "head",
-                ObjectKey::Head(generation),
-                BlobDigest {
-                    len: u64::try_from(head_len)?,
-                    hash: credit.head,
-                },
-            ),
-        ];
-        let mut lost = None;
-        for (what, key, digest) in objects {
-            match look_at(&dest.store, &key, digest, depth).await? {
-                BlobCopy::Blob(()) => {}
-                BlobCopy::Gone => lost = lost.or(Some(format!("{what} {generation} is gone"))),
-                BlobCopy::Damaged => {
-                    lost = lost.or(Some(format!("{what} {generation} is damaged")));
-                }
-                BlobCopy::Unread(err) => found.troubles.push(format!(
-                    "{}: cannot look at the published {what} {generation}: {err:#}",
-                    dest.name
-                )),
-            }
+        if let Some(credit) = credits.iter().find(|credit| credit.dest_id == dest.id) {
+            check_credited(local, recorder, dest, *credit, depth, &mut found).await?;
         }
-        let Some(lost) = lost else {
-            continue;
-        };
-        if let Some(recorder) = recorder {
-            withdraw_publication_credit(local, recorder, *credit).await?;
-        }
-        found.lost.push(Lost {
-            dest_id: dest.id,
-            generation: credit.generation,
-            what: format!("{}: {lost}", dest.name),
-        });
     }
     Ok(found)
 }
 
-async fn check_paged_evidence(
+async fn check_credited(
     local: ((&Path, &str), &Scratch),
+    recorder: Option<&Recorder>,
+    dest: &Dest,
+    credit: CreditedPublication,
+    depth: Depth,
+    found: &mut Published,
+) -> Result<()> {
+    let generation = Generation::new(credit.generation)?;
+    let paged = credit.state_digest.is_some();
+    let (what, key, head_len) = if paged {
+        (
+            "manifest",
+            ObjectKey::CatalogManifest(credit.catalog),
+            PAGED_HEAD_LEN,
+        )
+    } else {
+        (
+            "catalog",
+            ObjectKey::Catalog(generation),
+            crate::engine::published::HEAD_LEN,
+        )
+    };
+    let before = found.troubles.len();
+    let mut checked = ClosureCheck {
+        dest,
+        depth,
+        generation,
+        lost: None,
+        troubles: &mut found.troubles,
+    };
+    let mut lost_pieces = recorder.map(|_| local.1.bounded_spool(4096));
+    checked.object(what, &key, credit.catalog).await;
+    checked
+        .object(
+            "head",
+            &ObjectKey::Head(generation),
+            BlobDigest {
+                len: head_len as u64,
+                hash: credit.head,
+            },
+        )
+        .await;
+    let mut missing_evidence = false;
+    if let Some(digest) = credit.state_digest {
+        match credited_closure(local.0, local.1, credit, digest).await {
+            Evidence::Valid(closure) => {
+                checked.pieces(&closure, &mut lost_pieces).await;
+            }
+            Evidence::Lost => missing_evidence = true,
+            Evidence::Unread(err) => checked.troubles.push(format!(
+                "{}: cannot read the local publication state for generation {generation}: {err:#}",
+                dest.name
+            )),
+        }
+    }
+    #[cfg(test)]
+    if paged && recorder.is_none() {
+        crate::engine::publish::paged_testing::hit(
+            crate::engine::publish::paged_testing::Event::CheckedCredit(dest.id, credit.generation),
+        )?;
+    }
+    let has_loss = checked.lost.is_some();
+    if let Some(lost) = checked.lost {
+        if let Some(recorder) = recorder {
+            let lost_pieces = lost_pieces.map(Spool::finish);
+            withdraw_publication_credit(local, recorder, credit, lost_pieces.as_ref()).await?;
+            #[cfg(test)]
+            crate::engine::publish::paged_testing::hit(
+                crate::engine::publish::paged_testing::Event::WithdrewCredit(dest.id),
+            )?;
+        }
+        found.lost.push(Lost {
+            dest_id: dest.id,
+            generation: credit.generation,
+            what: lost,
+        });
+    } else if paged && checked.troubles.len() != before {
+        found.blocked.insert(dest.id);
+    }
+    if missing_evidence && (!has_loss || recorder.is_none()) {
+        request_fresh(recorder, dest, credit, found).await?;
+    }
+    Ok(())
+}
+
+struct ClosureCheck<'a> {
+    dest: &'a Dest,
+    depth: Depth,
+    generation: Generation,
+    lost: Option<String>,
+    troubles: &'a mut Sample,
+}
+
+impl ClosureCheck<'_> {
+    async fn object(
+        &mut self,
+        what: impl std::fmt::Display + Send,
+        key: &ObjectKey,
+        digest: BlobDigest,
+    ) -> bool {
+        let status = match look_at(&self.dest.store, key, digest, self.depth).await {
+            BlobCopy::Blob(()) => return false,
+            BlobCopy::Gone => "gone",
+            BlobCopy::Damaged => "damaged",
+            BlobCopy::Unread(err) => {
+                self.troubles.push(format!(
+                    "{}: cannot look at the published {what} {}: {err:#}",
+                    self.dest.name, self.generation
+                ));
+                return false;
+            }
+        };
+        self.lost.get_or_insert_with(|| {
+            format!("{}: {what} {} is {status}", self.dest.name, self.generation)
+        });
+        true
+    }
+
+    async fn pieces(
+        &mut self,
+        closure: &crate::engine::catalog_pages::state::Closure,
+        lost: &mut Option<Spool>,
+    ) {
+        for piece in closure.pieces() {
+            let piece = match piece {
+                Ok(piece) => piece.sealed,
+                Err(err) => {
+                    self.troubles.push(format!(
+                        "{}: cannot read the piece list for generation {}: {err:#}",
+                        self.dest.name, self.generation
+                    ));
+                    *lost = None;
+                    return;
+                }
+            };
+            let key = ObjectKey::CatalogPiece(piece);
+            if self.object(&key, &key, piece).await
+                && let Some(spool) = lost
+                && let Err(err) = spool.write_all(&piece.hash)
+            {
+                self.troubles.push(format!(
+                    "{}: cannot keep the lost pieces for generation {}: {err:#}",
+                    self.dest.name, self.generation
+                ));
+                *lost = None;
+            }
+        }
+    }
+}
+
+async fn request_fresh(
     recorder: Option<&Recorder>,
     dest: &Dest,
     credit: CreditedPublication,
@@ -575,26 +673,17 @@ async fn check_paged_evidence(
         "{}: local publication state for generation {generation} is missing or invalid",
         dest.name
     );
-    match credited_evidence(local.0, local.1, credit).await {
-        Evidence::Valid => {}
-        Evidence::Unread(err) => found.troubles.push(format!(
-            "{}: cannot read the local publication state for generation {generation}: {err:#}",
-            dest.name
-        )),
-        Evidence::Lost => {
-            if let Some(recorder) = recorder {
-                recorder
-                    .call(move |catalog| catalog.require_fresh_publication(credit.dest_id))
-                    .await?;
-                found
-                    .republish_requested
-                    .push(format!("{missing} (republish requested)"));
-            } else {
-                found
-                    .troubles
-                    .push(format!("{missing} (check inconclusive)"));
-            }
-        }
+    if let Some(recorder) = recorder {
+        recorder
+            .call(move |catalog| catalog.require_fresh_publication(credit.dest_id))
+            .await?;
+        found
+            .republish_requested
+            .push(format!("{missing} (republish requested)"));
+    } else {
+        found
+            .troubles
+            .push(format!("{missing} (check inconclusive)"));
     }
     Ok(())
 }
@@ -610,7 +699,7 @@ async fn check_pending_evidence(
         let label = began.destinations.iter().find(|(dest, _, _)| *dest == id);
         let generation = publication.generation;
         let detail = match pending_state_evidence(local.0, local.1, *publication).await {
-            Evidence::Valid => continue,
+            Evidence::Valid(()) => continue,
             Evidence::Lost => "missing or invalid".to_string(),
             Evidence::Unread(err) => format!("unreadable: {err:#}"),
         };
@@ -654,7 +743,7 @@ async fn published_last<'a>(
         check_pending_evidence(local, &evidence.1, began, &mut found).await;
         let lacking = unpublished(catalog, admitted, found.lost)?;
         if catalog.publication_evidence()? == evidence {
-            report.troubles.extend(found.troubles);
+            report.troubles.merge(found.troubles);
             report.lost_catalogs = lacking;
             settled = true;
             break;
@@ -749,18 +838,30 @@ async fn look_at<S: BlobStore>(
     key: &ObjectKey,
     digest: BlobDigest,
     depth: Depth,
-) -> Result<BlobCopy<()>> {
+) -> BlobCopy<()> {
     // A look of another size is read before it is believed (see
     // [`copy_at`]).
-    Ok(match depth {
-        Depth::Bytes => check_object(store, key, digest).await?,
+    match depth {
+        Depth::Bytes => read_publication_object(store, key, digest).await,
         Depth::Size => match store.head(key).await {
             Ok(None) => BlobCopy::Gone,
-            Ok(Some(meta)) if meta.size != digest.len => check_object(store, key, digest).await?,
+            Ok(Some(meta)) if meta.size != digest.len => {
+                read_publication_object(store, key, digest).await
+            }
             Ok(Some(_)) => BlobCopy::Blob(()),
             Err(err) => BlobCopy::Unread(err),
         },
-    })
+    }
+}
+
+async fn read_publication_object<S: BlobStore>(
+    store: &S,
+    key: &ObjectKey,
+    digest: BlobDigest,
+) -> BlobCopy<()> {
+    check_object(store, key, digest)
+        .await
+        .unwrap_or_else(BlobCopy::Unread)
 }
 
 /// Publish what a repair changed at the admitted `stores`, and what one of
@@ -771,12 +872,12 @@ async fn look_at<S: BlobStore>(
 /// publication went through there since, and still lost otherwise.
 async fn publish_repair(
     publisher: &Publisher<'_>,
-    stores: &[Dest],
+    outlets: &[Outlet<'_>],
     resumed: Troubles,
     lost: Vec<Lost>,
     report: &mut VerifyReport,
 ) -> Result<()> {
-    let outcome = publish(publisher, &outlets(stores)).await?;
+    let outcome = publish(publisher, outlets).await?;
     // Put right where a newer publication than the lost one went through,
     // the one taken up before the checks or this one.
     let credits = publisher.recorder.call(SqliteCatalog::destinations).await?;
@@ -809,18 +910,26 @@ async fn publish_repair(
 async fn ready_stores(
     publisher: &Publisher<'_>,
     stores: &[Dest],
-    conflicts: &mut Sample,
+    outlets: &[Outlet<'_>],
+    report: &mut VerifyReport,
 ) -> Result<(Troubles, Troubles)> {
-    let reconciled =
-        reconcile_stores(publisher.recorder, stores, publisher.scratch, conflicts).await?;
-    let resumed = resume(publisher, &outlets(stores)).await?;
+    report.scratch_warnings = work_scratch::existing_warnings(publisher.scratch.directory());
+    let reconciled = reconcile_stores(
+        publisher.recorder,
+        stores,
+        publisher.scratch,
+        &mut report.troubles,
+    )
+    .await?;
+    let resumed = resume(publisher, outlets).await?;
     Ok((reconciled, resumed))
 }
 
 /// The admitted `stores`, as a publication reaches them.
-fn outlets(stores: &[Dest]) -> Vec<Outlet<'_>> {
+fn outlets<'a>(stores: &'a [Dest], blocked: &HashSet<i64>) -> Vec<Outlet<'a>> {
     stores
         .iter()
+        .filter(|dest| !blocked.contains(&dest.id))
         .filter_map(|dest| {
             Some(Outlet {
                 dest_id: dest.id,
@@ -1041,7 +1150,7 @@ mod tests {
         });
         for key in [&head, &catalog] {
             assert!(matches!(
-                look_at(&store, key, digest, Depth::Size).await?,
+                look_at(&store, key, digest, Depth::Size).await,
                 BlobCopy::Blob(())
             ));
         }
@@ -1066,6 +1175,15 @@ mod tests {
     /// (to exercise the "skip unsupported backend" path) but is not returned in
     /// `Fixture::dests`, since there is no local store to inspect for it.
     async fn build(files: &[(&str, &[u8])], dest_count: usize, with_s3: bool) -> Result<Fixture> {
+        build_with(files, dest_count, with_s3, |_| Ok(())).await
+    }
+
+    async fn build_with(
+        files: &[(&str, &[u8])],
+        dest_count: usize,
+        with_s3: bool,
+        before_run: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Fixture> {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
@@ -1106,6 +1224,7 @@ mod tests {
         let keys = wkey::cached_keys(&cfg, "t")?;
         let naming_key = keys.naming_key.clone();
 
+        before_run(&cfg)?;
         run(RunBackupRequest {
             name: "t".to_string(),
             config_dir: cfg.clone(),

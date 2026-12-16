@@ -177,7 +177,7 @@ impl Scratch {
 
     /// A file of the scratch directory that has no name: it is gone when it
     /// is closed.
-    fn file(&self) -> io::Result<File> {
+    pub(crate) fn file(&self) -> io::Result<File> {
         self.unnamed_file().map_err(|err| self.trouble(&err))
     }
 

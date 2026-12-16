@@ -1,4 +1,4 @@
-use super::*;
+use super::{state::credited_evidence, *};
 use crate::{
     db::sqlite::PagedPublication,
     engine::{
@@ -208,7 +208,7 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
             }
         )
         .await,
-        Evidence::Valid
+        Evidence::Valid(())
     ));
 
     let state_bytes = |publication: PagedPublication| -> Result<Vec<u8>> {
@@ -230,7 +230,7 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
     recorder.call_inline(|_| state::keep_state(&directory, a.dest_id, 1, &a_state))?;
     assert!(matches!(
         credited_evidence(at, &scratch, credit(a)).await,
-        Evidence::Valid
+        Evidence::Valid(())
     ));
     let a_path = state::state_path(&directory, a.dest_id, 1);
     let b_path = state::state_path(&directory, b.dest_id, 1);
@@ -317,7 +317,7 @@ async fn publication_state_spill_failure_is_unread() -> Result<()> {
     let at = (tmp.path(), "t");
     assert!(matches!(
         credited_evidence(at, &scratch, credit).await,
-        Evidence::Valid
+        Evidence::Valid(())
     ));
     fs::remove_dir(scratch_dir)?;
     assert!(
