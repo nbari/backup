@@ -320,6 +320,13 @@ pub struct CreditedPublication {
     pub fresh_required: bool,
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct PublicationCredits {
+    pub valid: Vec<CreditedPublication>,
+    /// Destination and generation of each credit without matching evidence.
+    pub inconsistent: Vec<(i64, u64)>,
+}
+
 /// The credited state used to plan a paged publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PublicationBase {
@@ -1212,7 +1219,7 @@ impl SqliteCatalog {
     /// Read both sets of evidence from one snapshot for a lock-free check.
     pub(crate) fn publication_evidence(
         &self,
-    ) -> Result<(Vec<CreditedPublication>, Vec<PendingPagedPublication>)> {
+    ) -> Result<(PublicationCredits, Vec<PendingPagedPublication>)> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
         Ok((Self::credited_in(&tx)?, Self::pending_paged_in(&tx)?))
@@ -1404,48 +1411,55 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the catalog cannot be read.
     pub fn credited_publications(&self) -> Result<Vec<CreditedPublication>> {
+        Ok(self.publication_credits()?.valid)
+    }
+
+    pub(crate) fn publication_credits(&self) -> Result<PublicationCredits> {
         let conn = self.pool.get()?;
         Self::credited_in(&conn)
     }
 
-    fn credited_in(conn: &Connection) -> Result<Vec<CreditedPublication>> {
+    fn credited_in(conn: &Connection) -> Result<PublicationCredits> {
         let mut stmt = conn.prepare(
-            "SELECT d.dest_id, h.gen, h.head_digest,
+            "SELECT d.dest_id, d.acked_gen, h.head_digest,
                     coalesce(h.manifest_len, p.catalog_len),
-                    coalesce(h.manifest_digest, p.catalog_digest), d.acked_state_digest,
-                    d.publication_fresh
+                    coalesce(h.manifest_digest, p.catalog_digest),
+                    d.acked_state_digest, d.publication_fresh,
+                    p.gen IS NOT NULL AND coalesce(h.manifest_len, p.catalog_len) IS NOT NULL
+                        AND coalesce(h.manifest_digest, p.catalog_digest) IS NOT NULL
              FROM Destinations d
-             JOIN PublicationHeads h
+             LEFT JOIN PublicationHeads h
                ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
-             JOIN Publications p ON p.gen = h.gen
+               AND h.state_digest IS d.acked_state_digest
+             LEFT JOIN Publications p ON p.gen = h.gen
+             WHERE d.acked_gen > 0
              ORDER BY d.dest_id",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, Option<Vec<u8>>>(5)?,
-                row.get::<_, bool>(6)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (dest_id, generation, head, len, hash, state_digest, fresh_required) = row?;
-            Ok(CreditedPublication {
+        let mut rows = stmt.query([])?;
+        let mut credits = PublicationCredits::default();
+        while let Some(row) = rows.next()? {
+            let dest_id = row.get(0)?;
+            let generation = u64::try_from(row.get::<_, i64>(1)?)?;
+            if !row.get::<_, bool>(7)? {
+                credits.inconsistent.push((dest_id, generation));
+                continue;
+            }
+            credits.valid.push(CreditedPublication {
                 dest_id,
-                generation: u64::try_from(generation)?,
-                head: digest_of(head)?,
+                generation,
+                head: digest_of(row.get(2)?)?,
                 catalog: BlobDigest {
-                    len: u64::try_from(len)?,
-                    hash: digest_of(hash)?,
+                    len: u64::try_from(row.get::<_, i64>(3)?)?,
+                    hash: digest_of(row.get(4)?)?,
                 },
-                state_digest: state_digest.map(digest_of).transpose()?,
-                fresh_required,
-            })
-        })
-        .collect()
+                state_digest: row
+                    .get::<_, Option<Vec<u8>>>(5)?
+                    .map(digest_of)
+                    .transpose()?,
+                fresh_required: row.get(6)?,
+            });
+        }
+        Ok(credits)
     }
 
     /// Take the credit of the publication `generation` from the destination

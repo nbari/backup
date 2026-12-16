@@ -5,6 +5,9 @@ use crate::engine::{
     recover::Recovery,
     restore::{RestoreOptions, restore, select},
 };
+use crate::storage::s3::mock::{self, Reply};
+use crate::utils::hash::BlobDigest;
+use std::sync::atomic::AtomicBool;
 
 const OLD: &[u8] = b"hello world";
 const NEW: &[u8] = b"changed file";
@@ -80,6 +83,19 @@ async fn inherited_piece(
     old: CreditedPublication,
     attempt: PendingPagedPublication,
 ) -> Result<PathBuf> {
+    let piece = inherited_digest(fx, old, attempt).await?;
+    remote_object(
+        &namespace_dir(disk(fx)?)?,
+        "catalog-pieces",
+        &hex::encode(piece.hash),
+    )
+}
+
+async fn inherited_digest(
+    fx: &Fixture,
+    old: CreditedPublication,
+    attempt: PendingPagedPublication,
+) -> Result<BlobDigest> {
     let next = closure(
         fx,
         CreditedPublication {
@@ -99,11 +115,7 @@ async fn inherited_piece(
         .iter()
         .find(|piece| prior.contains(piece))
         .context("pending attempt has no inherited piece")?;
-    remote_object(
-        &namespace_dir(disk(fx)?)?,
-        "catalog-pieces",
-        &hex::encode(piece.sealed.hash),
-    )
+    Ok(piece.sealed)
 }
 
 async fn restore_versions(fx: &Fixture, generation: u64) -> Result<()> {
@@ -111,12 +123,16 @@ async fn restore_versions(fx: &Fixture, generation: u64) -> Result<()> {
 }
 
 async fn restore_through(fx: &Fixture, generation: u64, latest: i64) -> Result<()> {
+    restore_from(fx, disk(fx)?, generation, latest).await
+}
+
+async fn restore_from(fx: &Fixture, disk: &Path, generation: u64, latest: i64) -> Result<()> {
     let cfg = fx.tmp.path().join("recovered");
     fs::create_dir(&cfg)?;
     let phrase = zeroize::Zeroizing::new(fx.mnemonic.to_string());
     let recovered = Recovery::begin(&cfg, "t")?
         .recover(
-            disk(fx)?.to_str().context("test destination path")?,
+            disk.to_str().context("test destination path")?,
             None,
             || Ok(phrase),
         )
@@ -166,6 +182,7 @@ async fn repair_at_depth(fx: &Fixture, depth: Depth) -> Result<VerifyReport> {
 enum Loss {
     Piece,
     SameLength,
+    Longer,
     Head,
     Manifest,
 }
@@ -174,7 +191,7 @@ enum Loss {
 async fn paged_dependencies_withdraw_credit_before_resuming_an_inherited_piece_or_head()
 -> Result<()> {
     for loss in [Loss::Piece, Loss::SameLength, Loss::Head] {
-        cancel_and_restart(loss, true).await?;
+        Box::pin(cancel_and_restart(loss, true)).await?;
     }
     Ok(())
 }
@@ -182,7 +199,12 @@ async fn paged_dependencies_withdraw_credit_before_resuming_an_inherited_piece_o
 #[tokio::test]
 async fn paged_dependencies_a_lost_manifest_is_replaced_after_cancelling_its_pending_successor()
 -> Result<()> {
-    cancel_and_restart(Loss::Manifest, false).await
+    Box::pin(cancel_and_restart(Loss::Manifest, false)).await
+}
+
+#[tokio::test]
+async fn paged_dependencies_size_check_confirms_a_longer_piece() -> Result<()> {
+    Box::pin(cancel_and_restart(Loss::Longer, false)).await
 }
 
 async fn cancel_and_restart(loss: Loss, stop: bool) -> Result<()> {
@@ -203,7 +225,7 @@ async fn cancel_and_restart(loss: Loss, stop: bool) -> Result<()> {
     );
     let namespace = namespace_dir(disk(&fx)?)?;
     let (path, what) = match loss {
-        Loss::Piece | Loss::SameLength => (
+        Loss::Piece | Loss::SameLength | Loss::Longer => (
             inherited_piece(&fx, credit, pending).await?,
             "catalog piece",
         ),
@@ -229,7 +251,14 @@ async fn cancel_and_restart(loss: Loss, stop: bool) -> Result<()> {
         );
         Depth::Bytes
     } else {
-        fs::remove_file(&path)?;
+        if matches!(loss, Loss::Longer) {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)?
+                .write_all(b"!")?;
+        } else {
+            fs::remove_file(&path)?;
+        }
         Depth::Size
     };
     let check = verify_to(&fx.cfg, "t", None, None, depth, None).await?;
@@ -294,6 +323,7 @@ async fn stop_after_withdrawal(
     assert!(format!("{error:#}").contains("stopped after withdrawal"));
     let catalog = fx.catalog()?;
     assert_eq!(catalog.credited_publications()?, []);
+    assert!(fresh_required(fx, id)?);
     assert_eq!(catalog.pending_paged_publications()?, []);
     assert_eq!(
         catalog.head_evidence(id, 2)?.ours,
@@ -319,6 +349,18 @@ async fn stop_after_withdrawal(
     assert_eq!(catalog.next_generation(0)?, Some(3));
     assert_eq!(remote_files(disk(fx)?)?, before);
     Ok(())
+}
+
+fn fresh_required(fx: &Fixture, id: i64) -> Result<bool> {
+    Ok(rusqlite::Connection::open_with_flags(
+        fx.cfg.join("t.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?
+    .query_row(
+        "SELECT publication_fresh FROM Destinations WHERE dest_id = ?1",
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 async fn assert_repaired(fx: &Fixture, old_pieces: &Objects) -> Result<()> {
@@ -372,6 +414,146 @@ async fn paged_dependencies_cancel_a_pending_map_that_names_a_lost_piece() -> Re
     let report = repair(&fx).await?;
     assert!(report.troubles.is_empty(), "{:?}", report.troubles);
     restore_versions(&fx, 3).await
+}
+
+#[tokio::test]
+async fn paged_dependencies_a_fresh_pending_publication_puts_a_lost_piece_right() -> Result<()> {
+    let fx = paged(build_with(
+        &[("a.txt", OLD), ("steady", STEADY)],
+        2,
+        false,
+        pad_catalog,
+    ))
+    .await?;
+    let catalog = fx.catalog()?;
+    let [first, second] = catalog
+        .credited_publications()?
+        .try_into()
+        .map_err(|_| anyhow!("expected two credits"))?;
+    let disk = fx.dests.get(1).context("second destination")?;
+    {
+        let _lock = fx.lock()?;
+        catalog.require_fresh_publication(second.dest_id)?;
+    }
+    fs::write(fx.src.join("a.txt"), NEW)?;
+    let error = with_hook(
+        move |event| {
+            anyhow::ensure!(
+                event != Event::Acknowledged(first.dest_id),
+                "stopped after acknowledging the first destination"
+            );
+            Ok(())
+        },
+        run_again(&fx),
+    )
+    .await
+    .err()
+    .context("run did not stop")?;
+    assert!(format!("{error:#}").contains("stopped after acknowledging the first destination"));
+    let [pending] = catalog
+        .pending_paged_publications()?
+        .try_into()
+        .map_err(|_| anyhow!("expected one pending successor"))?;
+    assert_eq!(
+        (pending.generation, pending.publication.dest_id),
+        (2, second.dest_id)
+    );
+    assert_eq!(pending.publication.base, None);
+    assert_eq!(acked(&fx)?, [2, 1]);
+    let piece = first_piece(&fx, second).await?;
+    fs::remove_file(remote_object(
+        &namespace_dir(disk)?,
+        "catalog-pieces",
+        &hex::encode(piece.hash),
+    )?)?;
+
+    let report = repair(&fx).await?;
+    assert_eq!(report.republished.len(), 1);
+    assert!(
+        report.lost_catalogs.is_empty(),
+        "{:?}",
+        report.lost_catalogs
+    );
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [2, 2]);
+    assert_eq!(catalog.pending_paged_publications()?, []);
+    for version in [1, 2] {
+        let seals = catalog.version_seals(version)?;
+        assert_eq!(seals.len(), 2);
+        assert!(seals.iter().all(|seal| seal.sealed));
+    }
+    restore_from(&fx, disk, 2, 2).await
+}
+
+async fn first_piece(fx: &Fixture, credit: CreditedPublication) -> Result<BlobDigest> {
+    Ok(closure(fx, credit)
+        .await?
+        .pieces()
+        .next()
+        .context("no piece")??
+        .sealed)
+}
+
+#[tokio::test]
+async fn paged_dependencies_check_needs_no_temporary_directory_for_small_evidence() -> Result<()> {
+    let fx = two_files().await?;
+    let id = blake3_keyed_bytes(OLD, &fx.naming_key);
+    fx.store(0)?.remove(&id)?;
+    let missing = fx.cfg.join("missing");
+    let checked = verify_to(&fx.cfg, "t", None, None, Depth::Size, Some(&missing)).await?;
+    assert_eq!(checked.pack_copies.missing, 1);
+    assert!(checked.troubles.is_empty(), "{:?}", checked.troubles);
+    assert!(
+        checked.lost_catalogs.is_empty(),
+        "{:?}",
+        checked.lost_catalogs
+    );
+    assert!(!missing.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_dependencies_inconsistent_credit_cannot_establish_a_loss() -> Result<()> {
+    let fx = two_files().await?;
+    let credit = one_credit(&fx)?;
+    let piece = first_piece(&fx, credit).await?;
+    fs::remove_file(remote_object(
+        &namespace_dir(disk(&fx)?)?,
+        "catalog-pieces",
+        &hex::encode(piece.hash),
+    )?)?;
+    let raw = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+    let before = remote_files(disk(&fx)?)?;
+    for change in [
+        "UPDATE Destinations SET acked_state_digest = zeroblob(32)",
+        "UPDATE PublicationHeads SET state = 'cancelled';
+         UPDATE Destinations SET acked_state_digest = (SELECT state_digest FROM PublicationHeads)",
+    ] {
+        {
+            let _lock = fx.lock()?;
+            raw.execute_batch(change)?;
+        }
+        for report in [deep_check(&fx).await?, repair(&fx).await?] {
+            assert!(
+                matches!(
+                report.troubles.as_slice(),
+                    [why] if why.contains("inconsistent publication evidence")
+                ),
+                "{:?}",
+                report.troubles
+            );
+            assert!(
+                report.lost_catalogs.is_empty(),
+                "{:?}",
+                report.lost_catalogs
+            );
+            assert!(report.republished.is_empty(), "{:?}", report.republished);
+        }
+        assert_eq!(acked(&fx)?, [1]);
+        assert!(!fresh_required(&fx, credit.dest_id)?);
+        assert_eq!(remote_files(disk(&fx)?)?, before);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -466,10 +648,7 @@ async fn paged_dependencies_check_pieces_at_an_identified_refused_destination() 
     Ok(())
 }
 
-#[tokio::test]
-async fn paged_dependencies_keep_credit_and_pending_on_an_uncertain_piece_read() -> Result<()> {
-    use crate::storage::s3::mock::{self, Reply};
-
+async fn s3_fixture() -> Result<(Fixture, String)> {
     let prefix = format!("verify-page-{:016x}", rand::random::<u64>());
     let target = format!("s3://mock/bucket/{prefix}");
     let fx = paged(build_with(&[("a.txt", OLD)], 0, false, |cfg| {
@@ -477,15 +656,173 @@ async fn paged_dependencies_keep_credit_and_pending_on_an_uncertain_piece_read()
         crate::engine::testing::set_destinations(cfg, "t", &[Path::new(&target)])
     }))
     .await?;
+    Ok((fx, format!("{prefix}/")))
+}
+
+fn s3_requests(prefix: &str, start: usize) -> Vec<String> {
+    mock::shared()
+        .0
+        .state()
+        .log
+        .iter()
+        .skip(start)
+        .filter(|entry| {
+            entry
+                .split_once(' ')
+                .is_some_and(|(_, key)| key.starts_with(prefix))
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn paged_dependencies_s3_floor_refusal_sends_no_probe_writes() -> Result<()> {
+    let (fx, prefix) = s3_fixture().await?;
+    let credit = one_credit(&fx)?;
+    let pending = pending_edit(&fx).await?;
+    {
+        let _lock = fx.lock()?;
+        fx.catalog()?.raise_floor(
+            credit.dest_id,
+            pending.generation,
+            &pending.publication.head,
+        )?;
+    }
+    let start = mock::shared().0.state().log.len();
+    let report = repair(&fx).await?;
+    let requests = s3_requests(&prefix, start);
+    assert!(
+        report
+            .troubles
+            .iter()
+            .any(|why| why.contains("below generation 2"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry.starts_with("HEAD ") && entry.contains("/catalog-pieces/"))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|entry| entry.starts_with("HEAD ") || entry.starts_with("GET ")),
+        "{requests:?}"
+    );
+    assert_eq!(one_credit(&fx)?, credit);
+    assert_eq!(fx.catalog()?.pending_paged_publications()?, [pending]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_dependencies_s3_probe_refusal_checks_the_closure_read_only() -> Result<()> {
+    let (fx, prefix) = s3_fixture().await?;
     let credit = one_credit(&fx)?;
     let pending = pending_edit(&fx).await?;
     assert!(pending.publication.base.is_some());
-    let piece = closure(&fx, credit)
-        .await?
-        .pieces()
-        .next()
-        .context("no piece")??;
-    let hash = hex::encode(piece.sealed.hash);
+    let hash = hex::encode(inherited_digest(&fx, credit, pending).await?.hash);
+    let (mock, _) = mock::shared();
+    let lost = s3_key(&prefix, &format!("/{hash}"))?;
+    assert!(mock.state().objects.remove(&lost).is_some());
+    let deny = Arc::new(AtomicBool::new(true));
+    let probe = Arc::clone(&deny);
+    let remote = prefix.clone();
+    mock.add_hook(move |request, _| {
+        (probe.load(Ordering::Relaxed)
+            && request.method == "PUT"
+            && request.key.starts_with(&remote)
+            && request.key.contains("/.tmp/probe-"))
+        .then(|| Reply::error(403, "AccessDenied").into())
+    });
+
+    let start = mock.state().log.len();
+    let report = repair(&fx).await?;
+    let requests = s3_requests(&prefix, start);
+    assert!(
+        report
+            .troubles
+            .iter()
+            .any(|why| why.contains("probe of the create condition"))
+    );
+    assert!(matches!(report.lost_catalogs.as_slice(), [why] if why.contains("catalog piece")));
+    assert_eq!(report.republished, Vec::<String>::new());
+    let put = requests
+        .iter()
+        .position(|entry| entry.starts_with("PUT ") && entry.contains("/.tmp/probe-"))
+        .context("no denied probe PUT")?;
+    assert!(
+        requests
+            .iter()
+            .take(put)
+            .any(|entry| entry.starts_with("GET ") && entry.ends_with("/heads/1?"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|entry| entry == &format!("HEAD {lost}?"))
+    );
+    assert!(
+        requests.iter().all(|entry| entry.starts_with("HEAD ")
+            || entry.starts_with("GET ")
+            || entry.contains("/.tmp/probe-")),
+        "{requests:?}"
+    );
+    let catalog = fx.catalog()?;
+    assert_eq!(acked(&fx)?, [0]);
+    assert!(fresh_required(&fx, credit.dest_id)?);
+    assert_eq!(catalog.pending_paged_publications()?, []);
+
+    deny.store(false, Ordering::Relaxed);
+    let start = mock.state().log.len();
+    paged(run_again(&fx)).await?;
+    let requests = s3_requests(&prefix, start);
+    assert!(
+        requests.iter().all(|entry| !entry.contains("/heads/2?")),
+        "{requests:?}"
+    );
+    assert_eq!(one_credit(&fx)?.generation, 3);
+    assert!(!fresh_required(&fx, credit.dest_id)?);
+    Ok(())
+}
+
+fn s3_key(prefix: &str, suffix: &str) -> Result<String> {
+    mock::shared()
+        .0
+        .state()
+        .objects
+        .keys()
+        .find(|key| key.starts_with(prefix) && key.ends_with(suffix))
+        .cloned()
+        .context("no matching object")
+}
+
+#[tokio::test]
+async fn paged_dependencies_keep_credit_and_pending_on_uncertain_reads() -> Result<()> {
+    for (depth, method, what) in [
+        (Depth::Bytes, "GET", "catalog piece"),
+        (Depth::Size, "HEAD", "catalog piece"),
+        (Depth::Bytes, "GET", "head"),
+        (Depth::Bytes, "GET", "manifest"),
+    ] {
+        uncertain_read(depth, method, what).await?;
+    }
+    Ok(())
+}
+
+async fn uncertain_read(depth: Depth, method: &'static str, what: &str) -> Result<()> {
+    let (fx, prefix) = s3_fixture().await?;
+    let credit = one_credit(&fx)?;
+    let pending = if what == "head" {
+        pending_after_head(&fx, credit.dest_id).await?
+    } else {
+        pending_edit(&fx).await?
+    };
+    assert!(pending.publication.base.is_some());
+    let suffix = match what {
+        "head" => format!("/heads/{}", credit.generation),
+        "manifest" => format!("/{}", hex::encode(credit.catalog.hash)),
+        _ => format!("/{}", hex::encode(first_piece(&fx, credit).await?.hash)),
+    };
+    let key = s3_key(&prefix, &suffix)?;
     let (mock, _) = mock::shared();
     let objects = || {
         mock.state()
@@ -496,28 +833,33 @@ async fn paged_dependencies_keep_credit_and_pending_on_an_uncertain_piece_read()
             .collect::<BTreeMap<_, _>>()
     };
     let before = objects();
-    let remote = format!("{prefix}/");
     mock.add_hook(move |request, _| {
-        (request.method == "GET"
-            && request.key.starts_with(&remote)
-            && request.key.ends_with(&hash))
-        .then(|| Reply::error(403, "AccessDenied").into())
+        (request.method == method && request.key == key)
+            .then(|| Reply::error(403, "AccessDenied").into())
     });
-    let check = deep_check(&fx).await?;
+    let checked = verify_to(&fx.cfg, "t", None, None, depth, None).await?;
+    let repaired = paged(repair_at_depth(&fx, depth)).await?;
+    for report in [&checked, &repaired] {
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains(&format!("cannot look at the published {what}"))),
+            "{:?}",
+            report.troubles
+        );
+    }
     assert!(
-        check
-            .troubles
+        checked
+            .lost_catalogs
             .iter()
-            .any(|trouble| trouble.contains("catalog piece"))
+            .all(|loss| loss.contains("latest version"))
     );
-    let report = paged(repair_at_depth(&fx, Depth::Bytes)).await?;
     assert!(
-        report
-            .troubles
-            .iter()
-            .any(|trouble| trouble.contains("catalog piece"))
+        repaired.lost_catalogs.is_empty(),
+        "{:?}",
+        repaired.lost_catalogs
     );
-    assert_eq!(report.lost_catalogs, Vec::<String>::new());
     assert_eq!(one_credit(&fx)?, credit);
     assert_eq!(fx.catalog()?.pending_paged_publications()?, [pending]);
     assert_eq!(objects(), before);

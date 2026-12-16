@@ -101,7 +101,7 @@ fn read_piece(input: &mut impl Read) -> Result<Piece> {
 }
 
 /// An authenticated, checked state for verification, with the dictionary
-/// and map on disk.
+/// and map in a bounded spool.
 pub(crate) struct Closure {
     bytes: Spooled,
     count: u32,
@@ -177,8 +177,7 @@ impl Closure {
     }
 
     fn check_map(&self, header: &Header, scratch: &Scratch) -> Result<()> {
-        let seen = scratch.file()?;
-        seen.set_len(u64::from(self.count) * SLOT_BYTES as u64)?;
+        let mut seen = SlotBits::new(self.count, scratch)?;
         let mut slots = Slots::default();
         let mut used = 0;
         let mut input = reader(&self.bytes, header.page_offset());
@@ -186,7 +185,7 @@ impl Closure {
             let page = Page::read(&mut input)?;
             ensure!(page.piece < self.count, "unknown piece in page map");
             if slots.piece != Some(page.piece) {
-                slots.load(page.piece, &seen, &self.bytes)?;
+                slots.load(page.piece, &mut seen, &self.bytes)?;
             }
             used += u32::from(slots.mark(page.slot)?);
         }
@@ -196,6 +195,51 @@ impl Closure {
 }
 
 const SLOT_BYTES: usize = super::PIECE_PAGES as usize / 8;
+
+enum SlotBits {
+    Memory(Vec<[u8; SLOT_BYTES]>),
+    File(File),
+}
+
+impl SlotBits {
+    fn new(count: u32, scratch: &Scratch) -> Result<Self> {
+        let len = u64::from(count) * SLOT_BYTES as u64;
+        if len <= scratch.memory_limit() as u64 {
+            let count = usize::try_from(count)?;
+            let mut bits = Vec::new();
+            bits.try_reserve_exact(count)?;
+            bits.resize(count, [0; SLOT_BYTES]);
+            Ok(Self::Memory(bits))
+        } else {
+            let file = scratch.file()?;
+            file.set_len(len)?;
+            Ok(Self::File(file))
+        }
+    }
+
+    fn save(&mut self, piece: u32, bits: &[u8; SLOT_BYTES]) -> Result<()> {
+        match self {
+            Self::Memory(all) => {
+                *all.get_mut(usize::try_from(piece)?)
+                    .ok_or_else(|| anyhow::anyhow!("missing piece bitmap"))? = *bits;
+            }
+            Self::File(file) => file.write_all_at(bits, u64::from(piece) * SLOT_BYTES as u64)?,
+        }
+        Ok(())
+    }
+
+    fn read(&self, piece: u32, bits: &mut [u8; SLOT_BYTES]) -> Result<()> {
+        match self {
+            Self::Memory(all) => {
+                *bits = *all
+                    .get(usize::try_from(piece)?)
+                    .ok_or_else(|| anyhow::anyhow!("missing piece bitmap"))?;
+            }
+            Self::File(file) => file.read_exact_at(bits, u64::from(piece) * SLOT_BYTES as u64)?,
+        }
+        Ok(())
+    }
+}
 
 // Keep one piece's slot bits in memory. Consecutive pages from that piece
 // need no extra reads or writes of the bitmap.
@@ -218,11 +262,11 @@ impl Default for Slots {
 }
 
 impl Slots {
-    fn load(&mut self, piece: u32, seen: &File, state: &Spooled) -> Result<()> {
+    fn load(&mut self, piece: u32, seen: &mut SlotBits, state: &Spooled) -> Result<()> {
         if let Some(previous) = self.piece {
-            seen.write_all_at(&self.bits, u64::from(previous) * SLOT_BYTES as u64)?;
+            seen.save(previous, &self.bits)?;
         }
-        seen.read_exact_at(&mut self.bits, u64::from(piece) * SLOT_BYTES as u64)?;
+        seen.read(piece, &mut self.bits)?;
         let offset = HEADER_LEN as u64 + u64::from(piece) * PIECE_LEN as u64;
         self.pages = read_piece(&mut super::Reader {
             blob: state,
@@ -358,4 +402,28 @@ pub(crate) fn encode(
         out.write_all(&page.slot.to_be_bytes())?;
     }
     map.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_dependencies_slot_bits_spill_above_the_memory_limit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let scratch = Scratch::new(directory.path().join("missing")).keeping_in_memory(SLOT_BYTES);
+        assert!(matches!(SlotBits::new(1, &scratch)?, SlotBits::Memory(_)));
+        assert!(SlotBits::new(2, &scratch).is_err());
+
+        let scratch = Scratch::new(directory.path()).keeping_in_memory(SLOT_BYTES);
+        let mut seen = SlotBits::new(2, &scratch)?;
+        assert!(matches!(seen, SlotBits::File(_)));
+        seen.save(0, &[1; SLOT_BYTES])?;
+        let mut bits = [0; SLOT_BYTES];
+        seen.read(1, &mut bits)?;
+        assert_eq!(bits, [0; SLOT_BYTES]);
+        seen.read(0, &mut bits)?;
+        assert_eq!(bits, [1; SLOT_BYTES]);
+        Ok(())
+    }
 }

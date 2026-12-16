@@ -9,7 +9,7 @@ use crate::{
     engine::catalog_pages::state::{Closure, HEADER_LEN, State, checked_len},
     storage::{
         Generation,
-        spool::{Scratch, Spooled},
+        spool::{Scratch, Spool, Spooled},
     },
     utils::{format::escaped_path, hash::BlobDigest},
 };
@@ -83,7 +83,7 @@ async fn read_evidence(
             Err(err) => return Evidence::Unread(err),
         };
         let path = state_path(&directory, dest, generation);
-        let closure = read_state(&path, &scratch, manifest).and_then(|bytes| {
+        let closure = read_state(&path, manifest, scratch.spool()).and_then(|bytes| {
             checked_state(bytes, |bytes| {
                 Closure::open(bytes, digest, manifest, &scratch)
             })
@@ -107,12 +107,13 @@ pub(super) fn load_state(
     digest: [u8; 32],
     manifest: BlobDigest,
 ) -> Result<Option<State>> {
-    checked_state(read_state(path, scratch, manifest)?, |bytes| {
-        State::open(bytes, digest, manifest)
-    })
+    checked_state(
+        read_state(path, manifest, scratch.bounded_spool(0))?,
+        |bytes| State::open(bytes, digest, manifest),
+    )
 }
 
-fn read_state(path: &Path, scratch: &Scratch, manifest: BlobDigest) -> Result<Option<Spooled>> {
+fn read_state(path: &Path, manifest: BlobDigest, mut spool: Spool) -> Result<Option<Spooled>> {
     let Some((mut file, file_len)) = open_kept_file(path)? else {
         return Ok(None);
     };
@@ -129,7 +130,6 @@ fn read_state(path: &Path, scratch: &Scratch, manifest: BlobDigest) -> Result<Op
         return Ok(None);
     }
 
-    let mut spool = scratch.bounded_spool(0);
     spool.write_all(&header)?;
     let remaining = len - HEADER_LEN as u64;
     if io::copy(&mut file.take(remaining + 1), &mut spool)? != remaining {

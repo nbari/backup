@@ -86,6 +86,10 @@ impl Scratch {
         &self.directory
     }
 
+    pub(crate) fn memory_limit(&self) -> usize {
+        self.in_memory
+    }
+
     /// Objects are kept in files of `directory`, which is checked: a file
     /// without a name is made there and dropped, so a directory that is not
     /// there or cannot be written to is told before any work is done.

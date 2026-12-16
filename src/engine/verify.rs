@@ -14,7 +14,10 @@
 //! catalog when a destination is owed one.
 
 use crate::{
-    db::sqlite::{CreditedPublication, Destination, PendingPagedPublication, SqliteCatalog},
+    db::sqlite::{
+        CreditedPublication, Destination, PendingPagedPublication, PublicationCredits,
+        SqliteCatalog,
+    },
     engine::{
         catalog_pages::head::HEAD_LEN as PAGED_HEAD_LEN,
         destination,
@@ -264,16 +267,15 @@ pub async fn verify_to(
     let recorder = lock
         .as_ref()
         .map(|lock| Recorder::new(catalog.clone(), lock.clone()));
-    // The published catalogs of the destinations that were refused for what
-    // they hold (their marker is their own) are looked at all the same: a
-    // head or a catalog that is gone there is no credit of theirs any more.
+    // Check credited publications at marker-identified destinations even
+    // after write admission refuses them. Confirmed loss takes away credit.
     let (refused, identified) = Refusal::split(refused);
     // A repair looks at them first, so that it publishes again where one is
     // lost; nothing else writes meanwhile. A check looks at them last, with
     // the catalog as it is then (see the module doc).
     let publications = if let Some(recorder) = &recorder {
         check_published(
-            &catalog.credited_publications()?,
+            &catalog.publication_credits()?,
             Some(recorder),
             stores.iter().chain(&identified),
             depth,
@@ -436,8 +438,8 @@ fn open_catalog(
 
 /// The stores a command works with, and why the others were refused: a repair
 /// admits each destination before it trusts what is on record of it, let
-/// alone writes there; one that is refused is not looked at, its copies stay
-/// on record as they are, and the repair fails. A check admits none.
+/// alone writes there. A repair checks a refused destination's publication
+/// when its marker was authenticated. A check admits none.
 async fn stores_for(
     catalog: &SqliteCatalog,
     configured: &[Destination],
@@ -465,8 +467,7 @@ struct Lost {
 }
 
 impl Refusal {
-    /// Why each was refused, and the destinations of those that were refused
-    /// for what they hold.
+    /// Why each was refused, and the stores whose markers were authenticated.
     fn split(refused: Vec<Self>) -> (Vec<String>, Vec<Dest>) {
         let mut identified = Vec::new();
         let why = refused
@@ -487,7 +488,7 @@ struct Published {
     lost: Vec<Lost>,
     /// What could not be looked at.
     troubles: Sample,
-    /// Paged credits that could not be checked far enough to publish again.
+    /// Destinations whose publication evidence cannot support further publication.
     blocked: HashSet<i64>,
     /// Where local evidence is missing and repair requested a fresh publication.
     republish_requested: Vec<String>,
@@ -496,15 +497,26 @@ struct Published {
 /// Check the head and closure of each credit, including at marker-identified
 /// destinations refused for writing.
 async fn check_published<'a>(
-    credits: &[CreditedPublication],
+    credits: &PublicationCredits,
     recorder: Option<&Recorder>,
     stores: impl Iterator<Item = &'a Dest>,
     depth: Depth,
     local: ((&Path, &str), &Scratch),
 ) -> Result<Published> {
     let mut found = Published::default();
+    for &(id, generation) in &credits.inconsistent {
+        found.troubles.push(format!(
+            "destination {id}: inconsistent publication evidence for credited generation \
+             {generation} (check inconclusive)"
+        ));
+        found.blocked.insert(id);
+    }
     for dest in stores {
-        if let Some(credit) = credits.iter().find(|credit| credit.dest_id == dest.id) {
+        if let Some(credit) = credits
+            .valid
+            .iter()
+            .find(|credit| credit.dest_id == dest.id)
+        {
             check_credited(local, recorder, dest, *credit, depth, &mut found).await?;
         }
     }
@@ -741,7 +753,7 @@ async fn published_last<'a>(
         let evidence = catalog.publication_evidence()?;
         let mut found = check_published(&evidence.0, None, looked_at.clone(), depth, local).await?;
         check_pending_evidence(local, &evidence.1, began, &mut found).await;
-        let lacking = unpublished(catalog, admitted, found.lost)?;
+        let lacking = unpublished(catalog, admitted, &evidence.0, found.lost)?;
         if catalog.publication_evidence()? == evidence {
             report.troubles.merge(found.troubles);
             report.lost_catalogs = lacking;
@@ -810,8 +822,17 @@ impl Began {
 /// published there seals the latest version (a publication there did not go
 /// through, or one that was lost was not replaced): what was backed up last
 /// cannot be recovered from there alone.
-fn unpublished(catalog: &SqliteCatalog, stores: &[Dest], lost: Vec<Lost>) -> Result<Vec<String>> {
-    let ids: Vec<i64> = stores.iter().map(|dest| dest.id).collect();
+fn unpublished(
+    catalog: &SqliteCatalog,
+    stores: &[Dest],
+    credits: &PublicationCredits,
+    lost: Vec<Lost>,
+) -> Result<Vec<String>> {
+    let ids: Vec<i64> = stores
+        .iter()
+        .map(|dest| dest.id)
+        .filter(|id| !credits.inconsistent.iter().any(|(dest, _)| dest == id))
+        .collect();
     let without = catalog.without_latest_catalog(&ids)?;
     let mut lacking: Vec<String> = stores
         .iter()
@@ -1073,8 +1094,7 @@ async fn admit_stores(
 
 /// A destination that a repair refused.
 struct Refusal {
-    /// When it holds its own marker (it is the destination on record, and
-    /// what was refused is what it holds): the destination, its store held
+    /// When it holds its own marker: the destination, its store held
     /// to the namespace in which the marker was found.
     identified: Option<Dest>,
     /// Why, in words.

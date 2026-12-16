@@ -300,22 +300,21 @@ pub(crate) async fn admit(
         ));
     }
 
+    // Fence the authenticated destination before even a probe can write there.
+    let tip = match take_tip(catalog, destination, &store, key, ident).await {
+        Ok(tip) => tip,
+        Err(error) => return Err(anyhow::Error::new(Identified { error, store })),
+    };
+
     // Every write there that must not replace what is there rests on the
     // provider's refusal of a second create: proved when the destination was
     // enrolled, and again before a command writes there, as the place its
     // host leads to may be another provider's now (a destination recovered
     // from, a bucket moved). Nothing is a disk's to prove.
-    store
-        .prove_create_only()
-        .await
-        .map_err(|err| anyhow!("{target}: {err:#}"))?;
-
-    // It is the destination on record from here on: what is refused now is
-    // what it holds.
-    let tip = match take_tip(catalog, destination, &store, key, ident).await {
-        Ok(tip) => tip,
-        Err(error) => return Err(anyhow::Error::new(Identified { error, store })),
-    };
+    if let Err(err) = store.prove_create_only().await {
+        let error = anyhow!("{target}: {err:#}");
+        return Err(anyhow::Error::new(Identified { error, store }));
+    }
 
     // Admitted under the backup's lock, which no other writer of it holds:
     // what a write that was stopped left in staging there goes (see
@@ -334,7 +333,7 @@ pub(crate) async fn admit(
 }
 
 /// A refusal of a destination that holds its own marker: it is the
-/// destination on record, and what is refused is what it holds (its heads).
+/// destination on record, held open for read-only checks after refusal.
 pub(crate) struct Identified {
     error: anyhow::Error,
     /// Its store, held to the namespace in which the marker was found: what
@@ -358,7 +357,7 @@ impl std::fmt::Display for Identified {
 impl std::error::Error for Identified {}
 
 /// The store of the destination that `err`, a refusal of [`admit`], refused
-/// for what it holds (it holds its own marker), held to the namespace in
+/// after authenticating its marker, held to the namespace in
 /// which the marker was found; none for any other refusal.
 pub(crate) fn identified_store(err: &anyhow::Error) -> Option<Store> {
     err.downcast_ref::<Identified>()
