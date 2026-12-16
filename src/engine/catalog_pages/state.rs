@@ -131,6 +131,11 @@ impl State {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.bytes.digest().hash
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pieces(&self) -> &[Piece] {
         &self.pieces
     }

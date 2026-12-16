@@ -1560,6 +1560,13 @@ impl SqliteCatalog {
         if !mode.eq_ignore_ascii_case("delete") {
             return Err(anyhow!("The copy of the catalog cannot be made one file"));
         }
+        let page_size: u32 = snapshot.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let auto_vacuum: u32 =
+            snapshot.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        anyhow::ensure!(
+            page_size == crate::engine::catalog_pages::PAGE_SIZE && auto_vacuum == 0,
+            "the catalog snapshot must use 4 KiB pages and no auto-vacuum"
+        );
         // What is sealed opens as a catalog: one that a recovery would refuse
         // is never published.
         check_catalog_format(&snapshot)?;

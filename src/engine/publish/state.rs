@@ -58,8 +58,9 @@ async fn read_evidence(
             Err(err) => return Evidence::Unread(err),
         };
         let path = state_path(&directory, dest, generation);
-        match inspect(&path, &scratch, digest, manifest) {
-            Ok(evidence) => evidence,
+        match load_state(&path, &scratch, digest, manifest) {
+            Ok(Some(_)) => Evidence::Valid,
+            Ok(None) => Evidence::Lost,
             Err(err) => {
                 Evidence::Unread(err.context(format!("cannot read {}", escaped_path(&path))))
             }
@@ -69,12 +70,13 @@ async fn read_evidence(
     .unwrap_or_else(|err| Evidence::Unread(err.into()))
 }
 
-fn inspect(
+// Copy and authenticate the exact bytes the planner will consume.
+pub(super) fn load_state(
     path: &Path,
     scratch: &Scratch,
     digest: [u8; 32],
     manifest: BlobDigest,
-) -> Result<Evidence> {
+) -> Result<Option<State>> {
     let mut file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -84,34 +86,34 @@ fn inspect(
         Err(err)
             if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP) =>
         {
-            return Ok(Evidence::Lost);
+            return Ok(None);
         }
         Err(err) => return Err(err.into()),
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() < HEADER_LEN as u64 {
-        return Ok(Evidence::Lost);
+        return Ok(None);
     }
 
     let mut header = [0; HEADER_LEN];
     file.read_exact(&mut header)?;
     let Ok(len) = checked_len(&header, manifest) else {
-        return Ok(Evidence::Lost);
+        return Ok(None);
     };
     if metadata.len() != len {
-        return Ok(Evidence::Lost);
+        return Ok(None);
     }
 
-    let mut spool = scratch.spool();
+    let mut spool = scratch.bounded_spool(0);
     spool.write_all(&header)?;
     let remaining = len - HEADER_LEN as u64;
     if io::copy(&mut file.take(remaining + 1), &mut spool)? != remaining {
         return Err(anyhow!("publication state length changed during the read"));
     }
     match State::open(spool.finish(), digest, manifest) {
-        Ok(_) => Ok(Evidence::Valid),
+        Ok(state) => Ok(Some(state)),
         Err(err) if err.is::<io::Error>() || err.is::<TryReserveError>() => Err(err),
-        Err(_) => Ok(Evidence::Lost),
+        Err(_) => Ok(None),
     }
 }
 

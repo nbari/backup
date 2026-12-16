@@ -1,5 +1,3 @@
-// Paged publication starts using these codecs in a later step.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod catalog_pages;
 pub mod create;
 pub(crate) mod destination;

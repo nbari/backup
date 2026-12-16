@@ -73,7 +73,7 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    fn read(reader: &mut impl Read) -> Result<Self> {
+    pub(super) fn read(reader: &mut impl Read) -> Result<Self> {
         Ok(Self {
             piece: u32::from_be_bytes(array(reader)?),
             slot: u16::from_be_bytes(array(reader)?),
@@ -81,7 +81,8 @@ impl Run {
         })
     }
 
-    fn write(self, out: &mut impl Write) -> Result<()> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn write(self, out: &mut impl Write) -> Result<()> {
         let mut bytes = [0; RUN_LEN];
         let (piece, tail) = bytes.split_at_mut(4);
         let (slot, count) = tail.split_at_mut(2);
@@ -284,6 +285,7 @@ impl Write for ManifestOutput {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn seal_manifest(
     image: Image,
     pieces: &[Piece],

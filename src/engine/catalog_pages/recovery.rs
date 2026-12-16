@@ -1,0 +1,135 @@
+//! Assemble a checked image from a single destination's closure.
+
+use super::{ManifestAt, PAGE_SIZE, Piece, head::Head, manifest::Manifest, open_piece, work::Work};
+use crate::{
+    storage::{
+        BlobCopy, BlobStore, Namespace, ObjectKey, read_object,
+        spool::{Scratch, Spooled},
+    },
+    utils::{
+        crypto::BackupKeys,
+        hash::{BlobDigest, BlobDigester},
+    },
+};
+use anyhow::{Context as _, Result, anyhow, ensure};
+use rusqlite::{Connection, params};
+use std::{fs::File, io, os::unix::fs::FileExt as _};
+
+const SCHEMA: &str = "
+    CREATE TABLE Runs (
+        piece INTEGER NOT NULL,
+        page INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        count INTEGER NOT NULL,
+        PRIMARY KEY (piece, page)
+    ) WITHOUT ROWID;";
+
+pub(crate) async fn assemble(
+    store: &impl BlobStore,
+    head: Head,
+    keys: &BackupKeys,
+    scratch: &Scratch,
+    mut file: File,
+) -> Result<File> {
+    let namespace = Namespace::of(&keys.public_key);
+    let at = ManifestAt {
+        namespace: &namespace,
+        destination: head.destination,
+        generation: head.generation,
+    };
+    let sealed = fetch(
+        store,
+        ObjectKey::CatalogManifest(head.manifest),
+        head.manifest,
+        scratch,
+    )
+    .await?;
+    let manifest = Manifest::open(&sealed, head.manifest, &keys.private_key, at, scratch)?;
+    drop(sealed);
+    let image = manifest.image();
+    let grouped = group_runs(&manifest, scratch)?;
+    for (index, piece) in manifest.pieces().iter().copied().enumerate() {
+        let sealed = fetch(
+            store,
+            ObjectKey::CatalogPiece(piece.sealed),
+            piece.sealed,
+            scratch,
+        )
+        .await?;
+        let plain = open_piece(&sealed, piece, &keys.private_key, at.namespace, scratch)?;
+        place(&grouped.db, &file, index, piece, &plain)?;
+    }
+    let size = u64::from(image.pages) * u64::from(PAGE_SIZE);
+    ensure!(
+        file.metadata()?.len() == size,
+        "recovered catalog image length differs"
+    );
+    let mut digest = BlobDigester::default();
+    io::copy(&mut file, &mut digest)?;
+    let digest = digest.digest();
+    ensure!(
+        digest.len == size && digest.hash == image.digest,
+        "recovered catalog image digest differs"
+    );
+    head.verify_image(&keys.catalog_key, &digest.hash)?;
+    Ok(file)
+}
+
+async fn fetch(
+    store: &impl BlobStore,
+    key: ObjectKey,
+    digest: BlobDigest,
+    scratch: &Scratch,
+) -> Result<Spooled> {
+    match read_object(store, &key, digest, scratch).await? {
+        BlobCopy::Blob(blob) => Ok(blob),
+        BlobCopy::Gone => Err(anyhow!("{key} is gone")),
+        BlobCopy::Damaged => Err(anyhow!("{key} is damaged: its length or digest differs")),
+        BlobCopy::Unread(err) => Err(err.context(format!("cannot read {key}"))),
+    }
+}
+
+fn group_runs(manifest: &Manifest, scratch: &Scratch) -> Result<Work> {
+    let mut plan = Work::new(scratch.directory(), SCHEMA)?;
+    let tx = plan.db.transaction()?;
+    {
+        let mut insert = tx.prepare("INSERT INTO Runs VALUES (?1, ?2, ?3, ?4)")?;
+        let mut page = 0_u32;
+        for run in manifest.runs() {
+            let run = run?;
+            insert.execute(params![run.piece, page, run.slot, run.count])?;
+            page += u32::from(run.count);
+        }
+    }
+    tx.commit()?;
+    Ok(plan)
+}
+
+fn place(db: &Connection, file: &File, index: usize, piece: Piece, plain: &Spooled) -> Result<()> {
+    let mut runs =
+        db.prepare_cached("SELECT page, slot, count FROM Runs WHERE piece = ?1 ORDER BY page")?;
+    let mut rows = runs.query([u32::try_from(index)?])?;
+    let mut buffer = vec![0; usize::from(piece.pages.min(16)) * PAGE_SIZE as usize];
+    while let Some(row) = rows.next()? {
+        let page = u64::from(row.get::<_, u32>(0)?);
+        let slot = usize::from(row.get::<_, u16>(1)?) * PAGE_SIZE as usize;
+        let len = usize::from(row.get::<_, u16>(2)?) * PAGE_SIZE as usize;
+        let mut input = super::Reader {
+            blob: plain,
+            offset: slot as u64,
+        };
+        let mut offset = page * u64::from(PAGE_SIZE);
+        let mut left = len;
+        while left != 0 {
+            let n = left.min(buffer.len());
+            let bytes = buffer
+                .get_mut(..n)
+                .context("invalid recovery buffer length")?;
+            std::io::Read::read_exact(&mut input, bytes)?;
+            file.write_all_at(bytes, offset)?;
+            offset += n as u64;
+            left -= n;
+        }
+    }
+    Ok(())
+}

@@ -216,6 +216,15 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
 /// place (its marker is the destination's) is detached.
 #[tokio::test]
 async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
+    recover_from_s3(false).await
+}
+
+#[tokio::test]
+async fn a_paged_backup_is_recovered_from_an_s3_destination() -> Result<()> {
+    recover_from_s3(true).await
+}
+
+async fn recover_from_s3(paged: bool) -> Result<()> {
     use crate::engine::recover::Recovery;
     use zeroize::Zeroizing;
 
@@ -242,28 +251,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     let spelled = format!("s3://mock/bucket/{prefix}/");
     let mirror = format!("s3://mirror/bucket/{prefix}");
     let nowhere = format!("s3://nowhere/bucket/{prefix}");
-    {
-        let conn = rusqlite::Connection::open(cfg.join("t.db"))?;
-        let ident: Vec<u8> = conn.query_row(
-            "SELECT ident FROM Destinations WHERE target = ?1",
-            [&target],
-            |row| row.get(0),
-        )?;
-        let mut other = ident.clone();
-        if let Some(first) = other.first_mut() {
-            *first ^= 0xff;
-        }
-        conn.execute(
-            "INSERT INTO Destinations (kind, target, ident) VALUES ('s3', ?1, ?2)",
-            rusqlite::params![mirror, other],
-        )?;
-        for legacy in [&spelled, &nowhere] {
-            conn.execute(
-                "INSERT INTO Destinations (kind, target) VALUES ('s3', ?1)",
-                [legacy],
-            )?;
-        }
-    }
+    record_s3_aliases(&cfg, &target, &mirror, [&spelled, &nowhere])?;
     let keys = wkey::cached_keys(&cfg, "t")?;
     let request = |cfg: &PathBuf| -> Result<RunBackupRequest> {
         Ok(RunBackupRequest {
@@ -282,6 +270,10 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
         })
     };
     run(request(&cfg)?).await?;
+    if paged {
+        publish_paged_at(&cfg, &target, &phrase).await?;
+    }
+    let before = mock::shared().0.state().log.len();
     std::fs::remove_dir_all(&cfg)?;
 
     let other = tmp.path().join("other");
@@ -291,6 +283,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
         .recover(&format!("{target}/"), None, move || Ok(given))
         .await?;
     assert_eq!(recovered.at, target);
+    assert_eq!(recovered.generation, if paged { 2 } else { 1 });
     assert_eq!(recovered.version, 1);
     assert_eq!(recovered.rebound.held, Some(1));
     assert_eq!(recovered.rebound.moved_from, None);
@@ -314,6 +307,9 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
         b"kept in a bucket"
     );
 
+    if paged {
+        check_page_reads(&prefix, before);
+    }
     // The recovered catalog has no credit there: a run publishes again.
     let result = run(request(&other)?).await?;
     let report = result
@@ -325,12 +321,87 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     Ok(())
 }
 
+fn record_s3_aliases(
+    cfg: &std::path::Path,
+    target: &str,
+    mirror: &str,
+    legacy: [&str; 2],
+) -> Result<()> {
+    let conn = rusqlite::Connection::open(cfg.join("t.db"))?;
+    let ident: Vec<u8> = conn.query_row(
+        "SELECT ident FROM Destinations WHERE target = ?1",
+        [&target],
+        |row| row.get(0),
+    )?;
+    let mut other = ident.clone();
+    if let Some(first) = other.first_mut() {
+        *first ^= 0xff;
+    }
+    conn.execute(
+        "INSERT INTO Destinations (kind, target, ident) VALUES ('s3', ?1, ?2)",
+        rusqlite::params![mirror, other],
+    )?;
+    for legacy in legacy {
+        conn.execute(
+            "INSERT INTO Destinations (kind, target) VALUES ('s3', ?1)",
+            [legacy],
+        )?;
+    }
+    Ok(())
+}
+
+async fn publish_paged_at(cfg: &std::path::Path, target: &str, phrase: &str) -> Result<()> {
+    use crate::{
+        engine::catalog_pages::testing as pages,
+        storage::{DestinationKind, Namespace, Store},
+    };
+    let keys = pages::keys(phrase)?;
+    let namespace = Namespace::of(&keys.public_key);
+    let store = Store::open(DestinationKind::S3, target, &namespace)?
+        .ok_or_else(|| anyhow!("no S3 store"))?;
+    pages::publish_latest(&store, cfg, phrase, 2).await
+}
+
+fn check_page_reads(prefix: &str, before: usize) {
+    let state = mock::shared().0.state();
+    let requests = state
+        .log
+        .iter()
+        .skip(before)
+        .filter(|request| request.contains(prefix));
+    let mut pieces = std::collections::HashSet::new();
+    let mut manifests = 0;
+    for request in requests {
+        assert!(
+            request.starts_with("GET ") || request.starts_with("HEAD "),
+            "{request}"
+        );
+        if request.starts_with("GET ") && request.contains("/catalog-pieces/") {
+            assert!(pieces.insert(request), "piece fetched twice: {request}");
+        }
+        if request.starts_with("GET ") && request.contains("/catalog-manifests/") {
+            manifests += 1;
+        }
+    }
+    assert_eq!(manifests, 1);
+    assert_eq!(pieces.len(), 1);
+}
+
 /// A recovery reads again, before it puts the catalog in place, the markers
 /// of the other S3 destinations that told it which of them to detach: one
 /// that answered with the marker of the destination recovered from, and has
 /// its own again, is not detached.
 #[tokio::test]
 async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
+    markers_checked_before_install(false).await
+}
+
+#[tokio::test]
+async fn a_paged_recovery_reads_the_other_markers_again() -> Result<()> {
+    markers_checked_before_install(true).await
+}
+
+async fn markers_checked_before_install(paged: bool) -> Result<()> {
     use crate::engine::recover::Recovery;
     use std::sync::{
         Arc,
@@ -369,6 +440,9 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
         lock: CatalogLock::try_acquire(&cfg, "t")?,
     })
     .await?;
+    if paged {
+        publish_paged_at(&cfg, &target, &phrase).await?;
+    }
     std::fs::remove_dir_all(&cfg)?;
     let marker = |prefix: &str| {
         names_under(prefix)

@@ -5,10 +5,9 @@
 //! the recovery phrase: nothing else is needed. At the destination it reads,
 //! under the namespace that the phrase gives, the marker, then the head of
 //! the latest publication (or of the generation it is told), and checks both
-//! with the catalog key before it uses anything in them. The head names the
-//! sealed catalog by its length and BLAKE3: the catalog is read whole into a
-//! spool and taken only when it has them, its tag holds and it opens whole
-//! with the key it carries. Nothing before that is opened as a database.
+//! with the catalog key before it uses anything in them. The head names
+//! a sealed whole catalog or a manifest of sealed pieces. Both forms are
+//! checked and opened into a private file before SQLite sees the image.
 //!
 //! The catalog is opened in a staging directory of its own (the one `new`
 //! uses), checked (a backup catalog of this format, with the phrase's public
@@ -32,6 +31,10 @@
 use crate::{
     db::sqlite::{Destination, Rebound, RecoveredFrom, SqliteCatalog},
     engine::{
+        catalog_pages::{
+            head::{HEAD_LEN as PAGED_HEAD_LEN, Head as PagedHead},
+            recovery::assemble,
+        },
         create::{Staging, check_name, directory_of, ensure_names_free, put_in_place},
         lock::CatalogLock,
         published::{HEAD_LEN, Head, MARKER_LEN, open_catalog, read_marker},
@@ -47,7 +50,7 @@ use crate::{
         hash::BlobDigest,
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use bip39::{Language, Mnemonic};
 use std::{
     os::unix::fs::OpenOptionsExt,
@@ -158,10 +161,13 @@ impl Recovery {
             ));
         }
 
-        let found = Found::at(kind, from, generation, &keys, &self.config_dir).await?;
+        let found = Found::at(kind, from, generation, &keys).await?;
         let staging = Staging::make(&self.config_dir, &self.name)?;
         let staged = async {
-            let on_record = found.open_into(&staging, &keys)?;
+            let on_record = found
+                .open_into(&staging, &keys, &self.config_dir)
+                .await
+                .with_context(|| format!("cannot recover the catalog at {from}"))?;
             let probed = found.probe(&on_record, &keys).await;
             let staged = found.adopt(&staging, from, &on_record, &probed)?;
             found.unchanged(&staged, &keys, &on_record, &probed).await?;
@@ -181,8 +187,8 @@ impl Recovery {
         put_in_place(&staging, &db_path, &keys)?;
         Ok(Recovered {
             db_path,
-            generation: found.head.generation.get(),
-            version: found.head.version,
+            generation: found.head.generation().get(),
+            version: found.head.version(),
             newer: found.newer,
             at: staged.shown,
             rebound: staged.rebound,
@@ -326,14 +332,76 @@ async fn newer_head(
         .ok()
         .flatten()
         .filter(|newest| *newest > asked)?;
-    let bytes = store
-        .get_whole(&ObjectKey::Head(newest), u64::try_from(HEAD_LEN).ok()?)
+    read_head(store, keys, ident, newest)
         .await
-        .ok()?;
-    Head::decode(&keys.catalog_key, &bytes, newest)
         .ok()
-        .filter(|head| head.destination == ident)
         .map(|_| newest.get())
+}
+
+enum RecoveryHead {
+    Whole(Head),
+    Paged(PagedHead),
+}
+
+impl RecoveryHead {
+    fn generation(&self) -> Generation {
+        match self {
+            Self::Whole(head) => head.generation,
+            Self::Paged(head) => head.generation,
+        }
+    }
+
+    fn version(&self) -> u64 {
+        match self {
+            Self::Whole(head) => head.version,
+            Self::Paged(head) => head.version,
+        }
+    }
+
+    fn evidence(&self) -> (BlobDigest, Option<[u8; 32]>) {
+        match self {
+            Self::Whole(head) => (
+                BlobDigest {
+                    len: head.catalog_len,
+                    hash: head.catalog_digest,
+                },
+                None,
+            ),
+            Self::Paged(head) => (head.manifest, Some(head.image_commitment)),
+        }
+    }
+}
+
+async fn read_head(
+    store: &Store,
+    keys: &BackupKeys,
+    ident: [u8; 16],
+    generation: Generation,
+) -> Result<(RecoveryHead, [u8; 32])> {
+    let key = ObjectKey::Head(generation);
+    let size = store.head(&key).await?.context("head is gone")?.size;
+    let size = usize::try_from(size)?;
+    anyhow::ensure!(
+        matches!(size, HEAD_LEN | PAGED_HEAD_LEN),
+        "invalid head length"
+    );
+    let bytes = store.get_whole(&key, size as u64).await?;
+    let head = if size == PAGED_HEAD_LEN {
+        RecoveryHead::Paged(PagedHead::decode(
+            &keys.catalog_key,
+            &bytes,
+            generation,
+            ident,
+        )?)
+    } else {
+        let head = Head::decode(&keys.catalog_key, &bytes, generation)?;
+        anyhow::ensure!(
+            head.destination == ident,
+            "head {generation} was published at another destination of this backup",
+        );
+        RecoveryHead::Whole(head)
+    };
+    Ok((head, *blake3::hash(&bytes).as_bytes()))
 }
 
 /// A recovered catalog in its staging directory, adopted.
@@ -361,7 +429,7 @@ enum Binding {
 }
 
 /// What a recovery found at the destination, authenticated: its identity, the
-/// head it recovers by, and the sealed catalog that head names.
+/// head it recovers by, and the store that holds the image.
 struct Found {
     ident: [u8; 16],
     /// How the destination read is known.
@@ -372,21 +440,19 @@ struct Found {
     /// an older one was asked for and the newest there is a head of this
     /// destination.
     newer: Option<u64>,
-    head: Head,
+    head: RecoveryHead,
     head_digest: [u8; 32],
-    sealed: crate::storage::spool::Spooled,
 }
 
 impl Found {
     /// Read and check, at the destination `from` of the backup that `keys`
     /// are of, the marker, the head of `generation` (the latest without
-    /// one), and the sealed catalog it names, spooled in `config_dir`.
+    /// one).
     async fn at(
         kind: DestinationKind,
         from: &str,
         generation: Option<u64>,
         keys: &BackupKeys,
-        config_dir: &Path,
     ) -> Result<Self> {
         let namespace = Namespace::of(&keys.public_key);
         let store = Store::open(kind, from, &namespace)
@@ -429,70 +495,38 @@ impl Found {
                 (asked, newer_head(&store, keys, ident, asked).await)
             }
         };
-        let bytes = store
-            .get_whole(&ObjectKey::Head(generation), u64::try_from(HEAD_LEN)?)
+        let (head, head_digest) = read_head(&store, keys, ident, generation)
             .await
-            .map_err(|err| anyhow!("{from}: head {generation}: {err:#}"))?;
-        let head = Head::decode(&keys.catalog_key, &bytes, generation)
-            .map_err(|err| anyhow!("{from}: {err:#}"))?;
-        if head.destination != ident {
-            return Err(anyhow!(
-                "{from}: head {generation} was published at another destination of this backup"
-            ));
-        }
-
-        let scratch = Scratch::ready(config_dir.to_path_buf())?;
-        let digest = BlobDigest {
-            len: head.catalog_len,
-            hash: head.catalog_digest,
-        };
-        let sealed =
-            match read_object(&store, &ObjectKey::Catalog(generation), digest, &scratch).await? {
-                BlobCopy::Blob(sealed) => sealed,
-                BlobCopy::Gone => {
-                    return Err(anyhow!(
-                        "{from}: the catalog of generation {generation} is gone"
-                    ));
-                }
-                BlobCopy::Damaged => {
-                    return Err(anyhow!(
-                        "{from}: the catalog of generation {generation} is damaged: it is not \
-                         the one its head names"
-                    ));
-                }
-                BlobCopy::Unread(err) => {
-                    return Err(anyhow!(
-                        "{from}: cannot read the catalog of generation {generation}: {err:#}"
-                    ));
-                }
-            };
+            .with_context(|| format!("{from}: head {generation}"))?;
         Ok(Self {
             ident,
             binding,
             store,
             newer,
             head,
-            head_digest: *blake3::hash(&bytes).as_bytes(),
-            sealed,
+            head_digest,
         })
     }
 
-    /// Open the sealed catalog into `staging` and check it: the destinations
-    /// on record in it.
-    fn open_into(&self, staging: &Staging, keys: &BackupKeys) -> Result<Vec<Destination>> {
+    /// Reconstruct the image in staging before opening it as a catalog.
+    async fn open_into(
+        &self,
+        staging: &Staging,
+        keys: &BackupKeys,
+        config_dir: &Path,
+    ) -> Result<Vec<Destination>> {
         let path = staging.catalog();
         let file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        let file = open_catalog(
-            &self.sealed,
-            &keys.private_key,
-            &keys.catalog_key,
-            self.head.generation,
-            file,
-        )?;
+        let scratch = Scratch::ready(config_dir.to_path_buf())?;
+        let file = match self.head {
+            RecoveryHead::Whole(head) => self.open_whole(head, keys, &scratch, file).await?,
+            RecoveryHead::Paged(head) => assemble(&self.store, head, keys, &scratch, file).await?,
+        };
         file.sync_all()?;
         drop(file);
 
@@ -503,7 +537,49 @@ impl Found {
                 "the recovered catalog is not of this recovery phrase"
             ));
         }
+        catalog.check()?;
         catalog.destinations()
+    }
+
+    async fn open_whole(
+        &self,
+        head: Head,
+        keys: &BackupKeys,
+        scratch: &Scratch,
+        file: std::fs::File,
+    ) -> Result<std::fs::File> {
+        let generation = head.generation;
+        let (digest, _) = self.head.evidence();
+        let sealed = match read_object(
+            &self.store,
+            &ObjectKey::Catalog(generation),
+            digest,
+            scratch,
+        )
+        .await?
+        {
+            BlobCopy::Blob(sealed) => sealed,
+            BlobCopy::Gone => {
+                return Err(anyhow!("the catalog of generation {generation} is gone"));
+            }
+            BlobCopy::Damaged => {
+                return Err(anyhow!(
+                    "the catalog of generation {generation} is damaged: it is not the one its head names"
+                ));
+            }
+            BlobCopy::Unread(err) => {
+                return Err(err.context(format!(
+                    "cannot read the catalog of generation {generation}"
+                )));
+            }
+        };
+        open_catalog(
+            &sealed,
+            &keys.private_key,
+            &keys.catalog_key,
+            generation,
+            file,
+        )
     }
 
     /// What the marker at each other S3 destination on record says, when the
@@ -547,15 +623,16 @@ impl Found {
                 (at, Vec::new(), aliases, unread)
             }
         };
+        let (sealed, image_commitment) = self.head.evidence();
         let rebound = catalog.adopt_recovered(&RecoveredFrom {
             ident: self.ident,
             target: &at,
             aliases: &aliases,
-            generation: self.head.generation.get(),
+            generation: self.head.generation().get(),
             head_digest: self.head_digest,
-            catalog: self.sealed.digest(),
-            image_commitment: None,
-            latest_version: self.head.version,
+            catalog: sealed,
+            image_commitment,
+            latest_version: self.head.version(),
         })?;
         let destinations = catalog.destinations()?;
         drop(catalog);
@@ -705,6 +782,7 @@ impl Found {
 
 #[cfg(test)]
 mod tests {
+    mod paged;
     use super::*;
     use crate::engine::{
         create::{CreateBackupRequest, created as create},
@@ -813,6 +891,20 @@ mod tests {
             out: &Path,
             version: Option<i64>,
         ) -> Result<(Vec<u8>, Vec<u8>)> {
+            self.restore_version(cfg, out, version).await?;
+            let at = out.join(self.src.strip_prefix("/")?);
+            Ok((
+                fs::read(at.join("a.txt"))?,
+                fs::read(at.join("dir").join("b.bin"))?,
+            ))
+        }
+
+        async fn restore_version(
+            &self,
+            cfg: &Path,
+            out: &Path,
+            version: Option<i64>,
+        ) -> Result<()> {
             let selection =
                 select(cfg, "t", None, version)?.ok_or_else(|| anyhow!("no version"))?;
             let mnemonic = Mnemonic::parse_in_normalized(Language::English, &self.phrase)?;
@@ -828,11 +920,7 @@ mod tests {
             )
             .await?;
             assert!(report.failed.is_empty(), "{:?}", report.failed);
-            let at = out.join(self.src.strip_prefix("/")?);
-            Ok((
-                fs::read(at.join("a.txt"))?,
-                fs::read(at.join("dir").join("b.bin"))?,
-            ))
+            Ok(())
         }
     }
 
@@ -1075,7 +1163,19 @@ mod tests {
     /// there is detached, its records kept.
     #[tokio::test]
     async fn a_moved_disk_takes_the_path_it_is_at() -> Result<()> {
+        moved_disk(false).await
+    }
+
+    #[tokio::test]
+    async fn a_paged_recovery_takes_the_moved_disk_at_its_current_path() -> Result<()> {
+        moved_disk(true).await
+    }
+
+    async fn moved_disk(paged: bool) -> Result<()> {
         let fx = fixture().await?;
+        if paged {
+            paged::publish_latest(&fx, 2).await?;
+        }
         let (a, b) = (fx.dest(0)?, fx.dest(1)?);
         let a_out = fs::read(fx.src.join("a.txt"))?;
         // Only the first disk is left, and it is mounted where the second was.
