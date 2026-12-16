@@ -745,13 +745,29 @@ async fn paged_publication_sweep_keeps_foreign_names() -> Result<()> {
         directory.join("0.catalog"),
         directory.join("0.1.state"),
         directory.join("1.+1.state"),
+        directory.join("notes.copying"),
+        directory.join("0.1.state.copying"),
+        directory.join("1.1.state.copying.copying"),
     ];
     for path in &foreign {
         fs::write(path, b"personal notes")?;
     }
+    // Copies stopped before they were renamed into place.
+    let stopped = [
+        directory.join("7.1.state.copying"),
+        directory.join("7.1.manifest.copying"),
+        directory.join(format!("7.shared.{}.piece.copying", "a".repeat(64))),
+        directory.join(format!("7.1.{}.piece.copying", "b".repeat(64))),
+    ];
+    for path in &stopped {
+        fs::write(path, b"short")?;
+    }
     run_again(&fx).await?;
     for path in &foreign {
         assert_eq!(fs::read(path)?, b"personal notes");
+    }
+    for path in &stopped {
+        assert!(!path.exists(), "{}", path.to_string_lossy());
     }
     paged(run_again(&fx)).await?;
     assert_eq!(acked(&fx)?, [3]);

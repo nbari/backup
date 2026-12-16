@@ -240,7 +240,8 @@ pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Resu
         let entry = entry?;
         let name = entry.file_name();
         if name.to_str().is_some_and(|name| {
-            is_per_destination(name) && !kept.contains(name)
+            is_copying(name)
+                || is_per_destination(name) && !kept.contains(name)
                 || piece_owner(name).is_some_and(|(generation, owner)| {
                     owner.is_none_or(|dest| !attempts.contains(&(generation, dest)))
                 })
@@ -255,6 +256,25 @@ pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Resu
         sync_directory(&directory.path)?;
     }
     Ok(())
+}
+
+const COPYING: &str = ".copying";
+
+/// The temporary name a kept file is copied to before it is renamed into
+/// place.
+pub(super) fn copying(kept: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let mut name = kept
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
+        .to_os_string();
+    name.push(COPYING);
+    Ok(kept.with_file_name(name))
+}
+
+/// A copy stopped before it was renamed into place: never needed again.
+fn is_copying(name: &str) -> bool {
+    name.strip_suffix(COPYING)
+        .is_some_and(|kept| is_per_destination(kept) || piece_owner(kept).is_some())
 }
 
 fn is_per_destination(name: &str) -> bool {

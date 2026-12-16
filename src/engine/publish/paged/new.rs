@@ -568,16 +568,29 @@ fn keep_link(
     }
 }
 
+/// Copies `from` to `to` through a temporary name, so that `to` names only
+/// a whole, synced copy: a stop leaves the temporary name, which the sweep
+/// removes, and never a file at `to` that is short or not yet durable.
 fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
+    let temporary = state::copying(to)?;
     let mut source = File::open(from)?;
-    let mut copy = create_kept(to)?;
-    // A stop can leave a short file here. Resume checks its length and digest.
-    let result = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
-    if result.is_err() {
-        drop(copy);
-        if let Err(err) = super::super::remove_file(to) {
-            tracing::warn!("{err:#}");
-        }
+    let mut copy = create_kept(&temporary)?;
+    let result = io::copy(&mut source, &mut copy)
+        .and_then(|_| copy.sync_all())
+        .and_then(|()| {
+            drop(copy);
+            // The private publication directory is changed under the backup
+            // lock, so nothing else can take `to` in between.
+            match fs::symlink_metadata(to) {
+                Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(&temporary, to),
+                Err(err) => Err(err),
+            }
+        });
+    if result.is_err()
+        && let Err(err) = super::super::remove_file(&temporary)
+    {
+        tracing::warn!("{err:#}");
     }
     result
 }
@@ -652,6 +665,7 @@ mod tests {
             })?;
             assert_eq!(fs::read(&own)?, b"sealed piece");
             assert_ne!(fs::metadata(&shared)?.ino(), fs::metadata(&own)?.ino());
+            assert!(!state::copying(&own)?.exists());
             assert_eq!(
                 keep_link(&shared, &own, |_, _| Err(io::Error::from_raw_os_error(
                     errno
@@ -661,6 +675,8 @@ mod tests {
                 .kind(),
                 io::ErrorKind::AlreadyExists
             );
+            assert_eq!(fs::read(&own)?, b"sealed piece");
+            assert!(!state::copying(&own)?.exists());
             fs::remove_file(&own)?;
         }
         Ok(())
