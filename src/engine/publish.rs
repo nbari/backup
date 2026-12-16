@@ -35,17 +35,20 @@ use anyhow::{Result, anyhow};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, Write},
+    io::{self, Read as _, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tracing::warn;
 use x25519_dalek::PublicKey;
 
+mod paged;
 mod state;
 
 #[cfg(test)]
 pub(in crate::engine) mod tests;
+#[cfg(test)]
+pub(in crate::engine) use paged::testing as paged_testing;
 
 pub(super) use state::{
     Evidence, credited_evidence, pending_state_evidence, withdraw_publication_credit,
@@ -108,57 +111,8 @@ impl Published {
 /// # Errors
 /// Returns an error if the catalog cannot be read or written.
 pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
-    let mut troubles = resume_paged(publisher, outlets).await?;
+    let mut troubles = paged::resume(publisher, outlets).await?;
     troubles.extend(resume_whole(publisher, outlets).await?);
-    Ok(troubles)
-}
-
-async fn resume_paged(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
-    let pending = publisher
-        .recorder
-        .call(SqliteCatalog::pending_paged_publications)
-        .await?;
-    if pending.is_empty() {
-        return Ok(Vec::new());
-    }
-    let credits = publisher
-        .recorder
-        .call(SqliteCatalog::credited_publications)
-        .await?;
-    let mut troubles = Vec::new();
-    let mut cancelled_reuse = HashSet::new();
-    for attempt in pending {
-        let dest_id = attempt.publication.dest_id;
-        let Some(outlet) = outlets.iter().find(|outlet| outlet.dest_id == dest_id) else {
-            continue;
-        };
-        if attempt.publication.base.is_some() && cancelled_reuse.contains(&dest_id) {
-            continue;
-        }
-        let generation = attempt.generation;
-        let reason = match state::pending_evidence(publisher, attempt, &credits).await {
-            // Paged ciphertext is sent once the page publisher is wired.
-            Evidence::Valid => "the paged publication awaits upload".to_string(),
-            Evidence::Unread(err) => format!("{err:#}"),
-            Evidence::Lost => {
-                publisher
-                    .recorder
-                    .call(move |records| {
-                        records.require_fresh_publication(dest_id, Some(generation))
-                    })
-                    .await?;
-                cancelled_reuse.insert(dest_id);
-                continue;
-            }
-        };
-        troubles.push((
-            dest_id,
-            format!(
-                "generation {generation} of the catalog is pending at {}: {reason}",
-                outlet.name
-            ),
-        ));
-    }
     Ok(troubles)
 }
 
@@ -262,6 +216,11 @@ pub(crate) async fn publish(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
 ) -> Result<Published> {
+    #[cfg(test)]
+    if paged::testing::enabled() {
+        return paged::publish(publisher, outlets).await;
+    }
+
     let pending = publisher
         .recorder
         .call(SqliteCatalog::pending_paged_publications)
@@ -593,52 +552,11 @@ impl PublicationDir {
     async fn kept(&self, publication: &PendingPublication, scratch: &Scratch) -> Kept {
         let (directory, scratch) = (self.clone(), scratch.clone());
         let (generation, digest) = (publication.generation, publication.catalog);
-        tokio::task::spawn_blocking(move || directory.read_kept(generation, digest, &scratch))
-            .await
-            .unwrap_or_else(|err| Kept::Unread(err.into()))
-    }
-
-    fn read_kept(&self, generation: u64, digest: BlobDigest, scratch: &Scratch) -> Kept {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let path = self.file(generation);
-        let unread = |err: io::Error| {
-            Kept::Unread(anyhow!(
-                "cannot read the sealed catalog {}: {err}",
-                escaped_path(&path)
-            ))
-        };
-        let mut file = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
-            Ok(file) => file,
-            // Not there, or a link: nothing that can be the catalog.
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || err.raw_os_error() == Some(libc::ELOOP) =>
-            {
-                return Kept::Lost;
-            }
-            Err(err) => return unread(err),
-        };
-        match file.metadata() {
-            Ok(metadata) if !metadata.is_file() => return Kept::Lost,
-            Ok(metadata) if metadata.len() != digest.len => return Kept::Lost,
-            Ok(_) => {}
-            Err(err) => return unread(err),
-        }
-        let mut spool = scratch.spool();
-        if let Err(err) = io::copy(&mut file, &mut spool) {
-            return unread(err);
-        }
-        let kept = spool.finish();
-        if kept.digest() == digest {
-            Kept::Found(kept)
-        } else {
-            Kept::Lost
-        }
+        tokio::task::spawn_blocking(move || {
+            read_kept(&directory.file(generation), digest, &scratch)
+        })
+        .await
+        .unwrap_or_else(|err| Kept::Unread(err.into()))
     }
 
     /// Let the kept catalog of `generation` go, if it is there. What cannot
@@ -683,6 +601,47 @@ impl PublicationDir {
         if let Err(err) = swept {
             warn!("{err:#}");
         }
+    }
+}
+
+fn read_kept(path: &Path, digest: BlobDigest, scratch: &Scratch) -> Kept {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let unread = |err: io::Error| {
+        Kept::Unread(anyhow!(
+            "cannot read the kept publication file {}: {err}",
+            escaped_path(path)
+        ))
+    };
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        // Not there, or a link: nothing that can be the catalog.
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Kept::Lost;
+        }
+        Err(err) => return unread(err),
+    };
+    match file.metadata() {
+        Ok(metadata) if !metadata.is_file() => return Kept::Lost,
+        Ok(metadata) if metadata.len() != digest.len => return Kept::Lost,
+        Ok(_) => {}
+        Err(err) => return unread(err),
+    }
+    let mut spool = scratch.spool();
+    if let Err(err) = io::copy(&mut file.take(digest.len.saturating_add(1)), &mut spool) {
+        return unread(err);
+    }
+    let kept = spool.finish();
+    if kept.digest() == digest {
+        Kept::Found(kept)
+    } else {
+        Kept::Lost
     }
 }
 

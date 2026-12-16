@@ -323,3 +323,85 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn paged_publication_admits_a_late_recovered_sibling_by_image_commitment() -> Result<()> {
+    use crate::engine::{destination, publish::paged_testing::paged};
+    use crate::storage::Store;
+
+    let fx = fixture().await?;
+    paged(run_in(&fx.cfg)).await?;
+    fs::write(fx.src.join("a.txt"), b"edited")?;
+    paged(run_in(&fx.cfg)).await?;
+    let a = fx.dest(0)?;
+    let b = fx.dest(1)?;
+    let namespace = namespace_dir(b)?;
+    let tip = namespace.join("heads/3");
+    let genuine = fs::read(&tip)?;
+    let away = fx.tmp.path().join("away");
+    fs::rename(b, &away)?;
+    let cfg = fx.other_host("recovered")?;
+    let recovered = fx.recover(&cfg, a, Some(3), &fx.phrase).await?;
+    assert_eq!(recovered.generation, 3);
+    let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+    assert_eq!(catalog.credited_publications()?, []);
+    let destinations = catalog.destinations()?;
+    let sibling = destinations
+        .iter()
+        .find(|dest| Path::new(&dest.target) == b)
+        .context("missing sibling")?;
+    let ident = sibling.ident.context("missing sibling marker")?;
+    assert!(
+        sibling
+            .heads
+            .floor
+            .is_some_and(|(generation, _)| generation < 3)
+    );
+    assert!(catalog.head_evidence(sibling.id, 3)?.ours.is_none());
+
+    fs::rename(away, b)?;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    let generation = Generation::new(3)?;
+    let valid = crate::engine::catalog_pages::head::Head::decode(
+        &keys.catalog_key,
+        &genuine,
+        generation,
+        ident,
+    )?;
+    let unrelated = crate::engine::catalog_pages::head::Head {
+        image_commitment: [7; 32],
+        ..valid
+    };
+    fs::write(&tip, unrelated.encode(&keys.catalog_key)?)?;
+    let namespace = Namespace::of(&catalog.public_key()?);
+    let lock = CatalogLock::try_acquire(&cfg, "t")?;
+    let store =
+        Store::open(sibling.kind, &sibling.target, &namespace)?.context("sibling store missing")?;
+    assert!(
+        destination::admit(&catalog, sibling, &store, &keys.catalog_key)
+            .await
+            .is_err()
+    );
+    assert_eq!(catalog.credited_publications()?, []);
+
+    fs::write(&tip, &genuine)?;
+    let store =
+        Store::open(sibling.kind, &sibling.target, &namespace)?.context("sibling store missing")?;
+    let admitted = destination::admit(&catalog, sibling, &store, &keys.catalog_key).await?;
+    assert_eq!(admitted.seen, 3);
+    assert_eq!(catalog.credited_publications()?, []);
+    drop(lock);
+    paged(run_in(&cfg)).await?;
+    let credits = catalog.credited_publications()?;
+    assert!(matches!(credits.as_slice(), [first, second]
+        if [first, second].iter().all(|credit| credit.generation == 4 && credit.state_digest.is_some())));
+    let original = fs::read(fx.src.join("dir").join("b.bin"))?;
+    fs::remove_dir_all(&fx.src)?;
+    for (version, bytes) in [(2, b"the first file".as_slice()), (3, b"edited".as_slice())] {
+        let into = fx.tmp.path().join(format!("restore-{version}"));
+        let (changed, steady) = fx.restored(&cfg, &into, Some(version)).await?;
+        assert_eq!(changed, bytes);
+        assert_eq!(steady, original);
+    }
+    Ok(())
+}

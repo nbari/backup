@@ -997,6 +997,7 @@ struct Repair<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod paged_publication;
     use super::*;
     use crate::{
         engine::{

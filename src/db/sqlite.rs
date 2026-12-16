@@ -345,6 +345,18 @@ pub(crate) struct PendingPagedPublication {
     pub publication: PagedPublication,
 }
 
+/// A generation burned before a snapshot. Only the command that reserved it
+/// can record a new intent for it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PublicationReservation(u64);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PublicationReservation {
+    pub(crate) fn generation(&self) -> u64 {
+        self.0
+    }
+}
+
 /// A publication of the catalog that is not confirmed everywhere it was
 /// meant for yet: what it is, and where it is still to be confirmed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1291,6 +1303,20 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    /// Give up one paged attempt while retaining its exact head evidence.
+    pub(crate) fn cancel_paged_publication(&self, dest_id: i64, generation: u64) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE PublicationHeads SET state = 'cancelled'
+             WHERE dest_id = ?1 AND gen = ?2 AND state = 'pending' AND state_digest IS NOT NULL",
+            params![dest_id, i64::try_from(generation)?],
+        )?;
+        finish_publications(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Give up the pending publication `generation`, whose sealed catalog is
     /// lost before it was confirmed everywhere: its heads still to be
     /// confirmed go, and its generation is never used again. The destinations
@@ -1631,12 +1657,31 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    /// Burn a paged generation without changing what any destination owes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reserve_paged_generation(
+        &self,
+        seen: u64,
+    ) -> Result<Option<PublicationReservation>> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let allocated: i64 =
+            tx.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
+        let generation = u64::try_from(allocated)?.max(seen).saturating_add(1);
+        if generation > GENERATION_MAX.unsigned_abs() {
+            return Ok(None);
+        }
+        allocate_publication(&tx, i64::try_from(generation)?)?;
+        tx.commit()?;
+        Ok(Some(PublicationReservation(generation)))
+    }
+
     /// Record a paged generation and the exact objects and baseline at each
     /// destination. The whole image commitment is common to all its heads.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record_paged_publication(
         &self,
-        generation: u64,
+        PublicationReservation(generation): PublicationReservation,
         latest_version: u64,
         image_commitment: &[u8; 32],
         publications: &[PagedPublication],
@@ -1644,7 +1689,6 @@ impl SqliteCatalog {
         let generation = i64::try_from(generation)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        allocate_publication(&tx, generation)?;
         tx.execute(
             "INSERT INTO Publications (gen, image_commitment, latest_version, state)
              VALUES (?1, ?2, ?3, 'pending')",
@@ -5004,12 +5048,20 @@ mod tests {
         }
     }
 
+    fn reserve(catalog: &SqliteCatalog, generation: u64) -> Result<PublicationReservation> {
+        let reservation = catalog
+            .reserve_paged_generation(generation - 1)?
+            .ok_or_else(|| anyhow!("no generation left"))?;
+        assert_eq!(reservation.generation(), generation);
+        Ok(reservation)
+    }
+
     #[test]
     fn publication_state_withdrawal_cancels_reuse_and_keeps_exact_head_evidence() -> Result<()> {
         let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
         let version = u64::try_from(scan(&catalog, &[])?)?;
         let first = paged(a, 1);
-        catalog.record_paged_publication(1, version, &[7; 32], &[first])?;
+        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[7; 32], &[first])?;
         assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
         assert_eq!(
             catalog
@@ -5026,7 +5078,12 @@ mod tests {
             digest: first.state_digest,
         });
         let independent = paged(b, 3);
-        catalog.record_paged_publication(2, version, &[8; 32], &[reuse, independent])?;
+        catalog.record_paged_publication(
+            reserve(&catalog, 2)?,
+            version,
+            &[8; 32],
+            &[reuse, independent],
+        )?;
 
         catalog.withdraw_credit(a, 1, &[])?;
         assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
@@ -5036,17 +5093,17 @@ mod tests {
         assert!(catalog.acknowledge(2, a, &reuse.head).is_err());
         assert!(
             catalog
-                .record_paged_publication(3, version, &[9; 32], &[reuse])
+                .record_paged_publication(reserve(&catalog, 3)?, version, &[9; 32], &[reuse])
                 .is_err()
         );
-        assert_eq!(catalog.next_generation(0)?, Some(3));
+        assert_eq!(catalog.next_generation(0)?, Some(4));
         assert_eq!(catalog.head_evidence(a, 2)?.ours, Some(reuse.head));
         let saved = catalog.destinations()?;
         assert!(matches!(saved.as_slice(), [d, _] if d.heads.floor == Some((1, first.head))));
 
         let fresh = paged(a, 4);
-        catalog.record_paged_publication(3, version, &[9; 32], &[fresh])?;
-        catalog.acknowledge(3, a, &fresh.head)?;
+        catalog.record_paged_publication(reserve(&catalog, 4)?, version, &[9; 32], &[fresh])?;
+        catalog.acknowledge(4, a, &fresh.head)?;
         catalog.withdraw_credit(a, 1, &[])?;
         catalog.settle_publications()?;
         assert_eq!(catalog.owed_publication(&[a])?, Vec::<i64>::new());
@@ -5054,7 +5111,7 @@ mod tests {
         assert_eq!(catalog.head_evidence(a, 2)?.ours, Some(reuse.head));
         assert!(
             matches!(catalog.credited_publications()?.as_slice(), [credit]
-            if credit.generation == 3 && credit.state_digest == Some(fresh.state_digest))
+            if credit.generation == 4 && credit.state_digest == Some(fresh.state_digest))
         );
         Ok(())
     }
@@ -5064,11 +5121,11 @@ mod tests {
         let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
         let version = u64::try_from(scan(&catalog, &[])?)?;
         let (one, two) = (paged(a, 1), paged(b, 2));
-        catalog.record_paged_publication(1, version, &[7; 32], &[one, two])?;
+        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[7; 32], &[one, two])?;
         catalog.acknowledge(1, a, &one.head)?;
         catalog.acknowledge(1, b, &two.head)?;
         let pending = paged(b, 3);
-        catalog.record_paged_publication(2, version, &[8; 32], &[pending])?;
+        catalog.record_paged_publication(reserve(&catalog, 2)?, version, &[8; 32], &[pending])?;
         catalog.raise_floor(b, 2, &pending.head)?;
         let source = "/mnt/a";
         let ident = idents_of(&[source.to_string()])

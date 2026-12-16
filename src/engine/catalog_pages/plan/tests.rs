@@ -71,7 +71,11 @@ impl Fixture {
         index: usize,
         at: ManifestAt<'_>,
     ) -> Result<(Manifest, State)> {
-        let (sealed, state) = plan.finish(index, &self.public, at, &self.scratch)?;
+        let SealedPlan {
+            manifest: sealed,
+            state,
+            ..
+        } = plan.finish(index, &self.public, at, &self.scratch)?;
         Ok((
             Manifest::open(&sealed, sealed.digest(), &self.secret, at, &self.scratch)?,
             State::open(state.clone(), state.digest().hash, sealed.digest())?,

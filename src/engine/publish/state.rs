@@ -133,28 +133,6 @@ pub(in crate::engine) async fn pending_state_evidence(
     .await
 }
 
-pub(super) async fn pending_evidence(
-    publisher: &Publisher<'_>,
-    pending: PendingPagedPublication,
-    credits: &[CreditedPublication],
-) -> Evidence {
-    let at = (publisher.config_dir, publisher.name);
-    let publication = pending.publication;
-    let own = pending_state_evidence(at, publisher.scratch, pending).await;
-    let (Evidence::Valid, Some(base)) = (&own, publication.base) else {
-        return own;
-    };
-    let Some(credit) = credits.iter().find(|credit| {
-        credit.dest_id == publication.dest_id
-            && !credit.fresh_required
-            && credit.generation == base.generation
-            && credit.state_digest == Some(base.digest)
-    }) else {
-        return Evidence::Lost;
-    };
-    credited_evidence(at, publisher.scratch, *credit).await
-}
-
 /// Take off credit, preserving pending attempts whose checked state was
 /// built from fresh pieces. The ledger cancels the rest with the withdrawal.
 pub(in crate::engine) async fn withdraw_publication_credit(
@@ -240,7 +218,7 @@ fn state_name(dest: i64, generation: u64) -> String {
     format!("{generation}.{dest}.state")
 }
 
-fn manifest_name(dest: i64, generation: u64) -> String {
+pub(super) fn manifest_name(dest: i64, generation: u64) -> String {
     format!("{generation}.{dest}.manifest")
 }
 
@@ -256,20 +234,23 @@ pub(super) fn keep_state(
 
 pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Result<()> {
     let mut kept = HashSet::new();
+    let mut attempts = HashSet::new();
     for (dest, generation, pending) in catalog.kept_paged_publications()? {
         kept.insert(state_name(dest, generation));
         if pending {
             kept.insert(manifest_name(dest, generation));
+            attempts.insert((generation, dest));
         }
     }
     let mut removed = false;
     for entry in fs::read_dir(&directory.path)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| is_per_destination(name) && !kept.contains(name))
-        {
+        if name.to_str().is_some_and(|name| {
+            name.starts_with(KEEP_TEMP_PREFIX)
+                || is_per_destination(name) && !kept.contains(name)
+                || piece_owner(name).is_some_and(|owner| !attempts.contains(&owner))
+        }) {
             match remove_file(&entry.path()) {
                 Ok(()) => removed = true,
                 Err(err) => tracing::warn!("{err:#}"),
@@ -297,4 +278,22 @@ fn is_per_destination(name: &str) -> bool {
         "manifest" => manifest_name(dest, generation),
         _ => return false,
     }
+}
+
+// The publisher links each newly sealed piece into each attempt that needs it.
+// Owner zero is the shared name used while installing those links.
+fn piece_owner(name: &str) -> Option<(u64, i64)> {
+    let (generation, rest) = name.strip_suffix(".piece")?.split_once('.')?;
+    let (dest, hash) = rest.split_once('.')?;
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let owner = (generation.parse::<u64>().ok()?, dest.parse::<i64>().ok()?);
+    (piece_name(owner.0, owner.1, hash) == name).then_some(owner)
+}
+
+pub(super) const KEEP_TEMP_PREFIX: &str = ".paged-keep-";
+
+pub(super) fn piece_name(generation: u64, dest: i64, hash: &str) -> String {
+    format!("{generation}.{dest}.{hash}.piece")
 }

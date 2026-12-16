@@ -128,6 +128,12 @@ pub(crate) struct Plans<'a> {
     destinations: Vec<u32>,
 }
 
+pub(crate) struct SealedPlan {
+    pub(crate) manifest: Spooled,
+    pub(crate) state: Spooled,
+    pub(crate) pieces: Vec<Piece>,
+}
+
 impl<'a> Plans<'a> {
     /// A missing usable baseline selects a fresh plan. Destinations with the
     /// same anchored state use the same plan.
@@ -184,7 +190,7 @@ impl<'a> Plans<'a> {
         recipient: &PublicKey,
         at: ManifestAt<'_>,
         scratch: &Scratch,
-    ) -> Result<(Spooled, Spooled)> {
+    ) -> Result<SealedPlan> {
         let plan = *self
             .destinations
             .get(plan)
@@ -254,7 +260,11 @@ impl<'a> Plans<'a> {
             .into_inner()
             .map_err(std::io::IntoInnerError::into_error)?
             .finish();
-        Ok((manifest, bytes))
+        Ok(SealedPlan {
+            manifest,
+            state: bytes,
+            pieces,
+        })
     }
 }
 

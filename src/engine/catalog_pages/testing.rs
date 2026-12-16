@@ -3,7 +3,7 @@
 use super::{
     ManifestAt, Piece,
     head::Head,
-    plan::{Frozen, Plans},
+    plan::{Frozen, Plans, SealedPlan},
     state::State,
 };
 use crate::{
@@ -75,7 +75,9 @@ pub(crate) async fn publish_after_hash(
             Ok(())
         },
     )?;
-    let (manifest, state) = plans.finish(0, &keys.public_key, at, &scratch)?;
+    let SealedPlan {
+        manifest, state, ..
+    } = plans.finish(0, &keys.public_key, at, &scratch)?;
     let manifest_digest = manifest.digest();
     let state_digest = state.digest().hash;
     let state = State::open(state, state_digest, manifest_digest)?;

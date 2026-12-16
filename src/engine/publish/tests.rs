@@ -91,7 +91,7 @@ pub(in crate::engine) async fn stage_paged(
     recorder
         .call(move |records| {
             records.record_paged_publication(
-                generation,
+                reserve(records, generation)?,
                 version,
                 &image_commitment,
                 &[publication],
@@ -116,6 +116,17 @@ pub(in crate::engine) async fn stage_paged(
             .await?;
     }
     Ok((publication, path))
+}
+
+fn reserve(
+    catalog: &SqliteCatalog,
+    generation: u64,
+) -> Result<crate::db::sqlite::PublicationReservation> {
+    let reservation = catalog
+        .reserve_paged_generation(generation - 1)?
+        .ok_or_else(|| anyhow!("no generation left"))?;
+    assert_eq!(reservation.generation(), generation);
+    Ok(reservation)
 }
 
 fn encode_fixture_state(
@@ -350,7 +361,7 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
         test_publication(second.id, 2),
     );
     let ident = first.ident.ok_or_else(|| anyhow!("no marker"))?;
-    catalog.record_paged_publication(1, 1, &[8; 32], &[one, two])?;
+    record(&catalog, 1, &[one, two])?;
     catalog.acknowledge(1, first.id, &one.head)?;
     let raw = rusqlite::Connection::open(&db)?;
     let detach_as = |layout| -> Result<()> {
@@ -398,7 +409,7 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
     let Some(directory) = PublicationDir::open(tmp.path(), "t", true)? else {
         return Err(anyhow!("no publication directory"));
     };
-    catalog.record_paged_publication(2, 1, &[9; 32], &[test_publication(first.id, 3)])?;
+    record(&catalog, 2, &[test_publication(first.id, 3)])?;
     let dropped = state::state_path(&directory, first.id, 1);
     let dropped_pending = state::state_path(&directory, first.id, 2);
     let dropped_manifest = directory.path.join(format!("2.{}.manifest", first.id));
@@ -427,4 +438,8 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
         Some(two)
     );
     Ok(())
+}
+
+fn record(catalog: &SqliteCatalog, generation: u64, heads: &[PagedPublication]) -> Result<()> {
+    catalog.record_paged_publication(reserve(catalog, generation)?, 1, &[8; 32], heads)
 }
