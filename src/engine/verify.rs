@@ -584,7 +584,7 @@ async fn check_paged_evidence(
         Evidence::Lost => {
             if let Some(recorder) = recorder {
                 recorder
-                    .call(move |catalog| catalog.require_fresh_publication(credit.dest_id, None))
+                    .call(move |catalog| catalog.require_fresh_publication(credit.dest_id))
                     .await?;
                 found
                     .republish_requested
@@ -1670,6 +1670,13 @@ mod tests {
     /// A run of the backup in `fx`, as the next command after one that was
     /// stopped.
     async fn run_again(fx: &Fixture) -> Result<crate::engine::run::RunBackupResult> {
+        run_again_in(fx, None).await
+    }
+
+    async fn run_again_in(
+        fx: &Fixture,
+        temp_dir: Option<PathBuf>,
+    ) -> Result<crate::engine::run::RunBackupResult> {
         run(RunBackupRequest {
             name: "t".to_string(),
             config_dir: fx.cfg.clone(),
@@ -1678,7 +1685,7 @@ mod tests {
             rehash: false,
             unchecked: crate::utils::stat::Unchecked::NONE,
             accept_unmounted: Vec::new(),
-            temp_dir: None,
+            temp_dir,
             progress: None,
             naming_key: fx.naming_key.clone(),
             catalog_key: fx.keys.catalog_key.clone(),
@@ -2227,7 +2234,7 @@ mod tests {
                 }
                 {
                     let _lock = fx.lock()?;
-                    catalog.require_fresh_publication(paged.dest_id, Some(2))?;
+                    catalog.cancel_paged_publication(paged.dest_id, 2)?;
                     fs::remove_file(path)?;
                 }
                 drop(stepper);

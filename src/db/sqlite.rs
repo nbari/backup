@@ -388,8 +388,7 @@ pub struct DestinationSeal {
     pub sealed: bool,
 }
 
-/// A write or a new encoding that the catalog does not allow now, and why
-/// A refused pack write can be reported without failing the command.
+/// A write the catalog does not allow now, and why.
 #[derive(Debug)]
 pub struct Refused(pub String);
 
@@ -1279,14 +1278,9 @@ impl SqliteCatalog {
         Ok(kept)
     }
 
-    /// Require a fresh publication after losing local evidence. The optional
-    /// generation singles out a pending attempt whose own files are lost.
+    /// Require a fresh publication when credited evidence is unusable.
     /// Existing credit still describes what was confirmed at the destination.
-    pub(crate) fn require_fresh_publication(
-        &self,
-        dest_id: i64,
-        lost_pending: Option<u64>,
-    ) -> Result<()> {
+    pub(crate) fn require_fresh_publication(&self, dest_id: i64) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -1295,8 +1289,8 @@ impl SqliteCatalog {
         )?;
         tx.execute(
             "UPDATE PublicationHeads SET state = 'cancelled'
-             WHERE dest_id = ?1 AND state = 'pending' AND (base_gen IS NOT NULL OR gen = ?2)",
-            params![dest_id, lost_pending.map(i64::try_from).transpose()?],
+             WHERE dest_id = ?1 AND state = 'pending' AND base_gen IS NOT NULL",
+            params![dest_id],
         )?;
         finish_publications(&tx)?;
         tx.commit()?;
@@ -1366,10 +1360,11 @@ impl SqliteCatalog {
             params![generation, dest_id, head.as_slice()],
         )?;
         if confirmed != 1 {
-            return Err(anyhow!(
+            return Err(Refused(format!(
                 "Cannot confirm generation {generation} of the catalog at a destination it was \
                  not to be published at"
-            ));
+            ))
+            .into());
         }
         tx.execute(
             "UPDATE Destinations SET floor_gen = ?1, floor_head = ?2
@@ -1382,10 +1377,11 @@ impl SqliteCatalog {
             |row| row.get(0),
         )?;
         if other {
-            return Err(anyhow!(
+            return Err(Refused(format!(
                 "Cannot confirm generation {generation} of the catalog at a destination: \
                  another head of that generation is on record there"
-            ));
+            ))
+            .into());
         }
         tx.execute(
             "UPDATE Destinations

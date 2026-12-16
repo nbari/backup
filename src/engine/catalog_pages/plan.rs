@@ -183,6 +183,13 @@ impl<'a> Plans<'a> {
         self.frozen.image
     }
 
+    pub(crate) fn plan_for(&self, destination: usize) -> Result<u32> {
+        self.destinations
+            .get(destination)
+            .copied()
+            .context("unknown catalog page plan")
+    }
+
     /// The destination-bound manifest and the matching local state.
     pub(crate) fn finish(
         &self,
@@ -191,10 +198,7 @@ impl<'a> Plans<'a> {
         at: ManifestAt<'_>,
         scratch: &Scratch,
     ) -> Result<SealedPlan> {
-        let plan = *self
-            .destinations
-            .get(plan)
-            .context("unknown catalog page plan")?;
+        let plan = self.plan_for(plan)?;
         let db = &self.work.db;
         let piece_ids = db
             .prepare(

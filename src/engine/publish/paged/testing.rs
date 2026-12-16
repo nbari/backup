@@ -8,6 +8,7 @@ pub(in crate::engine) enum Event {
     Snapshot(PathBuf),
     Hashed(PathBuf),
     Intent,
+    KeepingAttempt(i64),
     Kept,
     Piece(i64, BlobDigest),
     Manifest(i64),

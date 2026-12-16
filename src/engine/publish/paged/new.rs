@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use super::testing;
-use super::{Failed, head, load, new_pieces, piece_path, send, state, sync_directory};
+use super::{head, load, new_pieces, piece_path, send, state, sync_directory};
 use crate::{
     db::sqlite::{PagedPublication, PendingPagedPublication, PublicationBase},
     engine::{
@@ -13,16 +13,22 @@ use crate::{
             state::State,
         },
         publish::{Outlet, PublicationDir, Published, Publisher},
+        scratch::{ScratchDirectory, close_work, scratch},
     },
-    storage::{Generation, Namespace, spool::Scratch},
-    utils::tag::CatalogKey,
+    storage::{
+        Generation, Namespace,
+        spool::{Scratch, Spooled},
+    },
+    utils::{format::escaped_path, tag::CatalogKey},
 };
 use anyhow::{Context as _, Result};
 use std::{
-    collections::HashSet,
-    fs::File,
+    collections::{HashMap, HashSet},
+    fs::{self, File},
     io,
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::TempDir;
 use x25519_dalek::PublicKey;
@@ -73,7 +79,7 @@ pub(in crate::engine::publish) async fn publish(
         }
     };
     #[cfg(test)]
-    testing::hit(testing::Event::Snapshot(stage.path().join(STAGED_SNAPSHOT)))?;
+    testing::hit(testing::Event::Snapshot(stage.0.path()))?;
     let (draft, directory) = match draft(publisher, stage, inputs, candidates).await? {
         Ok(draft) => draft,
         Err(err) => {
@@ -81,7 +87,13 @@ pub(in crate::engine::publish) async fn publish(
             return Ok(outcome);
         }
     };
+    for (dest, reason) in &draft.troubles {
+        report_all(&mut outcome, outlets, &[*dest], reason);
+    }
     let attempts: Vec<_> = draft.attempts.iter().map(|at| at.pending).collect();
+    if attempts.is_empty() {
+        return Ok(outcome);
+    }
     let records: Vec<_> = attempts.iter().map(|at| at.publication).collect();
     let commitment = draft.commitment;
     publisher
@@ -93,12 +105,33 @@ pub(in crate::engine::publish) async fn publish(
     #[cfg(test)]
     testing::hit(testing::Event::Intent)?;
     let keeping = directory.clone();
+    #[cfg(test)]
+    let keep_hook = {
+        let hook = testing::hook();
+        move |dest| hook(testing::Event::KeepingAttempt(dest))
+    };
+    #[cfg(not(test))]
+    let keep_hook = |_| Ok(());
     let failed = publisher
         .recorder
-        .call(move |_| Ok(draft.keep(&keeping)))
+        .call(move |_| draft.keep(&keeping, keep_hook))
         .await?;
     #[cfg(test)]
     testing::hit(testing::Event::Kept)?;
+    send_attempts(publisher, outlets, attempts, &failed, &mut outcome).await?;
+    publisher.settle(Some(&directory)).await?;
+    #[cfg(test)]
+    testing::hit(testing::Event::Cleaned)?;
+    Ok(outcome)
+}
+
+async fn send_attempts(
+    publisher: &Publisher<'_>,
+    outlets: &[Outlet<'_>],
+    attempts: Vec<PendingPagedPublication>,
+    failed: &super::Troubles,
+    outcome: &mut Published,
+) -> Result<()> {
     for attempt in attempts {
         let dest = attempt.publication.dest_id;
         let outlet = outlets
@@ -120,10 +153,7 @@ pub(in crate::engine::publish) async fn publish(
             outcome.reached.push(dest);
         }
     }
-    publisher.settle(Some(&directory)).await?;
-    #[cfg(test)]
-    testing::hit(testing::Event::Cleaned)?;
-    Ok(outcome)
+    Ok(())
 }
 
 struct Target {
@@ -133,7 +163,7 @@ struct Target {
 
 struct Candidate {
     target: Target,
-    baseline: Option<(PublicationBase, State)>,
+    baseline: Option<(PublicationBase, Arc<State>)>,
 }
 
 async fn candidates(
@@ -161,6 +191,7 @@ async fn candidates(
             let credits = catalog.credited_publications()?;
             let directory = PublicationDir::open(&config, &name, false);
             let (mut candidates, mut unread) = (Vec::new(), Vec::new());
+            let mut states = HashMap::new();
             for target in targets {
                 if pending.iter().any(|at| at.publication.dest_id == target.id) {
                     continue;
@@ -184,9 +215,16 @@ async fn candidates(
                             digest,
                             credit.catalog,
                         ) {
-                            Ok(state) => Some((base, state)),
-                            Err(Failed::LostState) => {
-                                catalog.require_fresh_publication(target.id, None)?;
+                            Ok(Some(state)) => Some((
+                                base,
+                                Arc::clone(
+                                    states
+                                        .entry(state.map_digest())
+                                        .or_insert_with(|| Arc::new(state)),
+                                ),
+                            )),
+                            Ok(None) => {
+                                catalog.require_fresh_publication(target.id)?;
                                 None
                             }
                             Err(err) => {
@@ -195,11 +233,11 @@ async fn candidates(
                             }
                         },
                         Ok(None) => {
-                            catalog.require_fresh_publication(target.id, None)?;
+                            catalog.require_fresh_publication(target.id)?;
                             None
                         }
                         Err(err) => {
-                            unread.push((target.id, Failed::Uncertain(anyhow::anyhow!("{err:#}"))));
+                            unread.push((target.id, anyhow::anyhow!("{err:#}")));
                             continue;
                         }
                     }
@@ -217,10 +255,19 @@ async fn candidates(
             Ok((Some(u64::try_from(version)?), candidates, unread))
         })
         .await?;
-    for (id, failed) in unread {
-        if let Some(outlet) = outlets.iter().find(|outlet| outlet.dest_id == id)
-            && let Failed::Uncertain(err) = failed
-        {
+    report_unread(outcome, outlets, unread);
+    Ok(version
+        .filter(|_| !candidates.is_empty())
+        .map(|version| (version, candidates)))
+}
+
+fn report_unread(
+    outcome: &mut Published,
+    outlets: &[Outlet<'_>],
+    unread: Vec<(i64, anyhow::Error)>,
+) {
+    for (id, err) in unread {
+        if let Some(outlet) = outlets.iter().find(|outlet| outlet.dest_id == id) {
             outcome.troubles.push((
                 id,
                 format!(
@@ -230,9 +277,6 @@ async fn candidates(
             ));
         }
     }
-    Ok(version
-        .filter(|_| !candidates.is_empty())
-        .map(|version| (version, candidates)))
 }
 
 fn report_all(outcome: &mut Published, outlets: &[Outlet<'_>], ids: &[i64], err: &str) {
@@ -249,16 +293,33 @@ fn report_all(outcome: &mut Published, outlets: &[Outlet<'_>], ids: &[i64], err:
 
 const STAGED_SNAPSHOT: &str = "snapshot";
 
-async fn snapshot(publisher: &Publisher<'_>) -> Result<TempDir> {
-    let scratch = publisher.scratch.clone();
+struct Snapshot(ScratchDirectory);
+
+impl Snapshot {
+    fn path(&self) -> PathBuf {
+        self.0.path().join(STAGED_SNAPSHOT)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if let Some(warning) = close_work(&self.0) {
+            tracing::warn!("{warning}");
+        }
+    }
+}
+
+async fn snapshot(publisher: &Publisher<'_>) -> Result<(Snapshot, File)> {
+    let base = publisher.scratch.directory().to_path_buf();
     publisher
         .recorder
         .call(move |catalog| {
-            let stage = tempfile::Builder::new()
-                .prefix(".backup-scratch-")
-                .tempdir_in(scratch.directory())?;
-            catalog.paged_snapshot_into(&stage.path().join(STAGED_SNAPSHOT))?;
-            Ok(stage)
+            let (directory, _) = scratch(&base)?;
+            let mut stage = Snapshot(directory);
+            stage.0.create_database_file(STAGED_SNAPSHOT)?;
+            catalog.paged_snapshot_into(&stage.path())?;
+            let file = stage.0.database_file()?;
+            Ok((stage, file))
         })
         .await
 }
@@ -275,18 +336,20 @@ struct Inputs {
 
 struct Staged {
     pending: PendingPagedPublication,
-    pieces: Vec<Piece>,
+    pieces: Arc<[Piece]>,
 }
 
 struct Draft {
     stage: TempDir,
+    _snapshot: Snapshot,
     commitment: [u8; 32],
     attempts: Vec<Staged>,
+    troubles: super::Troubles,
 }
 
 async fn draft(
     publisher: &Publisher<'_>,
-    stage: TempDir,
+    snapshot: (Snapshot, File),
     inputs: Inputs,
     candidates: Vec<Candidate>,
 ) -> Result<Result<(Draft, PublicationDir)>> {
@@ -298,20 +361,26 @@ async fn draft(
     };
     publisher
         .recorder
-        .call(move |_| Ok(Draft::plan(stage, &inputs, &candidates).map(|draft| (draft, directory))))
+        .call(move |_| {
+            Ok(Draft::plan(snapshot, &inputs, &candidates).map(|draft| (draft, directory)))
+        })
         .await
 }
 
 impl Draft {
-    fn plan(stage: TempDir, inputs: &Inputs, targets: &[Candidate]) -> Result<Self> {
-        let snapshot = stage.path().join(STAGED_SNAPSHOT);
-        let namespace = Namespace::of(&inputs.recipient);
-        let frozen = Frozen::hash(File::open(&snapshot)?, &inputs.scratch)?;
+    fn plan(
+        (snapshot, file): (Snapshot, File),
+        inputs: &Inputs,
+        targets: &[Candidate],
+    ) -> Result<Self> {
+        let frozen = Frozen::hash(file, &inputs.scratch)?;
         #[cfg(test)]
-        (inputs.hook)(testing::Event::Hashed(snapshot))?;
+        (inputs.hook)(testing::Event::Hashed(snapshot.path()))?;
+        let stage = tempfile::tempdir_in(snapshot.0.path())?;
+        let namespace = Namespace::of(&inputs.recipient);
         let baselines: Vec<_> = targets
             .iter()
-            .map(|at| at.baseline.as_ref().map(|(_, state)| state))
+            .map(|at| at.baseline.as_ref().map(|(_, state)| state.as_ref()))
             .collect();
         let plans = Plans::build(
             &frozen,
@@ -319,31 +388,32 @@ impl Draft {
             &inputs.recipient,
             &namespace,
             &inputs.scratch,
-            |piece, bytes| {
-                bytes.write_to(&mut File::create_new(staged_piece(stage.path(), piece))?)?;
-                Ok(())
-            },
+            |piece, bytes| Ok(stage_bytes(&staged_piece(stage.path(), piece), bytes)?),
         )?;
         let commitment = Head::commit_image(&inputs.key, inputs.generation, &plans.image().digest);
-        let attempts = targets
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| {
-                Self::finish(
-                    stage.path(),
-                    inputs,
-                    &namespace,
-                    &plans,
-                    index,
-                    candidate,
-                    commitment,
-                )
-            })
-            .collect::<Result<_>>()?;
+        let (mut attempts, mut troubles) = (Vec::new(), Vec::new());
+        let mut pieces = HashMap::new();
+        for (index, candidate) in targets.iter().enumerate() {
+            let by_plan = pieces.entry(plans.plan_for(index)?).or_default();
+            match Self::finish(
+                stage.path(),
+                inputs,
+                &namespace,
+                (&plans, index),
+                candidate,
+                commitment,
+                by_plan,
+            ) {
+                Ok(attempt) => attempts.push(attempt),
+                Err(err) => troubles.push((candidate.target.id, format!("{err:#}"))),
+            }
+        }
         Ok(Self {
             stage,
+            _snapshot: snapshot,
             commitment,
             attempts,
+            troubles,
         })
     }
 
@@ -351,10 +421,10 @@ impl Draft {
         stage: &Path,
         inputs: &Inputs,
         namespace: &Namespace,
-        plans: &Plans<'_>,
-        index: usize,
+        (plans, index): (&Plans<'_>, usize),
         candidate: &Candidate,
         image_commitment: [u8; 32],
+        by_plan: &mut Option<Arc<[Piece]>>,
     ) -> Result<Staged> {
         let destination = candidate.target.ident;
         let dest_id = candidate.target.id;
@@ -371,14 +441,14 @@ impl Draft {
         } = plans.finish(index, &inputs.recipient, at, &inputs.scratch)?;
         let manifest = sealed.digest();
         let state_digest = bytes.digest().hash;
-        sealed.write_to(&mut File::create_new(
-            stage.join(state::manifest_name(dest_id, generation)),
-        )?)?;
-        bytes.write_to(&mut File::create_new(
-            stage.join(format!("{dest_id}.state")),
-        )?)?;
+        stage_bytes(
+            &stage.join(state::manifest_name(dest_id, generation)),
+            &sealed,
+        )?;
+        stage_bytes(&stage.join(format!("{dest_id}.state")), &bytes)?;
         let baseline = candidate.baseline.as_ref().map(|(_, state)| state.pieces());
-        let pieces = new_pieces(&closure, baseline);
+        let pieces =
+            Arc::clone(by_plan.get_or_insert_with(|| new_pieces(&closure, baseline).into()));
         let base = candidate
             .baseline
             .as_ref()
@@ -400,16 +470,21 @@ impl Draft {
         Ok(Staged { pending, pieces })
     }
 
-    fn keep(&self, directory: &PublicationDir) -> Vec<(i64, String)> {
+    fn keep(
+        &self,
+        directory: &PublicationDir,
+        before_attempt: impl Fn(i64) -> Result<()>,
+    ) -> Result<super::Troubles> {
         let mut shared = HashSet::new();
-        self.attempts
-            .iter()
-            .filter_map(|attempt| {
-                self.keep_attempt(directory, attempt, &mut shared)
-                    .err()
-                    .map(|err| (attempt.pending.publication.dest_id, format!("{err:#}")))
-            })
-            .collect()
+        let mut troubles = Vec::new();
+        for attempt in &self.attempts {
+            let dest = attempt.pending.publication.dest_id;
+            before_attempt(dest)?;
+            if let Err(err) = self.keep_attempt(directory, attempt, &mut shared) {
+                troubles.push((dest, format!("{err:#}")));
+            }
+        }
+        Ok(troubles)
     }
 
     fn keep_attempt(
@@ -423,27 +498,24 @@ impl Draft {
             attempt.pending.publication.dest_id,
         );
         let stage = self.stage.path();
-        for &piece in &attempt.pieces {
-            let common = piece_path(directory, generation, 0, piece);
+        for &piece in attempt.pieces.iter() {
+            let common = directory.path.join(state::shared_piece_name(
+                generation,
+                &hex::encode(piece.sealed.hash),
+            ));
             if !shared.contains(&piece.sealed) {
-                copy(directory, &common, &staged_piece(stage, piece))?;
+                move_kept(&staged_piece(stage, piece), &common)?;
                 shared.insert(piece.sealed);
             }
             let own = piece_path(directory, generation, dest, piece);
-            std::fs::hard_link(&common, &own).with_context(|| {
-                format!("cannot keep {}", crate::utils::format::escaped_path(&own))
-            })?;
+            keep_link(&common, &own, |from, to| fs::hard_link(from, to))
+                .with_context(|| format!("cannot keep {}", escaped_path(&own)))?;
         }
         let manifest = state::manifest_name(dest, generation);
-        copy(
-            directory,
-            &directory.path.join(&manifest),
-            &stage.join(manifest),
-        )?;
-        copy(
-            directory,
-            &state::state_path(directory, dest, generation),
+        move_kept(&stage.join(&manifest), &directory.path.join(manifest))?;
+        move_kept(
             &stage.join(format!("{dest}.state")),
+            &state::state_path(directory, dest, generation),
         )?;
         sync_directory(&directory.path)
     }
@@ -453,16 +525,166 @@ fn staged_piece(stage: &Path, piece: Piece) -> PathBuf {
     stage.join(hex::encode(piece.sealed.hash))
 }
 
-fn copy(directory: &PublicationDir, to: &Path, from: &Path) -> Result<()> {
-    // Ready names only refer to files that were synced in full.
-    let install = || -> Result<()> {
-        let mut temp = tempfile::Builder::new()
-            .prefix(state::KEEP_TEMP_PREFIX)
-            .tempfile_in(&directory.path)?;
-        io::copy(&mut File::open(from)?, &mut temp)?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(to).map_err(|err| err.error)?;
+fn move_kept(from: &Path, to: &Path) -> Result<()> {
+    install(from, to, |from, to| fs::rename(from, to))
+        .with_context(|| format!("cannot keep {}", escaped_path(to)))
+}
+
+fn install(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    File::options().write(true).open(from)?.sync_all()?;
+    // The private publication directory is changed under the backup lock.
+    match fs::symlink_metadata(to) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    match rename(from, to) {
+        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => copy_synced(from, to),
+        result => result,
+    }
+}
+
+fn keep_link(
+    from: &Path,
+    to: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match link(from, to) {
+        Err(err)
+            if err.raw_os_error().is_some_and(|code| {
+                code == libc::EPERM
+                    || code == libc::EOPNOTSUPP
+                    || code == libc::ENOTSUP
+                    || code == libc::EXDEV
+            }) =>
+        {
+            copy_synced(from, to)
+        }
+        result => result,
+    }
+}
+
+fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut copy = create_kept(to)?;
+    // A stop can leave a short file here. Resume checks its length and digest.
+    let result = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
+    if result.is_err() {
+        drop(copy);
+        if let Err(err) = super::super::remove_file(to) {
+            tracing::warn!("{err:#}");
+        }
+    }
+    result
+}
+
+fn create_kept(to: &Path) -> io::Result<File> {
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+}
+
+fn stage_bytes(path: &Path, bytes: &Spooled) -> io::Result<()> {
+    bytes.write_to(&mut create_kept(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt as _;
+
+    #[test]
+    fn paged_publication_shares_one_new_piece_list_per_plan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (directory, scratch) = scratch(dir.path())?;
+        let mut snapshot = Snapshot(directory);
+        snapshot.0.create_database_file(STAGED_SNAPSHOT)?;
+        let file = snapshot.0.database_file()?;
+        file.set_len(u64::from(crate::engine::catalog_pages::PAGE_SIZE))?;
+        let recipient = PublicKey::from(&x25519_dalek::StaticSecret::from([3; 32]));
+        let inputs = Inputs {
+            generation: Generation::new(1)?,
+            version: 1,
+            recipient,
+            key: Arc::new(CatalogKey::from(zeroize::Zeroizing::new([4; 32]))),
+            scratch,
+            hook: testing::hook(),
+        };
+        let candidates = [1_u8, 2].map(|id| Candidate {
+            target: Target {
+                id: i64::from(id),
+                ident: [id; 16],
+            },
+            baseline: None,
+        });
+        let draft = Draft::plan((snapshot, file), &inputs, &candidates)?;
+        assert_eq!(draft.troubles, [] as [(i64, String); 0]);
+        let [a, b] = draft.attempts.as_slice() else {
+            anyhow::bail!("expected two drafts");
+        };
+        assert_eq!(a.pieces.len(), 1);
+        assert!(Arc::ptr_eq(&a.pieces, &b.pieces));
+        assert_ne!(
+            a.pending.publication.manifest,
+            b.pending.publication.manifest
+        );
         Ok(())
-    };
-    install().with_context(|| format!("cannot keep {}", crate::utils::format::escaped_path(to)))
+    }
+
+    #[test]
+    fn paged_publication_keep_copies_when_links_are_unavailable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shared = dir
+            .path()
+            .join(state::shared_piece_name(1, &"a".repeat(64)));
+        let own = dir.path().join(state::piece_name(1, 0, &"a".repeat(64)));
+        assert_ne!(shared, own);
+        fs::write(&shared, b"sealed piece")?;
+        for errno in [libc::EPERM, libc::EOPNOTSUPP, libc::EXDEV] {
+            keep_link(&shared, &own, |_, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })?;
+            assert_eq!(fs::read(&own)?, b"sealed piece");
+            assert_ne!(fs::metadata(&shared)?.ino(), fs::metadata(&own)?.ino());
+            assert_eq!(
+                keep_link(&shared, &own, |_, _| Err(io::Error::from_raw_os_error(
+                    errno
+                )))
+                .err()
+                .context("must refuse an occupied name")?
+                .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            fs::remove_file(&own)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paged_publication_moves_staged_bytes_or_copies_across_devices() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let staged = dir.path().join("staged");
+        let kept = dir.path().join("kept");
+        fs::write(&staged, b"sealed piece")?;
+        let inode = fs::metadata(&staged)?.ino();
+        move_kept(&staged, &kept)?;
+        assert!(!staged.exists());
+        assert_eq!(fs::metadata(&kept)?.ino(), inode);
+        fs::write(&staged, b"other bytes")?;
+        assert!(move_kept(&staged, &kept).is_err());
+        assert_eq!(fs::read(&kept)?, b"sealed piece");
+        fs::remove_file(&kept)?;
+        install(&staged, &kept, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EXDEV))
+        })?;
+        assert_eq!(fs::read(&kept)?, b"other bytes");
+        assert_ne!(fs::metadata(&kept)?.ino(), fs::metadata(&staged)?.ino());
+        Ok(())
+    }
 }

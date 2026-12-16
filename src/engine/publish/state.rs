@@ -1,11 +1,16 @@
 //! The publication directory keeps bytes selected by SQLite. A state file
 //! belongs to one destination and generation, even when pieces are shared.
 
-use super::{Outlet, PublicationDir, Publisher, Troubles, remove_file, sync_directory};
+use super::{
+    Outlet, PublicationDir, Publisher, Troubles, open_kept_file, remove_file, sync_directory,
+};
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, SqliteCatalog},
     engine::catalog_pages::state::{HEADER_LEN, State, checked_len},
-    storage::spool::{Scratch, Spooled},
+    storage::{
+        Generation,
+        spool::{Scratch, Spooled},
+    },
     utils::{format::escaped_path, hash::BlobDigest},
 };
 use anyhow::{Result, anyhow};
@@ -13,7 +18,6 @@ use std::{
     collections::{HashSet, TryReserveError},
     fs,
     io::{self, Read as _, Write as _},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -77,21 +81,10 @@ pub(super) fn load_state(
     digest: [u8; 32],
     manifest: BlobDigest,
 ) -> Result<Option<State>> {
-    let mut file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP) =>
-        {
-            return Ok(None);
-        }
-        Err(err) => return Err(err.into()),
+    let Some((mut file, file_len)) = open_kept_file(path)? else {
+        return Ok(None);
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() < HEADER_LEN as u64 {
+    if file_len < HEADER_LEN as u64 {
         return Ok(None);
     }
 
@@ -100,7 +93,7 @@ pub(super) fn load_state(
     let Ok(len) = checked_len(&header, manifest) else {
         return Ok(None);
     };
-    if metadata.len() != len {
+    if file_len != len {
         return Ok(None);
     }
 
@@ -194,7 +187,7 @@ pub(super) async fn check_baselines(
             Evidence::Lost => {
                 publisher
                     .recorder
-                    .call(move |catalog| catalog.require_fresh_publication(credit.dest_id, None))
+                    .call(move |catalog| catalog.require_fresh_publication(credit.dest_id))
                     .await?;
             }
             Evidence::Unread(err) => troubles.push((
@@ -247,9 +240,10 @@ pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Resu
         let entry = entry?;
         let name = entry.file_name();
         if name.to_str().is_some_and(|name| {
-            name.starts_with(KEEP_TEMP_PREFIX)
-                || is_per_destination(name) && !kept.contains(name)
-                || piece_owner(name).is_some_and(|owner| !attempts.contains(&owner))
+            is_per_destination(name) && !kept.contains(name)
+                || piece_owner(name).is_some_and(|(generation, owner)| {
+                    owner.is_none_or(|dest| !attempts.contains(&(generation, dest)))
+                })
         }) {
             match remove_file(&entry.path()) {
                 Ok(()) => removed = true,
@@ -270,29 +264,40 @@ fn is_per_destination(name: &str) -> bool {
     let Some((dest, kind)) = rest.split_once('.') else {
         return false;
     };
-    let (Ok(generation), Ok(dest)) = (generation.parse::<u64>(), dest.parse::<i64>()) else {
+    let (Ok(generation), Ok(dest)) = (Generation::from_name(generation), dest.parse::<i64>())
+    else {
         return false;
     };
     name == match kind {
-        "state" => state_name(dest, generation),
-        "manifest" => manifest_name(dest, generation),
+        "state" => state_name(dest, generation.get()),
+        "manifest" => manifest_name(dest, generation.get()),
         _ => return false,
     }
 }
 
 // The publisher links each newly sealed piece into each attempt that needs it.
-// Owner zero is the shared name used while installing those links.
-fn piece_owner(name: &str) -> Option<(u64, i64)> {
+// The shared name is used only while installing the per-destination files.
+fn piece_owner(name: &str) -> Option<(u64, Option<i64>)> {
     let (generation, rest) = name.strip_suffix(".piece")?.split_once('.')?;
     let (dest, hash) = rest.split_once('.')?;
-    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
         return None;
     }
-    let owner = (generation.parse::<u64>().ok()?, dest.parse::<i64>().ok()?);
-    (piece_name(owner.0, owner.1, hash) == name).then_some(owner)
+    let generation = Generation::from_name(generation).ok()?.get();
+    if dest == "shared" {
+        return (shared_piece_name(generation, hash) == name).then_some((generation, None));
+    }
+    let dest = dest.parse::<i64>().ok()?;
+    (piece_name(generation, dest, hash) == name).then_some((generation, Some(dest)))
 }
 
-pub(super) const KEEP_TEMP_PREFIX: &str = ".paged-keep-";
+pub(super) fn shared_piece_name(generation: u64, hash: &str) -> String {
+    format!("{generation}.shared.{hash}.piece")
+}
 
 pub(super) fn piece_name(generation: u64, dest: i64, hash: &str) -> String {
     format!("{generation}.{dest}.{hash}.piece")

@@ -9,12 +9,12 @@ pub(super) use new::publish;
 
 use super::{Kept, Outlet, PublicationDir, Publisher, Troubles, read_kept, state, sync_directory};
 use crate::{
-    db::sqlite::{CreditedPublication, PendingPagedPublication, SqliteCatalog},
+    db::sqlite::{CreditedPublication, PendingPagedPublication, Refused, SqliteCatalog},
     engine::catalog_pages::{Piece, head::Head, state::State},
     storage::{AlreadyThere, BlobStore, Generation, ObjectKey, spool::Spooled},
     utils::{format::escaped_path, hash::BlobDigest},
 };
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -51,6 +51,7 @@ enum Failed {
     LostState,
     LostBytes,
     Conflict(anyhow::Error),
+    Refused(anyhow::Error),
     Uncertain(anyhow::Error),
 }
 
@@ -69,7 +70,7 @@ impl Failed {
             Self::LostState => "its publication state is missing or invalid".to_owned(),
             Self::LostBytes => "its kept publication bytes are missing or invalid".to_owned(),
             Self::Conflict(err) => format!("another object has its name there: {err:#}"),
-            Self::Uncertain(err) => format!("{err:#}"),
+            Self::Refused(err) | Self::Uncertain(err) => format!("{err:#}"),
         };
         Some(format!(
             "cannot publish generation {generation} of the catalog at {}: {reason}",
@@ -79,6 +80,7 @@ impl Failed {
 }
 
 struct Ready {
+    generation: Generation,
     directory: PublicationDir,
     pieces: Vec<Piece>,
     manifest: Spooled,
@@ -112,10 +114,10 @@ async fn send(
         Failed::LostState => {
             publisher
                 .recorder
-                .call(move |records| records.require_fresh_publication(dest, Some(generation)))
+                .call(move |records| records.require_fresh_publication(dest))
                 .await?;
         }
-        Failed::LostBytes | Failed::Conflict(_) => {
+        Failed::LostBytes | Failed::Conflict(_) | Failed::Refused(_) => {
             publisher
                 .recorder
                 .call(move |records| records.cancel_paged_publication(dest, generation))
@@ -131,8 +133,13 @@ async fn ready(
     outlet: &Outlet<'_>,
     attempt: PendingPagedPublication,
 ) -> Result<Result<Ready, Failed>> {
-    let head = head(attempt, outlet.ident)?.encode(publisher.key)?;
-    if blake3::hash(&head).as_bytes() != &attempt.publication.head {
+    let (generation, bytes) = match head(attempt, outlet.ident)
+        .and_then(|head| Ok((head.generation, head.encode(publisher.key)?)))
+    {
+        Ok(head) => head,
+        Err(err) => return Ok(Err(Failed::Refused(err.context("cannot encode the head")))),
+    };
+    if blake3::hash(&bytes).as_bytes() != &attempt.publication.head {
         return Ok(Err(Failed::LostBytes));
     }
     let config = publisher.config_dir.to_path_buf();
@@ -158,10 +165,17 @@ async fn ready(
             };
             let directory = match PublicationDir::open(&config, &name, false) {
                 Ok(Some(directory)) => directory,
-                Ok(None) => return Ok(Err(Failed::LostState)),
+                Ok(None) if credit.is_some() => return Ok(Err(Failed::LostState)),
+                Ok(None) => return Ok(Err(Failed::LostBytes)),
                 Err(err) => return Ok(Err(Failed::Uncertain(err))),
             };
-            Ok(read_attempt(directory, attempt, credit, &scratch, head))
+            Ok(read_attempt(
+                directory,
+                attempt,
+                credit,
+                &scratch,
+                (generation, bytes),
+            ))
         })
         .await
 }
@@ -173,15 +187,10 @@ fn load(
     generation: u64,
     anchor: [u8; 32],
     manifest: BlobDigest,
-) -> Result<State, Failed> {
+) -> Result<Option<State>> {
     let path = state::state_path(directory, dest, generation);
-    match state::load_state(&path, scratch, anchor, manifest) {
-        Ok(Some(state)) => Ok(state),
-        Ok(None) => Err(Failed::LostState),
-        Err(err) => Err(Failed::Uncertain(
-            err.context(format!("cannot read {}", escaped_path(&path))),
-        )),
-    }
+    state::load_state(&path, scratch, anchor, manifest)
+        .map_err(|err| err.context(format!("cannot read {}", escaped_path(&path))))
 }
 
 fn read_attempt(
@@ -189,17 +198,9 @@ fn read_attempt(
     attempt: PendingPagedPublication,
     credit: Option<CreditedPublication>,
     scratch: &super::Scratch,
-    head: Vec<u8>,
+    (numbered, head): (Generation, Vec<u8>),
 ) -> Result<Ready, Failed> {
     let (at, generation) = (attempt.publication, attempt.generation);
-    let next = load(
-        &directory,
-        scratch,
-        at.dest_id,
-        generation,
-        at.state_digest,
-        at.manifest,
-    )?;
     let inherited = credit
         .zip(at.base)
         .map(|(credit, base)| {
@@ -211,8 +212,20 @@ fn read_attempt(
                 base.digest,
                 credit.catalog,
             )
+            .map_err(Failed::Uncertain)?
+            .ok_or(Failed::LostState)
         })
         .transpose()?;
+    let next = load(
+        &directory,
+        scratch,
+        at.dest_id,
+        generation,
+        at.state_digest,
+        at.manifest,
+    )
+    .map_err(Failed::Uncertain)?
+    .ok_or(Failed::LostBytes)?;
     let pieces = new_pieces(next.pieces(), inherited.as_ref().map(State::pieces));
     let manifest = kept(
         &directory
@@ -225,6 +238,7 @@ fn read_attempt(
     // directory. Make their names durable before the destination sees them.
     sync_directory(&directory.path).map_err(Failed::Uncertain)?;
     Ok(Ready {
+        generation: numbered,
         directory,
         pieces,
         manifest,
@@ -268,7 +282,6 @@ async fn upload(
     ready: Ready,
 ) -> Result<Option<Failed>> {
     let (generation, at) = (attempt.generation, attempt.publication);
-    let numbered = Generation::new(generation).context("invalid pending generation")?;
     for piece in ready.pieces {
         let path = piece_path(&ready.directory, generation, outlet.dest_id, piece);
         let scratch = publisher.scratch.clone();
@@ -299,17 +312,23 @@ async fn upload(
     testing::hit(testing::Event::Manifest(outlet.dest_id))?;
     if let Err(err) = outlet
         .store
-        .create_spooled(&ObjectKey::Head(numbered), &Spooled::of(ready.head))
+        .create_spooled(&ObjectKey::Head(ready.generation), &Spooled::of(ready.head))
         .await
     {
         return Ok(Some(Failed::remote(err)));
     }
     #[cfg(test)]
     testing::hit(testing::Event::Head(outlet.dest_id))?;
-    publisher
+    let acknowledged = publisher
         .recorder
         .call(move |records| records.acknowledge(generation, at.dest_id, &at.head))
-        .await?;
+        .await;
+    if let Err(err) = acknowledged {
+        if err.is::<Refused>() {
+            return Ok(Some(Failed::Refused(err)));
+        }
+        return Err(err);
+    }
     #[cfg(test)]
     testing::hit(testing::Event::Acknowledged(outlet.dest_id))?;
     Ok(None)

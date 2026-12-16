@@ -20,7 +20,7 @@
 //! for any more is let go by any command that publishes or takes up.
 
 use crate::{
-    db::sqlite::{PendingPublication, SqliteCatalog},
+    db::sqlite::{PendingPublication, Refused, SqliteCatalog},
     engine::{
         published::{Head, seal_catalog},
         write::Recorder,
@@ -183,7 +183,13 @@ async fn resume_whole(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Resu
             }
         };
         for &(outlet, head) in &here {
-            let bytes = publisher.head(&publication, outlet)?;
+            let bytes = match publisher.head(&publication, outlet) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    troubles.push((outlet.dest_id, head_trouble(outlet, &err)));
+                    continue;
+                }
+            };
             if *blake3::hash(&bytes).as_bytes() != head {
                 troubles.push((
                     outlet.dest_id,
@@ -290,10 +296,22 @@ async fn publish_whole(publisher: &Publisher<'_>, outlets: &[&Outlet<'_>]) -> Re
         latest_version,
         heads: Vec::new(),
     };
-    let heads = outlets
+    let mut outcome = Published::default();
+    let heads: Vec<_> = outlets
         .iter()
-        .map(|outlet| Ok((*outlet, publisher.head(&pending, outlet)?)))
-        .collect::<Result<Vec<_>>>()?;
+        .filter_map(|outlet| match publisher.head(&pending, outlet) {
+            Ok(bytes) => Some((*outlet, bytes)),
+            Err(err) => {
+                outcome
+                    .troubles
+                    .push((outlet.dest_id, head_trouble(outlet, &err)));
+                None
+            }
+        })
+        .collect();
+    if heads.is_empty() {
+        return Ok(outcome);
+    }
     let digests: Vec<(i64, [u8; 32])> = heads
         .iter()
         .map(|(outlet, bytes)| (outlet.dest_id, *blake3::hash(bytes).as_bytes()))
@@ -314,7 +332,6 @@ async fn publish_whole(publisher: &Publisher<'_>, outlets: &[&Outlet<'_>]) -> Re
         })
         .await?;
 
-    let mut outcome = Published::default();
     for (outlet, bytes) in heads {
         match publisher.put(outlet, generation, &sealed, bytes).await? {
             Some(trouble) => outcome.troubles.push((outlet.dest_id, trouble)),
@@ -323,6 +340,13 @@ async fn publish_whole(publisher: &Publisher<'_>, outlets: &[&Outlet<'_>]) -> Re
     }
     publisher.settle(Some(&directory)).await?;
     Ok(outcome)
+}
+
+fn head_trouble(outlet: &Outlet<'_>, err: &anyhow::Error) -> String {
+    format!(
+        "cannot encode the publication head at {}: {err:#}",
+        outlet.name
+    )
 }
 
 impl Publisher<'_> {
@@ -429,10 +453,18 @@ impl Publisher<'_> {
         match created {
             Ok(()) => {
                 let dest_id = outlet.dest_id;
-                self.recorder
+                match self
+                    .recorder
                     .call(move |records| records.acknowledge(generation, dest_id, &digest))
-                    .await?;
-                Ok(None)
+                    .await
+                {
+                    Ok(()) => Ok(None),
+                    Err(err) if err.is::<Refused>() => Ok(Some(format!(
+                        "cannot publish generation {generation} of the catalog at {}: {err:#}",
+                        outlet.name
+                    ))),
+                    Err(err) => Err(err),
+                }
             }
             Err(err) if err.downcast_ref::<AlreadyThere>().is_some() => Ok(Some(format!(
                 "cannot publish generation {generation} of the catalog at {}: another object \
@@ -583,7 +615,8 @@ impl PublicationDir {
                     .file_name()
                     .to_str()
                     .and_then(|name| name.strip_suffix(KEPT_SUFFIX))
-                    .and_then(|number| number.parse::<u64>().ok())
+                    .and_then(|number| Generation::from_name(number).ok())
+                    .map(Generation::get)
                 else {
                     continue;
                 };
@@ -604,35 +637,44 @@ impl PublicationDir {
     }
 }
 
-fn read_kept(path: &Path, digest: BlobDigest, scratch: &Scratch) -> Kept {
+fn open_kept_file(path: &Path) -> io::Result<Option<(fs::File, u64)>> {
     use std::os::unix::fs::OpenOptionsExt;
 
+    let is_file = || match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    };
+    if !is_file()? {
+        return Ok(None);
+    }
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            Ok(metadata.is_file().then_some((file, metadata.len())))
+        }
+        // The name can have changed since the first look.
+        Err(err) if is_file().unwrap_or(true) => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+fn read_kept(path: &Path, digest: BlobDigest, scratch: &Scratch) -> Kept {
     let unread = |err: io::Error| {
         Kept::Unread(anyhow!(
             "cannot read the kept publication file {}: {err}",
             escaped_path(path)
         ))
     };
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        // Not there, or a link: nothing that can be the catalog.
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP) =>
-        {
-            return Kept::Lost;
-        }
+    let file = match open_kept_file(path) {
+        Ok(Some((file, len))) if len == digest.len => file,
+        Ok(_) => return Kept::Lost,
         Err(err) => return unread(err),
     };
-    match file.metadata() {
-        Ok(metadata) if !metadata.is_file() => return Kept::Lost,
-        Ok(metadata) if metadata.len() != digest.len => return Kept::Lost,
-        Ok(_) => {}
-        Err(err) => return unread(err),
-    }
     let mut spool = scratch.spool();
     if let Err(err) = io::copy(&mut file.take(digest.len.saturating_add(1)), &mut spool) {
         return unread(err);

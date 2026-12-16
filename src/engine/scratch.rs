@@ -81,10 +81,21 @@ impl ScratchDirectory {
     pub(super) fn create_database_file(&mut self, name: &'static str) -> Result<()> {
         self.check_name()?;
         ensure!(self.database.is_none(), "scratch already has a database");
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let file = openat(&self.directory, name, flags, Mode::RUSR | Mode::WUSR)?;
         self.database = Some((name, file));
         Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn database_file(&self) -> Result<fs::File> {
+        self.check_name()?;
+        let (name, file) = self
+            .database
+            .as_ref()
+            .context("scratch database is missing")?;
+        self.check_file(CString::new(*name)?.as_c_str())?;
+        Ok(file.try_clone()?.into())
     }
 
     pub(super) fn identity(&self) -> Result<(u64, u64)> {
@@ -328,7 +339,7 @@ impl Drop for PackPlan {
     }
 }
 
-fn close_work(directory: &ScratchDirectory) -> Option<String> {
+pub(super) fn close_work(directory: &ScratchDirectory) -> Option<String> {
     directory.close().err().map(|err| {
         format!(
             "Cannot remove scratch {}: {err:#}",

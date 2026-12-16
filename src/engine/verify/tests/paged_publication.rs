@@ -11,8 +11,12 @@ use crate::{
     },
 };
 use std::{
+    collections::BTreeMap,
     os::unix::fs::FileExt as _,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 fn pad(fx: &Fixture) -> Result<()> {
@@ -25,13 +29,11 @@ fn pad(fx: &Fixture) -> Result<()> {
 }
 
 async fn repair(fx: &Fixture) -> Result<VerifyReport> {
-    paged(verify(
-        &fx.cfg,
-        "t",
-        Some(fx.lock()?),
-        Some(fx.keys.clone()),
-    ))
-    .await
+    paged(repair_command(fx)).await
+}
+
+async fn repair_command(fx: &Fixture) -> Result<VerifyReport> {
+    verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,23 +41,27 @@ enum StopAt {
     Reservation,
     Snapshot,
     Intent,
+    PartialKeep,
     Kept,
     FirstPiece,
     SecondPiece,
     Manifest,
     Head,
     Acknowledgment,
+    SiblingPiece,
     Cleanup,
 }
 
 impl StopAt {
-    fn matches(self, event: &Event, pieces: &AtomicUsize, first: i64) -> bool {
+    fn matches(self, event: &Event, pieces: &AtomicUsize, [first, second]: [i64; 2]) -> bool {
         match (self, event) {
             (Self::Reservation, Event::Reserved)
             | (Self::Snapshot, Event::Snapshot(_))
             | (Self::Intent, Event::Intent)
             | (Self::Kept, Event::Kept)
             | (Self::Cleanup, Event::Cleaned) => true,
+            (Self::PartialKeep, Event::KeepingAttempt(dest))
+            | (Self::SiblingPiece, Event::Piece(dest, _)) => *dest == second,
             (Self::FirstPiece | Self::SecondPiece, Event::Piece(dest, _)) if *dest == first => {
                 let piece = pieces.fetch_add(1, Ordering::Relaxed);
                 matches!(
@@ -70,11 +76,25 @@ impl StopAt {
         }
     }
 
-    fn final_generations(self) -> [i64; 2] {
-        if matches!(self, Self::Reservation | Self::Snapshot | Self::Intent) {
-            [3; 2]
-        } else {
-            [2; 2]
+    fn boundary(self) -> ([usize; 3], [i64; 3], usize) {
+        match self {
+            Self::Reservation | Self::Snapshot => ([0, 0, 0], [1, 1, 2], 0),
+            Self::Intent | Self::PartialKeep | Self::Kept => ([0, 0, 0], [1, 1, 2], 2),
+            Self::FirstPiece => ([1, 0, 0], [1, 1, 2], 2),
+            Self::SecondPiece => ([2, 0, 0], [1, 1, 2], 2),
+            Self::Manifest => ([3, 0, 0], [1, 1, 2], 2),
+            Self::Head => ([4, 0, 0], [1, 1, 2], 2),
+            Self::Acknowledgment => ([4, 0, 0], [3, 1, 2], 1),
+            Self::SiblingPiece => ([4, 1, 0], [3, 1, 2], 1),
+            Self::Cleanup => ([4, 4, 0], [3, 3, 2], 0),
+        }
+    }
+
+    fn final_generations(self) -> [i64; 3] {
+        match self {
+            Self::Reservation | Self::Snapshot | Self::Intent => [4, 4, 2],
+            Self::PartialKeep => [3, 4, 2],
+            _ => [3, 3, 2],
         }
     }
 }
@@ -85,12 +105,14 @@ async fn paged_publication_restarts_at_each_durable_boundary() -> Result<()> {
         StopAt::Reservation,
         StopAt::Snapshot,
         StopAt::Intent,
+        StopAt::PartialKeep,
         StopAt::Kept,
         StopAt::FirstPiece,
         StopAt::SecondPiece,
         StopAt::Manifest,
         StopAt::Head,
         StopAt::Acknowledgment,
+        StopAt::SiblingPiece,
         StopAt::Cleanup,
     ] {
         restart_at(stop)
@@ -101,96 +123,231 @@ async fn paged_publication_restarts_at_each_durable_boundary() -> Result<()> {
 }
 
 async fn restart_at(stop: StopAt) -> Result<()> {
-    let fx = setup(2).await?;
+    let fx = setup(3).await?;
+    let [first, second, current] = fx.dests.as_slice() else {
+        anyhow::bail!("expected three destinations");
+    };
     pad(&fx)?;
+    let away = [first.with_extension("away"), second.with_extension("away")];
+    for (disk, away) in [first, second].into_iter().zip(&away) {
+        fs::rename(disk, away)?;
+    }
+    run_again(&fx).await?;
+    for (disk, away) in [first, second].into_iter().zip(&away) {
+        fs::rename(away, disk)?;
+    }
+
     let catalog = fx.catalog()?;
-    let ids: Vec<_> = catalog.destinations()?.iter().map(|dest| dest.id).collect();
-    let [first, second] = ids.as_slice() else {
-        anyhow::bail!("expected two destinations")
-    };
-    let first = *first;
-    let count = AtomicUsize::new(0);
-    let err = with_hook(
-        move |event| {
-            anyhow::ensure!(!stop.matches(&event, &count, first), "stopped publication");
-            Ok(())
-        },
-        run_again(&fx),
-    )
-    .await
-    .err()
-    .context("publication did not stop")?;
-    assert!(format!("{err:#}").contains("stopped publication"));
-    assert_eq!(catalog.latest_version()?, Some(2));
-    let before = match stop {
-        StopAt::Acknowledgment => [2, 1],
-        StopAt::Cleanup => [2, 2],
-        _ => [1, 1],
-    };
-    assert_eq!(acked(&fx)?, before);
-    assert_eq!(sealed(&fx)?, before.map(|generation| generation == 2));
-    assert_eq!(catalog.next_generation(0)?, Some(3));
-    let pending = catalog.pending_paged_publications()?;
-    assert_eq!(
-        pending.len(),
-        match stop {
-            StopAt::Reservation | StopAt::Snapshot | StopAt::Cleanup => 0,
-            StopAt::Acknowledgment => 1,
-            _ => 2,
-        }
-    );
-    let kept = kept_objects(&fx, &pending)?;
-    if let [one, two] = pending.as_slice()
-        && !matches!(stop, StopAt::Intent)
+    let [a, b, c] = catalog
+        .destinations()?
+        .try_into()
+        .map_err(|_| anyhow!("three ids"))?;
+    let ids = [a.id, b.id, c.id];
+    let namespaces = [
+        namespace_dir(first)?,
+        namespace_dir(second)?,
+        namespace_dir(current)?,
+    ];
+    let before = objects_at(&namespaces)?;
+    assert_eq!(acked(&fx)?, [1, 1, 2]);
+    assert_eq!(catalog.owed_publication(&ids)?, [a.id, b.id]);
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    stop_publication(&fx, stop, [a.id, b.id], &namespaces, Arc::clone(&written)).await?;
+    let (counts, credits, pending_count) = stop.boundary();
+    let mut expected = before.clone();
+    let mut actual_counts = [0; 3];
+    for (idx, path, bytes) in written
+        .lock()
+        .map_err(|_| anyhow!("writes lock"))?
+        .drain(..)
     {
-        use std::os::unix::fs::MetadataExt as _;
-        let a = piece_files(&fx.cfg, *one)?;
-        let b = piece_files(&fx.cfg, *two)?;
-        assert_eq!(a.len(), 2, "fixture should have two pieces");
-        assert_eq!(b.len(), 2);
-        assert_eq!(
-            fs::metadata(a.first().context("first piece")?)?.ino(),
-            fs::metadata(b.first().context("shared piece")?)?.ino()
+        *actual_counts.get_mut(idx).context("missing count")? += 1;
+        assert!(
+            expected
+                .get_mut(idx)
+                .context("missing destination")?
+                .insert(path, bytes)
+                .is_none()
         );
     }
-    let head = namespace_dir(fx.dests.first().context("first destination")?)?.join("heads/2");
-    assert_eq!(
-        head.exists(),
-        matches!(
-            stop,
-            StopAt::Head | StopAt::Acknowledgment | StopAt::Cleanup
-        )
-    );
-    let head_before = head.exists().then(|| fs::read(&head)).transpose()?;
+    assert_eq!(actual_counts, counts);
+    assert_eq!(objects_at(&namespaces)?, expected);
+    assert_eq!(catalog.latest_version()?, Some(2));
+    assert_eq!(acked(&fx)?, credits);
+    assert_eq!(sealed(&fx)?, credits.map(|credit| credit >= 2));
+    assert_eq!(catalog.next_generation(0)?, Some(4));
+    assert_eq!(catalog.owed_publication(&[c.id])?, [] as [i64; 0]);
+    let pending = catalog.pending_paged_publications()?;
+    assert_eq!(pending.len(), pending_count);
+    if let [one, two] = pending.as_slice() {
+        check_kept_pieces(&fx, stop, [*one, *two])?;
+    }
+    let kept = kept_objects(&fx, &pending)?;
     let report = repair(&fx).await?;
     assert!(report.troubles.is_empty(), "{:?}", report.troubles);
-    let expected = stop.final_generations();
-    assert_eq!(acked(&fx)?, expected);
-    assert_eq!(sealed(&fx)?, [true; 2]);
+    assert_eq!(acked(&fx)?, stop.final_generations());
+    assert_eq!(sealed(&fx)?, [true; 3]);
     assert_eq!(
         catalog.next_generation(0)?,
-        Some(u64::try_from(
-            expected.first().context("missing generation")? + 1
-        )?)
+        Some(if stop.final_generations().contains(&4) {
+            5
+        } else {
+            4
+        })
     );
-    assert_eq!(catalog.owed_publication(&[first, *second])?, [] as [i64; 0]);
+    assert_eq!(catalog.owed_publication(&ids)?, [] as [i64; 0]);
     assert_eq!(catalog.pending_paged_publications()?, []);
     assert_eq!(catalog.latest_version()?, Some(2));
-    for (path, bytes) in kept {
+    for (path, bytes) in kept.into_iter().chain(expected.into_iter().flatten()) {
         assert_eq!(fs::read(path)?, bytes);
     }
-    if let Some(head_before) = head_before {
-        assert_eq!(fs::read(head)?, head_before);
-    }
+    assert_eq!(
+        &remote_files(current)?,
+        before.last().context("missing current sibling")?
+    );
     for at in pending {
         let id = at.publication.dest_id;
         assert_eq!(
-            catalog.head_evidence(id, 2)?.ours,
+            catalog.head_evidence(id, 3)?.ours,
             Some(at.publication.head)
         );
         assert_eq!(piece_files(&fx.cfg, at)?, [] as [PathBuf; 0]);
     }
     assert_eq!(fs::read_dir(publication_dir(&fx.cfg, "t"))?.count(), 2);
+    Ok(())
+}
+
+type Objects = BTreeMap<PathBuf, Vec<u8>>;
+type Writes = Arc<Mutex<Vec<(usize, PathBuf, Vec<u8>)>>>;
+
+fn remote_files(destination: &Path) -> Result<Objects> {
+    files_below(&namespace_dir(destination)?)
+}
+
+fn objects_at([a, b, c]: &[PathBuf; 3]) -> Result<[Objects; 3]> {
+    Ok([files_below(a)?, files_below(b)?, files_below(c)?])
+}
+
+fn files_below(dir: &Path) -> Result<Objects> {
+    let mut objects = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            objects.append(&mut files_below(&path)?);
+        } else {
+            objects.insert(path.clone(), fs::read(path)?);
+        }
+    }
+    Ok(objects)
+}
+
+async fn stop_publication(
+    fx: &Fixture,
+    stop: StopAt,
+    ids: [i64; 2],
+    namespaces: &[PathBuf; 3],
+    written: Writes,
+) -> Result<()> {
+    let config = fx.cfg.clone();
+    let namespaces = namespaces.clone();
+    let count = AtomicUsize::new(0);
+    let err = with_hook(
+        move |event| {
+            record_write(&event, ids, &namespaces, &config, &written)?;
+            anyhow::ensure!(!stop.matches(&event, &count, ids), "stopped publication");
+            Ok(())
+        },
+        repair_command(fx),
+    )
+    .await
+    .err()
+    .context("publication did not stop")?;
+    assert!(
+        format!("{err:#}").contains("stopped publication"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+fn record_write(
+    event: &Event,
+    ids: [i64; 2],
+    namespaces: &[PathBuf; 3],
+    config: &Path,
+    written: &Writes,
+) -> Result<()> {
+    let id = match event {
+        Event::Piece(id, _) | Event::Manifest(id) | Event::Head(id) => *id,
+        _ => return Ok(()),
+    };
+    let idx = ids
+        .iter()
+        .position(|&dest| dest == id)
+        .context("unexpected destination")?;
+    let namespace = namespaces.get(idx).context("missing namespace")?;
+    let directory = publication_dir(config, "t");
+    let (path, bytes) = if let Event::Piece(_, digest) = event {
+        let hash = hex::encode(digest.hash);
+        (
+            remote_object(namespace, "catalog-pieces", &hash)?,
+            fs::read(directory.join(format!("3.{id}.{hash}.piece")))?,
+        )
+    } else {
+        let catalog = SqliteCatalog::open_to_read(&config.join("t.db"))?;
+        let at = catalog
+            .pending_paged_publications()?
+            .into_iter()
+            .find(|at| at.publication.dest_id == id)
+            .context("no pending publication")?;
+        if matches!(event, Event::Manifest(_)) {
+            (
+                remote_object(
+                    namespace,
+                    "catalog-manifests",
+                    &hex::encode(at.publication.manifest.hash),
+                )?,
+                fs::read(directory.join(format!("3.{id}.manifest")))?,
+            )
+        } else {
+            let head = namespace.join("heads/3");
+            let bytes = fs::read(&head)?;
+            assert_eq!(blake3::hash(&bytes).as_bytes(), &at.publication.head);
+            (head, bytes)
+        }
+    };
+    written
+        .lock()
+        .map_err(|_| anyhow!("writes lock"))?
+        .push((idx, path, bytes));
+    Ok(())
+}
+
+fn check_kept_pieces(
+    fx: &Fixture,
+    stop: StopAt,
+    [a, b]: [PendingPagedPublication; 2],
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let first = piece_files(&fx.cfg, a)?;
+    let second = piece_files(&fx.cfg, b)?;
+    match stop {
+        StopAt::Intent => assert!(first.is_empty() && second.is_empty()),
+        StopAt::PartialKeep => {
+            assert_eq!(first.len(), 2);
+            assert_eq!(second, [] as [PathBuf; 0]);
+        }
+        _ => {
+            assert_eq!(first.len(), 2);
+            assert_eq!(second.len(), 2);
+            assert_eq!(
+                fs::metadata(first.first().context("first piece")?)?.ino(),
+                fs::metadata(second.first().context("shared piece")?)?.ino()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -522,5 +679,479 @@ async fn paged_publication_edit_keeps_shared_bytes_for_a_pending_sibling() -> Re
     for (path, bytes) in expected {
         assert_eq!(fs::read(path)?, bytes);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_snapshot_is_private() -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt as _, process::Command};
+
+    const CHILD: &str = "BACKUP_TEST_PAGED_SNAPSHOT_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let test = thread.name().context("missing test name")?;
+        let output = Command::new("sh")
+            .args(["-c", "umask 0002; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return Ok(());
+    }
+
+    let fx = setup(1).await?;
+    let base = fx.tmp.path().join("shared");
+    fs::create_dir(&base)?;
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o775))?;
+    let shared = base.clone();
+    let checked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&checked);
+    let run = with_hook(
+        move |event| {
+            if let Event::Snapshot(path) = event {
+                let directory = path.parent().context("snapshot parent")?;
+                assert_eq!(directory.parent(), Some(shared.as_path()));
+                assert_eq!(fs::metadata(directory)?.permissions().mode() & 0o777, 0o700);
+                let snapshot = fs::symlink_metadata(path)?;
+                assert!(snapshot.is_file() && snapshot.len() > 0);
+                assert_eq!(snapshot.permissions().mode() & 0o777, 0o600);
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        },
+        run_again_in(&fx, Some(base.clone())),
+    )
+    .await?;
+    assert_eq!(checked.load(Ordering::Relaxed), 1);
+    assert_eq!(run.version, 2);
+    assert_eq!(acked(&fx)?, [2]);
+    assert_eq!(fs::read_dir(base)?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_sweep_keeps_foreign_names() -> Result<()> {
+    let fx = setup(1).await?;
+    let directory = publication_dir(&fx.cfg, "t");
+    let foreign = [
+        directory.join(".paged-keep-personal-notes.txt"),
+        directory.join(format!("1.1.{}.piece", "A".repeat(64))),
+        directory.join(format!("01.shared.{}.piece", "a".repeat(64))),
+        directory.join("01.catalog"),
+        directory.join("0.catalog"),
+        directory.join("0.1.state"),
+        directory.join("1.+1.state"),
+    ];
+    for path in &foreign {
+        fs::write(path, b"personal notes")?;
+    }
+    run_again(&fx).await?;
+    for path in &foreign {
+        assert_eq!(fs::read(path)?, b"personal notes");
+    }
+    paged(run_again(&fx)).await?;
+    assert_eq!(acked(&fx)?, [3]);
+    for path in &foreign {
+        assert_eq!(fs::read(path)?, b"personal notes");
+    }
+    Ok(())
+}
+
+async fn stop_after_keep(fx: &Fixture) -> Result<Vec<PendingPagedPublication>> {
+    let err = with_hook(
+        |event| {
+            anyhow::ensure!(event != Event::Kept, "stopped after keep");
+            Ok(())
+        },
+        run_again(fx),
+    )
+    .await
+    .err()
+    .context("did not stop after keep")?;
+    assert!(format!("{err:#}").contains("stopped after keep"), "{err:#}");
+    fx.catalog()?.pending_paged_publications()
+}
+
+fn kept_path(fx: &Fixture, generation: u64, id: i64, suffix: &str) -> PathBuf {
+    publication_dir(&fx.cfg, "t").join(format!("{generation}.{id}.{suffix}"))
+}
+
+#[tokio::test]
+async fn paged_publication_lost_pending_state_preserves_reuse() -> Result<()> {
+    for corrupt in [false, true] {
+        lost_state(false, corrupt).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_lost_credited_state_requires_fresh_pieces() -> Result<()> {
+    for corrupt in [false, true] {
+        lost_state(true, corrupt).await?;
+    }
+    Ok(())
+}
+
+async fn lost_state(credited: bool, corrupt: bool) -> Result<()> {
+    let fx = setup(1).await?;
+    pad(&fx)?;
+    paged(run_again(&fx)).await?;
+    let catalog = fx.catalog()?;
+    let [base] = catalog
+        .credited_publications()?
+        .try_into()
+        .map_err(|_| anyhow!("one credit"))?;
+    fs::write(fx.src.join("a.txt"), b"changed file")?;
+    let [pending] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("one attempt"))?;
+    assert!(pending.publication.base.is_some());
+    let generation = if credited {
+        base.generation
+    } else {
+        pending.generation
+    };
+    let lost = kept_path(&fx, generation, base.dest_id, "state");
+    if corrupt {
+        let file = fs::OpenOptions::new().write(true).open(lost)?;
+        file.write_all_at(b"bad state", 0)?;
+    } else {
+        fs::remove_file(lost)?;
+    }
+
+    let [retry] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("one retry"))?;
+    assert_eq!(retry.generation, 4);
+    assert_eq!(acked(&fx)?, [2]);
+    assert_eq!(generations_at(&fx, 0, "heads")?, [1, 2]);
+    assert_eq!(
+        retry.publication.base,
+        if credited {
+            None
+        } else {
+            pending.publication.base
+        }
+    );
+    assert_eq!(
+        piece_files(&fx.cfg, retry)?.len(),
+        if credited { 2 } else { 1 }
+    );
+    assert_eq!(
+        catalog.head_evidence(base.dest_id, 3)?.ours,
+        Some(pending.publication.head)
+    );
+    let [old] = catalog
+        .credited_publications()?
+        .try_into()
+        .map_err(|_| anyhow!("one old credit"))?;
+    assert_eq!(old.fresh_required, credited);
+
+    let report = repair(&fx).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [4]);
+    assert_eq!(sealed(&fx)?, [true]);
+    assert_eq!(catalog.latest_version()?, Some(4));
+    let old_hash = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+    let changed_hash = blake3_keyed_bytes(b"changed file", &fx.naming_key);
+    for (version, hash) in [
+        (1, old_hash),
+        (2, old_hash),
+        (3, changed_hash),
+        (4, changed_hash),
+    ] {
+        let [entry] = catalog
+            .restore_entries(version)?
+            .try_into()
+            .map_err(|_| anyhow!("one file"))?;
+        assert_eq!(entry.hash, hash);
+    }
+    assert_eq!(restore_content(&fx, &changed_hash).await?, b"changed file");
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_non_file_kept_manifest_is_lost() -> Result<()> {
+    for socket in [true, false] {
+        let fx = setup(2).await?;
+        let [first, second] = stop_after_keep(&fx)
+            .await?
+            .try_into()
+            .map_err(|_| anyhow!("two attempts"))?;
+        let path = kept_path(&fx, 2, first.publication.dest_id, "manifest");
+        fs::remove_file(&path)?;
+        let _socket = if socket {
+            Some(std::os::unix::net::UnixListener::bind(&path)?)
+        } else {
+            let status = std::process::Command::new("mkfifo").arg(path).status()?;
+            anyhow::ensure!(status.success(), "cannot create kept FIFO");
+            None
+        };
+        let expected = kept_objects(&fx, &[second])?;
+        let report = repair(&fx).await?;
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+        assert_eq!(acked(&fx)?, [3, 2]);
+        assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+        for (path, bytes) in expected {
+            assert_eq!(fs::read(path)?, bytes);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_uncertain_kept_read_stays_pending() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = setup(2).await?;
+    let [first, second] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("two attempts"))?;
+    let path = kept_path(&fx, 2, first.publication.dest_id, "manifest");
+    let expected = kept_objects(&fx, &[first, second])?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+    if fs::File::open(&path).is_err() {
+        let report = repair(&fx).await?;
+        assert!(!report.troubles.is_empty());
+        assert_eq!(acked(&fx)?, [1, 2]);
+        assert_eq!(fx.catalog()?.pending_paged_publications()?, [first]);
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let report = repair(&fx).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [2, 2]);
+    for (path, bytes) in expected {
+        assert_eq!(fs::read(path)?, bytes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_acknowledgment_refusal_is_local() -> Result<()> {
+    let fx = setup(2).await?;
+    let catalog = fx.catalog()?;
+    let [a, b] = catalog
+        .destinations()?
+        .try_into()
+        .map_err(|_| anyhow!("two destinations"))?;
+    let a_id = a.id;
+    let ledger = catalog.clone();
+    let run = with_hook(
+        move |event| {
+            if event == Event::Head(a_id) {
+                ledger.raise_floor(a_id, 2, &[9; 32])?;
+            }
+            Ok(())
+        },
+        run_again(&fx),
+    )
+    .await?;
+    assert!(matches!(
+        run.destinations.as_slice(),
+        [first, second]
+            if matches!(&first.outcome, crate::engine::run::DestinationOutcome::Failed(reason)
+                if reason.contains("another head of that generation is on record"))
+            && second.sealed
+    ));
+    assert_eq!(acked(&fx)?, [1, 2]);
+    assert_eq!(sealed(&fx)?, [false, true]);
+    assert_eq!(catalog.owed_publication(&[a_id, b.id])?, [a_id]);
+    assert_eq!(catalog.pending_paged_publications()?, []);
+    assert_eq!(generations_at(&fx, 0, "heads")?, [1, 2]);
+    assert_eq!(generations_at(&fx, 1, "heads")?, [1, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_uncertain_create_retries_exact_kept_objects() -> Result<()> {
+    let fx = setup(2).await?;
+    let catalog = fx.catalog()?;
+    let [a, b] = catalog
+        .destinations()?
+        .try_into()
+        .map_err(|_| anyhow!("two destinations"))?;
+    let [first, second] = fx.dests.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let blocked = namespace_dir(first)?.join("catalog-manifests");
+    fs::write(&blocked, b"blocks directory creation")?;
+    paged(run_again(&fx)).await?;
+    assert_eq!(acked(&fx)?, [1, 2]);
+    assert_eq!(sealed(&fx)?, [false, true]);
+    assert_eq!(catalog.owed_publication(&[a.id, b.id])?, [a.id]);
+    let [pending] = catalog
+        .pending_paged_publications()?
+        .try_into()
+        .map_err(|_| anyhow!("one pending attempt"))?;
+    assert_eq!((pending.generation, pending.publication.dest_id), (2, a.id));
+    let expected = kept_objects(&fx, &[pending])?;
+    let sibling = remote_files(second)?;
+    assert_eq!(generations_at(&fx, 0, "heads")?, [1]);
+    assert_eq!(generations_at(&fx, 1, "heads")?, [1, 2]);
+    assert_eq!(fs::read(&blocked)?, b"blocks directory creation");
+    fs::remove_file(blocked)?;
+    for (path, bytes) in &expected {
+        if path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new("catalog-pieces"))
+        {
+            assert_eq!(&fs::read(path)?, bytes);
+        } else {
+            assert!(!path.exists());
+        }
+    }
+    let report = repair(&fx).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [2, 2]);
+    assert_eq!(sealed(&fx)?, [true; 2]);
+    assert_eq!(catalog.next_generation(0)?, Some(3));
+    assert_eq!(catalog.pending_paged_publications()?, []);
+    assert_eq!(remote_files(second)?, sibling);
+    for (path, bytes) in expected {
+        assert_eq!(fs::read(path)?, bytes);
+    }
+    let head = fs::read(namespace_dir(first)?.join("heads/2"))?;
+    assert_eq!(blake3::hash(&head).as_bytes(), &pending.publication.head);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_declines_an_uncredited_base_on_resume() -> Result<()> {
+    for stale in [false, true] {
+        resume_after_withdrawal(stale).await?;
+    }
+    Ok(())
+}
+
+async fn resume_after_withdrawal(stale: bool) -> Result<()> {
+    let fx = setup(1).await?;
+    pad(&fx)?;
+    paged(run_again(&fx)).await?;
+    let catalog = fx.catalog()?;
+    let [pending] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("one attempt"))?;
+    let id = pending.publication.dest_id;
+    assert!(pending.publication.base.is_some());
+    {
+        let _lock = fx.lock()?;
+        if stale {
+            // Leave a stale attempt behind to exercise resume's independent credit check.
+            let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+            db.execute(
+                "UPDATE Destinations SET acked_gen = 0, acked_state_digest = NULL WHERE dest_id = ?1",
+                [id],
+            )?;
+            assert_eq!(catalog.pending_paged_publications()?, [pending]);
+        } else {
+            catalog.withdraw_credit(id, 2, &[])?;
+            assert_eq!(catalog.pending_paged_publications()?, []);
+        }
+    }
+    let [retry] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("one retry"))?;
+    assert_eq!(retry.generation, pending.generation + 1);
+    assert_eq!(retry.publication.base, None);
+    assert_eq!(acked(&fx)?, [0]);
+    assert_eq!(sealed(&fx)?, [false]);
+    assert_eq!(generations_at(&fx, 0, "heads")?, [1, 2]);
+    assert_eq!(
+        catalog.head_evidence(id, 3)?.ours,
+        Some(pending.publication.head)
+    );
+    assert_eq!(piece_files(&fx.cfg, retry)?.len(), 2);
+
+    let report = repair(&fx).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [4]);
+    assert_eq!(sealed(&fx)?, [true]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_foreign_head_is_left_in_place() -> Result<()> {
+    let fx = setup(2).await?;
+    let [first, second] = fx.dests.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let path = namespace_dir(first)?.join("heads/2");
+    let foreign = path.clone();
+    let run = with_hook(
+        move |event| {
+            if event == Event::Kept {
+                fs::write(&foreign, b"foreign head")?;
+            }
+            Ok(())
+        },
+        run_again(&fx),
+    )
+    .await?;
+    assert!(matches!(
+        run.destinations.as_slice(),
+        [a, b]
+            if matches!(&a.outcome, crate::engine::run::DestinationOutcome::Failed(reason)
+                if reason.contains("another object has its name"))
+            && b.sealed
+    ));
+    assert_eq!(acked(&fx)?, [1, 2]);
+    assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+    assert_eq!(fs::read(path)?, b"foreign head");
+    let sibling = remote_files(second)?;
+    let report = repair(&fx).await?;
+    assert!(!report.troubles.is_empty());
+    assert_eq!(acked(&fx)?, [1, 2]);
+    assert_eq!(remote_files(second)?, sibling);
+    Ok(())
+}
+
+#[tokio::test]
+async fn paged_publication_bad_pending_head_is_local() -> Result<()> {
+    let fx = setup(2).await?;
+    let [a, b] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("two attempts"))?;
+    {
+        let _lock = fx.lock()?;
+        let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        db.execute(
+            "UPDATE PublicationHeads SET manifest_len = ?1 WHERE gen = 2 AND dest_id = ?2",
+            [i64::MAX, a.publication.dest_id],
+        )?;
+    }
+    let id = b.publication.dest_id;
+    let err = with_hook(
+        move |event| {
+            anyhow::ensure!(
+                event != Event::Acknowledged(id),
+                "stopped after sibling acknowledgment"
+            );
+            Ok(())
+        },
+        repair_command(&fx),
+    )
+    .await
+    .err()
+    .context("did not acknowledge the sibling")?;
+    assert!(
+        format!("{err:#}").contains("stopped after sibling acknowledgment"),
+        "{err:#}"
+    );
+    assert_eq!(acked(&fx)?, [1, 2]);
+    assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+    assert_eq!(generations_at(&fx, 0, "heads")?, [1]);
+    assert_eq!(generations_at(&fx, 1, "heads")?, [1, 2]);
     Ok(())
 }
