@@ -305,6 +305,17 @@ pub trait BlobStore: Send + Sync {
         range: Option<Range<u64>>,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
+    /// Read a small whole object whose length is one of the given lengths.
+    /// The read is bounded by those lengths without a separate metadata request.
+    ///
+    /// # Errors
+    /// Returns an error if the object cannot be read in full at an allowed length.
+    fn get_small(
+        &self,
+        key: &ObjectKey,
+        lengths: &[u64],
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
+
     /// Stream a byte range into a sink and return it only after a complete read.
     ///
     /// # Errors
@@ -1153,6 +1164,13 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.get(key, range).await,
             Self::S3(store) => Box::pin(store.get(key, range)).await,
+        }
+    }
+
+    async fn get_small(&self, key: &ObjectKey, lengths: &[u64]) -> Result<Vec<u8>> {
+        match self {
+            Self::Local(store) => store.get_small(key, lengths).await,
+            Self::S3(store) => Box::pin(store.get_small(key, lengths)).await,
         }
     }
 

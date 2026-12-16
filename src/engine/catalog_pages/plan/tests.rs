@@ -62,7 +62,15 @@ impl Fixture {
     }
 
     fn finish(&self, plan: &Plans<'_>, index: usize, generation: u64) -> Result<(Manifest, State)> {
-        let at = self.at(generation)?;
+        self.finish_at(plan, index, self.at(generation)?)
+    }
+
+    fn finish_at(
+        &self,
+        plan: &Plans<'_>,
+        index: usize,
+        at: ManifestAt<'_>,
+    ) -> Result<(Manifest, State)> {
         let (sealed, state) = plan.finish(index, &self.public, at, &self.scratch)?;
         Ok((
             Manifest::open(&sealed, sealed.digest(), &self.secret, at, &self.scratch)?,
@@ -93,7 +101,12 @@ fn unchanged_slots_and_identical_plans_share_pieces() -> Result<()> {
     let plans = fx.plan(&initial, &[None, None], &mut pieces)?;
     assert_eq!(pieces.len(), 2);
     let (_, first) = fx.finish(&plans, 0, 1)?;
-    let (_, same) = fx.finish(&plans, 1, 2)?;
+    let sibling = ManifestAt {
+        destination: [14; 16],
+        ..fx.at(1)?
+    };
+    let (_, same) = fx.finish_at(&plans, 1, sibling)?;
+    assert_ne!(first.digest(), same.digest());
     assert_eq!(first.pieces(), same.pieces());
     assert!(
         first
@@ -102,13 +115,15 @@ fn unchanged_slots_and_identical_plans_share_pieces() -> Result<()> {
             .all(|(a, b)| a.ok() == b.ok())
     );
     pieces.clear();
-    let plans = fx.plan(&initial, &[Some(&first), Some(&first)], &mut pieces)?;
+    let plans = fx.plan(&initial, &[Some(&first), Some(&same)], &mut pieces)?;
+    assert_eq!(plans.destinations, [0, 0]);
     assert_eq!(pieces, []);
     assert_eq!(fx.finish(&plans, 0, 3)?.0.pieces(), first.pieces());
 
     change(&path, 0, 91)?;
     let edited = fx.frozen(&path)?;
     let plans = fx.plan(&edited, &[Some(&first), Some(&same), None], &mut pieces)?;
+    assert_eq!(plans.destinations, [0, 0, 2]);
     assert_eq!(pieces.iter().map(|piece| piece.pages).sum::<u16>(), 1031);
     let (edited_map, _) = fx.finish(&plans, 0, 4)?;
     let (fresh_map, _) = fx.finish(&plans, 2, 5)?;

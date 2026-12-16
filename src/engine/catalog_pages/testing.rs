@@ -23,7 +23,7 @@ pub(crate) fn keys(phrase: &str) -> Result<BackupKeys> {
 }
 
 pub(crate) fn snapshot(cfg: &Path, path: &Path) -> Result<()> {
-    SqliteCatalog::open_to_read(&cfg.join("t.db"))?.snapshot_into(path)
+    SqliteCatalog::open_to_read(&cfg.join("t.db"))?.paged_snapshot_into(path)
 }
 
 pub(crate) async fn publish(
@@ -129,7 +129,7 @@ pub(crate) async fn publish_latest(
     let version = u64::try_from(catalog.latest_version()?.context("no version")?)?;
     let stage = tempfile::tempdir_in(cfg)?;
     let snapshot = stage.path().join("snapshot");
-    catalog.snapshot_into(&snapshot)?;
+    catalog.paged_snapshot_into(&snapshot)?;
     publish(
         store,
         &snapshot,

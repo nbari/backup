@@ -13,6 +13,29 @@ pub(super) async fn publish_latest(fx: &Fixture, generation: u64) -> Result<()> 
     pages::publish_latest(&store, &fx.cfg, &fx.phrase, generation).await
 }
 
+pub(super) async fn publish_snapshot(
+    fx: &Fixture,
+    snapshot: &Path,
+    generation: u64,
+    version: u64,
+) -> Result<()> {
+    let store = LocalStore::new(namespace_dir(fx.dest(0)?)?);
+    let keys = pages::keys(&fx.phrase)?;
+    let marker = store
+        .get_whole(&ObjectKey::Marker, MARKER_LEN as u64)
+        .await?;
+    let ident = read_marker(&keys.catalog_key, &marker)?;
+    pages::publish(
+        &store,
+        snapshot,
+        (&keys, ident),
+        (generation, version),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn every_version_restores_from_a_single_whole_or_paged_publication() -> Result<()> {
     for paged in [false, true] {
@@ -245,7 +268,7 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
     let ident = read_marker(&keys.catalog_key, &marker)?;
     let snapshot = fx.tmp.path().join("snapshot");
     let catalog = SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?;
-    catalog.snapshot_into(&snapshot)?;
+    catalog.paged_snapshot_into(&snapshot)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -259,10 +282,27 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
     file.set_len(u64::from(PIECE_PAGES) * u64::from(PAGE_SIZE))?;
     let (_, baseline) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
     file.set_len(size)?;
+    let (_, compacted) =
+        pages::publish(&store, &snapshot, (&keys, ident), (3, 1), Some(&baseline)).await?;
+    assert!(
+        compacted
+            .pieces()
+            .iter()
+            .all(|piece| !baseline.pieces().contains(piece))
+    );
+    assert_eq!(
+        compacted
+            .pieces()
+            .iter()
+            .map(|piece| u64::from(piece.pages))
+            .sum::<u64>(),
+        size / u64::from(PAGE_SIZE),
+    );
+
     let credit = catalog.credited_publications()?;
     for baseline in [None, Some(&baseline)] {
         let result =
-            pages::publish_after_hash(&store, &snapshot, (&keys, ident), (3, 1), baseline, || {
+            pages::publish_after_hash(&store, &snapshot, (&keys, ident), (4, 1), baseline, || {
                 let [byte] = old;
                 file.write_all_at(&[byte ^ 1], pos)?;
                 Ok(())
@@ -275,8 +315,10 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
             format!("{err:#}").contains("changed after hashing"),
             "{err:#}"
         );
+        // Commit 4 will exercise these assertions through publication and
+        // acknowledgment. Here the helper stops in planning and never credits.
         assert_eq!(catalog.credited_publications()?, credit);
-        assert!(!namespace.join("heads/3").exists());
+        assert!(!namespace.join("heads/4").exists());
         file.write_all_at(&old, pos)?;
     }
     Ok(())

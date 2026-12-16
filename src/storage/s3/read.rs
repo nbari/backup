@@ -107,7 +107,7 @@ impl S3Store {
     /// The bytes of `range` of the object under `key`, or all of it.
     pub(super) async fn read(&self, key: &ObjectKey, range: Option<Range<u64>>) -> Result<Vec<u8>> {
         let Some(range) = range else {
-            return self.read_all(key).await;
+            return self.read_all(key, None).await;
         };
         if range.start > range.end {
             bail!("a range of {key} that ends before it starts");
@@ -206,7 +206,11 @@ impl S3Store {
         Ok(())
     }
 
-    async fn read_all(&self, key: &ObjectKey) -> Result<Vec<u8>> {
+    pub(super) async fn read_all(
+        &self,
+        key: &ObjectKey,
+        lengths: Option<&[u64]>,
+    ) -> Result<Vec<u8>> {
         let name = self.name(key);
         Ok(self
             .retrying(Op::Get, key, || async {
@@ -229,6 +233,9 @@ impl S3Store {
                 let len = response
                     .content_length()
                     .ok_or(Kind::Protocol("an answer without its length"))?;
+                if lengths.is_some_and(|allowed| !allowed.contains(&len)) {
+                    return Err(Kind::Protocol("an answer with an unexpected length"));
+                }
                 collect(&mut response, len).await
             })
             .await?)

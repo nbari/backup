@@ -55,6 +55,10 @@ impl BlobStore for S3Store {
         self.read(key, range).await
     }
 
+    async fn get_small(&self, key: &ObjectKey, lengths: &[u64]) -> Result<Vec<u8>> {
+        self.read_all(key, Some(lengths)).await
+    }
+
     async fn get_range_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,

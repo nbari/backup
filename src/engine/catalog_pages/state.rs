@@ -13,8 +13,8 @@ use std::io::{Read, Write};
 
 const MAGIC: [u8; 9] = *b"backupS\0\x01";
 pub(crate) const HEADER_LEN: usize = 9 + 4 + 32 + 8 + 4;
-const PIECE_LEN: u64 = 32 + 8 + 2;
-const PAGE_LEN: u64 = 32 + 4 + 2;
+const PIECE_LEN: usize = 32 + 8 + 2;
+const PAGE_LEN: usize = 32 + 4 + 2;
 struct Header {
     image: Image,
     count: u32,
@@ -46,11 +46,11 @@ impl Header {
     }
 
     fn page_offset(&self) -> u64 {
-        HEADER_LEN as u64 + u64::from(self.count) * PIECE_LEN
+        HEADER_LEN as u64 + u64::from(self.count) * PIECE_LEN as u64
     }
 
     fn len(&self) -> u64 {
-        self.page_offset() + u64::from(self.image.pages) * PAGE_LEN
+        self.page_offset() + u64::from(self.image.pages) * PAGE_LEN as u64
     }
 }
 
@@ -88,6 +88,7 @@ pub(crate) struct State {
     pieces: Vec<Piece>,
     page_count: u32,
     page_offset: u64,
+    map_digest: [u8; 32],
 }
 
 impl State {
@@ -106,20 +107,31 @@ impl State {
         let page_offset = header.page_offset();
         let page_count = image.pages;
 
+        // Include the section counts to delimit the records. The manifest
+        // binds this state to a destination and generation, while the map
+        // can be shared by destinations that hold the same pieces and pages.
+        let mut digest = blake3::Hasher::new();
+        digest.update(&count.to_be_bytes());
+        digest.update(&page_count.to_be_bytes());
         let mut pieces = Vec::new();
         pieces.try_reserve_exact(usize::try_from(count)?)?;
         for _ in 0..count {
+            let record = array::<PIECE_LEN>(&mut input)?;
+            digest.update(&record);
+            let mut record = record.as_slice();
             pieces.push(Piece {
                 sealed: BlobDigest {
-                    hash: array(&mut input)?,
-                    len: u64::from_be_bytes(array(&mut input)?),
+                    hash: array(&mut record)?,
+                    len: u64::from_be_bytes(array(&mut record)?),
                 },
-                pages: u16::from_be_bytes(array(&mut input)?),
+                pages: u16::from_be_bytes(array(&mut record)?),
             });
         }
         let mut map = MapCheck::new(image, &pieces)?;
         for _ in 0..page_count {
-            Page::read(&mut input)?.check(&mut map)?;
+            let record = array::<PAGE_LEN>(&mut input)?;
+            Page::read(&mut record.as_slice())?.check(&mut map)?;
+            digest.update(&record);
         }
         map.finish()?;
         Ok(Self {
@@ -127,12 +139,18 @@ impl State {
             pieces,
             page_count,
             page_offset,
+            map_digest: *digest.finalize().as_bytes(),
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn digest(&self) -> [u8; 32] {
         self.bytes.digest().hash
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn map_digest(&self) -> [u8; 32] {
+        self.map_digest
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

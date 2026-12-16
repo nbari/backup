@@ -279,11 +279,15 @@ async fn recover_from_s3(paged: bool) -> Result<()> {
     let other = tmp.path().join("other");
     std::fs::create_dir_all(&other)?;
     let given = Zeroizing::new(phrase.clone());
+    let deny_metadata = refuse_head_metadata(&prefix);
     let recovered = Recovery::begin(&other, "t")?
         .recover(&format!("{target}/"), None, move || Ok(given))
-        .await?;
+        .await;
+    deny_metadata.store(false, std::sync::atomic::Ordering::Relaxed);
+    let recovered = recovered?;
     assert_eq!(recovered.at, target);
     assert_eq!(recovered.generation, if paged { 2 } else { 1 });
+    check_head_read(&prefix, before, recovered.generation);
     assert_eq!(recovered.version, 1);
     assert_eq!(recovered.rebound.held, Some(1));
     assert_eq!(recovered.rebound.moved_from, None);
@@ -319,6 +323,40 @@ async fn recover_from_s3(paged: bool) -> Result<()> {
         .ok_or_else(|| anyhow!("{:?}", result.destinations))?;
     assert!(report.held && report.sealed, "{report:?}");
     Ok(())
+}
+
+fn refuse_head_metadata(prefix: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let under = format!("{prefix}/");
+    let enabled = Arc::new(AtomicBool::new(true));
+    let deny = Arc::clone(&enabled);
+    mock::shared().0.add_hook(move |request, _| {
+        (deny.load(Ordering::Relaxed)
+            && request.method == "HEAD"
+            && request.key.starts_with(&under)
+            && request.key.contains("/heads/"))
+        .then(|| mock::Answer::Reply(mock::Reply::error(403, "AccessDenied")))
+    });
+    enabled
+}
+
+fn check_head_read(prefix: &str, before: usize, generation: u64) {
+    let state = mock::shared().0.state();
+    let key = format!("/heads/{generation}?");
+    let reads: Vec<_> = state
+        .log
+        .iter()
+        .skip(before)
+        .filter(|request| request.contains(prefix) && request.contains("/heads/"))
+        .collect();
+    assert!(
+        matches!(reads.as_slice(), [get] if get.starts_with("GET ") && get.ends_with(&key)),
+        "{reads:?}"
+    );
 }
 
 fn record_s3_aliases(
@@ -498,6 +536,7 @@ async fn markers_checked_before_install(paged: bool) -> Result<()> {
     let recovered = Recovery::begin(&other, "t")?
         .recover(&target, None, move || Ok(given))
         .await?;
+    assert_eq!(recovered.generation, if paged { 2 } else { 1 });
     assert!(
         recovered.rebound.detached.is_empty(),
         "{:?}",

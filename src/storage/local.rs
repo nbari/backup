@@ -742,6 +742,32 @@ impl BlobStore for LocalStore {
         Ok(bytes)
     }
 
+    async fn get_small(&self, key: &ObjectKey, lengths: &[u64]) -> Result<Vec<u8>> {
+        let path = self.object_path(key);
+        let file = self.open_object_async(key).await?;
+        let metadata = file.metadata().await?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "not a regular file: {}",
+            escaped_path(&path)
+        );
+        let len = metadata.len();
+        anyhow::ensure!(
+            lengths.contains(&len),
+            "invalid length of {key}: {len} bytes"
+        );
+        // Check for growth or truncation of the opened object during the read.
+        let mut bytes = Vec::new();
+        file.take(len.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        anyhow::ensure!(
+            u64::try_from(bytes.len())? == len,
+            "the length of {key} changed while reading"
+        );
+        Ok(bytes)
+    }
+
     async fn get_range_into<W: Write + Send + 'static>(
         &self,
         key: &ObjectKey,

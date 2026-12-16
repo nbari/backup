@@ -147,7 +147,7 @@ impl<'a> Plans<'a> {
         let mut plans = Vec::with_capacity(baselines.len());
         for (plan, baseline) in baselines.iter().copied().enumerate() {
             let plan = u32::try_from(plan)?;
-            let plan = match distinct.entry(baseline.map(State::digest)) {
+            let plan = match distinct.entry(baseline.map(State::map_digest)) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     merge(&db, plan, frozen, baseline)?;

@@ -1542,6 +1542,16 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the file cannot be made, or the catalog read.
     pub fn snapshot_into(&self, path: &Path) -> Result<()> {
+        self.snapshot(path, false)
+    }
+
+    /// Take a single-file snapshot with the layout required for page publication.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn paged_snapshot_into(&self, path: &Path) -> Result<()> {
+        self.snapshot(path, true)
+    }
+
+    fn snapshot(&self, path: &Path, paged: bool) -> Result<()> {
         let conn = self.pool.get()?;
         let mut snapshot = Connection::open_with_flags(
             path,
@@ -1560,13 +1570,16 @@ impl SqliteCatalog {
         if !mode.eq_ignore_ascii_case("delete") {
             return Err(anyhow!("The copy of the catalog cannot be made one file"));
         }
-        let page_size: u32 = snapshot.pragma_query_value(None, "page_size", |row| row.get(0))?;
-        let auto_vacuum: u32 =
-            snapshot.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-        anyhow::ensure!(
-            page_size == crate::engine::catalog_pages::PAGE_SIZE && auto_vacuum == 0,
-            "the catalog snapshot must use 4 KiB pages and no auto-vacuum"
-        );
+        if paged {
+            let page_size: u32 =
+                snapshot.pragma_query_value(None, "page_size", |row| row.get(0))?;
+            let auto_vacuum: u32 =
+                snapshot.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+            anyhow::ensure!(
+                page_size == crate::engine::catalog_pages::PAGE_SIZE && auto_vacuum == 0,
+                "the catalog snapshot must use 4 KiB pages and no auto-vacuum"
+            );
+        }
         // What is sealed opens as a catalog: one that a recovery would refuse
         // is never published.
         check_catalog_format(&snapshot)?;
@@ -2501,6 +2514,8 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     }
 
     let mut conn = Connection::open(db_path)?;
+    conn.pragma_update(None, "page_size", crate::engine::catalog_pages::PAGE_SIZE)?;
+    conn.pragma_update(None, "auto_vacuum", "NONE")?;
     // Decide and create under one write lock: only a database with nothing in it
     // and no mark of its own is initialized.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -6704,10 +6719,11 @@ mod tests {
         drop(catalog);
 
         assert_eq!(user_version(&db_path)?, CATALOG_FORMAT);
-        assert_eq!(
-            application_id(&Connection::open(&db_path)?)?,
-            APPLICATION_ID
-        );
+        let conn = Connection::open(&db_path)?;
+        assert_eq!(application_id(&conn)?, APPLICATION_ID);
+        let page_size: u32 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let auto_vacuum: u32 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        assert_eq!((page_size, auto_vacuum), (4096, 0));
         // Every table enforces its column types.
         let not_strict: i64 = Connection::open(&db_path)?.query_row(
             "SELECT COUNT(*) FROM pragma_table_list

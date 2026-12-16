@@ -379,14 +379,10 @@ async fn read_head(
     generation: Generation,
 ) -> Result<(RecoveryHead, [u8; 32])> {
     let key = ObjectKey::Head(generation);
-    let size = store.head(&key).await?.context("head is gone")?.size;
-    let size = usize::try_from(size)?;
-    anyhow::ensure!(
-        matches!(size, HEAD_LEN | PAGED_HEAD_LEN),
-        "invalid head length"
-    );
-    let bytes = store.get_whole(&key, size as u64).await?;
-    let head = if size == PAGED_HEAD_LEN {
+    let bytes = store
+        .get_small(&key, &[HEAD_LEN as u64, PAGED_HEAD_LEN as u64])
+        .await?;
+    let head = if bytes.len() == PAGED_HEAD_LEN {
         RecoveryHead::Paged(PagedHead::decode(
             &keys.catalog_key,
             &bytes,
@@ -1105,14 +1101,44 @@ mod tests {
 
     #[tokio::test]
     async fn a_sealed_catalog_of_another_format_is_refused() -> Result<()> {
-        use crate::{engine::published::seal_catalog, storage::local::LocalStore};
+        for paged in [false, true] {
+            wrong_catalog_format(paged).await?;
+        }
+        Ok(())
+    }
 
+    async fn wrong_catalog_format(paged: bool) -> Result<()> {
         let fx = fixture().await?;
         let from = fx.dest(0)?;
         let cfg = fx.other_host("new-host")?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &fx.phrase)?;
-        let keys = backup_keys(&mnemonic)?;
-        let store = LocalStore::new(namespace_dir(from)?);
+        let snapshot = fx.tmp.path().join("snapshot");
+        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.snapshot_into(&snapshot)?;
+        rusqlite::Connection::open(&snapshot)?.pragma_update(None, "user_version", 31)?;
+        if paged {
+            paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
+        } else {
+            let keys = crate::engine::catalog_pages::testing::keys(&fx.phrase)?;
+            let store = crate::storage::local::LocalStore::new(namespace_dir(from)?);
+            publish_whole_test_snapshot(&store, &keys, &snapshot, fx.tmp.path()).await?;
+        }
+        let Err(err) = fx.recover(&cfg, from, None, &fx.phrase).await else {
+            return Err(anyhow!("recovered a format-31 catalog"));
+        };
+        assert!(
+            format!("{err:#}").contains("Catalog format 31 is not supported"),
+            "{err:#}"
+        );
+        nothing_in(&cfg)
+    }
+
+    async fn publish_whole_test_snapshot(
+        store: &impl BlobStore,
+        keys: &BackupKeys,
+        snapshot: &Path,
+        temp: &Path,
+    ) -> Result<()> {
+        use crate::engine::published::seal_catalog;
+
         let first = Generation::new(1)?;
         let head = Head::decode(
             &keys.catalog_key,
@@ -1120,16 +1146,13 @@ mod tests {
             first,
         )?;
 
-        let snapshot = fx.tmp.path().join("snapshot");
-        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.snapshot_into(&snapshot)?;
-        rusqlite::Connection::open(&snapshot)?.pragma_update(None, "user_version", 31)?;
         let generation = Generation::new(2)?;
         let sealed = seal_catalog(
-            &mut fs::File::open(&snapshot)?,
+            &mut fs::File::open(snapshot)?,
             &keys.public_key,
             &keys.catalog_key,
             generation,
-            &Scratch::new(fx.tmp.path()),
+            &Scratch::new(temp),
         )?;
         let digest = sealed.digest();
         let head = Head {
@@ -1146,16 +1169,31 @@ mod tests {
                 &ObjectKey::Head(generation),
                 &crate::storage::spool::Spooled::of(head.encode(&keys.catalog_key)?),
             )
-            .await?;
+            .await
+    }
 
-        let Err(err) = fx.recover(&cfg, from, None, &fx.phrase).await else {
-            return Err(anyhow!("recovered a format-31 catalog"));
-        };
-        assert!(
-            format!("{err:#}").contains("Catalog format 31 is not supported"),
-            "{err:#}"
-        );
-        nothing_in(&cfg)
+    #[tokio::test]
+    async fn a_whole_publication_can_recover_an_eight_kib_catalog() -> Result<()> {
+        let fx = fixture().await?;
+        let db = fx.cfg.join("t.db");
+        {
+            let conn = rusqlite::Connection::open(&db)?;
+            conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA page_size = 8192; VACUUM;")?;
+            let size: u32 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+            assert_eq!(size, 8192);
+        }
+        let paged =
+            crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &fx.tmp.path().join("paged"));
+        assert!(paged.is_err_and(|err| err.to_string().contains("must use 4 KiB pages")));
+        let latest = b"the first file, changed";
+        fs::write(fx.src.join("a.txt"), latest)?;
+        run_in(&fx.cfg).await?;
+        let cfg = fx.other_host("new-host")?;
+        let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+        assert_eq!((recovered.generation, recovered.version), (2, 2));
+        let out = fx.tmp.path().join("out");
+        assert_eq!(fx.restored(&cfg, &out, None).await?.0, latest);
+        Ok(())
     }
 
     /// A disk that is at another path than on record is recovered from where
@@ -1184,6 +1222,7 @@ mod tests {
 
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, b, None, &fx.phrase).await?;
+        assert_eq!(recovered.generation, if paged { 2 } else { 1 });
         let (b_target, a_target) = (b.to_string_lossy(), a.to_string_lossy());
         assert_eq!(recovered.rebound.moved_from.as_deref(), Some(&*a_target));
         let [(was, detached)] =
@@ -1277,12 +1316,24 @@ mod tests {
     /// record, reached through a link, detaches that one all the same.
     #[tokio::test]
     async fn a_link_to_a_destination_is_that_destination() -> Result<()> {
+        for paged in [false, true] {
+            linked_disk(paged).await?;
+        }
+        Ok(())
+    }
+
+    async fn linked_disk(paged: bool) -> Result<()> {
         let fx = fixture().await?;
+        if paged {
+            paged::publish_latest(&fx, 2).await?;
+        }
+        let generation = if paged { 2 } else { 1 };
         let (a, b) = (fx.dest(0)?, fx.dest(1)?);
         let link = fx.tmp.path().join("link");
         std::os::unix::fs::symlink(a, &link)?;
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, &link, None, &fx.phrase).await?;
+        assert_eq!(recovered.generation, generation);
         assert_eq!(Path::new(&recovered.at), a.as_path());
         assert_eq!(recovered.rebound.moved_from, None);
         assert_eq!(recovered.rebound.detached, Vec::new());
@@ -1295,6 +1346,7 @@ mod tests {
         std::os::unix::fs::symlink(b, &link)?;
         let cfg = fx.other_host("another-host")?;
         let recovered = fx.recover(&cfg, &link, None, &fx.phrase).await?;
+        assert_eq!(recovered.generation, generation);
         let link_target = link.to_string_lossy().into_owned();
         assert_eq!(recovered.at, link_target);
         let detached: Vec<&str> = recovered
@@ -1349,6 +1401,13 @@ mod tests {
     /// recovered from all the same, and says which version it holds whole.
     #[tokio::test]
     async fn a_recovery_tells_which_version_its_destination_holds() -> Result<()> {
+        for paged in [false, true] {
+            partial_holding(paged).await?;
+        }
+        Ok(())
+    }
+
+    async fn partial_holding(paged: bool) -> Result<()> {
         let fx = fixture().await?;
         fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
         // Block pack writes at the first destination while allowing publication.
@@ -1360,10 +1419,14 @@ mod tests {
         assert_eq!(fs::read(&packs)?, b"in the way");
         fs::remove_file(&packs)?;
         fs::rename(&aside, &packs)?;
+        if paged {
+            paged::publish_latest(&fx, 3).await?;
+        }
 
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
         assert_eq!(recovered.version, 2);
+        assert_eq!(recovered.generation, if paged { 3 } else { 2 });
         assert_eq!(recovered.rebound.held, Some(1));
         Ok(())
     }
@@ -1372,41 +1435,62 @@ mod tests {
     /// when the latest head cannot be taken.
     #[tokio::test]
     async fn an_older_generation_is_recovered_when_asked() -> Result<()> {
+        for paged in [false, true] {
+            corrupt_newer_head(paged).await?;
+        }
+        Ok(())
+    }
+
+    async fn corrupt_newer_head(paged: bool) -> Result<()> {
         let fx = fixture().await?;
         let first = fs::read(fx.src.join("a.txt"))?;
+        let asked = if paged { 3 } else { 1 };
+        let snapshot = fx.tmp.path().join("first");
+        if paged {
+            crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &snapshot)?;
+        }
         fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
         run_in(&fx.cfg).await?;
+        let newer = asked + 1;
+        if paged {
+            paged::publish_snapshot(&fx, &snapshot, asked, 1).await?;
+            paged::publish_latest(&fx, newer).await?;
+        }
         let from = fx.dest(0)?;
-        let latest = namespace_dir(from)?.join("heads").join("2");
+        let heads = namespace_dir(from)?.join("heads");
+        let latest = heads.join(newer.to_string());
         let genuine = fs::read(&latest)?;
-        overwrite(&latest, &[0; HEAD_LEN])?;
+        let corrupt = vec![0; genuine.len()];
+        overwrite(&latest, &corrupt)?;
 
         let cfg = fx.other_host("new-host")?;
         assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
         nothing_in(&cfg)?;
         // A newer head that is not one, or not an object, does not keep the
         // one asked for from being recovered, and is not told of.
-        let recovered = fx.recover(&cfg, from, Some(1), &fx.phrase).await?;
-        assert_eq!((recovered.version, recovered.generation), (1, 1));
+        let recovered = fx.recover(&cfg, from, Some(asked), &fx.phrase).await?;
+        assert_eq!((recovered.version, recovered.generation), (1, asked));
         assert_eq!(recovered.newer, None);
         let aside = fx.tmp.path().join("aside");
         fs::rename(&latest, &aside)?;
         std::os::unix::fs::symlink(&aside, &latest)?;
         let cfg_link = fx.other_host("link-host")?;
-        let recovered = fx.recover(&cfg_link, from, Some(1), &fx.phrase).await?;
+        let recovered = fx.recover(&cfg_link, from, Some(asked), &fx.phrase).await?;
         assert_eq!(recovered.newer, None);
         fs::remove_file(&latest)?;
         overwrite(&latest, &genuine)?;
         let cfg_newer = fx.other_host("newer-host")?;
-        let recovered = fx.recover(&cfg_newer, from, Some(1), &fx.phrase).await?;
-        assert_eq!(recovered.newer, Some(2));
-        overwrite(&latest, &[0; HEAD_LEN])?;
+        let recovered = fx
+            .recover(&cfg_newer, from, Some(asked), &fx.phrase)
+            .await?;
+        assert_eq!(recovered.newer, Some(newer));
+        overwrite(&latest, &corrupt)?;
         let out = fx.tmp.path().join("out");
         assert_eq!(fx.restored(&cfg, &out, None).await?.0, first);
         // The destination holds catalogs newer than the recovered one: a run
         // writes nothing there.
         let _ = run_in(&cfg).await;
-        assert!(!namespace_dir(from)?.join("heads").join("3").exists());
+        assert!(!heads.join((newer + 1).to_string()).exists());
         Ok(())
     }
 
