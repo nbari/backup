@@ -193,10 +193,20 @@ impl PackRun {
                 found => failure = Some(found.map(|_| ())),
             }
         }
-        // An intact extent can still be supplied from a damaged pack.
+        // Give another counted holder a chance to supply the whole pack by name.
+        let defer_whole = self.repair
+            && matches!(failure, Some(BlobCopy::Damaged))
+            && self.has_other_holder(source.id, holder.id).await?;
         if !matches!(failure, Some(BlobCopy::Gone)) {
-            self.read_ranges(batches, source, holder, &mut selections, &mut failure)
-                .await?;
+            self.read_ranges(
+                batches,
+                source,
+                holder,
+                &mut selections,
+                &mut failure,
+                defer_whole,
+            )
+            .await?;
         }
         if let Some(found) = failure
             && let Some(spool) = self.holder_failed(source, index, holder, found).await?
@@ -204,6 +214,27 @@ impl PackRun {
             self.supply_checked(batches, &spool, selections).await?;
         }
         Ok(())
+    }
+
+    async fn has_other_holder(&self, pack: i64, reader: i64) -> Result<bool> {
+        let readers = {
+            let writes = self.writer.lock().await;
+            self.admitted
+                .iter()
+                .copied()
+                .filter(|&dest| {
+                    dest != reader
+                        && !writes.unreadable_holders.contains(&dest)
+                        && !writes.bad_copies.contains(&(pack, dest))
+                })
+                .collect::<Vec<_>>()
+        };
+        if readers.is_empty() {
+            return Ok(false);
+        }
+        self.recorder
+            .call(move |catalog| catalog.has_counted_holder(pack, &readers))
+            .await
     }
 
     async fn can_read(&self, source: &PackSource, holder: &Target) -> bool {
@@ -226,12 +257,17 @@ impl PackRun {
         holder: &Target,
         selections: &mut Vec<Selection>,
         failure: &mut Option<BlobCopy<()>>,
+        defer_whole: bool,
     ) -> Result<()> {
         let scratch = &self.sealing.scratch;
         let mut whole = None;
         for mut selection in std::mem::take(selections) {
             if let Some(spool) = &whole {
                 self.supply_selection(batches, spool, selection).await?;
+                continue;
+            }
+            if defer_whole && selection.whole {
+                selections.push(selection);
                 continue;
             }
             #[cfg(test)]

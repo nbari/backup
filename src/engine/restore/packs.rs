@@ -274,15 +274,11 @@ impl<'a, 'b> Reads<'a, 'b> {
         });
     }
 
-    fn prefetch_next_pack(
-        &mut self,
-        pack: &Pack,
-        current: &Pack,
-        range: &Range<u64>,
-    ) -> Result<()> {
+    fn prefetch_next_pack(&mut self, pack: &Pack, current: &Pack) -> Result<()> {
         if pack.id == current.id
             || (current.holder.is_some() && pack.holder.is_none())
-            || !self.plan.prefetch_needed(pack.id, current.id, range)?
+            || self.plan.prefetch_overlaps(pack.id, current.id)?
+            || !self.plan.needs_pack(pack.id)?
         {
             return Ok(());
         }
@@ -339,6 +335,7 @@ impl<'a, 'b> Reads<'a, 'b> {
     ) -> Result<()> {
         self.plan.remove_invalid(pack)?;
         if !self.plan.needs_pack(pack.id)? {
+            self.abandon_pack_prefetch(pack.id);
             return self.plan.finish_pack(pack.id);
         }
         let mut sources = Vec::new();
@@ -390,14 +387,18 @@ impl<'a, 'b> Reads<'a, 'b> {
                 .await;
             read.and(settled)?;
         }
+        self.abandon_pack_prefetch(pack.id);
+        Ok(())
+    }
+
+    fn abandon_pack_prefetch(&mut self, pack: i64) {
         if self
             .ahead
             .as_ref()
-            .is_some_and(|ahead| ahead.request.pack == pack.id)
+            .is_some_and(|ahead| ahead.request.pack == pack)
         {
             self.abandon_prefetch();
         }
-        Ok(())
     }
 
     async fn settle_prefetch(
@@ -473,17 +474,20 @@ impl<'a, 'b> Reads<'a, 'b> {
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(std::convert::identity);
-                if ahead.request.source == source.id {
-                    request = ahead.request.clone();
-                    result
-                } else if let Ok(blob) = result {
-                    *prefetched_through = Some(
-                        self.decode_prefetch(pack, &ahead.request, &blob, consume)
-                            .await?,
-                    );
-                    continue;
-                } else {
-                    request.fetch(&source.store, self.scratch, None).await
+                match result {
+                    Ok(blob) if ahead.request.source == source.id => {
+                        request = ahead.request.clone();
+                        Ok(blob)
+                    }
+                    Ok(blob) => {
+                        *prefetched_through = Some(
+                            self.decode_prefetch(pack, &ahead.request, &blob, consume)
+                                .await?,
+                        );
+                        continue;
+                    }
+                    Err(err) if ahead.request == request => Err(err),
+                    Err(_) => request.fetch(&source.store, self.scratch, None).await,
                 }
             } else {
                 request.fetch(&source.store, self.scratch, None).await
@@ -495,7 +499,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                         if let Some(ahead) = self.request(pack, source, end)? {
                             self.prefetch(source, ahead);
                         } else if let Some(next) = next {
-                            self.prefetch_next_pack(next, pack, &request.range)?;
+                            self.prefetch_next_pack(next, pack)?;
                         }
                     }
                     if self
@@ -738,7 +742,10 @@ mod tests {
         engine::{
             restore::{
                 RestoreReport, finish_scratch,
-                tests::{Fixture, backed_up, packs::read_context},
+                tests::{
+                    Fixture, backed_up, backup,
+                    packs::{pack_chunks, put_manifest, read_context, record_pack_layout},
+                },
             },
             testing::namespace_dir,
         },
@@ -895,6 +902,67 @@ mod tests {
             .await?;
         assert_eq!(plan.bytes_needed(pack.id)?, 0);
         assert_eq!(reads.down, HashSet::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_whole_prefetch_leaves_the_smaller_request_its_turn() -> Result<()> {
+        let fx = backup(1)?;
+        let mut unused = vec![0; 4096];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut unused);
+        pack_chunks(&fx, &[&unused, CONTENT]).await?;
+        put_manifest(&fx, "f", &[CONTENT])?;
+        record_pack_layout(&fx)?;
+        let sources @ [primary, _] = &two_sources(&fx)?;
+        let out = fx.out("out");
+        let context = read_context(&fx, &out, sources)?;
+        let (directory, scratch) = crate::engine::scratch::scratch(&fx.out("cfg"))?;
+        let (plan, pack) = one_pack(&context, directory.path())?;
+        let mut reads = Reads::new(&context, &plan, &scratch);
+        let tail = reads.request(&pack, primary, 0)?.context("missing range")?;
+        assert!(!tail.whole && tail.range.start > 0);
+        let request = Request::new(&pack, primary, 0..pack.len, true);
+        reads.ahead = Some(Prefetch {
+            request,
+            task: tokio::spawn(async {
+                anyhow::bail!("the whole GET was refused");
+            }),
+            reader: None,
+        });
+        reads
+            .read_pack(&pack, None, |_, bytes, _| {
+                assert_eq!(bytes, CONTENT);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(plan.bytes_needed(pack.id)?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finishing_an_unneeded_pack_abandons_its_prefetch() -> Result<()> {
+        let fx = backed_up(&[("f", CONTENT)], 1).await?;
+        let sources @ [primary, _] = &two_sources(&fx)?;
+        let out = fx.out("out");
+        let context = read_context(&fx, &out, sources)?;
+        let (directory, scratch) = crate::engine::scratch::scratch(&fx.out("cfg"))?;
+        let (plan, pack) = one_pack(&context, directory.path())?;
+        let mut reads = Reads::new(&context, &plan, &scratch);
+        let request = reads
+            .request(&pack, primary, 0)?
+            .context("missing request")?;
+        reads.prefetch(primary, request);
+        for encoding in plan.encodings(pack.id, (-1, 0), &(0..pack.len))? {
+            plan.complete(encoding?.chunk)?;
+        }
+
+        reads
+            .read_pack(&pack, None, |_, _, _| {
+                anyhow::bail!("pack was already complete")
+            })
+            .await?;
+        assert!(reads.ahead.is_none());
+        assert!(reads.stop().await);
         Ok(())
     }
 

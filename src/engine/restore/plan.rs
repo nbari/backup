@@ -223,19 +223,11 @@ impl Plan {
         Ok(())
     }
 
-    pub fn prefetch_needed(&self, next: i64, current: i64, range: &Range<u64>) -> Result<bool> {
+    pub fn prefetch_overlaps(&self, next: i64, current: i64) -> Result<bool> {
         Ok(self
             .conn()
-            .prepare_cached(sql::PREFETCH_NEEDED)?
-            .query_row(
-                params![
-                    next,
-                    current,
-                    i64::try_from(range.start)?,
-                    i64::try_from(range.end)?
-                ],
-                |row| row.get(0),
-            )?)
+            .prepare_cached(sql::PREFETCH_OVERLAPS)?
+            .query_row(params![next, current], |row| row.get(0))?)
     }
 
     pub fn holder(&self, pack: i64, dest: i64) -> Result<bool> {

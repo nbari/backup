@@ -436,7 +436,18 @@ async fn a_two_destination_pack_backup_recovers_and_restores_from_b_alone() -> R
 }
 
 /// Store exactly these encodings in one pack so the restore order is predictable.
-async fn pack_chunks(fx: &Fixture, chunks: &[&[u8]]) -> Result<crate::db::sqlite::PackProposal> {
+pub(in crate::engine::restore) async fn pack_chunks(
+    fx: &Fixture,
+    chunks: &[&[u8]],
+) -> Result<crate::db::sqlite::PackProposal> {
+    pack_chunks_at(fx, 0, chunks).await
+}
+
+async fn pack_chunks_at(
+    fx: &Fixture,
+    index: usize,
+    chunks: &[&[u8]],
+) -> Result<crate::db::sqlite::PackProposal> {
     let catalog = fx.catalog()?;
     let scratch = Scratch::new(&fx.cfg);
     let mut builder = PackBuilder::new(&scratch)?;
@@ -445,16 +456,22 @@ async fn pack_chunks(fx: &Fixture, chunks: &[&[u8]]) -> Result<crate::db::sqlite
     }
     let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
     let dests = fx.destination_ids()?;
-    let intents = catalog.propose_pack(&proposal, &dests)?;
-    let ([dest], [intent]) = (fx.dests.as_slice(), intents.as_slice()) else {
-        return Err(anyhow!("expected one destination"));
+    let id = *dests.get(index).context("missing destination id")?;
+    let dest = fx.dests.get(index).context("missing destination path")?;
+    let intents = catalog.propose_pack(&proposal, &[id])?;
+    let [intent] = intents.as_slice() else {
+        return Err(anyhow!("expected one intent"));
     };
     store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
     catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
     Ok(proposal)
 }
 
-fn put_manifest(fx: &Fixture, path: &str, chunks: &[&[u8]]) -> Result<Vec<u8>> {
+pub(in crate::engine::restore) fn put_manifest(
+    fx: &Fixture,
+    path: &str,
+    chunks: &[&[u8]],
+) -> Result<Vec<u8>> {
     use crate::{db::sqlite::ManifestChunk, utils::chunk::ChunkHash};
 
     let bytes = chunks.concat();
@@ -478,7 +495,7 @@ fn put_manifest(fx: &Fixture, path: &str, chunks: &[&[u8]]) -> Result<Vec<u8>> {
 
 /// Record the fixture version directly so restore sees the intended pack
 /// layout, including cuts chosen to control the order of reads.
-fn record_pack_layout(fx: &Fixture) -> Result<()> {
+pub(in crate::engine::restore) fn record_pack_layout(fx: &Fixture) -> Result<()> {
     use crate::{
         db::sqlite::{ScanRecord, ScannedFile},
         utils::{hash::blake3_keyed, stat::Observed},
@@ -520,9 +537,17 @@ type Reads = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
 
 /// Move the fixture's pack reads to S3 and record each GET and its Range header.
 fn watch_reads(fx: &Fixture, packs: &[&crate::db::sqlite::PackProposal]) -> Result<Reads> {
-    let [dest] = fx.dests.as_slice() else {
-        return Err(anyhow!("expected one destination"));
-    };
+    watch_reads_at(fx, 0, packs)
+}
+
+fn watch_reads_at(
+    fx: &Fixture,
+    index: usize,
+    packs: &[&crate::db::sqlite::PackProposal],
+) -> Result<Reads> {
+    let dest = fx.dests.get(index).context("missing destination path")?;
+    let ids = fx.destination_ids()?;
+    let id = ids.get(index).context("missing destination id")?;
     let (mock, _) = mock::shared();
     let prefix = format!("restore-plan-{:032x}", rand::random::<u128>());
     let catalog = fx.catalog()?;
@@ -546,10 +571,75 @@ fn watch_reads(fx: &Fixture, packs: &[&crate::db::sqlite::PackProposal]) -> Resu
         None
     });
     Connection::open(fx.cfg.join("t.db"))?.execute(
-        "UPDATE Destinations SET kind = 's3', target = ?1",
-        [format!("s3://mock/bucket/{prefix}")],
+        "UPDATE Destinations SET kind = 's3', target = ?1 WHERE dest_id = ?2",
+        params![format!("s3://mock/bucket/{prefix}"), id],
     )?;
     Ok(reads)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_overlap_avoids_whole_get_for_tail() -> Result<()> {
+    overlapping_packs_restore_only_the_tail(false, false).await?;
+    overlapping_packs_restore_only_the_tail(false, true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_gap_only_requests_tail() -> Result<()> {
+    overlapping_packs_restore_only_the_tail(true, false).await
+}
+
+async fn overlapping_packs_restore_only_the_tail(gap: bool, deny_whole: bool) -> Result<()> {
+    let fx = backup(3)?;
+    let mut shared = vec![0; 1024 * 1024];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut shared);
+    // Pack IDs start with disk B, but restore reads disk A first.
+    pack_chunks_at(&fx, 1, &[&shared]).await?;
+    pack_chunks_at(&fx, 0, &[b"another"]).await?;
+    let tail = b"tail";
+    let remote = if gap {
+        let mut unselected = vec![0; 1024 * 1024];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut unselected);
+        pack_chunks_at(
+            &fx,
+            2,
+            &[&shared, &unselected, b"unselected extra bytes", tail],
+        )
+        .await?
+    } else {
+        pack_chunks_at(&fx, 2, &[&shared, tail]).await?
+    };
+    let files = [
+        ("shared", shared.as_slice()),
+        ("another", b"another"),
+        ("tail", tail),
+    ];
+    for (name, bytes) in files {
+        put_manifest(&fx, name, &[bytes])?;
+    }
+    record_pack_layout(&fx)?;
+    let reads = watch_reads_at(&fx, 2, &[&remote])?;
+    let hash = remote.hash.to_string();
+    if deny_whole {
+        let hash = hash.clone();
+        mock::shared().0.add_hook(move |request, _| {
+            (request.method == "GET"
+                && request.key.ends_with(&hash)
+                && !request.headers.contains_key("range"))
+            .then(|| mock::Reply::error(403, "AccessDenied").into())
+        });
+    }
+    let out = fx.out("overlapping-packs");
+    let report = fx.restore_all(&out).await?;
+    assert_eq!((report.selected, report.restored), (3, 3), "{report:?}");
+    for (name, bytes) in files {
+        assert_eq!(fs::read(fx.restored(&out, name))?, bytes);
+    }
+    let entry = remote.entries.last().context("missing tail encoding")?;
+    assert_eq!(entry.digest.len, 22);
+    let header = range_header(&(entry.offset..entry.offset + entry.digest.len));
+    let requests = reads.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(*requests, [(hash, Some(header))]);
+    Ok(())
 }
 
 #[tokio::test]

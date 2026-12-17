@@ -119,7 +119,8 @@ macro_rules! owed_pack {
 
 const COUNTED_PACKS: &str = concat!(
     "SELECT p.pack_id, p.hash, p.len FROM PackCopies AS pc CROSS JOIN Packs AS p USING (pack_id)
-     WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.state IN ('uploaded', 'verified') AND ",
+     WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.pack_id <= ?5
+       AND pc.state IN ('uploaded', 'verified') AND ",
     owed_pack!(),
     " ORDER BY pc.pack_id LIMIT ?3"
 );
@@ -150,6 +151,15 @@ fn supply_page(
 }
 
 impl SqliteCatalog {
+    pub(crate) fn last_pack_id(&self) -> Result<i64> {
+        let conn = self.pool.get()?;
+        Ok(
+            conn.query_row("SELECT coalesce(max(pack_id), 0) FROM Packs", [], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
     /// Look up a batch of distinct contents. A missing row needs a manifest
     /// even when there is no destination to write to.
     pub(crate) fn contents_to_supply(
@@ -445,13 +455,14 @@ impl SqliteCatalog {
         &self,
         reader: i64,
         after: i64,
+        through: i64,
         at: &[i64],
     ) -> Result<Vec<PackSource>> {
         let conn = self.pool.get()?;
         supply_page(
             &conn,
             COUNTED_PACKS,
-            params![after, destination_ids(at), PAGE, reader],
+            params![after, destination_ids(at), PAGE, reader, through],
         )
     }
 
@@ -463,6 +474,19 @@ impl SqliteCatalog {
             UNRECORDED_PACKS,
             params![after, destination_ids(at), PAGE],
         )
+    }
+
+    pub(crate) fn has_counted_holder(&self, pack: i64, readers: &[i64]) -> Result<bool> {
+        let conn = self.pool.get()?;
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM json_each(?2) AS d
+                    CROSS JOIN PackCopies AS pc ON pc.pack_id = ?1 AND pc.dest_id = d.value
+                    WHERE pc.state IN ('uploaded', 'verified')
+                )",
+            )?
+            .query_row(params![pack, destination_ids(readers)], |row| row.get(0))?)
     }
 
     pub(crate) fn orphan_packs_page(&self, after: i64) -> Result<Vec<PackSource>> {

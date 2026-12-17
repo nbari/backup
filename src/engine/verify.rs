@@ -3817,11 +3817,10 @@ mod tests {
                     (2, usize::from(!removed), 2),
                     "removed: {removed}"
                 );
+                assert_eq!(fs::read(pack_file(&fx, 2, &id)?)?, good);
                 assert_eq!(fs::read(&first)? == good, removed);
                 assert_eq!(fx.held()?, vec![true, true, true]);
                 assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
-                // The earlier disk may supply its intact encoding from the
-                // damaged pack. Check the recipient can restore it alone.
                 for (index, disk) in fx.dests.iter().take(2).enumerate() {
                     fs::rename(disk, fx.tmp.path().join(format!("offline-{index}")))?;
                 }

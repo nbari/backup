@@ -133,13 +133,12 @@ queries! {
         WHERE l.pack = ?1 AND NOT c.done
     )";
 
-    // Wait for this decode if it could finish all the chunks the next pack needs.
-    PREFETCH_NEEDED = "SELECT EXISTS (
+    // Size the next request after decoding any chunks the packs share.
+    PREFETCH_OVERLAPS = "SELECT EXISTS (
         SELECT 1 FROM RestoreLocations l CROSS JOIN RestoreChunks c USING (chunk)
-        WHERE l.pack = ?1 AND NOT c.done AND NOT EXISTS (
+        WHERE l.pack = ?1 AND NOT c.done AND EXISTS (
             SELECT 1 FROM RestoreLocations have
             WHERE have.chunk = l.chunk AND have.pack = ?2
-                AND have.offset >= ?3 AND have.offset < ?4
         )
     )";
 

@@ -139,13 +139,29 @@ impl PackRun {
     }
 
     async fn copy_counted(&self) -> Result<()> {
-        self.copy_for_repair(None).await?;
-        while let Some(pack) = self
-            .work
-            .if_open(crate::db::sqlite::PackWork::next_loss)?
-            .flatten()
-        {
-            self.copy_for_repair(Some(pack)).await?;
+        let mut after = 0;
+        loop {
+            let through = self.recorder.call(SqliteCatalog::last_pack_id).await?;
+            if through <= after {
+                break;
+            }
+            // Read the existing packs at every holder before offering packs
+            // salvaged during this pass as sources.
+            for &reader in self.admitted.iter() {
+                self.copy_from_reader(reader, None, after, through).await?;
+            }
+            while let Some((lost, dest)) = self
+                .work
+                .if_open(crate::db::sqlite::PackWork::next_loss)?
+                .flatten()
+            {
+                self.work.with(|work| work.prepare_alternatives(lost))?;
+                for &reader in self.admitted.iter() {
+                    self.copy_from_reader(reader, Some(dest), 0, i64::MAX)
+                        .await?;
+                }
+            }
+            after = through;
         }
         self.flush_backfills().await
     }
@@ -184,21 +200,16 @@ impl PackRun {
             .collect()
     }
 
-    async fn copy_for_repair(&self, affected: Option<(i64, i64)>) -> Result<()> {
-        if let Some((lost, _)) = affected {
-            self.work.with(|work| work.prepare_alternatives(lost))?;
-        }
-        for &reader in self.admitted.iter() {
-            self.copy_from_reader(reader, affected).await?;
-        }
-        Ok(())
-    }
-
-    async fn copy_from_reader(&self, reader: i64, affected: Option<(i64, i64)>) -> Result<()> {
-        let mut after = 0;
+    async fn copy_from_reader(
+        &self,
+        reader: i64,
+        affected: Option<i64>,
+        mut after: i64,
+        through: i64,
+    ) -> Result<()> {
         loop {
             let mut active = self.active();
-            if let Some((_, dest)) = affected {
+            if let Some(dest) = affected {
                 active.retain(|target| *target == dest);
             }
             if active.iter().all(|&target| target == reader)
@@ -218,7 +229,7 @@ impl PackRun {
                     if affected.is_some() {
                         work.with(|work| work.alternatives_page(reader, after, &active))
                     } else {
-                        catalog.counted_packs_page(reader, after, &active)
+                        catalog.counted_packs_page(reader, after, through, &active)
                     }
                 })
                 .await?;
@@ -228,7 +239,7 @@ impl PackRun {
             for pack in page {
                 after = pack.id;
                 let mut batches = self.backfills.lock().await;
-                let supply = Supply::Repair(affected.map(|(_, dest)| dest));
+                let supply = Supply::Repair(affected);
                 Box::pin(self.copy_pack(&mut batches, reader, &pack, supply)).await?;
                 let mut writes = self.writer.lock().await;
                 for (lost, dest) in writes.late_losses.drain() {

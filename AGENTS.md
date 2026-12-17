@@ -194,15 +194,18 @@ copy or intent is removed with its unused encodings and wraps when eligible
 for reclamation.
 
 Before sealing a missing chunk from source, run looks for a counted copy in
-the catalog. Backfill plans each source pack once per target and takes it
-whole when the target needs more than half its bytes. Otherwise it reads the
-needed encodings in merged ranges, checks each encoding digest, and batches
-them with encodings from other source packs under a fresh salt. A planned
-write can confirm identical bytes already at its intended name. A conflicting
-object stays in place and on record, and the same encodings are proposed again
-under a fresh pack name. Only `verify --repair` searches for pack objects with
-neither a counted copy nor a write intent, such as packs left on a destination
-that was removed and added again.
+the catalog. Backfill and repair try counted locations in destination order,
+then pack order within each destination. Backfill plans each pack once per
+reader and target and takes it whole when the target needs more than half
+its bytes. For partial selections, it reads the needed encodings in merged
+ranges, checks each encoding digest, and batches them with encodings from
+other source packs under a fresh salt. Repair leaves a whole selection from
+a damaged copy for another readable counted holder of that pack when one
+remains. A planned write can confirm identical bytes already at its intended
+name. A conflicting object stays in place and on record, and the same
+encodings are proposed again under a fresh pack name. Only `verify --repair`
+searches for pack objects with neither a counted copy nor a write intent,
+such as packs left on a destination that was removed and added again.
 Verification pages through pack copies and owed chunks. The size check reads
 a mismatched object before treating the length as damage.
 `--deep` hashes the whole pack. A sink error or an uncertain read preserves
@@ -276,8 +279,9 @@ manifests. Spools on disk use unnamed files under `--temp-dir` (the
 configuration directory by default).
 `Scratch::ready` checks the directory before work starts. The spool computes
 the stored-byte digest as it writes. Pack copies stream through the spool.
-Restore prefetches one pack or merged range while it decodes another. Each
-spool spills above 4 MiB. Run, repair and restore make a private
+Restore prefetches one merged range or a pack that shares no still-needed
+chunks with the pack it is decoding. Each spool spills above 4 MiB.
+Run, repair and restore make a private
 `.backup-scratch-*` directory in `--temp-dir` or the configuration directory
 when they first need a plan. They remove it when done. Restore removes it
 before settling directory attributes. A killed command can leave its
@@ -331,13 +335,14 @@ the mnemonic against the catalog's public key before fetching a pack range
 or creating output. The indexed plan groups chunks by pack in the scratch database and avoids SQLite temporary b-trees.
 Restore streams a whole pack when it needs more than half, or merges nearby
 ranges otherwise. An incomplete read is retried by encoding on the same
-source. Copies on record are tried first, followed by other
-destinations. It checks each encoding digest and chunk id, sets the staged
-file to its full length and skips writes for zero chunks. It keeps up to 16 staged
-files open and reopens them by their recorded identities. There can be one
-parked staged file per distinct content still in progress, up to the number
-of distinct contents selected. An interrupted restore can leave these private
-staging directories behind.
+source. The restore queue ranks counted locations by destination before pack
+priority, moving failed connections behind reachable destinations. Off-record
+reads follow the counted locations. Restore checks each encoding digest and
+chunk id, sets the staged file to its full length and skips writes for zero
+chunks. It keeps up to 16 staged files open and reopens them by their recorded
+identities. There can be one parked staged file per distinct content still in
+progress, up to the number of distinct contents selected. An interrupted
+restore can leave these private staging directories behind.
 The staged file is published after a sequential read matches its keyed hash
 to the content id. Other files of that content are copied from it and checked
 again. Entries are written only through `restore::output` (`Output::stage`, `Staged::publish`,
