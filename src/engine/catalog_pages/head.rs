@@ -118,3 +118,71 @@ fn tag_fields(key: &CatalogKey, domain: &[u8], fields: &[&[u8]]) -> Tag {
     }
     Tag::from_bytes(*hasher.finalize().as_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::catalog_pages::{MANIFEST_MAX, MANIFEST_MIN};
+    use anyhow::Context as _;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn correctly_tagged_heads_still_require_valid_version_and_manifest_length() -> Result<()> {
+        let key = CatalogKey::from(Zeroizing::new([11; 32]));
+        let head = Head {
+            generation: Generation::new(7)?,
+            version: 3,
+            destination: [17; 16],
+            manifest: BlobDigest {
+                len: 200,
+                hash: [8; 32],
+            },
+            image_commitment: [3; 32],
+        };
+        let valid = head.encode(&key)?;
+        for (version, len, problem) in [
+            (0, head.manifest.len, "invalid version"),
+            (
+                i64::MAX.unsigned_abs() + 1,
+                head.manifest.len,
+                "invalid version",
+            ),
+            (
+                head.version,
+                MANIFEST_MIN - 1,
+                "invalid sealed manifest length",
+            ),
+            (
+                head.version,
+                MANIFEST_MAX + 1,
+                "invalid sealed manifest length",
+            ),
+        ] {
+            let invalid = Head {
+                version,
+                manifest: BlobDigest {
+                    len,
+                    ..head.manifest
+                },
+                ..head
+            };
+            assert!(invalid.encode(&key).is_err());
+            let mut forged = valid.clone();
+            forged
+                .get_mut(17..25)
+                .context("missing version")?
+                .copy_from_slice(&version.to_be_bytes());
+            forged
+                .get_mut(41..49)
+                .context("missing manifest length")?
+                .copy_from_slice(&len.to_be_bytes());
+            let (body, tag) = forged.split_at_mut(BODY_LEN);
+            tag.copy_from_slice(tag_fields(&key, HEAD_DOMAIN, &[body]).as_bytes());
+            let err = Head::decode(&key, &forged, head.generation, head.destination)
+                .err()
+                .context("accepted an out-of-range head")?;
+            assert!(err.to_string().contains(problem), "{err:#}");
+        }
+        Ok(())
+    }
+}

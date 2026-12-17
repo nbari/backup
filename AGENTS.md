@@ -100,7 +100,7 @@ one without an identity to compare (now or on record) where the change time
 is left out (`Volumes` in `src/engine/run.rs`). What a scan could not read (a file, or
 a directory it could not list, with what is below it) is an unread root of
 the version (`UnreadRoots`): the entries it covers are carried as they were,
-and an entry ends only when it was confirmed absent (`close_absent`: not seen,
+and an entry ends only when it was confirmed absent (`Recording::end`: not seen,
 and no unread root covers it). The walk (`engine::walk`) opens each directory from the one
 it is in, never through a link, checks it is the directory its listing named
 (device and file number), reads its files of rules once and matches what is
@@ -242,8 +242,9 @@ link: a link there is not an object. Heads, catalog manifests, catalog pieces an
 the destination marker are written only with `create_spooled`, which never
 replaces an object (`AlreadyThere`). The marker (`engine::published`) and
 head (`catalog_pages::head`) are tagged with the catalog key. A head is
-named by generation, and a manifest or piece by the BLAKE3 and length of
-its sealed bytes (`ObjectKey::CatalogManifest`, `ObjectKey::CatalogPiece`).
+named by generation. A manifest or piece is named by the BLAKE3 of its
+sealed bytes. Its typed key carries the hash and length
+(`ObjectKey::CatalogManifest`, `ObjectKey::CatalogPiece`).
 
 An S3 destination (`storage::s3`, on s3m-core) is a target
 `s3://host/bucket/prefix`, kept in its canonical spelling, whose host is
@@ -305,8 +306,9 @@ the zstd header and keeps its output apart until `finish` succeeds. A framing
 change requires a new framing version. The known-answer fixtures keep their
 original framing and key wrap context.
 
-`recover` (`engine::recover`) checks the marker and the selected head, and
-reads from that destination alone. `catalog_pages::recovery::assemble`
+`recover` (`engine::recover`) reads the marker, selected head, manifest
+and pieces from the selected destination. For S3 it also probes the other
+S3 destinations' markers to check bindings. `catalog_pages::recovery::assemble`
 checks the manifest and both fetch bounds, groups its runs by piece on disk,
 reads each mapped piece once, and writes its slots into the image in
 `new`'s staging. It checks image length, hash and head commitment before
@@ -389,8 +391,9 @@ checking the kept bytes and any exact credited baseline before retrying.
 Missing, invalid or linked kept bytes abandon the attempt. An unreadable
 file holds back its destination. Missing or invalid credited evidence
 requires a fresh publication. `state::sweep` removes obsolete local files
-after a resume, publication or destination edit. Changes of the directory
-run through `Recorder::call` under the lock. A run skips that directory,
+after a resume, publication or destination edit. The cleanup runs under the
+lock through `Recorder::call` for resume and publication, and inline through
+`Recorder::call_inline` for edit. A run skips that directory,
 and `new` refuses a name that has one. Published objects stay at the
 destination.
 

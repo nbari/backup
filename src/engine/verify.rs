@@ -1270,6 +1270,68 @@ mod tests {
         build(&[("a.txt", b"hello world")], dest_count, false).await
     }
 
+    #[test]
+    fn publication_credits_many_destinations_under_a_low_descriptor_limit() -> Result<()> {
+        use rustix::process::{Resource, Rlimit, setrlimit};
+
+        const CHILD: &str = "BACKUP_TEST_PUBLICATION_NOFILE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!()
+                .split_once("::")
+                .context("missing test module")?;
+            let test = format!(
+                "{module}::publication_credits_many_destinations_under_a_low_descriptor_limit"
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(
+                output.status.success() && output.stdout.starts_with(b"\nrunning 1 test\n"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        // Both limits are set in the child because a scan raises the soft limit.
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(224),
+                maximum: Some(224),
+            },
+        )?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(credit_many_destinations())
+    }
+
+    async fn credit_many_destinations() -> Result<()> {
+        use crate::engine::publish::paged_testing::{Event, with_hook};
+
+        let fx = build(&[], 72, false).await?;
+        assert_eq!(acked(&fx)?, vec![1; 72]);
+        let ran = with_hook(
+            |event| {
+                anyhow::ensure!(event != Event::Kept, "stop before sending");
+                Ok(())
+            },
+            run_again(&fx),
+        )
+        .await;
+        assert!(ran.is_err_and(|err| format!("{err:#}").contains("stop before sending")));
+        assert_eq!(fx.catalog()?.pending_paged_publications()?.len(), 72);
+
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+        assert_eq!(acked(&fx)?, vec![2; 72]);
+        assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+        Ok(())
+    }
+
     impl Fixture {
         /// The backup's lock, as a repair is given it.
         fn lock(&self) -> Result<CatalogLock> {
@@ -1885,6 +1947,16 @@ mod tests {
             .collect())
     }
 
+    fn allocated_generation(fx: &Fixture) -> Result<u64> {
+        let db = rusqlite::Connection::open_with_flags(
+            fx.cfg.join("t.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let generation: i64 =
+            db.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
+        Ok(u64::try_from(generation)?)
+    }
+
     /// What the publication directory keeps.
     fn kept_ciphertext(fx: &Fixture) -> Result<Vec<String>> {
         let directory = crate::engine::publish::publication_dir(&fx.cfg, "t");
@@ -1949,6 +2021,32 @@ mod tests {
         let path = crate::engine::publish::publication_dir(&fx.cfg, "t")
             .join(format!("{generation}.{}.manifest", at.publication.dest_id));
         Ok((at, path))
+    }
+
+    async fn catalog_piece_hashes(fx: &Fixture, dest: usize) -> Result<HashSet<[u8; 32]>> {
+        let target = fx.dests.get(dest).context("missing disk")?;
+        let namespace = crate::engine::testing::namespace_dir(target)?;
+        let store = crate::storage::local::LocalStore::new(namespace);
+        let pieces = store
+            .list_catalog_objects(crate::storage::CatalogObjects::Pieces)
+            .await?;
+        Ok(pieces.into_iter().map(|piece| piece.hash).collect())
+    }
+
+    async fn assert_kept_ciphertext(fx: &Fixture, before: &HashSet<[u8; 32]>) -> Result<()> {
+        let (at, _) = pending_manifest(fx, 2)?;
+        let generation = at.generation;
+        let dest = at.publication.dest_id;
+        let mut expected = vec![format!("{generation}.{dest}.manifest")];
+        let after = catalog_piece_hashes(fx, 1).await?;
+        assert!(after.is_superset(before));
+        assert_ne!(&after, before);
+        for hash in after.difference(before).map(hex::encode) {
+            expected.push(format!("{generation}.{dest}.{hash}.piece"));
+        }
+        expected.sort_unstable();
+        assert_eq!(kept_ciphertext(fx)?, expected);
+        Ok(())
     }
 
     async fn conflict_on_manifest<T>(
@@ -2084,6 +2182,7 @@ mod tests {
     #[tokio::test]
     async fn a_publication_that_did_not_reach_a_destination_is_taken_up() -> Result<()> {
         let fx = setup(2).await?;
+        let before = catalog_piece_hashes(&fx, 1).await?;
         let heads = crate::engine::testing::namespace_dir(
             fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
         )?
@@ -2108,17 +2207,7 @@ mod tests {
         assert_eq!(outcomes, vec![false, true]);
         assert_eq!(acked(&fx)?, vec![2, 1]);
         assert_eq!(sealed(&fx)?, vec![true, false]);
-        let (_, manifest) = pending_manifest(&fx, 2)?;
-        let kept = kept_ciphertext(&fx)?;
-        assert!(
-            kept.iter()
-                .any(|name| Some(name.as_str())
-                    == manifest.file_name().and_then(|name| name.to_str()))
-        );
-        assert!(
-            kept.iter()
-                .any(|name| Path::new(name).extension() == Some(std::ffi::OsStr::new("piece")))
-        );
+        assert_kept_ciphertext(&fx, &before).await?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
@@ -2167,6 +2256,7 @@ mod tests {
     #[tokio::test]
     async fn a_newer_publication_takes_the_place_of_one_left_pending() -> Result<()> {
         let fx = setup(2).await?;
+        let before = catalog_piece_hashes(&fx, 1).await?;
         let heads = crate::engine::testing::namespace_dir(
             fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
         )?
@@ -2177,17 +2267,7 @@ mod tests {
         let ran = run_again(&fx).await;
         allow_writes(&heads)?;
         ran?;
-        let (_, manifest) = pending_manifest(&fx, 2)?;
-        let kept = kept_ciphertext(&fx)?;
-        assert!(
-            kept.iter()
-                .any(|name| Some(name.as_str())
-                    == manifest.file_name().and_then(|name| name.to_str()))
-        );
-        assert!(
-            kept.iter()
-                .any(|name| Path::new(name).extension() == Some(std::ffi::OsStr::new("piece")))
-        );
+        assert_kept_ciphertext(&fx, &before).await?;
         let (at, _) = pending_manifest(&fx, 2)?;
         let namespace =
             crate::engine::testing::namespace_dir(fx.dests.get(1).context("missing disk")?)?;

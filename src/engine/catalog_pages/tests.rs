@@ -72,6 +72,26 @@ fn pages_round_trip_in_image_order() -> Result<()> {
 }
 
 #[test]
+fn a_sealed_piece_does_not_contain_its_pages_in_plaintext() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path());
+    let public = PublicKey::from(&StaticSecret::from([7; 32]));
+    let namespace = Namespace::of(&public);
+    // Use a page with no repeated pattern for compression to hide.
+    let mut page = vec![0; PAGE_SIZE as usize];
+    blake3::Hasher::new()
+        .update(b"catalog page fixture")
+        .finalize_xof()
+        .fill(&mut page);
+    let (_, sealed) = seal_piece(&page, &public, &namespace, &scratch)?;
+    let mut bytes = Vec::new();
+    sealed.write_to(&mut bytes)?;
+    let canary = page.get(..32).ok_or_else(|| anyhow!("short page"))?;
+    assert!(!bytes.windows(canary.len()).any(|window| window == canary));
+    Ok(())
+}
+
+#[test]
 fn piece_context_includes_kind_namespace_and_identity() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path());
@@ -518,18 +538,6 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
             generation,
             destination
         )
-        .is_err()
-    );
-    assert!(Head { version: 0, ..head }.encode(&key).is_err());
-    assert!(
-        Head {
-            manifest: BlobDigest {
-                len: MANIFEST_MAX + 1,
-                ..head.manifest
-            },
-            ..head
-        }
-        .encode(&key)
         .is_err()
     );
     Ok(())

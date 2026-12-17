@@ -342,9 +342,17 @@ async fn read_head(
     ident: [u8; 16],
     generation: Generation,
 ) -> Result<(Head, [u8; 32])> {
+    const WHOLE_HEAD_LEN: u64 = 113;
     let bytes = store
-        .get_small(&ObjectKey::Head(generation), &[HEAD_LEN as u64])
+        .get_small(
+            &ObjectKey::Head(generation),
+            &[HEAD_LEN as u64, WHOLE_HEAD_LEN],
+        )
         .await?;
+    anyhow::ensure!(
+        bytes.len() as u64 != WHOLE_HEAD_LEN,
+        "recovery needs a paged publication"
+    );
     let head = Head::decode(&keys.catalog_key, &bytes, generation, ident)?;
     Ok((head, *blake3::hash(&bytes).as_bytes()))
 }

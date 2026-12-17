@@ -246,8 +246,8 @@ through `run`, `resume` and repair until commit 6 removes the whole-file form.
    generation and check that pack losses remain per-version holding changes.
 6. **Switch to paged catalog publication.** Run the shared acceptance suite,
    retire the old production path, update AGENTS.md and check Linux,
-   FreeBSD and macOS builds. Update the publication hooks in
-   `scripts/measure-publication.sh`. Repeat the 100k and 1M measurements
+   FreeBSD and macOS builds. Update the publication hooks in the measurement
+   script kept outside the repository. Repeat the 100k and 1M measurements
    for first, unchanged and edited runs, comparing 4 and 8 MiB targets
    with a correspondingly larger experimental sealed-piece cap. Report
    catalog size, upload bytes, requests and time, unchanged publication

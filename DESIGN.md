@@ -406,9 +406,8 @@ contract tests (`storage::contract`).
   directory that this user cannot open is another user's and is left; and a
   name is
   at most 237 bytes, so that every file named after it fits.
-- `highest` gives the highest generation among the heads or the catalogs, by
-  number, and fails when a name there is not a generation (a canonical positive
-  decimal up to `i64::MAX`) or a part cannot be listed.
+- `highest` gives the highest numbered head. It fails if a name in the head
+  listing is invalid or the listing is incomplete.
 
 A backup has one or more **destinations** (§6.7, #19), each one of two backends:
 
@@ -423,7 +422,8 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   **vendor-agnostic** native S3 path — AWS, Backblaze B2, Wasabi, Ceph RGW,
   Cloudflare R2, RustFS, anything S3-compatible via a configurable
   endpoint/region. Everything of a backup is under `<prefix>/<namespace>/`:
-  `blobs/<id>.<hash>`, `catalog/<g>`, `heads/<g>` and the marker
+  `packs/<shard>/<hash>`, `catalog-pieces/<shard>/<hash>`,
+  `catalog-manifests/<shard>/<hash>`, `heads/<g>` and the marker
   `destination`, each created only where nothing is (`If-None-Match: *`). A
   blob longer than 128 MiB goes up in parts, from its range of the spool; an
   upload that is stopped is not resumed: the next admission aborts it, and
@@ -689,6 +689,17 @@ A faithful restore needs more than bytes:
 
 ## 7. Zero-knowledge store & integrity
 
+Current catalog publication uses SQLite pages. It confirms new sealed pieces
+and then the sealed manifest and tagged head at each destination before giving
+credit. A manifest maps the complete image, including inherited pieces that
+count by their earlier confirmation. Recovery checks that map and assembles
+the image from the selected destination. See [the step 4 plan](docs/design/step-4-plan.md)
+for the publication and recovery rules.
+
+The whole-catalog implementation described below, through **Catalog
+authenticity & rollback**, is historical. It used `catalog/<g>` at the
+destination and `<g>.catalog` in the local publication directory.
+
 - The store holds **only**: opaque whole-file blobs (packs later), the
   **encrypted catalogs** (sealed to the public key and tagged with the catalog
   key) for disaster recovery, a tagged head for each that names it (in clear:
@@ -803,9 +814,11 @@ A faithful restore needs more than bytes:
   backup of the name is (the checks of `new`). The phrase gives the keys and
   the namespace. At the destination the marker, then the head (the highest, or
   `N`) are read and checked with the catalog key, and the head must name the
-  marker's identity; the sealed catalog is read whole into a spool and taken
-  only with the head's length and BLAKE3, its tag, and a blob that opens whole.
-  It is opened into a staging directory of its own (`new`'s), checked (format,
+  marker's identity. The head gives the sealed manifest's length and BLAKE3.
+  Recovery validates the manifest and its fetch bounds, authenticates and
+  assembles the pieces into an image in `new`'s staging directory, and checks
+  the image against the manifest and the head's commitment. The catalog is
+  opened there, checked (format,
   the phrase's public key) and adopted in one transaction
   (`adopt_recovered`): its latest version must be the head's; the destination
   of the head's identity takes the path given, unless the path on record leads
@@ -820,7 +833,7 @@ A faithful restore needs more than bytes:
   not hold, is recorded, the head acknowledged at the source and made its
   floor, its credit 0 (the next run or repair publishes there again before a
   version is sealed there), and `catalog_gen` at least `N`. A peer that got the
-  same publication is admitted by the fence (the catalog digest of `N` is on
+  same publication is admitted by the fence (the image commitment of `N` is on
   record). Then it is put in place as `new` puts a catalog in place, and the key
   cache is written; what is reported (the destinations, the latest version the
   source holds whole) is read before. A failure before the rename leaves
@@ -1015,7 +1028,7 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7, #39)
 - [ ] `status` command (§8, #40)
 - [x] Automatic sealed-catalog upload + store layout + DR pull (`recover`) (§7, #35)
-- [ ] Incremental catalog sync, not the whole `.db` each time (§7, #46)
+- [x] Incremental catalog publication by SQLite page (§7, #46)
 
 ### Phase 3 — integrity & lifecycle
 - [x] Catalog and head tags with the mnemonic-derived catalog key (§7, #32)

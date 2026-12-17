@@ -1,7 +1,7 @@
 //! The names of a backup's objects in a bucket: everything under
 //! `<prefix>/<namespace>/`, with packs named by BLAKE3 (`packs/<ab>/<hash>`),
 //! catalog pieces and manifests by BLAKE3 in their own sharded directories,
-//! whole catalogs and heads by generation,
+//! heads by generation,
 //! the marker, and the probes of an enrollment (`.tmp/probe-<128 bits in
 //! hex>`). Only these names are made, and only these are read back from a
 //! listing.

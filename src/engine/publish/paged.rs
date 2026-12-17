@@ -20,6 +20,7 @@ use std::{
     io::{self, Read as _},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub(super) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
@@ -89,8 +90,6 @@ impl Failed {
 struct Ready {
     generation: Generation,
     directory: PublicationDir,
-    pieces: Vec<Piece>,
-    manifest: Spooled,
     head: Vec<u8>,
 }
 
@@ -108,7 +107,17 @@ struct Sending<'a> {
     outlet: &'a Outlet<'a>,
     attempt: PendingPagedPublication,
     ready: Ready,
+    pieces: Arc<[Piece]>,
+    remaining: usize,
     failure: Option<Failed>,
+}
+
+impl Sending<'_> {
+    fn next_piece(&self) -> Option<&Piece> {
+        self.remaining
+            .checked_sub(1)
+            .and_then(|index| self.pieces.get(index))
+    }
 }
 
 type Sent<'a> = (&'a Outlet<'a>, PendingPagedPublication, Option<Failed>);
@@ -121,24 +130,38 @@ async fn send<'a>(
 ) -> Result<Vec<Sent<'a>>> {
     let mut sending = Vec::new();
     let mut results = Vec::new();
+    let mut plans = HashSet::<Arc<[Piece]>>::new();
     for (outlet, attempt) in attempts {
         match ready(publisher, outlet, attempt).await? {
-            Ok(ready) => sending.push(Sending {
-                outlet,
-                attempt,
-                ready,
-                failure: None,
-            }),
+            Ok((ready, pieces)) => {
+                // Each attempt was checked against its own anchored state.
+                let pieces = if let Some(shared) = plans.get(pieces.as_slice()) {
+                    shared.clone()
+                } else {
+                    let shared: Arc<[Piece]> = pieces.into();
+                    plans.insert(shared.clone());
+                    shared
+                };
+                sending.push(Sending {
+                    outlet,
+                    attempt,
+                    ready,
+                    remaining: pieces.len(),
+                    pieces,
+                    failure: None,
+                });
+            }
             Err(failure) => {
                 record_failure(publisher, attempt, &failure).await?;
                 results.push((outlet, attempt, Some(failure)));
             }
         }
     }
+    drop(plans);
     while let Some(piece) = sending
         .iter()
         .filter(|at| at.failure.is_none())
-        .filter_map(|at| at.ready.pieces.last())
+        .filter_map(Sending::next_piece)
         .max_by_key(|piece| piece.sealed.hash)
         .copied()
     {
@@ -185,7 +208,7 @@ async fn ready(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
     attempt: PendingPagedPublication,
-) -> Result<Result<Ready, Failed>> {
+) -> Result<Result<(Ready, Vec<Piece>), Failed>> {
     let (generation, bytes) = match head(attempt, outlet.ident)
         .and_then(|head| Ok((head.generation, head.encode(publisher.key)?)))
     {
@@ -252,7 +275,7 @@ fn read_attempt(
     credit: Option<CreditedPublication>,
     scratch: &super::Scratch,
     (numbered, head): (Generation, Vec<u8>),
-) -> Result<Ready, Failed> {
+) -> Result<(Ready, Vec<Piece>), Failed> {
     let (at, generation) = (attempt.publication, attempt.generation);
     let inherited = credit
         .zip(at.base)
@@ -281,23 +304,17 @@ fn read_attempt(
     .ok_or(Failed::LostBytes)?;
     let mut pieces = new_pieces(next.pieces(), inherited.as_ref().map(State::pieces));
     pieces.sort_unstable_by_key(|piece| piece.sealed.hash);
-    let manifest = kept(
-        &directory
-            .path
-            .join(state::manifest_name(at.dest_id, generation)),
-        at.manifest,
-        scratch,
-    )?;
     // An interrupted keep can leave synced files named in an unsynced
     // directory. Make their names durable before the destination sees them.
     sync_directory(&directory.path).map_err(Failed::Uncertain)?;
-    Ok(Ready {
-        generation: numbered,
-        directory,
+    Ok((
+        Ready {
+            generation: numbered,
+            directory,
+            head,
+        },
         pieces,
-        manifest,
-        head,
-    })
+    ))
 }
 
 fn new_pieces(pieces: &[Piece], baseline: Option<&[Piece]>) -> Vec<Piece> {
@@ -336,7 +353,7 @@ fn open_kept(path: &Path, digest: BlobDigest) -> Result<File, Failed> {
 
 fn checked_bytes(
     path: &Path,
-    file: File,
+    file: &File,
     digest: BlobDigest,
     scratch: &super::Scratch,
     memory: usize,
@@ -352,10 +369,6 @@ fn checked_bytes(
     }
 }
 
-fn kept(path: &Path, digest: BlobDigest, scratch: &super::Scratch) -> Result<Spooled, Failed> {
-    checked_bytes(path, open_kept(path, digest)?, digest, scratch, 0)
-}
-
 // Each destination must still name a regular kept file. The writer makes
 // those names hard links, so one checked spool serves all of them.
 fn prepare_piece(
@@ -364,6 +377,8 @@ fn prepare_piece(
     scratch: &super::Scratch,
 ) -> (Option<Spooled>, Vec<Result<(), Failed>>) {
     let mut shared = None;
+    // Hold the checked inode open while comparing every other name to it.
+    let mut pinned = None;
     let mut identity = None;
     let checks = paths
         .into_iter()
@@ -376,7 +391,7 @@ fn prepare_piece(
             if identity != Some(found) {
                 let bytes = checked_bytes(
                     &path,
-                    file,
+                    &file,
                     digest,
                     scratch,
                     crate::storage::spool::SPOOL_MEMORY,
@@ -384,11 +399,13 @@ fn prepare_piece(
                 if shared.is_none() {
                     shared = Some(bytes);
                     identity = Some(found);
+                    pinned = Some(file);
                 }
             }
             Ok(())
         })
         .collect();
+    drop(pinned);
     (shared, checks)
 }
 
@@ -399,7 +416,7 @@ async fn send_piece(
 ) -> Result<()> {
     let targets: Vec<_> = sending
         .iter_mut()
-        .filter(|at| at.failure.is_none() && at.ready.pieces.last() == Some(&piece))
+        .filter(|at| at.failure.is_none() && at.next_piece() == Some(&piece))
         .collect();
     let paths = targets
         .iter()
@@ -432,7 +449,7 @@ async fn send_piece(
         #[cfg(test)]
         let mut stopped = None;
         for (at, check) in batch {
-            at.ready.pieces.pop();
+            at.remaining -= 1;
             let result = check.and_then(|()| replies.next().unwrap_or(Err(Failed::LostBytes)));
             match result {
                 Ok(()) => {
@@ -472,12 +489,28 @@ async fn finish(
     ready: Ready,
 ) -> Result<Option<Failed>> {
     let (generation, at) = (attempt.generation, attempt.publication);
-    if let Err(err) = outlet
-        .store
-        .create_spooled(&ObjectKey::CatalogManifest(at.manifest), &ready.manifest)
-        .await
     {
-        return Ok(Some(Failed::remote(err)));
+        let path = ready
+            .directory
+            .path
+            .join(state::manifest_name(at.dest_id, generation));
+        let scratch = publisher.scratch.clone();
+        let manifest = tokio::task::spawn_blocking(move || {
+            let file = open_kept(&path, at.manifest)?;
+            checked_bytes(&path, &file, at.manifest, &scratch, 0)
+        })
+        .await?;
+        let manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(failure) => return Ok(Some(failure)),
+        };
+        if let Err(err) = outlet
+            .store
+            .create_spooled(&ObjectKey::CatalogManifest(at.manifest), &manifest)
+            .await
+        {
+            return Ok(Some(Failed::remote(err)));
+        }
     }
     #[cfg(test)]
     testing::hit(testing::Event::Manifest(outlet.dest_id))?;

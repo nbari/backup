@@ -25,17 +25,6 @@ pub(in crate::engine) enum Evidence<T = ()> {
     Unread(anyhow::Error),
 }
 
-#[cfg(test)]
-pub(super) async fn credited_evidence(
-    at: (&Path, &str),
-    scratch: &Scratch,
-    credit: CreditedPublication,
-) -> Evidence {
-    credited_closure(at, scratch, credit)
-        .await
-        .without_closure()
-}
-
 pub(in crate::engine) async fn credited_closure(
     at: (&Path, &str),
     scratch: &Scratch,
@@ -215,16 +204,6 @@ fn state_name(dest: i64, generation: u64) -> String {
 
 pub(super) fn manifest_name(dest: i64, generation: u64) -> String {
     format!("{generation}.{dest}.manifest")
-}
-
-#[cfg(test)]
-pub(super) fn keep_state(
-    directory: &PublicationDir,
-    dest: i64,
-    generation: u64,
-    state: &Spooled,
-) -> Result<()> {
-    directory.keep_file(&state_path(directory, dest, generation), state)
 }
 
 pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Result<()> {

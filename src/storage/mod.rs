@@ -782,8 +782,8 @@ pub async fn check_pack<S: BlobStore>(store: &S, hash: PackHash, len: u64) -> Re
     check_object(store, &ObjectKey::Pack(hash, len), digest).await
 }
 
-/// Read any object, such as a sealed catalog that a recovery takes
-/// only when the whole object has the digest its head names.
+/// Read an entire object, such as a sealed manifest or piece used in
+/// recovery, and check its length and digest.
 ///
 /// # Errors
 /// Returns an error if the read cannot be spooled or the comparison fails.

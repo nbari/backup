@@ -181,7 +181,7 @@ async fn restart_at(stop: StopAt) -> Result<()> {
     assert_eq!(catalog.latest_version()?, Some(2));
     assert_eq!(acked(&fx)?, credits);
     assert_eq!(sealed(&fx)?, credits.map(|credit| credit >= 2));
-    assert_eq!(catalog.next_generation(0)?, Some(4));
+    assert_eq!(allocated_generation(&fx)?, 3);
     assert_eq!(catalog.owed_publication(&[c.id])?, [] as [i64; 0]);
     let pending = catalog.pending_paged_publications()?;
     assert_eq!(pending.len(), pending_count);
@@ -194,12 +194,12 @@ async fn restart_at(stop: StopAt) -> Result<()> {
     assert_eq!(acked(&fx)?, stop.final_generations());
     assert_eq!(sealed(&fx)?, [true; 3]);
     assert_eq!(
-        catalog.next_generation(0)?,
-        Some(if stop.final_generations().contains(&4) {
-            5
-        } else {
+        allocated_generation(&fx)?,
+        if stop.final_generations().contains(&4) {
             4
-        })
+        } else {
+            3
+        }
     );
     assert_eq!(catalog.owed_publication(&ids)?, [] as [i64; 0]);
     assert_eq!(catalog.pending_paged_publications()?, []);
@@ -606,7 +606,7 @@ async fn flip_page(compacting: bool) -> Result<()> {
         generations_at(&fx, 0, "heads")?,
         (1..generation).collect::<Vec<_>>()
     );
-    assert_eq!(catalog.next_generation(0)?, Some(generation + 1));
+    assert_eq!(allocated_generation(&fx)?, generation);
     Ok(())
 }
 
@@ -1053,7 +1053,7 @@ async fn paged_publication_uncertain_create_retries_exact_kept_objects() -> Resu
     assert!(report.troubles.is_empty(), "{:?}", report.troubles);
     assert_eq!(acked(&fx)?, [2, 2]);
     assert_eq!(sealed(&fx)?, [true; 2]);
-    assert_eq!(catalog.next_generation(0)?, Some(3));
+    assert_eq!(allocated_generation(&fx)?, 2);
     assert_eq!(catalog.pending_paged_publications()?, []);
     assert_eq!(remote_files(second)?, sibling);
     for (path, bytes) in expected {

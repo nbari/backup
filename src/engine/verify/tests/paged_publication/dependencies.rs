@@ -339,7 +339,7 @@ async fn stop_after_withdrawal(
             .iter()
             .all(|seal| seal.held_at.is_some() && !seal.sealed)
     );
-    assert_eq!(catalog.next_generation(0)?, Some(3));
+    assert_eq!(allocated_generation(fx)?, 2);
     assert_eq!(remote_files(disk(fx)?)?, before);
     Ok(())
 }

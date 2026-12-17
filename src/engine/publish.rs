@@ -158,30 +158,6 @@ impl PublicationDir {
         }
         Ok(Some(Self { path }))
     }
-
-    #[cfg(test)]
-    fn keep_file(&self, path: &Path, sealed: &crate::storage::spool::Spooled) -> Result<()> {
-        use std::{io::Write as _, os::unix::fs::OpenOptionsExt};
-
-        let kept = (|| -> io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)?;
-            sealed.write_to(&mut file)?;
-            file.flush()?;
-            file.sync_all()
-        })();
-        kept.map_err(|err| {
-            anyhow!(
-                "Cannot keep the publication file {}: {err}",
-                escaped_path(path)
-            )
-        })?;
-        sync_directory(&self.path)
-    }
 }
 
 fn open_kept_file(path: &Path) -> io::Result<Option<(fs::File, u64)>> {

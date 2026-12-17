@@ -56,15 +56,12 @@ async fn every_version_restores_from_a_single_paged_publication() -> Result<()> 
     let namespace = namespace_dir(from)?;
     check_history(&fx, &namespace).await?;
     publish_history(&fx, &namespace, [first, unchanged, second, third]).await?;
-    for generation in 5..=8 {
-        fs::remove_file(namespace.join("heads").join(generation.to_string()))?;
-    }
     fs::remove_dir_all(&fx.cfg)?;
     fs::remove_dir_all(&fx.src)?;
     fs::remove_dir_all(fx.dest(1)?)?;
     let cfg = fx.other_host("restored-host")?;
     let recovered = fx.recover(&cfg, from, None, &fx.phrase).await?;
-    assert_eq!((recovered.version, recovered.generation), (4, 4));
+    assert_eq!((recovered.version, recovered.generation), (4, 8));
     assert_eq!(
         SqliteCatalog::open_to_read(&recovered.db_path)?.credited_publications()?,
         []
@@ -110,11 +107,6 @@ async fn publish_history(fx: &Fixture, namespace: &Path, snapshots: [&Path; 4]) 
     for manifest in earlier_manifests {
         fs::remove_file(manifest)?;
     }
-    let earlier = fx.other_host("reuse-host")?;
-    let recovered = fx
-        .recover(&earlier, fx.dest(0)?, Some(8), &fx.phrase)
-        .await?;
-    assert_eq!((recovered.version, recovered.generation), (4, 8));
     Ok(())
 }
 
@@ -146,7 +138,21 @@ async fn check_history(fx: &Fixture, namespace: &Path) -> Result<()> {
     for manifest in earlier_manifests {
         fs::remove_file(manifest)?;
     }
+    let cfg = fx.other_host("latest-run")?;
+    let recovered = fx.recover(&cfg, from, None, &fx.phrase).await?;
+    assert_eq!((recovered.version, recovered.generation), (4, 4));
     Ok(())
+}
+
+#[tokio::test]
+async fn recovery_refuses_a_whole_catalog_head_without_installing() -> Result<()> {
+    let fx = fixture().await?;
+    let from = fx.dest(0)?;
+    let cfg = fx.other_host("old-format")?;
+    let mut whole_head = b"backuph\0\x01".to_vec();
+    whole_head.resize(113, 0);
+    overwrite(&namespace_dir(from)?.join("heads/1"), &whole_head)?;
+    refused(&fx, &cfg, &fx.phrase, "recovery needs a paged publication").await
 }
 
 pub(super) fn object_path(namespace: &Path, kind: &str, digest: BlobDigest) -> Result<PathBuf> {

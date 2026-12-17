@@ -2,9 +2,8 @@
 //!
 //! Each backup has a namespace under the destination. Packs live under
 //! `packs/<shard>/<hash>`. Catalog pieces and manifests have their own
-//! sharded digest directories. Whole catalogs and heads live under
-//! `heads/<generation>` and maps and pieces use digest names. The marker is at
-//! `destination`.
+//! sharded digest directories. Heads live under `heads/<generation>` and the
+//! marker is at `destination`.
 //! Enrollment makes the destination directory and the namespace. Operations
 //! open the destination relative to its directory handle and report a missing
 //! namespace as a store error.
@@ -1908,7 +1907,7 @@ mod tests {
         second.push(manifests.join(hash.get(..2).ok_or_else(|| anyhow!("missing shard"))?));
         second.push(root.join(".tmp"));
         second.sort_unstable();
-        assert_eq!(named(&store).0, second);
+        assert_eq!(named(&store), (second, 0));
         Ok(())
     }
 

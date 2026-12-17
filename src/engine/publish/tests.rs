@@ -1,6 +1,6 @@
-use super::{state::credited_evidence, *};
+use super::*;
 use crate::{
-    db::sqlite::PagedPublication,
+    db::sqlite::{CreditedPublication, PagedPublication},
     engine::{
         catalog_pages::{
             ManifestAt,
@@ -18,6 +18,34 @@ use crate::{
     utils::hash::BlobDigest,
 };
 use std::os::unix::fs::symlink;
+
+async fn credited_evidence(
+    at: (&Path, &str),
+    scratch: &Scratch,
+    credit: CreditedPublication,
+) -> Evidence {
+    match state::credited_closure(at, scratch, credit).await {
+        Evidence::Valid(_) => Evidence::Valid(()),
+        Evidence::Lost => Evidence::Lost,
+        Evidence::Unread(err) => Evidence::Unread(err),
+    }
+}
+
+fn keep_state(
+    directory: &PublicationDir,
+    dest: i64,
+    generation: u64,
+    state: &Spooled,
+) -> Result<()> {
+    let path = state::state_path(directory, dest, generation);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    state.write_to(&mut file)?;
+    file.sync_all()?;
+    sync_directory(&directory.path)
+}
 
 /// Leave a real paged head and its objects, with local state recorded as a
 /// pending attempt or as credit. The image itself is only a page fixture.
@@ -97,7 +125,7 @@ pub(in crate::engine) async fn stage_paged(
                 &image_commitment,
                 &[publication],
             )?;
-            state::keep_state(&directory, dest.id, generation, &bytes)
+            keep_state(&directory, dest.id, generation, &bytes)
         })
         .await?;
     let store =
@@ -215,7 +243,7 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
     let lock = Arc::new(CatalogLock::try_acquire(tmp.path(), "t")?);
     let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
     let recorder = Recorder::new(catalog, lock);
-    recorder.call_inline(|_| state::keep_state(&directory, a.dest_id, 1, &a_state))?;
+    recorder.call_inline(|_| keep_state(&directory, a.dest_id, 1, &a_state))?;
     assert!(matches!(
         credited_evidence(at, &scratch, credit(a)).await,
         Evidence::Valid(())

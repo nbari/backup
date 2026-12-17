@@ -209,7 +209,8 @@ async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<([u8; 16], bool)>
             .is_empty()
     {
         return Err(anyhow!(
-            "it holds publication objects of this backup but no marker: it is not a destination              this backup can take as a new one"
+            "it holds publication objects of this backup but no marker: it is not a destination \
+             this backup can take as a new one"
         ));
     }
     let mut ident = [0_u8; 16];
@@ -233,10 +234,6 @@ async fn read_marker_bytes(store: &Store) -> Result<Vec<u8>> {
 /// that was admitted.
 pub(crate) struct Admitted {
     pub store: Store,
-    /// The highest head there, as it was admitted (none: no publication
-    /// there yet).
-    #[cfg(test)]
-    pub tip: Option<Tip>,
     /// The generation of the head that was taken there (0: none): a
     /// publication there takes one above it.
     pub seen: u64,
@@ -327,12 +324,7 @@ pub(crate) async fn admit(
 
     // The authenticated tip determines the generation fence.
     let seen = tip.as_ref().map_or(0, |tip| tip.generation.get());
-    Ok(Admitted {
-        store,
-        #[cfg(test)]
-        tip,
-        seen,
-    })
+    Ok(Admitted { store, seen })
 }
 
 /// A refusal of a destination that holds its own marker: it is the
@@ -655,7 +647,7 @@ mod tests {
     async fn a_destination_is_admitted_only_as_it_was_enrolled() -> Result<()> {
         let fx = Fixture::new()?;
         let (one, two) = (fx.dest(0)?, fx.dest(1)?);
-        assert!(fx.admit(one).await?.tip.is_none());
+        assert_eq!(fx.admit(one).await?.seen, 0);
         fx.admit(two).await?;
 
         // The disk is taken away: nothing is there, and nothing is made.
@@ -784,7 +776,7 @@ mod tests {
         fx.put_head(one, 1, head).await?;
 
         let admitted = fx.admit(one).await?;
-        assert_eq!(admitted.tip.map(|tip| tip.digest), Some(digest));
+        assert_eq!(admitted.seen, 1);
         assert_eq!(fx.record(one)?.heads.floor, Some((1, digest)));
         assert_eq!(fx.record(one)?.heads.acked_gen, 0);
 
@@ -921,6 +913,33 @@ mod tests {
         assert!(!headed.join(namespace.as_str()).join("destination").exists());
         assert_eq!(fx.catalog()?.configured_destinations()?, before);
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_manifest_or_piece_without_a_marker_prevents_enrollment() -> Result<()> {
+        let fx = Fixture::new()?;
+        let namespace = Namespace::of(&fx.catalog()?.public_key()?);
+        let before = fx.catalog()?.configured_destinations()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let bytes = Spooled::of(b"sealed pages".to_vec());
+        let digest = bytes.digest();
+        for (name, key) in [
+            ("manifest", ObjectKey::CatalogManifest(digest)),
+            ("piece", ObjectKey::CatalogPiece(digest)),
+        ] {
+            let target = fx.tmp.path().join(name);
+            let at = target.join(namespace.as_str());
+            fs::create_dir_all(&at)?;
+            runtime.block_on(fx.store(&target)?.create_spooled(&key, &bytes))?;
+            refused(
+                fx.edit(&[&target], None),
+                "it holds publication objects of this backup but no marker: it is not a \
+                 destination this backup can take as a new one",
+            )?;
+            assert!(!at.join("destination").exists());
+            assert_eq!(fx.catalog()?.configured_destinations()?, before);
+        }
         Ok(())
     }
 

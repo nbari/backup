@@ -241,7 +241,8 @@ The pages are batched into pieces under `catalog-pieces/<shard>/<hash>`. A
 manifest under `catalog-manifests/<shard>/<hash>` maps the whole catalog to
 its pieces. Both are sealed to the backup's public key. A tagged head at
 `heads/<n>` names the manifest, and `<n>` grows with each publication. The
-head is written last and every object keeps its original bytes.
+head is written last and every object keeps its original bytes. Publication
+credit relies on the prior confirmation of inherited pieces.
 
 In the configuration directory, `.<name>.publish/` keeps the page maps used
 to decide what each destination needs, and the sealed pieces and manifests
@@ -252,8 +253,9 @@ confirmed map means sending every page again. A run skips this directory
 when backing up a source.
 
 `backup verify` checks the credited head, manifest and pieces by size, or
-reads and checks their bytes with `--deep`. The check fails when an object
-is gone or damaged, or when the latest version lacks publication credit.
+reads and checks their bytes with `--deep`. This includes inherited pieces
+lost or damaged since their confirmation. The check also fails when the
+latest version lacks publication credit.
 `verify --repair` publishes again where it can.
 
 A run fills a destination with what is backed up *now*. A copied pack can
@@ -380,8 +382,8 @@ damaged or mismatched objects stop recovery before installation.
 
 The recovered catalog and key cache are installed under a free name in the
 configuration directory. If the same backup is already there under another
-name, recovery refuses it. Recovery only reads from the destination, and
-`restore` works at once.
+name, recovery refuses it. Recovery reads catalog data only from the selected
+destination and leaves destinations unchanged. `restore` works at once.
 
 `recover` says which version the destination holds whole. A catalog published
 there can name a version whose chunks did not all get there (a run that could
@@ -397,12 +399,13 @@ records and is skipped. Adding its disk where it is now, `backup edit
 mybackup --to <path>`, makes it that destination again (its marker says which
 one it is), with its records; `--rm-to detached:<id>` forgets it. (A directory
 whose name looks like that is given as a path: `./detached:<id>`.) An S3
-destination recovered from is where its target is now. Every other S3
-destination on record is looked at: one whose marker is the recovered one's
-(another host name for the same place) is detached as `detached-s3:<id>`, one
-that is the same place and was never enrolled is removed, and one that cannot
-be looked at is reported and kept. A detached destination is taken back only
-at a place of its own kind: a disk at a path, an S3 destination at a target.
+destination is rebound to the target given with `--from`. Recovery checks
+the markers of other S3 destinations on record. A destination with the
+source's marker (another host name for the same place) is detached as
+`detached-s3:<id>`. A row for the same place that was never enrolled is
+removed. A destination that cannot be checked is reported and kept. A
+detached destination is taken back only at a place of its own kind: a disk
+at a path, an S3 destination at a target.
 
 A backup recovered from an older publication (`--generation`) restores what
 that publication has. Runs and repairs leave the destination it came from

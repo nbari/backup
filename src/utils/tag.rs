@@ -93,3 +93,18 @@ impl Tag {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_a_field_boundary_changes_the_tag() {
+        let key = CatalogKey::from(Zeroizing::new([1; 32]));
+        let mut first = key.hasher(b"ab");
+        field(&mut first, b"c");
+        let mut second = key.hasher(b"a");
+        field(&mut second, b"bc");
+        assert_ne!(first.finalize(), second.finalize());
+    }
+}

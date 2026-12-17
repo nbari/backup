@@ -50,7 +50,7 @@ const MANIFEST_MIN: u64 = PIECE_MIN + 8;
 
 /// The digest names the complete sealed object and the count names the
 /// number of whole pages the authenticated plaintext must contain.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Piece {
     pub(crate) sealed: BlobDigest,
     pub(crate) pages: u16,

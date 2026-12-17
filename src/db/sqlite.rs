@@ -1234,12 +1234,10 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// Record that the catalog and the head of the publication `generation`
-    /// are confirmed at the destination `dest_id`, the head being the one
-    /// made for it (whose bytes have the BLAKE3 `head`): the head is the floor
-    /// of the destination if it is the newest there, and the destination has
-    /// the credit of the generation, which seals there what it holds of the
-    /// versions the catalog has.
+    /// Record that the new pieces, the manifest and the head of `generation`
+    /// are confirmed at `dest_id`. The head's bytes have the BLAKE3 `head`.
+    /// The newest head sets the destination's floor, and credit for the
+    /// generation seals the versions it holds.
     ///
     /// # Errors
     /// Returns an error if no such head is pending, the destination is known
@@ -1296,10 +1294,8 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// The publication each destination has the credit of (its catalog and
-    /// head are to be there for the versions it seals to be recoverable from
-    /// it alone): its destination, its generation, the BLAKE3 of the head
-    /// made for the destination, and the digest of the sealed catalog.
+    /// Each destination's credited generation, with the BLAKE3 of its head,
+    /// the sealed manifest's digest and length, and the local state digest.
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
@@ -1444,21 +1440,6 @@ impl SqliteCatalog {
         let rows = stmt.query_map(params![owed], |row| row.get(0))?;
         let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids.into_iter().filter(|id| dest_ids.contains(id)).collect())
-    }
-
-    /// The generation a new publication takes: above every one this catalog
-    /// allocated, and above `seen`, the highest one found at the destinations
-    /// it goes to. `None` when that is past [`GENERATION_MAX`].
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be read.
-    #[cfg(test)]
-    pub fn next_generation(&self, seen: u64) -> Result<Option<u64>> {
-        let conn = self.pool.get()?;
-        let allocated: i64 =
-            conn.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
-        let next = u64::try_from(allocated)?.max(seen).saturating_add(1);
-        Ok((next <= GENERATION_MAX.unsigned_abs()).then_some(next))
     }
 
     /// Take a single-file snapshot with the layout required for page publication.
@@ -2296,9 +2277,8 @@ const DESTINATION_SCHEMA: &str = "
         JOIN Destinations ON Destinations.dest_id = HeldVersions.dest_id
         WHERE Destinations.acked_gen >= HeldVersions.seal_gen;
 
-    -- A sealed catalog generation and its latest completed version. A
-    -- whole catalog records the object length and digest. A paged catalog
-    -- records the image commitment.
+    -- A catalog generation records its image commitment and latest completed
+    -- version.
     -- An attempt starts 'pending'. Settling marks it 'published' when no heads
     -- are pending, including when all its heads were cancelled or removed.
     -- Recovery records a 'published' generation. No generation is used again.
@@ -4928,7 +4908,7 @@ mod tests {
                 .record_paged_publication(reserve(&catalog, 3)?, version, &[9; 32], &[reuse])
                 .is_err()
         );
-        assert_eq!(catalog.next_generation(0)?, Some(4));
+        assert_eq!(generations(&catalog)?.0, 3);
         assert_eq!(catalog.head_evidence(a, 2)?.ours, Some(reuse.head));
         let saved = catalog.destinations()?;
         assert!(matches!(saved.as_slice(), [d, _] if d.heads.floor == Some((1, first.head))));
