@@ -58,6 +58,8 @@ pub enum Action {
         policy: crate::engine::prune::Retention,
         min_dead_percent: u8,
         max_repack: u64,
+        s3_admin_config: Option<PathBuf>,
+        wait: bool,
         dry_run: bool,
     },
     Run {

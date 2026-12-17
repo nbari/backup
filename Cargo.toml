@@ -63,6 +63,8 @@ rusqlite = { version = "0.43", features = ["backup", "bundled", "unlock_notify"]
 # The S3 client. Without its `stream` feature: the client and the host
 # configuration alone.
 s3m-core = { version = "0.27.0", default-features = false }
+secrecy = "0.10"
+serde-saphyr = "2.2"
 scheduled-thread-pool = "0.2.8"
 sha2 = "0.11.3"
 tempfile = "3.27"
@@ -81,7 +83,6 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 
 [dev-dependencies]
 quick-xml = { version = "0.42", features = ["serialize"] }
-secrecy = "0.10"
 
 [package.metadata.generate-rpm]
 assets = [

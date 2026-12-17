@@ -1,17 +1,50 @@
 use crate::{
-    cli::{actions::Action, globals::GlobalArgs},
+    cli::{
+        actions::{Action, run::ask_phrase},
+        globals::GlobalArgs,
+    },
     db::sqlite::PruneRecord,
-    engine::prune::{Retention, preview},
+    engine::{
+        lock::CatalogLock,
+        prune::{Retention, open_catalog, preflight, preview},
+    },
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail};
 use jiff::Timestamp;
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
 
-/// Preview the retention policy without changing the backup.
+/// Preview retention or prove that live prune can use each destination.
 ///
 /// # Errors
 /// Returns an error for live prune or if the catalog or output cannot be accessed.
-pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    if let Action::Prune {
+        name,
+        s3_admin_config,
+        wait,
+        dry_run: false,
+        ..
+    } = action
+    {
+        let lock = CatalogLock::acquire(&globals.home, &name, wait, |busy| {
+            if !globals.quiet {
+                eprintln!("{busy}");
+            }
+        })
+        .await?;
+        preflight::check(
+            &globals.home,
+            &name,
+            s3_admin_config.as_deref(),
+            Arc::new(lock),
+            ask_phrase(&globals.home, &name),
+        )
+        .await?;
+        bail!("Prune preflight passed. Live prune is unavailable.");
+    }
     if globals.quiet {
         handle_to(action, globals, io::sink())
     } else {
@@ -23,16 +56,12 @@ fn handle_to(action: Action, globals: &GlobalArgs, mut output: impl Write) -> Re
     let Action::Prune {
         name,
         policy,
-        dry_run,
+        dry_run: true,
         ..
     } = action
     else {
         return Err(anyhow!("Expected a prune action"));
     };
-    ensure!(
-        dry_run,
-        "Live prune is unavailable. Use --dry-run to preview retention."
-    );
     print_preview(&name, &policy, globals, &mut output)
 }
 
@@ -42,9 +71,10 @@ fn print_preview(
     globals: &GlobalArgs,
     output: &mut impl Write,
 ) -> Result<()> {
+    let catalog = open_catalog(&globals.home, name)?;
     let mut any_expired = false;
     writeln!(output, "Prune dry run for \"{name}\"")?;
-    preview(&globals.home, name, policy, Timestamp::now(), |record| {
+    preview(&catalog, policy, Timestamp::now(), |record| {
         match record {
             PruneRecord::Version {
                 id, completed_at, ..
@@ -125,6 +155,61 @@ mod tests {
         .await
     }
 
+    #[test]
+    fn prune_writable_dry_run_reads_existing_wal_without_changing_backup_files() -> Result<()> {
+        let cfg = tempfile::tempdir()?;
+        let db = cfg.path().join("t.db");
+        let _catalog = crate::db::sqlite::SqliteCatalog::initialize(&db)?;
+        let writer = rusqlite::Connection::open(&db)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
+             VALUES (1, 100, 100, 1), (2, 200, 200, 1);",
+        )?;
+        fs::write(cfg.path().join("t.wkey"), "key cache bytes")?;
+        let _lock = CatalogLock::try_acquire(cfg.path(), "t")?;
+        let names = ["t.db", "t.db-wal", "t.wkey", "t.lock"];
+        let read = || {
+            names
+                .iter()
+                .map(|name| fs::read(cfg.path().join(name)))
+                .collect::<io::Result<Vec<_>>>()
+        };
+        let before = read()?;
+        assert!(fs::metadata(cfg.path().join("t.db-wal"))?.len() > 0);
+
+        let globals = GlobalArgs::new(cfg.path(), true);
+        let mut output = Vec::new();
+        handle_to(action(cfg.path(), true)?, &globals, &mut output)?;
+        assert!(String::from_utf8(output)?.contains("Would remove version 1"));
+        assert_eq!(before, read()?);
+        for entry in fs::read_dir(cfg.path())? {
+            // SQLite coordinates readers and writers through its shared memory file.
+            let name = entry?.file_name();
+            assert!(name == "t.db-shm" || names.iter().any(|expected| name == *expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_dry_run_opens_catalog_before_printing_the_header() -> Result<()> {
+        let cfg = tempfile::tempdir()?;
+        let globals = GlobalArgs::new(cfg.path(), true);
+        let mut output = Vec::new();
+        let err = handle_to(action(cfg.path(), true)?, &globals, &mut output)
+            .err()
+            .context("preview opened a missing catalog")?;
+        assert_eq!(
+            err.to_string(),
+            "No backup named \"t\" found. Create a new backup first."
+        );
+        assert_eq!(output, Vec::<u8>::new());
+        fs::write(cfg.path().join("t.db"), "invalid catalog")?;
+        assert!(handle_to(action(cfg.path(), true)?, &globals, &mut output).is_err());
+        assert_eq!(output, Vec::<u8>::new());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn prune_dry_run_lists_what_would_be_removed_and_deletes_nothing() -> Result<()> {
         let tmp = TempRoot::new()?;
@@ -178,10 +263,11 @@ mod tests {
         let mut offline = Vec::new();
         handle_to(action(&cfg, true)?, &globals, &mut offline)?;
         assert_eq!(offline, output.as_bytes());
-        let err = handle_to(action(&cfg, false)?, &globals, io::sink())
+        let err = handle(action(&cfg, false)?, &globals)
+            .await
             .err()
-            .context("Live prune succeeded")?;
-        assert!(err.to_string().contains("Live prune is unavailable"));
+            .context("Live prune succeeded under a held lock")?;
+        assert!(err.is::<crate::engine::lock::CatalogBusy>());
         fs::rename(&absent, &dest)?;
         assert_eq!(fs::read(&backup.db_path)?, catalog_before);
         assert_eq!(tree(&dest)?, dest_before);

@@ -167,6 +167,7 @@ dependencies = [
  "s3m-core",
  "scheduled-thread-pool",
  "secrecy",
+ "serde-saphyr",
  "sha2",
  "tempfile",
  "tokio",

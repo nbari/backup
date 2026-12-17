@@ -274,34 +274,17 @@ pub(crate) async fn admit(
     key: &CatalogKey,
 ) -> Result<Admitted> {
     let target = &destination.label();
-    let ident = destination.ident.ok_or_else(|| {
-        anyhow!("{target} was not enrolled: remove it (`backup edit --rm-to`) and add it again")
-    })?;
-    let store = store.pinned().await?;
-
-    if store.head(&ObjectKey::Marker).await?.is_none() {
-        return Err(anyhow!(
-            "{target} holds no marker of this backup: it is not the destination on record (is \
-             another disk mounted there?). For a new disk in its place, remove the destination \
-             (`backup edit --rm-to`) and add it again (`--to`)"
-        ));
+    let (store, tip) = pin_and_fence(catalog, destination, store, key).await?;
+    // The authenticated tip becomes the floor before we trust the records here.
+    if let Some(tip) = &tip
+        && destination
+            .heads
+            .floor
+            .is_none_or(|(floor, _)| tip.generation.get() > floor)
+        && let Err(error) = catalog.raise_floor(destination.id, tip.generation.get(), &tip.digest)
+    {
+        return Err(anyhow::Error::new(Identified { error, store }));
     }
-    let bytes = read_marker_bytes(&store)
-        .await
-        .map_err(|err| anyhow!("{target}: {err:#}"))?;
-    let found = read_marker(key, &bytes).map_err(|err| anyhow!("{target}: {err:#}"))?;
-    if found != ident {
-        return Err(anyhow!(
-            "{target} is not the destination on record: its marker is that of another \
-             destination of this backup (are two disks swapped?)"
-        ));
-    }
-
-    // Fence the authenticated destination before even a probe can write there.
-    let tip = match take_tip(catalog, destination, &store, key, ident).await {
-        Ok(tip) => tip,
-        Err(error) => return Err(anyhow::Error::new(Identified { error, store })),
-    };
 
     // Every write there that must not replace what is there rests on the
     // provider's refusal of a second create: proved when the destination was
@@ -325,6 +308,43 @@ pub(crate) async fn admit(
     // The authenticated tip determines the generation fence.
     let seen = tip.as_ref().map_or(0, |tip| tip.generation.get());
     Ok(Admitted { store, seen })
+}
+
+/// Pin the store, authenticate its marker and fence its tip without writing.
+pub(crate) async fn pin_and_fence(
+    catalog: &SqliteCatalog,
+    destination: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+) -> Result<(Store, Option<Tip>)> {
+    let target = &destination.label();
+    let ident = destination.ident.ok_or_else(|| {
+        anyhow!("{target} was not enrolled: remove it (`backup edit --rm-to`) and add it again")
+    })?;
+    let store = store.pinned().await?;
+
+    if store.head(&ObjectKey::Marker).await?.is_none() {
+        return Err(anyhow!(
+            "{target} holds no marker of this backup: it is not the destination on record (is \
+             another disk mounted there?). For a new disk in its place, remove the destination \
+             (`backup edit --rm-to`) and add it again (`--to`)"
+        ));
+    }
+    let bytes = read_marker_bytes(&store)
+        .await
+        .map_err(|err| anyhow!("{target}: {err:#}"))?;
+    let found = read_marker(key, &bytes).map_err(|err| anyhow!("{target}: {err:#}"))?;
+    if found != ident {
+        return Err(anyhow!(
+            "{target} is not the destination on record: its marker is that of another \
+             destination of this backup (are two disks swapped?)"
+        ));
+    }
+
+    match take_tip(catalog, destination, &store, key, ident).await {
+        Ok(tip) => Ok((store, tip)),
+        Err(error) => Err(anyhow::Error::new(Identified { error, store })),
+    }
 }
 
 /// A refusal of a destination that holds its own marker: it is the
@@ -360,8 +380,7 @@ pub(crate) fn identified_store(err: &anyhow::Error) -> Option<Store> {
 }
 
 /// The head of `store` (the destination `destination`, identified as
-/// `ident`) that is taken, fenced against the floor on record, which it
-/// raises.
+/// `ident`) that is taken, fenced against the floor on record.
 async fn take_tip(
     catalog: &SqliteCatalog,
     destination: &Destination,
@@ -391,15 +410,6 @@ async fn take_tip(
     fence(target, floor, tip.as_ref(), |generation| {
         catalog.head_evidence(destination.id, generation)
     })?;
-    // A head above the floor that was taken is the floor from now on, before
-    // anything recorded of the destination is trusted: the destination may
-    // not go below it again.
-    if let Some(tip) = &tip
-        && floor.is_none_or(|(floor, _)| tip.generation.get() > floor)
-    {
-        catalog.raise_floor(destination.id, tip.generation.get(), &tip.digest)?;
-    }
-
     Ok(tip)
 }
 

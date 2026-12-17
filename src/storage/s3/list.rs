@@ -15,6 +15,7 @@ use std::{collections::HashSet, fmt};
 pub(super) struct Listed {
     pub key: String,
     pub size: u64,
+    pub modified: String,
     /// Its `ETag`, as the listing gives it.
     pub etag: String,
 }
@@ -26,6 +27,18 @@ struct Asked<'a> {
     max_keys: u32,
     /// The continuation token sent, on a page after the first.
     token: Option<&'a str>,
+    start_after: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+enum Cursor<'a> {
+    Tokens,
+    // Prune works under the writer lock and resumes at the last checked
+    // name, so inventory and delete checks do not retain earlier cursors.
+    Names {
+        after: Option<&'a str>,
+        through: Option<&'a str>,
+    },
 }
 
 impl S3Store {
@@ -39,12 +52,53 @@ impl S3Store {
         object: &(dyn fmt::Display + Sync),
         mut take: impl FnMut(Listed) -> Result<(), S3Error>,
     ) -> Result<(), S3Error> {
+        self.walk_list(prefix, max_keys, object, Cursor::Tokens, &mut take)
+            .await
+    }
+
+    pub(super) async fn list_window<E: From<S3Error>>(
+        &self,
+        prefix: &str,
+        max_keys: u32,
+        object: &(dyn fmt::Display + Sync),
+        bounds: Option<(&str, &str)>,
+        take: impl FnMut(Listed) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (after, through) = bounds.unzip();
+        self.walk_list(
+            prefix,
+            max_keys,
+            object,
+            Cursor::Names { after, through },
+            take,
+        )
+        .await
+    }
+
+    async fn walk_list<E: From<S3Error>>(
+        &self,
+        prefix: &str,
+        max_keys: u32,
+        object: &(dyn fmt::Display + Sync),
+        cursor: Cursor<'_>,
+        mut take: impl FnMut(Listed) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (mut last, through) = match cursor {
+            Cursor::Tokens => (None, None),
+            Cursor::Names { after, through } => (after.map(str::to_owned), through),
+        };
         let mut token: Option<String> = None;
         let mut seen = HashSet::new();
-        let mut last: Option<String> = None;
         loop {
-            let mut request =
-                ListObjectsV2::new(Some(prefix.to_string()), None, Some(max_keys.to_string()));
+            let start_after = match cursor {
+                Cursor::Tokens => None,
+                Cursor::Names { .. } => last.as_deref(),
+            };
+            let mut request = ListObjectsV2::new(
+                Some(prefix.to_string()),
+                start_after.map(str::to_owned),
+                Some(max_keys.to_string()),
+            );
             request.continuation_token.clone_from(&token);
             let page = self
                 .retrying(Op::List, object, || async {
@@ -56,25 +110,33 @@ impl S3Store {
                 prefix,
                 max_keys,
                 token: token.as_deref(),
+                start_after,
             };
             let next = check(&asked, &page, last.as_deref())
                 .map_err(|what| self.error(Op::List, object, Kind::Protocol(what)))?;
             last = page.contents.last().map(|entry| entry.key.clone()).or(last);
             for entry in page.contents {
+                if through.is_some_and(|end| entry.key.as_str() > end) {
+                    return Ok(());
+                }
                 take(Listed {
                     key: entry.key,
                     size: entry.size,
+                    modified: entry.last_modified,
                     etag: entry.e_tag,
                 })?;
             }
             match next {
                 None => return Ok(()),
+                Some(_) if matches!(cursor, Cursor::Names { .. }) => {}
                 Some(next) if !seen.insert(next.clone()) => {
-                    return Err(self.error(
-                        Op::List,
-                        object,
-                        Kind::Protocol("a listing that gave a continuation token twice"),
-                    ));
+                    return Err(self
+                        .error(
+                            Op::List,
+                            object,
+                            Kind::Protocol("a listing that gave a continuation token twice"),
+                        )
+                        .into());
                 }
                 Some(next) => token = Some(next),
             }
@@ -114,7 +176,11 @@ fn check(
         Some(sent) => echo.value().is_some_and(|token| token == sent),
         None => echo.is_absent() || echo.is_blank(),
     };
-    if !echoed || !(page.start_after.is_absent() || page.start_after.is_blank()) {
+    let start_echoed = match asked.start_after {
+        Some(sent) => page.start_after.value().is_some_and(|start| start == sent),
+        None => page.start_after.is_absent() || page.start_after.is_blank(),
+    };
+    if !echoed || !start_echoed {
         return Err("a page of a listing that does not echo its request");
     }
     let mut before = last;
@@ -182,6 +248,7 @@ mod tests {
         prefix: "p/",
         max_keys: 2,
         token: None,
+        start_after: None,
     };
     const LATER: Asked<'static> = Asked {
         token: Some("t1"),

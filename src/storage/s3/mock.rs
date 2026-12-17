@@ -356,6 +356,19 @@ impl State {
         let q = &request.query;
         match (request.method.as_str(), request.key.is_empty()) {
             ("GET", true) if q.contains_key("uploads") => self.uploads_page(request),
+            ("GET", true) if q.contains_key("versions") => {
+                let prefix = q.get("prefix").cloned().unwrap_or_default();
+                Reply::new(200).body(format!(
+                    "<ListVersionsResult><Name>{BUCKET}</Name><Prefix>{}</Prefix>\
+                     <KeyMarker/><VersionIdMarker/><MaxKeys>1000</MaxKeys>\
+                     <IsTruncated>false</IsTruncated></ListVersionsResult>",
+                    escape(&prefix)
+                ))
+            }
+            ("GET", true) if q.contains_key("object-lock") => {
+                Reply::error(404, "ObjectLockConfigurationNotFoundError")
+            }
+            ("POST", true) if q.contains_key("delete") => self.delete_objects(request),
             ("GET", true) => self.page(request),
             ("HEAD", false) => match self.objects.get(&request.key) {
                 Some(bytes) => Reply::new(200)
@@ -381,6 +394,33 @@ impl State {
             }
             _ => Reply::error(400, "InvalidRequest"),
         }
+    }
+
+    fn delete_objects(&mut self, request: &Request) -> Reply {
+        let Ok(body) = std::str::from_utf8(&request.body) else {
+            return Reply::error(400, "InvalidRequest");
+        };
+        let mut reader = quick_xml::Reader::from_str(body);
+        let mut xml = String::from("<DeleteResult>");
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Start(start)) if start.name().as_ref() == "Key" => {
+                    let Ok(key) = reader.read_text(quick_xml::name::QName("Key")) else {
+                        return Reply::error(400, "InvalidRequest");
+                    };
+                    let Ok(key) = quick_xml::escape::unescape(&key) else {
+                        return Reply::error(400, "InvalidRequest");
+                    };
+                    self.objects.remove(key.as_ref());
+                    let _ = write!(xml, "<Deleted><Key>{}</Key></Deleted>", escape(&key));
+                }
+                Ok(quick_xml::events::Event::Eof) => break,
+                Err(_) => return Reply::error(400, "InvalidRequest"),
+                Ok(_) => {}
+            }
+        }
+        xml.push_str("</DeleteResult>");
+        Reply::new(200).body(xml)
     }
 
     fn get(&self, request: &Request) -> Reply {
@@ -494,7 +534,10 @@ impl State {
             .and_then(|m| m.parse().ok())
             .unwrap_or(1000);
         let token = q.get("continuation-token");
-        let after = token.map(|token| token.trim_start_matches("t:").to_string());
+        let start = q.get("start-after");
+        let after = token
+            .map(|token| token.trim_start_matches("t:").to_string())
+            .or_else(|| start.cloned());
         let keys: Vec<(&String, &Vec<u8>)> = self
             .objects
             .iter()
@@ -516,6 +559,9 @@ impl State {
                 "<ContinuationToken>{}</ContinuationToken>",
                 escape(token)
             );
+        }
+        if let Some(start) = start {
+            let _ = write!(xml, "<StartAfter>{}</StartAfter>", escape(start));
         }
         if truncated && let Some((last, _)) = page.last() {
             let _ = write!(

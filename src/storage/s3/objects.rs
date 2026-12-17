@@ -7,8 +7,8 @@ use super::{
     error::{Kind, Op},
 };
 use crate::storage::{
-    BlobStore, CatalogObjects, Generation, ObjectKey, ObjectMeta, PACK_DIR, PackHash, pack_listing,
-    spool::Spooled,
+    BlobStore, CatalogObjects, Generation, InventoryEntry, ObjectFamily, ObjectKey, ObjectMeta,
+    PACK_DIR, PackHash, pack_listing, spool::Spooled,
 };
 use crate::utils::hash::BlobDigest;
 use anyhow::Result;
@@ -219,6 +219,56 @@ impl BlobStore for S3Store {
             aborted += 1;
         }
         Ok(aborted)
+    }
+
+    async fn inventory(
+        &self,
+        family: ObjectFamily,
+        mut visit: impl FnMut(InventoryEntry) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let prefix = self.root().sharded_prefix(family.directory());
+        self.list_window(
+            &prefix,
+            self.inner.policy.page,
+            &Listing(family.directory()),
+            None,
+            |entry| {
+                let name = if matches!(family, ObjectFamily::Heads) {
+                    entry.key.strip_prefix(&prefix)
+                } else {
+                    super::names::Root::sharded_hash(&prefix, &entry.key)
+                        .and_then(|_| entry.key.rsplit('/').next())
+                };
+                if let Some(key) = name.and_then(|name| family.key(name, entry.size)) {
+                    let modified = entry.modified.parse().map_err(|_| {
+                        self.error(
+                            Op::List,
+                            &key,
+                            Kind::Protocol("an invalid modification time"),
+                        )
+                    })?;
+                    visit(InventoryEntry {
+                        key,
+                        size: entry.size,
+                        modified,
+                    })?;
+                } else if matches!(family, ObjectFamily::Heads) {
+                    return Err(self
+                        .error(
+                            Op::List,
+                            Listing(family.directory()),
+                            Kind::Protocol("an invalid head name"),
+                        )
+                        .into());
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    async fn delete_batch(&self, keys: &[ObjectKey]) -> Result<()> {
+        self.remove_batch(keys).await
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<()> {

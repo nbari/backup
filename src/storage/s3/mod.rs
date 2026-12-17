@@ -9,6 +9,7 @@
 //! [`S3Error`], which shows nothing of an answer.
 
 mod body;
+mod delete;
 pub mod error;
 mod list;
 mod multipart;
@@ -234,6 +235,26 @@ impl S3Store {
     ) -> Result<Self, open::OpenError> {
         let s3 = open::client(target, config)?;
         Ok(Self::new(s3, target, namespace, Policy::default()))
+    }
+
+    pub(crate) fn for_prune(
+        target: &S3Target,
+        namespace: &Namespace,
+        routine_config: &std::path::Path,
+        admin_config: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        let (routine, admin) = open::prune_clients(target, routine_config, admin_config)?;
+        let place = |client: &S3| -> anyhow::Result<Place> {
+            let url = client
+                .endpoint()
+                .map_err(|_| anyhow::anyhow!("invalid S3 endpoint"))?;
+            Ok(Place::at(&url, target.prefix()))
+        };
+        anyhow::ensure!(
+            place(&routine)? == place(&admin)?,
+            "the S3 admin endpoint does not match the routine destination"
+        );
+        Ok(Self::new(admin, target, namespace, Policy::default()))
     }
 
     /// The store through `s3`, a client of the target's host and bucket

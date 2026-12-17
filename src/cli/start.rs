@@ -109,7 +109,7 @@ const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
     ("recover", &["config"]),
     ("restore", &["config", "target", "into", "temp-dir"]),
     ("run", &["config", "temp-dir"]),
-    ("prune", &["config"]),
+    ("prune", &["config", "s3-admin-config"]),
     ("verify", &["config", "temp-dir"]),
     ("view", &["config", "target"]),
     ("show", &["config"]),

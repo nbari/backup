@@ -16,9 +16,9 @@
 //! component below the root without following links.
 
 use super::{
-    AlreadyThere, BlobStore, CatalogObjects, Generation, Namespace, ObjectKey, ObjectMeta,
-    OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided, digest_from_name, pack_listing,
-    spool::Spooled,
+    AlreadyThere, BlobStore, CatalogObjects, Generation, InventoryEntry, Namespace, ObjectFamily,
+    ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided,
+    digest_from_name, pack_listing, spool::Spooled,
 };
 use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Result, anyhow, bail};
@@ -906,6 +906,36 @@ impl BlobStore for LocalStore {
         self.list_sharded(kind.directory()).await
     }
 
+    async fn inventory(
+        &self,
+        family: ObjectFamily,
+        mut visit: impl FnMut(InventoryEntry) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let store = self.unheld();
+        tokio::task::spawn_blocking(move || {
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(());
+            };
+            inventory_under(&root, &store.root, family, &mut visit)
+        })
+        .await?
+    }
+
+    async fn delete_batch(&self, keys: &[ObjectKey]) -> Result<()> {
+        for batch in keys.chunks(1000) {
+            let (store, keys, hold) = (self.unheld(), batch.to_vec(), self.hold.clone());
+            tokio::task::spawn_blocking(move || {
+                let _hold = hold;
+                for key in &keys {
+                    store.unlink_object(key)?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
     /// Whatever has the name of the object is removed, so that nothing is there
     /// afterwards: a link (and not what it leads to), a pipe. A directory is
     /// left where it is, and is an error: it is in the way of the object, and
@@ -925,6 +955,129 @@ impl BlobStore for LocalStore {
         })
         .await?
     }
+}
+
+impl LocalStore {
+    fn unlink_object(&self, key: &ObjectKey) -> Result<()> {
+        let (components, name) = Self::components(key);
+        let Some(mut directory) = self.open_root_to_read()? else {
+            return Ok(());
+        };
+        let mut path = self.root.clone();
+        for component in &components {
+            match open_directory_below(&directory, component.as_str()) {
+                Ok(next) => {
+                    directory = next;
+                    path.push(component);
+                }
+                Err(Errno::NOENT) => {
+                    sync_directory_fd(&directory, &path, Durability::Strict)?;
+                    return Ok(());
+                }
+                Err(err) => bail!("cannot open {}: {err}", escaped_path(&path.join(component))),
+            }
+        }
+        let object = path.join(&name);
+        let look = || rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+        match look() {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => {}
+                    Err(err) => bail!("cannot remove {}: {err}", escaped_path(&object)),
+                }
+            }
+            Err(Errno::NOENT) => {}
+            Ok(_) => bail!("{} is not a regular object", escaped_path(&object)),
+            Err(err) => bail!("cannot look at {}: {err}", escaped_path(&object)),
+        }
+        sync_directory_fd(&directory, &path, Durability::Strict)?;
+        anyhow::ensure!(
+            matches!(look(), Err(Errno::NOENT)),
+            "cannot confirm absence of {}",
+            escaped_path(&object)
+        );
+        Ok(())
+    }
+}
+
+fn inventory_under(
+    root: &OwnedFd,
+    path: &Path,
+    family: ObjectFamily,
+    visit: &mut impl FnMut(InventoryEntry) -> Result<()>,
+) -> Result<()> {
+    let dir = family.directory();
+    let path = path.join(dir);
+    let Some(objects) = directory_in(root, dir, &path)? else {
+        return Ok(());
+    };
+    if matches!(family, ObjectFamily::Heads) {
+        return inventory_directory(&objects, &path, family, None, visit);
+    }
+    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(&path));
+    for entry in rustix::fs::Dir::read_from(&objects).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let Ok(shard) = entry.file_name().to_str() else {
+            continue;
+        };
+        if shard.len() != 2
+            || !shard
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            continue;
+        }
+        let path = path.join(shard);
+        if let Some(directory) = directory_in(&objects, shard, &path)? {
+            inventory_directory(&directory, &path, family, Some(shard), visit)?;
+        }
+    }
+    Ok(())
+}
+
+// rustix exposes the native time_t width and signedness.
+#[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+fn inventory_directory(
+    directory: &OwnedFd,
+    path: &Path,
+    family: ObjectFamily,
+    shard: Option<&str>,
+    visit: &mut impl FnMut(InventoryEntry) -> Result<()>,
+) -> Result<()> {
+    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(path));
+    for entry in rustix::fs::Dir::read_from(directory).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            if matches!(family, ObjectFamily::Heads) {
+                bail!("invalid head name in {}", escaped_path(path));
+            }
+            continue;
+        };
+        if name == "." || name == ".." || shard.is_some_and(|shard| !name.starts_with(shard)) {
+            continue;
+        }
+        let stat = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|err| anyhow!("cannot look at {}: {err}", escaped_path(&path.join(name))))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            if matches!(family, ObjectFamily::Heads) {
+                bail!("{} is not a regular head", escaped_path(&path.join(name)));
+            }
+            continue;
+        }
+        let size = u64::try_from(stat.st_size)?;
+        if let Some(key) = family.key(name, size) {
+            let modified =
+                jiff::Timestamp::new(stat.st_mtime as i64, i32::try_from(stat.st_mtime_nsec)?)?;
+            visit(InventoryEntry {
+                key,
+                size,
+                modified,
+            })?;
+        } else if matches!(family, ObjectFamily::Heads) {
+            bail!("invalid head name in {}", escaped_path(path));
+        }
+    }
+    Ok(())
 }
 
 /// Read up to `length` bytes of `file` from `start` on: fewer only where the
@@ -1848,12 +2001,42 @@ mod tests {
         engine::testing::{Stepper, stepping_runtime},
         storage::contract::{self, generation},
     };
+    use anyhow::Context;
     use std::time::Duration;
 
     fn store() -> Result<(tempfile::TempDir, LocalStore)> {
         let dir = tempfile::tempdir()?;
         let store = LocalStore::new(dir.path());
         Ok((dir, store))
+    }
+
+    #[tokio::test]
+    async fn prune_delete_refuses_links_instead_of_unlinking_or_following_them() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let elsewhere = tempfile::tempdir()?;
+        let store = LocalStore::new(root.path());
+        let key = ObjectKey::Head(Generation::new(1)?);
+        let head = store.object_path(&key);
+        let heads = head.parent().context("head directory")?;
+        let target = elsewhere.path().join("1");
+        std::fs::write(&target, b"outside the namespace")?;
+
+        std::fs::create_dir(heads)?;
+        std::os::unix::fs::symlink(&target, &head)?;
+        assert!(
+            store
+                .delete_batch(std::slice::from_ref(&key))
+                .await
+                .is_err()
+        );
+        assert!(std::fs::symlink_metadata(&head)?.is_symlink());
+        std::fs::remove_file(&head)?;
+        std::fs::remove_dir(heads)?;
+
+        std::os::unix::fs::symlink(elsewhere.path(), heads)?;
+        assert!(store.delete_batch(&[key]).await.is_err());
+        assert_eq!(std::fs::read(&target)?, b"outside the namespace");
+        Ok(())
     }
 
     /// The directories whose names this store has put on disk, in order, and

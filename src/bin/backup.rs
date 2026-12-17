@@ -23,7 +23,7 @@ async fn run() -> Result<()> {
     match action {
         Action::New { .. } => actions::new::handle(action)?,
         Action::Show => actions::show::handle(&globals)?,
-        Action::Prune { .. } => actions::prune::handle(action, &globals)?,
+        Action::Prune { .. } => actions::prune::handle(action, &globals).await?,
         Action::Run { .. } => actions::run::handle(action, globals).await?,
         Action::View { .. } => actions::view::handle(action, &globals)?,
         Action::Edit { .. } => actions::edit::handle(action, &globals)?,

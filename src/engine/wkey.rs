@@ -287,17 +287,7 @@ pub fn unlock(
         return Ok(Keys::from(keys));
     }
 
-    let phrase = ask()?;
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
-        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
-    let keys = backup_keys(&mnemonic)?;
-    // The bytes are compared: two encodings of one point compare equal as
-    // keys, and a key is wrapped to the bytes on record.
-    if keys.public_key.as_bytes() != public_key.as_bytes() {
-        return Err(anyhow!(
-            "Incorrect mnemonic: could not unlock backup \"{name}\""
-        ));
-    }
+    let keys = derive_keys(name, &public_key, ask)?;
 
     write_keys(
         config_dir,
@@ -311,6 +301,27 @@ pub fn unlock(
         naming_key: std::sync::Arc::new(keys.naming_key),
         catalog_key: std::sync::Arc::new(keys.catalog_key),
     })
+}
+
+/// Derive keys in memory, checking the mnemonic against the catalog.
+pub(crate) fn derive_keys(
+    name: &str,
+    public_key: &PublicKey,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<crate::utils::crypto::BackupKeys> {
+    let phrase = ask()?;
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
+        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+    let keys = backup_keys(&mnemonic)?;
+    // The bytes are compared: two encodings of one point compare equal as
+    // keys, and a key is wrapped to the bytes on record.
+    if keys.public_key.as_bytes() != public_key.as_bytes() {
+        return Err(anyhow!(
+            "Incorrect mnemonic: could not unlock backup \"{name}\""
+        ));
+    }
+
+    Ok(keys)
 }
 
 /// The keys in the cache of a test backup, checked against the public key of

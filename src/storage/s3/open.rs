@@ -8,10 +8,12 @@
 
 use super::target::S3Target;
 use crate::utils::format::escaped_path;
+use anyhow::{Result as AnyResult, ensure};
 use s3m_core::{
     config::Config,
     s3::{Credentials, Region, S3},
 };
+use secrecy::ExposeSecret;
 use std::{
     fmt, io,
     net::IpAddr,
@@ -96,20 +98,92 @@ pub fn config_file() -> PathBuf {
 /// # Errors
 /// Returns an [`OpenError`].
 pub fn client(target: &S3Target, config: &Path) -> Result<S3, OpenError> {
-    let host = target.host().to_string();
-    std::fs::File::open(config)
-        .map_err(|err| OpenError::Unreadable(config.to_path_buf(), err.kind()))?;
-    let config_read = Config::new(config).map_err(|_| OpenError::Invalid(config.to_path_buf()))?;
+    let host = target.host();
+    let config_read = read_config(config)?;
     let entry = config_read
-        .get_host(&host)
-        .map_err(|_| OpenError::NoHost(config.to_path_buf(), host.clone()))?;
+        .get_host(host)
+        .map_err(|_| OpenError::NoHost(config.to_path_buf(), host.to_owned()))?;
     let credentials = entry
-        .presign_credentials(&host)
-        .map_err(|_| OpenError::NoKeys(host.clone()))?;
+        .presign_credentials(host)
+        .map_err(|_| OpenError::NoKeys(host.to_owned()))?;
     let region = entry
         .get_region()
-        .map_err(|_| OpenError::NoEndpoint(host.clone()))?;
+        .map_err(|_| OpenError::NoEndpoint(host.to_owned()))?;
     with(target, &credentials, &region)
+}
+
+fn read_config(config: &Path) -> Result<Config, OpenError> {
+    std::fs::File::open(config)
+        .map_err(|err| OpenError::Unreadable(config.to_path_buf(), err.kind()))?;
+    Config::new(config).map_err(|_| OpenError::Invalid(config.to_path_buf()))
+}
+
+pub(super) fn prune_clients(
+    target: &S3Target,
+    routine: &Path,
+    admin: &Path,
+) -> AnyResult<(S3, S3)> {
+    let host = target.host();
+    let routine_file = read_config(routine)?;
+    let admin_file = read_private_config(admin)?;
+    let routine_entry = routine_file
+        .get_host(host)
+        .map_err(|_| OpenError::NoHost(routine.to_path_buf(), host.to_owned()))?;
+    let admin_entry = admin_file
+        .get_host(host)
+        .map_err(|_| OpenError::NoHost(admin.to_path_buf(), host.to_owned()))?;
+    let routine_keys = routine_entry
+        .presign_credentials(host)
+        .map_err(|_| OpenError::NoKeys(host.to_owned()))?;
+
+    // Credentials::new reads AWS overrides. Check the effective values until
+    // s3m-core offers a constructor that takes explicit keys.
+    let admin_keys = Credentials::new(&admin_entry.access_key, &admin_entry.secret_key);
+    ensure!(
+        !admin_entry.access_key.is_empty()
+            && !admin_entry.secret_key.expose_secret().is_empty()
+            && admin_keys.aws_access_key_id() == admin_entry.access_key
+            && admin_keys.aws_secret_access_key() == admin_entry.secret_key.expose_secret(),
+        "the effective S3 admin credentials differ from the private config or are empty"
+    );
+    ensure!(
+        admin_keys.aws_access_key_id() != routine_keys.aws_access_key_id(),
+        "the S3 admin access key ID must differ from the routine access key ID"
+    );
+    let no_endpoint = |_| OpenError::NoEndpoint(host.to_owned());
+    Ok((
+        with(
+            target,
+            &routine_keys,
+            &routine_entry.get_region().map_err(no_endpoint)?,
+        )?,
+        with(
+            target,
+            &admin_keys,
+            &admin_entry.get_region().map_err(no_endpoint)?,
+        )?,
+    ))
+}
+
+fn read_private_config(path: &Path) -> AnyResult<Config> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::unix::fs::MetadataExt;
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|err| OpenError::Unreadable(path.to_path_buf(), io::Error::from(err).kind()))?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.mode().trailing_zeros() >= 6,
+        "S3 admin config {} must be a private regular file",
+        escaped_path(path)
+    );
+    let options = serde_saphyr::options! { with_snippet: false };
+    serde_saphyr::from_reader_with_options(file, options)
+        .map_err(|_| OpenError::Invalid(path.to_path_buf()).into())
 }
 
 /// The client of `target` with these keys and this region: the endpoint is

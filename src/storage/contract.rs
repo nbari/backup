@@ -2,8 +2,8 @@
 //! its own that holds nothing yet.
 
 use super::{
-    AlreadyThere, BlobCopy, BlobStore, CatalogObjects, Generation, NotItsEncoding, ObjectKey,
-    ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
+    AlreadyThere, BlobCopy, BlobStore, CatalogObjects, Generation, NotItsEncoding, ObjectFamily,
+    ObjectKey, ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
     spool::{Scratch, Spooled},
     store_pack,
 };
@@ -27,6 +27,7 @@ pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
     catalog_digest_objects(store).await?;
     pack_ranges_are_bounded(store).await?;
     delete_removes_once(store).await?;
+    inventory_and_confirmed_delete(store).await?;
     create_never_replaces(store).await?;
     a_pack_is_only_its_encoding(store).await?;
     the_highest_generation_is_found(store).await
@@ -738,4 +739,69 @@ async fn a_pack_is_only_its_encoding<S: BlobStore>(store: &S) -> Result<()> {
     assert!(err.downcast_ref::<NotItsEncoding>().is_some());
     assert_eq!(store.head(&wrong_length).await?, None);
     Ok(())
+}
+
+async fn inventory_and_confirmed_delete<S: BlobStore>(store: &S) -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    let before = jiff::Timestamp::from_second(1_700_000_000)?;
+    let after = jiff::Timestamp::now().max(jiff::Timestamp::from_second(1_800_000_000)?);
+    let samples = [
+        (ObjectFamily::Packs, pack_key(&content(1)), content(1)),
+        (ObjectFamily::Packs, pack_key(&content(5)), content(5)),
+        (
+            ObjectFamily::Heads,
+            ObjectKey::Head(generation(17)?),
+            content(3),
+        ),
+        (
+            ObjectFamily::Catalog(CatalogObjects::Manifests),
+            ObjectKey::CatalogManifest(BlobDigest::of(&content(4))),
+            content(4),
+        ),
+        (
+            ObjectFamily::Catalog(CatalogObjects::Pieces),
+            ObjectKey::CatalogPiece(BlobDigest::of(&content(6))),
+            content(6),
+        ),
+    ];
+    for (_, key, bytes) in &samples {
+        store_bytes(store, key, bytes).await?;
+    }
+    for (family, key, bytes) in &samples {
+        let found = Arc::new(Mutex::new(false));
+        store
+            .inventory(*family, {
+                let (key, size, found) = (key.clone(), u64::try_from(bytes.len())?, found.clone());
+                move |entry| {
+                    if entry.key == key {
+                        assert_eq!(entry.size, size);
+                        assert!(
+                            (before..=after).contains(&entry.modified),
+                            "{}",
+                            entry.modified
+                        );
+                        *found
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("poisoned inventory"))? = true;
+                    }
+                    Ok(())
+                }
+            })
+            .await?;
+        assert!(
+            *found
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned inventory"))?
+        );
+    }
+    let keys: Vec<_> = samples.into_iter().map(|(_, key, _)| key).collect();
+    let untouched = ObjectKey::Head(generation(18)?);
+    store_bytes(store, &untouched, b"untouched").await?;
+    store.delete_batch(&keys).await?;
+    store.delete_batch(&keys).await?;
+    for key in &keys {
+        assert_eq!(store.head(key).await?, None);
+    }
+    assert_eq!(store.get(&untouched, None).await?, b"untouched");
+    store.delete_batch(&[untouched]).await
 }

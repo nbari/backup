@@ -1,6 +1,6 @@
 use super::validators;
 use clap::{Arg, ArgAction, Command, value_parser};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 pub fn command() -> Command {
     let mut command = Command::new("prune")
@@ -68,6 +68,19 @@ pub fn command() -> Command {
                 .value_parser(value_parser!(u64)),
         )
         .arg(
+            Arg::new("s3-admin-config")
+                .long("s3-admin-config")
+                .value_name("FILE")
+                .help("Private s3m config with a separate key for S3 prune")
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("wait")
+                .long("wait")
+                .help("Wait for another writer to release the backup lock")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("dry-run")
                 .long("dry-run")
                 .help("List expired versions and recorded work without changing the backup")
@@ -122,6 +135,8 @@ mod tests {
             policy,
             min_dead_percent,
             max_repack,
+            s3_admin_config,
+            wait,
             dry_run,
             ..
         } = defaults
@@ -142,6 +157,9 @@ mod tests {
         assert_eq!(policy.within, None);
         assert_eq!((min_dead_percent, max_repack, dry_run), (50, 0, false));
 
+        assert!(s3_admin_config.is_none());
+        assert!(!wait);
+
         let mut args = vec![
             "prune",
             "t",
@@ -152,6 +170,9 @@ mod tests {
             "--keep-within",
             "2w",
             "--dry-run",
+            "--s3-admin-config",
+            "private.yml",
+            "--wait",
         ];
         for (flag, n) in COUNTS.into_iter().zip(["1", "2", "3", "4", "5", "6"]) {
             args.extend([flag, n]);
@@ -161,6 +182,8 @@ mod tests {
             policy,
             min_dead_percent,
             max_repack,
+            s3_admin_config,
+            wait,
             dry_run,
             ..
         } = explicit
@@ -180,6 +203,8 @@ mod tests {
         );
         assert_eq!(policy.within, Some(Duration::from_hours(336)));
         assert_eq!((min_dead_percent, max_repack, dry_run), (100, 123, true));
+        assert_eq!(s3_admin_config, Some(PathBuf::from("private.yml")));
+        assert!(wait);
         Ok(())
     }
 

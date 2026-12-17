@@ -5,6 +5,8 @@ use anyhow::{Result, ensure};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{path::Path, time::Duration};
 
+pub(crate) mod preflight;
+
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// The union of the enabled retention rules.
@@ -19,16 +21,21 @@ pub struct Retention {
     pub within: Option<Duration>,
 }
 
+pub(crate) fn open_catalog(config: &Path, name: &str) -> Result<SqliteCatalog> {
+    let path = config.join(format!("{name}.db"));
+    ensure!(
+        path.try_exists()?,
+        "No backup named \"{name}\" found. Create a new backup first."
+    );
+    SqliteCatalog::open_to_read(&path)
+}
+
 pub(crate) fn preview(
-    config: &Path,
-    name: &str,
+    catalog: &SqliteCatalog,
     policy: &Retention,
     now: Timestamp,
     mut emit: impl FnMut(PruneRecord) -> Result<()>,
 ) -> Result<()> {
-    let path = config.join(format!("{name}.db"));
-    ensure!(path.try_exists()?, "No backup named \"{name}\" found.");
-    let catalog = SqliteCatalog::open_to_read(&path)?;
     let mut selection = Selection::new(policy, now);
     catalog.visit_prune_snapshot(selection.active(), |record| {
         if let PruneRecord::Version {
@@ -249,6 +256,93 @@ mod tests {
     }
 
     #[test]
+    fn prune_preview_applies_each_retention_rule_on_its_own() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.db");
+        let _catalog = SqliteCatalog::initialize(&path)?;
+        let conn = Connection::open(&path)?;
+        let now: Timestamp = "2024-03-06T10:30:00Z".parse()?;
+        for (id, time) in [
+            (1, "2023-12-03T20:00:00Z"),
+            (2, "2024-02-18T20:00:00Z"),
+            (3, "2024-03-05T22:00:00Z"),
+            (4, "2024-03-06T08:00:00Z"),
+            (5, "2024-03-06T10:00:00Z"),
+            (6, "2024-03-06T10:15:00Z"),
+            (7, "2023-12-02T20:00:00Z"),
+        ] {
+            let time: Timestamp = time.parse()?;
+            conn.execute(
+                "INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
+                 VALUES (?1, ?2, ?2, 1)",
+                (id, time.as_second()),
+            )?;
+        }
+        let catalog = open_catalog(dir.path(), "t")?;
+        for (policy, expected) in [
+            (
+                Retention {
+                    last: 2,
+                    ..Retention::default()
+                },
+                &[4, 3, 2, 1][..],
+            ),
+            (
+                Retention {
+                    hourly: 2,
+                    ..Retention::default()
+                },
+                &[5, 3, 2, 1][..],
+            ),
+            (
+                Retention {
+                    daily: 2,
+                    ..Retention::default()
+                },
+                &[5, 4, 2, 1][..],
+            ),
+            (
+                Retention {
+                    weekly: 2,
+                    ..Retention::default()
+                },
+                &[5, 4, 3, 1][..],
+            ),
+            (
+                Retention {
+                    monthly: 2,
+                    ..Retention::default()
+                },
+                &[5, 4, 3, 1][..],
+            ),
+            (
+                Retention {
+                    yearly: 2,
+                    ..Retention::default()
+                },
+                &[5, 4, 3, 2][..],
+            ),
+            (
+                Retention {
+                    within: Some(Duration::from_mins(30)),
+                    ..Retention::default()
+                },
+                &[4, 3, 2, 1][..],
+            ),
+        ] {
+            let mut expired = Vec::new();
+            preview(&catalog, &policy, now, |record| {
+                if let PruneRecord::Version { id, .. } = record {
+                    expired.push(id);
+                }
+                Ok(())
+            })?;
+            assert_eq!(expired, expected, "{policy:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn prune_preview_orders_ties_and_protects_latest_id_after_clock_rollback() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("t.db");
@@ -261,15 +355,20 @@ mod tests {
         )?;
         let expired = |policy: &Retention| -> Result<Vec<(i64, i64)>> {
             let mut expired = Vec::new();
-            preview(dir.path(), "t", policy, Timestamp::UNIX_EPOCH, |row| {
-                if let PruneRecord::Version {
-                    id, completed_at, ..
-                } = row
-                {
-                    expired.push((id, completed_at));
-                }
-                Ok(())
-            })?;
+            preview(
+                &open_catalog(dir.path(), "t")?,
+                policy,
+                Timestamp::UNIX_EPOCH,
+                |row| {
+                    if let PruneRecord::Version {
+                        id, completed_at, ..
+                    } = row
+                    {
+                        expired.push((id, completed_at));
+                    }
+                    Ok(())
+                },
+            )?;
             Ok(expired)
         };
         assert_eq!(expired(&Retention::default())?, []);

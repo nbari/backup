@@ -260,6 +260,46 @@ pub struct ObjectMeta {
     pub size: u64,
 }
 
+/// The directory a prune inventory visits.
+#[derive(Clone, Copy, Debug)]
+pub enum ObjectFamily {
+    Heads,
+    Packs,
+    Catalog(CatalogObjects),
+}
+
+impl ObjectFamily {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Heads => "heads",
+            Self::Packs => PACK_DIR,
+            Self::Catalog(kind) => kind.directory(),
+        }
+    }
+
+    fn key(self, name: &str, size: u64) -> Option<ObjectKey> {
+        if matches!(self, Self::Heads) {
+            return Generation::from_name(name).ok().map(ObjectKey::Head);
+        }
+        let hash = digest_from_name(name)?;
+        let digest = BlobDigest { hash, len: size };
+        Some(match self {
+            Self::Packs => ObjectKey::Pack(PackHash::from_bytes(hash), size),
+            Self::Catalog(CatalogObjects::Pieces) => ObjectKey::CatalogPiece(digest),
+            Self::Catalog(CatalogObjects::Manifests) => ObjectKey::CatalogManifest(digest),
+            Self::Heads => return None,
+        })
+    }
+}
+
+/// An observed object in a destination inventory.
+#[derive(Debug)]
+pub struct InventoryEntry {
+    pub key: ObjectKey,
+    pub size: u64,
+    pub modified: jiff::Timestamp,
+}
+
 fn pack_listing(digest: BlobDigest) -> (PackHash, ObjectMeta) {
     (
         PackHash::from_bytes(digest.hash),
@@ -435,6 +475,23 @@ pub trait BlobStore: Send + Sync {
     /// # Errors
     /// Returns an error if any part of the store cannot be listed.
     fn list_packs(&self) -> impl Future<Output = Result<Vec<(PackHash, ObjectMeta)>>> + Send;
+
+    /// Visit typed objects with their observed lengths and modification times.
+    ///
+    /// # Errors
+    /// Returns an error if the inventory cannot be completed or the visitor fails.
+    fn inventory(
+        &self,
+        family: ObjectFamily,
+        visit: impl FnMut(InventoryEntry) -> Result<()> + Send + 'static,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Delete the named objects and confirm their absence. A failed batch may
+    /// have removed some objects. The caller retains their intents for retry.
+    ///
+    /// # Errors
+    /// Returns an error on a refusal, obstruction or uncertain absence.
+    fn delete_batch(&self, keys: &[ObjectKey]) -> impl Future<Output = Result<()>> + Send;
 
     /// The named digests and observed sizes in one catalog object directory.
     ///
@@ -1271,6 +1328,24 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.list_catalog_objects(kind).await,
             Self::S3(store) => Box::pin(store.list_catalog_objects(kind)).await,
+        }
+    }
+
+    async fn inventory(
+        &self,
+        family: ObjectFamily,
+        visit: impl FnMut(InventoryEntry) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        match self {
+            Self::Local(store) => store.inventory(family, visit).await,
+            Self::S3(store) => Box::pin(store.inventory(family, visit)).await,
+        }
+    }
+
+    async fn delete_batch(&self, keys: &[ObjectKey]) -> Result<()> {
+        match self {
+            Self::Local(store) => store.delete_batch(keys).await,
+            Self::S3(store) => Box::pin(store.delete_batch(keys)).await,
         }
     }
 

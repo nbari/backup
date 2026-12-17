@@ -339,6 +339,18 @@ target is not used: mount or link it at another path and move it there with
 its records, `backup edit mybackup --rm-id 3 --to /mnt/disk-a` (the marker on
 the disk says it is that destination).
 
+For a live S3 prune preflight, supply a private s3m configuration file with
+the same host and endpoint and a separate access key. The admin grant needs
+archive deletion, version listing and the bucket Object Lock check in
+addition to routine access. Clear both AWS credential overrides when invoking
+the command.
+
+```sh
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY backup prune mybackup --s3-admin-config FILE
+```
+
+Live prune currently stops after checking each destination's deletion rights.
+
 What backup assumes of a bucket, and what to set on it:
 
 - **One writer.** As with a disk, a backup has one writer: stop the former
