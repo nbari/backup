@@ -140,21 +140,23 @@ const REPAIR_PACKS: &str = concat!(
 );
 
 // A late loss only needs packs covering its chunks. Seek the next pack ID
-// from the encoding index so overlapping encodings need no sort or deduplication.
+// from the encoding index so overlapping encodings need no sort or
+// deduplication. The seek applies only the checks one row can answer; whether
+// the pack is owed is asked once per candidate, in the outer row, never once
+// per entry of the lost pack.
 const REPAIR_ALTERNATIVE: &str = concat!(
-    "SELECT pack_id, hash, len FROM Packs WHERE pack_id = (
+    "SELECT p.pack_id, p.hash, p.len, ",
+    owed_pack!(),
+    " FROM Packs AS p WHERE p.pack_id = (
          SELECT min(alternative.pack_id) FROM PackEntries AS lost
          CROSS JOIN Encodings AS old ON old.enc_id = lost.enc_id
          CROSS JOIN Encodings AS new ON new.chunk_id = old.chunk_id
          CROSS JOIN PackEntries AS alternative INDEXED BY idx_packentries_encoding
              ON alternative.enc_id = new.enc_id
          CROSS JOIN PackCopies AS pc ON pc.pack_id = alternative.pack_id AND pc.dest_id = ?4
-         CROSS JOIN Packs AS p ON p.pack_id = pc.pack_id
          WHERE lost.pack_id = ?3 AND alternative.pack_id > ?1
            AND pc.state IN ('uploaded', 'verified') AND ",
     first_holder!(),
-    " AND ",
-    owed_pack!(),
     ")"
 );
 
@@ -490,18 +492,21 @@ impl SqliteCatalog {
             if let Some(lost) = affected {
                 let mut query = conn.prepare_cached(REPAIR_ALTERNATIVE)?;
                 let mut page = Vec::new();
-                for _ in 0..PAGE {
-                    let Some(pack) = query
-                        .query_row(
-                            params![after, targets, lost, reader, earlier],
-                            pack_source_row,
-                        )
+                // A candidate that is not owed is passed over, and the cursor
+                // still rises past it: the page ends full or at the last one.
+                while i64::try_from(page.len())? < PAGE {
+                    let Some((pack, owed)) = query
+                        .query_row(params![after, targets, lost, reader, earlier], |row| {
+                            Ok((pack_source_row(row)?, row.get::<_, bool>(3)?))
+                        })
                         .optional()?
                     else {
                         break;
                     };
                     after = pack.id;
-                    page.push(pack);
+                    if owed {
+                        page.push(pack);
+                    }
                 }
                 Ok(page)
             } else {
@@ -1010,6 +1015,95 @@ mod tests {
                 "{details:?}"
             );
         }
+        Ok(())
+    }
+
+    /// The steps SQLite takes to find a late loss's alternative after the
+    /// lost copy's intact encodings were salvaged at the destination that
+    /// lost it: a lost pack of `entries` single-chunk encodings, held at
+    /// destination 2, and a salvage pack holding all but its last at 1.
+    fn late_loss_steps(entries: u8) -> Result<i32> {
+        use crate::{
+            db::sqlite::{
+                ManifestChunk,
+                tests::{id, idents_of, scan},
+            },
+            utils::chunk::ChunkHash,
+        };
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+        let targets = ["/a".to_string(), "/b".to_string()];
+        catalog.save_destinations(&targets, &idents_of(&targets))?;
+        let chunk = |byte: u8| ChunkHash::from_bytes([byte; 32]);
+        catalog.record_content(
+            &id("file"),
+            u64::from(entries),
+            (0..entries).map(|byte| {
+                Ok(ManifestChunk {
+                    seq: u64::from(byte),
+                    offset: u64::from(byte),
+                    hash: chunk(byte),
+                    size: 1,
+                })
+            }),
+        )?;
+        scan(&catalog, &[(b"/file", "file")])?;
+        let mut conn = catalog.pool.get()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO Keys (key_id, ident, kind) VALUES (1, zeroblob(16), 'pack')",
+            [],
+        )?;
+        for (pack, dest) in [(1_i64, 2_i64), (2, 1)] {
+            tx.execute(
+                "INSERT INTO Packs (pack_id, hash, len) VALUES (?1, ?2, 100000)",
+                params![pack, [u8::try_from(pack)?; 32].as_slice()],
+            )?;
+            tx.execute(
+                "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
+                 VALUES (?1, ?2, 'uploaded', 1)",
+                params![pack, dest],
+            )?;
+        }
+        for byte in 0..entries {
+            let enc_id: i64 = tx.query_row(
+                "INSERT INTO Encodings (chunk_id, key_id, seq, codec, enc_len, enc_hash)
+                 SELECT chunk_id, 1, ?1, 0, 21, zeroblob(32) FROM Chunks WHERE hash = ?2
+                 RETURNING enc_id",
+                params![byte, chunk(byte).as_bytes().as_slice()],
+                |row| row.get(0),
+            )?;
+            let offset = 16 + i64::from(byte) * 21;
+            tx.execute(
+                "INSERT INTO PackEntries (pack_id, offset, enc_id) VALUES (1, ?1, ?2)",
+                params![offset, enc_id],
+            )?;
+            if byte + 1 < entries {
+                tx.execute(
+                    "INSERT INTO PackEntries (pack_id, offset, enc_id) VALUES (2, ?1, ?2)",
+                    params![offset, enc_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        let mut query = conn.prepare(REPAIR_ALTERNATIVE)?;
+        let (found, owed) = query.query_row(params![0, "[1]", 1, 2, "[]"], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(3)?))
+        })?;
+        assert_eq!((found, owed), (1, true));
+        Ok(query.get_status(rusqlite::StatementStatus::VmStep))
+    }
+
+    /// Whether a candidate is owed is asked once per pack, not once per entry
+    /// of the lost pack, so twice the entries take about twice the steps.
+    #[test]
+    fn a_late_loss_after_salvage_costs_steps_linear_in_the_lost_pack() -> Result<()> {
+        let small = late_loss_steps(100)?;
+        let large = late_loss_steps(200)?;
+        assert!(
+            large < small * 3,
+            "{small} steps for 100 entries, {large} for 200"
+        );
         Ok(())
     }
 
