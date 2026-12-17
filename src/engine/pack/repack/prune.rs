@@ -4,7 +4,7 @@ use super::{Repack, Repacked, SALT_LEN, extent, merge_range, needs_most, read_ra
 use crate::{
     db::sqlite::{PackEntry, PackToCheck},
     storage::{
-        BlobCopy, BlobStore, ObjectKey, read_pack,
+        Absent, BlobCopy, BlobStore, ObjectKey, read_pack,
         spool::{Scratch, Spooled},
     },
     utils::chunk::ChunkHash,
@@ -20,13 +20,20 @@ pub(crate) struct Gathered {
 }
 
 impl Gathered {
+    fn covers(&self, entries: &[PackEntry]) -> bool {
+        entries
+            .iter()
+            .all(|entry| self.chunks.contains(&entry.chunk))
+    }
+
     fn append(
         &mut self,
         entries: &[PackEntry],
         spool: &Spooled,
         base: u64,
         scratch: &Scratch,
-    ) -> Result<()> {
+    ) -> Result<Vec<PackEntry>> {
+        let mut rejected = Vec::new();
         for &entry in entries {
             if self.chunks.contains(&entry.chunk) {
                 continue;
@@ -45,13 +52,34 @@ impl Gathered {
             let pack = self.builder.as_mut().context("No replacement builder")?;
             if pack.append(entry, spool, base)? {
                 self.chunks.insert(entry.chunk);
+            } else {
+                rejected.push(entry);
             }
             if pack.full() {
                 self.ready
                     .extend(self.builder.take().and_then(Repack::finish));
             }
         }
-        Ok(())
+        Ok(rejected)
+    }
+
+    async fn append_from(
+        &mut self,
+        entries: &[PackEntry],
+        spool: Spooled,
+        base: u64,
+        scratch: &Scratch,
+    ) -> Result<Vec<PackEntry>> {
+        let mut gathered = std::mem::take(self);
+        let entries = entries.to_vec();
+        let scratch = scratch.clone();
+        let (gathered, rejected) = tokio::task::spawn_blocking(move || {
+            let rejected = gathered.append(&entries, &spool, base, &scratch)?;
+            Ok::<_, anyhow::Error>((gathered, rejected))
+        })
+        .await??;
+        *self = gathered;
+        Ok(rejected)
     }
 }
 
@@ -92,28 +120,46 @@ pub(crate) async fn gather(
         ..Gathered::default()
     };
     let whole = prefer_whole(entries, source.len);
-    if whole && read_whole(store, source, scratch, entries, &mut gathered).await? {
-        return Ok(gathered);
-    }
-    let key = ObjectKey::Pack(source.hash, source.len);
-    for (range, group) in groups(entries) {
-        if let Ok(spool) = read_range(store, &key, &range, scratch).await? {
-            gathered.append(group, &spool, range.start, scratch)?;
+    if whole {
+        let found = read_whole(store, source, scratch, entries, &mut gathered).await?;
+        if matches!(found, BlobCopy::Gone) || gathered.covers(entries) {
+            return Ok(gathered);
         }
     }
-    if entries
-        .iter()
-        .all(|entry| gathered.chunks.contains(&entry.chunk))
-        || (!whole && read_whole(store, source, scratch, entries, &mut gathered).await?)
-    {
+    let key = ObjectKey::Pack(source.hash, source.len);
+    let mut rejected = Vec::new();
+    for (range, group) in groups(entries) {
+        match read_range(store, &key, &range, scratch).await? {
+            Ok(spool) => rejected.extend(
+                gathered
+                    .append_from(group, spool, range.start, scratch)
+                    .await?,
+            ),
+            Err(err) if err.is::<Absent>() => return Ok(gathered),
+            Err(_) => {}
+        }
+    }
+    if gathered.covers(entries) {
         return Ok(gathered);
     }
-    for entry in entries {
+    if !whole {
+        let found = read_whole(store, source, scratch, entries, &mut gathered).await?;
+        if matches!(found, BlobCopy::Gone) || gathered.covers(entries) {
+            return Ok(gathered);
+        }
+    }
+    for entry in rejected {
         if gathered.chunks.contains(&entry.chunk) {
             continue;
         }
-        if let Ok(spool) = read_range(store, &key, &extent(*entry), scratch).await? {
-            gathered.append(std::slice::from_ref(entry), &spool, entry.offset, scratch)?;
+        match read_range(store, &key, &extent(entry), scratch).await? {
+            Ok(spool) => {
+                gathered
+                    .append_from(&[entry], spool, entry.offset, scratch)
+                    .await?;
+            }
+            Err(err) if err.is::<Absent>() => break,
+            Err(_) => {}
         }
     }
     Ok(gathered)
@@ -125,14 +171,14 @@ async fn read_whole(
     scratch: &Scratch,
     entries: &[PackEntry],
     gathered: &mut Gathered,
-) -> Result<bool> {
-    if let BlobCopy::Blob(spool) = read_pack(store, source.hash, source.len, scratch).await? {
-        gathered.append(entries, &spool, 0, scratch)?;
-        return Ok(entries
-            .iter()
-            .all(|entry| gathered.chunks.contains(&entry.chunk)));
+) -> Result<BlobCopy<()>> {
+    match read_pack(store, source.hash, source.len, scratch).await? {
+        BlobCopy::Blob(spool) => {
+            gathered.append_from(entries, spool, 0, scratch).await?;
+            Ok(BlobCopy::Blob(()))
+        }
+        outcome => Ok(outcome.map(|_| ())),
     }
-    Ok(false)
 }
 
 #[test]
@@ -179,6 +225,98 @@ fn prune_repack_builder_bounds_bytes_and_entries_across_sources() -> Result<()> 
             .and_then(Repack::finish)
             .context("Expected tail")?;
         assert_eq!(tail.entries.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() -> Result<()> {
+    use crate::{
+        engine::{pack::PackBuilder, testing::TempRoot},
+        storage::{
+            Namespace,
+            s3::{S3Store, mock, target::S3Target},
+            store_pack,
+        },
+    };
+    use std::sync::{Arc, Mutex, PoisonError};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let root = TempRoot::new()?;
+    let scratch = Scratch::new(root.path()).keeping_in_memory(0);
+    let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
+    let namespace = Namespace::of(&recipient);
+    let (mock, config) = mock::shared();
+    let prefix = format!("prune-missing-{:016x}", rand::random::<u64>());
+    let missing = S3Store::open(
+        &S3Target::parse(&format!("s3://mock/bucket/{prefix}"))?,
+        &namespace,
+        config,
+    )?;
+    let healthy = S3Store::open(
+        &S3Target::parse(&format!("s3://mock/bucket/{prefix}-healthy"))?,
+        &namespace,
+        config,
+    )?;
+    let mut builder = PackBuilder::new(&scratch)?;
+    for value in 0..256_u32 {
+        builder.push(&value.to_le_bytes(), &[13; 32])?;
+    }
+    let (pack, proposal) = builder.finish(&recipient)?;
+    store_pack(&healthy, &pack).await?;
+    let source = PackToCheck {
+        id: 1,
+        hash: proposal.hash,
+        len: proposal.len,
+    };
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let watched = Arc::downgrade(&requests);
+    let missing_prefix = format!("{prefix}/");
+    mock.add_hook(move |request, _| {
+        let kind = match request.method.as_str() {
+            "GET" if request.key.starts_with(&missing_prefix) => {
+                if request.headers.contains_key("range") {
+                    "range"
+                } else {
+                    "whole"
+                }
+            }
+            "HEAD" if request.key.starts_with(&missing_prefix) => "head",
+            "GET"
+                if request
+                    .query
+                    .get("prefix")
+                    .is_some_and(|name| name.starts_with(&missing_prefix)) =>
+            {
+                "list"
+            }
+            _ => return None,
+        };
+        watched
+            .upgrade()?
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(kind);
+        None
+    });
+    for (count, expected) in [
+        (200, &["whole", "head", "list"][..]),
+        (100, &["range", "whole", "head", "list"][..]),
+    ] {
+        let entries = proposal.entries.get(..count).context("Missing encodings")?;
+        let skipped = gather(&missing, &source, &scratch, entries, None).await?;
+        assert!(skipped.chunks.is_empty());
+        let received =
+            std::mem::take(&mut *requests.lock().unwrap_or_else(PoisonError::into_inner));
+        assert_eq!(received, expected);
+        let gathered = gather(&healthy, &source, &scratch, entries, skipped.builder).await?;
+        assert!(gathered.covers(entries));
+        let (_, replacement) = gathered
+            .builder
+            .and_then(Repack::finish)
+            .context("Missing replacement")?;
+        assert_ne!(replacement.hash, source.hash);
+        assert_eq!(replacement.entries.len(), count);
     }
     Ok(())
 }

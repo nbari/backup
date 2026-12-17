@@ -216,7 +216,7 @@ pub(crate) async fn batch(
     .await?
 }
 
-/// Give verified bytes a different name after a create-only conflict.
+/// Give the encodings in a checked pack a fresh salt and name.
 pub(crate) async fn resalt(
     scratch: Scratch,
     spool: Spooled,
@@ -226,7 +226,7 @@ pub(crate) async fn resalt(
         let mut pack = Repack::new(&scratch)?;
         for entry in entries {
             ensure!(
-                pack.append(entry, &spool, 0)?,
+                pack.append_from(entry, &spool, 0, true)?,
                 "Invalid encoding in a verified pack"
             );
         }

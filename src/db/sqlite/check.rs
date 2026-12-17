@@ -80,17 +80,7 @@ fn check_packs(conn: &Connection) -> Result<()> {
         )?;
         check_extents(stmt.query(params![first, last])?, "Content", 0)
     })?;
-    pages(conn, "Packs", "pack_id", |first, last| {
-        let mut stmt = conn.prepare_cached(
-            "SELECT p.pack_id, p.len, NULL, NULL, pe.offset, e.enc_len
-             FROM Packs AS p
-             LEFT JOIN PackEntries AS pe USING (pack_id)
-             LEFT JOIN Encodings AS e USING (enc_id)
-             WHERE p.pack_id BETWEEN ?1 AND ?2
-             ORDER BY p.pack_id, pe.offset",
-        )?;
-        check_extents(stmt.query(params![first, last])?, "Pack", 16)
-    })?;
+    pack_extents(conn)?;
 
     let recipient = public_key_in(conn)?;
     pages(conn, "Keys", "key_id", |first, last| {
@@ -130,6 +120,20 @@ fn check_packs(conn: &Connection) -> Result<()> {
         Ok(())
     })?;
     Ok(())
+}
+
+pub(super) fn pack_extents(conn: &Connection) -> Result<()> {
+    pages(conn, "Packs", "pack_id", |first, last| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.pack_id, p.len, NULL, NULL, pe.offset, e.enc_len
+             FROM Packs AS p
+             LEFT JOIN PackEntries AS pe USING (pack_id)
+             LEFT JOIN Encodings AS e USING (enc_id)
+             WHERE p.pack_id BETWEEN ?1 AND ?2
+             ORDER BY p.pack_id, pe.offset",
+        )?;
+        check_extents(stmt.query(params![first, last])?, "Pack", 16)
+    })
 }
 
 /// Bound each page by parent id and stream its children in index order. A

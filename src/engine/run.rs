@@ -5005,8 +5005,7 @@ mod tests {
     }
 
     /// A destination that is added later gets, on the next run, every blob of
-    /// what is backed up now: the same bytes the first destination holds, so the
-    /// key in the catalog opens both.
+    /// what is backed up now. The encodings keep their keys under fresh pack names.
     #[tokio::test]
     async fn a_destination_added_later_is_backfilled() -> Result<()> {
         let backup = FileBackup::new()?;
@@ -5039,10 +5038,7 @@ mod tests {
         for contents in [&b"in the directory"[..], b"only by file"] {
             assert!(backup.restores_from(&second_dest, contents).await?);
             let hash = backup.pack_for(contents)?.pack;
-            assert_eq!(
-                fs::read(pack_path(&second_dest, hash)?)?,
-                fs::read(pack_path(&backup.dest, hash)?)?
-            );
+            assert!(!pack_path(&second_dest, hash)?.try_exists()?);
         }
 
         // Version 2 has the same files as version 3 and is complete there as
@@ -5576,7 +5572,8 @@ mod tests {
         let fourth = backup.tmp.path().join("fourth");
         backup.set_destinations(&[&backup.dest, &second, &third, &fourth])?;
         let result = backup.run().await?;
-        assert_eq!(fs::read(pack_path(&fourth, pack)?)?, good);
+        assert!(backup.restores_from(&fourth, b"in the directory").await?);
+        assert!(!pack_path(&fourth, pack)?.try_exists()?);
         assert!(result.destinations.last().is_some_and(|dest| dest.held));
         assert_eq!(fs::read(pack_path(&backup.dest, pack)?)?, longer);
         assert!(!pack_path(&second, pack)?.exists());

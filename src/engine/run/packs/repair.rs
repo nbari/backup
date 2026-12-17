@@ -321,7 +321,7 @@ impl PackRun {
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
                     }
-                    if owed && !orphan {
+                    if owed || orphan {
                         self.write_backfill(&spool, vec![target.id]).await?;
                         confirmed.push(target.id);
                     }
@@ -330,9 +330,7 @@ impl PackRun {
                 PackEvidence::Damaged(bytes) => {
                     let complete = (owed || reclaim_orphan.is_some())
                         && self.active().contains(&target.id)
-                        && self
-                            .salvage_holder(pack, target, false, bytes, Some(batches))
-                            .await?;
+                        && self.salvage_holder(pack, target, false, bytes).await?;
                     if !complete && let Some(reclaim) = reclaim_orphan.as_deref_mut() {
                         *reclaim = false;
                     }
@@ -362,7 +360,7 @@ impl PackRun {
             // Recompute the selection after counting the copies already in place.
             let active = self.active();
             lacking.retain(|id| active.contains(id) && !confirmed.contains(id));
-            self.supply_unrecorded(batches, spool, pack, lacking, reclaim_orphan.is_some())
+            self.supply_unrecorded(batches, spool, pack, lacking)
                 .await?;
         }
         Ok(())
@@ -380,16 +378,11 @@ impl PackRun {
         spool: crate::storage::spool::Spooled,
         pack: &PackSource,
         targets: Vec<i64>,
-        orphan: bool,
     ) -> Result<()> {
-        for mut selection in self
+        for selection in self
             .selections(batches, pack, targets, Supply::Repair(None))
             .await?
         {
-            // Orphan bytes can supply debt, but the old name stays uncounted.
-            if orphan {
-                selection.whole = false;
-            }
             self.supply_selection(batches, &spool, selection).await?;
         }
         Ok(())

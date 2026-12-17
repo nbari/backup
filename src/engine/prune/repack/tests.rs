@@ -6,6 +6,7 @@ use crate::{
         lock::CatalogLock,
         pack::PackBuilder,
         prune::{Retention, mark},
+        recover::Recovery,
         restore::{RestoreOptions, restore, select},
         run::{RunBackupRequest, run},
         testing::{TempRoot, pack_path},
@@ -14,7 +15,7 @@ use crate::{
         write::Recorder,
     },
     storage::{Namespace, PackHash, Store, spool::Scratch, store_pack},
-    utils::stat::Unchecked,
+    utils::{format::escaped_path, stat::Unchecked},
 };
 use bip39::Mnemonic;
 use jiff::Timestamp;
@@ -24,6 +25,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 const KEPT: &[u8] = b"kept file";
 const DEAD: &[u8] = b"dead file";
@@ -187,8 +189,14 @@ impl Backup {
         .await
     }
 
-    async fn check_restore(&self, version: i64, drive: usize, expected: &[u8]) -> Result<()> {
-        let selection = select(&self.cfg, "t", None, Some(version))?.context("Missing version")?;
+    async fn check_restore(
+        &self,
+        cfg: &Path,
+        version: i64,
+        drive: usize,
+        expected: &[u8],
+    ) -> Result<()> {
+        let selection = select(cfg, "t", None, Some(version))?.context("Missing version")?;
         let into = self.root.path().join(format!("restore-{version}-{drive}"));
         fs::create_dir(&into)?;
         let report = restore(
@@ -297,12 +305,108 @@ async fn prune_repack_whole_retirement_set_restores_every_kept_version_on_either
         }
     }
     let [a, b] = &backup.dest;
-    for (drive, offline) in [(0, b), (1, a)] {
+    for (drive, online, offline) in [(0, a, b), (1, b, a)] {
         let away = backup.root.path().join("away");
         fs::rename(offline, &away)?;
-        backup.check_restore(2, drive, b"two").await?;
-        backup.check_restore(3, drive, b"three").await?;
+        let cfg = backup.root.path().join(format!("recovered-{drive}"));
+        fs::create_dir(&cfg)?;
+        Recovery::begin(&cfg, "t")?
+            .recover(&escaped_path(online), None, || {
+                Ok(Zeroizing::new(backup.mnemonic.to_string()))
+            })
+            .await?;
+        backup.check_restore(&cfg, 2, drive, b"two").await?;
+        backup.check_restore(&cfg, 3, drive, b"three").await?;
         fs::rename(away, offline)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_repack_backfill_resalts_a_pack_retired_at_only_one_marker() -> Result<()> {
+    const ADDED: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for sort_winner_first in [true, false] {
+        let backup = Backup::new()?;
+        let catalog = backup.catalog()?;
+        let db = Connection::open(catalog.db_path())?;
+        let by_marker = |descending| {
+            db.query_row(
+                "SELECT dest_id FROM Destinations
+                 ORDER BY CASE WHEN ?1 THEN ident END DESC, ident LIMIT 1",
+                [descending],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        let winner = by_marker(false)?;
+        let moved = by_marker(sort_winner_first)?;
+        // Set the destination order before any copies or versions name these rows.
+        db.execute(
+            "UPDATE Destinations SET dest_id = 3 WHERE dest_id = ?1",
+            [moved],
+        )?;
+        let retired_dest = if moved == winner { 3 } else { winner };
+        let original = backup.seed(&[KEPT, ADDED], 2).await?;
+        let original_map = catalog.pack_source(original)?;
+        let entries = catalog.pack_entries(
+            original_map.id,
+            retired_dest,
+            crate::db::sqlite::Supply::All,
+        )?;
+        let added = entries.last().context("Missing added encoding")?;
+        assert!(added.digest.len > original_map.len / 2);
+        fs::write(backup.src.join("kept"), KEPT)?;
+        assert_eq!(backup.run().await?, 1);
+        backup
+            .retire(
+                &RepackLimits {
+                    min_dead_percent: 100,
+                    max_repack: original_map.len,
+                },
+                |_| Ok(()),
+            )
+            .await?;
+        let retired_rows = || -> Result<Vec<i64>> {
+            Ok(db
+                .prepare(
+                    "SELECT dest_id FROM PackCopies WHERE pack_id = ?1 AND state = 'retiring'",
+                )?
+                .query_map([original_map.id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(retired_rows()?, [retired_dest]);
+        fs::write(backup.src.join("added"), ADDED)?;
+        for version in [2, 3] {
+            assert_eq!(backup.run().await?, version);
+            let seals = catalog.version_seals(version)?;
+            assert_eq!(seals.len(), 2);
+            assert!(
+                seals
+                    .iter()
+                    .all(|seal| seal.held_at.is_some() && seal.sealed)
+            );
+            let retired = if sort_winner_first {
+                seals.first()
+            } else {
+                seals.last()
+            };
+            assert_eq!(
+                retired.context("Missing destination seal")?.dest_id,
+                retired_dest
+            );
+        }
+        assert_eq!(retired_rows()?, [retired_dest]);
+        let (new_hash, old_hashes): (Vec<u8>, i64) = db.query_row(
+            "SELECT p.hash, (SELECT count(*) FROM PackCopies WHERE pack_id = ?1)
+             FROM PackCopies AS pc JOIN Packs AS p USING (pack_id)
+             WHERE pc.dest_id = ?2 AND pc.state = 'uploaded'
+               AND EXISTS (SELECT 1 FROM PackEntries WHERE pack_id = p.pack_id AND enc_id = (
+                   SELECT enc_id FROM PackEntries WHERE pack_id = ?1 AND offset = ?3
+               ))",
+            (original_map.id, retired_dest, i64::try_from(added.offset)?),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_ne!(new_hash, original.as_bytes());
+        assert_eq!(old_hashes, 2);
     }
     Ok(())
 }

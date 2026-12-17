@@ -78,25 +78,6 @@ impl Backup {
             .collect())
     }
 
-    fn assert_orphan_repacked(&self, before: &[(PackHash, i64)], ids: &[i64]) -> Result<()> {
-        let encodings = self.encodings()?;
-        assert_eq!(encodings.len(), before.len() + ids.len());
-        assert!(before.iter().all(|encoding| encodings.contains(encoding)));
-        for &id in ids {
-            let [replacement] = self
-                .copies(id)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Expected a replacement copy"))?;
-            assert!(before.iter().all(|(old, _)| *old != replacement));
-            assert!(
-                before
-                    .iter()
-                    .any(|(_, key)| encodings.contains(&(replacement, *key)))
-            );
-        }
-        Ok(())
-    }
-
     fn propose(&self, at: &[i64]) -> Result<(Spooled, Vec<WriteIntent>)> {
         let keys = wkey::cached_keys(self.root(), "t")?;
         let mut builder = PackBuilder::new(&Scratch::new(self.root()))?;
@@ -805,7 +786,10 @@ async fn the_last_counted_copy_is_lost_but_the_unrecorded_pack_survives() -> Res
         (2, 2, 0)
     );
     assert!(report.troubles.is_empty(), "{:?}", report.troubles);
-    backup.assert_orphan_repacked(&encodings, &ids)?;
+    assert_eq!(backup.encodings()?, encodings);
+    for id in ids {
+        assert_eq!(backup.copies(id)?, vec![hash]);
+    }
     assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     backup.assert_restore(version, CONTENT).await?;
     backup.assert_clean().await
@@ -829,7 +813,8 @@ async fn removing_the_destination_of_the_last_counted_copy_keeps_the_pack_map() 
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!(report.missing, 0, "{:?}", report.troubles);
     assert!(report.troubles.is_empty(), "{:?}", report.troubles);
-    backup.assert_orphan_repacked(&encodings, &[first])?;
+    assert_eq!(backup.encodings()?, encodings);
+    assert_eq!(backup.copies(first)?, vec![hash]);
     backup.assert_restore(version, CONTENT).await?;
     backup.assert_clean().await
 }
@@ -867,7 +852,7 @@ async fn an_unreadable_unrecorded_copy_keeps_the_last_pack_map() -> Result<()> {
         ),
         (3, 3, 0)
     );
-    backup.assert_orphan_repacked(&before, &backup.ids()?)?;
+    assert_eq!(backup.encodings()?, before);
     backup.assert_restore(version, CONTENT).await?;
     backup.assert_clean().await
 }
@@ -941,13 +926,13 @@ async fn a_repair_stopped_at_its_second_write_is_taken_up_by_the_next_repair() -
 }
 
 #[tokio::test]
-async fn an_orphan_supplies_debt_after_the_last_holder_fails_its_read() -> Result<()> {
+async fn an_unrecorded_pack_is_adopted_after_the_last_holder_fails_its_read() -> Result<()> {
     let backup = Backup::new()?;
     let version = backup.run().await?.version;
     let (hash, _) = backup.pack().await?;
     let ids = backup.ids()?;
-    let original = backup.encodings()?;
     let first = *ids.first().context("missing first disk")?;
+    let second = *ids.last().context("missing second disk")?;
     let damaged = backup.pack_path(1, hash)?;
     let mut bytes = fs::read(&damaged)?;
     *bytes.last_mut().context("empty pack")? ^= 1;
@@ -960,7 +945,8 @@ async fn an_orphan_supplies_debt_after_the_last_holder_fails_its_read() -> Resul
         (report.damaged, report.from_unrecorded, report.missing),
         (1, 2, 0)
     );
-    backup.assert_orphan_repacked(&original, &ids)?;
+    assert_eq!(backup.copies(first)?, vec![hash]);
+    backup.assert_conflict(&report, second)?;
     assert_eq!(fs::read(&damaged)?, bytes);
     assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     backup.assert_restore(version, CONTENT).await?;
@@ -1875,7 +1861,7 @@ async fn length_damage_and_a_wrong_digest_are_decided_in_one_repair() -> Result<
 }
 
 #[tokio::test]
-async fn intact_s3_orphans_supply_debt_with_weak_or_missing_get_tags() -> Result<()> {
+async fn intact_s3_orphans_are_adopted_with_weak_or_missing_get_tags() -> Result<()> {
     for tag in [Some("W/\"orphan\""), None] {
         let prefix = format!("orphan-tag-{:016x}", rand::random::<u64>());
         let backup = Backup::with_destinations(0, Some(&format!("s3://mock/bucket/{prefix}")))?;
@@ -1914,8 +1900,7 @@ async fn intact_s3_orphans_supply_debt_with_weak_or_missing_get_tags() -> Result
         assert_eq!(backup.catalog()?.write_intents(&[remote])?, []);
         let copies = backup.copies(remote)?;
         assert_eq!(copies.len(), 2);
-        assert!(!copies.contains(&hash));
-        assert!(backup.catalog()?.pack_source(hash).is_ok());
+        assert!(copies.contains(&hash));
         for (version, bytes) in [
             (first, CONTENT),
             (unchanged, CONTENT),
@@ -2138,8 +2123,10 @@ async fn a_verified_whole_retry_keeps_the_holder_available_for_later_packs() -> 
     let later = seed_remote_pack(&backup, &[more]).await?;
     fs::write(backup.source.join("b"), more)?;
     let version = backup.run().await?.version;
-    for disk in 0..2 {
-        for hash in [first, later] {
+    for (disk, id) in backup.ids()?.into_iter().take(2).enumerate() {
+        let copies = backup.copies(id)?;
+        assert_eq!(copies.len(), 2);
+        for hash in copies {
             fs::remove_file(backup.pack_path(disk, hash)?)?;
         }
     }
@@ -2180,80 +2167,4 @@ async fn a_verified_whole_retry_keeps_the_holder_available_for_later_packs() -> 
     }
     assert_eq!(backup.seals(version)?, [(true, true); 3]);
     backup.assert_restore(version, CONTENT).await
-}
-
-#[tokio::test]
-async fn prune_repack_orphan_repair_resalts_only_live_debt_and_keeps_the_old_object() -> Result<()>
-{
-    let backup = Backup::with_destinations(1, None)?;
-    let orphan = seed_local_pack(&backup, &[CONTENT, b"unused encoding"], 0).await?;
-    let version = backup.run().await?.version;
-    let dest = *backup.ids()?.first().context("Missing destination")?;
-    let catalog = backup.catalog()?;
-    catalog.record_pack_lost(orphan, dest)?;
-    fs::remove_file(backup.source.join("a"))?;
-    let old_path = backup.pack_path(0, orphan)?;
-    let old = fs::read(&old_path)?;
-
-    let repair = backup.repair(Depth::Bytes).await?;
-    assert_eq!(
-        (
-            repair.from_unrecorded,
-            repair.repaired_by_copy,
-            repair.missing
-        ),
-        (1, 1, 0)
-    );
-    let [replacement] = backup
-        .copies(dest)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Expected one replacement copy"))?;
-    assert_ne!(orphan, replacement);
-    let bytes = fs::read(backup.pack_path(0, replacement)?)?;
-    assert_ne!(old.get(..16), bytes.get(..16));
-    let replacement = catalog.pack_source(replacement)?;
-    let entries = catalog.pack_entries(replacement.id, dest, crate::db::sqlite::Supply::All)?;
-    assert_eq!(entries.len(), 1);
-
-    let retry = backup.repair(Depth::Bytes).await?;
-    assert_eq!(
-        (retry.from_unrecorded, retry.repaired_by_copy, retry.missing),
-        (0, 0, 0)
-    );
-    assert_eq!(backup.copies(dest)?, [replacement.hash]);
-    assert_eq!(fs::read(old_path)?, old);
-    assert!(catalog.pack_source(orphan).is_ok());
-    backup.assert_restore(version, CONTENT).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn prune_repack_orphan_salvage_skips_debt_already_in_a_builder() -> Result<()> {
-    let backup = Backup::with_destinations(1, None)?;
-    let intact = seed_local_pack(&backup, &[CONTENT, b"dead"], 0).await?;
-    let damaged = seed_local_pack(&backup, &[CONTENT, b"also dead"], 0).await?;
-    let version = backup.run().await?.version;
-    let dest = *backup.ids()?.first().context("Missing destination")?;
-    let catalog = backup.catalog()?;
-    for hash in [intact, damaged] {
-        catalog.record_pack_lost(hash, dest)?;
-    }
-    let path = backup.pack_path(0, damaged)?;
-    let mut bytes = fs::read(&path)?;
-    *bytes.first_mut().context("Missing salt")? ^= 1;
-    fs::write(path, bytes)?;
-    fs::remove_file(backup.source.join("a"))?;
-
-    let report = backup.repair(Depth::Bytes).await?;
-    assert_eq!(
-        (
-            report.from_unrecorded,
-            report.repaired_by_copy,
-            report.missing
-        ),
-        (1, 1, 0)
-    );
-    assert_eq!(backup.copies(dest)?.len(), 1);
-    backup.assert_restore(version, CONTENT).await?;
-    Ok(())
 }

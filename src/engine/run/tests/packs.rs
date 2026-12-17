@@ -10,8 +10,8 @@ use crate::{
         testing::{namespace_dir, set_destinations},
     },
     storage::{
-        BlobCopy, BlobStore, ObjectKey, PackHash, check_pack, local::LocalStore, read_pack,
-        read_range, spool::Scratch, store_pack,
+        BlobCopy, BlobStore, ObjectKey, ObjectMeta, PackHash, check_pack, local::LocalStore,
+        read_pack, read_range, spool::Scratch, store_pack,
     },
     utils::{
         chunk::{ChunkHash, MAX_CHUNK_LEN, PackKey, PackKeyWrap},
@@ -433,6 +433,20 @@ async fn store_progress_counts_unchanged_content_groups_across_pages() -> Result
     Ok(())
 }
 
+fn assert_resalted_packs(original: &[(PackHash, ObjectMeta)], copies: &[(PackHash, ObjectMeta)]) {
+    let lengths = |packs: &[(PackHash, ObjectMeta)]| {
+        let mut lengths: Vec<_> = packs.iter().map(|(_, meta)| meta.size).collect();
+        lengths.sort_unstable();
+        lengths
+    };
+    assert_eq!(lengths(original), lengths(copies));
+    assert!(
+        copies
+            .iter()
+            .all(|(copy, _)| original.iter().all(|(hash, _)| copy != hash))
+    );
+}
+
 #[tokio::test]
 async fn a_new_target_gets_recorded_packs_once_without_reopening_the_source() -> Result<()> {
     let backup = PackBackup::new(1)?;
@@ -468,8 +482,8 @@ async fn a_new_target_gets_recorded_packs_once_without_reopening_the_source() ->
     let backfilled = LocalStore::new(namespace_dir(&second)?)
         .list_packs()
         .await?;
-    let hashes = |packs: Vec<_>| packs.into_iter().map(|(hash, _)| hash).collect::<Vec<_>>();
-    assert_eq!(hashes(existing), hashes(backfilled));
+    assert_eq!(existing.len(), 1);
+    assert_resalted_packs(&existing, &backfilled);
     assert_eq!(
         backup
             .catalog()?
@@ -753,9 +767,9 @@ async fn a_target_with_an_unrelated_pack_finishes_from_a_holder_alone() -> Resul
         let result = run(request).await?;
         assert_eq!(result.skipped_entries, 0);
         assert_eq!(result.stored_packs, if restart { 1 } else { 2 });
-        assert_eq!(
-            store.list_packs().await?,
-            backup.store(0)?.list_packs().await?
+        assert_resalted_packs(
+            &backup.store(0)?.list_packs().await?,
+            &store.list_packs().await?,
         );
         assert!(paths.iter().all(|path| !path.exists()));
         let entries = catalog.restore_entries(result.version)?;
@@ -846,11 +860,11 @@ async fn a_failed_pack_read_keeps_its_holder_unheld_and_reports_the_pack() -> Re
         assert_eq!(count(&backup.raw()?, "PackCopies")?, 3);
         let recorded = backup.catalog()?.version_seals(first.version)?;
         assert!(recorded.first().context("missing prior seal")?.sealed);
-        assert_eq!(
-            LocalStore::new(namespace_dir(&target)?)
+        assert_resalted_packs(
+            &packs,
+            &LocalStore::new(namespace_dir(&target)?)
                 .list_packs()
                 .await?,
-            packs
         );
     }
     Ok(())
@@ -985,7 +999,7 @@ async fn complementary_holders_supply_carried_files_after_one_pack_read_fails() 
         (2, true, true)
     );
     let store = LocalStore::new(namespace_dir(&added)?);
-    assert_eq!(store.list_packs().await?, original);
+    assert_resalted_packs(&original, &store.list_packs().await?);
     let catalog = backup.catalog()?;
     let entries = catalog.restore_entries(result.version)?;
     assert_eq!(entries, catalog.restore_entries(v2.version)?);
@@ -1368,14 +1382,25 @@ async fn a_backfill_conflict_leaves_the_next_recipient_held_and_sealed() -> Resu
     let conflict = backup.root.path().join("conflict");
     let recipient = backup.root.path().join("recipient");
     set_destinations(backup.root.path(), "pack", &[holder, &conflict, &recipient])?;
-    let packs = backup.store(0)?.list_packs().await?;
-    let (hash, _) = packs.first().context("missing original pack")?;
-    let object = pack_path(&conflict, *hash)?;
-    fs::create_dir_all(object.parent().context("missing shard")?)?;
-    fs::write(&object, b"foreign object")?;
-
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .find(|dest| dest.target == escaped_path(&conflict))
+        .context("missing conflicting destination")?
+        .id;
+    let target = conflict.clone();
     let opens = Arc::new(AtomicUsize::default());
+    let collided = AtomicUsize::default();
     let hooks = Hooks {
+        before_write: Some(Arc::new(move |id, hash| {
+            if id == dest && collided.fetch_add(1, Ordering::Relaxed) == 0 {
+                let path = pack_path(&target, hash)?;
+                fs::create_dir_all(path.parent().context("missing shard")?)?;
+                fs::write(path, b"foreign object")?;
+            }
+            Ok(())
+        })),
         source_opened: Some(Arc::new({
             let opens = opens.clone();
             move |_| {
@@ -1401,10 +1426,17 @@ async fn a_backfill_conflict_leaves_the_next_recipient_held_and_sealed() -> Resu
     );
     assert_eq!(count(&backup.raw()?, "Encodings")?, 1);
     assert_eq!((good.stored, good.held, good.sealed), (1, true, true));
-    assert_eq!(fs::read(object)?, b"foreign object");
+    let intents = catalog.write_intents(&[dest])?;
+    let [intent] = intents.as_slice() else {
+        anyhow::bail!("Expected one conflicted intent");
+    };
+    assert!(intent.conflict);
+    assert_eq!(
+        fs::read(pack_path(&conflict, intent.hash)?)?,
+        b"foreign object"
+    );
     let store = LocalStore::new(namespace_dir(&recipient)?);
-    assert_eq!(store.list_packs().await?, packs);
-    let catalog = backup.catalog()?;
+    assert!(matches!(store.list_packs().await?.as_slice(), [(hash, _)] if *hash == intent.hash));
     let entries = catalog.restore_entries(second.version)?;
     assert_eq!(entries, catalog.restore_entries(first.version)?);
     let hash = entries.first().context("missing restored entry")?.hash;
@@ -2175,7 +2207,6 @@ async fn seed_pack(backup: &PackBackup, chunks: &[Vec<u8>]) -> Result<PackHash> 
 #[tokio::test]
 async fn store_backfills_twenty_small_files_in_eight_whole_packs() -> Result<()> {
     let backup = PackBackup::new(1)?;
-    let mut expected = HashSet::new();
     for pack in 0..8_u8 {
         let mut chunks = (0..if pack < 4 { 3 } else { 2 })
             .map(|slot| vec![pack, slot])
@@ -2187,7 +2218,7 @@ async fn store_backfills_twenty_small_files_in_eight_whole_packs() -> Result<()>
             // Most of this pack is needed, although one encoding is unused.
             chunks.push(vec![100]);
         }
-        expected.insert(seed_pack(&backup, &chunks).await?);
+        seed_pack(&backup, &chunks).await?;
     }
     tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
     let first = backup.run().await?;
@@ -2198,13 +2229,8 @@ async fn store_backfills_twenty_small_files_in_eight_whole_packs() -> Result<()>
     let packs = LocalStore::new(namespace_dir(&target)?)
         .list_packs()
         .await?;
-    assert_eq!(
-        packs
-            .into_iter()
-            .map(|(hash, _)| hash)
-            .collect::<HashSet<_>>(),
-        expected
-    );
+    assert_eq!(packs.len(), 8);
+    assert_resalted_packs(&backup.store(0)?.list_packs().await?, &packs);
     let catalog = backup.catalog()?;
     for version in [first.version, backfilled.version] {
         assert!(
@@ -2235,11 +2261,11 @@ async fn scanning_a_reread_of_twelve_chunks_copies_the_pack_once() -> Result<()>
     let result = run(request).await?;
     assert_eq!((result.read_files, result.stored_packs), (1, 1));
     assert_eq!(count(&backup.raw()?, "Encodings")?, 12);
-    assert_eq!(
-        LocalStore::new(namespace_dir(&target)?)
+    assert_resalted_packs(
+        &backup.store(0)?.list_packs().await?,
+        &LocalStore::new(namespace_dir(&target)?)
             .list_packs()
             .await?,
-        backup.store(0)?.list_packs().await?
     );
     let holder = backup.destinations.first().context("missing holder")?;
     set_destinations(backup.root.path(), "pack", &[&target])?;
@@ -2355,7 +2381,8 @@ async fn backfill_plans_all_chunks_from_a_manifest_without_a_version() -> Result
     let copies = LocalStore::new(namespace_dir(&target)?)
         .list_packs()
         .await?;
-    assert!(matches!(copies.as_slice(), [(hash, _)] if *hash == original));
+    assert!(matches!(copies.as_slice(), [(hash, _)] if *hash != original));
+    assert_resalted_packs(&backup.store(0)?.list_packs().await?, &copies);
     set_destinations(backup.root.path(), "pack", &[&target])?;
     assert_eq!(backup.restored(result.version, &path).await?, bytes);
     Ok(())
@@ -2454,7 +2481,9 @@ async fn whole_and_partial_targets_share_a_read() -> Result<()> {
     assert_eq!(reads.load(Ordering::Relaxed), 1);
     assert_eq!(store.list_packs().await?.len(), 2);
     let copied = LocalStore::new(namespace_dir(&whole)?).list_packs().await?;
-    assert!(matches!(copied.as_slice(), [(hash, _)] if *hash == original));
+    assert!(
+        matches!(copied.as_slice(), [(hash, len)] if *hash != original && len.size == original_map.len)
+    );
     assert!(
         result
             .destinations

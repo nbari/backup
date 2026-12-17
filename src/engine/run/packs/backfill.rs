@@ -7,7 +7,7 @@ use crate::{
         pack::repack::{self, Fetched, Repack},
         write::propose_repack,
     },
-    storage::{BlobCopy, PackEvidence, read_pack, read_pack_evidence, spool::Spooled},
+    storage::{BlobCopy, PackEvidence, PackHash, read_pack, read_pack_evidence, spool::Spooled},
     utils::chunk::ChunkHash,
 };
 use anyhow::Result;
@@ -191,9 +191,8 @@ impl PackRun {
                 match found {
                     BlobCopy::Blob(spool) => {
                         self.note_checked(source, holder)?;
-                        for selection in selections.drain(..) {
-                            self.supply_selection(batches, &spool, selection).await?;
-                        }
+                        self.supply_checked(batches, &spool, std::mem::take(&mut selections))
+                            .await?;
                         break;
                     }
                     found => *failure = Some(found.map(|_| ())),
@@ -210,9 +209,8 @@ impl PackRun {
             if let Some(found) = failure
                 && let Some(spool) = self.holder_failed(source, index, holder, found).await?
             {
-                for selection in selections.drain(..) {
-                    self.supply_selection(batches, &spool, selection).await?;
-                }
+                self.supply_checked(batches, &spool, std::mem::take(&mut selections))
+                    .await?;
             }
         }
         Ok(())
@@ -309,12 +307,50 @@ impl PackRun {
         spool: &Spooled,
         selection: Selection,
     ) -> Result<()> {
-        if selection.whole {
+        if selection.whole && self.repair {
             self.write_backfill(spool, selection.targets).await
+        } else if selection.whole {
+            self.resalt_backfill(spool, &selection.targets).await
         } else {
             self.batch_selection(batches, spool, &selection.targets, &selection.entries)
                 .await
         }
+    }
+
+    async fn supply_checked(
+        &self,
+        batches: &mut Batches,
+        spool: &Spooled,
+        selections: Vec<Selection>,
+    ) -> Result<()> {
+        // All whole transfers can share one fresh name, regardless of
+        // which extents each destination needed to trigger the read.
+        let mut whole_targets = Vec::new();
+        for selection in selections {
+            if selection.whole && !self.repair {
+                whole_targets.extend(selection.targets);
+            } else {
+                self.supply_selection(batches, spool, selection).await?;
+            }
+        }
+        self.resalt_backfill(spool, &whole_targets).await
+    }
+
+    async fn resalt_backfill(&self, spool: &Spooled, targets: &[i64]) -> Result<()> {
+        let Some(&entry_at) = targets.first() else {
+            return Ok(());
+        };
+        let hash = PackHash::from_bytes(spool.digest().hash);
+        let entries = self
+            .recorder
+            .call(move |catalog| {
+                let source = catalog.pack_source(hash)?;
+                catalog.pack_entries(source.id, entry_at, Supply::All)
+            })
+            .await?;
+        let (spool, proposal) =
+            repack::resalt(self.sealing.scratch.clone(), spool.clone(), entries).await?;
+        self.write_repack(targets, spool, proposal).await
     }
 
     async fn batch_selection(
@@ -386,7 +422,7 @@ impl PackRun {
                 .builders
                 .extend(builder.map(|builder| (dest, builder)));
             for (spool, proposal) in ready {
-                self.write_repack(dest, spool, proposal).await?;
+                self.write_repack(&[dest], spool, proposal).await?;
             }
         }
         Ok(())
@@ -396,17 +432,28 @@ impl PackRun {
         let mut batches = self.backfills.lock().await;
         for (dest, builder) in batches.builders.drain() {
             if let Some((spool, proposal)) = builder.finish() {
-                self.write_repack(dest, spool, proposal).await?;
+                self.write_repack(&[dest], spool, proposal).await?;
             }
         }
         Ok(())
     }
 
-    async fn write_repack(&self, dest: i64, spool: Spooled, proposal: PackProposal) -> Result<()> {
+    async fn write_repack(
+        &self,
+        targets: &[i64],
+        spool: Spooled,
+        proposal: PackProposal,
+    ) -> Result<()> {
         let mut writes = self.writer.lock().await;
-        if self.active().contains(&dest) {
-            propose_repack(&self.recorder, dest, proposal).await?;
-            self.write_copies(&mut writes, &spool, &[dest]).await?;
+        let active = self.active();
+        let to: Vec<_> = targets
+            .iter()
+            .copied()
+            .filter(|dest| active.contains(dest))
+            .collect();
+        if let Some(&first) = to.first() {
+            propose_repack(&self.recorder, first, proposal).await?;
+            self.write_copies(&mut writes, &spool, &to).await?;
         }
         Ok(())
     }
@@ -488,7 +535,7 @@ impl PackRun {
         let damaged = evidence.is_some();
         let salvage = match evidence {
             Some(bytes) if self.active().contains(&dest) => {
-                self.salvage_holder(source, holder, true, bytes, None).await
+                self.salvage_holder(source, holder, true, bytes).await
             }
             _ => Ok(false),
         };
@@ -510,11 +557,10 @@ impl PackRun {
         holder: &Target,
         counted: bool,
         evidence: Spooled,
-        batches: Option<&Batches>,
     ) -> Result<bool> {
         let (pack, dest, hash) = (source.id, holder.id, source.hash);
         let work = self.work.clone();
-        let (mut entries, pending_cover) = self
+        let (entries, pending_cover) = self
             .recorder
             .call(move |_| {
                 work.with(|work| {
@@ -523,19 +569,12 @@ impl PackRun {
                 })
             })
             .await?;
-        let count = entries.len();
-        if let Some(batches) = batches {
-            entries.retain(|entry| !batches.pending(dest, entry.chunk));
-        }
-        // A checked encoding in a builder will be written with that
-        // builder. Until then it cannot support giving up this map.
-        let pending_write = entries.len() != count;
         if let Some((spool, proposal)) =
             repack::salvage(&self.sealing.scratch, evidence, entries).await?
         {
-            self.write_repack(dest, spool, proposal).await?;
+            self.write_repack(&[dest], spool, proposal).await?;
         }
-        let complete = !pending_cover && !pending_write && self.active().contains(&dest);
+        let complete = !pending_cover && self.active().contains(&dest);
         self.work
             .with(|work| work.record_salvage(hash, dest, complete))?;
         Ok(complete)
@@ -543,7 +582,7 @@ impl PackRun {
 }
 
 pub(super) struct Selection {
-    pub(super) whole: bool,
+    whole: bool,
     entries: Vec<PackEntry>,
     targets: Vec<i64>,
 }

@@ -2,11 +2,11 @@
 
 use super::{RetentionMark, check_snapshot, data_version, proof::CHUNK_GENERATION};
 use crate::{
-    db::sqlite::{GENERATION_MAX, PackEntry, PackToCheck, pack_supply},
+    db::sqlite::{GENERATION_MAX, PackEntry, PackToCheck, check, pack_supply},
     storage::PackHash,
     utils::chunk::ChunkHash,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 
 const PAGE: u16 = 128;
@@ -72,6 +72,7 @@ impl RetentionMark {
         );
         let tx = self.conn.transaction()?;
         check_snapshot(&tx, self.data_version)?;
+        check::pack_extents(&tx).context("Catalog check failed")?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(MIXED)?;
         tx.execute(

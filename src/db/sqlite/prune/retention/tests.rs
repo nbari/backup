@@ -588,3 +588,23 @@ fn prune_repack_charges_one_ordered_allowance_across_markers() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn prune_repack_refuses_a_gap_in_a_fully_dead_pack_map() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    catalog.pool.get()?.execute(
+        "DELETE FROM PackEntries WHERE pack_id = 2 AND offset = 16",
+        [],
+    )?;
+    let (_scratch, mut mark) = plan(dir.path(), &catalog)?;
+    let limits = RepackLimits {
+        min_dead_percent: 49,
+        max_repack: 0,
+    };
+    let Err(err) = mark.select_repack(&limits) else {
+        anyhow::bail!("Accepted a gap in a fully dead pack map");
+    };
+    assert_eq!(err.to_string(), "Catalog check failed");
+    assert!(format!("{err:#}").contains("Pack 2 has extent at 37, expected 16"));
+    Ok(())
+}
