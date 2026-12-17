@@ -13,7 +13,13 @@ use crate::{
     storage::s3::mock,
 };
 use anyhow::{Result, anyhow};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// A prefix no other test writes under.
 fn prefix() -> String {
@@ -36,12 +42,35 @@ fn user_version(db: &std::path::Path) -> Result<i64> {
     Ok(rusqlite::Connection::open(db)?.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
+fn add_empty_heads_delimiter(prefix: &str) -> Arc<AtomicBool> {
+    let used = Arc::new(AtomicBool::new(false));
+    let hook_used = used.clone();
+    let under = format!("{prefix}/");
+    mock::shared().0.add_hook(move |request, state| {
+        let prefix = request.query.get("prefix")?;
+        if !request.query.contains_key("list-type")
+            || !prefix.starts_with(&under)
+            || !prefix.ends_with("/heads/")
+        {
+            return None;
+        }
+        let mut reply = state.answer(request);
+        reply.body = std::str::from_utf8(&reply.body)
+            .ok()?
+            .replace("</ListBucketResult>", "<Delimiter/></ListBucketResult>")
+            .into_bytes();
+        hook_used.store(true, Ordering::Relaxed);
+        Some(reply.into())
+    });
+    used
+}
+
 /// `new` enrolls an S3 destination as it does a disk: the provider proves
 /// that it refuses a second create, the marker is written, the catalog
 /// records the identity under the target's canonical spelling, and keeps
 /// its format. A run stores and publishes there, and `verify` finds it all.
 #[tokio::test]
-async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
+async fn a_backup_is_kept_at_an_s3_destination_with_empty_heads_delimiter() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
@@ -76,6 +105,7 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     );
 
     let keys = wkey::cached_keys(&cfg, "t")?;
+    let empty_delimiter = add_empty_heads_delimiter(&prefix);
     let request = || -> Result<RunBackupRequest> {
         Ok(RunBackupRequest {
             name: "t".to_string(),
@@ -95,6 +125,7 @@ async fn a_backup_is_kept_at_an_s3_destination() -> Result<()> {
     tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
         .await;
     let result = run(request()?).await?;
+    assert!(empty_delimiter.load(Ordering::Relaxed));
     let [report] = result.destinations.as_slice() else {
         return Err(anyhow!("{:?}", result.destinations));
     };

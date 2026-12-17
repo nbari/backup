@@ -6,6 +6,7 @@
 use super::{
     S3Store,
     error::{Kind, Op, S3Error},
+    proof_xml::{check_xml, object_metadata_field},
 };
 use s3m_core::s3::{actions::ListObjectsV2, responses::ListBucketResult};
 use std::{collections::HashSet, fmt};
@@ -35,7 +36,7 @@ struct Asked<'a> {
 enum Cursor<'a> {
     Tokens,
     // Prune works under the writer lock and resumes at the last checked
-    // name, so inventory and delete checks do not retain earlier cursors.
+    // name. A bounded window is used to prove absence after deletion.
     Names {
         after: Option<&'a str>,
         through: Option<&'a str>,
@@ -90,6 +91,7 @@ impl S3Store {
         };
         let mut token: Option<String> = None;
         let mut seen = HashSet::new();
+        let proof = through.is_some();
         loop {
             let start_after = match cursor {
                 Cursor::Tokens => None,
@@ -103,7 +105,11 @@ impl S3Store {
             request.continuation_token.clone_from(&token);
             let page = self
                 .retrying(Op::List, object, || async {
-                    Ok(request.request(self.s3()).await?)
+                    if proof {
+                        self.absence_page(&request).await
+                    } else {
+                        Ok(request.request(self.s3()).await?)
+                    }
                 })
                 .await?;
             let asked = Asked {
@@ -144,6 +150,45 @@ impl S3Store {
             }
         }
     }
+
+    async fn absence_page(&self, request: &ListObjectsV2) -> Result<ListBucketResult, Kind> {
+        let (_, xml) = self.proof_response(request, None, false).await?;
+        let mut has_next = false;
+        check_xml(&xml, "ListBucketResult", |parent, name| {
+            has_next |= parent == "ListBucketResult" && name == "NextContinuationToken";
+            matches!(
+                (parent, name),
+                (
+                    "ListBucketResult",
+                    "Name"
+                        | "Prefix"
+                        | "MaxKeys"
+                        | "KeyCount"
+                        | "IsTruncated"
+                        | "StartAfter"
+                        | "NextContinuationToken"
+                        | "Contents"
+                ) | (
+                    "Contents",
+                    "Key"
+                        | "Size"
+                        | "LastModified"
+                        | "ETag"
+                        | "StorageClass"
+                        | "Owner"
+                        | "ChecksumAlgorithm"
+                        | "ChecksumType"
+                        | "RestoreStatus"
+                )
+            ) || object_metadata_field(parent, name)
+        })?;
+        let page: ListBucketResult = quick_xml::de::from_reader(xml.as_slice())
+            .map_err(|_| Kind::Protocol("an invalid absence listing"))?;
+        if !page.is_truncated && has_next {
+            return Err(Kind::Protocol("a last page of a listing with a way on"));
+        }
+        Ok(page)
+    }
 }
 
 /// Check that `page` answers `asked`, whose last key before it was `last`,
@@ -159,13 +204,6 @@ fn check(
     }
     if u32::try_from(page.max_keys).ok() != Some(asked.max_keys) {
         return Err("a page of a listing with another page size");
-    }
-    if page.marker.is_some()
-        || page.next_marker.is_some()
-        || page.delimiter.is_some()
-        || page.encoding_type.is_some()
-    {
-        return Err("a page of a listing with unrequested pagination, grouping or encoding");
     }
     if page
         .common_prefixes

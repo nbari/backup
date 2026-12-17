@@ -16,7 +16,7 @@ use crate::storage::{ObjectKey, check_encoding, spool::Spooled};
 use anyhow::{Result, bail};
 use rand::Rng;
 use s3m_core::s3::{
-    RequestOptions,
+    Error, RequestOptions,
     actions::{
         AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, DeleteObject,
         PutObjectReader,
@@ -62,7 +62,7 @@ impl S3Store {
         // same (its name is new).
         let first = Spooled::of(b"first".to_vec());
         self.retrying(Op::Create, &WHAT, || async {
-            match self.put_if_none(name, &first).await {
+            match self.put_if_none(name, &first, &mut false).await {
                 Ok(()) | Err(Kind::Precondition) => Ok(()),
                 Err(kind) => Err(kind),
             }
@@ -70,7 +70,7 @@ impl S3Store {
         .await?;
 
         let other = Spooled::of(b"other".to_vec());
-        self.prove_put(name, &other).await?;
+        self.prove_put(name, &other, &mut false).await?;
         let upload = self.start(&WHAT, name).await?;
         let (completed, _) = self.prove_completion(name, &upload, &other).await;
         self.abort(name, &upload).await;
@@ -88,17 +88,11 @@ impl S3Store {
         check_encoding(key, blob)?;
         let name = self.name(key);
         self.create_canary(key, &name, blob, uncertain).await?;
-        if let Err(err) = self.prove_put(&name, blob).await {
-            if let Some(err) = err.downcast_ref::<super::S3Error>() {
-                Self::record_uncertain(err.kind, uncertain);
-            }
-            return Err(err);
-        }
+        self.prove_put(&name, blob, uncertain).await?;
         let request = CreateMultipartUpload::new(&name, None, None, None, None);
         let started = request.request(self.s3()).await.map_err(|err| {
-            let kind = Kind::of(&err);
-            Self::record_uncertain(kind, uncertain);
-            self.error(Op::Upload, key, kind)
+            *uncertain |= create_may_arrive(&err);
+            self.error(Op::Upload, key, Kind::of(&err))
         })?;
         if started.upload_id.trim().is_empty() {
             *uncertain = true;
@@ -115,13 +109,6 @@ impl S3Store {
         completed
     }
 
-    fn record_uncertain(kind: Kind, uncertain: &mut bool) {
-        *uncertain |= matches!(
-            kind,
-            Kind::Protocol(_) | Kind::Conflict | Kind::Server(_) | Kind::Status(200, _)
-        ) || kind.is_transient();
-    }
-
     async fn create_canary(
         &self,
         key: &ObjectKey,
@@ -132,15 +119,15 @@ impl S3Store {
         let mut tried = 0;
         loop {
             tried += 1;
-            let Err(kind) = self.put_if_none(name, blob).await else {
+            let previous_uncertain = *uncertain;
+            let Err(kind) = self.put_if_none(name, blob, uncertain).await else {
                 return Ok(());
             };
-            if kind == Kind::Precondition && *uncertain {
+            if kind == Kind::Precondition && previous_uncertain {
                 // A previous attempt may have landed. The caller compares
                 // the bytes before deleting the canary.
                 return Ok(());
             }
-            Self::record_uncertain(kind, uncertain);
             let retry = self.can_retry(Op::Create, kind, tried)
                 || (kind == Kind::Conflict && tried < self.inner.policy.tries);
             if !retry {
@@ -150,8 +137,8 @@ impl S3Store {
         }
     }
 
-    async fn prove_put(&self, name: &str, blob: &Spooled) -> Result<()> {
-        match self.put_if_none(name, blob).await {
+    async fn prove_put(&self, name: &str, blob: &Spooled, uncertain: &mut bool) -> Result<()> {
+        match self.put_if_none(name, blob, uncertain).await {
             Err(Kind::Precondition) => Ok(()),
             Ok(()) => bail!(refused_nothing("a PUT")),
             Err(kind) => bail!(self.error(Op::Create, WHAT, kind)),
@@ -176,25 +163,30 @@ impl S3Store {
             .request(self.s3())
             .await;
         match completed {
-            Err(err) if Kind::of(&err) == Kind::Precondition => (Ok(()), false),
+            Err(err) if Kind::of(&err) == Kind::Precondition && !create_may_arrive(&err) => {
+                (Ok(()), false)
+            }
             Ok(_) => (
                 Err(anyhow::anyhow!(refused_nothing(
                     "the completion of an upload in parts"
                 ))),
                 false,
             ),
-            Err(err) => {
-                let kind = Kind::of(&err);
-                let mut uncertain = false;
-                Self::record_uncertain(kind, &mut uncertain);
-                (Err(self.error(Op::Complete, WHAT, kind).into()), uncertain)
-            }
+            Err(err) => (
+                Err(self.error(Op::Complete, WHAT, Kind::of(&err)).into()),
+                create_may_arrive(&err),
+            ),
         }
     }
 
     /// One PUT of `blob` at `name` where nothing is: its kind when it is not
     /// taken.
-    async fn put_if_none(&self, name: &str, blob: &Spooled) -> Result<(), Kind> {
+    async fn put_if_none(
+        &self,
+        name: &str,
+        blob: &Spooled,
+        uncertain: &mut bool,
+    ) -> Result<(), Kind> {
         let len = blob.digest().len;
         let sha256: [u8; 32] = Sha256::digest(blob.in_memory().unwrap_or_default()).into();
         let reader = body::PartReader::new(blob, 0..len);
@@ -203,10 +195,46 @@ impl S3Store {
             .request(self.s3(), &RequestOptions::new())
             .await
         {
-            Ok(answer) => etagged(answer.get("ETag").map(String::as_str)),
-            Err(err) => Err(Kind::of(&err)),
+            Ok(answer) => {
+                let checked = etagged(answer.get("ETag").map(String::as_str));
+                *uncertain |= checked.is_err();
+                checked
+            }
+            Err(err) => {
+                *uncertain |= create_may_arrive(&err);
+                Err(Kind::of(&err))
+            }
         }
     }
+}
+
+fn create_may_arrive(err: &Error) -> bool {
+    // A gateway can lose the answer after forwarding the request. Check
+    // the HTTP status even when the body gives a more specific error code.
+    let kind = Kind::of(err);
+    matches!(err.status(), Some(408 | 429 | 499 | 500..=599))
+        || (matches!(err.status(), Some(200..=299)) && kind != Kind::Precondition)
+        || matches!(
+            err.code(),
+            Some(
+                "RequestTimeout"
+                    | "RequestTimeoutException"
+                    | "GatewayTimeout"
+                    | "ClientDisconnect"
+            )
+        )
+        || matches!(err, Error::Io(_))
+        || matches!(
+            kind,
+            Kind::Unreachable
+                | Kind::Transport
+                | Kind::BodyInterrupted
+                | Kind::Timeout
+                | Kind::Throttled
+                | Kind::Server(_)
+                | Kind::Protocol(_)
+                | Kind::Conflict
+        )
 }
 
 /// Why a provider that took `what` over an object cannot be a destination.

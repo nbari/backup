@@ -88,6 +88,8 @@ pub enum Kind {
     /// A conditional write raced another request (409
     /// `ConditionalRequestConflict`).
     Conflict,
+    /// A delete acknowledged a version or delete marker.
+    VersionedDelete,
     /// A redirect, which is never followed.
     Redirect(u16),
     /// Another refusal, with its code when the code is one that is kept.
@@ -207,6 +209,9 @@ impl fmt::Display for Kind {
             Self::Protocol(what) => write!(f, "{what}"),
             Self::Precondition => f.write_str("an object is at its name already"),
             Self::Conflict => f.write_str("another request for the name was under way"),
+            Self::VersionedDelete => {
+                f.write_str("the delete result acknowledges a version or delete marker")
+            }
             Self::Redirect(status) => write!(f, "a redirect ({status}), which is not followed"),
             Self::Status(status, Some(code)) => write!(f, "refused ({status} {code})"),
             Self::Status(status, None) => write!(f, "refused ({status})"),

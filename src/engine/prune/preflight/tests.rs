@@ -474,13 +474,18 @@ async fn prune_disk_stopped_canary_keeps_nonregular_obstruction_and_refuses() ->
     let path = root
         .join("packs")
         .join(hash.get(..2).context("digest shard")?)
-        .join(&hash);
+        .join(format!("{hash}.canary"));
     fs::create_dir_all(path.parent().context("pack shard")?)?;
     fs::create_dir(&path)?;
     let disk_before = disk_tree(&root)?;
-    private_staging(&staging)?;
+    let dir = private_staging(&staging)?;
     let journal = staging.join(hex::encode(ident));
-    fs::write(&journal, digest.hash)?;
+    Canary {
+        hash: digest.hash,
+        state: State::Disk(0),
+        modified: SystemTime::now(),
+    }
+    .save(&journal, &dir, true)?;
 
     let err = prove_delete(&store, &staging, ident)
         .await
@@ -498,6 +503,18 @@ async fn prune_disk_stopped_canary_keeps_nonregular_obstruction_and_refuses() ->
     prove_delete(&store, &staging, ident).await?;
     assert_eq!(disk_tree(&root)?, disk_before);
     assert!(!journal.exists());
+    Ok(())
+}
+
+#[test]
+fn prune_rejects_bare_hash_canary_journals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = dir.path().join("journal");
+    for bytes in [vec![0; 32], [vec![0; 32], vec![0x80]].concat()] {
+        fs::write(&journal, &bytes)?;
+        assert!(read_journal(&journal, false).is_err());
+        assert_eq!(fs::read(&journal)?, bytes);
+    }
     Ok(())
 }
 
@@ -614,6 +631,22 @@ async fn prune_canary_is_the_only_name_mutated_by_s3_preflight() -> Result<()> {
 
 #[tokio::test]
 async fn prune_canary_recovers_a_late_put_after_its_retry_succeeded() -> Result<()> {
+    prune_canary_waits_for_a_late_put(|| Answer::Disconnect).await
+}
+
+#[tokio::test]
+async fn prune_canary_waits_after_a_bare_408() -> Result<()> {
+    prune_canary_waits_for_a_late_put(|| Reply::new(408).into()).await
+}
+
+#[tokio::test]
+async fn prune_canary_waits_after_a_gateway_timeout_with_a_refusal_code() -> Result<()> {
+    prune_canary_waits_for_a_late_put(|| Reply::error(504, "AccessDenied").into()).await
+}
+
+async fn prune_canary_waits_for_a_late_put(
+    reply: impl Fn() -> Answer + Send + 'static,
+) -> Result<()> {
     let (mock, s3) = mocked().await?;
     let store = Store::S3(s3.clone());
     let dir = tempfile::tempdir()?;
@@ -628,7 +661,7 @@ async fn prune_canary_recovers_a_late_put_after_its_retry_succeeded() -> Result<
                 let mut pending = pending.lock().ok()?;
                 if pending.is_none() {
                     *pending = Some(request.clone());
-                    return Some(Answer::Disconnect);
+                    return Some(reply());
                 }
             }
             None
@@ -650,7 +683,7 @@ async fn prune_canary_recovers_a_late_put_after_its_retry_succeeded() -> Result<
         .context("missing late PUT")?;
     assert_eq!(request.key, s3.name(&canary.key()));
     mock.hook(|_, _| None);
-    // Apply the first request only once its successful retry has been deleted.
+    // Apply the first request after preflight has attempted cleanup.
     assert_eq!(mock.state().answer(&request).status, 200);
     assert_hidden(&store, &canary.key()).await?;
     let err = prove_delete(&store, &staging, ident)
@@ -722,13 +755,44 @@ async fn prune_canary_versioned_delete_refuses_and_releases_the_journal() -> Res
 #[tokio::test]
 async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for field in [
-        "<DeleteMarker>true</DeleteMarker>",
-        "<DeleteMarker>false</DeleteMarker>",
-        "<VersionId>null</VersionId>",
-        "<DeleteMarkerVersionId>marker</DeleteMarkerVersionId>",
-        "<CommonPrefixes><Prefix>group</Prefix></CommonPrefixes>",
-        "<Delimiter>/</Delimiter>",
+    for (step, field) in [
+        ("delete", "<DeleteMarker>true</DeleteMarker>"),
+        ("delete", "<DeleteMarker>false</DeleteMarker>"),
+        ("delete", "<VersionId>null</VersionId>"),
+        (
+            "delete",
+            "<DeleteMarkerVersionId>marker</DeleteMarkerVersionId>",
+        ),
+        (
+            "delete",
+            "<s:Error xmlns:s=\"urn:s3\"><Code>AccessDenied</Code></s:Error>",
+        ),
+        ("delete", "<NextMarker>more</NextMarker>"),
+        (
+            "versions",
+            "<CommonPrefixes><Prefix>group</Prefix></CommonPrefixes>",
+        ),
+        ("versions", "<Delimiter>/</Delimiter>"),
+        ("versions", "<Error><Code>AccessDenied</Code></Error>"),
+        (
+            "versions",
+            "<Version><Key>{key}</Key><VersionId>old</VersionId><IsLatest>false</IsLatest>\
+             <LastModified>2026-12-01T00:00:00Z</LastModified><Size>16</Size>\
+             <Error><Code>AccessDenied</Code></Error></Version>",
+        ),
+        ("versions", "<NextMarker>more</NextMarker>"),
+        (
+            "versions",
+            "<NextContinuationToken>more</NextContinuationToken>",
+        ),
+        ("versions", "<NextKeyMarker>more</NextKeyMarker>"),
+        (
+            "versions",
+            "<NextVersionIdMarker>more</NextVersionIdMarker>",
+        ),
+        ("versions", "<NextKeyMarker/>"),
+        ("versions", "<NextVersionIdMarker/>"),
+        ("versions", "<Versions><Version/></Versions>"),
     ] {
         let (mock, s3) = mocked().await?;
         let store = Store::S3(s3);
@@ -737,17 +801,26 @@ async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> R
         let journal = staging.join(hex::encode(ident));
         let before = objects(&mock, "");
         mock.hook(move |request, state| {
-            if request.query.contains_key("delete") && !field.starts_with("<CommonPrefixes") && !field.starts_with("<Delimiter") {
+            if request.query.contains_key("delete") && step == "delete" {
                 let key = state.objects.keys().find(|name| name.ends_with(".canary"))?.clone();
                 state.answer(request);
                 return Some(Reply::new(200).body(format!(
                     "<DeleteResult><Deleted><Key>{key}</Key>{field}</Deleted></DeleteResult>"
                 )).into());
             }
-            if request.query.contains_key("versions") && (field.starts_with("<CommonPrefixes") || field.starts_with("<Delimiter")) {
+            if request.query.contains_key("versions") && step == "versions" {
                 let key = request.query.get("prefix")?;
+                let field = field.replace("{key}", key);
                 return Some(Reply::new(200).body(format!(
                     "<ListVersionsResult><Name>bucket</Name><Prefix>{key}</Prefix><MaxKeys>1000</MaxKeys>                     <IsTruncated>false</IsTruncated>{field}</ListVersionsResult>"
+                )).into());
+            }
+            if request.query.contains_key("versions") && field.starts_with("<s:Error") {
+                let key = request.query.get("prefix")?;
+                return Some(Reply::new(200).body(format!(
+                    "<ListVersionsResult><Name>bucket</Name><Prefix>{key}</Prefix><MaxKeys>1000</MaxKeys>\
+                     <IsTruncated>false</IsTruncated><DeleteMarker><Key>{key}</Key><VersionId>old</VersionId>\
+                     </DeleteMarker></ListVersionsResult>"
                 )).into());
             }
             None
@@ -768,23 +841,85 @@ async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> R
 }
 
 #[tokio::test]
-async fn prune_refuses_a_success_status_with_an_object_lock_error_document() -> Result<()> {
+async fn prune_canary_keeps_the_journal_when_absence_list_contradicts_itself() -> Result<()> {
+    let (mock, s3) = mocked().await?;
+    let store = Store::S3(s3);
+    let dir = tempfile::tempdir()?;
+    let staging = dir.path().join("journal");
+    let ident = [7; 16];
+    let journal = staging.join(hex::encode(ident));
+    for field in [
+        "<Error><Code>InternalError</Code></Error>",
+        "<NextKeyMarker>more</NextKeyMarker>",
+        "<NextVersionIdMarker>more</NextVersionIdMarker>",
+        "<NextMarker>more</NextMarker>",
+        "<NextContinuationToken>more</NextContinuationToken>",
+        "<NextContinuationToken/>",
+        "<Delimiter/>",
+    ] {
+        mock.hook(move |request, state| {
+            if request.query.contains_key("delete") {
+                let key = state.objects.keys().find(|name| name.ends_with(".canary"))?;
+                return Some(Reply::new(200).body(format!(
+                    "<DeleteResult><Deleted><Key>{key}</Key></Deleted></DeleteResult>"
+                )).into());
+            }
+            let start = request.query.get("start-after")?;
+            let prefix = request.query.get("prefix")?;
+            Some(Reply::new(200).body(format!(
+                "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><MaxKeys>1000</MaxKeys>\
+                 <IsTruncated>false</IsTruncated><KeyCount>0</KeyCount><StartAfter>{start}</StartAfter>\
+                 {field}</ListBucketResult>"
+            )).into())
+        });
+        assert!(
+            prove_delete(&store, &staging, ident).await.is_err(),
+            "{field}"
+        );
+        let canary = read_journal(&journal, true)?.context("lost canary journal")?;
+        let bytes = store.get_whole(&canary.key(), CANARY_LEN as u64).await?;
+        assert_eq!(BlobDigest::of(&bytes).hash, canary.hash, "{field}");
+        mock.hook(|_, _| None);
+        prove_delete(&store, &staging, ident).await?;
+        assert!(!staging.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_refuses_contradictory_object_lock_responses() -> Result<()> {
     let (mock, s3) = mocked().await?;
     let dir = tempfile::tempdir()?;
     let staging = dir.path().join("journal");
     let before = objects(&mock, "");
-    mock.hook(|request, _| {
-        request.query.contains_key("object-lock").then(|| Reply::new(200).body(
-            "<Error><Code>InternalError</Code><ObjectLockEnabled>Disabled</ObjectLockEnabled></Error>"
-        ).into())
-    });
-    assert!(
-        prove_delete(&Store::S3(s3), &staging, [3; 16])
-            .await
-            .is_err()
-    );
+    let store = Store::S3(s3);
+    for (status, xml) in [
+        (
+            200,
+            "<Error><Code>InternalError</Code><ObjectLockEnabled>Disabled</ObjectLockEnabled></Error>",
+        ),
+        (
+            200,
+            "<ObjectLockConfiguration><ObjectLockEnabled>Disabled</ObjectLockEnabled><Error><Code>AccessDenied</Code></Error></ObjectLockConfiguration>",
+        ),
+        (
+            404,
+            "<Error><Code>ObjectLockConfigurationNotFoundError</Code><Error><Code>AccessDenied</Code></Error></Error>",
+        ),
+    ] {
+        mock.hook(move |request, _| {
+            request
+                .query
+                .contains_key("object-lock")
+                .then(|| Reply::new(status).body(xml).into())
+        });
+        assert!(
+            prove_delete(&store, &staging, [3; 16]).await.is_err(),
+            "{xml}"
+        );
+    }
     assert_eq!(objects(&mock, ""), before);
-    assert_eq!(mock.state().log, ["GET ?object-lock"]);
+    assert_eq!(mock.state().log, ["GET ?object-lock"; 3]);
     assert!(!staging.exists());
     Ok(())
 }

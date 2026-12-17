@@ -1,7 +1,11 @@
 //! Read the control responses whose proof needs fields s3m does not expose.
 
 use super::{S3Store, error::Kind};
-use quick_xml::{Reader, events::Event};
+use quick_xml::{
+    Reader,
+    events::{BytesStart, Event},
+};
+use reqwest::StatusCode;
 use s3m_core::s3::{
     actions::{Action, response_error},
     error::Error,
@@ -17,7 +21,8 @@ impl S3Store {
         &self,
         action: &impl Action,
         payload: Option<&str>,
-    ) -> Result<Vec<u8>, Error> {
+        accept_not_found: bool,
+    ) -> Result<(StatusCode, Vec<u8>), Error> {
         let body = payload.unwrap_or_default();
         let sum = payload.map(|body| md5::compute(body.as_bytes()));
         let (url, headers) = action.sign(
@@ -35,10 +40,11 @@ impl S3Store {
                 }
                 None => request::request(client, url, method, &headers, None, None, None).await?,
             };
-            if response.status() != reqwest::StatusCode::OK {
+            let status = response.status();
+            if status != StatusCode::OK && !(accept_not_found && status == StatusCode::NOT_FOUND) {
                 return Err(response_error(response).await);
             }
-            read_body(response).await
+            Ok((status, read_body(response).await?))
         };
         tokio::time::timeout(TIMEOUT, send)
             .await
@@ -62,41 +68,61 @@ async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
     Ok(body)
 }
 
-/// Check the outer element and every field that could change the proof.
+/// Check element names and their nesting before deserialization can skip fields.
 pub(super) fn check_xml(
     xml: &[u8],
     root: &str,
-    field: impl Fn(usize, &str) -> Result<(), Kind>,
+    mut allows: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), Kind> {
     let invalid = Kind::Protocol("an invalid S3 proof response");
     let mut reader = Reader::from_reader(xml);
-    let mut depth = 0;
+    let mut parents: Vec<BytesStart<'_>> = Vec::new();
     let mut seen_root = false;
     loop {
         let event = reader.read_event().map_err(|_| invalid)?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
                 let name = tag.local_name();
-                if depth == 0 {
+                if let Some(parent) = parents.last() {
+                    if !allows(parent.local_name().as_ref(), name.as_ref()) {
+                        return Err(invalid);
+                    }
+                } else {
                     if seen_root || name.as_ref() != root {
                         return Err(invalid);
                     }
                     seen_root = true;
-                } else {
-                    field(depth, name.as_ref())?;
                 }
-                depth += usize::from(matches!(event, Event::Start(_)));
+                for attr in tag.attributes() {
+                    let attr = attr.map_err(|_| invalid)?;
+                    if attr.key.as_ref() != "xmlns" && !attr.key.as_ref().starts_with("xmlns:") {
+                        return Err(invalid);
+                    }
+                }
+                if let Event::Start(tag) = event {
+                    parents.push(tag);
+                }
             }
-            Event::End(_) => depth = depth.checked_sub(1).ok_or(invalid)?,
-            Event::Text(text) if depth == 0 => {
+            Event::End(_) => {
+                parents.pop().ok_or(invalid)?;
+            }
+            Event::Text(text) if parents.is_empty() => {
                 if !text.as_ref().trim().is_empty() {
                     return Err(invalid);
                 }
             }
-            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return Err(invalid),
-            Event::Eof if seen_root && depth == 0 => return Ok(()),
+            Event::CData(_) | Event::GeneralRef(_) if parents.is_empty() => return Err(invalid),
+            Event::Eof if seen_root && parents.is_empty() => return Ok(()),
             Event::DocType(_) | Event::Eof => return Err(invalid),
             _ => {}
         }
     }
+}
+
+pub(super) fn object_metadata_field(parent: &str, name: &str) -> bool {
+    matches!(
+        (parent, name),
+        ("Owner", "ID" | "DisplayName")
+            | ("RestoreStatus", "IsRestoreInProgress" | "RestoreExpiryDate")
+    )
 }

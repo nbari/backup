@@ -4,8 +4,13 @@ use crate::{
     db::sqlite::{Destination, SqliteCatalog},
     engine::{destination, lock::CatalogLock, scratch::SCRATCH_PREFIX, wkey},
     storage::{
-        BlobStore, DestinationKind, Namespace, ObjectKey, PackHash, Store,
-        s3::{S3Store, open, target::S3Target},
+        BlobStore, DestinationKind, Namespace, ObjectKey, Store,
+        s3::{
+            S3Store,
+            error::{Kind, S3Error},
+            open,
+            target::S3Target,
+        },
         spool::Spooled,
     },
     utils::{format::escaped_path, hash::BlobDigest, tag::CatalogKey},
@@ -131,21 +136,15 @@ enum State {
 struct Canary {
     hash: [u8; 32],
     state: State,
-    legacy: bool,
     modified: SystemTime,
 }
 
 impl Canary {
     fn key(&self) -> ObjectKey {
-        let len = CANARY_LEN as u64;
-        if self.legacy {
-            ObjectKey::Pack(PackHash::from_bytes(self.hash), len)
-        } else {
-            ObjectKey::PruneCanary(BlobDigest {
-                hash: self.hash,
-                len,
-            })
-        }
+        ObjectKey::PruneCanary(BlobDigest {
+            hash: self.hash,
+            len: CANARY_LEN as u64,
+        })
     }
 
     fn save(&self, journal: &Path, dir: &File, new: bool) -> Result<()> {
@@ -159,7 +158,7 @@ impl Canary {
             journal.parent().context("missing journal directory")?,
         )?;
         staged.write_all(&self.hash)?;
-        staged.write_all(&[state | (u8::from(self.legacy) << 7)])?;
+        staged.write_all(&[state])?;
         staged.as_file().sync_all()?;
         if new {
             staged.persist_noclobber(journal).map_err(|err| err.error)?;
@@ -217,7 +216,6 @@ async fn prove_journaled(store: &Store, journal: &Path, dir: &File) -> Result<()
     let mut canary = Canary {
         hash,
         state,
-        legacy: false,
         modified: SystemTime::now(),
     };
     let key = canary.key();
@@ -290,7 +288,10 @@ async fn remove_s3_canary(s3: &S3Store, key: &ObjectKey, present: bool) -> Resul
     if present && let Err(err) = s3.delete_batch(std::slice::from_ref(key)).await {
         // A versioned delete can be refused by the acknowledgment check.
         // Confirm both current absence and remnants before clearing its journal.
-        if matches!(s3.head(key).await, Ok(None))
+        if err
+            .downcast_ref::<S3Error>()
+            .is_some_and(|err| err.kind == Kind::VersionedDelete)
+            && matches!(s3.head(key).await, Ok(None))
             && matches!(s3.canary_has_versions(key).await, Ok(true))
         {
             return Ok(true);
@@ -339,31 +340,25 @@ fn read_journal(path: &Path, s3: bool) -> Result<Option<Canary>> {
     };
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && matches!(metadata.len(), 32 | 33),
+        metadata.is_file() && metadata.len() == 33,
         "invalid canary journal"
     );
     let mut file = file;
     let mut hash = [0; 32];
     file.read_exact(&mut hash)?;
-    let (state, legacy) = if metadata.len() == 32 {
-        (if s3 { State::Creating } else { State::Disk(0) }, true)
-    } else {
-        let mut tag = [0];
-        file.read_exact(&mut tag)?;
-        let [tag] = tag;
-        let state = match (tag & 0x7f, s3) {
-            (flags @ 0..=7, false) => State::Disk(flags),
-            (8, true) => State::Creating,
-            (9, true) => State::Waiting,
-            (10, true) => State::Settled,
-            _ => anyhow::bail!("invalid canary journal state"),
-        };
-        (state, tag & 0x80 != 0)
+    let mut tag = [0];
+    file.read_exact(&mut tag)?;
+    let [tag] = tag;
+    let state = match (tag, s3) {
+        (flags @ 0..=7, false) => State::Disk(flags),
+        (8, true) => State::Creating,
+        (9, true) => State::Waiting,
+        (10, true) => State::Settled,
+        _ => anyhow::bail!("invalid canary journal state"),
     };
     Ok(Some(Canary {
         hash,
         state,
-        legacy,
         modified: metadata.modified()?,
     }))
 }

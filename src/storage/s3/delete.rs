@@ -3,13 +3,13 @@
 use super::{
     S3Store,
     error::{Kind, Op},
-    proof_xml::check_xml,
+    proof_xml::{check_xml, object_metadata_field},
 };
 use crate::storage::ObjectKey;
 use anyhow::{Result, ensure};
 use s3m_core::s3::{
     actions::{DeleteObjects, GetObjectLockConfiguration, ListObjectVersions},
-    responses::{DeleteObjectsResult, ListVersionsResult, ObjectLockConfiguration},
+    responses::{DeleteObjectsResult, ErrorResponse, ListVersionsResult, ObjectLockConfiguration},
 };
 use std::{collections::BTreeSet, fmt::Write as _};
 
@@ -34,21 +34,10 @@ impl S3Store {
             write!(payload, "<Object><Key>{name}</Key></Object>")?;
         }
         payload.push_str("<Quiet>false</Quiet></Delete>");
-        let result: DeleteObjectsResult = self
+        let (result, versioned) = self
             .retrying(Op::Delete, &what, || async {
-                let xml = self.proof_response(&request, Some(&payload)).await?;
-                check_xml(&xml, "DeleteResult", |depth, name| {
-                    if depth == 2
-                        && matches!(name, "VersionId" | "DeleteMarker" | "DeleteMarkerVersionId")
-                    {
-                        return Err(Kind::Protocol(
-                            "the delete result acknowledges a version or delete marker",
-                        ));
-                    }
-                    Ok(())
-                })?;
-                quick_xml::de::from_reader(xml.as_slice())
-                    .map_err(|_| Kind::Protocol("an invalid delete result"))
+                let (_, xml) = self.proof_response(&request, Some(&payload), false).await?;
+                delete_result(&xml)
             })
             .await?;
         let invalid = |why| self.error(Op::Delete, what, Kind::Protocol(why));
@@ -97,6 +86,10 @@ impl S3Store {
             },
         )
         .await?;
+        ensure!(
+            !versioned,
+            self.error(Op::Delete, what, Kind::VersionedDelete)
+        );
         Ok(())
     }
 
@@ -104,30 +97,8 @@ impl S3Store {
         let what = "the bucket Object Lock configuration";
         let request = GetObjectLockConfiguration::new();
         self.retrying(Op::Get, &what, || async {
-            match self.proof_response(&request, None).await {
-                Ok(xml) => {
-                    check_xml(&xml, "ObjectLockConfiguration", |_, _| Ok(()))?;
-                    let config: ObjectLockConfiguration =
-                        quick_xml::de::from_reader(xml.as_slice())
-                            .map_err(|_| Kind::Protocol("an invalid Object Lock configuration"))?;
-                    if config.object_lock_enabled.as_deref() == Some("Disabled")
-                        && config.rule.is_none()
-                    {
-                        Ok(())
-                    } else {
-                        Err(Kind::Protocol(
-                            "Object Lock is enabled or its state is unknown",
-                        ))
-                    }
-                }
-                Err(err)
-                    if err.status() == Some(404)
-                        && err.code() == Some("ObjectLockConfigurationNotFoundError") =>
-                {
-                    Ok(())
-                }
-                Err(err) => Err(Kind::of(&err)),
-            }
+            let (status, xml) = self.proof_response(&request, None, true).await?;
+            object_lock_off(status, &xml)
         })
         .await?;
         Ok(())
@@ -139,16 +110,8 @@ impl S3Store {
         let request = ListObjectVersions::new(&name);
         let page: ListVersionsResult = self
             .retrying(Op::List, key, || async {
-                let xml = self.proof_response(&request, None).await?;
-                check_xml(&xml, "ListVersionsResult", |depth, name| {
-                    if depth == 1 && matches!(name, "CommonPrefixes" | "Delimiter" | "EncodingType")
-                    {
-                        return Err(Kind::Protocol(
-                            "a grouped or encoded canary version listing",
-                        ));
-                    }
-                    Ok(())
-                })?;
+                let (_, xml) = self.proof_response(&request, None, false).await?;
+                check_xml(&xml, "ListVersionsResult", version_field)?;
                 quick_xml::de::from_reader(xml.as_slice())
                     .map_err(|_| Kind::Protocol("an invalid canary version listing"))
             })
@@ -161,8 +124,6 @@ impl S3Store {
                 && page.key_marker.is_empty()
                 && blank(page.version_id_marker.as_deref())
                 && !page.is_truncated
-                && blank(page.next_key_marker.as_deref())
-                && blank(page.next_version_id_marker.as_deref())
                 && page.versions.iter().all(|version| version.key == name
                     && !version.is_latest
                     && !version.version_id.is_empty())
@@ -175,6 +136,94 @@ impl S3Store {
         );
         Ok(!page.versions.is_empty() || !page.delete_markers.is_empty())
     }
+}
+
+fn delete_result(xml: &[u8]) -> Result<(DeleteObjectsResult, bool), Kind> {
+    let mut versioned = false;
+    check_xml(xml, "DeleteResult", |parent, name| {
+        let version = parent == "Deleted"
+            && matches!(name, "VersionId" | "DeleteMarker" | "DeleteMarkerVersionId");
+        versioned |= version;
+        version
+            || matches!(
+                (parent, name),
+                ("DeleteResult", "Deleted" | "Error")
+                    | ("Deleted", "Key")
+                    | ("Error", "Key" | "VersionId" | "Code" | "Message")
+            )
+    })?;
+    let result =
+        quick_xml::de::from_reader(xml).map_err(|_| Kind::Protocol("an invalid delete result"))?;
+    Ok((result, versioned))
+}
+
+fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> {
+    let invalid = Kind::Protocol("an invalid Object Lock configuration");
+    if status == reqwest::StatusCode::NOT_FOUND {
+        check_xml(xml, "Error", |parent, name| {
+            parent == "Error"
+                && matches!(
+                    name,
+                    "Code" | "Message" | "Resource" | "RequestId" | "HostId" | "BucketName"
+                )
+        })?;
+        let error: ErrorResponse = quick_xml::de::from_reader(xml).map_err(|_| invalid)?;
+        return if error.code == "ObjectLockConfigurationNotFoundError" {
+            Ok(())
+        } else {
+            Err(Kind::of_status(status.as_u16(), Some(&error.code)))
+        };
+    }
+    check_xml(xml, "ObjectLockConfiguration", |parent, name| {
+        matches!(
+            (parent, name),
+            ("ObjectLockConfiguration", "ObjectLockEnabled" | "Rule")
+                | ("Rule", "DefaultRetention")
+                | ("DefaultRetention", "Mode" | "Days" | "Years")
+        )
+    })?;
+    let config: ObjectLockConfiguration = quick_xml::de::from_reader(xml).map_err(|_| invalid)?;
+    if config.object_lock_enabled.as_deref() == Some("Disabled") && config.rule.is_none() {
+        Ok(())
+    } else {
+        Err(Kind::Protocol(
+            "Object Lock is enabled or its state is unknown",
+        ))
+    }
+}
+
+fn version_field(parent: &str, name: &str) -> bool {
+    // One page must list every version. No cursor for a later page is allowed.
+    matches!(
+        (parent, name),
+        (
+            "ListVersionsResult",
+            "Name"
+                | "Prefix"
+                | "MaxKeys"
+                | "IsTruncated"
+                | "KeyMarker"
+                | "VersionIdMarker"
+                | "Version"
+                | "DeleteMarker"
+        ) | (
+            "Version",
+            "Key"
+                | "VersionId"
+                | "IsLatest"
+                | "Size"
+                | "LastModified"
+                | "ETag"
+                | "StorageClass"
+                | "Owner"
+                | "ChecksumAlgorithm"
+                | "ChecksumType"
+                | "RestoreStatus"
+        ) | (
+            "DeleteMarker",
+            "Key" | "VersionId" | "IsLatest" | "LastModified" | "Owner"
+        )
+    ) || object_metadata_field(parent, name)
 }
 
 #[cfg(test)]
