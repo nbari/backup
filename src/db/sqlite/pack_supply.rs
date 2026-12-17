@@ -761,7 +761,7 @@ const UNCHECKED_COVER: &str = concat!(
 );
 
 impl PackWork {
-    fn plan(&self, hash: PackHash, reader: i64, dest: i64) -> Result<bool> {
+    pub(crate) fn plan(&self, hash: PackHash, reader: i64, dest: i64) -> Result<bool> {
         Ok(self.0.prepare_cached(PLAN)?.execute(params![
             hash.as_bytes().as_slice(),
             reader,

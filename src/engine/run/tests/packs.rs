@@ -1073,6 +1073,112 @@ async fn backfill_pages_distinct_chunks_and_skips_a_rejected_pack_read() -> Resu
 }
 
 #[tokio::test]
+async fn backfill_from_a_later_holder_supplies_an_earlier_versions_tail() -> Result<()> {
+    let backup = PackBackup::new(2)?;
+    let [a, b] = backup.destinations.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let file = backup.source()?.join("file");
+    let prefix = backup.uncut_prefix()?;
+    let mut original = prefix.clone();
+    original.extend_from_slice(b"tail of the first version only");
+    fs::write(&file, &original)?;
+    let first = backup.run().await?;
+    assert_eq!((first.version, first.stored_packs), (1, 1));
+    let original_pack = first_pack_path(&backup).await?;
+
+    fs::write(&file, &prefix)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let changed = backup.run().await?;
+    assert_eq!(
+        (changed.version, changed.read_files, changed.stored_packs),
+        (2, 1, 0)
+    );
+    damage_pack_tail(&original_pack)?;
+    let target = backup.add_destination()?;
+
+    let filled = backup.run().await?;
+    assert_eq!((filled.read_files, filled.stored_packs), (0, 1));
+    let catalog = backup.catalog()?;
+    let copied = LocalStore::new(namespace_dir(&target)?)
+        .list_packs()
+        .await?;
+    let [(hash, _)] = copied.as_slice() else {
+        anyhow::bail!("expected one backfill pack");
+    };
+    let pack = catalog.pack_source(*hash)?;
+    assert_eq!(catalog.pack_entries(pack.id, 0, Supply::All)?.len(), 2);
+
+    let later = backup.run().await?;
+    assert_eq!((later.read_files, later.stored_packs), (0, 0));
+    let seals = catalog.version_seals(first.version)?;
+    let seal = seals.last().context("missing backfill destination")?;
+    assert!(seal.held_at.is_some() && seal.sealed);
+
+    fs::rename(a, backup.root.path().join("away-a"))?;
+    fs::rename(b, backup.root.path().join("away-b"))?;
+    assert_eq!(backup.restored(first.version, &file).await?, original);
+    assert_eq!(backup.restored(changed.version, &file).await?, prefix);
+    Ok(())
+}
+
+async fn first_pack_path(backup: &PackBackup) -> Result<PathBuf> {
+    let packs = backup.store(0)?.list_packs().await?;
+    let [(hash, _)] = packs.as_slice() else {
+        anyhow::bail!("expected one original pack");
+    };
+    pack_path(backup.destinations.first().context("missing disk")?, *hash)
+}
+
+fn damage_pack_tail(path: &Path) -> Result<()> {
+    let mut bytes = fs::read(path)?;
+    *bytes.last_mut().context("missing pack tail")? ^= 1;
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+async fn backfill_tries_the_later_whole_copy(unreadable: bool) -> Result<()> {
+    let backup = PackBackup::new(2)?;
+    let file = backup.source()?.join("file");
+    let mut bytes = backup.uncut_prefix()?;
+    bytes.extend_from_slice(b"tail of the current version");
+    fs::write(&file, bytes)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let first = backup.run().await?;
+    assert_eq!(first.stored_packs, 1);
+    let pack = first_pack_path(&backup).await?;
+    if unreadable {
+        fs::set_permissions(&pack, fs::Permissions::from_mode(0o000))?;
+        if fs::File::open(&pack).is_ok() {
+            return Ok(());
+        }
+    } else {
+        damage_pack_tail(&pack)?;
+    }
+    backup.add_destination()?;
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        read_attempts: Some(reads.clone()),
+        ..Hooks::default()
+    };
+    let result = HOOKS.scope(hooks, backup.run()).await?;
+    assert_eq!((result.read_files, result.stored_packs), (0, 1));
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backfill_tries_the_later_whole_copy_before_ranges_on_a_damaged_holder() -> Result<()> {
+    backfill_tries_the_later_whole_copy(false).await
+}
+
+#[tokio::test]
+async fn backfill_tries_the_later_whole_copy_before_ranges_on_an_unreadable_holder() -> Result<()> {
+    backfill_tries_the_later_whole_copy(true).await
+}
+
+#[tokio::test]
 async fn a_new_content_backfills_its_shared_chunk_before_sealing_its_new_chunk() -> Result<()> {
     let backup = PackBackup::new(1)?;
     let source = backup.source()?;

@@ -123,12 +123,7 @@ impl PackRun {
         source: &PackSource,
         chunk: ChunkHash,
     ) -> Result<()> {
-        let Some((index, holder)) = self
-            .targets
-            .iter()
-            .enumerate()
-            .find(|(_, at)| at.id == reader)
-        else {
+        let Some(holder) = self.targets.iter().find(|at| at.id == reader) else {
             return Ok(());
         };
         if !self.can_read(source, holder).await {
@@ -139,21 +134,14 @@ impl PackRun {
             self.work
                 .with(|work| work.new_plans(source.hash, reader, &mut targets))?;
         }
-        if targets.is_empty() {
-            return Ok(());
-        }
-        #[cfg(test)]
-        if let Some(plans) = &self.hooks.pack_plans {
-            plans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let selections = self
-            .selections(batches, source, targets, Supply::Live(Some(chunk)))
-            .await?;
-        if !selections.is_empty() {
-            self.copy_selections(batches, source, &mut [(index, holder, None)], selections)
-                .await?;
-        }
-        Ok(())
+        self.copy_counted_pack(
+            batches,
+            source,
+            targets,
+            Supply::Live(Some(chunk)),
+            Some(reader),
+        )
+        .await
     }
 
     pub(super) async fn copy_repair_pack(
@@ -166,6 +154,18 @@ impl PackRun {
         if let Supply::Repair(Some(dest)) = supply {
             targets.retain(|target| *target == dest);
         }
+        self.copy_counted_pack(batches, source, targets, supply, None)
+            .await
+    }
+
+    async fn copy_counted_pack(
+        &self,
+        batches: &mut Batches,
+        source: &PackSource,
+        targets: Vec<i64>,
+        supply: Supply,
+        first_reader: Option<i64>,
+    ) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
         }
@@ -195,11 +195,14 @@ impl PackRun {
         }
         let mut readers = Vec::new();
         for (index, holder) in self.targets.iter().enumerate() {
-            if holders.contains(&(holder.id, false)) && self.can_read(source, holder).await {
+            if first_reader.is_none_or(|first| holder.id >= first)
+                && holders.contains(&(holder.id, false))
+                && self.can_read(source, holder).await
+            {
                 readers.push((index, holder, None));
             }
         }
-        self.copy_selections(batches, source, &mut readers, selections)
+        self.copy_selections(batches, source, &mut readers, selections, first_reader)
             .await
     }
 
@@ -209,9 +212,11 @@ impl PackRun {
         source: &PackSource,
         readers: &mut [(usize, &Target, Option<BlobCopy<()>>)],
         mut selections: Vec<Selection>,
+        first_reader: Option<i64>,
     ) -> Result<()> {
         if selections.iter().any(|selection| selection.whole) {
             for (_, holder, failure) in &mut *readers {
+                self.note_reader_plan(source, holder.id, &selections, first_reader)?;
                 #[cfg(test)]
                 self.count_read();
                 let found = read_pack(
@@ -237,6 +242,9 @@ impl PackRun {
             // Keep every selection when the whole copy could not be read.
             // An intact extent can still be supplied from a damaged pack.
             if !selections.is_empty() && !matches!(failure, Some(BlobCopy::Gone)) {
+                if failure.is_none() {
+                    self.note_reader_plan(source, holder.id, &selections, first_reader)?;
+                }
                 self.read_ranges(batches, source, holder, &mut selections, &mut failure)
                     .await?;
             }
@@ -246,6 +254,25 @@ impl PackRun {
                 self.supply_checked(batches, &spool, std::mem::take(&mut selections))
                     .await?;
             }
+        }
+        Ok(())
+    }
+
+    fn note_reader_plan(
+        &self,
+        source: &PackSource,
+        reader: i64,
+        selections: &[Selection],
+        first_reader: Option<i64>,
+    ) -> Result<()> {
+        if first_reader.is_some_and(|first| reader > first) {
+            self.work.with(|work| {
+                for dest in selections.iter().flat_map(|selection| &selection.targets) {
+                    // The chunk cursor can encounter this holder again.
+                    work.plan(source.hash, reader, *dest)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }

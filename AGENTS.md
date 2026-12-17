@@ -198,9 +198,11 @@ the catalog. Backfill tries counted locations in destination order, then
 pack order within each destination, and plans each pack once per reader
 and target. Repair pages counted packs by their first admitted holder in
 destination order, then by pack ID. Both take a pack whole when the target
-needs more than half its bytes. For a whole selection, repair tries each
-counted holder in destination order until a whole read succeeds and writes
-the verified pack by name. It then reads ranges for the chunks still owed.
+needs more than half its bytes. For a whole selection, both try counted
+holders in destination order until a whole read succeeds, then read ranges
+for the chunks still owed. Backfill starts with the holder that selected
+the pack. It gives a verified whole pack a fresh salt, and repair writes
+the verified pack by name.
 For partial selections, both read the needed encodings in merged ranges,
 check each encoding digest, and batch verified encodings under a fresh salt.
 Repair records late losses in scratch and revisits packs that could cover
