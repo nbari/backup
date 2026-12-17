@@ -68,22 +68,25 @@ async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
     Ok(body)
 }
 
-/// Check element names and their nesting before deserialization can skip fields.
+/// Check names, nesting and element-only content before deserialization can
+/// skip fields or text. The root and the named containers hold only elements.
 pub(super) fn check_xml(
     xml: &[u8],
     root: &str,
+    containers: &[&str],
     mut allows: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), Kind> {
     let invalid = Kind::Protocol("an invalid S3 proof response");
     let mut reader = Reader::from_reader(xml);
-    let mut parents: Vec<BytesStart<'_>> = Vec::new();
+    let mut parents: Vec<(BytesStart<'_>, bool)> = Vec::new();
     let mut seen_root = false;
     loop {
         let event = reader.read_event().map_err(|_| invalid)?;
+        let element_only = parents.last().is_none_or(|(_, element_only)| *element_only);
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
                 let name = tag.local_name();
-                if let Some(parent) = parents.last() {
+                if let Some((parent, _)) = parents.last() {
                     if !allows(parent.local_name().as_ref(), name.as_ref()) {
                         return Err(invalid);
                     }
@@ -99,24 +102,43 @@ pub(super) fn check_xml(
                         return Err(invalid);
                     }
                 }
+                let element_only = parents.is_empty() || containers.contains(&name.as_ref());
                 if let Event::Start(tag) = event {
-                    parents.push(tag);
+                    parents.push((tag, element_only));
                 }
             }
             Event::End(_) => {
                 parents.pop().ok_or(invalid)?;
             }
-            Event::Text(text) if parents.is_empty() => {
-                if !text.as_ref().trim().is_empty() {
+            Event::Text(text) if element_only => {
+                if !text.as_ref().chars().all(xml_whitespace) {
                     return Err(invalid);
                 }
             }
-            Event::CData(_) | Event::GeneralRef(_) if parents.is_empty() => return Err(invalid),
+            Event::CData(text) if element_only => {
+                if parents.is_empty() || !text.as_ref().chars().all(xml_whitespace) {
+                    return Err(invalid);
+                }
+            }
+            Event::GeneralRef(reference) if element_only => {
+                if parents.is_empty()
+                    || !reference
+                        .resolve_char_ref()
+                        .map_err(|_| invalid)?
+                        .is_some_and(xml_whitespace)
+                {
+                    return Err(invalid);
+                }
+            }
             Event::Eof if seen_root && parents.is_empty() => return Ok(()),
             Event::DocType(_) | Event::Eof => return Err(invalid),
             _ => {}
         }
     }
+}
+
+fn xml_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
 }
 
 pub(super) fn object_metadata_field(parent: &str, name: &str) -> bool {
@@ -125,4 +147,34 @@ pub(super) fn object_metadata_field(parent: &str, name: &str) -> bool {
         ("Owner", "ID" | "DisplayName")
             | ("RestoreStatus", "IsRestoreInProgress" | "RestoreExpiryDate")
     )
+}
+
+#[cfg(test)]
+pub(super) fn mixed_content(xml: &str, container: &str) -> [String; 3] {
+    [
+        "InternalError",
+        "&lt;Error&gt;&lt;Code&gt;InternalError&lt;/Code&gt;&lt;/Error&gt;",
+        "<![CDATA[<Error><Code>InternalError</Code></Error>]]>",
+    ]
+    .map(|text| xml.replace(&format!("</{container}>"), &format!("{text}</{container}>")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_xml_proof_allows_whitespace_in_containers_and_text_in_scalars() {
+        let xml = b"<Result> \n<Container><![CDATA[ \t]]>&#x20;\n\
+                    <Value>text &amp; <![CDATA[<literal>]]></Value></Container>\n</Result>";
+        assert!(
+            check_xml(xml, "Result", &["Container"], |parent, name| {
+                matches!(
+                    (parent, name),
+                    ("Result", "Container") | ("Container", "Value")
+                )
+            })
+            .is_ok()
+        );
+    }
 }

@@ -841,6 +841,58 @@ async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> R
 }
 
 #[tokio::test]
+async fn s3_xml_astra_last_page_preserves_the_canary_journal() -> Result<()> {
+    let (mock, s3) = mocked().await?;
+    let store = Store::S3(s3.clone());
+    let dir = tempfile::tempdir()?;
+    let staging = dir.path().join("journal");
+    let ident = [7; 16];
+    let journal = staging.join(hex::encode(ident));
+    mock.hook(|request, _| {
+        request
+            .query
+            .contains_key("delete")
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    assert!(prove_delete(&store, &staging, ident).await.is_err());
+    let saved = fs::read(&journal)?;
+    let canary =
+        read_journal(&journal, true)?.context("missing canary journal after delete refusal")?;
+    let key = canary.key();
+    let name = s3.name(&key);
+    let bytes = store.get_whole(&key, CANARY_LEN as u64).await?;
+
+    mock.hook(move |request, _| {
+        if request.method == "HEAD" && request.key == name {
+            return Some(Reply::error(404, "NoSuchKey").into());
+        }
+        if request.query.get("prefix")? != &name || !request.query.contains_key("list-type") {
+            return None;
+        }
+        let max = request.query.get("max-keys")?;
+        Some(Reply::new(200).body(format!(
+            "<ListBucketResult><Name>bucket</Name><Prefix>{name}</Prefix><MaxKeys>{max}</MaxKeys>\
+             <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextMarker>more</NextMarker>\
+             </ListBucketResult>"
+        )).into())
+    });
+    let err = prove_delete(&store, &staging, ident)
+        .await
+        .err()
+        .context("the contradictory listing settled the journal")?;
+    assert!(
+        matches!(
+            err.downcast_ref::<S3Error>().map(|err| err.kind),
+            Some(Kind::Protocol(_))
+        ),
+        "{err:#}"
+    );
+    assert_eq!(fs::read(&journal)?, saved);
+    assert_eq!(store.get_whole(&key, CANARY_LEN as u64).await?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn prune_canary_keeps_the_journal_when_absence_list_contradicts_itself() -> Result<()> {
     let (mock, s3) = mocked().await?;
     let store = Store::S3(s3);
@@ -850,6 +902,8 @@ async fn prune_canary_keeps_the_journal_when_absence_list_contradicts_itself() -
     let journal = staging.join(hex::encode(ident));
     for field in [
         "<Error><Code>InternalError</Code></Error>",
+        "InternalError",
+        "<![CDATA[<Error><Code>InternalError</Code></Error>]]>",
         "<NextKeyMarker>more</NextKeyMarker>",
         "<NextVersionIdMarker>more</NextVersionIdMarker>",
         "<NextMarker>more</NextMarker>",

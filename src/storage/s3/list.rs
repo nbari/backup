@@ -154,34 +154,39 @@ impl S3Store {
     async fn absence_page(&self, request: &ListObjectsV2) -> Result<ListBucketResult, Kind> {
         let (_, xml) = self.proof_response(request, None, false).await?;
         let mut has_next = false;
-        check_xml(&xml, "ListBucketResult", |parent, name| {
-            has_next |= parent == "ListBucketResult" && name == "NextContinuationToken";
-            matches!(
-                (parent, name),
-                (
-                    "ListBucketResult",
-                    "Name"
-                        | "Prefix"
-                        | "MaxKeys"
-                        | "KeyCount"
-                        | "IsTruncated"
-                        | "StartAfter"
-                        | "NextContinuationToken"
-                        | "Contents"
-                ) | (
-                    "Contents",
-                    "Key"
-                        | "Size"
-                        | "LastModified"
-                        | "ETag"
-                        | "StorageClass"
-                        | "Owner"
-                        | "ChecksumAlgorithm"
-                        | "ChecksumType"
-                        | "RestoreStatus"
-                )
-            ) || object_metadata_field(parent, name)
-        })?;
+        check_xml(
+            &xml,
+            "ListBucketResult",
+            &["Contents", "Owner", "RestoreStatus"],
+            |parent, name| {
+                has_next |= parent == "ListBucketResult" && name == "NextContinuationToken";
+                matches!(
+                    (parent, name),
+                    (
+                        "ListBucketResult",
+                        "Name"
+                            | "Prefix"
+                            | "MaxKeys"
+                            | "KeyCount"
+                            | "IsTruncated"
+                            | "StartAfter"
+                            | "NextContinuationToken"
+                            | "Contents"
+                    ) | (
+                        "Contents",
+                        "Key"
+                            | "Size"
+                            | "LastModified"
+                            | "ETag"
+                            | "StorageClass"
+                            | "Owner"
+                            | "ChecksumAlgorithm"
+                            | "ChecksumType"
+                            | "RestoreStatus"
+                    )
+                ) || object_metadata_field(parent, name)
+            },
+        )?;
         let page: ListBucketResult = quick_xml::de::from_reader(xml.as_slice())
             .map_err(|_| Kind::Protocol("an invalid absence listing"))?;
         if !page.is_truncated && has_next {
@@ -205,12 +210,23 @@ fn check(
     if u32::try_from(page.max_keys).ok() != Some(asked.max_keys) {
         return Err("a page of a listing with another page size");
     }
-    if page
-        .common_prefixes
-        .as_ref()
-        .is_some_and(|common| !common.is_empty())
+    if [
+        &page.marker,
+        &page.next_marker,
+        &page.delimiter,
+        &page.encoding_type,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| !value.is_empty())
+        || page
+            .common_prefixes
+            .as_ref()
+            .is_some_and(|common| !common.is_empty())
     {
-        return Err("a page of a listing with common prefixes, which were not asked for");
+        return Err(
+            "a page of a listing with a cursor, grouping or encoding that was not asked for",
+        );
     }
     let read = page.contents.len();
     match page.key_count.value() {
@@ -255,7 +271,7 @@ fn check(
         if page
             .next_continuation_token
             .as_ref()
-            .is_some_and(|next| !next.trim().is_empty())
+            .is_some_and(|next| !next.is_empty())
         {
             return Err("a last page of a listing with a way on");
         }
@@ -270,6 +286,7 @@ fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{BlobStore, Generation, ObjectFamily, ObjectKey};
     use anyhow::Result;
 
     fn page(xml: &str) -> Result<ListBucketResult> {
@@ -303,6 +320,86 @@ mod tests {
         token: Some("t1"),
         ..FIRST
     };
+
+    #[test]
+    fn s3_xml_routine_pages_accept_empty_optional_fields() -> Result<()> {
+        let page = page(
+            "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><Marker/><NextMarker/>\
+             <Delimiter/><EncodingType/><NextContinuationToken/><ContinuationToken/><StartAfter/>",
+        )?;
+        assert_eq!(check(&FIRST, &page, None), Ok(None));
+        Ok(())
+    }
+
+    #[test]
+    fn s3_xml_routine_pages_refuse_unrequested_fields() -> Result<()> {
+        for field in [
+            "<Marker>some/key</Marker>",
+            "<NextMarker>more</NextMarker>",
+            "<Delimiter>/</Delimiter>",
+            "<EncodingType>url</EncodingType>",
+            "<CommonPrefixes><Prefix>p/group/</Prefix></CommonPrefixes>",
+            "<NextContinuationToken>more</NextContinuationToken>",
+        ] {
+            let page = page(&format!(
+                "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{field}"
+            ))?;
+            assert!(check(&FIRST, &page, None).is_err(), "{field}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn s3_xml_astra_last_page_fails_highest_and_inventory() -> Result<()> {
+        use super::super::{mock::Reply, tests::store};
+        let (mock, store) = store().await?;
+        let head = Generation::new(20)?;
+        store.put(&ObjectKey::Head(head), b"head").await?;
+        assert_eq!(store.highest().await?, Some(head));
+        mock.hook(|request, _| {
+            let prefix = request.query.get("prefix")?;
+            let max = request.query.get("max-keys")?;
+            Some(Reply::new(200).body(format!(
+                "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><MaxKeys>{max}</MaxKeys>\
+                 <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextMarker>more</NextMarker>\
+                 </ListBucketResult>"
+            )).into())
+        });
+        assert!(store.highest().await.is_err());
+        assert!(
+            store
+                .inventory(ObjectFamily::Heads, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert!(store.list_packs().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn s3_xml_absence_proof_refuses_mixed_content() -> Result<()> {
+        use super::super::{mock::Reply, proof_xml::mixed_content, tests::store};
+        let (mock, store) = store().await?;
+        let request = ListObjectsV2::new(Some("p/".into()), None, Some("2".into()));
+        let xml = "<ListBucketResult><Name>bucket</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys>\
+                   <KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents>\
+                   <Key>p/key</Key><LastModified>2026-12-01T00:00:00Z</LastModified><Size>1</Size>\
+                   <Owner><ID>id</ID></Owner><RestoreStatus><IsRestoreInProgress>false</IsRestoreInProgress>\
+                   </RestoreStatus></Contents></ListBucketResult>";
+        for container in ["ListBucketResult", "Contents", "Owner", "RestoreStatus"] {
+            for reply in mixed_content(xml, container) {
+                mock.hook(move |_, _| Some(Reply::new(200).body(reply.clone()).into()));
+                assert!(
+                    matches!(
+                        store.absence_page(&request).await,
+                        Err(Kind::Protocol("an invalid S3 proof response"))
+                    ),
+                    "{container}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_page_that_answers_its_request_is_taken() -> Result<()> {

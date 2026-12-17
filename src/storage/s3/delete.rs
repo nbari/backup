@@ -111,7 +111,12 @@ impl S3Store {
         let page: ListVersionsResult = self
             .retrying(Op::List, key, || async {
                 let (_, xml) = self.proof_response(&request, None, false).await?;
-                check_xml(&xml, "ListVersionsResult", version_field)?;
+                check_xml(
+                    &xml,
+                    "ListVersionsResult",
+                    &["Version", "DeleteMarker", "Owner", "RestoreStatus"],
+                    version_field,
+                )?;
                 quick_xml::de::from_reader(xml.as_slice())
                     .map_err(|_| Kind::Protocol("an invalid canary version listing"))
             })
@@ -140,18 +145,23 @@ impl S3Store {
 
 fn delete_result(xml: &[u8]) -> Result<(DeleteObjectsResult, bool), Kind> {
     let mut versioned = false;
-    check_xml(xml, "DeleteResult", |parent, name| {
-        let version = parent == "Deleted"
-            && matches!(name, "VersionId" | "DeleteMarker" | "DeleteMarkerVersionId");
-        versioned |= version;
-        version
-            || matches!(
-                (parent, name),
-                ("DeleteResult", "Deleted" | "Error")
-                    | ("Deleted", "Key")
-                    | ("Error", "Key" | "VersionId" | "Code" | "Message")
-            )
-    })?;
+    check_xml(
+        xml,
+        "DeleteResult",
+        &["Deleted", "Error"],
+        |parent, name| {
+            let version = parent == "Deleted"
+                && matches!(name, "VersionId" | "DeleteMarker" | "DeleteMarkerVersionId");
+            versioned |= version;
+            version
+                || matches!(
+                    (parent, name),
+                    ("DeleteResult", "Deleted" | "Error")
+                        | ("Deleted", "Key")
+                        | ("Error", "Key" | "VersionId" | "Code" | "Message")
+                )
+        },
+    )?;
     let result =
         quick_xml::de::from_reader(xml).map_err(|_| Kind::Protocol("an invalid delete result"))?;
     Ok((result, versioned))
@@ -160,7 +170,7 @@ fn delete_result(xml: &[u8]) -> Result<(DeleteObjectsResult, bool), Kind> {
 fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> {
     let invalid = Kind::Protocol("an invalid Object Lock configuration");
     if status == reqwest::StatusCode::NOT_FOUND {
-        check_xml(xml, "Error", |parent, name| {
+        check_xml(xml, "Error", &[], |parent, name| {
             parent == "Error"
                 && matches!(
                     name,
@@ -174,14 +184,19 @@ fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> 
             Err(Kind::of_status(status.as_u16(), Some(&error.code)))
         };
     }
-    check_xml(xml, "ObjectLockConfiguration", |parent, name| {
-        matches!(
-            (parent, name),
-            ("ObjectLockConfiguration", "ObjectLockEnabled" | "Rule")
-                | ("Rule", "DefaultRetention")
-                | ("DefaultRetention", "Mode" | "Days" | "Years")
-        )
-    })?;
+    check_xml(
+        xml,
+        "ObjectLockConfiguration",
+        &["Rule", "DefaultRetention"],
+        |parent, name| {
+            matches!(
+                (parent, name),
+                ("ObjectLockConfiguration", "ObjectLockEnabled" | "Rule")
+                    | ("Rule", "DefaultRetention")
+                    | ("DefaultRetention", "Mode" | "Days" | "Years")
+            )
+        },
+    )?;
     let config: ObjectLockConfiguration = quick_xml::de::from_reader(xml).map_err(|_| invalid)?;
     if config.object_lock_enabled.as_deref() == Some("Disabled") && config.rule.is_none() {
         Ok(())
@@ -230,10 +245,93 @@ fn version_field(parent: &str, name: &str) -> bool {
 mod tests {
     use super::super::{
         mock::Reply,
-        tests::{quick, store, store_with},
+        proof_xml::mixed_content,
+        tests::{kind, quick, store, store_with},
     };
     use super::*;
     use crate::storage::{BlobStore, Generation};
+
+    #[test]
+    fn s3_xml_delete_proof_refuses_mixed_content() {
+        let xml = "<DeleteResult><Deleted><Key>one</Key><DeleteMarker>false</DeleteMarker></Deleted>\
+                   <Error><Key>two</Key><Code>AccessDenied</Code></Error></DeleteResult>";
+        assert!(delete_result(xml.as_bytes()).is_ok());
+        for container in ["DeleteResult", "Deleted", "Error"] {
+            for reply in mixed_content(xml, container) {
+                assert!(
+                    matches!(
+                        delete_result(reply.as_bytes()),
+                        Err(Kind::Protocol("an invalid S3 proof response"))
+                    ),
+                    "{reply}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s3_xml_object_lock_proof_refuses_mixed_content() {
+        use reqwest::StatusCode;
+        let xml = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>\
+                   <Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention>\
+                   </Rule></ObjectLockConfiguration>";
+        let absent = "<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>";
+        assert!(object_lock_off(StatusCode::NOT_FOUND, absent.as_bytes()).is_ok());
+        for (status, xml, containers) in [
+            (
+                StatusCode::OK,
+                xml,
+                &["ObjectLockConfiguration", "Rule", "DefaultRetention"][..],
+            ),
+            (StatusCode::NOT_FOUND, absent, &["Error"][..]),
+        ] {
+            for container in containers {
+                for reply in mixed_content(xml, container) {
+                    assert_eq!(
+                        object_lock_off(status, reply.as_bytes()),
+                        Err(Kind::Protocol("an invalid S3 proof response")),
+                        "{reply}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_xml_versions_proof_refuses_mixed_content() -> Result<()> {
+        let (mock, store) = store().await?;
+        let key = super::super::tests::pack_key(b"canary");
+        let name = store.name(&key);
+        let xml = format!(
+            "<ListVersionsResult><Name>bucket</Name><Prefix>{name}</Prefix><MaxKeys>1000</MaxKeys>\
+             <IsTruncated>false</IsTruncated><Version><Key>{name}</Key><VersionId>old</VersionId>\
+             <IsLatest>false</IsLatest><LastModified>2026-12-01T00:00:00Z</LastModified><Size>6</Size>\
+             <Owner><ID>id</ID></Owner><RestoreStatus><IsRestoreInProgress>false</IsRestoreInProgress>\
+             </RestoreStatus></Version><DeleteMarker><Key>{name}</Key><VersionId>marker</VersionId>\
+             </DeleteMarker></ListVersionsResult>"
+        );
+        for container in [
+            "ListVersionsResult",
+            "Version",
+            "DeleteMarker",
+            "Owner",
+            "RestoreStatus",
+        ] {
+            for reply in mixed_content(&xml, container) {
+                mock.hook(move |_, _| Some(Reply::new(200).body(reply.clone()).into()));
+                let err = store
+                    .canary_has_versions(&key)
+                    .await
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("accepted mixed content in {container}"))?;
+                assert_eq!(
+                    kind(&err),
+                    Some(Kind::Protocol("an invalid S3 proof response"))
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn prune_s3_head_inventory_skips_foreign_names_but_requires_a_readable_listing()

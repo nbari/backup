@@ -57,7 +57,14 @@ fn add_empty_heads_delimiter(prefix: &str) -> Arc<AtomicBool> {
         let mut reply = state.answer(request);
         reply.body = std::str::from_utf8(&reply.body)
             .ok()?
-            .replace("</ListBucketResult>", "<Delimiter/></ListBucketResult>")
+            .replace(
+                "<ListBucketResult>",
+                r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+            )
+            .replace(
+                "</ListBucketResult>",
+                "<Delimiter/><NextMarker/></ListBucketResult>",
+            )
             .into_bytes();
         hook_used.store(true, Ordering::Relaxed);
         Some(reply.into())
