@@ -35,7 +35,7 @@ pub(crate) struct CopyPlan {
 #[derive(Clone, Copy)]
 pub(crate) enum Supply {
     Live(Option<ChunkHash>),
-    Repair,
+    Repair(Option<i64>),
     All,
 }
 
@@ -117,10 +117,24 @@ macro_rules! owed_pack {
     };
 }
 
-const COUNTED_PACKS: &str = concat!(
-    "SELECT p.pack_id, p.hash, p.len FROM PackCopies AS pc CROSS JOIN Packs AS p USING (pack_id)
-     WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.pack_id <= ?5
-       AND pc.state IN ('uploaded', 'verified') AND ",
+// Each reader is one segment of the (best holder, pack ID) cursor.
+// The primary key checks for an earlier holder without sorting the candidates.
+const REPAIR_PACKS: &str = concat!(
+    "SELECT p.pack_id, p.hash, p.len
+     FROM PackCopies AS pc INDEXED BY idx_packcopies_destination
+     CROSS JOIN Packs AS p USING (pack_id)
+     WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.state IN ('uploaded', 'verified')
+       AND NOT EXISTS (
+           SELECT 1 FROM json_each(?5) AS earlier
+           CROSS JOIN PackCopies AS copy ON copy.pack_id = pc.pack_id AND copy.dest_id = earlier.value
+           WHERE copy.state IN ('uploaded', 'verified')
+       ) AND (?6 IS NULL OR EXISTS (
+           SELECT 1 FROM PackEntries AS lost
+           CROSS JOIN Encodings AS old ON old.enc_id = lost.enc_id
+           CROSS JOIN Encodings AS new ON new.chunk_id = old.chunk_id
+           CROSS JOIN PackEntries AS alternative ON alternative.enc_id = new.enc_id
+           WHERE lost.pack_id = ?6 AND alternative.pack_id = pc.pack_id
+       )) AND ",
     owed_pack!(),
     " ORDER BY pc.pack_id LIMIT ?3"
 );
@@ -151,15 +165,6 @@ fn supply_page(
 }
 
 impl SqliteCatalog {
-    pub(crate) fn last_pack_id(&self) -> Result<i64> {
-        let conn = self.pool.get()?;
-        Ok(
-            conn.query_row("SELECT coalesce(max(pack_id), 0) FROM Packs", [], |row| {
-                row.get(0)
-            })?,
-        )
-    }
-
     /// Look up a batch of distinct contents. A missing row needs a manifest
     /// even when there is no destination to write to.
     pub(crate) fn contents_to_supply(
@@ -450,30 +455,34 @@ impl SqliteCatalog {
         Ok(lacking)
     }
 
-    /// Page the counted packs at one reader, in pack order within that destination.
-    pub(crate) fn counted_packs_page(
+    pub(crate) fn repair_packs_page(
         &self,
-        reader: i64,
         after: i64,
-        through: i64,
         at: &[i64],
+        holder: Option<(i64, &[i64])>,
+        affected: Option<i64>,
     ) -> Result<Vec<PackSource>> {
         let conn = self.pool.get()?;
-        supply_page(
-            &conn,
-            COUNTED_PACKS,
-            params![after, destination_ids(at), PAGE, reader, through],
-        )
-    }
-
-    /// Visit recorded pack names that may have an off-record copy.
-    pub(crate) fn unrecorded_packs_page(&self, after: i64, at: &[i64]) -> Result<Vec<PackSource>> {
-        let conn = self.pool.get()?;
-        supply_page(
-            &conn,
-            UNRECORDED_PACKS,
-            params![after, destination_ids(at), PAGE],
-        )
+        if let Some((reader, earlier)) = holder {
+            supply_page(
+                &conn,
+                REPAIR_PACKS,
+                params![
+                    after,
+                    destination_ids(at),
+                    PAGE,
+                    reader,
+                    destination_ids(earlier),
+                    affected
+                ],
+            )
+        } else {
+            supply_page(
+                &conn,
+                UNRECORDED_PACKS,
+                params![after, destination_ids(at), PAGE],
+            )
+        }
     }
 
     pub(crate) fn orphan_packs_page(&self, after: i64) -> Result<Vec<PackSource>> {
@@ -544,7 +553,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let (all, scan, chunk) = match supply {
             Supply::Live(chunk) => (false, true, chunk.map(|hash| *hash.as_bytes())),
-            Supply::Repair => (false, false, None),
+            Supply::Repair(_) => (false, false, None),
             Supply::All => (true, false, None),
         };
         let filter = concat!(
@@ -564,13 +573,6 @@ impl SqliteCatalog {
             "CREATE TABLE planned (
                  hash BLOB, reader INTEGER, dest_id INTEGER, PRIMARY KEY (hash, reader, dest_id)
              ) WITHOUT ROWID;
-             CREATE TABLE repair_ranges (
-                 dest_id INTEGER, pack_id INTEGER, damaged INTEGER NOT NULL,
-                 PRIMARY KEY (dest_id, pack_id)
-             ) WITHOUT ROWID;
-             CREATE TABLE repair_alternatives (
-                 dest_id INTEGER, pack_id INTEGER, PRIMARY KEY (dest_id, pack_id)
-             ) WITHOUT ROWID;
              CREATE TABLE checked (
                  hash BLOB, dest_id INTEGER, PRIMARY KEY (hash, dest_id)
              ) WITHOUT ROWID;
@@ -579,8 +581,11 @@ impl SqliteCatalog {
                  PRIMARY KEY (hash, dest_id)
              ) WITHOUT ROWID;
              CREATE TABLE repair_late_losses (
-                 pack_id INTEGER, dest_id INTEGER, PRIMARY KEY (pack_id, dest_id)
+                 pack_id INTEGER, dest_id INTEGER, pending INTEGER NOT NULL,
+                 PRIMARY KEY (pack_id, dest_id)
              ) WITHOUT ROWID;
+             CREATE INDEX repair_pending_losses ON repair_late_losses (pack_id, dest_id)
+                 WHERE pending = 1;
              CREATE TABLE repair_contents (content_id INTEGER PRIMARY KEY);",
         )?;
         Ok(PackWork(conn))
@@ -678,33 +683,22 @@ fn pack_entries_sql(filter: &str) -> String {
 pub(crate) struct PackWork(Connection);
 
 const PLAN: &str = "INSERT OR IGNORE INTO planned VALUES (?1, ?2, ?3)";
-const QUEUE_RANGE: &str = "INSERT INTO repair_ranges VALUES (?1, ?2, ?3)";
-const RANGE_PAGE: &str = "SELECT p.pack_id, p.hash, p.len, r.damaged
-    FROM repair_ranges AS r CROSS JOIN catalog.Packs AS p USING (pack_id)
-    WHERE r.dest_id = ?1 AND r.pack_id > ?2 ORDER BY r.pack_id LIMIT ?3";
-const CLEAR_RANGES: &str = "DELETE FROM repair_ranges";
-const REPAIR_ALTERNATIVES: &str = "INSERT OR IGNORE INTO repair_alternatives
-    SELECT pc.dest_id, pc.pack_id FROM catalog.PackEntries AS lost
-    CROSS JOIN catalog.Encodings AS old USING (enc_id)
-    CROSS JOIN catalog.Encodings AS new ON new.chunk_id = old.chunk_id
-    CROSS JOIN catalog.PackEntries AS alternative ON alternative.enc_id = new.enc_id
-    CROSS JOIN catalog.PackCopies AS pc ON pc.pack_id = alternative.pack_id
-    WHERE lost.pack_id = ?1 AND pc.state IN ('uploaded', 'verified')";
-const ALTERNATIVES_PAGE: &str = concat!(
-    "SELECT p.pack_id, p.hash, p.len FROM repair_alternatives AS a
-     CROSS JOIN catalog.Packs AS p USING (pack_id)
-     WHERE a.dest_id = ?4 AND a.pack_id > ?1 AND ",
-    owed_pack!(),
-    " ORDER BY a.pack_id LIMIT ?3"
-);
 const SALVAGED: &str = "SELECT complete FROM salvaged WHERE hash = ?1 AND dest_id = ?2";
 const RECORD_SALVAGE: &str = "INSERT INTO salvaged VALUES (?1, ?2, ?3)
     ON CONFLICT (hash, dest_id) DO UPDATE SET complete = excluded.complete";
 const CHECKED: &str = "INSERT OR IGNORE INTO checked VALUES (?1, ?2)";
-const QUEUE_LOSS: &str = "INSERT OR IGNORE INTO repair_late_losses VALUES (?1, ?2)";
-const FIRST_LOSS: &str =
-    "SELECT pack_id, dest_id FROM repair_late_losses ORDER BY pack_id, dest_id LIMIT 1";
-const REMOVE_LOSS: &str = "DELETE FROM repair_late_losses WHERE pack_id = ?1 AND dest_id = ?2";
+const QUEUE_LOSS: &str = "INSERT INTO repair_late_losses VALUES (?1, ?2, 1)
+    ON CONFLICT (pack_id, dest_id) DO UPDATE SET pending = 1";
+const FIRST_LOSS: &str = "SELECT pack_id, dest_id FROM repair_late_losses
+    WHERE pending = 1 ORDER BY pack_id, dest_id LIMIT 1";
+const FINISH_LOSS: &str =
+    "UPDATE repair_late_losses SET pending = 0 WHERE pack_id = ?1 AND dest_id = ?2";
+const PACK_HOLDERS: &str = "SELECT d.value, EXISTS (
+        SELECT 1 FROM repair_late_losses AS lost WHERE lost.pack_id = ?1 AND lost.dest_id = d.value
+    ) FROM json_each(?2) AS d WHERE EXISTS (
+        SELECT 1 FROM catalog.PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
+          AND pc.state IN ('uploaded', 'verified')
+    )";
 const CLEAR_CONTENTS: &str = "DELETE FROM repair_contents";
 const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
     SELECT c.content_id FROM json_each(?1) AS chunk
@@ -767,55 +761,6 @@ const UNCHECKED_COVER: &str = concat!(
 );
 
 impl PackWork {
-    /// Keep the source for the range pass, including any damage to confirm.
-    pub(crate) fn queue_range(&self, reader: i64, pack: i64, damaged: bool) -> Result<()> {
-        self.0
-            .prepare_cached(QUEUE_RANGE)?
-            .execute(params![reader, pack, damaged])?;
-        Ok(())
-    }
-
-    pub(crate) fn range_page(&self, reader: i64, after: i64) -> Result<Vec<(PackSource, bool)>> {
-        let mut query = self.0.prepare_cached(RANGE_PAGE)?;
-        let page = query.query_map(params![reader, after, PAGE], |row| {
-            Ok((
-                PackSource {
-                    id: row.get(0)?,
-                    hash: PackHash::from_bytes(row.get(1)?),
-                    len: u64::from(row.get::<_, u32>(2)?),
-                },
-                row.get(3)?,
-            ))
-        })?;
-        Ok(page.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub(crate) fn clear_ranges(&self) -> Result<()> {
-        self.0.prepare_cached(CLEAR_RANGES)?.execute([])?;
-        Ok(())
-    }
-
-    pub(crate) fn prepare_alternatives(&self, lost: i64) -> Result<()> {
-        self.0.execute("DELETE FROM repair_alternatives", [])?;
-        self.0
-            .prepare_cached(REPAIR_ALTERNATIVES)?
-            .execute([lost])?;
-        Ok(())
-    }
-
-    pub(crate) fn alternatives_page(
-        &self,
-        reader: i64,
-        after: i64,
-        at: &[i64],
-    ) -> Result<Vec<PackSource>> {
-        supply_page(
-            &self.0,
-            ALTERNATIVES_PAGE,
-            params![after, destination_ids(at), PAGE, reader],
-        )
-    }
-
     fn plan(&self, hash: PackHash, reader: i64, dest: i64) -> Result<bool> {
         Ok(self.0.prepare_cached(PLAN)?.execute(params![
             hash.as_bytes().as_slice(),
@@ -883,6 +828,14 @@ impl PackWork {
             .query_row(params![pack, dest], |row| row.get(0))?)
     }
 
+    pub(crate) fn pack_holders(&self, pack: i64, readers: &[i64]) -> Result<Vec<(i64, bool)>> {
+        let mut query = self.0.prepare_cached(PACK_HOLDERS)?;
+        let rows = query.query_map(params![pack, destination_ids(readers)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn queue_loss(&self, pack_id: i64, dest_id: i64) -> Result<()> {
         self.0
             .prepare_cached(QUEUE_LOSS)?
@@ -897,8 +850,9 @@ impl PackWork {
             .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         if let Some((pack, dest)) = next {
+            // Keep the loss on record so this repair does not retry that holder.
             self.0
-                .prepare_cached(REMOVE_LOSS)?
+                .prepare_cached(FINISH_LOSS)?
                 .execute(params![pack, dest])?;
         }
         Ok(next)
@@ -948,19 +902,15 @@ mod tests {
             &work.0,
             [
                 ("plan", PLAN),
-                ("counted packs", COUNTED_PACKS),
+                ("repair packs", REPAIR_PACKS),
                 ("unrecorded packs", UNRECORDED_PACKS),
-                ("queue range", QUEUE_RANGE),
-                ("range page", RANGE_PAGE),
-                ("clear ranges", CLEAR_RANGES),
-                ("repair alternatives", REPAIR_ALTERNATIVES),
-                ("alternatives page", ALTERNATIVES_PAGE),
                 ("salvaged", SALVAGED),
                 ("record salvage", RECORD_SALVAGE),
                 ("checked", CHECKED),
                 ("queue loss", QUEUE_LOSS),
                 ("first loss", FIRST_LOSS),
-                ("remove loss", REMOVE_LOSS),
+                ("finish loss", FINISH_LOSS),
+                ("pack holders", PACK_HOLDERS),
                 ("clear contents", CLEAR_CONTENTS),
                 ("collect contents", COLLECT_CONTENTS),
                 ("content page", CONTENT_PAGE),

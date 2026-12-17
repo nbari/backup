@@ -194,17 +194,19 @@ copy or intent is removed with its unused encodings and wraps when eligible
 for reclamation.
 
 Before sealing a missing chunk from source, run looks for a counted copy in
-the catalog. Backfill and repair try counted locations in destination order,
-then pack order within each destination. Backfill plans each pack once per
-reader and target and takes it whole when the target needs more than half
-its bytes. For partial selections, it reads the needed encodings in merged
-ranges, checks each encoding digest, and batches them with encodings from
-other source packs under a fresh salt. Repair first tries whole packs at
-counted holders in destination order and writes verified packs by name.
-It then reads ranges for what is still owed from the failed whole reads,
-checking each encoding before batching it. Its scratch plan keeps those
-holders available until their ranges have been tried. A planned write can
-confirm identical bytes already at its intended name.
+the catalog. Backfill tries counted locations in destination order, then
+pack order within each destination, and plans each pack once per reader
+and target. Repair pages counted packs by their first admitted holder in
+destination order, then by pack ID. Both take a pack whole when the target
+needs more than half its bytes. For a whole selection, repair tries each
+counted holder in destination order until a whole read succeeds and writes
+the verified pack by name. It then reads ranges for the chunks still owed.
+For partial selections, both read the needed encodings in merged ranges,
+check each encoding digest, and batch verified encodings under a fresh salt.
+Repair records late losses in scratch and revisits packs that could cover
+the affected destination. An uncertain read excludes that holder from
+new holdings for the repair. A planned write can confirm identical bytes
+already at its intended name.
 A conflicting object stays in place and on record, and the same
 encodings are proposed again under a fresh pack name. Only `verify --repair`
 searches for pack objects with neither a counted copy nor a write intent,

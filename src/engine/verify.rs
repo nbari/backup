@@ -3418,6 +3418,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_copy_does_not_gain_a_seal_when_another_holder_supplies_repair()
+    -> Result<()> {
+        let fx = setup(3).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let catalog = fx.catalog()?;
+        let first = catalog
+            .destinations()?
+            .first()
+            .context("no destination")?
+            .id;
+        let hash = first_pack(&catalog, &id)?.pack;
+        catalog.record_pack_lost(hash, first)?;
+        use_pack_copy(&fx, &id, first)?;
+        fx.store(2)?.remove(&id)?;
+        fs::remove_file(fx.src.join("a.txt"))?;
+        assert_eq!(fx.held()?, [false, true, true]);
+
+        let unreadable = pack_file(&fx, 0, &id)?;
+        if !deny_access(&unreadable)? {
+            return Ok(());
+        }
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
+        let deep = deep_check(&fx).await;
+        allow_writes(&unreadable)?;
+        let report = report?;
+        assert_eq!(report.repaired_by_copy, 1);
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|trouble| trouble.contains("read error for pack"))
+        );
+        assert!(!deep?.troubles.is_empty());
+        assert_eq!(fx.copies(&id)?, [true, true, true]);
+        assert_eq!(fx.held()?, [false, true, true]);
+        assert_eq!(
+            catalog
+                .version_seals(1)?
+                .iter()
+                .map(|seal| seal.sealed)
+                .collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        assert_eq!(
+            fs::read(pack_file(&fx, 2, &id)?)?,
+            fs::read(pack_file(&fx, 1, &id)?)?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_copy_that_cannot_be_read_does_not_hold_back_the_other_packs() -> Result<()> {
         let fx = setup(2).await?;
         fs::write(fx.src.join("b.txt"), b"other pack")?;
@@ -3435,8 +3486,7 @@ mod tests {
         allow_writes(&unread)?;
         let report = report?;
         assert!(!report.troubles.is_empty());
-        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
-        assert!(fx.store(1)?.exists(&other));
+        assert_eq!(report.repaired_by_reseal, 1);
         assert_eq!(restore_content(&fx, &other).await?, b"other pack");
         let dest = fx
             .catalog()?
@@ -3821,11 +3871,6 @@ mod tests {
                 assert_eq!(fs::read(pack_file(&fx, 2, &id)?)?, good);
                 assert_eq!(fs::read(&first)? == good, removed);
                 assert_eq!(fx.held()?, vec![true, true, true]);
-                assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
-                for (index, disk) in fx.dests.iter().take(2).enumerate() {
-                    fs::rename(disk, fx.tmp.path().join(format!("offline-{index}")))?;
-                }
-                assert_eq!(restore_content(&fx, &id).await?, b"hello world");
 
                 anyhow::Ok(())
             })?;

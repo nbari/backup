@@ -150,46 +150,102 @@ impl PackRun {
             .selections(batches, source, targets, Supply::Live(Some(chunk)))
             .await?;
         if !selections.is_empty() {
-            self.copy_selections(batches, source, (index, holder), selections)
+            self.copy_selections(batches, source, &mut [(index, holder, None)], selections)
                 .await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn copy_repair_pack(
+        &self,
+        batches: &mut Batches,
+        source: &PackSource,
+        supply: Supply,
+    ) -> Result<()> {
+        let mut targets = self.active();
+        if let Supply::Repair(Some(dest)) = supply {
+            targets.retain(|target| *target == dest);
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(plans) = &self.hooks.pack_plans {
+            plans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let holders = self
+            .work
+            .with(|work| work.pack_holders(source.id, &self.admitted))?;
+        if holders.is_empty() {
+            return Ok(());
+        }
+        let mut selections = self.selections(batches, source, targets, supply).await?;
+        if matches!(supply, Supply::Repair(None)) {
+            self.work.with(|work| {
+                for selection in &mut selections {
+                    // This selection tries all holders of the pack.
+                    work.new_plans(source.hash, 0, &mut selection.targets)?;
+                }
+                Ok(())
+            })?;
+            selections.retain(|selection| !selection.targets.is_empty());
+        }
+        if selections.is_empty() {
+            return Ok(());
+        }
+        let mut readers = Vec::new();
+        for (index, holder) in self.targets.iter().enumerate() {
+            if holders.contains(&(holder.id, false)) && self.can_read(source, holder).await {
+                readers.push((index, holder, None));
+            }
+        }
+        self.copy_selections(batches, source, &mut readers, selections)
+            .await
     }
 
     async fn copy_selections(
         &self,
         batches: &mut Batches,
         source: &PackSource,
-        (index, holder): (usize, &Target),
+        readers: &mut [(usize, &Target, Option<BlobCopy<()>>)],
         mut selections: Vec<Selection>,
     ) -> Result<()> {
-        let mut failure = None;
         if selections.iter().any(|selection| selection.whole) {
-            #[cfg(test)]
-            self.count_read();
-            match read_pack(
-                &holder.store,
-                source.hash,
-                source.len,
-                &self.sealing.scratch,
-            )
-            .await?
-            {
-                BlobCopy::Blob(spool) => {
-                    self.note_checked(source, holder)?;
-                    return self.supply_checked(batches, &spool, selections).await;
+            for (_, holder, failure) in &mut *readers {
+                #[cfg(test)]
+                self.count_read();
+                let found = read_pack(
+                    &holder.store,
+                    source.hash,
+                    source.len,
+                    &self.sealing.scratch,
+                )
+                .await?;
+                match found {
+                    BlobCopy::Blob(spool) => {
+                        self.note_checked(source, holder)?;
+                        self.supply_checked(batches, &spool, std::mem::take(&mut selections))
+                            .await?;
+                        break;
+                    }
+                    found => *failure = Some(found.map(|_| ())),
                 }
-                found => failure = Some(found.map(|_| ())),
             }
         }
-        if !matches!(failure, Some(BlobCopy::Gone)) {
-            self.read_ranges(batches, source, holder, &mut selections, &mut failure)
-                .await?;
-        }
-        if let Some(found) = failure
-            && let Some(spool) = self.holder_failed(source, index, holder, found).await?
-        {
-            self.supply_checked(batches, &spool, selections).await?;
+        for (index, holder, failure) in readers {
+            let mut failure = failure.take();
+            // Keep every selection when the whole copy could not be read.
+            // An intact extent can still be supplied from a damaged pack.
+            if !selections.is_empty() && !matches!(failure, Some(BlobCopy::Gone)) {
+                self.read_ranges(batches, source, holder, &mut selections, &mut failure)
+                    .await?;
+            }
+            if let Some(found) = failure
+                && let Some(spool) = self.holder_failed(source, *index, holder, found).await?
+            {
+                self.supply_checked(batches, &spool, std::mem::take(&mut selections))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -201,13 +257,13 @@ impl PackRun {
     }
 
     #[cfg(test)]
-    pub(super) fn count_read(&self) {
+    fn count_read(&self) {
         if let Some(attempts) = &self.hooks.read_attempts {
             attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    pub(super) async fn read_ranges(
+    async fn read_ranges(
         &self,
         batches: &mut Batches,
         source: &PackSource,
@@ -443,7 +499,7 @@ impl PackRun {
         self.write_copies(&mut writes, spool, &to).await
     }
 
-    pub(super) async fn holder_failed(
+    async fn holder_failed(
         &self,
         source: &PackSource,
         index: usize,
@@ -502,7 +558,7 @@ impl PackRun {
         Ok(None)
     }
 
-    pub(super) async fn lose_holder(
+    async fn lose_holder(
         &self,
         source: &PackSource,
         holder: &Target,
@@ -559,7 +615,7 @@ impl PackRun {
 }
 
 pub(super) struct Selection {
-    pub(super) whole: bool,
+    whole: bool,
     entries: Vec<PackEntry>,
-    pub(super) targets: Vec<i64>,
+    targets: Vec<i64>,
 }

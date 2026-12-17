@@ -678,7 +678,11 @@ async fn a_repack_put_before_a_stop_is_counted_by_the_next_run() -> Result<()> {
     // The process stopped after creating the pack and before recording its copy.
     assert!(
         catalog
-            .pack_entries(fixture.original.cursor.1, fixture.target_id, Supply::Repair)?
+            .pack_entries(
+                fixture.original.cursor.1,
+                fixture.target_id,
+                Supply::Repair(None)
+            )?
             .iter()
             .any(|entry| entry.chunk == fixture.chunk)
     );
@@ -2836,6 +2840,7 @@ async fn resalted_disk_packs_supply_restore_backfill_and_repair_before_s3() -> R
     assert_eq!(state.0.load(Ordering::Relaxed), 0);
 
     repair_new_disk(&backup, fifth.version).await?;
+    assert_eq!(state.0.load(Ordering::Relaxed), 0);
 
     fs::write(&path, b"updated file contents")?;
     let changed = backup.run().await?;

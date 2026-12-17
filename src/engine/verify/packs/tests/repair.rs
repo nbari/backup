@@ -1045,19 +1045,22 @@ async fn a_changed_source_supplies_only_chunks_that_match_recorded_content() -> 
 }
 
 #[tokio::test]
-async fn an_unreadable_holder_keeps_its_copies_after_whole_and_range_attempts() -> Result<()> {
+async fn an_unreadable_holder_is_skipped_after_whole_and_range_attempts() -> Result<()> {
     let (backup, prefix) = remote_backup()?;
     backup.run().await?;
-    fs::write(backup.source.join("b"), b"another pack")?;
-    backup.run().await?;
+    for number in 1_u8..5 {
+        fs::write(backup.source.join(format!("file-{number}")), [number])?;
+        backup.run().await?;
+    }
     let (remote, _) = remote_destination(&backup)?;
     let copies = backup.copies(remote)?;
-    assert_eq!(copies.len(), 2);
+    assert_eq!(copies.len(), 5);
     for hash in &copies {
         for disk in 0..2 {
             fs::remove_file(backup.pack_path(disk, *hash)?)?;
         }
     }
+    let first_request = mock::shared().0.state().log.len();
     let deny = deny_pack_reads(&prefix, false);
     let reads = Arc::new(AtomicUsize::new(0));
     let hooks = Hooks {
@@ -1065,7 +1068,7 @@ async fn an_unreadable_holder_keeps_its_copies_after_whole_and_range_attempts() 
         ..Hooks::default()
     };
     let report = HOOKS.scope(hooks, backup.repair(Depth::Size)).await?;
-    assert_eq!(reads.load(Ordering::Relaxed), 4);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
     assert!(
         report
             .troubles
@@ -1073,7 +1076,17 @@ async fn an_unreadable_holder_keeps_its_copies_after_whole_and_range_attempts() 
             .any(|why| why.contains("read error for pack"))
     );
     assert_eq!(backup.copies(remote)?, copies);
-    assert_eq!(backup.catalog()?.losses()?, 4);
+    assert_eq!(backup.catalog()?.losses()?, 10);
+    let request_prefix = format!("GET {prefix}/");
+    let pack_gets = mock::shared()
+        .0
+        .state()
+        .log
+        .iter()
+        .skip(first_request)
+        .filter(|line| line.starts_with(&request_prefix) && line.contains("/packs/"))
+        .count();
+    assert_eq!(pack_gets, 4);
 
     deny.store(false, Ordering::Relaxed);
     backup.assert_clean().await
@@ -1504,8 +1517,8 @@ async fn repair_uses_the_whole_read_when_a_provider_ignores_range() -> Result<()
             return None;
         }
         if !req.headers.contains_key("range") {
-            return (confirm.fetch_add(1, Ordering::Relaxed) == 0)
-                .then(|| Reply::error(403, "AccessDenied").into());
+            confirm.fetch_add(1, Ordering::Relaxed);
+            return None;
         }
         let mut request = req.clone();
         request.headers.remove("range");
@@ -1514,7 +1527,7 @@ async fn repair_uses_the_whole_read_when_a_provider_ignores_range() -> Result<()
     });
     let report = backup.repair(Depth::Size).await?;
     assert_eq!(ranges.load(Ordering::Relaxed), 1);
-    assert_eq!(whole.load(Ordering::Relaxed), 2);
+    assert_eq!(whole.load(Ordering::Relaxed), 1);
     assert_eq!(
         (report.damaged, report.pack_copies.missing, report.missing),
         (0, 2, 0)
@@ -1588,43 +1601,32 @@ async fn repair_confirms_a_partial_pack_in_place_on_a_readded_disk() -> Result<(
 }
 
 #[tokio::test]
-async fn repair_copies_an_intact_pack_by_name_and_batches_damaged_packs() -> Result<()> {
+async fn repair_combines_partial_copies_from_several_packs() -> Result<()> {
     use rand::RngExt;
     let backup = Backup::with_destinations(1, None)?;
     fs::remove_file(backup.source.join("a"))?;
     let mut random = StdRng::seed_from_u64(42);
-    let mut packs = Vec::new();
     for number in 0..6_u8 {
         let unused: Vec<u8> = (&mut random).random_iter().take(1024).collect();
         let live = [number];
         fs::write(backup.source.join(number.to_string()), live)?;
-        packs.push(seed_local_pack(&backup, &[&unused, &live], 0).await?);
+        seed_local_pack(&backup, &[&unused, &live], 0).await?;
     }
     let version = backup.run().await?.version;
     let target = backup.root().join("new");
     set_destinations(backup.root(), "t", &[backup.dest()?, &target])?;
     fs::remove_dir_all(&backup.source)?;
-    let (intact, damaged) = packs.split_first().context("missing fixture packs")?;
-    for &pack in damaged {
-        let path = backup.pack_path(0, pack)?;
-        let mut bytes = fs::read(&path)?;
-        *bytes.first_mut().context("missing salt")? ^= 1;
-        fs::write(path, bytes)?;
-    }
-    let repaired = backup.repair(Depth::Size).await?;
+    let repaired = backup.repair(Depth::Bytes).await?;
     assert_eq!(
         (
             repaired.repaired_by_copy,
             repaired.repaired_by_reseal,
             repaired.missing
         ),
-        (7, 0, 0)
+        (1, 0, 0)
     );
-    assert_eq!(repaired.damaged, damaged.len());
     let store = LocalStore::new(namespace_dir(&target)?);
-    let copies = store.list_packs().await?;
-    assert_eq!(copies.len(), 2);
-    assert!(copies.iter().any(|(hash, _)| hash == intact));
+    assert_eq!(store.list_packs().await?.len(), 1);
     assert_eq!(backup.seals(version)?, [(true, true); 2]);
     Ok(())
 }
@@ -1693,6 +1695,129 @@ async fn seed_remote_pack(backup: &Backup, chunks: &[&[u8]]) -> Result<PackHash>
     store_pack(&store, &spool).await?;
     catalog.record_pack_copy(intent.hash, dest, intent.attempt)?;
     Ok(intent.hash)
+}
+
+#[tokio::test]
+async fn sparse_repair_reads_and_writes_only_the_owed_extent() -> Result<()> {
+    use rand::RngExt;
+
+    let prefix = format!("sparse-repair-{:016x}", rand::random::<u64>());
+    let backup = Backup::with_destinations(1, Some(&format!("s3://mock/bucket/{prefix}")))?;
+    let padding: Vec<u8> = StdRng::seed_from_u64(42)
+        .random_iter()
+        .take(1024 * 1024)
+        .collect();
+    let hash = seed_remote_pack(&backup, &[CONTENT, &padding]).await?;
+    let version = backup.run().await?.version;
+    let disk = *backup.ids()?.first().context("missing disk")?;
+    for copy in backup.copies(disk)? {
+        fs::remove_file(backup.pack_path(0, copy)?)?;
+    }
+    fs::remove_file(backup.source.join("a"))?;
+    let name = hash.to_hex();
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = Arc::downgrade(&reads);
+    mock::shared().0.add_hook(move |req, _| {
+        if req.method == "GET" && req.key.starts_with(&prefix) && req.key.ends_with(&name) {
+            requests
+                .upgrade()?
+                .lock()
+                .ok()?
+                .push(req.headers.get("range").cloned());
+        }
+        None
+    });
+
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(
+        (
+            report.repaired_by_copy,
+            report.repaired_by_reseal,
+            report.missing
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        *reads
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cannot read requests"))?,
+        [Some("bytes=16-42".to_owned())]
+    );
+    let copies = backup.store(0)?.list_packs().await?;
+    assert!(
+        matches!(copies.as_slice(), [(copy, meta)] if *copy != hash && meta.size == 43),
+        "{copies:?}"
+    );
+    assert_eq!(backup.seals(version)?, [(true, true); 2]);
+    backup.assert_restore(version, CONTENT).await
+}
+
+#[tokio::test]
+async fn whole_retry_does_not_duplicate_a_range_already_supplied() -> Result<()> {
+    let (backup, prefix) = remote_backup()?;
+    let tail = b"second encoding";
+    fs::write(backup.source.join("b"), tail)?;
+    let hash = seed_remote_pack(&backup, &[CONTENT, tail]).await?;
+    let catalog = backup.catalog()?;
+    let (remote, store) = remote_destination(&backup)?;
+    let source = catalog.pack_source(hash)?;
+    let scratch = Scratch::new(backup.root());
+    let BlobCopy::Blob(spool) = read_pack(&store, hash, source.len, &scratch).await? else {
+        anyhow::bail!("missing fixture pack");
+    };
+    let [first, target, _]: [i64; 3] = backup
+        .ids()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected two disks and S3"))?;
+    let intent = catalog.intend_pack_write(hash, first)?;
+    store_pack(&backup.store(0)?, &spool).await?;
+    catalog.record_pack_copy(hash, first, intent)?;
+    let version = backup.run().await?.version;
+    for copy in backup.copies(target)? {
+        fs::remove_file(backup.pack_path(1, copy)?)?;
+    }
+    let first_path = backup.pack_path(0, hash)?;
+    let mut bytes = fs::read(&first_path)?;
+    *bytes.last_mut().context("missing tail")? ^= 1;
+    fs::write(first_path, bytes)?;
+    fs::remove_dir_all(&backup.source)?;
+
+    let name = hash.to_hex();
+    let whole_reads = Arc::new(AtomicUsize::new(0));
+    let range_reads = Arc::new(AtomicUsize::new(0));
+    let (whole, ranges) = (whole_reads.clone(), range_reads.clone());
+    mock::shared().0.add_hook(move |req, _| {
+        if req.method != "GET" || !req.key.starts_with(&prefix) || !req.key.ends_with(&name) {
+            return None;
+        }
+        let attempts = if req.headers.contains_key("range") {
+            &ranges
+        } else {
+            &whole
+        };
+        (attempts.fetch_add(1, Ordering::Relaxed) == 0)
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(
+        (report.damaged, report.repaired_by_reseal, report.missing),
+        (1, 0, 0)
+    );
+    assert_eq!(whole_reads.load(Ordering::Relaxed), 2);
+    // The first range fails for the target. The second supplies the disk
+    // whose damaged copy was taken off record.
+    assert_eq!(range_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(backup.copies(remote)?, [hash]);
+    assert_eq!(backup.copies(target)?.len(), 1);
+    assert_eq!(backup.store(1)?.list_packs().await?.len(), 1);
+    assert!(
+        backup
+            .seals(version)?
+            .get(1)
+            .is_some_and(|seal| *seal == (true, true))
+    );
+    fs::rename(backup.dest()?, backup.root().join("offline-first"))?;
+    backup.assert_restore(version, CONTENT).await
 }
 
 #[tokio::test]
@@ -2097,10 +2222,9 @@ async fn intact_evidence_from_the_only_holder_supplies_outstanding_ranges() -> R
             return Some(Reply::error(416, "InvalidRange").into());
         }
         match whole.fetch_add(1, Ordering::Relaxed) {
-            // The whole pass and the range fallback see damaged bytes.
-            // Put the intact bytes back when the evidence GET starts.
-            0 | 2 => *state.objects.get_mut(&req.key)?.last_mut()? ^= 1,
-            1 => {}
+            // The whole fallback sees damaged bytes. Put the intact bytes
+            // back when the evidence GET starts, before answering it.
+            0 | 1 => *state.objects.get_mut(&req.key)?.last_mut()? ^= 1,
             _ => return Some(Reply::error(403, "AccessDenied").into()),
         }
         None
@@ -2115,7 +2239,7 @@ async fn intact_evidence_from_the_only_holder_supplies_outstanding_ranges() -> R
         ),
         (1, 0, 0)
     );
-    assert_eq!(whole_reads.load(Ordering::Relaxed), 3);
+    assert_eq!(whole_reads.load(Ordering::Relaxed), 2);
     assert_eq!(range_reads.load(Ordering::Relaxed), 2);
     assert_eq!(backup.copies(remote)?, [hash]);
     assert!(catalog.pack_source(hash).is_ok());
