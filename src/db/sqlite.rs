@@ -34,7 +34,7 @@ mod prune;
 mod scan_files;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
-pub(crate) use pack_supply::{PackSource, PackWork, Supply};
+pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 #[cfg(test)]
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;

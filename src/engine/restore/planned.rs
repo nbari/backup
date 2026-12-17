@@ -50,7 +50,7 @@ pub(super) async fn restore_files(
         }
         index += names.len();
     }
-    plan.build()?;
+    plan.build(context.sources.iter().map(|source| source.id))?;
     let mut execution = Execution {
         context,
         files: &files,
@@ -122,9 +122,9 @@ impl Execution<'_, '_> {
     ) -> Result<()> {
         loop {
             self.publish_ready(report).await?;
-            let mut next = plan.next_pack()?;
-            while let Some(pack) = next {
-                next = plan.next_pack()?;
+            while let Some(pack) = plan.peek_pack()? {
+                plan.take_pack(&pack)?;
+                let next = plan.peek_pack()?;
                 let mut output = Stages {
                     context: self.context,
                     files: self.files,

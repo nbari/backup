@@ -1183,7 +1183,7 @@ pub(in crate::engine::restore) fn read_context<'a>(
 }
 
 #[tokio::test]
-async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -> Result<()> {
+async fn a_refused_counted_source_is_tried_once_per_pack_before_off_record_reads() -> Result<()> {
     use crate::engine::restore::packs::{Event, WATCH};
     use crate::storage::s3::{S3Store, target::S3Target};
     use rand::RngExt;
@@ -1266,10 +1266,11 @@ async fn a_refused_source_is_tried_only_once_per_pack_and_last_after_failure() -
 
     assert_eq!((report.restored, report.failed.len()), (1, 2), "{report:?}");
     let attempts = attempts.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(attempts.iter().take(3).all(|&(_, id)| id == primary));
     for (hash, expected) in [
         (a.hash, vec![primary, local, local]),
-        (b.hash, vec![local, local, primary]),
-        (c.hash, vec![local]),
+        (b.hash, vec![primary, local, local]),
+        (c.hash, vec![primary, local]),
     ] {
         let actual: Vec<_> = attempts
             .iter()

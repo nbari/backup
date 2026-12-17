@@ -713,7 +713,7 @@ impl ScanPacking {
                 if let Some(hook) = &self.run.hooks.before_seal_lookup {
                     hook()?;
                 }
-                let (lacking, source) = self.run.chunk_supply(hash, 0)?;
+                let (lacking, source) = self.run.chunk_supply(hash, (i64::MIN, 0))?;
                 Ok(match source {
                     Some(source) => std::ops::ControlFlow::Break((lacking, source)),
                     None => std::ops::ControlFlow::Continue(!lacking.is_empty()),

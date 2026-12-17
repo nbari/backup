@@ -15,10 +15,13 @@ pub(super) const LOCATIONS: &[&str] = &[
     COPY_LOCATIONS,
     COPY_PACKS,
     COPY_HOLDERS,
+    FIND_FIRST_HOLDERS,
+    FIND_CHUNK_HOLDERS,
     PREFER_PACKS,
     RECORD_FILE_PACKS,
     COUNT_FILE_PACKS,
     RANK_PACKS,
+    RANK_HOLDERS,
 ];
 
 queries! {
@@ -62,18 +65,32 @@ queries! {
         SELECT p.pack_id, p.hash, p.len, 9223372036854775807, 0
         FROM RestoreLocations loc CROSS JOIN Packs p ON p.pack_id = loc.pack GROUP BY loc.pack";
 
-    COPY_HOLDERS = "INSERT INTO RestoreHolders
-        SELECT pc.pack_id, pc.dest_id FROM RestorePacks p
-        CROSS JOIN PackCopies pc ON pc.pack_id = p.id WHERE pc.state IN ('uploaded', 'verified')";
+    ADD_READER = "INSERT INTO RestoreReaders(dest) VALUES (?1)";
 
-    PREFER_PACKS = "UPDATE RestoreChunks AS c SET preferred_pack = coalesce((
-            SELECT loc.pack FROM RestoreLocations loc WHERE loc.chunk = c.chunk
-                AND EXISTS (SELECT 1 FROM RestoreHolders h WHERE h.pack = loc.pack)
+    READER_DOWN = "UPDATE RestoreReaders SET down = 1 WHERE dest = ?1";
+
+    COPY_HOLDERS = "INSERT INTO RestoreHolders(pack, dest)
+        SELECT pc.pack_id, pc.dest_id FROM RestorePacks p
+        CROSS JOIN PackCopies pc ON pc.pack_id = p.id
+        CROSS JOIN RestoreReaders r ON r.dest = pc.dest_id
+        WHERE pc.state IN ('uploaded', 'verified')";
+
+    FIND_FIRST_HOLDERS = "UPDATE RestorePacks AS p SET first_holder = (
+            SELECT min(h.dest) FROM RestoreHolders h WHERE h.pack = p.id
+        )";
+
+    FIND_CHUNK_HOLDERS = "UPDATE RestoreChunks AS c SET first_holder = (
+            SELECT min(p.first_holder) FROM RestoreLocations loc
+            CROSS JOIN RestorePacks p ON p.id = loc.pack WHERE loc.chunk = c.chunk
+        )";
+
+    // Walk the chunk's encodings in order to break ties, including when
+    // the chunk has no counted holder.
+    PREFER_PACKS = "UPDATE RestoreChunks AS c SET preferred_pack = (
+            SELECT loc.pack FROM RestoreLocations loc CROSS JOIN RestorePacks p ON p.id = loc.pack
+            WHERE loc.chunk = c.chunk AND p.first_holder IS c.first_holder
             ORDER BY loc.encoding, loc.pack LIMIT 1
-        ), (
-            SELECT loc.pack FROM RestoreLocations loc WHERE loc.chunk = c.chunk
-            ORDER BY loc.encoding, loc.pack LIMIT 1
-        ))";
+        )";
 
     // The indexed pairs keep shared chunks from counting a pack twice for
     // one file. Each pack takes its shortest file span and its single-pack count.
@@ -92,9 +109,39 @@ queries! {
 
     ADD = "INSERT INTO RestoreFiles(id, hash) VALUES (?1, ?2)";
 
-    NEXT_PACK = "SELECT id, hash, len FROM RestorePacks WHERE queued ORDER BY priority, weight DESC, id LIMIT 1";
+    RANK_HOLDERS = "UPDATE RestoreHolders AS h SET (priority, weight) = (
+            SELECT priority, weight FROM RestorePacks p WHERE p.id = h.pack
+        )";
+
+    NEXT_COUNTED = "SELECT p.id, p.hash, p.len, r.dest
+        FROM RestoreReaders r CROSS JOIN RestorePacks p ON p.id = (
+            SELECT h.pack FROM RestoreHolders h WHERE h.queued AND h.dest = r.dest
+            ORDER BY h.priority, h.weight DESC, h.pack LIMIT 1
+        ) ORDER BY r.down, r.dest LIMIT 1";
+
+    NEXT_UNRECORDED = "SELECT id, hash, len, NULL FROM RestorePacks
+        WHERE queued ORDER BY priority, weight DESC, id LIMIT 1";
+
+    DEQUEUE_HOLDER = "UPDATE RestoreHolders SET queued = 0 WHERE pack = ?1 AND dest = ?2";
 
     DEQUEUE_PACK = "UPDATE RestorePacks SET queued = 0 WHERE id = ?1";
+
+    QUEUE_HOLDERS = "UPDATE RestoreHolders SET queued = ?2 WHERE pack = ?1";
+
+    NEEDS_PACK = "SELECT EXISTS (
+        SELECT 1 FROM RestoreLocations l CROSS JOIN RestoreChunks c USING (chunk)
+        WHERE l.pack = ?1 AND NOT c.done
+    )";
+
+    // Wait for this decode if it could finish all the chunks the next pack needs.
+    PREFETCH_NEEDED = "SELECT EXISTS (
+        SELECT 1 FROM RestoreLocations l CROSS JOIN RestoreChunks c USING (chunk)
+        WHERE l.pack = ?1 AND NOT c.done AND NOT EXISTS (
+            SELECT 1 FROM RestoreLocations have
+            WHERE have.chunk = l.chunk AND have.pack = ?2
+                AND have.offset >= ?3 AND have.offset < ?4
+        )
+    )";
 
     HOLDER = "SELECT EXISTS (SELECT 1 FROM RestoreHolders WHERE pack = ?1 AND dest = ?2)";
 

@@ -6,7 +6,7 @@ use crate::{
         create::{CreateBackupRequest, created},
         pack::{PackBuilder, repack},
         recover::Recovery,
-        restore::{RestoreOptions, restore, select},
+        restore::{RestoreOptions, RestoreReport, restore, select},
         testing::{namespace_dir, set_destinations},
     },
     storage::{
@@ -23,6 +23,7 @@ use rusqlite::{Connection, params};
 use std::{
     os::unix::fs::{FileExt, PermissionsExt},
     sync::atomic::AtomicUsize,
+    time::Duration,
 };
 
 struct PackBackup {
@@ -36,6 +37,10 @@ struct PackBackup {
 
 impl PackBackup {
     fn new(dests: usize) -> Result<Self> {
+        Self::with_remote(dests, None)
+    }
+
+    fn with_remote(dests: usize, remote: Option<&str>) -> Result<Self> {
         let root = TempRoot::new()?;
         let paths = TestPaths::new(root.path());
         let sources = paths.sources();
@@ -50,7 +55,11 @@ impl PackBackup {
             config_dir: root.path().to_path_buf(),
             directories: sources.clone(),
             files: Vec::new(),
-            destinations: destinations.iter().map(|path| escaped_path(path)).collect(),
+            destinations: destinations
+                .iter()
+                .map(|path| escaped_path(path))
+                .chain(remote.map(str::to_owned))
+                .collect(),
         })?;
         let phrase = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let keys = backup_keys(&phrase)?;
@@ -128,7 +137,7 @@ impl PackBackup {
         Ok(fs::read(output.path().join(path.strip_prefix("/")?))?)
     }
 
-    async fn restore_into(&self, version: i64, output: &Path) -> Result<()> {
+    async fn restore_into(&self, version: i64, output: &Path) -> Result<RestoreReport> {
         let selection =
             select(self.root.path(), "pack", None, Some(version))?.context("missing version")?;
         let phrase = Mnemonic::parse_in_normalized(Language::English, &self.phrase)?;
@@ -144,7 +153,7 @@ impl PackBackup {
         )
         .await?;
         assert_eq!(report.restored, report.selected);
-        Ok(())
+        Ok(report)
     }
 
     fn catalog(&self) -> Result<SqliteCatalog> {
@@ -2691,5 +2700,190 @@ async fn scan_records_multiple_batches_and_restores_each_version() -> Result<()>
             version < 3
         );
     }
+    Ok(())
+}
+
+fn add_disk(backup: &PackBackup, name: &str) -> Result<()> {
+    use crate::engine::edit::{EditBackupRequest, edit};
+
+    edit(EditBackupRequest {
+        name: "pack".into(),
+        config_dir: backup.root.path().to_path_buf(),
+        add_directories: Vec::new(),
+        add_files: Vec::new(),
+        add_destinations: vec![escaped_path(&backup.root.path().join(name))],
+        remove_directories: Vec::new(),
+        remove_files: Vec::new(),
+        remove_destinations: Vec::new(),
+        remove_destination_ids: Vec::new(),
+        ask_phrase: None,
+    })?;
+    Ok(())
+}
+
+async fn repair_new_disk(backup: &PackBackup, version: i64) -> Result<()> {
+    use crate::engine::verify::{Depth, verify_to};
+
+    add_disk(backup, "repair-disk")?;
+    let root = backup.root.path();
+    let report = verify_to(
+        root,
+        "pack",
+        Some(CatalogLock::try_acquire(root, "pack")?),
+        Some(wkey::cached_keys(root, "pack")?),
+        Depth::Size,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        (report.missing, report.repaired_by_copy),
+        (0, 1),
+        "{:?}",
+        report.troubles
+    );
+    let seals = backup.catalog()?.version_seals(version)?;
+    assert_eq!(seals.len(), 6);
+    assert!(
+        seals
+            .iter()
+            .all(|seal| seal.held_at.is_some() && seal.sealed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resalted_disk_packs_supply_restore_backfill_and_repair_before_s3() -> Result<()> {
+    use crate::storage::s3::mock::{self, Reply};
+    use rand::RngExt;
+    use std::sync::atomic::AtomicBool;
+
+    let prefix = format!("resalted-{:016x}", rand::random::<u64>());
+    let backup = PackBackup::with_remote(2, Some(&format!("s3://mock/bucket/{prefix}")))?;
+    let [a, b] = backup.destinations.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let away_a = backup.root.path().join("away-a");
+    let away_b = backup.root.path().join("away-b");
+    let path = backup.source()?.join("file");
+    let bytes: Vec<u8> = rand::rng().random_iter().take(6 * 1024 * 1024).collect();
+    fs::write(&path, &bytes)?;
+    fs::rename(a, &away_a)?;
+    fs::rename(b, &away_b)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + Duration::from_millis(50)).await;
+    let first = backup.run().await?;
+    assert_eq!((first.version, first.stored_packs), (1, 1));
+    let catalog = backup.catalog()?;
+    let seals = catalog.version_seals(first.version)?;
+    assert_eq!(
+        seals.iter().map(|seal| seal.sealed).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+
+    fs::rename(away_a, a)?;
+    fs::rename(away_b, b)?;
+    let second = backup.run().await?;
+    assert_eq!(
+        (second.version, second.read_files, second.stored_packs),
+        (2, 0, 1)
+    );
+    assert!(
+        catalog
+            .version_seals(second.version)?
+            .iter()
+            .all(|seal| seal.sealed)
+    );
+    let packs = backup.store(0)?.list_packs().await?;
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs, backup.store(1)?.list_packs().await?);
+    assert_eq!(count(&backup.raw()?, "Packs")?, 2);
+
+    let state = Arc::new((AtomicUsize::new(0), AtomicBool::new(false)));
+    let watched = Arc::downgrade(&state);
+    mock::shared().0.add_hook(move |request, _| {
+        if request.method == "GET"
+            && request.key.starts_with(&prefix)
+            && request.key.contains("/packs/")
+        {
+            let state = watched.upgrade()?;
+            state.0.fetch_add(1, Ordering::Relaxed);
+            if state.1.load(Ordering::Relaxed) {
+                return Some(Reply::error(403, "AccessDenied").into());
+            }
+        }
+        None
+    });
+    assert_eq!(backup.restored(first.version, &path).await?, bytes);
+    assert_eq!(state.0.load(Ordering::Relaxed), 0);
+
+    add_disk(&backup, "fourth")?;
+    let fourth = backup.run().await?;
+    assert_eq!(
+        (fourth.version, fourth.read_files, fourth.stored_packs),
+        (3, 0, 1)
+    );
+    assert_eq!(state.0.load(Ordering::Relaxed), 0);
+
+    state.1.store(true, Ordering::Relaxed);
+    add_disk(&backup, "fifth")?;
+    let fifth = backup.run().await?;
+    assert_eq!(
+        (fifth.version, fifth.read_files, fifth.stored_packs),
+        (4, 0, 1)
+    );
+    let seals = catalog.version_seals(fifth.version)?;
+    assert_eq!(seals.len(), 5);
+    assert!(
+        seals
+            .iter()
+            .all(|seal| seal.held_at.is_some() && seal.sealed)
+    );
+    assert_eq!(state.0.load(Ordering::Relaxed), 0);
+
+    repair_new_disk(&backup, fifth.version).await?;
+
+    fs::write(&path, b"updated file contents")?;
+    let changed = backup.run().await?;
+    assert_eq!(changed.version, 5);
+    assert_eq!(
+        backup.restored(changed.version, &path).await?,
+        b"updated file contents"
+    );
+    assert_eq!(backup.restored(fifth.version, &path).await?, bytes);
+    assert_eq!(state.0.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_readded_disk_restores_from_its_counted_replacement_before_the_old_pack() -> Result<()> {
+    let backup = PackBackup::new(2)?;
+    let [a, b] = backup.destinations.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let path = backup.source()?.join("file");
+    let bytes = b"bytes retained by the old pack and its replacement";
+    fs::write(&path, bytes)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + Duration::from_millis(50)).await;
+    let first = backup.run().await?;
+    let original = backup.store(1)?.list_packs().await?;
+    assert_eq!(original.len(), 1);
+
+    set_destinations(backup.root.path(), "pack", &[a])?;
+    set_destinations(backup.root.path(), "pack", &[a, b])?;
+    let second = backup.run().await?;
+    assert_eq!(second.version, first.version + 1);
+    assert_eq!(second.read_files, 0);
+    let packs = backup.store(1)?.list_packs().await?;
+    assert_eq!(packs.len(), 2);
+    assert!(packs.iter().any(|pack| original.contains(pack)));
+
+    fs::rename(a, backup.root.path().join("away-a"))?;
+    let output = TempRoot::new()?;
+    let report = backup.restore_into(second.version, output.path()).await?;
+    assert_eq!(report.restored, 1);
+    assert_eq!(report.unrecorded, 0);
+    assert_eq!(
+        fs::read(output.path().join(path.strip_prefix("/")?))?,
+        bytes
+    );
     Ok(())
 }

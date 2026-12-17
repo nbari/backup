@@ -39,7 +39,7 @@ CREATE TABLE RestoreWork (
 CREATE INDEX restore_by_chunk ON RestoreWork(chunk, file, seq);
 CREATE TABLE RestoreChunks (
     chunk INTEGER PRIMARY KEY, hash BLOB NOT NULL, size INTEGER NOT NULL,
-    done INTEGER NOT NULL DEFAULT 0, preferred_pack INTEGER
+    done INTEGER NOT NULL DEFAULT 0, first_holder INTEGER, preferred_pack INTEGER
 );
 CREATE TABLE RestoreLocations (
     pack INTEGER, offset INTEGER, encoding INTEGER, chunk INTEGER,
@@ -48,14 +48,20 @@ CREATE TABLE RestoreLocations (
 ) WITHOUT ROWID;
 CREATE INDEX restore_location_lengths ON RestoreLocations(pack, offset, len);
 CREATE INDEX restore_by_encoding ON RestoreLocations(chunk, encoding, pack);
+CREATE INDEX restore_chunk_pack ON RestoreLocations(chunk, pack, offset);
 CREATE TABLE RestorePacks (
     id INTEGER PRIMARY KEY, hash BLOB NOT NULL, len INTEGER NOT NULL,
-    priority INTEGER NOT NULL, weight INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 1
+    priority INTEGER NOT NULL, weight INTEGER NOT NULL, queued INTEGER NOT NULL DEFAULT 1,
+    first_holder INTEGER
 );
 CREATE INDEX restore_pack_order ON RestorePacks(priority, weight DESC, id) WHERE queued;
+CREATE TABLE RestoreReaders (dest INTEGER PRIMARY KEY, down INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX restore_reader_order ON RestoreReaders(down, dest);
 CREATE TABLE RestoreHolders (
-    pack INTEGER, dest INTEGER, PRIMARY KEY(pack, dest)
+    pack INTEGER, dest INTEGER, priority INTEGER, weight INTEGER,
+    queued INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(pack, dest)
 ) WITHOUT ROWID;
+CREATE INDEX restore_holder_order ON RestoreHolders(dest, priority, weight DESC, pack) WHERE queued;
 CREATE TABLE RestoreFilePacks (
     file INTEGER, pack INTEGER, PRIMARY KEY(file, pack)
 ) WITHOUT ROWID;
@@ -76,6 +82,7 @@ pub(super) struct Plan {
 
 pub(super) struct Pack {
     pub id: i64,
+    pub holder: Option<i64>,
     pub hash: PackHash,
     pub len: u64,
 }
@@ -138,8 +145,14 @@ impl Plan {
         Ok(())
     }
 
-    pub fn build(&self) -> Result<()> {
+    pub fn build(&self, readers: impl IntoIterator<Item = i64>) -> Result<()> {
         let conn = self.conn();
+        {
+            let mut insert = conn.prepare_cached(sql::ADD_READER)?;
+            for id in readers {
+                insert.execute([id])?;
+            }
+        }
         for query in sql::MANIFESTS {
             conn.execute(query, [])?;
         }
@@ -156,25 +169,73 @@ impl Plan {
         Ok(())
     }
 
-    pub fn next_pack(&self) -> Result<Option<Pack>> {
-        let pack = self
-            .conn()
-            .prepare_cached(sql::NEXT_PACK)?
-            .query_row([], |row| {
-                Ok(Pack {
-                    id: row.get(0)?,
-                    hash: PackHash::from_bytes(row.get(1)?),
-                    len: unsigned(row, 2)?,
+    pub fn peek_pack(&self) -> Result<Option<Pack>> {
+        let conn = self.conn();
+        let next = |query| {
+            conn.prepare_cached(query)?
+                .query_row([], |row| {
+                    Ok(Pack {
+                        id: row.get(0)?,
+                        hash: PackHash::from_bytes(row.get(1)?),
+                        len: unsigned(row, 2)?,
+                        holder: row.get(3)?,
+                    })
                 })
-            })
-            .optional()?;
-        if let Some(pack) = &pack {
-            self.conn()
-                .prepare_cached(sql::DEQUEUE_PACK)?
-                .execute([pack.id])?;
-            self.remove_invalid(pack)?;
+                .optional()
+        };
+        if let Some(pack) = next(sql::NEXT_COUNTED)? {
+            Ok(Some(pack))
+        } else {
+            Ok(next(sql::NEXT_UNRECORDED)?)
         }
-        Ok(pack)
+    }
+
+    pub fn take_pack(&self, pack: &Pack) -> Result<()> {
+        let conn = self.conn();
+        if let Some(holder) = pack.holder {
+            conn.prepare_cached(sql::DEQUEUE_HOLDER)?
+                .execute([pack.id, holder])?;
+        } else {
+            conn.prepare_cached(sql::DEQUEUE_PACK)?.execute([pack.id])?;
+        }
+        Ok(())
+    }
+
+    pub fn finish_pack(&self, pack: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.prepare_cached(sql::DEQUEUE_PACK)?.execute([pack])?;
+        conn.prepare_cached(sql::QUEUE_HOLDERS)?
+            .execute(params![pack, false])?;
+        Ok(())
+    }
+
+    pub fn needs_pack(&self, pack: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached(sql::NEEDS_PACK)?
+            .query_row([pack], |row| row.get(0))?)
+    }
+
+    pub fn reader_down(&self, id: i64) -> Result<()> {
+        self.conn()
+            .prepare_cached(sql::READER_DOWN)?
+            .execute([id])?;
+        Ok(())
+    }
+
+    pub fn prefetch_needed(&self, next: i64, current: i64, range: &Range<u64>) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached(sql::PREFETCH_NEEDED)?
+            .query_row(
+                params![
+                    next,
+                    current,
+                    i64::try_from(range.start)?,
+                    i64::try_from(range.end)?
+                ],
+                |row| row.get(0),
+            )?)
     }
 
     pub fn holder(&self, pack: i64, dest: i64) -> Result<bool> {
@@ -230,7 +291,7 @@ impl Plan {
         Ok(page.into_iter())
     }
 
-    fn remove_invalid(&self, pack: &Pack) -> Result<()> {
+    pub fn remove_invalid(&self, pack: &Pack) -> Result<()> {
         let bounds = params![
             pack.id,
             i64::try_from(MIN_ENCODING_LEN)?,
@@ -316,8 +377,10 @@ impl Plan {
                 Ok(())
             })?;
             let mut queue = conn.prepare_cached(sql::QUEUE_PACK)?;
+            let mut holders = conn.prepare_cached(sql::QUEUE_HOLDERS)?;
             for_id(&conn, sql::RETRY_PACKS, |id| {
                 queue.execute([id])?;
+                holders.execute(params![id, true])?;
                 Ok(())
             })?;
             for_id(&conn, sql::LOST_FILES, |id| {
@@ -615,7 +678,7 @@ mod tests {
         );
         let plan = Plan::new(&catalog, scratch.path())?;
         plan.add(0, hash)?;
-        plan.build()?;
+        plan.build([])?;
         assert_eq!(
             plan.conn()
                 .pragma_query_value(None, "temp_store", |row| row.get::<_, i64>(0))?,

@@ -111,7 +111,7 @@ impl PackRun {
             self.copy_counted().await?;
         }
         if self.has_missing().await? {
-            result.taken += self.copy_for_repair(None, true).await?;
+            result.taken += self.copy_unrecorded().await?;
         }
         result.copied = self.copied().await;
         if self.has_missing().await? {
@@ -139,13 +139,13 @@ impl PackRun {
     }
 
     async fn copy_counted(&self) -> Result<()> {
-        self.copy_for_repair(None, false).await?;
+        self.copy_for_repair(None).await?;
         while let Some(pack) = self
             .work
             .if_open(crate::db::sqlite::PackWork::next_loss)?
             .flatten()
         {
-            self.copy_for_repair(Some(pack), false).await?;
+            self.copy_for_repair(Some(pack)).await?;
         }
         self.flush_backfills().await
     }
@@ -184,25 +184,42 @@ impl PackRun {
             .collect()
     }
 
-    async fn copy_for_repair(
-        &self,
-        affected: Option<(i64, i64)>,
-        unrecorded: bool,
-    ) -> Result<usize> {
+    async fn copy_for_repair(&self, affected: Option<(i64, i64)>) -> Result<()> {
+        if let Some((lost, _)) = affected {
+            self.work.with(|work| work.prepare_alternatives(lost))?;
+        }
+        for &reader in self.admitted.iter() {
+            self.copy_from_reader(reader, affected).await?;
+        }
+        Ok(())
+    }
+
+    async fn copy_from_reader(&self, reader: i64, affected: Option<(i64, i64)>) -> Result<()> {
         let mut after = 0;
-        let before = self.copied().await;
         loop {
             let mut active = self.active();
             if let Some((_, dest)) = affected {
                 active.retain(|target| *target == dest);
             }
-            if active.is_empty() {
+            if active.iter().all(|&target| target == reader)
+                || self
+                    .writer
+                    .lock()
+                    .await
+                    .unreadable_holders
+                    .contains(&reader)
+            {
                 break;
             }
+            let work = self.work.clone();
             let page = self
                 .recorder
                 .call(move |catalog| {
-                    catalog.repair_packs_page(after, &active, affected.map(|(pack, _)| pack))
+                    if affected.is_some() {
+                        work.with(|work| work.alternatives_page(reader, after, &active))
+                    } else {
+                        catalog.counted_packs_page(reader, after, &active)
+                    }
                 })
                 .await?;
             if page.is_empty() {
@@ -211,21 +228,39 @@ impl PackRun {
             for pack in page {
                 after = pack.id;
                 let mut batches = self.backfills.lock().await;
-                if unrecorded {
-                    self.take_pack(&mut batches, &pack, None).await?;
-                } else {
-                    let supply = Supply::Repair(affected.map(|(_, dest)| dest));
-                    Box::pin(self.copy_pack(&mut batches, &pack, supply)).await?;
-                    let mut writes = self.writer.lock().await;
-                    for (lost, dest) in writes.late_losses.drain() {
-                        self.work.with(|work| work.queue_loss(lost, dest))?;
-                    }
+                let supply = Supply::Repair(affected.map(|(_, dest)| dest));
+                Box::pin(self.copy_pack(&mut batches, reader, &pack, supply)).await?;
+                let mut writes = self.writer.lock().await;
+                for (lost, dest) in writes.late_losses.drain() {
+                    self.work.with(|work| work.queue_loss(lost, dest))?;
                 }
             }
         }
-        if unrecorded {
-            self.flush_backfills().await?;
+        Ok(())
+    }
+
+    async fn copy_unrecorded(&self) -> Result<usize> {
+        let mut after = 0;
+        let before = self.copied().await;
+        loop {
+            let active = self.active();
+            if active.is_empty() {
+                break;
+            }
+            let page = self
+                .recorder
+                .call(move |catalog| catalog.unrecorded_packs_page(after, &active))
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for pack in page {
+                after = pack.id;
+                self.take_pack(&mut *self.backfills.lock().await, &pack, None)
+                    .await?;
+            }
         }
+        self.flush_backfills().await?;
         Ok(self.copied().await - before)
     }
 

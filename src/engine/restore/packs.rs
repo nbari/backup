@@ -274,24 +274,36 @@ impl<'a, 'b> Reads<'a, 'b> {
         });
     }
 
-    fn prefetch_next_pack(&mut self, pack: &Pack) -> Result<()> {
-        if self.ahead.is_some() || self.plan.bytes_needed(pack.id)? == 0 {
+    fn prefetch_next_pack(
+        &mut self,
+        pack: &Pack,
+        current: &Pack,
+        range: &Range<u64>,
+    ) -> Result<()> {
+        if pack.id == current.id
+            || (current.holder.is_some() && pack.holder.is_none())
+            || !self.plan.prefetch_needed(pack.id, current.id, range)?
+        {
             return Ok(());
         }
-        for recorded in [true, false] {
-            for source in self.context.sources {
-                if self.down.contains(&source.id)
-                    || self.plan.holder(pack.id, source.id)? != recorded
-                {
-                    continue;
-                }
+        for source in self.context.sources {
+            if !self.down.contains(&source.id) && self.has_turn(pack, source)? {
+                self.plan.remove_invalid(pack)?;
                 if let Some(request) = self.request(pack, source, 0)? {
                     self.prefetch(source, request);
                 }
-                return Ok(());
+                break;
             }
         }
         Ok(())
+    }
+
+    fn has_turn(&self, pack: &Pack, source: &Source) -> Result<bool> {
+        if let Some(holder) = pack.holder {
+            Ok(holder == source.id)
+        } else {
+            Ok(!self.plan.holder(pack.id, source.id)?)
+        }
     }
 
     fn request(&self, pack: &Pack, source: &Source, start: u64) -> Result<Option<Request>> {
@@ -318,23 +330,49 @@ impl<'a, 'b> Reads<'a, 'b> {
         None
     }
 
-    /// Try reachable destinations first, with recorded holders first in each group.
+    /// The plan queues each counted location before offering any off-record reads.
     pub async fn read_pack(
         &mut self,
         pack: &Pack,
         next: Option<&Pack>,
+        consume: impl FnMut(i64, &[u8], bool) -> Result<()>,
+    ) -> Result<()> {
+        self.plan.remove_invalid(pack)?;
+        if !self.plan.needs_pack(pack.id)? {
+            return self.plan.finish_pack(pack.id);
+        }
+        let mut sources = Vec::new();
+        for source in self.context.sources {
+            if self.has_turn(pack, source)? {
+                sources.push(source);
+            }
+        }
+        sources.sort_by_key(|source| self.down.contains(&source.id));
+        self.read_sources(
+            pack,
+            next,
+            sources,
+            u8::from(pack.holder.is_none()),
+            consume,
+        )
+        .await?;
+        if !self.plan.needs_pack(pack.id)? {
+            self.plan.finish_pack(pack.id)?;
+        }
+        Ok(())
+    }
+
+    async fn read_sources(
+        &mut self,
+        pack: &Pack,
+        next: Option<&Pack>,
+        sources: Vec<&Source>,
+        priority: u8,
         mut consume: impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<()> {
-        // Snapshot the order so a newly failed source is tried only once.
-        let mut sources = Vec::with_capacity(self.context.sources.len());
-        for source in self.context.sources {
-            let recorded = self.plan.holder(pack.id, source.id)?;
-            sources.push((self.down.contains(&source.id), u8::from(!recorded), source));
-        }
-        sources.sort_by_key(|&(down, priority, _)| (down, priority));
         let mut prefetched_through = None;
-        for (_, priority, source) in sources {
-            if self.plan.bytes_needed(pack.id)? == 0 {
+        for source in sources {
+            if !self.plan.needs_pack(pack.id)? {
                 break;
             }
             let read = self
@@ -457,7 +495,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                         if let Some(ahead) = self.request(pack, source, end)? {
                             self.prefetch(source, ahead);
                         } else if let Some(next) = next {
-                            self.prefetch_next_pack(next)?;
+                            self.prefetch_next_pack(next, pack, &request.range)?;
                         }
                     }
                     if self
@@ -602,9 +640,9 @@ impl<'a, 'b> Reads<'a, 'b> {
         // A connection failure ends this source's attempt for the pack.
         let range = if down { 0..pack.len } else { range };
         self.plan.range_error(pack.id, range, priority, &reason)?;
-        if down {
+        if down && self.down.insert(source.id) {
             tracing::debug!(destination = %source.name, %reason, "deprioritizing restore source after a connection failure");
-            self.down.insert(source.id);
+            self.plan.reader_down(source.id)?;
         }
         Ok(down)
     }
@@ -723,8 +761,8 @@ mod tests {
         let files = context.catalog.restore_entries(1)?;
         let entry = files.first().context("missing file on record")?;
         plan.add(0, entry.hash)?;
-        plan.build()?;
-        let pack = plan.next_pack()?.context("missing pack in plan")?;
+        plan.build(context.sources.iter().map(|source| source.id))?;
+        let pack = plan.peek_pack()?.context("missing pack in plan")?;
         Ok((plan, pack))
     }
 
@@ -754,11 +792,17 @@ mod tests {
                 async {
                     reads.prefetch(alternate, request);
                     reads
-                        .read_pack(&pack, None, |_, bytes, unrecorded| {
-                            assert_eq!(bytes, CONTENT);
-                            assert!(unrecorded);
-                            Ok(())
-                        })
+                        .read_sources(
+                            &pack,
+                            None,
+                            sources.iter().collect(),
+                            0,
+                            |_, bytes, unrecorded| {
+                                assert_eq!(bytes, CONTENT);
+                                assert!(unrecorded);
+                                Ok(())
+                            },
+                        )
                         .await
                 },
             )
@@ -801,7 +845,7 @@ mod tests {
                 async {
                     reads.prefetch(alternate, request);
                     reads
-                        .read_pack(&pack, None, |_, _, _| {
+                        .read_sources(&pack, None, sources.iter().collect(), 0, |_, _, _| {
                             anyhow::bail!("expected corrupt bytes")
                         })
                         .await
