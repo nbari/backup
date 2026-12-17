@@ -678,11 +678,7 @@ async fn a_repack_put_before_a_stop_is_counted_by_the_next_run() -> Result<()> {
     // The process stopped after creating the pack and before recording its copy.
     assert!(
         catalog
-            .pack_entries(
-                fixture.original.cursor.1,
-                fixture.target_id,
-                Supply::Repair(None)
-            )?
+            .pack_entries(fixture.original.cursor.1, fixture.target_id, Supply::Repair)?
             .iter()
             .any(|entry| entry.chunk == fixture.chunk)
     );

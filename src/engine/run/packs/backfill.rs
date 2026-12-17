@@ -104,7 +104,7 @@ impl PackRun {
             let Some(PackLocation { dest, pack }) = source else {
                 return Ok(true);
             };
-            Box::pin(self.copy_pack(&mut batches, dest, &pack, Supply::Live(Some(hash)))).await?;
+            Box::pin(self.copy_pack(&mut batches, dest, &pack, hash)).await?;
             let active = self.active();
             if lacking
                 .iter()
@@ -116,12 +116,12 @@ impl PackRun {
         }
     }
 
-    pub(super) async fn copy_pack(
+    async fn copy_pack(
         &self,
         batches: &mut Batches,
         reader: i64,
         source: &PackSource,
-        supply: Supply,
+        chunk: ChunkHash,
     ) -> Result<()> {
         let Some((index, holder)) = self
             .targets
@@ -135,9 +135,7 @@ impl PackRun {
             return Ok(());
         }
         let mut targets = self.active();
-        if let Supply::Repair(Some(dest)) = supply {
-            targets.retain(|target| *target == dest);
-        } else if !targets.is_empty() && matches!(supply, Supply::Live(_)) {
+        if !targets.is_empty() {
             self.work
                 .with(|work| work.new_plans(source.hash, reader, &mut targets))?;
         }
@@ -148,18 +146,9 @@ impl PackRun {
         if let Some(plans) = &self.hooks.pack_plans {
             plans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut selections = self.selections(batches, source, targets, supply).await?;
-        if matches!(supply, Supply::Repair(None)) {
-            if !selections.is_empty() {
-                self.work.with(|work| {
-                    for selection in &mut selections {
-                        work.new_plans(source.hash, reader, &mut selection.targets)?;
-                    }
-                    Ok(())
-                })?;
-            }
-            selections.retain(|selection| !selection.targets.is_empty());
-        }
+        let selections = self
+            .selections(batches, source, targets, Supply::Live(Some(chunk)))
+            .await?;
         if !selections.is_empty() {
             self.copy_selections(batches, source, (index, holder), selections)
                 .await?;
@@ -193,20 +182,9 @@ impl PackRun {
                 found => failure = Some(found.map(|_| ())),
             }
         }
-        // Give another counted holder a chance to supply the whole pack by name.
-        let defer_whole = self.repair
-            && matches!(failure, Some(BlobCopy::Damaged))
-            && self.has_other_holder(source.id, holder.id).await?;
         if !matches!(failure, Some(BlobCopy::Gone)) {
-            self.read_ranges(
-                batches,
-                source,
-                holder,
-                &mut selections,
-                &mut failure,
-                defer_whole,
-            )
-            .await?;
+            self.read_ranges(batches, source, holder, &mut selections, &mut failure)
+                .await?;
         }
         if let Some(found) = failure
             && let Some(spool) = self.holder_failed(source, index, holder, found).await?
@@ -216,27 +194,6 @@ impl PackRun {
         Ok(())
     }
 
-    async fn has_other_holder(&self, pack: i64, reader: i64) -> Result<bool> {
-        let readers = {
-            let writes = self.writer.lock().await;
-            self.admitted
-                .iter()
-                .copied()
-                .filter(|&dest| {
-                    dest != reader
-                        && !writes.unreadable_holders.contains(&dest)
-                        && !writes.bad_copies.contains(&(pack, dest))
-                })
-                .collect::<Vec<_>>()
-        };
-        if readers.is_empty() {
-            return Ok(false);
-        }
-        self.recorder
-            .call(move |catalog| catalog.has_counted_holder(pack, &readers))
-            .await
-    }
-
     async fn can_read(&self, source: &PackSource, holder: &Target) -> bool {
         let writes = self.writer.lock().await;
         !writes.unreadable_holders.contains(&holder.id)
@@ -244,30 +201,25 @@ impl PackRun {
     }
 
     #[cfg(test)]
-    fn count_read(&self) {
+    pub(super) fn count_read(&self) {
         if let Some(attempts) = &self.hooks.read_attempts {
             attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    async fn read_ranges(
+    pub(super) async fn read_ranges(
         &self,
         batches: &mut Batches,
         source: &PackSource,
         holder: &Target,
         selections: &mut Vec<Selection>,
         failure: &mut Option<BlobCopy<()>>,
-        defer_whole: bool,
     ) -> Result<()> {
         let scratch = &self.sealing.scratch;
         let mut whole = None;
         for mut selection in std::mem::take(selections) {
             if let Some(spool) = &whole {
                 self.supply_selection(batches, spool, selection).await?;
-                continue;
-            }
-            if defer_whole && selection.whole {
-                selections.push(selection);
                 continue;
             }
             #[cfg(test)]
@@ -491,7 +443,7 @@ impl PackRun {
         self.write_copies(&mut writes, spool, &to).await
     }
 
-    async fn holder_failed(
+    pub(super) async fn holder_failed(
         &self,
         source: &PackSource,
         index: usize,
@@ -550,7 +502,7 @@ impl PackRun {
         Ok(None)
     }
 
-    async fn lose_holder(
+    pub(super) async fn lose_holder(
         &self,
         source: &PackSource,
         holder: &Target,
@@ -568,9 +520,8 @@ impl PackRun {
         self.recorder
             .call(move |catalog| catalog.record_pack_lost(hash, dest))
             .await?;
+        self.work.with(|work| work.queue_loss(source.id, dest))?;
         let mut writes = self.writer.lock().await;
-        writes.late_losses.insert((source.id, dest));
-        writes.bad_copies.insert((source.id, dest));
         writes.lost_copies += 1;
         writes.damaged_copies += usize::from(damaged);
         salvage?;
@@ -608,7 +559,7 @@ impl PackRun {
 }
 
 pub(super) struct Selection {
-    whole: bool,
+    pub(super) whole: bool,
     entries: Vec<PackEntry>,
-    targets: Vec<i64>,
+    pub(super) targets: Vec<i64>,
 }

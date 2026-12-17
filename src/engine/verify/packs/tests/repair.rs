@@ -1045,7 +1045,7 @@ async fn a_changed_source_supplies_only_chunks_that_match_recorded_content() -> 
 }
 
 #[tokio::test]
-async fn an_unreadable_holder_is_skipped_after_whole_and_range_attempts() -> Result<()> {
+async fn an_unreadable_holder_keeps_its_copies_after_whole_and_range_attempts() -> Result<()> {
     let (backup, prefix) = remote_backup()?;
     backup.run().await?;
     fs::write(backup.source.join("b"), b"another pack")?;
@@ -1065,7 +1065,7 @@ async fn an_unreadable_holder_is_skipped_after_whole_and_range_attempts() -> Res
         ..Hooks::default()
     };
     let report = HOOKS.scope(hooks, backup.repair(Depth::Size)).await?;
-    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(reads.load(Ordering::Relaxed), 4);
     assert!(
         report
             .troubles
@@ -1504,8 +1504,8 @@ async fn repair_uses_the_whole_read_when_a_provider_ignores_range() -> Result<()
             return None;
         }
         if !req.headers.contains_key("range") {
-            confirm.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return (confirm.fetch_add(1, Ordering::Relaxed) == 0)
+                .then(|| Reply::error(403, "AccessDenied").into());
         }
         let mut request = req.clone();
         request.headers.remove("range");
@@ -1514,7 +1514,7 @@ async fn repair_uses_the_whole_read_when_a_provider_ignores_range() -> Result<()
     });
     let report = backup.repair(Depth::Size).await?;
     assert_eq!(ranges.load(Ordering::Relaxed), 1);
-    assert_eq!(whole.load(Ordering::Relaxed), 1);
+    assert_eq!(whole.load(Ordering::Relaxed), 2);
     assert_eq!(
         (report.damaged, report.pack_copies.missing, report.missing),
         (0, 2, 0)
@@ -1588,32 +1588,43 @@ async fn repair_confirms_a_partial_pack_in_place_on_a_readded_disk() -> Result<(
 }
 
 #[tokio::test]
-async fn repair_combines_partial_copies_from_several_packs() -> Result<()> {
+async fn repair_copies_an_intact_pack_by_name_and_batches_damaged_packs() -> Result<()> {
     use rand::RngExt;
     let backup = Backup::with_destinations(1, None)?;
     fs::remove_file(backup.source.join("a"))?;
     let mut random = StdRng::seed_from_u64(42);
+    let mut packs = Vec::new();
     for number in 0..6_u8 {
         let unused: Vec<u8> = (&mut random).random_iter().take(1024).collect();
         let live = [number];
         fs::write(backup.source.join(number.to_string()), live)?;
-        seed_local_pack(&backup, &[&unused, &live], 0).await?;
+        packs.push(seed_local_pack(&backup, &[&unused, &live], 0).await?);
     }
     let version = backup.run().await?.version;
     let target = backup.root().join("new");
     set_destinations(backup.root(), "t", &[backup.dest()?, &target])?;
     fs::remove_dir_all(&backup.source)?;
-    let repaired = backup.repair(Depth::Bytes).await?;
+    let (intact, damaged) = packs.split_first().context("missing fixture packs")?;
+    for &pack in damaged {
+        let path = backup.pack_path(0, pack)?;
+        let mut bytes = fs::read(&path)?;
+        *bytes.first_mut().context("missing salt")? ^= 1;
+        fs::write(path, bytes)?;
+    }
+    let repaired = backup.repair(Depth::Size).await?;
     assert_eq!(
         (
             repaired.repaired_by_copy,
             repaired.repaired_by_reseal,
             repaired.missing
         ),
-        (1, 0, 0)
+        (7, 0, 0)
     );
+    assert_eq!(repaired.damaged, damaged.len());
     let store = LocalStore::new(namespace_dir(&target)?);
-    assert_eq!(store.list_packs().await?.len(), 1);
+    let copies = store.list_packs().await?;
+    assert_eq!(copies.len(), 2);
+    assert!(copies.iter().any(|(hash, _)| hash == intact));
     assert_eq!(backup.seals(version)?, [(true, true); 2]);
     Ok(())
 }
@@ -2086,9 +2097,10 @@ async fn intact_evidence_from_the_only_holder_supplies_outstanding_ranges() -> R
             return Some(Reply::error(416, "InvalidRange").into());
         }
         match whole.fetch_add(1, Ordering::Relaxed) {
-            // The whole fallback sees damaged bytes. Put the intact bytes
-            // back when the evidence GET starts, before answering it.
-            0 | 1 => *state.objects.get_mut(&req.key)?.last_mut()? ^= 1,
+            // The whole pass and the range fallback see damaged bytes.
+            // Put the intact bytes back when the evidence GET starts.
+            0 | 2 => *state.objects.get_mut(&req.key)?.last_mut()? ^= 1,
+            1 => {}
             _ => return Some(Reply::error(403, "AccessDenied").into()),
         }
         None
@@ -2103,7 +2115,7 @@ async fn intact_evidence_from_the_only_holder_supplies_outstanding_ranges() -> R
         ),
         (1, 0, 0)
     );
-    assert_eq!(whole_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(whole_reads.load(Ordering::Relaxed), 3);
     assert_eq!(range_reads.load(Ordering::Relaxed), 2);
     assert_eq!(backup.copies(remote)?, [hash]);
     assert!(catalog.pack_source(hash).is_ok());

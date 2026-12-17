@@ -12,7 +12,7 @@ use crate::{
         verify::Sample,
         write::Recorder,
     },
-    storage::{BlobStore, ObjectKey, PackEvidence, Store, read_pack_evidence},
+    storage::{BlobCopy, BlobStore, ObjectKey, PackEvidence, Store, read_pack, read_pack_evidence},
     utils::format::escaped_path,
 };
 use anyhow::Result;
@@ -145,21 +145,14 @@ impl PackRun {
             if through <= after {
                 break;
             }
-            // Read the existing packs at every holder before offering packs
-            // salvaged during this pass as sources.
-            for &reader in self.admitted.iter() {
-                self.copy_from_reader(reader, None, after, through).await?;
-            }
+            self.copy_in_phases(None, after, through).await?;
             while let Some((lost, dest)) = self
                 .work
                 .if_open(crate::db::sqlite::PackWork::next_loss)?
                 .flatten()
             {
                 self.work.with(|work| work.prepare_alternatives(lost))?;
-                for &reader in self.admitted.iter() {
-                    self.copy_from_reader(reader, Some(dest), 0, i64::MAX)
-                        .await?;
-                }
+                self.copy_in_phases(Some(dest), 0, i64::MAX).await?;
             }
             after = through;
         }
@@ -200,26 +193,49 @@ impl PackRun {
             .collect()
     }
 
-    async fn copy_from_reader(
+    async fn copy_in_phases(&self, affected: Option<i64>, after: i64, through: i64) -> Result<()> {
+        // Try whole packs at every reader before repacking any ranges.
+        for holder in self.targets.iter() {
+            self.copy_whole_from_reader(holder, affected, after, through)
+                .await?;
+        }
+        // Failed whole reads are still sources until their owed ranges have
+        // been tried. Removing a damaged copy sooner could lose those bytes.
+        for (index, holder) in self.targets.iter().enumerate() {
+            self.copy_ranges_from_reader(index, holder, affected)
+                .await?;
+        }
+        self.work
+            .if_open(crate::db::sqlite::PackWork::clear_ranges)?;
+        Ok(())
+    }
+
+    fn repair_targets(&self, affected: Option<i64>, reader: i64) -> Vec<i64> {
+        let mut active = self.active();
+        active.retain(|&target| target != reader && affected.is_none_or(|dest| target == dest));
+        active
+    }
+
+    async fn copy_whole_from_reader(
         &self,
-        reader: i64,
+        holder: &Target,
         affected: Option<i64>,
         mut after: i64,
         through: i64,
     ) -> Result<()> {
+        let reader = holder.id;
+        if self
+            .writer
+            .lock()
+            .await
+            .unreadable_holders
+            .contains(&reader)
+        {
+            return Ok(());
+        }
         loop {
-            let mut active = self.active();
-            if let Some(dest) = affected {
-                active.retain(|target| *target == dest);
-            }
-            if active.iter().all(|&target| target == reader)
-                || self
-                    .writer
-                    .lock()
-                    .await
-                    .unreadable_holders
-                    .contains(&reader)
-            {
+            let active = self.repair_targets(affected, reader);
+            if active.is_empty() {
                 break;
             }
             let work = self.work.clone();
@@ -238,14 +254,95 @@ impl PackRun {
             }
             for pack in page {
                 after = pack.id;
-                let mut batches = self.backfills.lock().await;
-                let supply = Supply::Repair(affected);
-                Box::pin(self.copy_pack(&mut batches, reader, &pack, supply)).await?;
-                let mut writes = self.writer.lock().await;
-                for (lost, dest) in writes.late_losses.drain() {
-                    self.work.with(|work| work.queue_loss(lost, dest))?;
-                }
+                self.copy_whole_for_repair(holder, &pack, affected).await?;
             }
+        }
+        Ok(())
+    }
+
+    async fn copy_whole_for_repair(
+        &self,
+        holder: &Target,
+        pack: &PackSource,
+        affected: Option<i64>,
+    ) -> Result<()> {
+        let batches = self.backfills.lock().await;
+        let targets = self.repair_targets(affected, holder.id);
+        let selections = self
+            .selections(&batches, pack, targets, Supply::Repair)
+            .await?;
+        if selections.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.count_read();
+        match read_pack(&holder.store, pack.hash, pack.len, &self.sealing.scratch).await? {
+            BlobCopy::Blob(spool) => {
+                self.note_checked(pack, holder)?;
+                let targets = selections
+                    .into_iter()
+                    .flat_map(|selection| selection.targets)
+                    .collect();
+                self.write_backfill(&spool, targets).await
+            }
+            BlobCopy::Gone => self.lose_holder(pack, holder, None).await,
+            failure => self.work.with(|work| {
+                work.queue_range(holder.id, pack.id, matches!(failure, BlobCopy::Damaged))
+            }),
+        }
+    }
+
+    async fn copy_ranges_from_reader(
+        &self,
+        index: usize,
+        holder: &Target,
+        affected: Option<i64>,
+    ) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let page = self
+                .work
+                .if_open(|work| work.range_page(holder.id, after))?;
+            let Some(page) = page.filter(|page| !page.is_empty()) else {
+                break;
+            };
+            for (pack, damaged) in page {
+                after = pack.id;
+                self.copy_ranges_for_repair(index, holder, &pack, damaged, affected)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn copy_ranges_for_repair(
+        &self,
+        index: usize,
+        holder: &Target,
+        pack: &PackSource,
+        damaged: bool,
+        affected: Option<i64>,
+    ) -> Result<()> {
+        let mut batches = self.backfills.lock().await;
+        let targets = self.repair_targets(affected, holder.id);
+        let mut selections = self
+            .selections(&batches, pack, targets, Supply::Repair)
+            .await?;
+        for selection in &mut selections {
+            // A successful whole retry can still be written at its original name.
+            selection.whole = true;
+        }
+        let mut failure = damaged.then_some(BlobCopy::Damaged);
+        self.read_ranges(&mut batches, pack, holder, &mut selections, &mut failure)
+            .await?;
+        if let Some(found) = failure
+            && let Some(spool) = self.holder_failed(pack, index, holder, found).await?
+        {
+            let targets = selections
+                .into_iter()
+                .flat_map(|selection| selection.targets)
+                .collect();
+            self.write_backfill(&spool, targets).await?;
         }
         Ok(())
     }
@@ -426,7 +523,7 @@ impl PackRun {
         targets: Vec<i64>,
     ) -> Result<()> {
         for selection in self
-            .selections(batches, pack, targets, Supply::Repair(None))
+            .selections(batches, pack, targets, Supply::Repair)
             .await?
         {
             self.supply_selection(batches, &spool, selection).await?;

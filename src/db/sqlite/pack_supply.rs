@@ -35,7 +35,7 @@ pub(crate) struct CopyPlan {
 #[derive(Clone, Copy)]
 pub(crate) enum Supply {
     Live(Option<ChunkHash>),
-    Repair(Option<i64>),
+    Repair,
     All,
 }
 
@@ -476,19 +476,6 @@ impl SqliteCatalog {
         )
     }
 
-    pub(crate) fn has_counted_holder(&self, pack: i64, readers: &[i64]) -> Result<bool> {
-        let conn = self.pool.get()?;
-        Ok(conn
-            .prepare_cached(
-                "SELECT EXISTS (
-                    SELECT 1 FROM json_each(?2) AS d
-                    CROSS JOIN PackCopies AS pc ON pc.pack_id = ?1 AND pc.dest_id = d.value
-                    WHERE pc.state IN ('uploaded', 'verified')
-                )",
-            )?
-            .query_row(params![pack, destination_ids(readers)], |row| row.get(0))?)
-    }
-
     pub(crate) fn orphan_packs_page(&self, after: i64) -> Result<Vec<PackSource>> {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(
@@ -557,7 +544,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let (all, scan, chunk) = match supply {
             Supply::Live(chunk) => (false, true, chunk.map(|hash| *hash.as_bytes())),
-            Supply::Repair(_) => (false, false, None),
+            Supply::Repair => (false, false, None),
             Supply::All => (true, false, None),
         };
         let filter = concat!(
@@ -576,6 +563,10 @@ impl SqliteCatalog {
         conn.execute_batch(
             "CREATE TABLE planned (
                  hash BLOB, reader INTEGER, dest_id INTEGER, PRIMARY KEY (hash, reader, dest_id)
+             ) WITHOUT ROWID;
+             CREATE TABLE repair_ranges (
+                 dest_id INTEGER, pack_id INTEGER, damaged INTEGER NOT NULL,
+                 PRIMARY KEY (dest_id, pack_id)
              ) WITHOUT ROWID;
              CREATE TABLE repair_alternatives (
                  dest_id INTEGER, pack_id INTEGER, PRIMARY KEY (dest_id, pack_id)
@@ -687,6 +678,11 @@ fn pack_entries_sql(filter: &str) -> String {
 pub(crate) struct PackWork(Connection);
 
 const PLAN: &str = "INSERT OR IGNORE INTO planned VALUES (?1, ?2, ?3)";
+const QUEUE_RANGE: &str = "INSERT INTO repair_ranges VALUES (?1, ?2, ?3)";
+const RANGE_PAGE: &str = "SELECT p.pack_id, p.hash, p.len, r.damaged
+    FROM repair_ranges AS r CROSS JOIN catalog.Packs AS p USING (pack_id)
+    WHERE r.dest_id = ?1 AND r.pack_id > ?2 ORDER BY r.pack_id LIMIT ?3";
+const CLEAR_RANGES: &str = "DELETE FROM repair_ranges";
 const REPAIR_ALTERNATIVES: &str = "INSERT OR IGNORE INTO repair_alternatives
     SELECT pc.dest_id, pc.pack_id FROM catalog.PackEntries AS lost
     CROSS JOIN catalog.Encodings AS old USING (enc_id)
@@ -771,6 +767,34 @@ const UNCHECKED_COVER: &str = concat!(
 );
 
 impl PackWork {
+    /// Keep the source for the range pass, including any damage to confirm.
+    pub(crate) fn queue_range(&self, reader: i64, pack: i64, damaged: bool) -> Result<()> {
+        self.0
+            .prepare_cached(QUEUE_RANGE)?
+            .execute(params![reader, pack, damaged])?;
+        Ok(())
+    }
+
+    pub(crate) fn range_page(&self, reader: i64, after: i64) -> Result<Vec<(PackSource, bool)>> {
+        let mut query = self.0.prepare_cached(RANGE_PAGE)?;
+        let page = query.query_map(params![reader, after, PAGE], |row| {
+            Ok((
+                PackSource {
+                    id: row.get(0)?,
+                    hash: PackHash::from_bytes(row.get(1)?),
+                    len: u64::from(row.get::<_, u32>(2)?),
+                },
+                row.get(3)?,
+            ))
+        })?;
+        Ok(page.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn clear_ranges(&self) -> Result<()> {
+        self.0.prepare_cached(CLEAR_RANGES)?.execute([])?;
+        Ok(())
+    }
+
     pub(crate) fn prepare_alternatives(&self, lost: i64) -> Result<()> {
         self.0.execute("DELETE FROM repair_alternatives", [])?;
         self.0
@@ -926,6 +950,9 @@ mod tests {
                 ("plan", PLAN),
                 ("counted packs", COUNTED_PACKS),
                 ("unrecorded packs", UNRECORDED_PACKS),
+                ("queue range", QUEUE_RANGE),
+                ("range page", RANGE_PAGE),
+                ("clear ranges", CLEAR_RANGES),
                 ("repair alternatives", REPAIR_ALTERNATIVES),
                 ("alternatives page", ALTERNATIVES_PAGE),
                 ("salvaged", SALVAGED),

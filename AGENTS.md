@@ -199,10 +199,13 @@ then pack order within each destination. Backfill plans each pack once per
 reader and target and takes it whole when the target needs more than half
 its bytes. For partial selections, it reads the needed encodings in merged
 ranges, checks each encoding digest, and batches them with encodings from
-other source packs under a fresh salt. Repair leaves a whole selection from
-a damaged copy for another readable counted holder of that pack when one
-remains. A planned write can confirm identical bytes already at its intended
-name. A conflicting object stays in place and on record, and the same
+other source packs under a fresh salt. Repair first tries whole packs at
+counted holders in destination order and writes verified packs by name.
+It then reads ranges for what is still owed from the failed whole reads,
+checking each encoding before batching it. Its scratch plan keeps those
+holders available until their ranges have been tried. A planned write can
+confirm identical bytes already at its intended name.
+A conflicting object stays in place and on record, and the same
 encodings are proposed again under a fresh pack name. Only `verify --repair`
 searches for pack objects with neither a counted copy nor a write intent,
 such as packs left on a destination that was removed and added again.

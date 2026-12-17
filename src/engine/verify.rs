@@ -3435,7 +3435,8 @@ mod tests {
         allow_writes(&unread)?;
         let report = report?;
         assert!(!report.troubles.is_empty());
-        assert_eq!(report.repaired_by_reseal, 1);
+        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
+        assert!(fx.store(1)?.exists(&other));
         assert_eq!(restore_content(&fx, &other).await?, b"other pack");
         let dest = fx
             .catalog()?
@@ -3830,6 +3831,44 @@ mod tests {
             })?;
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repair_reads_intact_ranges_when_every_whole_copy_fails() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let fx = setup(3).await?;
+        let [a, b, _] = fx.dests.as_slice() else {
+            anyhow::bail!("expected three disks");
+        };
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let first = pack_file(&fx, 0, &id)?;
+        let second = pack_file(&fx, 1, &id)?;
+        let mut first_bytes = fs::read(&first)?;
+        let mut second_bytes = fs::read(&second)?;
+        *first_bytes.first_mut().context("missing salt")? ^= 1;
+        *second_bytes.last_mut().context("missing encoding")? ^= 1;
+        fs::write(&first, first_bytes)?;
+        fs::write(&second, second_bytes)?;
+        fx.store(2)?.remove(&id)?;
+        fs::remove_file(fx.src.join("a.txt"))?;
+
+        let tmp = crate::engine::testing::namespace_dir(a)?.join(".tmp");
+        let permissions = fs::metadata(&tmp)?.permissions();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o500))?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
+        fs::set_permissions(&tmp, permissions)?;
+        let report = report?;
+        assert_eq!((report.damaged, report.repaired_by_copy), (2, 1));
+        assert_eq!(fx.held()?, [false, false, true]);
+
+        fs::rename(a, fx.tmp.path().join("offline-a"))?;
+        fs::rename(b, fx.tmp.path().join("offline-b"))?;
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         Ok(())
     }
 

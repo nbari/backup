@@ -77,7 +77,6 @@ struct PackWrites {
     /// A run avoids retrying a confirmed bad copy. A repair removes its record.
     bad_copies: HashSet<(i64, i64)>,
     unreadable_holders: HashSet<i64>,
-    late_losses: HashSet<(i64, i64)>,
     conflicts: crate::engine::verify::Sample,
 }
 
