@@ -30,6 +30,7 @@ mod contents;
 mod holding;
 mod pack_supply;
 mod packs;
+mod prune;
 mod scan_files;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
@@ -38,6 +39,7 @@ pub(crate) use pack_supply::{PackSource, PackWork, Supply};
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
+pub(crate) use prune::PruneRecord;
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
@@ -79,7 +81,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 34 recorded only whole-file catalog publications.
 /// Format 35 kept exact heads only while their destinations were configured.
 /// Format 36 allowed whole-file publication alongside paged publication.
-pub(crate) const CATALOG_FORMAT: i64 = 37;
+/// Format 38 indexes completed versions in completion order.
+pub(crate) const CATALOG_FORMAT: i64 = 38;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -2463,6 +2466,10 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Config (
             needs_gen INTEGER NOT NULL
                 CHECK (needs_gen BETWEEN 1 AND 4611686018427387905)
         ) STRICT;
+
+        CREATE INDEX idx_versions_completed
+            ON Versions(completed_at DESC, version_id DESC)
+            WHERE completed_at IS NOT NULL;
 
         CREATE TABLE config_directories (
             id INTEGER PRIMARY KEY,

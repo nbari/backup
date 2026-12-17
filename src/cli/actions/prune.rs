@@ -1,0 +1,212 @@
+use crate::{
+    cli::{actions::Action, globals::GlobalArgs},
+    db::sqlite::PruneRecord,
+    engine::prune::{Retention, preview},
+};
+use anyhow::{Result, anyhow, ensure};
+use jiff::Timestamp;
+use std::io::{self, Write};
+
+/// Preview the retention policy without changing the backup.
+///
+/// # Errors
+/// Returns an error for live prune or if the catalog or output cannot be accessed.
+pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    if globals.quiet {
+        handle_to(action, globals, io::sink())
+    } else {
+        handle_to(action, globals, io::stdout().lock())
+    }
+}
+
+fn handle_to(action: Action, globals: &GlobalArgs, mut output: impl Write) -> Result<()> {
+    let Action::Prune {
+        name,
+        policy,
+        dry_run,
+        ..
+    } = action
+    else {
+        return Err(anyhow!("Expected a prune action"));
+    };
+    ensure!(
+        dry_run,
+        "Live prune is unavailable. Use --dry-run to preview retention."
+    );
+    print_preview(&name, &policy, globals, &mut output)
+}
+
+fn print_preview(
+    name: &str,
+    policy: &Retention,
+    globals: &GlobalArgs,
+    output: &mut impl Write,
+) -> Result<()> {
+    let mut any_expired = false;
+    writeln!(output, "Prune dry run for \"{name}\"")?;
+    preview(&globals.home, name, policy, Timestamp::now(), |record| {
+        match record {
+            PruneRecord::Version {
+                id, completed_at, ..
+            } => {
+                let time = Timestamp::from_second(completed_at).map_or_else(
+                    |_| format!("{completed_at} Unix seconds"),
+                    |time| time.to_string(),
+                );
+                writeln!(output, "Would remove version {id} (completed {time})")?;
+                any_expired = true;
+            }
+            PruneRecord::Destination {
+                label,
+                write_intents,
+                pending_heads,
+                acknowledged,
+            } => {
+                writeln!(
+                    output,
+                    "{label} has {write_intents} pending pack writes and {pending_heads} pending publication heads"
+                )?;
+                if let Some(generation) = acknowledged {
+                    writeln!(
+                        output,
+                        "  Recorded catalog credit for generation {generation}"
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if !any_expired {
+        writeln!(output, "No versions would be removed.")?;
+    }
+    writeln!(output, "Pack reclamation estimates are unavailable.")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cli::{actions::run, commands, dispatch},
+        engine::{
+            create::{CreateBackupRequest, created},
+            lock::CatalogLock,
+            restore::{RestoreOptions, restore, select},
+            testing::{TempRoot, Unwritable, tree},
+        },
+    };
+    use anyhow::Context;
+    use std::{fs, path::Path};
+
+    fn action(config: &Path, dry_run: bool) -> Result<Action> {
+        let mut args = vec!["backup", "prune", "t", "--keep-last", "1"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        dispatch::handler(&commands::new(config.to_path_buf()).try_get_matches_from(args)?)
+    }
+
+    async fn run_backup(globals: &GlobalArgs) -> Result<()> {
+        run::handle(
+            Action::Run {
+                name: "t".into(),
+                gitignore: false,
+                no_ignore: false,
+                dry_run: false,
+                rehash: false,
+                ignore_inode: false,
+                ignore_ctime: false,
+                accept_unmounted: Vec::new(),
+                temp_dir: None,
+                wait: false,
+            },
+            globals.clone(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn prune_dry_run_lists_what_would_be_removed_and_deletes_nothing() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let (cfg, src, dest) = (
+            tmp.path().join("cfg"),
+            tmp.path().join("src"),
+            tmp.path().join("dest"),
+        );
+        fs::create_dir(&cfg)?;
+        fs::create_dir(&src)?;
+        let file = src.join("file");
+        fs::write(&file, b"first")?;
+        let backup = created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![dest.to_str().context("non-utf8 destination")?.into()],
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+        run_backup(&globals).await?;
+        run_backup(&globals).await?;
+        fs::write(&file, b"changed")?;
+        run_backup(&globals).await?;
+
+        let held = CatalogLock::try_acquire(&cfg, "t")?;
+        let unwritable = Unwritable::new(&cfg)?;
+        let catalog_before = fs::read(&backup.db_path)?;
+        let dest_before = tree(&dest)?;
+        let mut output = Vec::new();
+        handle_to(action(&cfg, true)?, &globals, &mut output)?;
+        let output = String::from_utf8(output)?;
+        assert!(
+            output.contains("Would remove version 2 (completed "),
+            "{output}"
+        );
+        assert!(
+            output.contains("Would remove version 1 (completed "),
+            "{output}"
+        );
+        assert!(!output.contains("Would remove version 3"), "{output}");
+        assert!(
+            output.contains("Recorded catalog credit for generation"),
+            "{output}"
+        );
+        assert_eq!(fs::read(&backup.db_path)?, catalog_before);
+        assert_eq!(tree(&dest)?, dest_before);
+
+        let absent = tmp.path().join("offline");
+        fs::rename(&dest, &absent)?;
+        let mut offline = Vec::new();
+        handle_to(action(&cfg, true)?, &globals, &mut offline)?;
+        assert_eq!(offline, output.as_bytes());
+        let err = handle_to(action(&cfg, false)?, &globals, io::sink())
+            .err()
+            .context("Live prune succeeded")?;
+        assert!(err.to_string().contains("Live prune is unavailable"));
+        fs::rename(&absent, &dest)?;
+        assert_eq!(fs::read(&backup.db_path)?, catalog_before);
+        assert_eq!(tree(&dest)?, dest_before);
+        drop(unwritable);
+        drop(held);
+
+        let mnemonic = bip39::Mnemonic::parse(backup.recovery_phrase)?;
+        for (version, expected) in [(1, b"first".as_slice()), (2, b"first"), (3, b"changed")] {
+            let into = tmp.path().join(format!("restore-{version}"));
+            fs::create_dir(&into)?;
+            let selection = select(&cfg, "t", None, Some(version))?.context("Version was lost")?;
+            let report = restore(
+                selection,
+                &mnemonic,
+                &RestoreOptions {
+                    temp_dir: None,
+                    into: into.clone(),
+                    overwrite: false,
+                    wider_modes: false,
+                },
+            )
+            .await?;
+            assert_eq!((report.version, report.restored), (version, 1));
+            assert_eq!(fs::read(into.join(file.strip_prefix("/")?))?, expected);
+        }
+        Ok(())
+    }
+}

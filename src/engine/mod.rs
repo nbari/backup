@@ -5,6 +5,7 @@ pub mod edit;
 pub mod lock;
 // The run starts building packs in a later step.
 pub(crate) mod pack;
+pub mod prune;
 pub(crate) mod publish;
 pub mod published;
 pub mod recover;

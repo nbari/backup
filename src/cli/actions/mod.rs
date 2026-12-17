@@ -1,5 +1,6 @@
 pub mod edit;
 pub mod new;
+pub mod prune;
 pub mod recover;
 pub mod restore;
 pub mod run;
@@ -52,6 +53,13 @@ pub enum Action {
         config: PathBuf,
     },
     Show,
+    Prune {
+        name: String,
+        policy: crate::engine::prune::Retention,
+        min_dead_percent: u8,
+        max_repack: u64,
+        dry_run: bool,
+    },
     Run {
         name: String,
         gitignore: bool,

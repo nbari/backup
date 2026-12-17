@@ -1,6 +1,7 @@
 use crate::{
     cli::{actions::Action, commands, dispatch::handler, globals::GlobalArgs, telemetry},
     storage::DestinationKind,
+    utils::format::escaped_path,
 };
 use anyhow::{Context, Result};
 use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt, path::PathBuf};
@@ -19,7 +20,8 @@ pub fn default_config_dir() -> PathBuf {
         .join(".backup")
 }
 
-/// Resolve the effective config directory from parsed args and ensure it exists.
+/// Resolve the effective config directory and create it for commands that
+/// expect it to exist.
 ///
 /// `-c/--config` is a **global** flag (it works before or after the subcommand)
 /// whose default is [`default_config_dir`]. Every command reads the config
@@ -30,8 +32,14 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
         .get_one::<String>("config")
         .map_or_else(default_config_dir, PathBuf::from);
 
-    fs::create_dir_all(&config_dir)
-        .with_context(|| format!("failed to create config directory {}", config_dir.display()))?;
+    if matches.subcommand_name() != Some("prune") {
+        fs::create_dir_all(&config_dir).with_context(|| {
+            format!(
+                "failed to create config directory {}",
+                escaped_path(&config_dir)
+            )
+        })?;
+    }
 
     Ok(config_dir)
 }
@@ -101,6 +109,7 @@ const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
     ("recover", &["config"]),
     ("restore", &["config", "target", "into", "temp-dir"]),
     ("run", &["config", "temp-dir"]),
+    ("prune", &["config"]),
     ("verify", &["config", "temp-dir"]),
     ("view", &["config", "target"]),
     ("show", &["config"]),
@@ -233,6 +242,22 @@ mod tests {
             .try_get_matches_from(vec!["backup", "show", "-c", custom_str])?;
 
         assert_eq!(resolve_config_dir(&matches)?, custom);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_leaves_a_missing_config_directory_missing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let missing = tmp.path().join("missing");
+        let path = missing.to_str().context("non-utf8 temp path")?;
+        for args in [
+            vec!["backup", "-c", path, "prune", "t"],
+            vec!["backup", "-c", path, "prune", "t", "--dry-run"],
+        ] {
+            let matches = commands::new(default_config_dir()).try_get_matches_from(args)?;
+            assert_eq!(resolve_config_dir(&matches)?, missing);
+            assert!(!missing.exists());
+        }
         Ok(())
     }
 

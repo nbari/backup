@@ -1,0 +1,33 @@
+use crate::{cli::actions::Action, engine::prune::Retention};
+use anyhow::{Context, Result};
+use clap::ArgMatches;
+
+pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
+    let count = |id| {
+        matches
+            .get_one::<u64>(id)
+            .copied()
+            .context("Missing prune count")
+    };
+    Ok(Action::Prune {
+        name: matches
+            .get_one::<String>("name")
+            .cloned()
+            .context("Name required")?,
+        policy: Retention {
+            last: count("keep-last")?,
+            hourly: count("keep-hourly")?,
+            daily: count("keep-daily")?,
+            weekly: count("keep-weekly")?,
+            monthly: count("keep-monthly")?,
+            yearly: count("keep-yearly")?,
+            within: matches.get_one("keep-within").copied(),
+        },
+        min_dead_percent: matches
+            .get_one("min-dead-percent")
+            .copied()
+            .context("Missing dead byte percentage")?,
+        max_repack: count("max-repack")?,
+        dry_run: matches.get_flag("dry-run"),
+    })
+}
