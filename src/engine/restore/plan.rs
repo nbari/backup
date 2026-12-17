@@ -62,6 +62,11 @@ CREATE TABLE RestoreHolders (
     queued INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(pack, dest)
 ) WITHOUT ROWID;
 CREATE INDEX restore_holder_order ON RestoreHolders(dest, priority, weight DESC, pack) WHERE queued;
+CREATE TABLE RestoreRetiring (
+    pack INTEGER, dest INTEGER, priority INTEGER, weight INTEGER,
+    queued INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(pack, dest)
+) WITHOUT ROWID;
+CREATE INDEX restore_retiring_order ON RestoreRetiring(dest, priority, weight DESC, pack) WHERE queued;
 CREATE TABLE RestoreFilePacks (
     file INTEGER, pack INTEGER, PRIMARY KEY(file, pack)
 ) WITHOUT ROWID;
@@ -78,11 +83,13 @@ CREATE TABLE RestoreErrors (
 
 pub(super) struct Plan {
     conn: Mutex<Connection>,
+    data_version: Mutex<i64>,
 }
 
 pub(super) struct Pack {
     pub id: i64,
     pub holder: Option<i64>,
+    pub retiring: bool,
     pub hash: PackHash,
     pub len: u64,
 }
@@ -135,6 +142,7 @@ impl Plan {
         conn.execute_batch("BEGIN")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            data_version: Mutex::new(0),
         })
     }
 
@@ -164,8 +172,44 @@ impl Plan {
         for query in sql::LOCATIONS {
             conn.execute(query, [])?;
         }
+        *self
+            .data_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
         // Release the catalog snapshot before making any destination reads.
         conn.execute_batch("COMMIT; BEGIN;")?;
+        Ok(())
+    }
+
+    /// Rebuild locations from a newer catalog while keeping staged file progress.
+    pub fn refresh(&self, version: i64) -> Result<bool> {
+        let conn = self.conn();
+        conn.execute_batch("COMMIT; BEGIN;")?;
+        let current: i64 = conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
+        let mut prior = self
+            .data_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current == *prior {
+            return Ok(false);
+        }
+        rebuild_locations(&conn, version)?;
+        *prior = current;
+        Ok(true)
+    }
+
+    pub fn rebase(&self, catalog: &SqliteCatalog, version: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute_batch("COMMIT; DETACH DATABASE catalog;")?;
+        catalog.attach_work(&conn)?;
+        conn.execute_batch("BEGIN")?;
+        rebuild_locations(&conn, version)?;
+        *self
+            .data_version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
         Ok(())
     }
 
@@ -179,11 +223,14 @@ impl Plan {
                         hash: PackHash::from_bytes(row.get(1)?),
                         len: unsigned(row, 2)?,
                         holder: row.get(3)?,
+                        retiring: row.get(4)?,
                     })
                 })
                 .optional()
         };
         if let Some(pack) = next(sql::NEXT_COUNTED)? {
+            Ok(Some(pack))
+        } else if let Some(pack) = next(sql::NEXT_RETIRING)? {
             Ok(Some(pack))
         } else {
             Ok(next(sql::NEXT_UNRECORDED)?)
@@ -193,8 +240,12 @@ impl Plan {
     pub fn take_pack(&self, pack: &Pack) -> Result<()> {
         let conn = self.conn();
         if let Some(holder) = pack.holder {
-            conn.prepare_cached(sql::DEQUEUE_HOLDER)?
-                .execute([pack.id, holder])?;
+            let query = if pack.retiring {
+                sql::DEQUEUE_RETIRING
+            } else {
+                sql::DEQUEUE_HOLDER
+            };
+            conn.prepare_cached(query)?.execute([pack.id, holder])?;
         } else {
             conn.prepare_cached(sql::DEQUEUE_PACK)?.execute([pack.id])?;
         }
@@ -205,6 +256,8 @@ impl Plan {
         let conn = self.conn();
         conn.prepare_cached(sql::DEQUEUE_PACK)?.execute([pack])?;
         conn.prepare_cached(sql::QUEUE_HOLDERS)?
+            .execute(params![pack, false])?;
+        conn.prepare_cached(sql::QUEUE_RETIRING)?
             .execute(params![pack, false])?;
         Ok(())
     }
@@ -234,6 +287,13 @@ impl Plan {
         Ok(self
             .conn()
             .prepare_cached(sql::HOLDER)?
+            .query_row([pack, dest], |row| row.get(0))?)
+    }
+
+    pub fn retiring_holder(&self, pack: i64, dest: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached(sql::RETIRING_HOLDER)?
             .query_row([pack, dest], |row| row.get(0))?)
     }
 
@@ -555,6 +615,25 @@ impl Plan {
 }
 
 // Read a bounded page before changing any rows the query visits.
+fn rebuild_locations(conn: &Connection, version: i64) -> Result<()> {
+    let kept: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM catalog.Versions WHERE version_id = ?1
+         AND completed_at IS NOT NULL)",
+        [version],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(kept, "version {version} was retired during restore");
+    conn.execute_batch(
+        "DELETE FROM RestoreLocations; DELETE FROM RestorePacks;
+         DELETE FROM RestoreHolders; DELETE FROM RestoreRetiring;
+         DELETE FROM RestoreFilePacks;",
+    )?;
+    for query in sql::LOCATIONS.iter().skip(1) {
+        conn.execute(query, [])?;
+    }
+    Ok(())
+}
+
 fn for_id(conn: &Connection, query: &str, mut take: impl FnMut(i64) -> Result<()>) -> Result<()> {
     let mut stmt = conn.prepare_cached(query)?;
     let mut after = -1;

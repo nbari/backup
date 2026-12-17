@@ -285,9 +285,7 @@ impl PackRun {
         pack: &PackSource,
         mut reclaim_orphan: Option<&mut bool>,
     ) -> Result<()> {
-        let active = self.active();
-        let admitted = self.admitted.clone();
-        let id = pack.id;
+        let (active, admitted, id) = (self.active(), self.admitted.clone(), pack.id);
         let plan = self
             .recorder
             .call(move |catalog| catalog.plan_pack_copy(id, &active, &admitted))
@@ -296,8 +294,7 @@ impl PackRun {
             return Ok(());
         }
         let mut lacking = plan.lacking;
-        let mut checked = None;
-        let mut confirmed = Vec::new();
+        let (mut checked, mut confirmed) = (None, Vec::new());
         let targets = self.targets.iter().enumerate();
         for (index, target) in targets
             .clone()
@@ -339,7 +336,12 @@ impl PackRun {
                         *absent = false;
                     }
                     if owed || orphan {
-                        self.write_backfill(&spool, vec![target.id]).await?;
+                        self.write_checked_fallback(
+                            &spool,
+                            target.id,
+                            plan.retiring.contains(&target.id),
+                        )
+                        .await?;
                         confirmed.push(target.id);
                     }
                     checked.get_or_insert(spool);
@@ -381,6 +383,19 @@ impl PackRun {
                 .await?;
         }
         Ok(())
+    }
+
+    async fn write_checked_fallback(
+        &self,
+        spool: &crate::storage::spool::Spooled,
+        dest: i64,
+        retiring: bool,
+    ) -> Result<()> {
+        if retiring {
+            self.resalt_backfill(spool, &[dest]).await
+        } else {
+            self.write_backfill(spool, vec![dest]).await
+        }
     }
 
     pub(super) fn note_checked(&self, pack: &PackSource, target: &Target) -> Result<()> {

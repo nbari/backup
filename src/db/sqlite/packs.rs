@@ -133,6 +133,7 @@ pub(crate) struct PackToCheck {
     pub id: i64,
     pub hash: PackHash,
     pub len: u64,
+    pub recorded_gen: Option<i64>,
 }
 
 /// An encoding's location in one pack, with the copies on record for it.
@@ -167,7 +168,7 @@ impl SqliteCatalog {
     ) -> Result<Vec<PackToCheck>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT pc.pack_id, p.hash, p.len
+            "SELECT pc.pack_id, p.hash, p.len, pc.recorded_gen
              FROM PackCopies AS pc CROSS JOIN Packs AS p USING (pack_id)
              WHERE pc.dest_id = ?1 AND pc.pack_id >= ?2
                AND pc.state IN ('uploaded', 'verified')
@@ -180,9 +181,23 @@ impl SqliteCatalog {
                 id: row.get(0)?,
                 hash: PackHash::from_bytes(digest_of(row.get(1)?)?),
                 len: u64::try_from(row.get::<_, i64>(2)?)?,
+                recorded_gen: Some(row.get(3)?),
             });
         }
         Ok(page)
+    }
+
+    pub(crate) fn copy_still_counted(&self, pack: &PackToCheck, dest: i64) -> Result<bool> {
+        let Some(generation) = pack.recorded_gen else {
+            return Ok(false);
+        };
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2
+             AND recorded_gen = ?3 AND state IN ('uploaded', 'verified'))",
+            params![pack.id, dest, generation],
+            |row| row.get(0),
+        )?)
     }
 
     /// Page the locations before joining their holders. A pack without a

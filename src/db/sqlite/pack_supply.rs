@@ -28,6 +28,7 @@ pub(crate) struct PackLocation {
 
 pub(crate) struct CopyPlan {
     pub holders: Vec<i64>,
+    pub retiring: Vec<i64>,
     pub lacking: Vec<i64>,
 }
 
@@ -657,8 +658,12 @@ impl SqliteCatalog {
             "SELECT d.value, EXISTS (
                  SELECT 1 FROM PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
                    AND pc.state IN ('uploaded', 'verified')
+             ), EXISTS (
+                 SELECT 1 FROM PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
+                   AND pc.state = 'retiring'
              ), d.value IN (SELECT value FROM json_each(?2)) AND NOT EXISTS (
                  SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = d.value
+                   AND state IN ('uploaded', 'verified')
              ) AND EXISTS (
                  SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
                  WHERE pe.pack_id = ?1 AND EXISTS (
@@ -672,12 +677,17 @@ impl SqliteCatalog {
         let mut rows = query.query(params![pack, destination_ids(at), destination_ids(readers)])?;
         let mut plan = CopyPlan {
             holders: Vec::new(),
+            retiring: Vec::new(),
             lacking: Vec::new(),
         };
         while let Some(row) = rows.next()? {
             if row.get::<_, bool>(1)? {
                 plan.holders.push(row.get(0)?);
-            } else if row.get::<_, bool>(2)? {
+            }
+            if row.get::<_, bool>(2)? {
+                plan.retiring.push(row.get(0)?);
+            }
+            if row.get::<_, bool>(3)? {
                 plan.lacking.push(row.get(0)?);
             }
         }
@@ -742,6 +752,10 @@ const PACK_HOLDERS: &str = "SELECT d.value, EXISTS (
     ) FROM json_each(?2) AS d WHERE EXISTS (
         SELECT 1 FROM catalog.PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
           AND pc.state IN ('uploaded', 'verified')
+    )";
+const RETIRING_HOLDERS: &str = "SELECT d.value FROM json_each(?2) AS d WHERE EXISTS (
+        SELECT 1 FROM catalog.PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
+          AND pc.state = 'retiring'
     )";
 const CLEAR_CONTENTS: &str = "DELETE FROM repair_contents";
 const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
@@ -898,6 +912,12 @@ impl PackWork {
         let rows = query.query_map(params![pack, destination_ids(readers)], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn retiring_holders(&self, pack: i64, readers: &[i64]) -> Result<Vec<i64>> {
+        let mut query = self.0.prepare_cached(RETIRING_HOLDERS)?;
+        let rows = query.query_map(params![pack, destination_ids(readers)], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

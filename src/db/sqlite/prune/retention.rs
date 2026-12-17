@@ -187,6 +187,7 @@ impl RetentionMark {
                 id: pack_id,
                 hash: PackHash::from_bytes(row.get(3)?),
                 len: u64::from(row.get::<_, u32>(4)?),
+                recorded_gen: None,
             };
             if checked(dest, marker, pack)? {
                 record.execute(params![dest, pack_id])?;

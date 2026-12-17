@@ -207,6 +207,7 @@ async fn a_named_read_checks_a_pack_when_head_gives_another_size() -> Result<()>
         id: 1,
         hash,
         len: digest.len,
+        recorded_gen: None,
     };
     assert!(matches!(
         look(&store, &pack, Depth::Size).await?,
@@ -611,5 +612,28 @@ async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
             .any(|why| why.contains("the destinations were changed"))
     );
     assert_eq!(catalog.losses()?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_ignores_a_copy_retired_after_its_page_was_selected() -> Result<()> {
+    let fx = Backup::new()?;
+    fx.run().await?;
+    let catalog = fx.catalog()?;
+    let dest = catalog.destinations()?.first().context("destination")?.id;
+    let pack = catalog.packs_page(dest, i64::MIN, 1)?.remove(0);
+    assert!(catalog.copy_still_counted(&pack, dest)?);
+    let db = Connection::open(fx.root().join("t.db"))?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+         WHERE pack_id = ?1 AND dest_id = ?2",
+        params![pack.id, dest],
+    )?;
+    assert!(!catalog.copy_still_counted(&pack, dest)?);
+    db.execute(
+        "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2",
+        params![pack.id, dest],
+    )?;
+    assert!(!catalog.copy_still_counted(&pack, dest)?);
     Ok(())
 }

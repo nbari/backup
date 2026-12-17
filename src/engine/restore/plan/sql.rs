@@ -15,6 +15,7 @@ pub(super) const LOCATIONS: &[&str] = &[
     COPY_LOCATIONS,
     COPY_PACKS,
     COPY_HOLDERS,
+    COPY_RETIRING,
     FIND_FIRST_HOLDERS,
     FIND_CHUNK_HOLDERS,
     PREFER_PACKS,
@@ -22,6 +23,7 @@ pub(super) const LOCATIONS: &[&str] = &[
     COUNT_FILE_PACKS,
     RANK_PACKS,
     RANK_HOLDERS,
+    RANK_RETIRING,
 ];
 
 queries! {
@@ -75,6 +77,12 @@ queries! {
         CROSS JOIN RestoreReaders r ON r.dest = pc.dest_id
         WHERE pc.state IN ('uploaded', 'verified')";
 
+    COPY_RETIRING = "INSERT INTO RestoreRetiring(pack, dest)
+        SELECT pc.pack_id, pc.dest_id FROM RestorePacks p
+        CROSS JOIN PackCopies pc ON pc.pack_id = p.id
+        CROSS JOIN RestoreReaders r ON r.dest = pc.dest_id
+        WHERE pc.state = 'retiring'";
+
     FIND_FIRST_HOLDERS = "UPDATE RestorePacks AS p SET first_holder = (
             SELECT min(h.dest) FROM RestoreHolders h WHERE h.pack = p.id
         )";
@@ -113,20 +121,34 @@ queries! {
             SELECT priority, weight FROM RestorePacks p WHERE p.id = h.pack
         )";
 
-    NEXT_COUNTED = "SELECT p.id, p.hash, p.len, r.dest
+    RANK_RETIRING = "UPDATE RestoreRetiring AS h SET (priority, weight) = (
+            SELECT priority, weight FROM RestorePacks p WHERE p.id = h.pack
+        )";
+
+    NEXT_COUNTED = "SELECT p.id, p.hash, p.len, r.dest, 0
         FROM RestoreReaders r CROSS JOIN RestorePacks p ON p.id = (
             SELECT h.pack FROM RestoreHolders h WHERE h.queued AND h.dest = r.dest
             ORDER BY h.priority, h.weight DESC, h.pack LIMIT 1
         ) ORDER BY r.down, r.dest LIMIT 1";
 
-    NEXT_UNRECORDED = "SELECT id, hash, len, NULL FROM RestorePacks
+    NEXT_RETIRING = "SELECT p.id, p.hash, p.len, r.dest, 1
+        FROM RestoreReaders r CROSS JOIN RestorePacks p ON p.id = (
+            SELECT h.pack FROM RestoreRetiring h WHERE h.queued AND h.dest = r.dest
+            ORDER BY h.priority, h.weight DESC, h.pack LIMIT 1
+        ) ORDER BY r.down, r.dest LIMIT 1";
+
+    NEXT_UNRECORDED = "SELECT id, hash, len, NULL, 0 FROM RestorePacks
         WHERE queued ORDER BY priority, weight DESC, id LIMIT 1";
 
     DEQUEUE_HOLDER = "UPDATE RestoreHolders SET queued = 0 WHERE pack = ?1 AND dest = ?2";
 
+    DEQUEUE_RETIRING = "UPDATE RestoreRetiring SET queued = 0 WHERE pack = ?1 AND dest = ?2";
+
     DEQUEUE_PACK = "UPDATE RestorePacks SET queued = 0 WHERE id = ?1";
 
     QUEUE_HOLDERS = "UPDATE RestoreHolders SET queued = ?2 WHERE pack = ?1";
+
+    QUEUE_RETIRING = "UPDATE RestoreRetiring SET queued = ?2 WHERE pack = ?1";
 
     NEEDS_PACK = "SELECT EXISTS (
         SELECT 1 FROM RestoreLocations l CROSS JOIN RestoreChunks c USING (chunk)
@@ -143,6 +165,8 @@ queries! {
     )";
 
     HOLDER = "SELECT EXISTS (SELECT 1 FROM RestoreHolders WHERE pack = ?1 AND dest = ?2)";
+
+    RETIRING_HOLDER = "SELECT EXISTS (SELECT 1 FROM RestoreRetiring WHERE pack = ?1 AND dest = ?2)";
 
     BYTES_NEEDED = "SELECT coalesce(sum(len), 0) FROM (
             SELECT DISTINCT l.offset, l.len FROM RestoreLocations l INDEXED BY restore_location_lengths

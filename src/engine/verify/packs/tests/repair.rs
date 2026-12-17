@@ -2373,3 +2373,25 @@ async fn a_verified_whole_retry_keeps_the_holder_available_for_later_packs() -> 
     assert_eq!(backup.seals(version)?, [(true, true); 3]);
     backup.assert_restore(version, CONTENT).await
 }
+
+#[tokio::test]
+async fn repair_uses_retiring_copy_after_counted_copy_is_lost() -> Result<()> {
+    let fx = Backup::new()?;
+    fx.run().await?;
+    let ids = fx.ids()?;
+    let hash = fx.pack().await?.0;
+    let first = *ids.first().context("first destination")?;
+    let second = *ids.get(1).context("second destination")?;
+    let db = rusqlite::Connection::open(fx.root().join("t.db"))?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen WHERE dest_id = ?1",
+        [first],
+    )?;
+    fs::remove_file(fx.pack_path(1, hash)?)?;
+    let report = fx.repair(Depth::Bytes).await?;
+    assert!(report.repaired_by_copy > 0);
+    assert_ne!(fx.copies(second)?.len(), 0);
+    assert!(fx.pack_path(0, hash)?.is_file());
+    fx.assert_restore(1, CONTENT).await?;
+    Ok(())
+}

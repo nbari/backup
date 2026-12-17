@@ -268,6 +268,7 @@ async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() ->
         id: 1,
         hash: proposal.hash,
         len: proposal.len,
+        recorded_gen: None,
     };
     let requests = Arc::new(Mutex::new(Vec::new()));
     let watched = Arc::downgrade(&requests);

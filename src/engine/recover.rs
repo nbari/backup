@@ -38,6 +38,7 @@ use crate::{
         create::{Staging, check_name, directory_of, ensure_names_free, put_in_place},
         lock::CatalogLock,
         published::{MARKER_LEN, read_marker},
+        scratch::ScratchDirectory,
         wkey,
     },
     storage::{
@@ -159,26 +160,36 @@ impl Recovery {
             ));
         }
 
-        let found = Found::at(kind, from, generation, &keys).await?;
-        let staging = Staging::make(&self.config_dir, &self.name)?;
-        let staged = async {
-            let on_record = found
-                .open_into(&staging, &keys, &self.config_dir)
-                .await
-                .with_context(|| format!("cannot recover the catalog at {from}"))?;
-            let probed = found.probe(&on_record, &keys).await;
-            let staged = found.adopt(&staging, from, &on_record, &probed)?;
-            found.unchanged(&staged, &keys, &on_record, &probed).await?;
-            Ok::<_, anyhow::Error>(staged)
-        }
-        .await;
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(err) => {
-                return match staging.remove() {
-                    Ok(()) => Err(err),
-                    Err(left) => Err(err.context(format!("and it was not removed: {left:#}"))),
-                };
+        let mut found = Found::at(kind, from, generation, &keys).await?;
+        let (staging, staged) = loop {
+            let staging = Staging::make(&self.config_dir, &self.name)?;
+            let staged = async {
+                let on_record = found
+                    .open_into(&staging, &keys, &self.config_dir)
+                    .await
+                    .with_context(|| format!("cannot recover the catalog at {from}"))?;
+                let probed = found.probe(&on_record, &keys).await;
+                let staged = found.adopt(&staging, from, &on_record, &probed)?;
+                found.unchanged(&staged, &keys, &on_record, &probed).await?;
+                Ok::<_, anyhow::Error>(staged)
+            }
+            .await;
+            match staged {
+                Ok(staged) => {
+                    if generation.is_none() && found.advance(&keys).await? {
+                        staging.remove()?;
+                        continue;
+                    }
+                    break (staging, staged);
+                }
+                Err(err) => {
+                    if let Err(left) = staging.remove() {
+                        return Err(err.context(format!("and staging was not removed: {left:#}")));
+                    }
+                    if generation.is_some() || !found.advance(&keys).await? {
+                        return Err(err);
+                    }
+                }
             }
         };
         let db_path = self.config_dir.join(format!("{}.db", self.name));
@@ -357,6 +368,73 @@ async fn read_head(
     Ok((head, *blake3::hash(&bytes).as_bytes()))
 }
 
+const READER_IMAGE_FILE: &str = "reader-catalog.sqlite";
+
+pub(in crate::engine) struct ReaderImage {
+    pub(in crate::engine) directory: ScratchDirectory,
+    pub(in crate::engine) catalog: SqliteCatalog,
+    pub(in crate::engine) generation: u64,
+}
+
+impl Drop for ReaderImage {
+    fn drop(&mut self) {
+        if let Err(err) = self.directory.close() {
+            tracing::warn!(error = %err, "cannot remove reader catalog scratch");
+        }
+    }
+}
+
+/// Stage a newer authenticated image for a reader that still needs content.
+pub(in crate::engine) async fn stage_reader_image(
+    store: &Store,
+    keys: &BackupKeys,
+    temp_dir: &Path,
+    version: i64,
+    newer_than: u64,
+) -> Result<Option<ReaderImage>> {
+    let Some(generation) = store
+        .highest()
+        .await?
+        .filter(|head| head.get() > newer_than)
+    else {
+        return Ok(None);
+    };
+    let marker = store
+        .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+        .await?;
+    let ident = read_marker(&keys.catalog_key, &marker)?;
+    let (head, _) = read_head(store, keys, ident, generation).await?;
+    let (mut directory, scratch) = crate::engine::scratch::scratch(temp_dir)?;
+    directory.create_database_file(READER_IMAGE_FILE)?;
+    let prepared = async {
+        let file = assemble(store, head, keys, &scratch, directory.database_file()?).await?;
+        file.sync_all()?;
+        drop(file);
+        let catalog = SqliteCatalog::open_to_read(&directory.path().join(READER_IMAGE_FILE))?;
+        anyhow::ensure!(
+            catalog.public_key()?.as_bytes() == keys.public_key.as_bytes()
+                && catalog.latest_version()? == Some(i64::try_from(head.version)?)
+                && catalog.is_completed_version(version)?,
+            "the newer catalog does not keep the selected version"
+        );
+        catalog.check()?;
+        Ok::<_, anyhow::Error>(catalog)
+    }
+    .await;
+    let catalog = match prepared {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            directory.close()?;
+            return Err(err);
+        }
+    };
+    Ok(Some(ReaderImage {
+        directory,
+        catalog,
+        generation: generation.get(),
+    }))
+}
+
 /// A recovered catalog in its staging directory, adopted.
 struct Staged {
     at: String,
@@ -395,6 +473,7 @@ struct Found {
     newer: Option<u64>,
     head: Head,
     head_digest: [u8; 32],
+    advances: u8,
 }
 
 impl Found {
@@ -436,7 +515,8 @@ impl Found {
             },
         };
 
-        let (generation, newer) = match generation {
+        let explicit = generation.is_some();
+        let (mut generation, newer) = match generation {
             None => {
                 let newest = store.highest().await?.ok_or_else(|| {
                     anyhow!("{from}: no catalog of the backup was published there")
@@ -448,9 +528,21 @@ impl Found {
                 (asked, newer_head(&store, keys, ident, asked).await)
             }
         };
-        let (head, head_digest) = read_head(&store, keys, ident, generation)
-            .await
-            .with_context(|| format!("{from}: head {generation}"))?;
+        let mut advances = 0;
+        let (head, head_digest) = loop {
+            match read_head(&store, keys, ident, generation).await {
+                Ok(found) => break found,
+                Err(err) if !explicit && advances < 3 => {
+                    let next = store.highest().await?;
+                    let Some(next) = next.filter(|next| *next > generation) else {
+                        return Err(err).with_context(|| format!("{from}: head {generation}"));
+                    };
+                    generation = next;
+                    advances += 1;
+                }
+                Err(err) => return Err(err).with_context(|| format!("{from}: head {generation}")),
+            }
+        };
         Ok(Self {
             ident,
             binding,
@@ -458,7 +550,31 @@ impl Found {
             newer,
             head,
             head_digest,
+            advances,
         })
+    }
+
+    async fn advance(&mut self, keys: &BackupKeys) -> Result<bool> {
+        const MAX_ADVANCES: u8 = 3;
+        let Some(newest) = self
+            .store
+            .highest()
+            .await?
+            .filter(|head| *head > self.head.generation)
+        else {
+            return Ok(false);
+        };
+        let Ok((head, digest)) = read_head(&self.store, keys, self.ident, newest).await else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            self.advances < MAX_ADVANCES,
+            "the catalog advanced too many times during recovery"
+        );
+        self.head = head;
+        self.head_digest = digest;
+        self.advances += 1;
+        Ok(true)
     }
 
     /// Reconstruct the image in staging before opening it as a catalog.
@@ -1355,6 +1471,99 @@ mod tests {
         fs::write(left.catalog(), b"half a catalog")?;
         fx.recover(&cfg, from, None, &fx.phrase).await?;
         assert!(!left.catalog().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_discards_retiring_rows_and_keeps_their_maps() -> Result<()> {
+        let fx = fixture().await?;
+        let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        db.execute(
+            "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen WHERE dest_id = 1",
+            [],
+        )?;
+        drop(db);
+        run_in(&fx.cfg).await?;
+        let cfg = fx.other_host("retiring-host")?;
+        let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+        let db = rusqlite::Connection::open(recovered.db_path)?;
+        let retiring: i64 = db.query_row(
+            "SELECT count(*) FROM PackCopies WHERE state = 'retiring'",
+            [],
+            |row| row.get(0),
+        )?;
+        let orphaned: i64 =
+            db.query_row("SELECT count(*) FROM Packs WHERE orphaned = 1", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(retiring, 0);
+        assert!(orphaned > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_recovery_retry_takes_only_an_authenticated_advance_and_is_bounded() -> Result<()> {
+        let fx = fixture().await?;
+        fs::write(fx.src.join("a.txt"), b"new version")?;
+        run_in(&fx.cfg).await?;
+        let keys = backup_keys(&Mnemonic::parse_in_normalized(
+            Language::English,
+            &fx.phrase,
+        )?)?;
+        let from = fx
+            .dest(0)?
+            .to_str()
+            .ok_or_else(|| anyhow!("destination path"))?;
+        let mut found = Found::at(DestinationKind::Filesystem, from, Some(1), &keys).await?;
+        assert!(found.advance(&keys).await?);
+        assert_eq!(found.head.generation.get(), 2);
+        assert!(!found.advance(&keys).await?);
+        fs::write(fx.src.join("a.txt"), b"one more version")?;
+        run_in(&fx.cfg).await?;
+        found.advances = 3;
+        assert!(found.advance(&keys).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_requested_generation_whose_head_was_retired_is_unavailable() -> Result<()> {
+        let fx = fixture().await?;
+        fs::write(fx.src.join("a.txt"), b"new version")?;
+        run_in(&fx.cfg).await?;
+        fs::remove_file(namespace_dir(fx.dest(0)?)?.join("heads/1"))?;
+        let cfg = fx.other_host("retired-head")?;
+        assert!(
+            fx.recover(&cfg, fx.dest(0)?, Some(1), &fx.phrase)
+                .await
+                .is_err()
+        );
+        nothing_in(&cfg)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_stages_a_newer_authenticated_image() -> Result<()> {
+        let fx = fixture().await?;
+        fs::write(fx.src.join("a.txt"), b"new version")?;
+        run_in(&fx.cfg).await?;
+        let keys = backup_keys(&Mnemonic::parse_in_normalized(
+            Language::English,
+            &fx.phrase,
+        )?)?;
+        let namespace = namespace_dir(fx.dest(0)?)?;
+        let store = Store::Local(crate::storage::local::LocalStore::new(namespace));
+        let image = stage_reader_image(&store, &keys, &fx.cfg, 1, 1)
+            .await?
+            .ok_or_else(|| anyhow!("no newer image"))?;
+        assert_eq!(image.generation, 2);
+        assert_eq!(image.catalog.latest_version()?, Some(2));
+        assert!(
+            image
+                .directory
+                .path()
+                .join("reader-catalog.sqlite")
+                .is_file()
+        );
         Ok(())
     }
 }

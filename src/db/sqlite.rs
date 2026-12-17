@@ -573,6 +573,13 @@ pub struct RestoreEntry {
     pub link_group: Option<i64>,
 }
 
+pub(crate) struct RestoreSnapshot {
+    pub version: i64,
+    pub files: Vec<RestoreEntry>,
+    pub others: Vec<ScannedEntry>,
+    pub target_path: Option<PathBuf>,
+}
+
 /// A file entry for browsing: its stable id (`Entries.entry_id`) and full path.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ViewEntry {
@@ -657,12 +664,26 @@ impl SqliteCatalog {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA main.journal_mode = OFF; PRAGMA main.cache_size = -2048;")?;
+        self.attach_work(&conn)?;
+        Ok(conn)
+    }
+
+    pub(crate) fn attach_work(&self, conn: &Connection) -> Result<()> {
         let uri = match how_to_read(&self.db_path)? {
             Reading::Shared => catalog_uri(&self.db_path, "?mode=ro"),
             Reading::Unchanging => unchanging(&self.db_path),
         };
         conn.execute("ATTACH DATABASE ?1 AS catalog", [uri])?;
-        Ok(conn)
+        Ok(())
+    }
+
+    pub(crate) fn catalog_generation(&self) -> Result<u64> {
+        let conn = self.pool.get()?;
+        Ok(u64::try_from(conn.query_row(
+            "SELECT catalog_gen FROM Generations",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?)?)
     }
 
     #[must_use]
@@ -897,6 +918,15 @@ impl SqliteCatalog {
             "UPDATE PublicationHeads SET state = 'cancelled' WHERE state = 'pending'",
             [],
         )?;
+        // A recovered image can still name bytes being retired. Keep their
+        // maps for reads, but discard the old policy's retirement decision.
+        // Delete intents are cleared here when their table is introduced.
+        tx.execute(
+            "UPDATE Packs SET orphaned = 1 WHERE pack_id IN
+             (SELECT pack_id FROM PackCopies WHERE state = 'retiring')",
+            [],
+        )?;
+        tx.execute("DELETE FROM PackCopies WHERE state = 'retiring'", [])?;
         finish_publications(&tx)?;
         tx.execute(
             "UPDATE Generations SET catalog_gen = MAX(catalog_gen, ?1)",
@@ -1901,6 +1931,62 @@ impl SqliteCatalog {
         restore_entries(&conn, version)
     }
 
+    /// Read a restore's version, entries and target ID from one catalog image.
+    pub(crate) fn restore_snapshot(
+        &self,
+        name: &str,
+        requested: Option<i64>,
+        target_id: Option<i64>,
+    ) -> Result<Option<RestoreSnapshot>> {
+        let conn = self.pool.get()?;
+        conn.execute_batch("BEGIN")?;
+        let selected = (|| {
+            let version = match requested {
+                Some(id) => {
+                    let completed: bool = conn.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND completed_at IS NOT NULL)",
+                        [id], |row| row.get(0),
+                    )?;
+                    anyhow::ensure!(completed, "Backup \"{name}\" has no version {id}.");
+                    id
+                }
+                None => match conn.query_row(
+                    "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )? {
+                    Some(id) => id,
+                    None => return Ok(None),
+                },
+            };
+            let files = restore_entries(&conn, version)?;
+            let others = other_entries(&conn, version)?;
+            let path = target_id
+                .map(|id| {
+                    conn.query_row(
+                        "SELECT Paths.path, Entries.name FROM Entries
+                 JOIN Paths ON Paths.path_id = Entries.path_id
+                 WHERE Entries.entry_id = ?1 AND Entries.kind = 'file'
+                   AND Entries.first_version <= ?2
+                   AND (Entries.last_version IS NULL OR Entries.last_version >= ?2)",
+                        params![id, version],
+                        |row| Ok(joined_path(row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                })
+                .transpose()?
+                .flatten();
+            Ok(Some(RestoreSnapshot {
+                version,
+                files,
+                others,
+                target_path: path,
+            }))
+        })();
+        conn.execute_batch("COMMIT")?;
+        selected
+    }
+
     /// The entries of `version` that are not regular files, sorted by path.
     ///
     /// # Errors
@@ -1908,58 +1994,7 @@ impl SqliteCatalog {
     /// cannot have written.
     pub fn other_entries(&self, version: i64) -> Result<Vec<ScannedEntry>> {
         let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT Paths.path, Entries.name, Entries.kind, Entries.target,
-                    Entries.rdev_major, Entries.rdev_minor,
-                    Entries.mode, Entries.uid, Entries.gid,
-                    Entries.mtime_sec, Entries.mtime_nsec
-             FROM Entries
-             JOIN Paths ON Paths.path_id = Entries.path_id
-             WHERE Entries.kind <> 'file'
-               AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)
-               AND Entries.first_version <= ?1
-               AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)",
-        )?;
-        let mut entries = stmt
-            .query_map(params![version], |row| {
-                let kind: String = row.get(2)?;
-                let target: Option<Vec<u8>> = row.get(3)?;
-                let device: Option<(u32, u32)> = match (row.get(4)?, row.get(5)?) {
-                    (Some(major), Some(minor)) => Some((major, minor)),
-                    _ => None,
-                };
-                let special = match (kind.as_str(), target, device) {
-                    ("dir", None, None) => Special::Directory,
-                    ("symlink", Some(target), None) => {
-                        Special::Symlink(PathBuf::from(OsString::from_vec(target)))
-                    }
-                    ("fifo", None, None) => Special::Fifo,
-                    ("socket", None, None) => Special::Socket,
-                    ("char", None, Some((major, minor))) => Special::CharDevice { major, minor },
-                    ("block", None, Some((major, minor))) => Special::BlockDevice { major, minor },
-                    _ => {
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            format!("an entry of kind {kind:?} as no catalog records one").into(),
-                        ));
-                    }
-                };
-                Ok(ScannedEntry {
-                    path: joined_path(row.get(0)?, row.get(1)?),
-                    special,
-                    attributes: Attributes {
-                        mode: row.get(6)?,
-                        uid: row.get(7)?,
-                        gid: row.get(8)?,
-                        mtime_sec: row.get(9)?,
-                        mtime_nsec: row.get(10)?,
-                    },
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(entries)
+        other_entries(&conn, version)
     }
 
     /// List browsable file entries active at a version, optionally scoped to a
@@ -3424,6 +3459,61 @@ impl NamesOf {
 /// ended are held by an index in path order, and reading the content of each
 /// through it costs more than reading the history in the order it was written
 /// (measured with `listing_a_long_history`).
+fn other_entries(conn: &Connection, version: i64) -> Result<Vec<ScannedEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT Paths.path, Entries.name, Entries.kind, Entries.target,
+                    Entries.rdev_major, Entries.rdev_minor,
+                    Entries.mode, Entries.uid, Entries.gid,
+                    Entries.mtime_sec, Entries.mtime_nsec
+             FROM Entries
+             JOIN Paths ON Paths.path_id = Entries.path_id
+             WHERE Entries.kind <> 'file'
+               AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)
+               AND Entries.first_version <= ?1
+               AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)",
+    )?;
+    let mut entries = stmt
+        .query_map(params![version], |row| {
+            let kind: String = row.get(2)?;
+            let target: Option<Vec<u8>> = row.get(3)?;
+            let device: Option<(u32, u32)> = match (row.get(4)?, row.get(5)?) {
+                (Some(major), Some(minor)) => Some((major, minor)),
+                _ => None,
+            };
+            let special = match (kind.as_str(), target, device) {
+                ("dir", None, None) => Special::Directory,
+                ("symlink", Some(target), None) => {
+                    Special::Symlink(PathBuf::from(OsString::from_vec(target)))
+                }
+                ("fifo", None, None) => Special::Fifo,
+                ("socket", None, None) => Special::Socket,
+                ("char", None, Some((major, minor))) => Special::CharDevice { major, minor },
+                ("block", None, Some((major, minor))) => Special::BlockDevice { major, minor },
+                _ => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        format!("an entry of kind {kind:?} as no catalog records one").into(),
+                    ));
+                }
+            };
+            Ok(ScannedEntry {
+                path: joined_path(row.get(0)?, row.get(1)?),
+                special,
+                attributes: Attributes {
+                    mode: row.get(6)?,
+                    uid: row.get(7)?,
+                    gid: row.get(8)?,
+                    mtime_sec: row.get(9)?,
+                    mtime_nsec: row.get(10)?,
+                },
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
 fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>> {
     let mut stmt = conn.prepare(
         "SELECT Paths.path, Entries.name, Contents.hash,

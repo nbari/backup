@@ -312,5 +312,6 @@ fn pack(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<PackToCheck>
         id: row.get(column)?,
         hash: PackHash::from_bytes(row.get(column + 1)?),
         len: u64::from(row.get::<_, u32>(column + 2)?),
+        recorded_gen: None,
     })
 }

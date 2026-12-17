@@ -208,6 +208,9 @@ async fn check_copies(
             })
             .buffer_unordered(scan_worker_count());
         while let Some((pack, found)) = checked.next().await {
+            if repair.is_none() && !catalog.copy_still_counted(&pack, dest.id)? {
+                continue;
+            }
             let hash = pack.hash;
             let mut found = found?;
             if matches!(found, BlobCopy::Damaged)

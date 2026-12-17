@@ -1252,7 +1252,7 @@ async fn a_503_leaves_the_s3_source_available_for_later_packs() -> Result<()> {
 }
 
 pub(in crate::engine::restore) fn read_context<'a>(
-    fx: &Fixture,
+    fx: &'a Fixture,
     out: &'a Path,
     sources: &'a [Source],
 ) -> Result<Context<'a>> {
@@ -1260,7 +1260,9 @@ pub(in crate::engine::restore) fn read_context<'a>(
     let (private_key, naming_key) = keys_of(&catalog, &fx.mnemonic, "t")?;
     let keys = crate::engine::restore::packs::PackKeys::new(catalog.public_key()?);
     Ok(Context {
-        catalog,
+        catalog: std::sync::Mutex::new(catalog),
+        mnemonic: &fx.mnemonic,
+        temp_dir: &fx.cfg,
         private_key,
         naming_key,
         sources,
@@ -1506,4 +1508,203 @@ fn random_chunks(fx: &Fixture, name: &str) -> Result<Vec<u8>> {
     let mut bytes = vec![0; 6 * 1024 * 1024];
     rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
     put_manifest(fx, name, &bytes.chunks(1024 * 1024).collect::<Vec<_>>())
+}
+
+#[tokio::test]
+async fn retiring_holder_follows_counted_holder_in_restore_plan() -> Result<()> {
+    let fx = backup(2)?;
+    fx.put("file", b"retiring fallback")?;
+    fx.run().await?;
+    let db = Connection::open(fx.cfg.join("t.db"))?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen WHERE dest_id = 1",
+        [],
+    )?;
+    let catalog = fx.catalog()?;
+    let scratch = fx.out("plan");
+    fs::create_dir(&scratch)?;
+    let plan = crate::engine::restore::plan::Plan::new(&catalog, &scratch)?;
+    let entry = catalog.restore_entries(1)?.remove(0);
+    plan.add(1, entry.hash)?;
+    plan.build([1, 2])?;
+    let counted = plan.peek_pack()?.context("counted holder")?;
+    assert_eq!(counted.holder, Some(2));
+    assert!(!counted.retiring);
+    plan.take_pack(&counted)?;
+    let fallback = plan.peek_pack()?.context("retiring holder")?;
+    assert_eq!(fallback.holder, Some(1));
+    assert!(fallback.retiring);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unfinished_restore_plan_finds_a_new_counted_holder() -> Result<()> {
+    let fx = backup(2)?;
+    fx.put("file", b"new holder")?;
+    fx.run().await?;
+    let db = Connection::open(fx.cfg.join("t.db"))?;
+    db.execute("DELETE FROM PackCopies WHERE dest_id = 2", [])?;
+    let catalog = fx.catalog()?;
+    let scratch = fx.out("refresh-plan");
+    fs::create_dir(&scratch)?;
+    let plan = crate::engine::restore::plan::Plan::new(&catalog, &scratch)?;
+    let entry = catalog.restore_entries(1)?.remove(0);
+    plan.add(1, entry.hash)?;
+    plan.build([1, 2])?;
+    let first = plan.peek_pack()?.context("first holder")?;
+    assert_eq!(first.holder, Some(1));
+    plan.take_pack(&first)?;
+    db.execute(
+        "INSERT INTO PackCopies(pack_id, dest_id, state, recorded_gen)
+         VALUES (?1, 2, 'verified', 2)",
+        [first.id],
+    )?;
+    assert!(plan.refresh(1)?);
+    let newer = plan.peek_pack()?.context("refreshed holder")?;
+    assert_eq!(newer.holder, Some(1));
+    plan.take_pack(&newer)?;
+    let second = plan.peek_pack()?.context("second holder")?;
+    assert_eq!(second.holder, Some(2));
+    plan.rebase(&catalog, 1)?;
+    assert_eq!(plan.peek_pack()?.context("rebased holder")?.holder, Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_uses_retiring_copy_after_counted_copy_disappears() -> Result<()> {
+    let fx = backup(2)?;
+    let bytes = b"retiring copy supplies the file";
+    fx.put("file", bytes)?;
+    fx.run().await?;
+    let source = encoding(&fx, bytes, 0)?;
+    let counted = pack_path(&fx, 1, &source)?;
+    fs::remove_file(counted)?;
+    let db = Connection::open(fx.cfg.join("t.db"))?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen WHERE dest_id = 1",
+        [],
+    )?;
+    let out = fx.out("retired-restore");
+    let report = fx.restore_all(&out).await?;
+    assert!(report.is_complete());
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn intact_counted_copy_does_not_read_retiring_fallback() -> Result<()> {
+    use crate::engine::restore::packs::{Event, WATCH};
+    let fx = backup(2)?;
+    fx.put("file", b"healthy counted copy")?;
+    fx.run().await?;
+    let db = Connection::open(fx.cfg.join("t.db"))?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen WHERE dest_id = 1",
+        [],
+    )?;
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = attempts.clone();
+    let out = fx.out("healthy-with-fallback");
+    let report = WATCH
+        .scope(
+            Arc::new(move |event, _| {
+                if let Event::Attempt(id) = event {
+                    seen.lock().unwrap_or_else(PoisonError::into_inner).push(id);
+                }
+            }),
+            fx.restore_all(&out),
+        )
+        .await?;
+    assert!(report.is_complete());
+    assert_eq!(
+        *attempts.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![2]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovered_restore_replans_from_a_newer_authenticated_catalog() -> Result<()> {
+    let fx = backup(1)?;
+    let content = b"kept content with a replacement pack";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let original = encoding(&fx, content, 0)?;
+    let old_path = pack_path(&fx, 0, &original)?;
+    let dest = fx.dests.first().context("destination")?;
+    let cfg = fx.out("older-recovered-catalog");
+    fs::create_dir(&cfg)?;
+    Recovery::begin(&cfg, "t")?
+        .recover(&escaped_path(dest), Some(1), || {
+            Ok(Zeroizing::new(fx.mnemonic.to_string()))
+        })
+        .await?;
+
+    let catalog = fx.catalog()?;
+    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
+    builder.push(content, &fx.naming_key)?;
+    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
+    catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    fx.run().await?;
+    fs::remove_file(old_path)?;
+
+    let selection = select(&cfg, "t", None, Some(1))?.context("selected old version")?;
+    let out = fx.out("replanned-output");
+    let report = restore(
+        selection,
+        &fx.mnemonic,
+        &RestoreOptions {
+            temp_dir: None,
+            into: out.clone(),
+            overwrite: false,
+            wider_modes: false,
+        },
+    )
+    .await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+    assert_eq!(
+        crate::engine::scratch::existing_scratch(&cfg, |_| {}),
+        Vec::<PathBuf>::new()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_skips_a_pack_whose_wrap_disappeared_after_selection() -> Result<()> {
+    let fx = backup(1)?;
+    let content = b"two encodings after a lazy wrap loss";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let first = encoding(&fx, content, 0)?;
+    let catalog = fx.catalog()?;
+    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
+    builder.push(content, &fx.naming_key)?;
+    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
+    let intent = intents.first().context("alternate encoding intent")?;
+    let dest = fx.dests.first().context("destination")?;
+    store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
+    catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    let selection = select(&fx.cfg, "t", None, Some(1))?.context("version")?;
+    Connection::open(fx.cfg.join("t.db"))?
+        .execute("DELETE FROM KeyWraps WHERE key_id = ?1", [first.key_id])?;
+    let out = fx.out("lost-wrap");
+    let report = restore(
+        selection,
+        &fx.mnemonic,
+        &RestoreOptions {
+            temp_dir: None,
+            into: out.clone(),
+            overwrite: false,
+            wider_modes: false,
+        },
+    )
+    .await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+    Ok(())
 }

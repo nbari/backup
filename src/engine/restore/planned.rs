@@ -6,7 +6,12 @@ use super::{
     plan::{FileState, PLAN_FILE, Plan},
     restore_content, unavailable,
 };
-use crate::{db::sqlite::RestoreEntry, engine::scratch::ScratchDirectory, storage::spool::Scratch};
+use crate::{
+    db::sqlite::RestoreEntry,
+    engine::{recover::stage_reader_image, scratch::ScratchDirectory},
+    storage::spool::Scratch,
+    utils::crypto::backup_keys,
+};
 use anyhow::{Context as _, Result};
 use std::{collections::VecDeque, fs::File, os::unix::fs::FileExt, sync::Arc};
 
@@ -29,7 +34,16 @@ pub(super) async fn restore_files(
         (a.hash, a.link_group, &a.path).cmp(&(b.hash, b.link_group, &b.path))
     });
     directory.create_database_file(PLAN_FILE)?;
-    let plan = Arc::new(Plan::open(&context.catalog, directory.path())?);
+    let (reader_generation, plan) = {
+        let catalog = context
+            .catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            catalog.catalog_generation()?,
+            Arc::new(Plan::open(&catalog, directory.path())?),
+        )
+    };
     context.output.register_plan(&plan);
     let mut index = 0;
     for names in files.chunk_by(|a, b| a.hash == b.hash) {
@@ -56,6 +70,8 @@ pub(super) async fn restore_files(
         files: &files,
         plan,
         open: FileCache::default(),
+        newer_image: None,
+        reader_generation,
     };
     execution.run(directory, scratch, report).await
 }
@@ -76,6 +92,8 @@ struct Execution<'a, 'b> {
     files: &'a [RestoreEntry],
     plan: Arc<Plan>,
     open: FileCache,
+    newer_image: Option<crate::engine::recover::ReaderImage>,
+    reader_generation: u64,
 }
 
 #[derive(Default)]
@@ -138,9 +156,16 @@ impl Execution<'_, '_> {
                     .await?;
                 self.publish_ready(report).await?;
             }
-            if !plan.retry_lost_seeds()? {
-                break;
+            if plan.retry_lost_seeds()? {
+                continue;
             }
+            if plan.pending()?.is_some() && plan.refresh(report.version)? {
+                continue;
+            }
+            if plan.pending()?.is_some() && self.stage_newer(reads, report.version).await? {
+                continue;
+            }
+            break;
         }
         while let Some(file) = self.plan.pending()? {
             let id = file.id;
@@ -148,6 +173,57 @@ impl Execution<'_, '_> {
             self.plan.forget(id)?;
         }
         Ok(())
+    }
+
+    async fn stage_newer(
+        &mut self,
+        reads: &mut packs::Reads<'_, '_>,
+        version: i64,
+    ) -> Result<bool> {
+        let keys = backup_keys(self.context.mnemonic)?;
+        for source in self.context.sources {
+            let found = stage_reader_image(
+                &source.store,
+                &keys,
+                self.context.temp_dir,
+                version,
+                self.reader_generation,
+            )
+            .await;
+            match found {
+                Ok(Some(image)) => {
+                    let previous = self
+                        .context
+                        .catalog
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .destinations()?;
+                    let current = image.catalog.destinations()?;
+                    if previous.len() != current.len()
+                        || previous.iter().zip(&current).any(|(a, b)| {
+                            (a.id, a.kind, &a.target, a.ident) != (b.id, b.kind, &b.target, b.ident)
+                        })
+                    {
+                        continue;
+                    }
+                    reads.stop().await;
+                    self.plan.rebase(&image.catalog, version)?;
+                    *self
+                        .context
+                        .catalog
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = image.catalog.clone();
+                    self.reader_generation = image.generation;
+                    self.newer_image = Some(image);
+                    return Ok(true);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(destination = %source.name, error = %err, "cannot stage newer restore catalog");
+                }
+            }
+        }
+        Ok(false)
     }
 
     async fn publish_ready(&mut self, report: &mut RestoreReport) -> Result<()> {

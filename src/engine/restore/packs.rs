@@ -19,7 +19,7 @@ use std::{
     collections::{HashSet, VecDeque},
     io::{self, Write},
     ops::Range,
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -97,7 +97,9 @@ impl PackKeys {
             Ok(key) => open(key),
             Err(err) => Err(anyhow::anyhow!("{err}")),
         };
-        recent.push_front(entry);
+        if entry.1.is_ok() {
+            recent.push_front(entry);
+        }
         recent.truncate(KEY_CACHE_LEN);
         result
     }
@@ -277,6 +279,7 @@ impl<'a, 'b> Reads<'a, 'b> {
     fn prefetch_next_pack(&mut self, pack: &Pack, current: &Pack) -> Result<()> {
         if pack.id == current.id
             || (current.holder.is_some() && pack.holder.is_none())
+            || (!current.retiring && pack.retiring)
             || self.plan.prefetch_overlaps(pack.id, current.id)?
             || !self.plan.needs_pack(pack.id)?
         {
@@ -298,7 +301,8 @@ impl<'a, 'b> Reads<'a, 'b> {
         if let Some(holder) = pack.holder {
             Ok(holder == source.id)
         } else {
-            Ok(!self.plan.holder(pack.id, source.id)?)
+            Ok(!self.plan.holder(pack.id, source.id)?
+                && !self.plan.retiring_holder(pack.id, source.id)?)
         }
     }
 
@@ -349,7 +353,11 @@ impl<'a, 'b> Reads<'a, 'b> {
             pack,
             next,
             sources,
-            u8::from(pack.holder.is_none()),
+            if pack.holder.is_none() {
+                2
+            } else {
+                u8::from(pack.retiring)
+            },
             consume,
         )
         .await?;
@@ -718,11 +726,13 @@ fn open(
         BlobDigest::of(&bytes) == encoding.digest,
         "encoding hash does not match"
     );
-    context.keys.with_key(
-        &context.catalog,
-        &context.private_key,
-        encoding.key,
-        |key| {
+    let catalog = context
+        .catalog
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    context
+        .keys
+        .with_key(&catalog, &context.private_key, encoding.key, |key| {
             let opened = key.open(
                 encoding.seq,
                 &context.naming_key,
@@ -731,8 +741,7 @@ fn open(
                 &bytes,
             )?;
             Ok(opened.plaintext)
-        },
-    )
+        })
 }
 
 #[cfg(test)]
@@ -764,8 +773,12 @@ mod tests {
     }
 
     fn one_pack(context: &Context<'_>, path: &std::path::Path) -> Result<(Plan, Pack)> {
-        let plan = Plan::new(&context.catalog, path)?;
-        let files = context.catalog.restore_entries(1)?;
+        let catalog = context
+            .catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let plan = Plan::new(&catalog, path)?;
+        let files = catalog.restore_entries(1)?;
         let entry = files.first().context("missing file on record")?;
         plan.add(0, entry.hash)?;
         plan.build(context.sources.iter().map(|source| source.id))?;

@@ -20,7 +20,7 @@ mod planned;
 
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
-    engine::view::{Reading, ViewTarget, open_at_version, parse_target, path_named},
+    engine::view::{Reading, ViewTarget, parse_target, path_named},
     storage::{DestinationKind, Namespace, Store},
     utils::{
         crypto::backup_keys,
@@ -43,6 +43,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
     sync::Arc,
+    sync::Mutex,
 };
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroizing;
@@ -124,16 +125,31 @@ pub fn select_as(
     version: Option<i64>,
     reading: Reading,
 ) -> Result<Option<Selection>> {
-    let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
+    let db_file = config_dir.join(format!("{name}.db"));
+    if !db_file.exists() {
+        return Err(anyhow!(
+            "No backup named \"{name}\" found. Create a new backup first."
+        ));
+    }
+    let catalog = SqliteCatalog::open_to_read(&db_file)?;
+    let target = target.map(parse_target).transpose()?;
+    let id = match target.as_ref() {
+        Some(ViewTarget::Id(id)) => Some(*id),
+        _ => None,
+    };
+    let Some(snapshot) = catalog.restore_snapshot(name, version, id)? else {
         return Ok(None);
     };
-
-    let mut files = catalog.restore_entries(version)?;
-    let mut others = catalog.other_entries(version)?;
+    let (version, mut files, mut others, target_path) = (
+        snapshot.version,
+        snapshot.files,
+        snapshot.others,
+        snapshot.target_path,
+    );
     let mut above = Vec::new();
     if let Some(target) = target {
-        let wanted = match parse_target(target)? {
-            ViewTarget::Id(id) => catalog.file_path_at_version(id, version)?.ok_or_else(|| {
+        let wanted = match target {
+            ViewTarget::Id(id) => target_path.ok_or_else(|| {
                 anyhow!("Backup \"{name}\" has no file with id {id} in version {version}.")
             })?,
             // As typed, or as a listing spells it (see `path_named`).
@@ -271,7 +287,9 @@ struct Source {
 
 /// What restoring a content needs.
 struct Context<'a> {
-    catalog: SqliteCatalog,
+    catalog: Mutex<SqliteCatalog>,
+    mnemonic: &'a Mnemonic,
+    temp_dir: &'a Path,
     private_key: StaticSecret,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
@@ -436,7 +454,9 @@ pub async fn restore(
     };
 
     let context = Context {
-        catalog,
+        catalog: Mutex::new(catalog),
+        mnemonic,
+        temp_dir,
         private_key,
         naming_key,
         sources: &sources,
