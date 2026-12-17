@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    db::sqlite::WriteIntent,
+    db::sqlite::{ManifestChunk, WriteIntent},
     engine::{
         pack::{PackBuilder, repack},
         write::Recorder,
@@ -1011,6 +1011,58 @@ async fn a_pack_damaged_after_the_size_check_is_salvaged() -> Result<()> {
 }
 
 #[tokio::test]
+async fn late_loss_revisits_an_alternative_from_an_earlier_holder() -> Result<()> {
+    let backup = Backup::new()?;
+    let first_version = backup.run().await?.version;
+    let (original, _) = backup.pack().await?;
+    let second_file = backup.source.join("b");
+    let other: Vec<u8> = (0..4096_u32).flat_map(u32::to_le_bytes).collect();
+    fs::write(&second_file, &other)?;
+    let latest_version = backup.run().await?.version;
+    let [first, second] = backup
+        .ids()?
+        .try_into()
+        .ok()
+        .context("expected two disks")?;
+    let newer = backup
+        .copies(first)?
+        .into_iter()
+        .find(|hash| *hash != original)
+        .context("missing newer pack")?;
+    let damaged = seed_local_pack(&backup, &[&other, CONTENT], 1).await?;
+    let path = backup.pack_path(1, damaged)?;
+    let mut bytes = fs::read(&path)?;
+    *bytes.last_mut().context("empty pack")? ^= 1;
+    fs::write(path, bytes)?;
+
+    // The first holder has no debt to supply until repair tries the
+    // combined pack at the second holder and discovers the damaged tail.
+    fs::remove_file(backup.pack_path(1, original)?)?;
+    for disk in 0..2 {
+        fs::remove_file(backup.pack_path(disk, newer)?)?;
+    }
+    fs::remove_file(backup.source.join("a"))?;
+    fs::remove_file(second_file)?;
+
+    let report = backup.repair(Depth::Size).await?;
+    assert_eq!(
+        (report.damaged, report.missing, report.repaired_by_reseal),
+        (1, 0, 0)
+    );
+    let copies = backup.copies(second)?;
+    assert!(copies.contains(&original));
+    assert!(!copies.contains(&damaged));
+    for version in [first_version, latest_version] {
+        assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
+    }
+    fs::rename(
+        backup.dests.first().context("missing first disk")?,
+        backup.root().join("away-first"),
+    )?;
+    backup.assert_restore(first_version, CONTENT).await
+}
+
+#[tokio::test]
 async fn a_changed_source_supplies_only_chunks_that_match_recorded_content() -> Result<()> {
     let backup = Backup::new()?;
     let old = backup.run().await?.version;
@@ -1772,7 +1824,24 @@ async fn whole_retry_does_not_duplicate_a_range_already_supplied() -> Result<()>
     let intent = catalog.intend_pack_write(hash, first)?;
     store_pack(&backup.store(0)?, &spool).await?;
     catalog.record_pack_copy(hash, first, intent)?;
+    // Make both chunks visible to the setup run's first pack selection.
+    // Repair should start with just the original pack at its two holders.
+    let keys = wkey::cached_keys(backup.root(), "t")?;
+    for bytes in [CONTENT, tail] {
+        let size = bytes.len() as u64;
+        catalog.record_content(
+            &blake3_keyed_bytes(bytes, &keys.naming_key),
+            size,
+            [Ok(ManifestChunk {
+                seq: 0,
+                offset: 0,
+                hash: ChunkHash::of(bytes, &keys.naming_key),
+                size,
+            })],
+        )?;
+    }
     let version = backup.run().await?.version;
+    assert_eq!(backup.copies(remote)?, [hash]);
     for copy in backup.copies(target)? {
         fs::remove_file(backup.pack_path(1, copy)?)?;
     }

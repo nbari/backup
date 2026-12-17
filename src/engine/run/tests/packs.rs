@@ -1122,6 +1122,79 @@ async fn backfill_from_a_later_holder_supplies_an_earlier_versions_tail() -> Res
     Ok(())
 }
 
+async fn backfill_earlier_tail_from_a_different_pack(first_disk_away: bool) -> Result<()> {
+    let backup = PackBackup::new(2)?;
+    let [a, b] = backup.destinations.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let first_missing = if first_disk_away { a } else { b };
+    let away = backup.root.path().join("away");
+    let file = backup.source()?.join("file");
+    let prefix = backup.uncut_prefix()?;
+    let mut original = prefix.clone();
+    original.extend_from_slice(b"tail of the first version only");
+    fs::write(&file, &original)?;
+    fs::rename(first_missing, &away)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let first = backup.run().await?;
+    fs::rename(&away, first_missing)?;
+    let second = backup.run().await?;
+    assert_eq!((second.read_files, second.stored_packs), (0, 1));
+    assert_ne!(
+        backup.store(0)?.list_packs().await?,
+        backup.store(1)?.list_packs().await?
+    );
+    let damaged = first_pack_path(&backup).await?;
+
+    fs::write(&file, &prefix)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let changed = backup.run().await?;
+    assert_eq!((changed.read_files, changed.stored_packs), (1, 0));
+    damage_pack_tail(&damaged)?;
+    backup.add_destination()?;
+    let filled = backup.run().await?;
+    assert_eq!(filled.read_files, 0);
+
+    let raw = backup.raw()?;
+    let chunks_at_new_disk = || -> Result<i64> {
+        Ok(raw.query_row(
+            "SELECT count(DISTINCT e.chunk_id)
+             FROM PackCopies AS pc JOIN PackEntries USING (pack_id) JOIN Encodings AS e USING (enc_id)
+             WHERE pc.dest_id = (SELECT max(dest_id) FROM Destinations)
+               AND pc.state IN ('uploaded', 'verified')",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(count(&raw, "Chunks")?, 2);
+    assert_eq!(chunks_at_new_disk()?, 2);
+    let later = backup.run().await?;
+    assert_eq!((later.read_files, later.stored_packs), (0, 0));
+    assert_eq!(chunks_at_new_disk()?, 2);
+    let catalog = backup.catalog()?;
+    for version in [first.version, second.version, changed.version] {
+        let seals = catalog.version_seals(version)?;
+        let seal = seals.last().context("missing backfill destination")?;
+        assert!(seal.held_at.is_some() && seal.sealed, "version {version}");
+    }
+
+    fs::rename(a, backup.root.path().join("away-a"))?;
+    fs::rename(b, backup.root.path().join("away-b"))?;
+    assert_eq!(backup.restored(first.version, &file).await?, original);
+    assert_eq!(backup.restored(changed.version, &file).await?, prefix);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backfill_finds_an_earlier_versions_tail_in_a_lower_numbered_pack() -> Result<()> {
+    backfill_earlier_tail_from_a_different_pack(true).await
+}
+
+#[tokio::test]
+async fn backfill_finds_an_earlier_versions_tail_in_a_higher_numbered_pack() -> Result<()> {
+    backfill_earlier_tail_from_a_different_pack(false).await
+}
+
 async fn first_pack_path(backup: &PackBackup) -> Result<PathBuf> {
     let packs = backup.store(0)?.list_packs().await?;
     let [(hash, _)] = packs.as_slice() else {
@@ -2301,22 +2374,69 @@ async fn assert_open_manifest(
 }
 
 async fn seed_pack(backup: &PackBackup, chunks: &[Vec<u8>]) -> Result<PackHash> {
+    seed_pack_on(backup, chunks, 1).await
+}
+
+async fn seed_pack_on(backup: &PackBackup, chunks: &[Vec<u8>], copies: usize) -> Result<PackHash> {
     let catalog = backup.catalog()?;
     let mut builder = PackBuilder::new(&Scratch::new(backup.root.path()))?;
     for chunk in chunks {
         builder.push(chunk, &backup.naming)?;
     }
     let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
-    let holder = catalog
+    let holders: Vec<_> = catalog
         .destinations()?
-        .first()
-        .context("missing holder")?
-        .id;
-    let intents = catalog.propose_pack(&proposal, &[holder])?;
-    let intent = intents.first().context("missing intent")?;
-    store_pack(&backup.store(0)?, &spool).await?;
-    catalog.record_pack_copy(intent.hash, holder, intent.attempt)?;
-    Ok(intent.hash)
+        .into_iter()
+        .take(copies)
+        .map(|dest| dest.id)
+        .collect();
+    let intents = catalog.propose_pack(&proposal, &holders)?;
+    for (index, intent) in intents.iter().enumerate() {
+        store_pack(&backup.store(index)?, &spool).await?;
+        catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    }
+    Ok(intents.first().context("missing intent")?.hash)
+}
+
+#[tokio::test]
+async fn an_unmanifested_pack_is_planned_once_across_holders() -> Result<()> {
+    let backup = PackBackup::new(3)?;
+    let mut chunks: Vec<_> = (1..=6_u8).map(|byte| vec![byte, byte]).collect();
+    chunks.push((0..16_384_u32).flat_map(u32::to_le_bytes).collect());
+    seed_pack_on(&backup, &chunks, 3).await?;
+    assert_eq!(count(&backup.raw()?, "Contents")?, 0);
+    let file = backup.source()?.join("0");
+    for (index, chunk) in chunks.iter().take(6).enumerate() {
+        fs::write(backup.source()?.join(index.to_string()), chunk)?;
+    }
+    let target = backup.add_destination()?;
+    let plans = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        pack_plans: Some(plans.clone()),
+        read_attempts: Some(reads.clone()),
+        ..Hooks::default()
+    };
+    let filled = HOOKS.scope(hooks, backup.run()).await?;
+    assert_eq!(
+        (plans.load(Ordering::Relaxed), reads.load(Ordering::Relaxed)),
+        (1, 1)
+    );
+    assert_eq!(
+        LocalStore::new(namespace_dir(&target)?)
+            .list_packs()
+            .await?
+            .len(),
+        2
+    );
+    let seals = backup.catalog()?.version_seals(filled.version)?;
+    let seal = seals.last().context("missing backfill destination")?;
+    assert!(seal.held_at.is_some() && seal.sealed);
+    for (index, dest) in backup.destinations.iter().enumerate() {
+        fs::rename(dest, backup.root.path().join(format!("away-{index}")))?;
+    }
+    assert_eq!(backup.restored(filled.version, &file).await?, [1, 1]);
+    Ok(())
 }
 
 #[tokio::test]

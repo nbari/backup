@@ -117,26 +117,45 @@ macro_rules! owed_pack {
     };
 }
 
+macro_rules! first_holder {
+    () => {
+        "NOT EXISTS (
+           SELECT 1 FROM json_each(?5) AS earlier
+           CROSS JOIN PackCopies AS copy ON copy.pack_id = pc.pack_id AND copy.dest_id = earlier.value
+           WHERE copy.state IN ('uploaded', 'verified')
+         )"
+    };
+}
+
 // Each reader is one segment of the (best holder, pack ID) cursor.
-// The primary key checks for an earlier holder without sorting the candidates.
 const REPAIR_PACKS: &str = concat!(
     "SELECT p.pack_id, p.hash, p.len
      FROM PackCopies AS pc INDEXED BY idx_packcopies_destination
      CROSS JOIN Packs AS p USING (pack_id)
-     WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.state IN ('uploaded', 'verified')
-       AND NOT EXISTS (
-           SELECT 1 FROM json_each(?5) AS earlier
-           CROSS JOIN PackCopies AS copy ON copy.pack_id = pc.pack_id AND copy.dest_id = earlier.value
-           WHERE copy.state IN ('uploaded', 'verified')
-       ) AND (?6 IS NULL OR EXISTS (
-           SELECT 1 FROM PackEntries AS lost
-           CROSS JOIN Encodings AS old ON old.enc_id = lost.enc_id
-           CROSS JOIN Encodings AS new ON new.chunk_id = old.chunk_id
-           CROSS JOIN PackEntries AS alternative ON alternative.enc_id = new.enc_id
-           WHERE lost.pack_id = ?6 AND alternative.pack_id = pc.pack_id
-       )) AND ",
+     WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.state IN ('uploaded', 'verified') AND ",
+    first_holder!(),
+    " AND ",
     owed_pack!(),
     " ORDER BY pc.pack_id LIMIT ?3"
+);
+
+// A late loss only needs packs covering its chunks. Seek the next pack ID
+// from the encoding index so overlapping encodings need no sort or deduplication.
+const REPAIR_ALTERNATIVE: &str = concat!(
+    "SELECT pack_id, hash, len FROM Packs WHERE pack_id = (
+         SELECT min(alternative.pack_id) FROM PackEntries AS lost
+         CROSS JOIN Encodings AS old ON old.enc_id = lost.enc_id
+         CROSS JOIN Encodings AS new ON new.chunk_id = old.chunk_id
+         CROSS JOIN PackEntries AS alternative INDEXED BY idx_packentries_encoding
+             ON alternative.enc_id = new.enc_id
+         CROSS JOIN PackCopies AS pc ON pc.pack_id = alternative.pack_id AND pc.dest_id = ?4
+         CROSS JOIN Packs AS p ON p.pack_id = pc.pack_id
+         WHERE lost.pack_id = ?3 AND alternative.pack_id > ?1
+           AND pc.state IN ('uploaded', 'verified') AND ",
+    first_holder!(),
+    " AND ",
+    owed_pack!(),
+    ")"
 );
 
 const UNRECORDED_PACKS: &str = concat!(
@@ -154,14 +173,16 @@ fn supply_page(
     args: impl rusqlite::Params,
 ) -> Result<Vec<PackSource>> {
     let mut query = conn.prepare_cached(sql)?;
-    let page = query.query_map(args, |row| {
-        Ok(PackSource {
-            id: row.get(0)?,
-            hash: PackHash::from_bytes(row.get(1)?),
-            len: u64::from(row.get::<_, u32>(2)?),
-        })
-    })?;
+    let page = query.query_map(args, pack_source_row)?;
     Ok(page.collect::<rusqlite::Result<_>>()?)
+}
+
+fn pack_source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackSource> {
+    Ok(PackSource {
+        id: row.get(0)?,
+        hash: PackHash::from_bytes(row.get(1)?),
+        len: u64::from(row.get::<_, u32>(2)?),
+    })
 }
 
 impl SqliteCatalog {
@@ -457,25 +478,39 @@ impl SqliteCatalog {
 
     pub(crate) fn repair_packs_page(
         &self,
-        after: i64,
+        mut after: i64,
         at: &[i64],
         holder: Option<(i64, &[i64])>,
         affected: Option<i64>,
     ) -> Result<Vec<PackSource>> {
         let conn = self.pool.get()?;
         if let Some((reader, earlier)) = holder {
-            supply_page(
-                &conn,
-                REPAIR_PACKS,
-                params![
-                    after,
-                    destination_ids(at),
-                    PAGE,
-                    reader,
-                    destination_ids(earlier),
-                    affected
-                ],
-            )
+            let targets = destination_ids(at);
+            let earlier = destination_ids(earlier);
+            if let Some(lost) = affected {
+                let mut query = conn.prepare_cached(REPAIR_ALTERNATIVE)?;
+                let mut page = Vec::new();
+                for _ in 0..PAGE {
+                    let Some(pack) = query
+                        .query_row(
+                            params![after, targets, lost, reader, earlier],
+                            pack_source_row,
+                        )
+                        .optional()?
+                    else {
+                        break;
+                    };
+                    after = pack.id;
+                    page.push(pack);
+                }
+                Ok(page)
+            } else {
+                supply_page(
+                    &conn,
+                    REPAIR_PACKS,
+                    params![after, targets, PAGE, reader, earlier],
+                )
+            }
         } else {
             supply_page(
                 &conn,
@@ -576,6 +611,7 @@ impl SqliteCatalog {
              CREATE TABLE checked (
                  hash BLOB, dest_id INTEGER, PRIMARY KEY (hash, dest_id)
              ) WITHOUT ROWID;
+             CREATE TABLE backfill_retries (chunk BLOB PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE salvaged (
                  hash BLOB, dest_id INTEGER, complete INTEGER NOT NULL,
                  PRIMARY KEY (hash, dest_id)
@@ -683,6 +719,9 @@ fn pack_entries_sql(filter: &str) -> String {
 pub(crate) struct PackWork(Connection);
 
 const PLAN: &str = "INSERT OR IGNORE INTO planned VALUES (?1, ?2, ?3)";
+const QUEUE_BACKFILL: &str = "INSERT OR IGNORE INTO backfill_retries VALUES (?1)";
+const FIRST_BACKFILL: &str = "SELECT chunk FROM backfill_retries ORDER BY chunk LIMIT 1";
+const FINISH_BACKFILL: &str = "DELETE FROM backfill_retries WHERE chunk = ?1";
 const SALVAGED: &str = "SELECT complete FROM salvaged WHERE hash = ?1 AND dest_id = ?2";
 const RECORD_SALVAGE: &str = "INSERT INTO salvaged VALUES (?1, ?2, ?3)
     ON CONFLICT (hash, dest_id) DO UPDATE SET complete = excluded.complete";
@@ -761,6 +800,27 @@ const UNCHECKED_COVER: &str = concat!(
 );
 
 impl PackWork {
+    pub(crate) fn queue_backfill(&self, hash: ChunkHash) -> Result<()> {
+        self.0
+            .prepare_cached(QUEUE_BACKFILL)?
+            .execute([hash.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
+    pub(crate) fn next_backfill(&self) -> Result<Option<ChunkHash>> {
+        let next = self
+            .0
+            .prepare_cached(FIRST_BACKFILL)?
+            .query_row([], |row| row.get::<_, [u8; 32]>(0))
+            .optional()?;
+        if let Some(hash) = next {
+            self.0
+                .prepare_cached(FINISH_BACKFILL)?
+                .execute([hash.as_slice()])?;
+        }
+        Ok(next.map(ChunkHash::from_bytes))
+    }
+
     pub(crate) fn plan(&self, hash: PackHash, reader: i64, dest: i64) -> Result<bool> {
         Ok(self.0.prepare_cached(PLAN)?.execute(params![
             hash.as_bytes().as_slice(),
@@ -902,7 +962,11 @@ mod tests {
             &work.0,
             [
                 ("plan", PLAN),
+                ("queue backfill", QUEUE_BACKFILL),
+                ("first backfill", FIRST_BACKFILL),
+                ("finish backfill", FINISH_BACKFILL),
                 ("repair packs", REPAIR_PACKS),
+                ("repair alternative", REPAIR_ALTERNATIVE),
                 ("unrecorded packs", UNRECORDED_PACKS),
                 ("salvaged", SALVAGED),
                 ("record salvage", RECORD_SALVAGE),
@@ -917,6 +981,36 @@ mod tests {
                 ("salvage entries", &pack_entries_sql(SALVAGE_FILTER)),
             ],
         )
+    }
+
+    #[test]
+    fn late_repair_seeks_alternatives_through_the_lost_packs_encodings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+        let conn = catalog.pool.get()?;
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {REPAIR_ALTERNATIVE}"))?;
+        let details = explain
+            .query_map(params![0, "[1]", 100, 2, "[1]"], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for expected in [
+            "SEARCH lost USING",
+            "SEARCH alternative USING COVERING INDEX idx_packentries_encoding (enc_id=? AND pack_id>?)",
+            "SEARCH pc USING PRIMARY KEY (pack_id=? AND dest_id=?)",
+        ] {
+            assert!(
+                details.iter().any(|line| line.starts_with(expected)),
+                "{details:?}"
+            );
+        }
+        for unexpected in ["idx_packcopies_destination", "USE TEMP B-TREE"] {
+            assert!(
+                details.iter().all(|line| !line.contains(unexpected)),
+                "{details:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

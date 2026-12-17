@@ -2,7 +2,7 @@
 
 use super::{PackRun, Target, fail};
 use crate::{
-    db::sqlite::{PackEntry, PackLocation, PackProposal, PackSource, Supply},
+    db::sqlite::{PackEntry, PackLocation, PackProposal, PackSource, PackWork, Supply},
     engine::{
         pack::repack::{self, Fetched, Repack},
         write::propose_repack,
@@ -15,6 +15,8 @@ use std::{
     collections::{HashMap, HashSet},
     sync::PoisonError,
 };
+
+const FIRST_LOCATION: (i64, i64) = (i64::MIN, 0);
 
 #[derive(Default)]
 pub(super) struct Batches {
@@ -48,7 +50,7 @@ impl PackRun {
             for (chunk, hash) in page {
                 after = chunk;
                 if let Some(hash) = hash {
-                    let (lacking, source) = self.chunk_supply_async(hash, (i64::MIN, 0)).await?;
+                    let (lacking, source) = self.chunk_supply_async(hash, FIRST_LOCATION).await?;
                     if let Some(source) = source {
                         self.copy_chunk(hash, lacking, source).await?;
                     }
@@ -90,11 +92,39 @@ impl PackRun {
     pub(super) async fn copy_chunk(
         &self,
         hash: ChunkHash,
-        mut lacking: Vec<i64>,
+        lacking: Vec<i64>,
         first: PackLocation,
     ) -> Result<bool> {
         let mut batches = self.backfills.lock().await;
-        let mut source = Some(first);
+        let needs_sealing = self
+            .copy_chunk_from(&mut batches, hash, lacking, Some(first))
+            .await?;
+        let mut retried = false;
+        if !self.repair {
+            while let Some(retry) = self.work.with(PackWork::next_backfill)? {
+                // This chunk might have a different pack even at an earlier
+                // destination. The saved plans skip locations already tried.
+                let (lacking, source) = self.chunk_supply_async(retry, FIRST_LOCATION).await?;
+                self.copy_chunk_from(&mut batches, retry, lacking, source)
+                    .await?;
+                retried = true;
+            }
+        }
+        if needs_sealing && retried {
+            // A retry can also supply the chunk the scan asked for.
+            let (lacking, _) = self.chunk_supply_async(hash, FIRST_LOCATION).await?;
+            return Ok(lacking.iter().any(|dest| !batches.pending(*dest, hash)));
+        }
+        Ok(needs_sealing)
+    }
+
+    async fn copy_chunk_from(
+        &self,
+        batches: &mut Batches,
+        hash: ChunkHash,
+        mut lacking: Vec<i64>,
+        mut source: Option<PackLocation>,
+    ) -> Result<bool> {
         loop {
             let active = self.active();
             lacking.retain(|dest| active.contains(dest) && !batches.pending(*dest, hash));
@@ -104,7 +134,7 @@ impl PackRun {
             let Some(PackLocation { dest, pack }) = source else {
                 return Ok(true);
             };
-            Box::pin(self.copy_pack(&mut batches, dest, &pack, hash)).await?;
+            Box::pin(self.copy_pack(batches, dest, &pack, hash)).await?;
             let active = self.active();
             if lacking
                 .iter()
@@ -162,7 +192,7 @@ impl PackRun {
         &self,
         batches: &mut Batches,
         source: &PackSource,
-        targets: Vec<i64>,
+        mut targets: Vec<i64>,
         supply: Supply,
         first_reader: Option<i64>,
     ) -> Result<()> {
@@ -179,6 +209,18 @@ impl PackRun {
         if holders.is_empty() {
             return Ok(());
         }
+        let mut planned = Vec::new();
+        if first_reader.is_some() && holders.len() > 1 {
+            targets.retain(|dest| {
+                if holders.iter().any(|(holder, _)| holder == dest) {
+                    // This target already holds every entry in the pack.
+                    planned.push(*dest);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let mut selections = self.selections(batches, source, targets, supply).await?;
         if matches!(supply, Supply::Repair(None)) {
             self.work.with(|work| {
@@ -190,9 +232,6 @@ impl PackRun {
             })?;
             selections.retain(|selection| !selection.targets.is_empty());
         }
-        if selections.is_empty() {
-            return Ok(());
-        }
         let mut readers = Vec::new();
         for (index, holder) in self.targets.iter().enumerate() {
             if first_reader.is_none_or(|first| holder.id >= first)
@@ -202,8 +241,56 @@ impl PackRun {
                 readers.push((index, holder, None));
             }
         }
-        self.copy_selections(batches, source, &mut readers, selections, first_reader)
-            .await
+        if !selections.is_empty() {
+            if first_reader.is_some() && holders.len() > 1 {
+                planned.extend(selections.iter().flat_map(|selection| &selection.targets));
+            }
+            self.copy_selections(batches, source, &mut readers, &mut selections, first_reader)
+                .await?;
+        }
+        if let (Supply::Live(Some(chunk)), Some(reader)) = (supply, first_reader) {
+            self.finish_live_plan(source, chunk, reader, &holders, &planned, &selections)?;
+        }
+        Ok(())
+    }
+
+    fn finish_live_plan(
+        &self,
+        source: &PackSource,
+        chunk: ChunkHash,
+        reader: i64,
+        holders: &[(i64, bool)],
+        planned: &[i64],
+        remaining: &[Selection],
+    ) -> Result<()> {
+        if planned.is_empty() && remaining.is_empty() {
+            return Ok(());
+        }
+        self.work.with(|work| {
+            for &dest in planned {
+                if remaining
+                    .iter()
+                    .all(|selection| !selection.targets.contains(&dest))
+                {
+                    // A complete selection needs no further reads of this
+                    // pack, even when later chunks have no manifest yet.
+                    for &(holder, _) in holders {
+                        if holder != reader {
+                            work.plan(source.hash, holder, dest)?;
+                        }
+                    }
+                }
+            }
+            if !self.repair {
+                for entry in remaining.iter().flat_map(|selection| &selection.entries) {
+                    if entry.chunk != chunk {
+                        // The scan might never ask for this chunk on its own.
+                        work.queue_backfill(entry.chunk)?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     async fn copy_selections(
@@ -211,12 +298,12 @@ impl PackRun {
         batches: &mut Batches,
         source: &PackSource,
         readers: &mut [(usize, &Target, Option<BlobCopy<()>>)],
-        mut selections: Vec<Selection>,
+        selections: &mut Vec<Selection>,
         first_reader: Option<i64>,
     ) -> Result<()> {
         if selections.iter().any(|selection| selection.whole) {
             for (_, holder, failure) in &mut *readers {
-                self.note_reader_plan(source, holder.id, &selections, first_reader)?;
+                self.note_reader_plan(source, holder.id, selections, first_reader)?;
                 #[cfg(test)]
                 self.count_read();
                 let found = read_pack(
@@ -229,7 +316,7 @@ impl PackRun {
                 match found {
                     BlobCopy::Blob(spool) => {
                         self.note_checked(source, holder)?;
-                        self.supply_checked(batches, &spool, std::mem::take(&mut selections))
+                        self.supply_checked(batches, &spool, std::mem::take(selections))
                             .await?;
                         break;
                     }
@@ -243,15 +330,15 @@ impl PackRun {
             // An intact extent can still be supplied from a damaged pack.
             if !selections.is_empty() && !matches!(failure, Some(BlobCopy::Gone)) {
                 if failure.is_none() {
-                    self.note_reader_plan(source, holder.id, &selections, first_reader)?;
+                    self.note_reader_plan(source, holder.id, selections, first_reader)?;
                 }
-                self.read_ranges(batches, source, holder, &mut selections, &mut failure)
+                self.read_ranges(batches, source, holder, selections, &mut failure)
                     .await?;
             }
             if let Some(found) = failure
                 && let Some(spool) = self.holder_failed(source, *index, holder, found).await?
             {
-                self.supply_checked(batches, &spool, std::mem::take(&mut selections))
+                self.supply_checked(batches, &spool, std::mem::take(selections))
                     .await?;
             }
         }
