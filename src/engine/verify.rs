@@ -834,21 +834,24 @@ fn unpublished(
     let mut pending = Vec::new();
     for (id, retention, behind) in catalog.publication_gaps(&ids)? {
         if let Some(dest) = stores.iter().find(|dest| dest.id == id) {
+            let alone = !lost.iter().any(|lost| lost.dest_id == id);
             if retention {
-                pending.push(dest.name.clone());
-            }
-            // A pending retention raises the seal on purpose, but the gap
-            // may also be a copy no published catalog maps: tell it either
-            // way, naming the pending publication as the likely cause.
-            if behind && !lost.iter().any(|lost| lost.dest_id == id) {
-                let cause = if retention {
-                    " until the pending retention publication"
+                // A pending retention raises the seal on purpose, so a seal
+                // gap there may be only that, or also a copy no published
+                // catalog maps: recovery from there is not confirmed.
+                pending.push(if behind && alone {
+                    format!(
+                        "{}: retention publication is pending; recovering the latest version \
+                         from there alone is not confirmed until it is published",
+                        dest.name
+                    )
                 } else {
-                    ""
-                };
+                    format!("{}: retention publication is pending", dest.name)
+                });
+            } else if behind && alone {
                 lacking.push(format!(
                     "{}: no catalog published there has the latest version, with the keys as they \
-                     are now{cause}",
+                     are now",
                     dest.name
                 ));
             }

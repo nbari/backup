@@ -7,7 +7,7 @@ use crate::{
         restore::{RestoreOptions, restore, select},
         run::{RunBackupRequest, RunBackupResult, run},
         testing::{TempRoot, pack_path, tree},
-        verify::verify,
+        verify::{VerifyReport, verify},
         view::load_snapshot,
         walk::IgnoreRules,
         wkey,
@@ -162,7 +162,7 @@ async fn retention_keeps_restores_and_the_latest_scan_cache() -> Result<()> {
     }
     let check = verify(&fx.cfg, "t", None, None).await?;
     assert_eq!(check.retention_pending.len(), 1);
-    assert_pending_seal_gap(&check.lost_catalogs);
+    assert_pending_seal_gap(&check);
     fx.check_restore(1, Some(b"original")).await?;
     fx.check_restore(4, None).await?;
     fx.check_restore(5, Some(b"original")).await?;
@@ -315,15 +315,19 @@ async fn verify_reports_a_latest_version_behind_a_pending_retention() -> Result<
     assert!(stopped.is_err());
     let check = verify(&fx.cfg, "t", None, None).await?;
     assert_eq!(check.retention_pending.len(), 1);
-    assert_pending_seal_gap(&check.lost_catalogs);
+    assert_pending_seal_gap(&check);
     // The seal check stays as it was while the retention is pending.
     assert_eq!(catalog.without_latest_catalog(&[dest])?, [dest]);
     Ok(())
 }
 
-fn assert_pending_seal_gap(lacking: &[String]) {
+/// The seal gap of a pending retention is told with it, as not confirmed,
+/// and not as a catalog lost.
+fn assert_pending_seal_gap(check: &VerifyReport) {
+    assert_eq!(check.lost_catalogs, [] as [String; 0]);
     assert!(
-        matches!(lacking, [gap] if gap.ends_with("until the pending retention publication")),
-        "{lacking:?}"
+        matches!(check.retention_pending.as_slice(), [gap] if gap.ends_with("not confirmed until it is published")),
+        "{:?}",
+        check.retention_pending
     );
 }

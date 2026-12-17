@@ -204,8 +204,8 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
             println!("  {republished}");
         }
     }
-    for destination in &report.retention_pending {
-        println!("  {destination}: retention publication is pending.");
+    for pending in &report.retention_pending {
+        println!("  {pending}.");
     }
     if report.lost_catalogs.is_empty() {
         return;
