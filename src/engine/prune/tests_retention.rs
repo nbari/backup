@@ -274,3 +274,43 @@ async fn retention_refuses_a_checked_replacement_newer_than_the_credited_head() 
     assert_eq!(fs::read(before)?, fs::read(after)?);
     Ok(())
 }
+
+/// A pending retention does not hide a latest version that no published
+/// catalog has: `verify` names both.
+#[tokio::test]
+async fn verify_reports_a_latest_version_behind_a_pending_retention() -> Result<()> {
+    use crate::engine::publish::paged_testing::{Event, with_hook};
+
+    let fx = Backup::new()?;
+    let file = fx.src.join("file");
+    fs::write(&file, b"original")?;
+    fs::write(fx.src.join("empty"), [])?;
+    fs::write(fx.src.join("left"), b"linked")?;
+    fs::hard_link(fx.src.join("left"), fx.src.join("right"))?;
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    assert_eq!(fx.run().await?.version, 1);
+    assert_eq!(fx.run().await?.version, 2);
+    let db = Connection::open(fx.cfg.join("t.db"))?;
+    db.execute_batch("UPDATE Versions SET completed_at = version_id * 100;")?;
+    fx.retain(Timestamp::from_second(200)?)?;
+    let check = verify(&fx.cfg, "t", None, None).await?;
+    assert_eq!(check.retention_pending.len(), 1);
+    assert_eq!(check.lost_catalogs, [] as [String; 0]);
+
+    // The next run records a version with new content and stops before its
+    // catalog is published.
+    fs::write(&file, b"changed")?;
+    let stopped = with_hook(
+        |event| match event {
+            Event::Reserved => anyhow::bail!("stopped at the reservation"),
+            _ => Ok(()),
+        },
+        fx.run(),
+    )
+    .await;
+    assert!(stopped.is_err());
+    let check = verify(&fx.cfg, "t", None, None).await?;
+    assert_eq!(check.retention_pending.len(), 1);
+    assert_eq!(check.lost_catalogs.len(), 1, "{:?}", check.lost_catalogs);
+    Ok(())
+}

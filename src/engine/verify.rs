@@ -836,7 +836,8 @@ fn unpublished(
         if let Some(dest) = stores.iter().find(|dest| dest.id == id) {
             if retention {
                 pending.push(dest.name.clone());
-            } else if behind && !lost.iter().any(|lost| lost.dest_id == id) {
+            }
+            if behind && !lost.iter().any(|lost| lost.dest_id == id) {
                 lacking.push(format!(
                     "{}: no catalog published there has the latest version, with the keys as they \
                      are now",
