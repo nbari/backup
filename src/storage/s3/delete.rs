@@ -3,41 +3,62 @@
 use super::{
     S3Store,
     error::{Kind, Op},
+    proof_xml::check_xml,
 };
 use crate::storage::ObjectKey;
 use anyhow::{Result, ensure};
-use s3m_core::s3::actions::{
-    DeleteObjects, GetObjectLockConfiguration, ListObjectVersions, ObjectIdentifier,
+use s3m_core::s3::{
+    actions::{DeleteObjects, GetObjectLockConfiguration, ListObjectVersions},
+    responses::{DeleteObjectsResult, ListVersionsResult, ObjectLockConfiguration},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 impl S3Store {
     pub(super) async fn remove_batch(&self, keys: &[ObjectKey]) -> Result<()> {
-        for keys in keys.chunks(DeleteObjects::MAX_OBJECTS) {
-            self.remove_page(keys).await?;
+        let mut names: Vec<_> = keys.iter().map(|key| self.name(key)).collect();
+        names.sort_unstable();
+        names.dedup();
+        for names in names.chunks(DeleteObjects::MAX_OBJECTS) {
+            self.remove_page(names).await?;
         }
         Ok(())
     }
 
-    async fn remove_page(&self, keys: &[ObjectKey]) -> Result<()> {
-        let names: BTreeSet<_> = keys.iter().map(|key| self.name(key)).collect();
+    async fn remove_page(&self, names: &[String]) -> Result<()> {
         let what = "the delete batch";
-        let request = DeleteObjects::new(
-            names
-                .iter()
-                .map(|key| ObjectIdentifier {
-                    key: key.clone(),
-                    version_id: None,
-                })
-                .collect(),
-            false,
-        );
-        let result = self
+        let request = DeleteObjects::new(Vec::new(), false);
+        let mut payload =
+            String::from(r#"<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#);
+        for name in names {
+            // Typed keys and checked target prefixes contain no XML delimiters.
+            write!(payload, "<Object><Key>{name}</Key></Object>")?;
+        }
+        payload.push_str("<Quiet>false</Quiet></Delete>");
+        let result: DeleteObjectsResult = self
             .retrying(Op::Delete, &what, || async {
-                Ok(request.request(self.s3()).await?)
+                let xml = self.proof_response(&request, Some(&payload)).await?;
+                check_xml(&xml, "DeleteResult", |depth, name| {
+                    if depth == 2
+                        && matches!(name, "VersionId" | "DeleteMarker" | "DeleteMarkerVersionId")
+                    {
+                        return Err(Kind::Protocol(
+                            "the delete result acknowledges a version or delete marker",
+                        ));
+                    }
+                    Ok(())
+                })?;
+                quick_xml::de::from_reader(xml.as_slice())
+                    .map_err(|_| Kind::Protocol("an invalid delete result"))
             })
             .await?;
         let invalid = |why| self.error(Op::Delete, what, Kind::Protocol(why));
+        if result
+            .errors
+            .iter()
+            .any(|err| Kind::of_status(200, Some(&err.code)) == Kind::AccessDenied)
+        {
+            return Err(self.error(Op::Delete, what, Kind::AccessDenied).into());
+        }
         ensure!(
             result.errors.is_empty(),
             invalid("the provider refused a key in the batch")
@@ -61,7 +82,7 @@ impl S3Store {
         );
 
         // Start strictly before the first key and read through the last.
-        // Keys are ASCII and the first key is always longer than the root.
+        // Typed names are ASCII and always longer than the root.
         let start = first.strip_suffix(|_: char| true).unwrap_or(first);
         self.list_window(
             self.root().as_str(),
@@ -69,7 +90,7 @@ impl S3Store {
             &what,
             Some((start, last)),
             |entry| {
-                if names.contains(&entry.key) {
+                if names.binary_search(&entry.key).is_ok() {
                     return Err(invalid("a deleted key is still listed"));
                 }
                 Ok(())
@@ -83,12 +104,21 @@ impl S3Store {
         let what = "the bucket Object Lock configuration";
         let request = GetObjectLockConfiguration::new();
         self.retrying(Op::Get, &what, || async {
-            match request.request(self.s3()).await {
-                Ok(config)
+            match self.proof_response(&request, None).await {
+                Ok(xml) => {
+                    check_xml(&xml, "ObjectLockConfiguration", |_, _| Ok(()))?;
+                    let config: ObjectLockConfiguration =
+                        quick_xml::de::from_reader(xml.as_slice())
+                            .map_err(|_| Kind::Protocol("an invalid Object Lock configuration"))?;
                     if config.object_lock_enabled.as_deref() == Some("Disabled")
-                        && config.rule.is_none() =>
-                {
-                    Ok(())
+                        && config.rule.is_none()
+                    {
+                        Ok(())
+                    } else {
+                        Err(Kind::Protocol(
+                            "Object Lock is enabled or its state is unknown",
+                        ))
+                    }
                 }
                 Err(err)
                     if err.status() == Some(404)
@@ -96,9 +126,6 @@ impl S3Store {
                 {
                     Ok(())
                 }
-                Ok(_) => Err(Kind::Protocol(
-                    "Object Lock is enabled or its state is unknown",
-                )),
                 Err(err) => Err(Kind::of(&err)),
             }
         })
@@ -106,12 +133,24 @@ impl S3Store {
         Ok(())
     }
 
-    pub(crate) async fn require_no_versions(&self, key: &ObjectKey) -> Result<()> {
+    /// Whether a complete, ungrouped listing has versions of this canary.
+    pub(crate) async fn canary_has_versions(&self, key: &ObjectKey) -> Result<bool> {
         let name = self.name(key);
         let request = ListObjectVersions::new(&name);
-        let page = self
+        let page: ListVersionsResult = self
             .retrying(Op::List, key, || async {
-                Ok(request.request(self.s3()).await?)
+                let xml = self.proof_response(&request, None).await?;
+                check_xml(&xml, "ListVersionsResult", |depth, name| {
+                    if depth == 1 && matches!(name, "CommonPrefixes" | "Delimiter" | "EncodingType")
+                    {
+                        return Err(Kind::Protocol(
+                            "a grouped or encoded canary version listing",
+                        ));
+                    }
+                    Ok(())
+                })?;
+                quick_xml::de::from_reader(xml.as_slice())
+                    .map_err(|_| Kind::Protocol("an invalid canary version listing"))
             })
             .await?;
         let blank = |marker: Option<&str>| marker.is_none_or(str::is_empty);
@@ -124,12 +163,17 @@ impl S3Store {
                 && !page.is_truncated
                 && blank(page.next_key_marker.as_deref())
                 && blank(page.next_version_id_marker.as_deref())
-                && page.versions.is_empty()
-                && page.delete_markers.is_empty(),
-            "{}: canary version listing is incomplete or shows remnants",
+                && page.versions.iter().all(|version| version.key == name
+                    && !version.is_latest
+                    && !version.version_id.is_empty())
+                && page
+                    .delete_markers
+                    .iter()
+                    .all(|marker| marker.key == name && !marker.version_id.is_empty()),
+            "{}: canary version listing is incomplete or does not match the absent canary",
             self.label()
         );
-        Ok(())
+        Ok(!page.versions.is_empty() || !page.delete_markers.is_empty())
     }
 }
 
@@ -141,6 +185,53 @@ mod tests {
     };
     use super::*;
     use crate::storage::{BlobStore, Generation};
+
+    #[tokio::test]
+    async fn prune_s3_head_inventory_skips_foreign_names_but_requires_a_readable_listing()
+    -> Result<()> {
+        use crate::storage::ObjectFamily;
+        let (mock, store) = store_with(super::super::Policy { page: 1, ..quick() }).await?;
+        let head = ObjectKey::Head(Generation::new(1)?);
+        let other = ObjectKey::Head(Generation::new(2)?);
+        let prefix = store.root().heads();
+        for name in ["01", "1/foreign", "é", "extra"] {
+            mock.state()
+                .objects
+                .insert(format!("{prefix}{name}"), b"foreign".to_vec());
+        }
+        store.put(&head, b"first").await?;
+        store.put(&other, b"second").await?;
+        let inventory = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = inventory.clone();
+        store
+            .inventory(ObjectFamily::Heads, move |entry| {
+                output
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("inventory log poisoned"))?
+                    .push(entry.key);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(
+            *inventory
+                .lock()
+                .map_err(|_| anyhow::anyhow!("inventory log poisoned"))?,
+            [head, other]
+        );
+        mock.hook(|request, _| {
+            request
+                .query
+                .contains_key("list-type")
+                .then(|| Reply::error(403, "AccessDenied").into())
+        });
+        assert!(
+            store
+                .inventory(ObjectFamily::Heads, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn prune_batch_checks_every_key_and_confirms_absence_by_list() -> Result<()> {
@@ -194,11 +285,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prune_s3_delete_stays_within_the_batch_limit() -> Result<()> {
-        let (mock, store) = store().await?;
-        let keys = (1..=1001)
-            .map(|n| Generation::new(n).map(ObjectKey::Head))
-            .collect::<Result<Vec<_>>>()?;
+    async fn prune_s3_delete_sorts_and_deduplicates_before_batching() -> Result<()> {
+        let (mock, store) = store_with(super::super::Policy { page: 2, ..quick() }).await?;
+        let mut keys = Vec::new();
+        // Scatter the first batch across the whole range. Leave one live key
+        // in each sorted batch window, so an overlapping window costs pages.
+        {
+            let mut state = mock.state();
+            for n in 1000..=3000 {
+                if [1250, 1750, 2250, 2750].contains(&n) {
+                    state.objects.insert(
+                        store.name(&ObjectKey::Head(Generation::new(n)?)),
+                        b"keep".to_vec(),
+                    );
+                } else {
+                    keys.push(ObjectKey::Head(Generation::new(n)?));
+                }
+            }
+        }
+        keys.sort_by_key(|key| match key {
+            ObjectKey::Head(n) => (n.get() % 3, n.get()),
+            _ => (0, 0),
+        });
+        // 1,997 unique names should use two batches despite these repeats.
+        keys.extend_from_within(..20);
         store.delete_batch(&keys).await?;
         let state = mock.state();
         let deleted = state
@@ -211,7 +321,46 @@ mod tests {
             .iter()
             .filter(|request| request.contains("start-after"))
             .count();
-        assert_eq!((deleted, checked), (2, 2));
+        assert_eq!((deleted, checked), (2, 3));
+        assert_eq!(state.objects.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_delete_does_not_accept_absence_from_a_list_with_v1_markers() -> Result<()> {
+        let (mock, store) = store().await?;
+        let key = ObjectKey::Head(Generation::new(10)?);
+        store.put(&key, b"live").await?;
+        for field in [
+            "<Marker/>",
+            "<NextMarker>more</NextMarker>",
+            "<EncodingType>url</EncodingType>",
+            "<Delimiter>/</Delimiter>",
+        ] {
+            let name = store.name(&key);
+            mock.hook(move |request, _| {
+                if request.query.contains_key("delete") {
+                    return Some(Reply::new(200).body(format!(
+                        "<DeleteResult><Deleted><Key>{name}</Key></Deleted></DeleteResult>"
+                    )).into());
+                }
+                let start = request.query.get("start-after")?;
+                let prefix = request.query.get("prefix")?;
+                Some(Reply::new(200).body(format!(
+                    "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><MaxKeys>1000</MaxKeys>\
+                     <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><StartAfter>{start}</StartAfter>\
+                     {field}</ListBucketResult>"
+                )).into())
+            });
+            assert!(
+                store
+                    .delete_batch(std::slice::from_ref(&key))
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+            assert_eq!(store.get(&key, None).await?, b"live");
+        }
         Ok(())
     }
 
@@ -251,10 +400,16 @@ mod tests {
                     .contains_key("versions")
                     .then(|| Reply::new(200).body(reply.clone()).into())
             });
-            assert!(store.require_no_versions(&key).await.is_err(), "{state}");
+            let found = store.canary_has_versions(&key).await;
+            if state == "unknown" {
+                assert!(found.is_err(), "{state}");
+            } else {
+                assert!(found?, "{state}");
+            }
         }
         mock.hook(|_, _| None);
-        store.require_no_versions(&key).await
+        assert!(!store.canary_has_versions(&key).await?);
+        Ok(())
     }
 
     #[tokio::test]

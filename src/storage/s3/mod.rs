@@ -17,6 +17,7 @@ pub mod names;
 mod objects;
 pub mod open;
 mod probe;
+mod proof_xml;
 mod read;
 pub mod target;
 mod write;
@@ -115,6 +116,7 @@ pub struct S3Store {
     /// What the store keeps alive while it is used (a share of the lock).
     guard: Option<Arc<dyn Any + Send + Sync>>,
     restoring: bool,
+    admin: bool,
 }
 
 impl fmt::Debug for S3Store {
@@ -254,7 +256,9 @@ impl S3Store {
             place(&routine)? == place(&admin)?,
             "the S3 admin endpoint does not match the routine destination"
         );
-        Ok(Self::new(admin, target, namespace, Policy::default()))
+        let mut store = Self::new(admin, target, namespace, Policy::default());
+        store.admin = true;
+        Ok(store)
     }
 
     /// The store through `s3`, a client of the target's host and bucket
@@ -278,6 +282,7 @@ impl S3Store {
             }),
             guard: None,
             restoring: false,
+            admin: false,
         }
     }
 
@@ -315,7 +320,7 @@ impl S3Store {
         &self.inner.root
     }
 
-    fn name(&self, key: &ObjectKey) -> String {
+    pub(crate) fn name(&self, key: &ObjectKey) -> String {
         self.inner.root.name(key)
     }
 
@@ -325,7 +330,11 @@ impl S3Store {
             op,
             destination: self.inner.label.clone(),
             object: object.to_string(),
-            kind,
+            kind: if self.admin && kind == Kind::AccessDenied {
+                Kind::AdminAccessDenied
+            } else {
+                kind
+            },
         }
     }
 

@@ -21,7 +21,7 @@ use super::{
     digest_from_name, pack_listing, spool::Spooled,
 };
 use crate::utils::{format::escaped_path, hash::BlobDigest};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rustix::{
     fd::OwnedFd,
     fs::{AtFlags, FileType, Mode, OFlags, fsync, linkat, mkdirat, openat, renameat, unlinkat},
@@ -219,6 +219,10 @@ impl LocalStore {
             |dir: &str, name: String| (vec![dir.to_string(), shard(&name).to_string()], name);
         match key {
             ObjectKey::Pack(hash, _) => sharded(PACK_DIR, hash.to_hex()),
+            ObjectKey::PruneCanary(digest) => {
+                let (dir, hash) = sharded(PACK_DIR, hex::encode(digest.hash));
+                (dir, format!("{hash}.canary"))
+            }
             ObjectKey::CatalogPiece(digest) => {
                 sharded(CatalogObjects::Pieces.directory(), hex::encode(digest.hash))
             }
@@ -958,6 +962,50 @@ impl BlobStore for LocalStore {
 }
 
 impl LocalStore {
+    pub(crate) fn canary_directories(&self, hash: &[u8; 32]) -> Result<u8> {
+        let root = self
+            .open_root_to_read()?
+            .context("missing canary destination root")?;
+        let mut missing = 0;
+        let packs = self.root.join(PACK_DIR);
+        let name = hex::encode(hash);
+        let shard = shard(&name);
+        match open_directory_below(&root, PACK_DIR) {
+            Ok(parent) => {
+                if !exists_at(&parent, shard, &packs.join(shard))? {
+                    missing |= CANARY_SHARD;
+                }
+            }
+            Err(Errno::NOENT) => missing |= CANARY_PACKS | CANARY_SHARD,
+            Err(err) => bail!("cannot open {}: {err}", escaped_path(&packs)),
+        }
+        if !exists_at(&root, TMP_DIR, &self.root.join(TMP_DIR))? {
+            missing |= CANARY_TMP;
+        }
+        Ok(missing)
+    }
+
+    pub(crate) fn clean_canary_directories(&self, hash: &[u8; 32], created: u8) -> Result<()> {
+        let root = self
+            .open_root_to_read()?
+            .context("missing canary destination root")?;
+        let packs = self.root.join(PACK_DIR);
+        if created & CANARY_SHARD != 0 {
+            match open_directory_below(&root, PACK_DIR) {
+                Ok(parent) => remove_empty_directory(&parent, shard(&hex::encode(hash)), &packs)?,
+                Err(Errno::NOENT) => {}
+                Err(err) => bail!("cannot open {}: {err}", escaped_path(&packs)),
+            }
+        }
+        if created & CANARY_PACKS != 0 {
+            remove_empty_directory(&root, PACK_DIR, &self.root)?;
+        }
+        if created & CANARY_TMP != 0 {
+            remove_empty_directory(&root, TMP_DIR, &self.root)?;
+        }
+        Ok(())
+    }
+
     fn unlink_object(&self, key: &ObjectKey) -> Result<()> {
         let (components, name) = Self::components(key);
         let Some(mut directory) = self.open_root_to_read()? else {
@@ -1000,6 +1048,20 @@ impl LocalStore {
     }
 }
 
+const CANARY_SHARD: u8 = 1;
+const CANARY_PACKS: u8 = 2;
+const CANARY_TMP: u8 = 4;
+
+fn remove_empty_directory(parent: &OwnedFd, name: &str, path: &Path) -> Result<()> {
+    match unlinkat(parent, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => {
+            sync_directory_fd(parent, path, Durability::Strict).map(|_| ())
+        }
+        Err(Errno::NOTEMPTY | Errno::EXIST) => Ok(()),
+        Err(err) => bail!("cannot remove {}: {err}", escaped_path(&path.join(name))),
+    }
+}
+
 fn inventory_under(
     root: &OwnedFd,
     path: &Path,
@@ -1012,70 +1074,75 @@ fn inventory_under(
         return Ok(());
     };
     if matches!(family, ObjectFamily::Heads) {
-        return inventory_directory(&objects, &path, family, None, visit);
-    }
-    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(&path));
-    for entry in rustix::fs::Dir::read_from(&objects).map_err(unreadable)? {
-        let entry = entry.map_err(unreadable)?;
-        let Ok(shard) = entry.file_name().to_str() else {
-            continue;
-        };
-        if shard.len() != 2
-            || !shard
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            continue;
+        let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(&path));
+        for entry in rustix::fs::Dir::read_from(&objects).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            if let Ok(name) = entry.file_name().to_str() {
+                inventory_entry(&objects, &path, family, name, visit)?;
+            }
         }
-        let path = path.join(shard);
-        if let Some(directory) = directory_in(&objects, shard, &path)? {
-            inventory_directory(&directory, &path, family, Some(shard), visit)?;
+        return Ok(());
+    }
+    for shard in shard_names(&objects, &path)? {
+        let path = path.join(&shard);
+        if let Some(directory) = directory_in(&objects, &shard, &path)? {
+            inventory_shard(&directory, &path, &shard, family, visit)?;
         }
     }
     Ok(())
 }
 
+fn inventory_shard(
+    directory: &OwnedFd,
+    path: &Path,
+    shard: &str,
+    family: ObjectFamily,
+    visit: &mut impl FnMut(InventoryEntry) -> Result<()>,
+) -> Result<()> {
+    const PAGE: usize = 1024;
+    let mut after = None;
+    loop {
+        let mut hashes = sharded_names(directory, path, shard, after, PAGE + 1)?;
+        let more = hashes.len() > PAGE;
+        if more {
+            hashes.pop_last();
+        }
+        after = hashes.last().copied();
+        for hash in hashes {
+            inventory_entry(directory, path, family, &hex::encode(hash), visit)?;
+        }
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
 // rustix exposes the native time_t width and signedness.
 #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
-fn inventory_directory(
+fn inventory_entry(
     directory: &OwnedFd,
     path: &Path,
     family: ObjectFamily,
-    shard: Option<&str>,
+    name: &str,
     visit: &mut impl FnMut(InventoryEntry) -> Result<()>,
 ) -> Result<()> {
-    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(path));
-    for entry in rustix::fs::Dir::read_from(directory).map_err(unreadable)? {
-        let entry = entry.map_err(unreadable)?;
-        let Ok(name) = entry.file_name().to_str() else {
-            if matches!(family, ObjectFamily::Heads) {
-                bail!("invalid head name in {}", escaped_path(path));
-            }
-            continue;
-        };
-        if name == "." || name == ".." || shard.is_some_and(|shard| !name.starts_with(shard)) {
-            continue;
-        }
-        let stat = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|err| anyhow!("cannot look at {}: {err}", escaped_path(&path.join(name))))?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            if matches!(family, ObjectFamily::Heads) {
-                bail!("{} is not a regular head", escaped_path(&path.join(name)));
-            }
-            continue;
-        }
-        let size = u64::try_from(stat.st_size)?;
-        if let Some(key) = family.key(name, size) {
-            let modified =
-                jiff::Timestamp::new(stat.st_mtime as i64, i32::try_from(stat.st_mtime_nsec)?)?;
-            visit(InventoryEntry {
-                key,
-                size,
-                modified,
-            })?;
-        } else if matches!(family, ObjectFamily::Heads) {
-            bail!("invalid head name in {}", escaped_path(path));
-        }
+    if family.key(name, 0).is_none() {
+        return Ok(());
+    }
+    let stat = match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => stat,
+        Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => return Ok(()),
+        Err(err) => bail!("cannot look at {}: {err}", escaped_path(&path.join(name))),
+    };
+    let size = u64::try_from(stat.st_size)?;
+    if let Some(key) = family.key(name, size) {
+        let modified =
+            jiff::Timestamp::new(stat.st_mtime as i64, i32::try_from(stat.st_mtime_nsec)?)?;
+        visit(InventoryEntry {
+            key,
+            size,
+            modified,
+        })?;
     }
     Ok(())
 }
@@ -1301,7 +1368,7 @@ fn exists_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool> {
     match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
         Err(Errno::NOENT) => Ok(false),
-        Err(err) => Err(anyhow!("cannot look at {}: {err}", path.display())),
+        Err(err) => Err(anyhow!("cannot look at {}: {err}", escaped_path(path))),
     }
 }
 
@@ -1575,13 +1642,7 @@ fn sharded_under(root: &OwnedFd, root_path: &Path, dir: &str) -> Result<Vec<Blob
         let Some(directory) = directory_in(&objects, &shard, &path)? else {
             continue;
         };
-        let hashes: BTreeSet<_> = names(&directory, &path)?
-            .into_iter()
-            .map(|name| name.to_ascii_lowercase())
-            .filter(|name| name.starts_with(&shard))
-            .filter_map(|name| digest_from_name(&name))
-            .collect();
-        for hash in hashes {
+        for hash in sharded_names(&directory, &path, &shard, None, usize::MAX)? {
             let name = hex::encode(hash);
             match rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
@@ -1603,6 +1664,41 @@ fn sharded_under(root: &OwnedFd, root_path: &Path, dir: &str) -> Result<Vec<Blob
     Ok(found)
 }
 
+/// Collect canonical names in order, with room for one page at a time
+/// in the inventory. Reopen by the canonical spelling to match object reads.
+fn sharded_names(
+    directory: &OwnedFd,
+    path: &Path,
+    shard: &str,
+    after: Option<[u8; 32]>,
+    limit: usize,
+) -> Result<BTreeSet<[u8; 32]>> {
+    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(path));
+    let mut hashes = BTreeSet::new();
+    for entry in rustix::fs::Dir::read_from(directory).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name.len() != 64 {
+            continue;
+        }
+        let name = name.to_ascii_lowercase();
+        if let Some(hash) = name
+            .starts_with(shard)
+            .then(|| digest_from_name(&name))
+            .flatten()
+            && after.is_none_or(|after| hash > after)
+        {
+            hashes.insert(hash);
+            if hashes.len() > limit {
+                hashes.pop_last();
+            }
+        }
+    }
+    Ok(hashes)
+}
+
 /// The directory `name` in the directory held open as `parent`, held open
 /// too; none where there is no directory of that name.
 fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<OwnedFd>> {
@@ -1617,20 +1713,18 @@ fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<Owne
 /// `directory` name, each once and in lowercase, as an id has them: two
 /// hex digits from a pack hash.
 fn shard_names(directory: &OwnedFd, path: &Path) -> Result<BTreeSet<String>> {
-    Ok(names(directory, path)?
-        .into_iter()
-        .map(|name| name.to_ascii_lowercase())
-        .filter(|name| name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .collect())
-}
-
-/// The names of the entries of the directory held open as `directory`. A
-/// name that is not text is left out: it is not that of a shard or a pack.
-fn names(directory: &OwnedFd, path: &Path) -> Result<Vec<String>> {
-    Ok(entries_at(directory, path)?
-        .into_iter()
-        .filter_map(|name| String::from_utf8(name).ok())
-        .collect())
+    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(path));
+    let mut shards = BTreeSet::new();
+    for entry in rustix::fs::Dir::read_from(directory).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        if let Ok(name) = entry.file_name().to_str()
+            && name.len() == 2
+            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            shards.insert(name.to_ascii_lowercase());
+        }
+    }
+    Ok(shards)
 }
 
 /// Whether `name` is one [`temporary_file`] gives: `.{name}.{pid}.{seq}.tmp`,
@@ -2519,7 +2613,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pack_listing_uses_the_same_case_as_head() -> Result<()> {
+    async fn prune_disk_pack_inventory_uses_the_same_case_as_head_and_listing() -> Result<()> {
         let (dir, store) = store()?;
         let packs = dir.path().join(PACK_DIR);
         let lower = PackHash::from_bytes([0xab; 32]);
@@ -2554,6 +2648,105 @@ mod tests {
             }
         }
         assert_eq!(store.list_packs().await?, expected);
+        let inventory = Arc::new(Mutex::new(Vec::new()));
+        let output = inventory.clone();
+        store
+            .inventory(ObjectFamily::Packs, move |entry| {
+                locked(&output).push(entry.key);
+                Ok(())
+            })
+            .await?;
+        let keys: Vec<_> = expected
+            .into_iter()
+            .map(|(hash, meta)| ObjectKey::Pack(hash, meta.size))
+            .collect();
+        assert_eq!(*locked(&inventory), keys);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_disk_head_inventory_skips_foreign_and_nonregular_names() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (dir, store) = store()?;
+        let valid = ObjectKey::Head(generation(1)?);
+        store.put(&valid, b"head").await?;
+        let heads = dir.path().join(HEADS_DIR);
+        std::fs::write(heads.join("01"), b"foreign")?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::fs::write(heads.join(std::ffi::OsStr::from_bytes(b"\xff")), b"foreign")?;
+        }
+        std::fs::create_dir(heads.join("2"))?;
+        symlink("1", heads.join("3"))?;
+        let inventory = Arc::new(Mutex::new(Vec::new()));
+        let output = inventory.clone();
+        store
+            .inventory(ObjectFamily::Heads, move |entry| {
+                locked(&output).push(entry.key);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(*locked(&inventory), [valid]);
+
+        set_mode(&heads, 0)?;
+        let cannot_list = std::fs::read_dir(&heads).is_err();
+        let listing = store.inventory(ObjectFamily::Heads, |_| Ok(())).await;
+        set_mode(&heads, 0o755)?;
+        if cannot_list {
+            assert!(listing.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_disk_pack_inventory_visits_every_page_of_one_shard() -> Result<()> {
+        let (dir, store) = store()?;
+        let shard = dir.path().join(PACK_DIR).join("ab");
+        std::fs::create_dir_all(&shard)?;
+        let mut expected = Vec::new();
+        for n in (0..1030_u64).rev() {
+            let mut bytes = [0xab; 32];
+            let (_, suffix) = bytes.split_at_mut(24);
+            suffix.copy_from_slice(&n.to_be_bytes());
+            let hash = PackHash::from_bytes(bytes);
+            std::fs::write(shard.join(hash.to_hex()), b"pack")?;
+            expected.push(ObjectKey::Pack(hash, 4));
+        }
+        expected.reverse();
+        let inventory = Arc::new(Mutex::new(Vec::new()));
+        let output = inventory.clone();
+        store
+            .inventory(ObjectFamily::Packs, move |entry| {
+                locked(&output).push(entry.key);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(*locked(&inventory), expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_disk_canary_preserves_an_existing_shard_and_hides_its_name() -> Result<()> {
+        let (_dir, store) = store()?;
+        let blob = Spooled::of(b"canary".to_vec());
+        let digest = blob.digest();
+        let key = ObjectKey::PruneCanary(digest);
+        let (shard, _) = store.place(&key);
+        std::fs::create_dir_all(&shard)?;
+        let dirs = store.canary_directories(&digest.hash)?;
+        store.create_spooled(&key, &blob).await?;
+        assert!(store.head(&key).await?.is_some());
+        assert_eq!(store.list_packs().await?, Vec::new());
+        store
+            .inventory(ObjectFamily::Packs, |_| {
+                anyhow::bail!("canary appeared in inventory")
+            })
+            .await?;
+        store.delete_batch(&[key]).await?;
+        store.clean_canary_directories(&digest.hash, dirs)?;
+        assert!(shard.is_dir());
+        assert_eq!(std::fs::read_dir(shard)?.count(), 0);
         Ok(())
     }
 

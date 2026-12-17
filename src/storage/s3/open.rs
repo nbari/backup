@@ -3,12 +3,12 @@
 //!
 //! What goes wrong is said in fixed words: the config file's text can carry
 //! keys, so an error of the config reader is never shown, only its kind, the
-//! file's path and the host's label (a target's host is checked, so its label
+//! routine file's path and the host's label (a target's host is checked, so its label
 //! is safe to show).
 
 use super::target::S3Target;
 use crate::utils::format::escaped_path;
-use anyhow::{Result as AnyResult, ensure};
+use anyhow::{Result as AnyResult, anyhow, ensure};
 use s3m_core::{
     config::Config,
     s3::{Credentials, Region, S3},
@@ -131,7 +131,7 @@ pub(super) fn prune_clients(
         .map_err(|_| OpenError::NoHost(routine.to_path_buf(), host.to_owned()))?;
     let admin_entry = admin_file
         .get_host(host)
-        .map_err(|_| OpenError::NoHost(admin.to_path_buf(), host.to_owned()))?;
+        .map_err(|_| anyhow!("host {host} is not in the S3 admin config"))?;
     let routine_keys = routine_entry
         .presign_credentials(host)
         .map_err(|_| OpenError::NoKeys(host.to_owned()))?;
@@ -160,7 +160,9 @@ pub(super) fn prune_clients(
         with(
             target,
             &admin_keys,
-            &admin_entry.get_region().map_err(no_endpoint)?,
+            &admin_entry.get_region().map_err(|_| {
+                anyhow!("host {host} has neither an endpoint nor a region in the S3 admin config")
+            })?,
         )?,
     ))
 }
@@ -173,17 +175,23 @@ fn read_private_config(path: &Path) -> AnyResult<Config> {
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     )
-    .map_err(|err| OpenError::Unreadable(path.to_path_buf(), io::Error::from(err).kind()))?;
+    .map_err(|err| {
+        anyhow!(
+            "cannot read the S3 admin config: {}",
+            io::Error::from(err).kind()
+        )
+    })?;
     let file = std::fs::File::from(fd);
-    let meta = file.metadata()?;
+    let meta = file
+        .metadata()
+        .map_err(|err| anyhow!("cannot inspect the S3 admin config: {}", err.kind()))?;
     ensure!(
         meta.is_file() && meta.mode().trailing_zeros() >= 6,
-        "S3 admin config {} must be a private regular file",
-        escaped_path(path)
+        "the S3 admin config must be a private regular file"
     );
     let options = serde_saphyr::options! { with_snippet: false };
     serde_saphyr::from_reader_with_options(file, options)
-        .map_err(|_| OpenError::Invalid(path.to_path_buf()).into())
+        .map_err(|_| anyhow!("the S3 admin config is invalid"))
 }
 
 /// The client of `target` with these keys and this region: the endpoint is

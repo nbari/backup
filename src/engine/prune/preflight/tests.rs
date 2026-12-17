@@ -8,13 +8,23 @@ use crate::{
         create::{CreateBackupRequest, created},
         testing::TempRoot,
     },
-    storage::s3::mock::{Mock, Reply, shared},
-    utils::hash::BlobDigest,
+    storage::{
+        ObjectFamily,
+        s3::{
+            mock::{Answer, Mock, Reply, Request, shared},
+            mocked,
+        },
+    },
 };
 use std::{
-    os::unix::fs::OpenOptionsExt,
+    collections::{BTreeMap, BTreeSet},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 fn config(dir: &Path, key: &str, endpoint: &str) -> Result<PathBuf> {
@@ -151,6 +161,62 @@ impl Fixture {
     }
 }
 
+fn disk_tree(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+    let mut snapshot = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(path) = directories.pop() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let path = entry.path();
+            let bytes = if entry.file_type()?.is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                Some(fs::read(&path)?)
+            };
+            snapshot.insert(path.strip_prefix(root)?.to_path_buf(), bytes);
+        }
+    }
+    Ok(snapshot)
+}
+
+fn objects(mock: &Mock, prefix: &str) -> BTreeMap<String, Vec<u8>> {
+    mock.state()
+        .objects
+        .iter()
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, bytes)| (name.clone(), bytes.clone()))
+        .collect()
+}
+
+fn matching_uploads(mock: &Mock, prefix: &str) -> BTreeSet<String> {
+    mock.state()
+        .uploads
+        .values()
+        .filter(|upload| upload.key.starts_with(prefix))
+        .map(|upload| upload.key.clone())
+        .collect()
+}
+
+fn journaled(fx: &Fixture) -> Result<Canary> {
+    let mut journals = fs::read_dir(fx.staging())?;
+    let journal = journals.next().context("missing S3 journal")??;
+    assert!(journals.next().is_none());
+    read_journal(&journal.path(), true)?.context("missing S3 canary")
+}
+
+async fn assert_hidden(store: &Store, key: &ObjectKey) -> Result<()> {
+    assert!(store.head(key).await?.is_some());
+    assert!(store.list_packs().await?.iter().all(|(hash, _)| {
+        !matches!(key, ObjectKey::PruneCanary(digest) if hash.as_bytes() == &digest.hash)
+    }));
+    let key = key.clone();
+    store.inventory(ObjectFamily::Packs, move |entry| {
+        assert!(!matches!((&key, entry.key), (ObjectKey::PruneCanary(digest), ObjectKey::Pack(hash, _)) if hash.as_bytes() == &digest.hash));
+        Ok(())
+    }).await
+}
+
 fn signed_by(request: &crate::storage::s3::mock::Request, key: &str) -> bool {
     request
         .headers
@@ -179,17 +245,11 @@ async fn run_and_verify(fx: &Fixture) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unchanged()
--> Result<()> {
-    let fx = Fixture::new()?;
-    let (mock, routine) = shared();
-    let prefix = fx.prefix.clone();
-    let temp_key = format!("temp-{}", fx.prefix);
+fn refuse_archive_deletes(mock: &Mock, prefix: String, temp_key: String) -> Arc<AtomicUsize> {
     let refused = Arc::new(AtomicUsize::new(0));
     mock.add_hook({
-        let (temp_key, refused) = (temp_key.clone(), refused.clone());
-        move |request, _| {
+        let refused = refused.clone();
+        move |request, state| {
             let batch = request.query.contains_key("delete")
                 && std::str::from_utf8(&request.body).is_ok_and(|body| body.contains(&prefix));
             let single = request.method == "DELETE"
@@ -197,13 +257,30 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
                 && !request.key.contains("/.tmp/")
                 && !request.query.contains_key("uploadId");
             let archives = batch || single;
-            if archives && (signed_by(request, &temp_key) || signed_by(request, "AKIA")) {
+            if batch && signed_by(request, &temp_key) {
+                let key = state.objects.keys().find(|key| key.starts_with(&prefix) && key.ends_with(".canary"))?;
+                refused.fetch_add(1, Ordering::Relaxed);
+                return Some(Reply::new(200).body(format!(
+                    "<DeleteResult><Error><Key>{key}</Key><Code>AccessDenied</Code></Error></DeleteResult>"
+                )).into());
+            }
+            if archives && signed_by(request, "AKIA") {
                 refused.fetch_add(1, Ordering::Relaxed);
                 return Some(Reply::error(403, "AccessDenied").into());
             }
             None
         }
     });
+    refused
+}
+
+#[tokio::test]
+async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unchanged()
+-> Result<()> {
+    let fx = Fixture::new()?;
+    let (mock, routine) = shared();
+    let temp_key = format!("temp-{}", fx.prefix);
+    let refused = refuse_archive_deletes(mock, fx.prefix.clone(), temp_key.clone());
     run_and_verify(&fx).await?;
     assert_eq!(refused.load(Ordering::Relaxed), 0);
 
@@ -227,6 +304,46 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
         &fx.namespace,
         routine,
     )?);
+    let disk_before = disk_tree(&fx.disk)?;
+    let prefix = format!("{}/", fx.prefix);
+    let remote_before = objects(mock, &prefix);
+    let admin = config(&fx.config, &temp_key, &mock.endpoint())?;
+    assert!(!fx.staging().exists());
+    let err = fx
+        .live(&admin)
+        .await
+        .err()
+        .context("temp-only grant passed")?;
+    let shown = format!("{err:#}");
+    assert!(shown.contains("Cannot prove deletion"), "{shown}");
+    assert!(shown.contains("grants in the S3 admin config"), "{shown}");
+    assert!(
+        !shown.contains("config.yml") && !shown.contains(&escaped_path(&admin)),
+        "{shown}"
+    );
+    assert_eq!(refused.load(Ordering::Relaxed), 1);
+    assert_eq!(before, read()?);
+    assert_eq!(disk_tree(&fx.disk)?, disk_before);
+    let canary = journaled(&fx)?;
+    assert_hidden(&store, &canary.key()).await?;
+    let Store::S3(s3) = &store else {
+        anyhow::bail!("expected S3")
+    };
+    let mut refused_objects = objects(mock, &prefix);
+    assert!(refused_objects.remove(&s3.name(&canary.key())).is_some());
+    assert_eq!(refused_objects, remote_before);
+    assert!(matching_uploads(mock, &prefix).is_empty());
+
+    let admin = config(
+        &fx.config,
+        &format!("admin-{}", fx.prefix),
+        &mock.endpoint(),
+    )?;
+    assert_preflight_passes(&fx, &admin).await?;
+    assert_eq!(before, read()?);
+    assert_eq!(disk_tree(&fx.disk)?, disk_before);
+    assert_eq!(objects(mock, &prefix), remote_before);
+
     let ident = SqliteCatalog::open_to_read(&fx.config.join("t.db"))?
         .destinations()?
         .into_iter()
@@ -237,38 +354,29 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
         .await
         .err()
         .context("routine grant passed")?;
-    assert!(format!("{err:#}").contains("delete"), "{err:#}");
-    assert_eq!(refused.load(Ordering::Relaxed), 1);
-
-    let admin = config(&fx.config, &temp_key, &mock.endpoint())?;
-    let err = fx
-        .live(&admin)
-        .await
-        .err()
-        .context("temp-only grant passed")?;
-    assert!(
-        format!("{err:#}").contains("Cannot prove deletion"),
-        "{err:#}"
-    );
+    assert!(format!("{err:#}").contains("s3m's config.yml"), "{err:#}");
     assert_eq!(refused.load(Ordering::Relaxed), 2);
+    let mut refused_objects = objects(mock, &prefix);
+    assert!(
+        refused_objects
+            .remove(&s3.name(&journaled(&fx)?.key()))
+            .is_some()
+    );
+    assert_eq!(refused_objects, remote_before);
+    assert_preflight_passes(&fx, &admin).await?;
     assert_eq!(before, read()?);
-    assert!(read_journal(&fx.staging().join(hex::encode(ident)))?.is_some());
+    assert_eq!(disk_tree(&fx.disk)?, disk_before);
+    assert_eq!(objects(mock, &prefix), remote_before);
+    assert!(matching_uploads(mock, &prefix).is_empty());
+    Ok(())
+}
 
-    let admin = config(
-        &fx.config,
-        &format!("admin-{}", fx.prefix),
-        &mock.endpoint(),
-    )?;
-    let err = fx
-        .live(&admin)
-        .await
-        .err()
-        .context("live prune succeeded")?;
+async fn assert_preflight_passes(fx: &Fixture, admin: &Path) -> Result<()> {
+    let err = fx.live(admin).await.err().context("live prune succeeded")?;
     assert!(
         err.to_string().contains("Prune preflight passed"),
         "{err:#}"
     );
-    assert_eq!(before, read()?);
     assert!(!fx.staging().exists());
     Ok(())
 }
@@ -296,10 +404,15 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
             None
         }
     });
+    let prefix = format!("{}/", fx.prefix);
+    let disk_before = disk_tree(&fx.disk)?;
+    let remote_before = objects(mock, &prefix);
     for (path, expected) in [(&same, "must differ"), (&remote, "endpoint does not match")] {
         let err = fx.live(path).await.err().context("invalid config passed")?;
         assert!(format!("{err:#}").contains(expected), "{err:#}");
         assert!(!fx.staging().exists());
+        assert_eq!(disk_tree(&fx.disk)?, disk_before);
+        assert_eq!(objects(mock, &prefix), remote_before);
     }
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     assert_eq!(other.state().log, Vec::<String>::new());
@@ -311,6 +424,9 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
         format!("{err:#}").contains("is its disk mounted"),
         "{err:#}"
     );
+    assert!(!fx.disk.exists());
+    assert_eq!(disk_tree(&offline)?, disk_before);
+    assert_eq!(objects(mock, &prefix), remote_before);
     fs::rename(&offline, &fx.disk)?;
 
     let key = wkey::cached_keys(&fx.config, "t")?;
@@ -319,6 +435,7 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
         marker,
         crate::engine::published::marker(&key.catalog_key, &[42; 16]),
     );
+    let remote_before = objects(mock, &prefix);
     let err = fx.live(&real).await.err().context("wrong marker passed")?;
     assert!(
         format!("{err:#}").contains("its marker is that of another"),
@@ -326,6 +443,8 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
     );
     assert!(!fx.staging().exists());
 
+    assert_eq!(disk_tree(&fx.disk)?, disk_before);
+    assert_eq!(objects(mock, &prefix), remote_before);
     let conn = rusqlite::Connection::open(fx.config.join("t.db"))?;
     conn.execute(
         "UPDATE Destinations SET kind='detached', target='detached:1' WHERE kind='filesystem'",
@@ -336,6 +455,8 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
         format!("{err:#}").contains("the destination is detached"),
         "{err:#}"
     );
+    assert_eq!(disk_tree(&fx.disk)?, disk_before);
+    assert_eq!(objects(mock, &prefix), remote_before);
     Ok(())
 }
 
@@ -356,6 +477,7 @@ async fn prune_disk_stopped_canary_keeps_nonregular_obstruction_and_refuses() ->
         .join(&hash);
     fs::create_dir_all(path.parent().context("pack shard")?)?;
     fs::create_dir(&path)?;
+    let disk_before = disk_tree(&root)?;
     private_staging(&staging)?;
     let journal = staging.join(hex::encode(ident));
     fs::write(&journal, digest.hash)?;
@@ -369,9 +491,12 @@ async fn prune_disk_stopped_canary_keeps_nonregular_obstruction_and_refuses() ->
         "{err:#}"
     );
     assert!(path.is_dir());
+    assert_eq!(disk_tree(&root)?, disk_before);
     assert!(journal.is_file());
     fs::remove_dir(&path)?;
+    let disk_before = disk_tree(&root)?;
     prove_delete(&store, &staging, ident).await?;
+    assert_eq!(disk_tree(&root)?, disk_before);
     assert!(!journal.exists());
     Ok(())
 }
@@ -395,11 +520,314 @@ async fn prune_can_derive_the_catalog_key_without_writing_a_cache() -> Result<()
     fs::remove_file(&cache)?;
     let lock = Arc::new(CatalogLock::try_acquire(&cfg, "t")?);
     let before = fs::read(&backup.db_path)?;
+    let disk_before = disk_tree(&disk)?;
     check(&cfg, "t", None, lock, || {
         Ok(Zeroizing::new(backup.recovery_phrase))
     })
     .await?;
     assert_eq!(fs::read(&backup.db_path)?, before);
     assert!(!cache.exists());
+    assert_eq!(disk_tree(&disk)?, disk_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_canary_is_the_only_name_mutated_by_s3_preflight() -> Result<()> {
+    let fx = Fixture::new()?;
+    let (mock, routine) = shared();
+    let s3 = S3Store::open(&S3Target::parse(&fx.target)?, &fx.namespace, routine)?;
+    let admin_key = format!("admin-mutations-{}", fx.prefix);
+    let admin = config(&fx.config, &admin_key, &mock.endpoint())?;
+    let ident = SqliteCatalog::open_to_read(&fx.config.join("t.db"))?
+        .destinations()?
+        .into_iter()
+        .find(|dest| dest.kind == DestinationKind::S3)
+        .and_then(|dest| dest.ident)
+        .context("missing S3 identity")?;
+    let journal = fx.staging().join(hex::encode(ident));
+    let prefix = format!("{}/", fx.prefix);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    mock.add_hook({
+        let requests = requests.clone();
+        let prefix = prefix.clone();
+        move |request, _| {
+            let at_destination = signed_by(request, &admin_key)
+                || request.key.starts_with(&prefix)
+                || (request.query.contains_key("delete")
+                    && std::str::from_utf8(&request.body).is_ok_and(|body| body.contains(&prefix)));
+            if at_destination && matches!(request.method.as_str(), "POST" | "PUT" | "DELETE") {
+                requests
+                    .lock()
+                    .ok()?
+                    .push((request.clone(), read_journal(&journal, true).ok().flatten()));
+            }
+            None
+        }
+    });
+    let before = objects(mock, &prefix);
+    let disk_before = disk_tree(&fx.disk)?;
+    assert_preflight_passes(&fx, &admin).await?;
+    assert_eq!(objects(mock, &prefix), before);
+    assert_eq!(disk_tree(&fx.disk)?, disk_before);
+    assert!(matching_uploads(mock, &prefix).is_empty());
+
+    let requests = requests
+        .lock()
+        .map_err(|_| anyhow::anyhow!("request log poisoned"))?;
+    assert_eq!(requests.len(), 7);
+    let first = requests
+        .first()
+        .context("missing first create")?
+        .0
+        .key
+        .as_str();
+    assert!(first.contains("/packs/") && first.ends_with(".canary"));
+    let mut puts = 0;
+    let mut completions = 0;
+    for (request, recorded) in &*requests {
+        let key = recorded
+            .as_ref()
+            .context("mutation before the canary journal")?
+            .key();
+        assert_eq!(s3.name(&key), first);
+        if request.query.contains_key("delete") {
+            let body = std::str::from_utf8(&request.body)?;
+            assert_eq!(body.matches("<Key>").count(), 1, "{body}");
+            assert!(body.contains(&format!("<Key>{first}</Key>")), "{body}");
+        } else {
+            assert_eq!(request.key, first);
+        }
+        if request.method == "PUT" && !request.query.contains_key("partNumber")
+            || request.method == "POST" && request.query.contains_key("uploadId")
+        {
+            assert_eq!(
+                request.headers.get("if-none-match").map(String::as_str),
+                Some("*")
+            );
+            puts += usize::from(request.method == "PUT");
+            completions += usize::from(request.method == "POST");
+        }
+    }
+    assert_eq!((puts, completions), (2, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_canary_recovers_a_late_put_after_its_retry_succeeded() -> Result<()> {
+    let (mock, s3) = mocked().await?;
+    let store = Store::S3(s3.clone());
+    let dir = tempfile::tempdir()?;
+    let staging = dir.path().join("journal");
+    let ident = [5; 16];
+    let journal = staging.join(hex::encode(ident));
+    let pending = Arc::new(Mutex::new(None::<Request>));
+    mock.hook({
+        let pending = pending.clone();
+        move |request, _| {
+            if request.method == "PUT" && !request.query.contains_key("partNumber") {
+                let mut pending = pending.lock().ok()?;
+                if pending.is_none() {
+                    *pending = Some(request.clone());
+                    return Some(Answer::Disconnect);
+                }
+            }
+            None
+        }
+    });
+    let before = objects(&mock, "");
+    let err = prove_delete(&store, &staging, ident)
+        .await
+        .err()
+        .context("lost create passed")?;
+    assert!(format!("{err:#}").contains("may still arrive"), "{err:#}");
+    assert_eq!(objects(&mock, ""), before);
+    let canary = read_journal(&journal, true)?.context("lost canary journal")?;
+    assert!(matches!(canary.state, State::Waiting));
+    let request = pending
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take())
+        .context("missing late PUT")?;
+    assert_eq!(request.key, s3.name(&canary.key()));
+    mock.hook(|_, _| None);
+    // Apply the first request only once its successful retry has been deleted.
+    assert_eq!(mock.state().answer(&request).status, 200);
+    assert_hidden(&store, &canary.key()).await?;
+    let err = prove_delete(&store, &staging, ident)
+        .await
+        .err()
+        .context("young journal released")?;
+    assert!(format!("{err:#}").contains("may still arrive"), "{err:#}");
+    assert_eq!(objects(&mock, ""), before);
+
+    // Check once more after the staging window before releasing the exact key.
+    assert_eq!(mock.state().answer(&request).status, 200);
+    File::options()
+        .write(true)
+        .open(&journal)?
+        .set_modified(SystemTime::now() - destination::STAGING_IDLE - Duration::from_secs(1))?;
+    prove_delete(&store, &staging, ident).await?;
+    assert_eq!(objects(&mock, ""), before);
+    assert!(mock.state().uploads.is_empty());
+    assert!(!staging.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_canary_versioned_delete_refuses_and_releases_the_journal() -> Result<()> {
+    let (mock, s3) = mocked().await?;
+    let store = Store::S3(s3);
+    let dir = tempfile::tempdir()?;
+    let staging = dir.path().join("journal");
+    let before = objects(&mock, "");
+    let mut remnant = None::<(String, Vec<u8>)>;
+    mock.hook(move |request, state| {
+        if request.query.contains_key("delete") {
+            let key = state.objects.keys().find(|name| name.ends_with(".canary"))?.clone();
+            let bytes = state.objects.remove(&key)?;
+            remnant = Some((key.clone(), bytes));
+            return Some(Reply::new(200).body(format!(
+                "<DeleteResult><Deleted><Key>{key}</Key><DeleteMarker>true</DeleteMarker>                 <DeleteMarkerVersionId>marker</DeleteMarkerVersionId></Deleted></DeleteResult>"
+            )).into());
+        }
+        if request.query.contains_key("versions") {
+            let (key, bytes) = remnant.as_ref()?;
+            return Some(Reply::new(200).body(format!(
+                "<ListVersionsResult><Name>bucket</Name><Prefix>{key}</Prefix><MaxKeys>1000</MaxKeys>                 <IsTruncated>false</IsTruncated>                 <Version><Key>{key}</Key><VersionId>old</VersionId><IsLatest>false</IsLatest>                 <LastModified>2026-12-01T00:00:00Z</LastModified><Size>{}</Size></Version>                 <DeleteMarker><Key>{key}</Key><VersionId>marker</VersionId><IsLatest>true</IsLatest></DeleteMarker>                 </ListVersionsResult>", bytes.len()
+            )).into());
+        }
+        None
+    });
+    let err = prove_delete(&store, &staging, [6; 16])
+        .await
+        .err()
+        .context("versioned delete passed")?;
+    let shown = format!("{err:#}");
+    for part in [
+        "versioning",
+        "ListObjectVersions",
+        "/packs/",
+        ".canary",
+        "noncurrent versions",
+        "delete markers by version ID",
+    ] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    assert_eq!(objects(&mock, ""), before);
+    assert!(mock.state().uploads.is_empty());
+    assert!(!staging.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for field in [
+        "<DeleteMarker>true</DeleteMarker>",
+        "<DeleteMarker>false</DeleteMarker>",
+        "<VersionId>null</VersionId>",
+        "<DeleteMarkerVersionId>marker</DeleteMarkerVersionId>",
+        "<CommonPrefixes><Prefix>group</Prefix></CommonPrefixes>",
+        "<Delimiter>/</Delimiter>",
+    ] {
+        let (mock, s3) = mocked().await?;
+        let store = Store::S3(s3);
+        let staging = dir.path().join("journal");
+        let ident = [7; 16];
+        let journal = staging.join(hex::encode(ident));
+        let before = objects(&mock, "");
+        mock.hook(move |request, state| {
+            if request.query.contains_key("delete") && !field.starts_with("<CommonPrefixes") && !field.starts_with("<Delimiter") {
+                let key = state.objects.keys().find(|name| name.ends_with(".canary"))?.clone();
+                state.answer(request);
+                return Some(Reply::new(200).body(format!(
+                    "<DeleteResult><Deleted><Key>{key}</Key>{field}</Deleted></DeleteResult>"
+                )).into());
+            }
+            if request.query.contains_key("versions") && (field.starts_with("<CommonPrefixes") || field.starts_with("<Delimiter")) {
+                let key = request.query.get("prefix")?;
+                return Some(Reply::new(200).body(format!(
+                    "<ListVersionsResult><Name>bucket</Name><Prefix>{key}</Prefix><MaxKeys>1000</MaxKeys>                     <IsTruncated>false</IsTruncated>{field}</ListVersionsResult>"
+                )).into());
+            }
+            None
+        });
+        assert!(
+            prove_delete(&store, &staging, ident).await.is_err(),
+            "{field}"
+        );
+        assert!(read_journal(&journal, true)?.is_some(), "{field}");
+        assert_eq!(objects(&mock, ""), before);
+        assert!(mock.state().uploads.is_empty());
+        mock.hook(|_, _| None);
+        prove_delete(&store, &staging, ident).await?;
+        assert_eq!(objects(&mock, ""), before);
+        assert!(!staging.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_refuses_a_success_status_with_an_object_lock_error_document() -> Result<()> {
+    let (mock, s3) = mocked().await?;
+    let dir = tempfile::tempdir()?;
+    let staging = dir.path().join("journal");
+    let before = objects(&mock, "");
+    mock.hook(|request, _| {
+        request.query.contains_key("object-lock").then(|| Reply::new(200).body(
+            "<Error><Code>InternalError</Code><ObjectLockEnabled>Disabled</ObjectLockEnabled></Error>"
+        ).into())
+    });
+    assert!(
+        prove_delete(&Store::S3(s3), &staging, [3; 16])
+            .await
+            .is_err()
+    );
+    assert_eq!(objects(&mock, ""), before);
+    assert_eq!(mock.state().log, ["GET ?object-lock"]);
+    assert!(!staging.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_admin_config_path_and_contents_are_absent_from_the_full_error() -> Result<()> {
+    let fx = Fixture::new()?;
+    let (mock, _) = shared();
+    let prefix = format!("{}/", fx.prefix);
+    let remote_before = objects(mock, &prefix);
+    let disk_before = disk_tree(&fx.disk)?;
+    let path = fx.config.join("private-admin-path.yml");
+    for (contents, mode, expected) in [
+        (None, 0o600, "cannot read the S3 admin config"),
+        (
+            Some("private-text: ["),
+            0o600,
+            "the S3 admin config is invalid",
+        ),
+        (Some("hosts: {}"), 0o600, "is not in the S3 admin config"),
+        (
+            Some("hosts: {}"),
+            0o644,
+            "the S3 admin config must be a private regular file",
+        ),
+    ] {
+        if let Some(contents) = contents {
+            fs::write(&path, contents)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+        let err = fx
+            .live(&path)
+            .await
+            .err()
+            .context("invalid admin config passed")?;
+        let shown = format!("{err:#}");
+        assert!(shown.contains(expected), "{shown}");
+        assert!(
+            !shown.contains("private-admin-path") && !shown.contains("private-text"),
+            "{shown}"
+        );
+        assert_eq!(disk_tree(&fx.disk)?, disk_before);
+        assert_eq!(objects(mock, &prefix), remote_before);
+    }
     Ok(())
 }

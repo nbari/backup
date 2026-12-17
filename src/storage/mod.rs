@@ -164,6 +164,8 @@ impl fmt::Display for Generation {
 pub enum ObjectKey {
     /// A pack, named by its hash, with its expected length in bytes.
     Pack(PackHash, u64),
+    /// A journaled prune probe under the pack directory.
+    PruneCanary(BlobDigest),
     /// Sealed SQLite pages, named by their sealed digest.
     CatalogPiece(BlobDigest),
     /// A sealed catalog page map, named by its sealed digest.
@@ -181,7 +183,9 @@ impl ObjectKey {
                 hash: *hash.as_bytes(),
                 len: *len,
             }),
-            Self::CatalogPiece(digest) | Self::CatalogManifest(digest) => Some(*digest),
+            Self::CatalogPiece(digest)
+            | Self::CatalogManifest(digest)
+            | Self::PruneCanary(digest) => Some(*digest),
             _ => None,
         }
     }
@@ -212,6 +216,7 @@ impl fmt::Display for ObjectKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pack(hash, _) => write!(f, "pack {hash}"),
+            Self::PruneCanary(digest) => write!(f, "prune canary {}", hex::encode(digest.hash)),
             Self::CatalogPiece(digest) => write!(f, "catalog piece {}", hex::encode(digest.hash)),
             Self::CatalogManifest(digest) => {
                 write!(f, "catalog manifest {}", hex::encode(digest.hash))

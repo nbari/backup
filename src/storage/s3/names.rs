@@ -46,6 +46,9 @@ impl Root {
         };
         match key {
             ObjectKey::Pack(hash, _) => sharded(PACK_DIR, hash.to_hex()),
+            ObjectKey::PruneCanary(digest) => {
+                format!("{}.canary", sharded(PACK_DIR, hex::encode(digest.hash)))
+            }
             ObjectKey::CatalogPiece(digest) => {
                 sharded(CatalogObjects::Pieces.directory(), hex::encode(digest.hash))
             }

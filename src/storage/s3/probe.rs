@@ -12,12 +12,15 @@ use super::{
     error::{Kind, Op},
     write::etagged,
 };
-use crate::storage::spool::Spooled;
+use crate::storage::{ObjectKey, check_encoding, spool::Spooled};
 use anyhow::{Result, bail};
 use rand::Rng;
 use s3m_core::s3::{
     RequestOptions,
-    actions::{CompleteMultipartUpload, DeleteObject, PutObjectReader},
+    actions::{
+        AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, DeleteObject,
+        PutObjectReader,
+    },
 };
 use sha2::{Digest, Sha256};
 
@@ -67,29 +70,125 @@ impl S3Store {
         .await?;
 
         let other = Spooled::of(b"other".to_vec());
-        match self.put_if_none(name, &other).await {
-            Err(Kind::Precondition) => {}
+        self.prove_put(name, &other).await?;
+        let upload = self.start(&WHAT, name).await?;
+        let (completed, _) = self.prove_completion(name, &upload, &other).await;
+        self.abort(name, &upload).await;
+        completed
+    }
+
+    /// Use the journaled bytes in every create so an ignored condition or
+    /// a late request leaves an object that can be identified on retry.
+    pub(crate) async fn prove_canary_create(
+        &self,
+        key: &ObjectKey,
+        blob: &Spooled,
+        uncertain: &mut bool,
+    ) -> Result<()> {
+        check_encoding(key, blob)?;
+        let name = self.name(key);
+        self.create_canary(key, &name, blob, uncertain).await?;
+        if let Err(err) = self.prove_put(&name, blob).await {
+            if let Some(err) = err.downcast_ref::<super::S3Error>() {
+                Self::record_uncertain(err.kind, uncertain);
+            }
+            return Err(err);
+        }
+        let request = CreateMultipartUpload::new(&name, None, None, None, None);
+        let started = request.request(self.s3()).await.map_err(|err| {
+            let kind = Kind::of(&err);
+            Self::record_uncertain(kind, uncertain);
+            self.error(Op::Upload, key, kind)
+        })?;
+        if started.upload_id.trim().is_empty() {
+            *uncertain = true;
+            bail!("the canary upload has no id");
+        }
+        let (completed, completion_uncertain) =
+            self.prove_completion(&name, &started.upload_id, blob).await;
+        *uncertain |= completion_uncertain;
+        let abort = AbortMultipartUpload::new(&name, &started.upload_id);
+        abort.request_if_open(self.s3()).await.map_err(|err| {
+            *uncertain = true;
+            self.error(Op::Abort, key, Kind::of(&err))
+        })?;
+        completed
+    }
+
+    fn record_uncertain(kind: Kind, uncertain: &mut bool) {
+        *uncertain |= matches!(
+            kind,
+            Kind::Protocol(_) | Kind::Conflict | Kind::Server(_) | Kind::Status(200, _)
+        ) || kind.is_transient();
+    }
+
+    async fn create_canary(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+        blob: &Spooled,
+        uncertain: &mut bool,
+    ) -> Result<()> {
+        let mut tried = 0;
+        loop {
+            tried += 1;
+            let Err(kind) = self.put_if_none(name, blob).await else {
+                return Ok(());
+            };
+            if kind == Kind::Precondition && *uncertain {
+                // A previous attempt may have landed. The caller compares
+                // the bytes before deleting the canary.
+                return Ok(());
+            }
+            Self::record_uncertain(kind, uncertain);
+            let retry = self.can_retry(Op::Create, kind, tried)
+                || (kind == Kind::Conflict && tried < self.inner.policy.tries);
+            if !retry {
+                return Err(self.error(Op::Create, key, kind).into());
+            }
+            tokio::time::sleep(self.pause(tried)).await;
+        }
+    }
+
+    async fn prove_put(&self, name: &str, blob: &Spooled) -> Result<()> {
+        match self.put_if_none(name, blob).await {
+            Err(Kind::Precondition) => Ok(()),
             Ok(()) => bail!(refused_nothing("a PUT")),
             Err(kind) => bail!(self.error(Op::Create, WHAT, kind)),
         }
+    }
 
-        let upload = self.start(&WHAT, name).await?;
-        let parts = match self.send_parts(&WHAT, name, &upload, &other, 5).await {
+    async fn prove_completion(
+        &self,
+        name: &str,
+        upload: &str,
+        blob: &Spooled,
+    ) -> (Result<()>, bool) {
+        let parts = match self
+            .send_parts(&WHAT, name, upload, blob, blob.digest().len)
+            .await
+        {
             Ok(parts) => parts,
-            Err(err) => {
-                self.abort(name, &upload).await;
-                return Err(err);
-            }
+            Err(err) => return (Err(err), false),
         };
-        let completed = CompleteMultipartUpload::new(name, &upload, parts, None)
+        let completed = CompleteMultipartUpload::new(name, upload, parts, None)
             .if_none_match()
             .request(self.s3())
             .await;
-        self.abort(name, &upload).await;
         match completed {
-            Err(err) if Kind::of(&err) == Kind::Precondition => Ok(()),
-            Ok(_) => bail!(refused_nothing("the completion of an upload in parts")),
-            Err(err) => bail!(self.error(Op::Complete, WHAT, Kind::of(&err))),
+            Err(err) if Kind::of(&err) == Kind::Precondition => (Ok(()), false),
+            Ok(_) => (
+                Err(anyhow::anyhow!(refused_nothing(
+                    "the completion of an upload in parts"
+                ))),
+                false,
+            ),
+            Err(err) => {
+                let kind = Kind::of(&err);
+                let mut uncertain = false;
+                Self::record_uncertain(kind, &mut uncertain);
+                (Err(self.error(Op::Complete, WHAT, kind).into()), uncertain)
+            }
         }
     }
 

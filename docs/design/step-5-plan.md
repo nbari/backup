@@ -43,12 +43,17 @@ as amended below. [Issue #44](https://github.com/nbari/backup/issues/44) ·
   listing and the bucket Object Lock check. Require `GetObjectLockConfiguration`
   to show Object Lock off or explicitly unconfigured. For each destination,
   journal a random canary's exact `packs/` key in synced private staging before
-  creating, reading and deleting it. Confirm absence and, for S3, require a
-  complete `ListObjectVersions` on its prefix with no versions or delete
-  markers. A remnant, invalid response or error refuses prune, including
-  enabled and suspended versioning. Prove create-only S3 PUT and multipart
-  completion before archival writes. Clean up only journaled canary keys and
-  exclude them from repair. Refusal preserves catalog state.
+  creating, reading and deleting it. Use a name outside the pack grammar,
+  under `packs/<shard>/`. Test the conditional second PUT and multipart
+  completion at that same key. Every preflight mutation at a destination
+  names a journaled canary. Ordinary admission and enrollment use their
+  existing create-only probe. Confirm absence and, for S3, require a complete,
+  ungrouped `ListObjectVersions` for the canary with no versions or delete
+  markers. Invalid responses and uncertain outcomes leave the journal.
+  Recheck keys of uncertain creates after `STAGING_IDLE` before releasing
+  them. Once current absence and version remnants are confirmed and the
+  create is settled, release the journal and tell the operator how to
+  remove the remnants by version ID. Refusal preserves catalog state.
 - Disks use the configured path and pinned descriptor. OS policy alone can
   restrict routine disk writers to append-only access. Prune then needs access
   that lifts the restriction. A canary proves rights on its own key. A later
@@ -222,6 +227,10 @@ synced intent, including the canary journal in commit 2.
    temp-only grants, marker and endpoint swaps, offline and detached stores,
    enabled, suspended and unknown versioning, Object Lock, lock contention,
    stopped canaries and routine commands with no archival delete grant.
+   Test both create conditions on the one journaled S3 canary and assert
+   that every mutating request names it. Check destination snapshots on
+   passing and refused preflights, malformed proof responses, and a late
+   create that arrives after a successful retry and delete.
 3. **Commit retention and retire dead packs.** Test interval ends and gaps,
    unchanged, changed, deleted and reverted files, shared chunks and wraps,
    empty files, unread roots, byte paths, hard links, cache reuse, atomic

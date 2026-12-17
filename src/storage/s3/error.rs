@@ -67,6 +67,8 @@ pub enum Kind {
     NoSuchUpload,
     /// The keys are refused, or not allowed to do this.
     AccessDenied,
+    /// The S3 admin credentials were refused or lack the required grant.
+    AdminAccessDenied,
     /// The server asks to slow down.
     Throttled,
     /// An error of the server (5xx).
@@ -193,6 +195,9 @@ impl fmt::Display for Kind {
             Self::AccessDenied => {
                 f.write_str("access denied: check the keys of the host in s3m's config.yml")
             }
+            Self::AdminAccessDenied => f.write_str(
+                "access denied by S3: check the credentials and grants in the S3 admin config",
+            ),
             Self::Throttled => f.write_str("the server asks to slow down"),
             Self::Server(status) => write!(f, "an error of the server ({status})"),
             Self::Timeout => f.write_str("no answer in time"),

@@ -257,7 +257,7 @@ pub(crate) struct Tip {
 /// than a write stalls, and than the clocks of two hosts differ: a file that
 /// old is no write's. Should one still be, its write fails and is reconciled
 /// like any write that was stopped; nothing on record is lost.
-const STAGING_IDLE: std::time::Duration = std::time::Duration::from_hours(24);
+pub(crate) const STAGING_IDLE: std::time::Duration = std::time::Duration::from_hours(24);
 
 /// Admit `destination`, whose store is `store`, for a command: see the module
 /// documentation. The store that is given back is held to the namespace that

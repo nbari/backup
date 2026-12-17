@@ -1,13 +1,10 @@
 use crate::{
     cli::{
-        actions::{Action, run::ask_phrase},
+        actions::{Action, lock_backup, run::ask_phrase},
         globals::GlobalArgs,
     },
     db::sqlite::PruneRecord,
-    engine::{
-        lock::CatalogLock,
-        prune::{Retention, open_catalog, preflight, preview},
-    },
+    engine::prune::{Retention, open_catalog, preflight, preview},
 };
 use anyhow::{Result, anyhow, bail};
 use jiff::Timestamp;
@@ -29,12 +26,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         ..
     } = action
     {
-        let lock = CatalogLock::acquire(&globals.home, &name, wait, |busy| {
-            if !globals.quiet {
-                eprintln!("{busy}");
-            }
-        })
-        .await?;
+        let lock = lock_backup(globals, &name, wait).await?;
         preflight::check(
             &globals.home,
             &name,
@@ -207,6 +199,40 @@ mod tests {
         fs::write(cfg.path().join("t.db"), "invalid catalog")?;
         assert!(handle_to(action(cfg.path(), true)?, &globals, &mut output).is_err());
         assert_eq!(output, Vec::<u8>::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_waits_for_the_writer_lock_before_preflight() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src");
+        fs::create_dir(&cfg)?;
+        fs::create_dir(&src)?;
+        created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+
+        let held = CatalogLock::try_acquire(&cfg, "t")?;
+        let globals = GlobalArgs::new(&cfg, true);
+        let args =
+            commands::new(cfg.clone()).try_get_matches_from(["backup", "prune", "t", "--wait"])?;
+        let pending = handle(dispatch::handler(&args)?, &globals);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(held);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await?
+            .err()
+            .context("prune preflight passed without a destination")?;
+        assert!(
+            format!("{err:#}").contains("Prune requires a configured destination"),
+            "{err:#}"
+        );
         Ok(())
     }
 

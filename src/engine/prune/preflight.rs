@@ -8,7 +8,7 @@ use crate::{
         s3::{S3Store, open, target::S3Target},
         spool::Spooled,
     },
-    utils::{format::escaped_path, tag::CatalogKey},
+    utils::{format::escaped_path, hash::BlobDigest, tag::CatalogKey},
 };
 use anyhow::{Context, Result, ensure};
 use rand::Rng;
@@ -19,6 +19,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::Path,
     sync::Arc,
+    time::SystemTime,
 };
 use zeroize::Zeroizing;
 
@@ -53,7 +54,6 @@ pub(crate) async fn check(
             .await
             .with_context(|| format!("Cannot prove deletion at {}", dest.label()))?;
     }
-    remove_staging(&staging)?;
     Ok(())
 }
 
@@ -118,73 +118,186 @@ async fn authenticate(
     Ok(pinned)
 }
 
-// A real pack has a 16-byte salt before any encoding. These bytes cannot
-// hold an encoding, and repair only looks for packs with catalog maps.
 const CANARY_LEN: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Disk(u8),
+    Creating,
+    Waiting,
+    Settled,
+}
+
+struct Canary {
+    hash: [u8; 32],
+    state: State,
+    legacy: bool,
+    modified: SystemTime,
+}
+
+impl Canary {
+    fn key(&self) -> ObjectKey {
+        let len = CANARY_LEN as u64;
+        if self.legacy {
+            ObjectKey::Pack(PackHash::from_bytes(self.hash), len)
+        } else {
+            ObjectKey::PruneCanary(BlobDigest {
+                hash: self.hash,
+                len,
+            })
+        }
+    }
+
+    fn save(&self, journal: &Path, dir: &File, new: bool) -> Result<()> {
+        let state = match self.state {
+            State::Disk(flags) => flags,
+            State::Creating => 8,
+            State::Waiting => 9,
+            State::Settled => 10,
+        };
+        let mut staged = tempfile::NamedTempFile::new_in(
+            journal.parent().context("missing journal directory")?,
+        )?;
+        staged.write_all(&self.hash)?;
+        staged.write_all(&[state | (u8::from(self.legacy) << 7)])?;
+        staged.as_file().sync_all()?;
+        if new {
+            staged.persist_noclobber(journal).map_err(|err| err.error)?;
+        } else {
+            staged.persist(journal).map_err(|err| err.error)?;
+        }
+        rustix::fs::fsync(dir)?;
+        Ok(())
+    }
+
+    fn finish(journal: &Path, dir: &File, versioned_name: Option<String>) -> Result<()> {
+        fs::remove_file(journal)?;
+        rustix::fs::fsync(dir)?;
+        if let Some(name) = versioned_name {
+            anyhow::bail!(
+                "S3 bucket versioning prevents pruning. Use ListObjectVersions with prefix {name} \
+                 and delete the canary's noncurrent versions and delete markers by version ID"
+            );
+        }
+        Ok(())
+    }
+}
 
 async fn prove_delete(store: &Store, staging: &Path, ident: [u8; 16]) -> Result<()> {
     if let Store::S3(s3) = store {
         s3.require_object_lock_off().await?;
     }
-    store.prove_create_only().await?;
     let dir = private_staging(staging)?;
     let journal = staging.join(hex::encode(ident));
+    let result = prove_journaled(store, &journal, &dir).await;
+    let cleanup = remove_staging(staging);
+    result.and(cleanup)
+}
 
-    if let Some(hash) = read_journal(&journal)? {
-        let key = ObjectKey::Pack(hash, CANARY_LEN as u64);
-        remove_canary(store, &key).await?;
-        fs::remove_file(&journal)?;
-        rustix::fs::fsync(&dir)?;
+async fn prove_journaled(store: &Store, journal: &Path, dir: &File) -> Result<()> {
+    if let Some(mut canary) = read_journal(journal, matches!(store, Store::S3(_)))? {
+        if matches!(canary.state, State::Creating) {
+            // A stopped process cannot tell when its last request was sent.
+            // Start the window when the journal is first recovered.
+            canary.state = State::Waiting;
+            canary.modified = SystemTime::now();
+            canary.save(journal, dir, false)?;
+        }
+        settle_canary(store, &canary, journal, dir, false).await?;
     }
 
     let mut bytes = [0; CANARY_LEN];
     rand::rng().fill_bytes(&mut bytes);
     let blob = Spooled::of(bytes.to_vec());
-    let hash = PackHash::from_bytes(blob.digest().hash);
-    let key = ObjectKey::Pack(hash, blob.digest().len);
+    let hash = blob.digest().hash;
+    let state = match store {
+        Store::Local(disk) => State::Disk(disk.canary_directories(&hash)?),
+        Store::S3(_) => State::Creating,
+    };
+    let mut canary = Canary {
+        hash,
+        state,
+        legacy: false,
+        modified: SystemTime::now(),
+    };
+    let key = canary.key();
     ensure!(
         store.head(&key).await?.is_none(),
         "the canary key is already in use"
     );
+    canary.save(journal, dir, true)?;
 
-    let mut staged = tempfile::NamedTempFile::new_in(staging)?;
-    staged.write_all(&blob.digest().hash)?;
-    staged.as_file().sync_all()?;
-    staged
-        .persist_noclobber(&journal)
-        .map_err(|err| err.error)?;
-    rustix::fs::fsync(&dir)?;
-
-    store.create_spooled(&key, &blob).await?;
-    check_canary(store, &key).await?;
-    delete_canary(store, &key).await?;
-    fs::remove_file(&journal)?;
-    rustix::fs::fsync(&dir)?;
-    Ok(())
+    let proof = if let Store::S3(s3) = store {
+        let mut uncertain = false;
+        let result = s3.prove_canary_create(&key, &blob, &mut uncertain).await;
+        canary.state = if uncertain {
+            State::Waiting
+        } else {
+            State::Settled
+        };
+        canary.modified = SystemTime::now();
+        canary.save(journal, dir, false)?;
+        result
+    } else {
+        store.create_spooled(&key, &blob).await
+    };
+    let cleanup = settle_canary(store, &canary, journal, dir, proof.is_ok()).await;
+    cleanup.and(proof)
 }
 
-async fn check_canary(store: &Store, key: &ObjectKey) -> Result<()> {
-    let bytes = store.get_whole(key, CANARY_LEN as u64).await?;
-    crate::storage::check_encoding(key, &Spooled::of(bytes))
-}
-
-async fn remove_canary(store: &Store, key: &ObjectKey) -> Result<()> {
-    if store.head(key).await?.is_some() {
-        check_canary(store, key).await?;
-    } else if let Store::S3(s3) = store {
-        // Avoid creating a delete marker for a stopped attempt without a
-        // currently visible object.
-        return s3.require_no_versions(key).await;
+async fn settle_canary(
+    store: &Store,
+    canary: &Canary,
+    journal: &Path,
+    dir: &File,
+    must_exist: bool,
+) -> Result<()> {
+    let ready = !matches!(canary.state, State::Waiting)
+        || canary.modified.elapsed().unwrap_or_default() >= destination::STAGING_IDLE;
+    let key = canary.key();
+    let present = store.head(&key).await?.is_some();
+    ensure!(!must_exist || present, "the created {key} is absent");
+    if present {
+        let bytes = store.get_whole(&key, CANARY_LEN as u64).await?;
+        crate::storage::check_encoding(&key, &Spooled::of(bytes))?;
     }
-    delete_canary(store, key).await
+    let versioned = match store {
+        Store::S3(s3) => {
+            if matches!(canary.state, State::Waiting) {
+                s3.settle_canary_uploads(&key).await?;
+            }
+            remove_s3_canary(s3, &key, present)
+                .await?
+                .then(|| s3.name(&key))
+        }
+        Store::Local(disk) => {
+            // Also sync the parent when settling a stopped unlink.
+            disk.delete_batch(std::slice::from_ref(&key)).await?;
+            if let State::Disk(created) = canary.state {
+                disk.clean_canary_directories(&canary.hash, created)?;
+            }
+            None
+        }
+    };
+    ensure!(
+        ready,
+        "a create for {key} may still arrive. Retry prune after the 24-hour staging window"
+    );
+    Canary::finish(journal, dir, versioned)
 }
 
-async fn delete_canary(store: &Store, key: &ObjectKey) -> Result<()> {
-    store.delete_batch(std::slice::from_ref(key)).await?;
-    if let Store::S3(s3) = store {
-        s3.require_no_versions(key).await?;
+async fn remove_s3_canary(s3: &S3Store, key: &ObjectKey, present: bool) -> Result<bool> {
+    if present && let Err(err) = s3.delete_batch(std::slice::from_ref(key)).await {
+        // A versioned delete can be refused by the acknowledgment check.
+        // Confirm both current absence and remnants before clearing its journal.
+        if matches!(s3.head(key).await, Ok(None))
+            && matches!(s3.canary_has_versions(key).await, Ok(true))
+        {
+            return Ok(true);
+        }
+        return Err(err);
     }
-    Ok(())
+    s3.canary_has_versions(key).await
 }
 
 fn private_staging(path: &Path) -> Result<File> {
@@ -210,7 +323,7 @@ fn private_staging(path: &Path) -> Result<File> {
     Ok(dir)
 }
 
-fn read_journal(path: &Path) -> Result<Option<PackHash>> {
+fn read_journal(path: &Path, s3: bool) -> Result<Option<Canary>> {
     use rustix::{
         fs::{Mode, OFlags, open},
         io::Errno,
@@ -226,12 +339,33 @@ fn read_journal(path: &Path) -> Result<Option<PackHash>> {
     };
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.len() == 32,
+        metadata.is_file() && matches!(metadata.len(), 32 | 33),
         "invalid canary journal"
     );
+    let mut file = file;
     let mut hash = [0; 32];
-    file.take(32).read_exact(&mut hash)?;
-    Ok(Some(PackHash::from_bytes(hash)))
+    file.read_exact(&mut hash)?;
+    let (state, legacy) = if metadata.len() == 32 {
+        (if s3 { State::Creating } else { State::Disk(0) }, true)
+    } else {
+        let mut tag = [0];
+        file.read_exact(&mut tag)?;
+        let [tag] = tag;
+        let state = match (tag & 0x7f, s3) {
+            (flags @ 0..=7, false) => State::Disk(flags),
+            (8, true) => State::Creating,
+            (9, true) => State::Waiting,
+            (10, true) => State::Settled,
+            _ => anyhow::bail!("invalid canary journal state"),
+        };
+        (state, tag & 0x80 != 0)
+    };
+    Ok(Some(Canary {
+        hash,
+        state,
+        legacy,
+        modified: metadata.modified()?,
+    }))
 }
 
 fn remove_staging(path: &Path) -> Result<()> {

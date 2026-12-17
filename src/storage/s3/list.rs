@@ -28,6 +28,7 @@ struct Asked<'a> {
     /// The continuation token sent, on a page after the first.
     token: Option<&'a str>,
     start_after: Option<&'a str>,
+    by_name: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +112,7 @@ impl S3Store {
                 max_keys,
                 token: token.as_deref(),
                 start_after,
+                by_name: matches!(cursor, Cursor::Names { .. }),
             };
             let next = check(&asked, &page, last.as_deref())
                 .map_err(|what| self.error(Op::List, object, Kind::Protocol(what)))?;
@@ -158,6 +160,13 @@ fn check(
     if u32::try_from(page.max_keys).ok() != Some(asked.max_keys) {
         return Err("a page of a listing with another page size");
     }
+    if page.marker.is_some()
+        || page.next_marker.is_some()
+        || page.delimiter.is_some()
+        || page.encoding_type.is_some()
+    {
+        return Err("a page of a listing with unrequested pagination, grouping or encoding");
+    }
     if page
         .common_prefixes
         .as_ref()
@@ -185,7 +194,7 @@ fn check(
     }
     let mut before = last;
     for entry in &page.contents {
-        if !entry.key.is_ascii() || !entry.key.starts_with(asked.prefix) {
+        if (!asked.by_name && !entry.key.is_ascii()) || !entry.key.starts_with(asked.prefix) {
             return Err("a listing with a name outside of what was asked for");
         }
         if before.is_some_and(|before| entry.key.as_str() <= before) {
@@ -193,12 +202,13 @@ fn check(
         }
         before = Some(&entry.key);
     }
-    // A token is ASCII wherever it is given: a page that gives another
-    // cannot be told, also when it is the last one.
-    if page
-        .next_continuation_token
-        .as_ref()
-        .is_some_and(|next| !next.is_ascii())
+    // A token that will be used as a cursor must be ASCII. Name-based
+    // pages resume at the last key, including foreign UTF-8 names.
+    if !asked.by_name
+        && page
+            .next_continuation_token
+            .as_ref()
+            .is_some_and(|next| !next.is_ascii())
     {
         return Err("a page of a listing with a token that cannot be sent");
     }
@@ -249,6 +259,7 @@ mod tests {
         max_keys: 2,
         token: None,
         start_after: None,
+        by_name: false,
     };
     const LATER: Asked<'static> = Asked {
         token: Some("t1"),

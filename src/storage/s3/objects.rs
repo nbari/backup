@@ -252,14 +252,6 @@ impl BlobStore for S3Store {
                         size: entry.size,
                         modified,
                     })?;
-                } else if matches!(family, ObjectFamily::Heads) {
-                    return Err(self
-                        .error(
-                            Op::List,
-                            Listing(family.directory()),
-                            Kind::Protocol("an invalid head name"),
-                        )
-                        .into());
                 }
                 Ok(())
             },
@@ -296,6 +288,49 @@ impl BlobStore for S3Store {
 /// cut short the last upload it gave as the markers to go on from, not
 /// given before (in `seen`); and each upload once across the pages (in
 /// `listed`). Gives them.
+impl S3Store {
+    /// Settle multipart uploads at the journaled name after a stopped proof.
+    pub(crate) async fn settle_canary_uploads(&self, key: &ObjectKey) -> Result<()> {
+        let name = self.name(key);
+        let page_size = self.inner.policy.page;
+        let mut request = ListMultipartUploads::new(Some(page_size.to_string()));
+        request.prefix = Some(name.clone());
+        let page = self
+            .retrying(Op::List, key, || async {
+                Ok(request.request(self.s3()).await?)
+            })
+            .await?;
+        let next = uploads_page(
+            &request,
+            &page,
+            &self.inner.bucket,
+            page_size,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+        )
+        .map_err(|why| self.error(Op::List, key, Kind::Protocol(why)))?;
+        if next.is_some() {
+            return Err(self
+                .error(
+                    Op::List,
+                    key,
+                    Kind::Protocol("an incomplete canary upload listing"),
+                )
+                .into());
+        }
+        for upload in page.upload.unwrap_or_default() {
+            if upload.key == name {
+                let abort = AbortMultipartUpload::new(&name, &upload.upload_id);
+                self.retrying(Op::Abort, key, || async {
+                    Ok(abort.request_if_open(self.s3()).await?)
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn uploads_page(
     request: &ListMultipartUploads,
     page: &ListMultipartUploadsResult,
