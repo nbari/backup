@@ -108,10 +108,17 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
             report.lost_catalogs.len()
         ));
     }
+    if !report.retention_pending.is_empty() {
+        lacks.push(format!(
+            "Retention publication is pending at {} destination(s).",
+            report.retention_pending.len()
+        ));
+    }
     if !repair
         && (report.pack_copies.missing > 0
             || report.missing > 0
-            || !report.lost_catalogs.is_empty())
+            || !report.lost_catalogs.is_empty()
+            || !report.retention_pending.is_empty())
     {
         lacks.push(format!(
             "Run `{}` to repair the destination(s).",
@@ -196,6 +203,9 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
         for republished in &report.republished {
             println!("  {republished}");
         }
+    }
+    for destination in &report.retention_pending {
+        println!("  {destination}: retention publication is pending.");
     }
     if report.lost_catalogs.is_empty() {
         return;
@@ -341,6 +351,7 @@ mod tests {
             repaired_by_reseal: 0,
             unrecoverable: Sample::default(),
             lost_catalogs: Vec::new(),
+            retention_pending: Vec::new(),
             republished: Vec::new(),
             republish_requested: Vec::new(),
             troubles: Sample::default(),

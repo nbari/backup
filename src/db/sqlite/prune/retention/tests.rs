@@ -3,6 +3,8 @@ use anyhow::Context;
 use std::os::unix::ffi::OsStrExt;
 use tempfile::NamedTempFile;
 
+mod randomized;
+
 const FIXTURE: &str = "
     UPDATE Generations SET catalog_gen = 5;
     INSERT INTO Destinations (dest_id, kind, target, ident, acked_gen, acked_state_digest,
@@ -193,22 +195,28 @@ fn retention_uses_only_checked_counted_witnesses_at_each_marker() -> Result<()> 
 }
 
 #[test]
-fn retention_rolls_back_history_sweep_and_retirement_if_barrier_write_fails() -> Result<()> {
+fn retention_rolls_back_catalog_writes_if_sqlite_commit_fails() -> Result<()> {
     let (dir, catalog) = fixture()?;
     let db = catalog.pool.get()?;
     db.execute_batch(
-        "CREATE TRIGGER fail_barrier BEFORE UPDATE OF prune_barrier_gen ON Destinations
-         BEGIN SELECT RAISE(ABORT, 'barrier failed'); END;",
+        "CREATE TABLE UnmetParent(id INTEGER PRIMARY KEY);
+         CREATE TABLE DeferredFailure(id INTEGER REFERENCES UnmetParent(id)
+             DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_commit AFTER UPDATE OF prune_barrier_gen ON Destinations
+         WHEN NEW.prune_barrier_gen > OLD.prune_barrier_gen
+         BEGIN INSERT INTO DeferredFailure VALUES (1); END;",
     )?;
     let before = dir.path().join("before.db");
     catalog.paged_snapshot_into(&before)?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
-    let marked = marked.check_witnesses(|_, _, _| Ok(true))?;
+    let mut marked = marked.check_witnesses(|_, _, _| Ok(true))?;
+    marked.finish_proof()?;
+    assert!(marked.conn.is_readonly("mark")?);
     let err = marked
-        .commit()
+        .apply()
         .err()
-        .context("trigger failed to abort retention")?;
-    assert!(err.to_string().contains("barrier failed"));
+        .context("deferred foreign key failed to abort retention")?;
+    assert!(err.to_string().contains("FOREIGN KEY constraint failed"));
     let after = dir.path().join("after.db");
     catalog.paged_snapshot_into(&after)?;
     assert_eq!(std::fs::read(&before)?, std::fs::read(&after)?);
@@ -224,10 +232,11 @@ fn retention_rejects_a_stale_mark_and_publishes_metadata_only_changes() -> Resul
         .context("retention accepted a read-only catalog")?;
     assert!(err.to_string().contains("writable catalog"));
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
-    let marked = marked.check_witnesses(|_, _, _| Ok(true))?;
+    let mut marked = marked.check_witnesses(|_, _, _| Ok(true))?;
+    marked.finish_proof()?;
     let db = catalog.pool.get()?;
     db.execute("DELETE FROM PackCopies WHERE pack_id = 2", [])?;
-    let err = marked.commit().err().context("a stale mark was accepted")?;
+    let err = marked.apply().err().context("a stale mark was accepted")?;
     assert!(err.to_string().contains("Catalog changed"));
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
     let marked = marked.check_witnesses(|_, _, _| Ok(true))?;
@@ -258,17 +267,17 @@ fn retention_rejects_a_stale_mark_and_publishes_metadata_only_changes() -> Resul
 }
 
 #[test]
-fn retention_refuses_format_38_without_changing_it() -> Result<()> {
+fn retention_refuses_format_39_without_changing_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("old.db");
     crate::db::sqlite::create_metadata_schema(&path)?;
     let db = Connection::open(&path)?;
-    db.pragma_update(None, "user_version", 38)?;
+    db.pragma_update(None, "user_version", 39)?;
     drop(db);
     let before = std::fs::read(&path)?;
     for open in [SqliteCatalog::open, SqliteCatalog::open_to_read] {
-        let err = open(&path).err().context("format 38 was accepted")?;
-        assert!(err.to_string().contains("Catalog format 38"));
+        let err = open(&path).err().context("format 39 was accepted")?;
+        assert!(err.to_string().contains("Catalog format 39"));
     }
     assert_eq!(std::fs::read(&path)?, before);
     Ok(())
@@ -317,4 +326,222 @@ fn retention_waits_for_a_stopped_first_write_and_retires_it_without_a_head_barri
     assert_eq!(catalog.latest_version()?, None);
     assert_eq!(catalog.count_rows("Contents")?, 0);
     catalog.check()
+}
+
+#[test]
+fn retention_refuses_a_catalog_change_before_checking_witnesses() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    let db = catalog.pool.get()?;
+    db.execute(
+        "UPDATE Versions SET completed_at = 400 WHERE version_id = 6",
+        [],
+    )?;
+    let mut checks = 0;
+    let err = marked
+        .check_witnesses(|_, _, _| {
+            checks += 1;
+            Ok(true)
+        })
+        .err()
+        .context("stale mark reached witness checking")?;
+    assert!(err.to_string().contains("Catalog changed"));
+    assert_eq!(checks, 0);
+    assert_eq!(
+        integers(&db, "SELECT count(*) FROM Versions WHERE pruned")?,
+        [0]
+    );
+    Ok(())
+}
+
+#[test]
+fn retention_checks_generation_capacity_against_the_counter_and_the_floor() -> Result<()> {
+    for sql in [
+        "UPDATE Generations SET catalog_gen = ?1",
+        "UPDATE Destinations SET floor_gen = ?1 WHERE dest_id = 2",
+    ] {
+        let (dir, catalog) = fixture()?;
+        let db = catalog.pool.get()?;
+        db.execute(sql, [GENERATION_MAX])?;
+        let (_scratch, marked) = plan(dir.path(), &catalog)?;
+        let err = marked
+            .check_witnesses(|_, _, _| Ok(true))?
+            .commit()
+            .err()
+            .context("retention accepted an exhausted generation counter or floor")?;
+        assert!(
+            err.to_string()
+                .contains("Prune needs two catalog generations")
+        );
+        assert_eq!(
+            integers(&db, "SELECT count(*) FROM Versions WHERE pruned")?,
+            [0]
+        );
+        assert_eq!(integers(&db, "SELECT count(*) FROM HeldVersions")?, [0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Result<()> {
+    use crate::db::sqlite::{PagedPublication, ScanRecord};
+    use crate::utils::hash::BlobDigest;
+
+    let (dir, catalog, a, b) = crate::db::sqlite::tests::catalog_with(&["/one", "/two"])?;
+    let version = catalog.create_version()?;
+    catalog.record_scan(
+        &ScanRecord {
+            version,
+            scanned_files: &[],
+            others: &[],
+            unread: &[],
+            mounts: &[],
+            let_go: &[],
+            read_again: &[],
+            admitted: Some(&[a]),
+        },
+        None,
+    )?;
+    let reservation = catalog
+        .reserve_paged_generation(0)?
+        .context("no generation")?;
+    let publications = [a, b].map(|dest_id| PagedPublication {
+        dest_id,
+        head: [1; 32],
+        manifest: BlobDigest {
+            len: 512,
+            hash: [2; 32],
+        },
+        state_digest: [3; 32],
+        base: None,
+    });
+    catalog.record_paged_publication(
+        reservation,
+        u64::try_from(version)?,
+        &[4; 32],
+        &publications,
+    )?;
+    for id in [a, b] {
+        catalog.acknowledge(1, id, &[1; 32])?;
+    }
+    catalog.settle_publications()?;
+    let db = catalog.pool.get()?;
+    assert_eq!(
+        integers(&db, "SELECT dest_id FROM HeldVersions ORDER BY 1")?,
+        [a]
+    );
+    assert_eq!(catalog.owed_publication(&[a, b])?, [] as [i64; 0]);
+
+    db.execute("UPDATE Generations SET catalog_gen = ?1", [GENERATION_MAX])?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    let err = marked
+        .commit()
+        .err()
+        .context("holding-only change exceeded capacity")?;
+    assert!(
+        err.to_string()
+            .contains("Prune needs two catalog generations")
+    );
+    assert_eq!(
+        integers(&db, "SELECT dest_id FROM HeldVersions ORDER BY 1")?,
+        [a]
+    );
+
+    db.execute("UPDATE Generations SET catalog_gen = 1", [])?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    marked.commit()?;
+    assert_eq!(
+        integers(&db, "SELECT dest_id FROM HeldVersions ORDER BY 1")?,
+        [a, b]
+    );
+    assert_eq!(
+        integers(&db, "SELECT prune_barrier_gen FROM Destinations ORDER BY 1")?,
+        [2, 2]
+    );
+    assert_eq!(catalog.owed_publication(&[a, b])?, [a, b]);
+
+    let reservation = catalog
+        .reserve_paged_generation(1)?
+        .context("no generation")?;
+    catalog.record_paged_publication(
+        reservation,
+        u64::try_from(version)?,
+        &[4; 32],
+        &publications,
+    )?;
+    for id in [a, b] {
+        catalog.acknowledge(2, id, &[1; 32])?;
+    }
+    catalog.settle_publications()?;
+    db.execute("UPDATE Generations SET catalog_gen = ?1", [GENERATION_MAX])?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    marked.commit()?;
+    assert_eq!(catalog.owed_publication(&[a, b])?, [] as [i64; 0]);
+    assert_eq!(
+        integers(&db, "SELECT prune_barrier_gen FROM Destinations ORDER BY 1")?,
+        [2, 2]
+    );
+    Ok(())
+}
+
+#[test]
+fn retention_raises_existing_seals_to_checked_requirements_and_keeps_higher_ones() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(
+        "DELETE FROM PackCopies WHERE pack_id = 2;
+         INSERT INTO HeldVersions (version_id, dest_id, seal_gen)
+         VALUES (2, 2, 2), (6, 2, 5), (2, 1, 4);",
+    )?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    marked.check_witnesses(|_, _, _| Ok(true))?.commit()?;
+    assert_eq!(
+        integers(
+            &db,
+            "SELECT seal_gen FROM HeldVersions ORDER BY dest_id, version_id"
+        )?,
+        [4, 5, 4, 5]
+    );
+    Ok(())
+}
+
+#[test]
+fn retention_does_not_reuse_a_swept_entry_id() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute(
+        "INSERT INTO Entries (entry_id, path_id, name, kind, first_version, last_version,
+                              mode, uid, gid, mtime_sec, mtime_nsec, torn)
+         VALUES (6, 2, x'64', 'dir', 3, 3, 493, 1, 1, 0, 0, 0)",
+        [],
+    )?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    marked.check_witnesses(|_, _, _| Ok(true))?.commit()?;
+    db.execute(
+        "INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                              mtime_sec, mtime_nsec, torn)
+         VALUES (1, x'64', 'dir', 6, 493, 1, 1, 0, 0, 0)",
+        [],
+    )?;
+    assert_eq!(db.last_insert_rowid(), 7);
+    Ok(())
+}
+
+#[test]
+fn retention_removes_all_pages_of_an_expired_versions_unread_roots_and_mounts() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(
+        "WITH RECURSIVE paths(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM paths WHERE n < 9000)
+         INSERT INTO UnreadRoots
+         SELECT 3, CAST('/unread/' || n AS BLOB), 0, 'unread' FROM paths;
+         INSERT INTO MountPoints
+         SELECT 3, path, 1, 2, NULL FROM UnreadRoots WHERE version_id = 3 AND subtree = 0
+         AND path != x'2f62ff';",
+    )?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    marked.check_witnesses(|_, _, _| Ok(true))?.commit()?;
+    assert_eq!(integers(&db, "SELECT version_id FROM UnreadRoots")?, [2]);
+    assert_eq!(integers(&db, "SELECT version_id FROM MountPoints")?, [6]);
+    Ok(())
 }

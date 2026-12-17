@@ -1,20 +1,23 @@
 use super::*;
 use crate::{
+    db::sqlite::{PackProposal, Supply},
     engine::{
         create::{CreateBackupRequest, created},
         lock::CatalogLock,
         restore::{RestoreOptions, restore, select},
         run::{RunBackupRequest, RunBackupResult, run},
         testing::{TempRoot, pack_path, tree},
+        verify::verify,
         view::load_snapshot,
         walk::IgnoreRules,
         wkey,
     },
+    storage::PackHash,
     utils::stat::{RACY_MARGIN, Unchecked},
 };
 use anyhow::Context;
 use bip39::Mnemonic;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
 struct Backup {
@@ -87,7 +90,7 @@ impl Backup {
         marked.commit()
     }
 
-    async fn check_restore(&self, version: i64, file_exists: bool) -> Result<()> {
+    async fn check_restore(&self, version: i64, expected: Option<&[u8]>) -> Result<()> {
         let selection = select(&self.cfg, "t", None, Some(version))?.context("missing version")?;
         let into = self.root.path().join(format!("output-{version}"));
         fs::create_dir(&into)?;
@@ -104,8 +107,8 @@ impl Backup {
         .await?;
         assert!(report.is_complete(), "{report:?}");
         let restored = into.join(self.src.strip_prefix("/")?);
-        if file_exists {
-            assert_eq!(fs::read(restored.join("file"))?, b"original");
+        if let Some(bytes) = expected {
+            assert_eq!(fs::read(restored.join("file"))?, bytes);
         } else {
             assert!(!restored.join("file").try_exists()?);
         }
@@ -157,13 +160,117 @@ async fn retention_keeps_restores_and_the_latest_scan_cache() -> Result<()> {
         assert!(select(&fx.cfg, "t", None, Some(version)).is_err());
         assert!(load_snapshot(&fx.cfg, "t", Some(version), None).is_err());
     }
-    for (version, file_exists) in [(1, true), (4, false), (5, true)] {
-        fx.check_restore(version, file_exists).await?;
-    }
+    let check = verify(&fx.cfg, "t", None, None).await?;
+    assert_eq!(check.retention_pending.len(), 1);
+    assert_eq!(check.lost_catalogs, [] as [String; 0]);
+    fx.check_restore(1, Some(b"original")).await?;
+    fx.check_restore(4, None).await?;
+    fx.check_restore(5, Some(b"original")).await?;
     let next = fx.run().await?;
     assert_eq!(
         (next.version, next.scanned_files, next.read_files),
         (6, 4, 0)
     );
+    assert_eq!(
+        verify(&fx.cfg, "t", None, None).await?.retention_pending,
+        [] as [String; 0]
+    );
+    check_reseal(&fx, &db).await
+}
+
+async fn check_reseal(fx: &Backup, db: &Connection) -> Result<()> {
+    let retired_chunk: i64 = db.query_row(
+        "SELECT e.chunk_id FROM PackCopies AS pc
+         JOIN PackEntries AS pe USING (pack_id) JOIN Encodings AS e USING (enc_id)
+         WHERE pc.state = 'retiring'",
+        [],
+        |row| row.get(0),
+    )?;
+    let counted = || {
+        db.query_row(
+            "SELECT pc.pack_id FROM PackCopies AS pc
+             JOIN PackEntries AS pe USING (pack_id) JOIN Encodings AS e USING (enc_id)
+             WHERE pc.state IN ('uploaded', 'verified') AND e.chunk_id = ?1",
+            [retired_chunk],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+    };
+    assert_eq!(counted()?, None);
+    fs::write(fx.src.join("file"), b"changed")?;
+    let next = fx.run().await?;
+    assert_eq!(next.version, 7);
+    assert!(counted()?.is_some());
+    let sealed: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM VersionSeals WHERE version_id = ?1)",
+        [next.version],
+        |row| row.get(0),
+    )?;
+    assert!(sealed);
+    fx.check_restore(next.version, Some(b"changed")).await
+}
+
+#[tokio::test]
+async fn retention_refuses_a_checked_replacement_newer_than_the_credited_head() -> Result<()> {
+    let fx = Backup::new()?;
+    fs::write(fx.src.join("file"), b"original")?;
+    assert_eq!(fx.run().await?.version, 1);
+    assert_eq!(fx.run().await?.version, 2);
+
+    let catalog = SqliteCatalog::open(&fx.cfg.join("t.db"))?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("no destination")?;
+    let packs = catalog.packs_page(dest.id, 0, 2)?;
+    let [pack] = packs.as_slice() else {
+        anyhow::bail!("expected one original pack");
+    };
+    let original = pack_path(&fx.dest, pack.hash)?;
+    let mut bytes = fs::read(&original)?;
+    *bytes.first_mut().context("missing pack salt")? ^= 1;
+    let hash = PackHash::from_bytes(*blake3::hash(&bytes).as_bytes());
+    let replacement = pack_path(&fx.dest, hash)?;
+    let writes = catalog.propose_pack(
+        &PackProposal {
+            hash,
+            len: pack.len,
+            entries: catalog.pack_entries(pack.id, dest.id, Supply::All)?,
+            wraps: Vec::new(),
+        },
+        &[dest.id],
+    )?;
+    let [write] = writes.as_slice() else {
+        anyhow::bail!("expected one write intent");
+    };
+    fs::create_dir_all(replacement.parent().context("missing pack directory")?)?;
+    fs::write(&replacement, &bytes)?;
+    fs::File::open(&replacement)?.sync_all()?;
+    catalog.record_pack_copy(hash, dest.id, write.attempt)?;
+    let mut damaged = fs::read(&original)?;
+    *damaged.last_mut().context("missing ciphertext")? ^= 1;
+    fs::write(original, damaged)?;
+
+    let db = Connection::open(catalog.db_path())?;
+    db.execute("UPDATE Versions SET completed_at = version_id", [])?;
+    let generations: (i64, i64, i64) = db.query_row(
+        "SELECT d.acked_gen, h.seal_gen, max(pc.recorded_gen)
+         FROM HeldVersions AS h JOIN Destinations AS d USING (dest_id)
+         JOIN PackCopies AS pc USING (dest_id) WHERE h.version_id = 2",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(generations, (2, 2, 3));
+    let before = fx.root.path().join("before.db");
+    catalog.paged_snapshot_into(&before)?;
+    let err = fx
+        .retain(Timestamp::from_second(100)?)
+        .err()
+        .context("unpublished replacement was accepted")?;
+    assert!(err.to_string().contains("needs a catalog publication"));
+    let after = fx.root.path().join("after.db");
+    catalog.paged_snapshot_into(&after)?;
+    assert_eq!(fs::read(before)?, fs::read(after)?);
     Ok(())
 }

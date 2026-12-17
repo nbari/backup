@@ -84,7 +84,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 35 kept exact heads only while their destinations were configured.
 /// Format 36 allowed whole-file publication alongside paged publication.
 /// Format 39 records pruned versions, retiring copies and publication barriers.
-pub(crate) const CATALOG_FORMAT: i64 = 39;
+/// Format 40 preserves entry IDs across retention.
+pub(crate) const CATALOG_FORMAT: i64 = 40;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -1389,28 +1390,39 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the catalog cannot be read.
     pub fn without_latest_catalog(&self, dest_ids: &[i64]) -> Result<Vec<i64>> {
+        Ok(self
+            .publication_gaps(dest_ids)?
+            .into_iter()
+            .filter_map(|(id, _, behind)| behind.then_some(id))
+            .collect())
+    }
+
+    /// Read the pending retention barrier and latest seal together.
+    pub(crate) fn publication_gaps(&self, dest_ids: &[i64]) -> Result<Vec<(i64, bool, bool)>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare_cached(
             "WITH latest AS (
                  SELECT version_id, needs_gen FROM Versions
                  WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1
              )
-             SELECT d.dest_id FROM latest
-             CROSS JOIN Destinations AS d
+             SELECT d.dest_id, d.acked_gen < d.prune_barrier_gen AS pending,
+                    coalesce(d.acked_gen < coalesce(h.seal_gen, latest.needs_gen), 0) AS behind
+             FROM Destinations AS d
+             LEFT JOIN latest ON true
              LEFT JOIN HeldVersions AS h
                ON h.version_id = latest.version_id AND h.dest_id = d.dest_id
-             WHERE d.acked_gen < coalesce(h.seal_gen, latest.needs_gen)
+             WHERE pending OR behind
              ORDER BY d.dest_id",
         )?;
-        let mut behind = Vec::new();
+        let mut gaps = Vec::new();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let dest_id = row.get(0)?;
             if dest_ids.contains(&dest_id) {
-                behind.push(dest_id);
+                gaps.push((dest_id, row.get(1)?, row.get(2)?));
             }
         }
-        Ok(behind)
+        Ok(gaps)
     }
 
     /// Which of the destinations `dest_ids` are owed a catalog: one that has
@@ -2434,7 +2446,7 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Config (
         -- A source root is keyed by its own path and the empty name: `/`,
         -- which has no directory nor name, has a key too.
         CREATE TABLE Entries (
-            entry_id INTEGER PRIMARY KEY,
+            entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
             path_id INTEGER NOT NULL,
             name BLOB NOT NULL,
             kind TEXT NOT NULL

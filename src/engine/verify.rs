@@ -69,6 +69,8 @@ pub struct VerifyReport {
     /// off and publishes the catalog there again; what is in here after a
     /// repair is what it could not publish again.
     pub lost_catalogs: Vec<String>,
+    /// Destinations awaiting publication of the retention barrier.
+    pub retention_pending: Vec<String>,
     /// The destinations where a repair found the published catalog gone or
     /// damaged and published it again, in words.
     pub republished: Vec<String>,
@@ -194,6 +196,7 @@ impl VerifyReport {
             repaired_by_reseal: 0,
             unrecoverable: Sample::default(),
             lost_catalogs: Vec::new(),
+            retention_pending: Vec::new(),
             republished: Vec::new(),
             republish_requested: Vec::new(),
             troubles: Sample::default(),
@@ -746,10 +749,11 @@ async fn published_last<'a>(
         let evidence = catalog.publication_evidence()?;
         let mut found = check_published(&evidence.0, None, looked_at.clone(), depth, local).await?;
         check_pending_evidence(local, &evidence.1, began, &mut found).await;
-        let lacking = unpublished(catalog, admitted, &evidence.0, found.lost)?;
+        let (lacking, pending) = unpublished(catalog, admitted, &evidence.0, found.lost)?;
         if catalog.publication_evidence()? == evidence {
             report.troubles.merge(found.troubles);
             report.lost_catalogs = lacking;
+            report.retention_pending = pending;
             settled = true;
             break;
         }
@@ -820,29 +824,31 @@ fn unpublished(
     stores: &[Dest],
     credits: &PublicationCredits,
     lost: Vec<Lost>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let ids: Vec<i64> = stores
         .iter()
         .map(|dest| dest.id)
         .filter(|id| !credits.inconsistent.iter().any(|(dest, _)| dest == id))
         .collect();
-    let without = catalog.without_latest_catalog(&ids)?;
-    let mut lacking: Vec<String> = stores
-        .iter()
-        .filter(|dest| {
-            without.contains(&dest.id) && !lost.iter().any(|lost| lost.dest_id == dest.id)
-        })
-        .map(|dest| {
-            format!(
-                "{}: no catalog published there has the latest version, with the keys as they \
-                 are now",
-                dest.name
-            )
-        })
-        .collect();
+    let mut lacking = Vec::new();
+    let mut pending = Vec::new();
+    for (id, retention, behind) in catalog.publication_gaps(&ids)? {
+        if let Some(dest) = stores.iter().find(|dest| dest.id == id) {
+            if retention {
+                pending.push(dest.name.clone());
+            } else if behind && !lost.iter().any(|lost| lost.dest_id == id) {
+                lacking.push(format!(
+                    "{}: no catalog published there has the latest version, with the keys as they \
+                     are now",
+                    dest.name
+                ));
+            }
+        }
+    }
     lacking.extend(lost.into_iter().map(|lost| lost.what));
     lacking.sort();
-    Ok(lacking)
+    pending.sort();
+    Ok((lacking, pending))
 }
 
 /// What the object `key` at `store` is, against `digest`, as far as `depth`

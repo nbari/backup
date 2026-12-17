@@ -2,6 +2,28 @@ use crate::db::sqlite::check::pages;
 use anyhow::Result;
 use rusqlite::{Transaction, params};
 
+const CHILD_PAGE: u16 = 4096;
+
+const EXPIRED_CHILDREN: &[&str] = &[
+    "DELETE FROM UnreadRoots WHERE rowid IN (
+         SELECT rowid FROM UnreadRoots WHERE version_id = ?1 LIMIT ?2
+     )",
+    "DELETE FROM MountPoints WHERE rowid IN (
+         SELECT rowid FROM MountPoints WHERE version_id = ?1 LIMIT ?2
+     )",
+    "DELETE FROM HeldVersions WHERE version_id = ?1 AND dest_id IN (
+         SELECT dest_id FROM HeldVersions WHERE version_id = ?1 LIMIT ?2
+     )",
+];
+
+const DELETE_MANIFEST: &str = "DELETE FROM ContentChunks WHERE content_id = ?1 AND seq IN (
+    SELECT seq FROM ContentChunks WHERE content_id = ?1 LIMIT ?2
+)";
+
+const DELETE_WRAPS: &str = "DELETE FROM KeyWraps WHERE key_id = ?1 AND recipient_id IN (
+    SELECT recipient_id FROM KeyWraps WHERE key_id = ?1 LIMIT ?2
+)";
+
 pub(super) fn history(tx: &Transaction<'_>) -> Result<bool> {
     let mut changed = false;
     let mut expire = tx.prepare(
@@ -10,25 +32,46 @@ pub(super) fn history(tx: &Transaction<'_>) -> Result<bool> {
              SELECT version_id FROM mark.Expired WHERE version_id BETWEEN ?1 AND ?2
          )",
     )?;
+    for sql in EXPIRED_CHILDREN {
+        changed |= delete_children(tx, "SELECT version_id FROM mark.Expired", sql)?;
+    }
     pages(tx, "mark.Expired", "version_id", |first, last| {
-        for table in ["UnreadRoots", "MountPoints", "HeldVersions"] {
-            tx.prepare_cached(&format!(
-                "DELETE FROM {table} WHERE version_id IN (
-                     SELECT version_id FROM mark.Expired WHERE version_id BETWEEN ?1 AND ?2
-                 )"
-            ))?
-            .execute(params![first, last])?;
-        }
         changed |= expire.execute(params![first, last])? != 0;
         Ok(())
     })?;
     Ok(changed)
 }
 
-pub(super) fn unreferenced(tx: &Transaction<'_>) -> Result<bool> {
-    // Bound row-id lists SQLite may collect while deleting a batch. A
-    // manifest itself can be larger, and its table is stored without rowids.
+// One parent can have arbitrarily many children. Bound the keys gathered
+// by the delete itself, even when the parent is already in a limited page.
+fn delete_children(tx: &Transaction<'_>, parents: &str, sql: &str) -> Result<bool> {
+    let mut parents = tx.prepare(parents)?;
+    let mut rows = parents.query([])?;
+    let mut delete = tx.prepare(sql)?;
     let mut changed = false;
+    while let Some(row) = rows.next()? {
+        let parent: i64 = row.get(0)?;
+        loop {
+            let count = delete.execute(params![parent, CHILD_PAGE])?;
+            changed |= count != 0;
+            if count < usize::from(CHILD_PAGE) {
+                break;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+pub(super) fn unreferenced(tx: &Transaction<'_>) -> Result<bool> {
+    let mut changed = delete_children(
+        tx,
+        "SELECT content_id FROM Contents AS c WHERE NOT EXISTS (
+             SELECT 1 FROM mark.LiveContents AS live WHERE live.content_id = c.content_id
+         )",
+        DELETE_MANIFEST,
+    )?;
+    // Each range contains at most one row per ID in its table.
+
     for (table, id, statements) in SWEEP {
         pages(tx, table, id, |first, last| {
             for sql in *statements {
@@ -37,6 +80,7 @@ pub(super) fn unreferenced(tx: &Transaction<'_>) -> Result<bool> {
             Ok(())
         })?;
     }
+    changed |= delete_children(tx, "SELECT key_id FROM Keys WHERE retired", DELETE_WRAPS)?;
     Ok(changed)
 }
 
@@ -75,9 +119,6 @@ const SWEEP: &[(&str, &str, &[&str])] = &[
         "Contents",
         "content_id",
         &[
-            "DELETE FROM ContentChunks WHERE content_id BETWEEN ?1 AND ?2 AND NOT EXISTS (
-             SELECT 1 FROM mark.LiveContents AS c WHERE c.content_id = ContentChunks.content_id
-         )",
             "DELETE FROM Contents WHERE content_id BETWEEN ?1 AND ?2 AND NOT EXISTS (
              SELECT 1 FROM mark.LiveContents AS c WHERE c.content_id = Contents.content_id
          )",
@@ -97,13 +138,9 @@ const SWEEP: &[(&str, &str, &[&str])] = &[
     (
         "Keys",
         "key_id",
-        &[
-            "UPDATE Keys SET retired = 1 WHERE key_id BETWEEN ?1 AND ?2
+        &["UPDATE Keys SET retired = 1 WHERE key_id BETWEEN ?1 AND ?2
            AND retired = 0 AND kind = 'pack'
-           AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = Keys.key_id)",
-            "DELETE FROM KeyWraps WHERE key_id BETWEEN ?1 AND ?2
-           AND (SELECT retired FROM Keys WHERE key_id = KeyWraps.key_id) = 1",
-        ],
+           AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = Keys.key_id)"],
     ),
     (
         "Chunks",
@@ -113,3 +150,37 @@ const SWEEP: &[(&str, &str, &[&str])] = &[
            AND NOT EXISTS (SELECT 1 FROM Encodings WHERE chunk_id = Chunks.chunk_id)"],
     ),
 ];
+
+#[test]
+fn retention_child_deletes_bound_the_keys_before_collecting_rowids() -> Result<()> {
+    use crate::db::sqlite::SqliteCatalog;
+
+    let dir = tempfile::tempdir()?;
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+    let conn = catalog.pool.get()?;
+    for sql in EXPIRED_CHILDREN
+        .iter()
+        .copied()
+        .chain([DELETE_MANIFEST, DELETE_WRAPS])
+    {
+        let mut stmt = conn.prepare(&format!("EXPLAIN {sql}"))?;
+        let mut rows = stmt.query(params![1, CHILD_PAGE])?;
+        let mut limit_register = None;
+        let mut limited = false;
+        while let Some(row) = rows.next()? {
+            match row.get_ref(1)?.as_str()? {
+                "Variable" if row.get::<_, i64>(2)? == 2 => {
+                    limit_register = Some(row.get::<_, i64>(3)?);
+                }
+                "Integer" if row.get::<_, i64>(2)? == i64::from(CHILD_PAGE) => {
+                    limit_register = Some(row.get::<_, i64>(3)?);
+                }
+                "DecrJumpZero" if limit_register == Some(row.get(2)?) => limited = true,
+                "RowSetAdd" => assert!(limited, "rowids collected before applying LIMIT: {sql}"),
+                _ => {}
+            }
+        }
+        assert!(limited, "child selection has no limit: {sql}");
+    }
+    Ok(())
+}
