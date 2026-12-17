@@ -104,6 +104,9 @@ impl PackRun {
         skipped_log: &Path,
     ) -> Result<()> {
         self.copy_counted().await?;
+        if self.has_missing().await? {
+            self.copy_retiring().await?;
+        }
         result.taken = self.check_orphans().await?;
         if result.taken != 0 && self.has_missing().await? {
             // A surviving orphan can supply chunks that had no readable
@@ -146,6 +149,65 @@ impl PackRun {
             .flatten()
         {
             self.copy_for_repair(Some(pack), false).await?;
+        }
+        self.flush_backfills().await
+    }
+
+    async fn copy_retiring(&self) -> Result<()> {
+        for (index, &reader) in self.admitted.iter().enumerate() {
+            let mut after = 0;
+            loop {
+                let active = self.active();
+                if active.is_empty() || !self.has_missing().await? {
+                    return self.flush_backfills().await;
+                }
+                let earlier = self.admitted.get(..index).unwrap_or_default().to_vec();
+                let page = self
+                    .recorder
+                    .call(move |catalog| {
+                        catalog.retiring_packs_page(after, &active, reader, &earlier)
+                    })
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                for pack in page {
+                    after = pack.id;
+                    let Some(target) = self.targets.iter().find(|target| target.id == reader)
+                    else {
+                        continue;
+                    };
+                    if self
+                        .writer
+                        .lock()
+                        .await
+                        .unreadable_holders
+                        .contains(&reader)
+                    {
+                        continue;
+                    }
+                    if let PackEvidence::Intact(spool) = self.probe_pack(&pack, target).await? {
+                        let active = self.active();
+                        let plan = self
+                            .recorder
+                            .call({
+                                let admitted = self.admitted.clone();
+                                let id = pack.id;
+                                move |catalog| catalog.plan_pack_copy(id, &active, &admitted)
+                            })
+                            .await?;
+                        let mut batches = self.backfills.lock().await;
+                        for mut selection in self
+                            .selections(&batches, &pack, plan.lacking, Supply::Repair(Some(reader)))
+                            .await?
+                        {
+                            selection.whole = false;
+                            self.supply_selection(&mut batches, &spool, selection)
+                                .await?;
+                        }
+                    }
+                }
+            }
         }
         self.flush_backfills().await
     }
@@ -301,7 +363,7 @@ impl PackRun {
             .filter(|(_, target)| lacking.contains(&target.id))
             .chain(targets.filter(|(_, target)| !lacking.contains(&target.id)))
         {
-            if plan.holders.contains(&target.id) {
+            if plan.holders.contains(&target.id) || plan.retiring.contains(&target.id) {
                 continue;
             }
             let owed = lacking.contains(&target.id);
@@ -331,17 +393,12 @@ impl PackRun {
             match self.probe_pack(pack, target).await? {
                 PackEvidence::Intact(spool) => {
                     self.note_checked(pack, target)?;
-                    let orphan = reclaim_orphan.is_some();
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
                     }
-                    if owed || orphan {
-                        self.write_checked_fallback(
-                            &spool,
-                            target.id,
-                            plan.retiring.contains(&target.id),
-                        )
-                        .await?;
+                    if owed {
+                        // Debt-only fresh-salted orphan adoption follows in commit 6.
+                        self.write_backfill(&spool, vec![target.id]).await?;
                         confirmed.push(target.id);
                     }
                     checked.get_or_insert(spool);
@@ -383,19 +440,6 @@ impl PackRun {
                 .await?;
         }
         Ok(())
-    }
-
-    async fn write_checked_fallback(
-        &self,
-        spool: &crate::storage::spool::Spooled,
-        dest: i64,
-        retiring: bool,
-    ) -> Result<()> {
-        if retiring {
-            self.resalt_backfill(spool, &[dest]).await
-        } else {
-            self.write_backfill(spool, vec![dest]).await
-        }
     }
 
     pub(super) fn note_checked(&self, pack: &PackSource, target: &Target) -> Result<()> {

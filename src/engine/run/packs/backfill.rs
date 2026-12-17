@@ -206,13 +206,7 @@ impl PackRun {
         let holders = self
             .work
             .with(|work| work.pack_holders(source.id, &self.admitted))?;
-        let fallback = if self.repair {
-            self.work
-                .with(|work| work.retiring_holders(source.id, &self.admitted))?
-        } else {
-            Vec::new()
-        };
-        if holders.is_empty() && fallback.is_empty() {
+        if holders.is_empty() {
             return Ok(());
         }
         let mut planned = Vec::new();
@@ -244,12 +238,7 @@ impl PackRun {
                 && holders.contains(&(holder.id, false))
                 && self.can_read(source, holder).await
             {
-                readers.push((index, holder, None, false));
-            }
-        }
-        for (index, holder) in self.targets.iter().enumerate() {
-            if fallback.contains(&holder.id) && self.can_read(source, holder).await {
-                readers.push((index, holder, None, true));
+                readers.push((index, holder, None));
             }
         }
         if !selections.is_empty() {
@@ -308,12 +297,12 @@ impl PackRun {
         &self,
         batches: &mut Batches,
         source: &PackSource,
-        readers: &mut [(usize, &Target, Option<BlobCopy<()>>, bool)],
+        readers: &mut [(usize, &Target, Option<BlobCopy<()>>)],
         selections: &mut Vec<Selection>,
         first_reader: Option<i64>,
     ) -> Result<()> {
         if selections.iter().any(|selection| selection.whole) {
-            for (_, holder, failure, fallback) in &mut *readers {
+            for (_, holder, failure) in &mut *readers {
                 self.note_reader_plan(source, holder.id, selections, first_reader)?;
                 #[cfg(test)]
                 self.count_read();
@@ -327,11 +316,6 @@ impl PackRun {
                 match found {
                     BlobCopy::Blob(spool) => {
                         self.note_checked(source, holder)?;
-                        if *fallback {
-                            for selection in &mut *selections {
-                                selection.whole = false;
-                            }
-                        }
                         self.supply_checked(batches, &spool, std::mem::take(selections))
                             .await?;
                         break;
@@ -340,7 +324,7 @@ impl PackRun {
                 }
             }
         }
-        for (index, holder, failure, fallback) in readers {
+        for (index, holder, failure) in readers {
             let mut failure = failure.take();
             // Keep every selection when the whole copy could not be read.
             // An intact extent can still be supplied from a damaged pack.
@@ -348,18 +332,11 @@ impl PackRun {
                 if failure.is_none() {
                     self.note_reader_plan(source, holder.id, selections, first_reader)?;
                 }
-                if *fallback {
-                    for selection in &mut *selections {
-                        selection.whole = false;
-                    }
-                }
                 self.read_ranges(batches, source, holder, selections, &mut failure)
                     .await?;
             }
             if let Some(found) = failure
-                && let Some(spool) = self
-                    .holder_failed(source, *index, holder, found, *fallback)
-                    .await?
+                && let Some(spool) = self.holder_failed(source, *index, holder, found).await?
             {
                 self.supply_checked(batches, &spool, std::mem::take(selections))
                     .await?;
@@ -507,7 +484,7 @@ impl PackRun {
         self.resalt_backfill(spool, &whole_targets).await
     }
 
-    pub(super) async fn resalt_backfill(&self, spool: &Spooled, targets: &[i64]) -> Result<()> {
+    async fn resalt_backfill(&self, spool: &Spooled, targets: &[i64]) -> Result<()> {
         let Some(&entry_at) = targets.first() else {
             return Ok(());
         };
@@ -642,11 +619,7 @@ impl PackRun {
         index: usize,
         holder: &Target,
         mut found: BlobCopy<()>,
-        fallback: bool,
     ) -> Result<Option<Spooled>> {
-        if fallback {
-            return Ok(None);
-        }
         let hash = source.hash;
         if self.repair && matches!(found, BlobCopy::Damaged) {
             found = match read_pack_evidence(&holder.store, hash, source.len, &self.sealing.scratch)
@@ -756,7 +729,7 @@ impl PackRun {
 }
 
 pub(super) struct Selection {
-    whole: bool,
+    pub(super) whole: bool,
     entries: Vec<PackEntry>,
     targets: Vec<i64>,
 }

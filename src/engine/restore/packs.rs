@@ -301,7 +301,8 @@ impl<'a, 'b> Reads<'a, 'b> {
         if let Some(holder) = pack.holder {
             Ok(holder == source.id)
         } else {
-            Ok(!self.plan.holder(pack.id, source.id)?
+            Ok(self.plan.source_bound(source.id)?
+                && !self.plan.holder(pack.id, source.id)?
                 && !self.plan.retiring_holder(pack.id, source.id)?)
         }
     }
@@ -547,7 +548,13 @@ impl<'a, 'b> Reads<'a, 'b> {
             .iter()
             .find(|source| source.id == request.source)
             .context("the prefetched pack has no source")?;
-        let priority = u8::from(!self.plan.holder(pack.id, source.id)?);
+        let priority = if self.plan.holder(pack.id, source.id)? {
+            0
+        } else if self.plan.retiring_holder(pack.id, source.id)? {
+            1
+        } else {
+            2
+        };
         let down = self
             .decode(pack, request, blob, (source, priority), true, consume)
             .await?;

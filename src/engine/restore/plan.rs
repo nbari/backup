@@ -56,6 +56,12 @@ CREATE TABLE RestorePacks (
 );
 CREATE INDEX restore_pack_order ON RestorePacks(priority, weight DESC, id) WHERE queued;
 CREATE TABLE RestoreReaders (dest INTEGER PRIMARY KEY, down INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE RestoreBindings (catalog INTEGER PRIMARY KEY, source INTEGER NOT NULL UNIQUE);
+CREATE TABLE RestoreTried (
+    hash BLOB NOT NULL, dest INTEGER NOT NULL, tier INTEGER NOT NULL,
+    state TEXT NOT NULL, generation INTEGER NOT NULL,
+    PRIMARY KEY(hash, dest, tier, state, generation)
+) WITHOUT ROWID;
 CREATE INDEX restore_reader_order ON RestoreReaders(down, dest);
 CREATE TABLE RestoreHolders (
     pack INTEGER, dest INTEGER, priority INTEGER, weight INTEGER,
@@ -159,6 +165,10 @@ impl Plan {
             let mut insert = conn.prepare_cached(sql::ADD_READER)?;
             for id in readers {
                 insert.execute([id])?;
+                conn.execute(
+                    "INSERT INTO RestoreBindings(catalog, source) VALUES (?1, ?1)",
+                    [id],
+                )?;
             }
         }
         for query in sql::MANIFESTS {
@@ -183,7 +193,7 @@ impl Plan {
     }
 
     /// Rebuild locations from a newer catalog while keeping staged file progress.
-    pub fn refresh(&self, version: i64) -> Result<bool> {
+    pub fn refresh(&self, version: i64) -> Result<Option<bool>> {
         let conn = self.conn();
         conn.execute_batch("COMMIT; BEGIN;")?;
         let current: i64 = conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
@@ -192,24 +202,35 @@ impl Plan {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if current == *prior {
-            return Ok(false);
+            return Ok(None);
         }
-        rebuild_locations(&conn, version)?;
+        rebuild_locations(&conn, version, false)?;
         *prior = current;
-        Ok(true)
+        Ok(Some(untried(&conn)?))
     }
 
-    pub fn rebase(&self, catalog: &SqliteCatalog, version: i64) -> Result<()> {
+    pub fn rebase(&self, catalog: &SqliteCatalog, version: i64) -> Result<bool> {
         let conn = self.conn();
         conn.execute_batch("COMMIT; DETACH DATABASE catalog;")?;
         catalog.attach_work(&conn)?;
         conn.execute_batch("BEGIN")?;
-        rebuild_locations(&conn, version)?;
+        rebuild_locations(&conn, version, true)?;
         *self
             .data_version
             .lock()
             .unwrap_or_else(PoisonError::into_inner) =
             conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
+        untried(&conn)
+    }
+
+    pub fn bindings(&self, pairs: &[(i64, i64)]) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM RestoreBindings", [])?;
+        let mut insert =
+            conn.prepare_cached("INSERT INTO RestoreBindings(catalog, source) VALUES (?1, ?2)")?;
+        for &(catalog, source) in pairs {
+            insert.execute(params![catalog, source])?;
+        }
         Ok(())
     }
 
@@ -240,6 +261,18 @@ impl Plan {
     pub fn take_pack(&self, pack: &Pack) -> Result<()> {
         let conn = self.conn();
         if let Some(holder) = pack.holder {
+            conn.execute(
+                "INSERT OR IGNORE INTO RestoreTried(hash, dest, tier, state, generation)
+                SELECT ?1, ?2, ?3, pc.state, pc.recorded_gen FROM catalog.PackCopies pc
+                JOIN RestoreBindings b ON b.catalog = pc.dest_id
+                WHERE pc.pack_id = ?4 AND b.source = ?2",
+                params![
+                    pack.hash.as_bytes().as_slice(),
+                    holder,
+                    i64::from(pack.retiring),
+                    pack.id
+                ],
+            )?;
             let query = if pack.retiring {
                 sql::DEQUEUE_RETIRING
             } else {
@@ -295,6 +328,14 @@ impl Plan {
             .conn()
             .prepare_cached(sql::RETIRING_HOLDER)?
             .query_row([pack, dest], |row| row.get(0))?)
+    }
+
+    pub fn source_bound(&self, dest: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM RestoreBindings WHERE source = ?1)",
+            [dest],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn bytes_needed(&self, pack: i64) -> Result<u64> {
@@ -430,9 +471,11 @@ impl Plan {
             })?;
             let mut queue = conn.prepare_cached(sql::QUEUE_PACK)?;
             let mut holders = conn.prepare_cached(sql::QUEUE_HOLDERS)?;
+            let mut retiring = conn.prepare_cached(sql::QUEUE_RETIRING)?;
             for_id(&conn, sql::RETRY_PACKS, |id| {
                 queue.execute([id])?;
                 holders.execute(params![id, true])?;
+                retiring.execute(params![id, true])?;
                 Ok(())
             })?;
             for_id(&conn, sql::LOST_FILES, |id| {
@@ -615,7 +658,7 @@ impl Plan {
 }
 
 // Read a bounded page before changing any rows the query visits.
-fn rebuild_locations(conn: &Connection, version: i64) -> Result<()> {
+fn rebuild_locations(conn: &Connection, version: i64, rebased: bool) -> Result<()> {
     let kept: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM catalog.Versions WHERE version_id = ?1
          AND completed_at IS NOT NULL)",
@@ -628,10 +671,49 @@ fn rebuild_locations(conn: &Connection, version: i64) -> Result<()> {
          DELETE FROM RestoreHolders; DELETE FROM RestoreRetiring;
          DELETE FROM RestoreFilePacks;",
     )?;
-    for query in sql::LOCATIONS.iter().skip(1) {
+    let locations = if rebased {
+        sql::REBASE_LOCATIONS
+    } else {
+        sql::REFRESH_LOCATIONS
+    };
+    conn.execute(locations, [])?;
+    for query in sql::LOCATIONS.iter().skip(2) {
         conn.execute(query, [])?;
     }
+    conn.execute_batch(
+        "UPDATE RestorePacks SET queued = 0 WHERE EXISTS (
+            SELECT 1 FROM catalog.PackCopies pc WHERE pc.pack_id = RestorePacks.id
+        ) AND NOT EXISTS (
+            SELECT 1 FROM catalog.PackCopies pc CROSS JOIN RestoreBindings b
+            ON b.catalog = pc.dest_id WHERE pc.pack_id = RestorePacks.id
+        );
+        UPDATE RestorePacks SET queued = 0 WHERE EXISTS (
+        SELECT 1 FROM RestoreTried t WHERE t.hash = RestorePacks.hash);
+        UPDATE RestoreHolders SET queued = 0 WHERE EXISTS (
+        SELECT 1 FROM RestorePacks p CROSS JOIN catalog.PackCopies pc
+        CROSS JOIN RestoreTried t ON t.hash = p.hash
+        CROSS JOIN RestoreBindings b ON b.catalog = pc.dest_id
+        WHERE p.id = RestoreHolders.pack AND pc.pack_id = p.id
+          AND b.source = RestoreHolders.dest AND t.dest = b.source AND t.tier = 0
+          AND t.state = pc.state AND t.generation = pc.recorded_gen);
+        UPDATE RestoreRetiring SET queued = 0 WHERE EXISTS (
+        SELECT 1 FROM RestorePacks p CROSS JOIN catalog.PackCopies pc
+        CROSS JOIN RestoreTried t ON t.hash = p.hash
+        CROSS JOIN RestoreBindings b ON b.catalog = pc.dest_id
+        WHERE p.id = RestoreRetiring.pack AND pc.pack_id = p.id
+          AND b.source = RestoreRetiring.dest AND t.dest = b.source AND t.tier = 1
+          AND t.state = pc.state AND t.generation = pc.recorded_gen);",
+    )?;
     Ok(())
+}
+
+fn untried(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM RestoreHolders WHERE queued
+        UNION ALL SELECT 1 FROM RestoreRetiring WHERE queued LIMIT 1)",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn for_id(conn: &Connection, query: &str, mut take: impl FnMut(i64) -> Result<()>) -> Result<()> {

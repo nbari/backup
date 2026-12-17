@@ -176,18 +176,55 @@ impl Recovery {
             .await;
             match staged {
                 Ok(staged) => {
-                    if generation.is_none() && found.advance(&keys).await? {
-                        staging.remove()?;
-                        continue;
+                    let checked = async {
+                        if !found.head_still_there(&keys).await? {
+                            anyhow::ensure!(
+                                generation.is_none(),
+                                "the selected head was retired during recovery"
+                            );
+                            anyhow::ensure!(
+                                found.advance(&keys).await?,
+                                "the selected head was retired during recovery"
+                            );
+                            return Ok(true);
+                        }
+                        if generation.is_none() {
+                            found.advance(&keys).await
+                        } else {
+                            Ok(false)
+                        }
                     }
-                    break (staging, staged);
+                    .await;
+                    match checked {
+                        Ok(true) => {
+                            staging.remove()?;
+                        }
+                        Ok(false) => break (staging, staged),
+                        Err(err) => {
+                            return match staging.remove() {
+                                Ok(()) => Err(err),
+                                Err(left) => {
+                                    Err(err
+                                        .context(format!("and staging was not removed: {left:#}")))
+                                }
+                            };
+                        }
+                    }
                 }
                 Err(err) => {
                     if let Err(left) = staging.remove() {
                         return Err(err.context(format!("and staging was not removed: {left:#}")));
                     }
-                    if generation.is_some() || !found.advance(&keys).await? {
+                    if generation.is_some() {
                         return Err(err);
+                    }
+                    match found.advance(&keys).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(err),
+                        Err(advance) => {
+                            return Err(err
+                                .context(format!("and the final head check failed: {advance:#}")));
+                        }
                     }
                 }
             }
@@ -369,6 +406,7 @@ async fn read_head(
 }
 
 const READER_IMAGE_FILE: &str = "reader-catalog.sqlite";
+pub(in crate::engine) const MAX_READER_ADVANCES: u8 = 3;
 
 pub(in crate::engine) struct ReaderImage {
     pub(in crate::engine) directory: ScratchDirectory,
@@ -424,8 +462,10 @@ pub(in crate::engine) async fn stage_reader_image(
     let catalog = match prepared {
         Ok(catalog) => catalog,
         Err(err) => {
-            directory.close()?;
-            return Err(err);
+            return match directory.close() {
+                Ok(()) => Err(err),
+                Err(close) => Err(err.context(format!("and staging was not removed: {close:#}"))),
+            };
         }
     };
     Ok(Some(ReaderImage {
@@ -532,7 +572,7 @@ impl Found {
         let (head, head_digest) = loop {
             match read_head(&store, keys, ident, generation).await {
                 Ok(found) => break found,
-                Err(err) if !explicit && advances < 3 => {
+                Err(err) if !explicit && advances < MAX_READER_ADVANCES => {
                     let next = store.highest().await?;
                     let Some(next) = next.filter(|next| *next > generation) else {
                         return Err(err).with_context(|| format!("{from}: head {generation}"));
@@ -555,26 +595,42 @@ impl Found {
     }
 
     async fn advance(&mut self, keys: &BackupKeys) -> Result<bool> {
-        const MAX_ADVANCES: u8 = 3;
-        let Some(newest) = self
-            .store
-            .highest()
-            .await?
-            .filter(|head| *head > self.head.generation)
-        else {
-            return Ok(false);
-        };
-        let Ok((head, digest)) = read_head(&self.store, keys, self.ident, newest).await else {
-            return Ok(false);
-        };
-        anyhow::ensure!(
-            self.advances < MAX_ADVANCES,
-            "the catalog advanced too many times during recovery"
-        );
-        self.head = head;
-        self.head_digest = digest;
-        self.advances += 1;
-        Ok(true)
+        loop {
+            let Some(newest) = self
+                .store
+                .highest()
+                .await?
+                .filter(|head| *head > self.head.generation)
+            else {
+                return Ok(false);
+            };
+            anyhow::ensure!(
+                self.advances < MAX_READER_ADVANCES,
+                "the catalog advanced too many times during recovery"
+            );
+            self.advances += 1;
+            match read_head(&self.store, keys, self.ident, newest).await {
+                Ok((head, digest)) => {
+                    self.head = head;
+                    self.head_digest = digest;
+                    return Ok(true);
+                }
+                Err(err) => {
+                    let relisted = self.store.highest().await?;
+                    anyhow::ensure!(
+                        relisted.is_some_and(|head| head > newest),
+                        "the listed newer head could not be authenticated: {err:#}"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn head_still_there(&self, keys: &BackupKeys) -> Result<bool> {
+        match read_head(&self.store, keys, self.ident, self.head.generation).await {
+            Ok((_, digest)) => Ok(digest == self.head_digest),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Reconstruct the image in staging before opening it as a catalog.

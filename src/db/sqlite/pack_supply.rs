@@ -118,6 +118,24 @@ macro_rules! owed_pack {
     };
 }
 
+macro_rules! owed_counted_pack {
+    () => {
+        concat!(
+            "EXISTS (SELECT 1 FROM json_each(?2) AS d WHERE NOT EXISTS (
+                SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id AND dest_id = d.value
+                  AND state IN ('uploaded', 'verified')
+            ) AND EXISTS (
+                SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
+                WHERE pe.pack_id = p.pack_id AND EXISTS (
+                    SELECT 1 FROM ContentChunks AS c CROSS JOIN Entries AS f
+                    ON f.content_id = c.content_id WHERE c.chunk_id = e.chunk_id
+                ) AND ",
+            missing!("e.chunk_id", "d.value"),
+            "))"
+        )
+    };
+}
+
 macro_rules! first_holder {
     () => {
         "NOT EXISTS (
@@ -137,6 +155,18 @@ const REPAIR_PACKS: &str = concat!(
     first_holder!(),
     " AND ",
     owed_pack!(),
+    " ORDER BY pc.pack_id LIMIT ?3"
+);
+
+// Seek retiring holders only after counted readers have exhausted their work.
+const RETIRING_PACKS: &str = concat!(
+    "SELECT p.pack_id, p.hash, p.len FROM PackCopies AS pc INDEXED BY idx_packcopies_destination
+     CROSS JOIN Packs AS p USING (pack_id)
+     WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.state = 'retiring'
+       AND NOT EXISTS (SELECT 1 FROM json_each(?5) AS earlier
+         CROSS JOIN PackCopies AS prior ON prior.pack_id = pc.pack_id
+           AND prior.dest_id = earlier.value AND prior.state = 'retiring') AND ",
+    owed_counted_pack!(),
     " ORDER BY pc.pack_id LIMIT ?3"
 );
 
@@ -526,6 +556,27 @@ impl SqliteCatalog {
         }
     }
 
+    pub(crate) fn retiring_packs_page(
+        &self,
+        after: i64,
+        at: &[i64],
+        reader: i64,
+        earlier: &[i64],
+    ) -> Result<Vec<PackSource>> {
+        let conn = self.pool.get()?;
+        supply_page(
+            &conn,
+            RETIRING_PACKS,
+            params![
+                after,
+                destination_ids(at),
+                PAGE,
+                reader,
+                destination_ids(earlier)
+            ],
+        )
+    }
+
     pub(crate) fn orphan_packs_page(&self, after: i64) -> Result<Vec<PackSource>> {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(
@@ -753,10 +804,6 @@ const PACK_HOLDERS: &str = "SELECT d.value, EXISTS (
         SELECT 1 FROM catalog.PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
           AND pc.state IN ('uploaded', 'verified')
     )";
-const RETIRING_HOLDERS: &str = "SELECT d.value FROM json_each(?2) AS d WHERE EXISTS (
-        SELECT 1 FROM catalog.PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
-          AND pc.state = 'retiring'
-    )";
 const CLEAR_CONTENTS: &str = "DELETE FROM repair_contents";
 const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
     SELECT c.content_id FROM json_each(?1) AS chunk
@@ -915,12 +962,6 @@ impl PackWork {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn retiring_holders(&self, pack: i64, readers: &[i64]) -> Result<Vec<i64>> {
-        let mut query = self.0.prepare_cached(RETIRING_HOLDERS)?;
-        let rows = query.query_map(params![pack, destination_ids(readers)], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     pub(crate) fn queue_loss(&self, pack_id: i64, dest_id: i64) -> Result<()> {
         self.0
             .prepare_cached(QUEUE_LOSS)?
@@ -991,6 +1032,7 @@ mod tests {
                 ("first backfill", FIRST_BACKFILL),
                 ("finish backfill", FINISH_BACKFILL),
                 ("repair packs", REPAIR_PACKS),
+                ("retiring packs", RETIRING_PACKS),
                 ("repair alternative", REPAIR_ALTERNATIVE),
                 ("unrecorded packs", UNRECORDED_PACKS),
                 ("salvaged", SALVAGED),
@@ -1042,7 +1084,7 @@ mod tests {
     /// lost copy's intact encodings were salvaged at the destination that
     /// lost it: a lost pack of `entries` single-chunk encodings, held at
     /// destination 2, and a salvage pack holding all but its last at 1.
-    fn late_loss_steps(entries: u8) -> Result<i32> {
+    fn late_loss_steps(entries: u8, retiring: bool) -> Result<i32> {
         use crate::{
             db::sqlite::{
                 ManifestChunk,
@@ -1106,6 +1148,14 @@ mod tests {
             }
         }
         tx.commit()?;
+        if retiring {
+            conn.execute("UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen WHERE pack_id = 1", [])?;
+            let mut query = conn.prepare(RETIRING_PACKS)?;
+            let found =
+                query.query_row(params![0, "[1]", 64, 2, "[]"], |row| row.get::<_, i64>(0))?;
+            assert_eq!(found, 1);
+            return Ok(query.get_status(rusqlite::StatementStatus::VmStep));
+        }
         let mut query = conn.prepare(REPAIR_ALTERNATIVE)?;
         let (found, owed) = query.query_row(params![0, "[1]", 1, 2, "[]"], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(3)?))
@@ -1118,8 +1168,19 @@ mod tests {
     /// of the lost pack, so twice the entries take about twice the steps.
     #[test]
     fn a_late_loss_after_salvage_costs_steps_linear_in_the_lost_pack() -> Result<()> {
-        let small = late_loss_steps(100)?;
-        let large = late_loss_steps(200)?;
+        let small = late_loss_steps(100, false)?;
+        let large = late_loss_steps(200, false)?;
+        assert!(
+            large < small * 3,
+            "{small} steps for 100 entries, {large} for 200"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_page_costs_steps_linear_in_the_pack() -> Result<()> {
+        let small = late_loss_steps(100, true)?;
+        let large = late_loss_steps(200, true)?;
         assert!(
             large < small * 3,
             "{small} steps for 100 entries, {large} for 200"

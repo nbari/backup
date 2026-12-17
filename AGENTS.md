@@ -209,6 +209,10 @@ Repair records late losses in scratch and revisits packs that could cover
 the affected destination. An uncertain read excludes that holder from
 new holdings for the repair. A planned write can confirm identical bytes
 already at its intended name.
+After counted reads and late-loss revisits, repair reads retiring copies only
+for live chunks an active destination still lacks. It batches those chunks
+under fresh salts. A failed retiring read changes no copy record. An intact
+orphan with no such debt is left off record.
 A conflicting object stays in place and on record, and the same
 encodings are proposed again under a fresh pack name. Only `verify --repair`
 searches for pack objects with neither a counted copy nor a write intent,
@@ -328,6 +332,10 @@ its head and image commitment, preserves floors and clears credit and pending
 attempts. A sibling of the recovered generation can be admitted by that image
 commitment. `Found::unchanged` rechecks bindings before installation.
 Recovery writes nothing at the destination.
+Recovery checks that the selected authenticated head still exists before
+installing the image. A default recovery relists when a head disappears and
+allows at most three advances; an explicit generation is refused if its head
+is gone. Every failed attempt removes its staged catalog.
 A detached destination is taken back, with
 its records, by `edit --to` of the disk with its marker
 (`SqliteCatalog::set_destinations`). A disk on record at a path that may name
@@ -350,6 +358,10 @@ chunks. It keeps up to 16 staged files open and reopens them by their recorded
 identities. There can be one parked staged file per distinct content still in
 progress, up to the number of distinct contents selected. An interrupted
 restore can leave these private staging directories behind.
+When an unfinished restore sees a newer catalog, it keeps its open sources by
+marker identity and kind, and tries only newly recorded copy rows. Local and
+authenticated replans share a limit of three. A lost staged seed deliberately
+replays its counted and retiring readers.
 The staged file is published after a sequential read matches its keyed hash
 to the content id. Other files of that content are copied from it and checked
 again. Entries are written only through `restore::output` (`Output::stage`, `Staged::publish`,

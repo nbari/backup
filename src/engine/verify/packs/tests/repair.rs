@@ -2395,3 +2395,172 @@ async fn repair_uses_retiring_copy_after_counted_copy_is_lost() -> Result<()> {
     fx.assert_restore(1, CONTENT).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn an_orphaned_retiring_map_without_debt_stays_off_record() -> Result<()> {
+    use crate::storage::BlobStore;
+    let fx = Backup::with_destinations(1, None)?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    let dest = *fx.ids()?.first().context("destination")?;
+    let (replacement, intents) = fx.propose(&[dest])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&fx.store(0)?, &replacement).await?;
+    fx.catalog()?
+        .record_pack_copy(intent.hash, dest, intent.attempt)?;
+    let db = rusqlite::Connection::open(fx.root().join("t.db"))?;
+    db.execute(
+        "UPDATE Packs SET orphaned = 1 WHERE hash = ?1",
+        [old.as_bytes().as_slice()],
+    )?;
+    db.execute(
+        "DELETE FROM PackCopies WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+        [old.as_bytes().as_slice()],
+    )?;
+    let objects = fx.store(0)?.list_packs().await?;
+    for _ in 0..2 {
+        let report = fx.repair(Depth::Bytes).await?;
+        assert_eq!(report.repaired_by_copy, 0);
+        assert_eq!(fx.copies(dest)?, [intent.hash]);
+        assert_eq!(fx.store(0)?.list_packs().await?, objects);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_then_two_repairs_do_not_recount_a_retired_map() -> Result<()> {
+    use crate::{engine::recover::Recovery, storage::BlobStore};
+    use zeroize::Zeroizing;
+    let fx = Backup::with_destinations(1, None)?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    let dest = *fx.ids()?.first().context("destination")?;
+    let (replacement, intents) = fx.propose(&[dest])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&fx.store(0)?, &replacement).await?;
+    fx.catalog()?
+        .record_pack_copy(intent.hash, dest, intent.attempt)?;
+    rusqlite::Connection::open(fx.root().join("t.db"))?.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+         WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+        [old.as_bytes().as_slice()],
+    )?;
+    fx.run().await?;
+    let recovered = fx.root().join("recovered");
+    fs::create_dir(&recovered)?;
+    Recovery::begin(&recovered, "t")?
+        .recover(
+            &escaped_path(fx.dests.first().context("destination path")?),
+            None,
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+        )
+        .await?;
+    let objects = fx.store(0)?.list_packs().await?;
+    for _ in 0..2 {
+        let report = verify_to(
+            &recovered,
+            "t",
+            Some(CatalogLock::try_acquire(&recovered, "t")?),
+            Some(wkey::cached_keys(&recovered, "t")?),
+            Depth::Bytes,
+            None,
+        )
+        .await?;
+        assert_eq!(report.repaired_by_copy, 0);
+        assert_eq!(fx.store(0)?.list_packs().await?, objects);
+        let catalog = crate::db::sqlite::SqliteCatalog::open_to_read(&recovered.join("t.db"))?;
+        assert_eq!(
+            catalog
+                .packs_page(dest, i64::MIN, 8)?
+                .into_iter()
+                .map(|pack| pack.hash)
+                .collect::<Vec<_>>(),
+            [intent.hash]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_local_retiring_copy_supplies_its_own_debt() -> Result<()> {
+    let fx = Backup::with_destinations(1, None)?;
+    let old = seed_local_pack(&fx, &[b"dead bytes", CONTENT], 0).await?;
+    fx.run().await?;
+    let dest = *fx.ids()?.first().context("destination")?;
+    let (replacement, intents) = fx.propose(&[dest])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&fx.store(0)?, &replacement).await?;
+    fx.catalog()?
+        .record_pack_copy(intent.hash, dest, intent.attempt)?;
+    let db = rusqlite::Connection::open(fx.root().join("t.db"))?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+        WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+        [old.as_bytes().as_slice()],
+    )?;
+    fs::remove_file(fx.pack_path(0, intent.hash)?)?;
+    fs::remove_file(fx.source.join("a"))?;
+    let report = fx.repair(Depth::Bytes).await?;
+    assert_eq!(report.missing, 0);
+    assert!(report.repaired_by_copy > 0);
+    assert!(!fx.copies(dest)?.contains(&old));
+    let repaired = fx.copies(dest)?;
+    let [saved] = repaired.as_slice() else {
+        anyhow::bail!("expected one replacement");
+    };
+    let map = fx.catalog()?.pack_source(*saved)?;
+    assert_eq!(
+        fx.catalog()?
+            .pack_entries(map.id, dest, crate::db::sqlite::Supply::All)?
+            .len(),
+        1
+    );
+    fx.assert_restore(1, CONTENT).await
+}
+
+#[tokio::test]
+async fn counted_alternative_finishes_before_a_retiring_reader_is_tried() -> Result<()> {
+    let (fx, prefix) = remote_backup()?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    let (remote, store) = remote_destination(&fx)?;
+    let (replacement, intents) = fx.propose(&[remote])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&store, &replacement).await?;
+    fx.catalog()?
+        .record_pack_copy(intent.hash, remote, intent.attempt)?;
+    let db = rusqlite::Connection::open(fx.root().join("t.db"))?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+        WHERE dest_id = ?1 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+        rusqlite::params![remote, old.as_bytes().as_slice()],
+    )?;
+    let path = fx.pack_path(0, old)?;
+    let len = fs::metadata(&path)?.len();
+    fs::write(path, vec![0; usize::try_from(len)?])?;
+    fs::remove_file(fx.pack_path(1, old)?)?;
+    fs::remove_file(fx.source.join("a"))?;
+    let before = mock::shared().0.state().log.len();
+    let report = fx.repair(Depth::Size).await?;
+    assert_eq!(report.missing, 0);
+    let requests = mock::shared()
+        .0
+        .state()
+        .log
+        .iter()
+        .skip(before)
+        .filter(|line| line.starts_with(&format!("GET {prefix}/")) && line.contains("/packs/"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.contains(&intent.hash.to_hex())),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().all(|line| !line.contains(&old.to_hex())),
+        "{requests:?}"
+    );
+    Ok(())
+}

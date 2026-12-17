@@ -63,6 +63,17 @@ queries! {
         FROM RestoreChunks c CROSS JOIN Encodings e ON e.chunk_id = c.chunk
         CROSS JOIN PackEntries pe USING (enc_id)";
 
+    REFRESH_LOCATIONS = "INSERT INTO RestoreLocations
+        SELECT pe.pack_id, pe.offset, e.enc_id, e.chunk_id, e.enc_len, e.enc_hash, e.key_id, e.seq
+        FROM RestoreChunks c CROSS JOIN Encodings e ON e.chunk_id = c.chunk
+        CROSS JOIN PackEntries pe USING (enc_id) WHERE NOT c.done";
+
+    REBASE_LOCATIONS = "INSERT INTO RestoreLocations
+        SELECT pe.pack_id, pe.offset, e.enc_id, c.chunk, e.enc_len, e.enc_hash, e.key_id, e.seq
+        FROM RestoreChunks c CROSS JOIN Chunks actual ON actual.hash = c.hash
+        CROSS JOIN Encodings e ON e.chunk_id = actual.chunk_id
+        CROSS JOIN PackEntries pe USING (enc_id) WHERE NOT c.done";
+
     COPY_PACKS = "INSERT INTO RestorePacks(id, hash, len, priority, weight)
         SELECT p.pack_id, p.hash, p.len, 9223372036854775807, 0
         FROM RestoreLocations loc CROSS JOIN Packs p ON p.pack_id = loc.pack GROUP BY loc.pack";
@@ -72,15 +83,17 @@ queries! {
     READER_DOWN = "UPDATE RestoreReaders SET down = 1 WHERE dest = ?1";
 
     COPY_HOLDERS = "INSERT INTO RestoreHolders(pack, dest)
-        SELECT pc.pack_id, pc.dest_id FROM RestorePacks p
+        SELECT pc.pack_id, b.source FROM RestorePacks p
         CROSS JOIN PackCopies pc ON pc.pack_id = p.id
-        CROSS JOIN RestoreReaders r ON r.dest = pc.dest_id
+        CROSS JOIN RestoreBindings b ON b.catalog = pc.dest_id
+        CROSS JOIN RestoreReaders r ON r.dest = b.source
         WHERE pc.state IN ('uploaded', 'verified')";
 
     COPY_RETIRING = "INSERT INTO RestoreRetiring(pack, dest)
-        SELECT pc.pack_id, pc.dest_id FROM RestorePacks p
+        SELECT pc.pack_id, b.source FROM RestorePacks p
         CROSS JOIN PackCopies pc ON pc.pack_id = p.id
-        CROSS JOIN RestoreReaders r ON r.dest = pc.dest_id
+        CROSS JOIN RestoreBindings b ON b.catalog = pc.dest_id
+        CROSS JOIN RestoreReaders r ON r.dest = b.source
         WHERE pc.state = 'retiring'";
 
     FIND_FIRST_HOLDERS = "UPDATE RestorePacks AS p SET first_holder = (

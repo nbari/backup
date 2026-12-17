@@ -378,9 +378,257 @@ fn check_head_read(prefix: &str, before: usize, generation: u64) {
         .filter(|request| request.contains(prefix) && request.contains("/heads/"))
         .collect();
     assert!(
-        matches!(reads.as_slice(), [get] if get.starts_with("GET ") && get.ends_with(&key)),
+        matches!(reads.as_slice(), [first, final_check]
+            if first.starts_with("GET ") && first.ends_with(&key)
+            && final_check.starts_with("GET ") && final_check.ends_with(&key)),
         "{reads:?}"
     );
+}
+
+async fn retired_head_during_recovery(explicit: bool) -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use std::os::unix::ffi::OsStrExt;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let other = tmp.path().join("other");
+    for path in [&cfg, &src, &other] {
+        std::fs::create_dir_all(path)?;
+    }
+    std::fs::write(src.join("a"), b"head that is retired during assembly")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key,
+        catalog_key: keys.catalog_key,
+        lock: CatalogLock::try_acquire(&cfg, "t")?,
+    })
+    .await?;
+    let head = names_under(&prefix)
+        .into_iter()
+        .find(|name| name.ends_with("/heads/1"))
+        .ok_or_else(|| anyhow!("missing head"))?;
+    let triggered = Arc::new(AtomicBool::new(false));
+    let used = triggered.clone();
+    mock::shared().0.add_hook(move |request, state| {
+        if request.method == "GET"
+            && request.key.contains("/catalog-manifests/")
+            && request.key.starts_with(&format!("{prefix}/"))
+            && !used.swap(true, Ordering::SeqCst)
+        {
+            let reply = state.answer(request);
+            state.objects.remove(&head);
+            return Some(reply.into());
+        }
+        None
+    });
+    let result = Recovery::begin(&other, "t")?
+        .recover(&target, explicit.then_some(1), move || {
+            Ok(Zeroizing::new(phrase))
+        })
+        .await;
+    assert!(triggered.load(Ordering::SeqCst));
+    assert!(result.is_err());
+    assert!(!other.join("t.db").exists());
+    assert!(
+        !std::fs::read_dir(&other)?.any(
+            |entry| entry.is_ok_and(|entry| entry.file_name().as_bytes().starts_with(b".new-"))
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explicit_head_retired_during_recovery_is_not_installed() -> Result<()> {
+    retired_head_during_recovery(true).await
+}
+
+#[tokio::test]
+async fn a_default_head_retired_during_recovery_is_not_installed() -> Result<()> {
+    retired_head_during_recovery(false).await
+}
+
+#[tokio::test]
+async fn a_failed_final_head_list_removes_recovery_staging() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use std::os::unix::ffi::OsStrExt;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let other = tmp.path().join("other");
+    for path in [&cfg, &src, &other] {
+        std::fs::create_dir_all(path)?;
+    }
+    std::fs::write(src.join("a"), b"catalog for the final check")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key,
+        catalog_key: keys.catalog_key,
+        lock: CatalogLock::try_acquire(&cfg, "t")?,
+    })
+    .await?;
+    let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = listings.clone();
+    mock::shared().0.add_hook(move |request, _| {
+        if request.query.contains_key("list-type")
+            && request
+                .query
+                .get("prefix")
+                .is_some_and(|value| value.starts_with(&prefix) && value.ends_with("/heads/"))
+            && seen.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            return Some(mock::Reply::error(403, "AccessDenied").into());
+        }
+        None
+    });
+    let result = Recovery::begin(&other, "t")?
+        .recover(&target, None, move || Ok(Zeroizing::new(phrase)))
+        .await;
+    assert!(result.is_err());
+    assert!(listings.load(Ordering::SeqCst) >= 2);
+    assert!(!other.join("t.db").exists());
+    assert!(
+        !std::fs::read_dir(&other)?.any(
+            |entry| entry.is_ok_and(|entry| entry.file_name().as_bytes().starts_with(b".new-"))
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_fourth_recovery_advance_removes_staging() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use std::os::unix::ffi::OsStrExt;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let other = tmp.path().join("other");
+    for path in [&cfg, &src, &other] {
+        std::fs::create_dir_all(path)?;
+    }
+    std::fs::write(src.join("a"), b"five authenticated heads")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    for _ in 0..5 {
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: crate::utils::stat::Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key,
+            catalog_key: keys.catalog_key,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+        })
+        .await?;
+    }
+    let mock = &mock::shared().0;
+    let hidden = {
+        let mut state = mock.state();
+        (2..=5)
+            .map(|generation| {
+                let suffix = format!("/heads/{generation}");
+                let key = state
+                    .objects
+                    .keys()
+                    .find(|key| key.starts_with(&prefix) && key.ends_with(&suffix))
+                    .cloned()
+                    .ok_or_else(|| anyhow!("missing head {generation}"))?;
+                let bytes = state
+                    .objects
+                    .remove(&key)
+                    .ok_or_else(|| anyhow!("missing bytes"))?;
+                Ok((key, bytes))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    let hidden = Arc::new(std::sync::Mutex::new(hidden));
+    let reveal = hidden.clone();
+    mock.add_hook(move |request, state| {
+        if !request.query.contains_key("list-type")
+            || !request
+                .query
+                .get("prefix")
+                .is_some_and(|value| value.starts_with(&prefix) && value.ends_with("/heads/"))
+        {
+            return None;
+        }
+        let reply = state.answer(request);
+        if let Ok(mut hidden) = reveal.lock()
+            && !hidden.is_empty()
+        {
+            let (key, bytes) = hidden.remove(0);
+            state.objects.insert(key, bytes);
+        }
+        Some(reply.into())
+    });
+    let result = Recovery::begin(&other, "t")?
+        .recover(&target, None, move || Ok(Zeroizing::new(phrase)))
+        .await;
+    assert!(result.is_err_and(|err| format!("{err:#}").contains("advanced too many")));
+    assert!(!other.join("t.db").exists());
+    assert!(
+        !std::fs::read_dir(&other)?.any(
+            |entry| entry.is_ok_and(|entry| entry.file_name().as_bytes().starts_with(b".new-"))
+        )
+    );
+    Ok(())
 }
 
 fn record_s3_aliases(

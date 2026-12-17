@@ -921,12 +921,7 @@ impl SqliteCatalog {
         // A recovered image can still name bytes being retired. Keep their
         // maps for reads, but discard the old policy's retirement decision.
         // Delete intents are cleared here when their table is introduced.
-        tx.execute(
-            "UPDATE Packs SET orphaned = 1 WHERE pack_id IN
-             (SELECT pack_id FROM PackCopies WHERE state = 'retiring')",
-            [],
-        )?;
-        tx.execute("DELETE FROM PackCopies WHERE state = 'retiring'", [])?;
+        discard_retiring_copies(&tx)?;
         finish_publications(&tx)?;
         tx.execute(
             "UPDATE Generations SET catalog_gen = MAX(catalog_gen, ?1)",
@@ -2162,6 +2157,35 @@ impl SqliteCatalog {
             |row| row.get(0),
         )?)
     }
+}
+
+const ADOPT_RETIRING_PAGE: &str = "SELECT pack_id, dest_id FROM PackCopies
+    WHERE (pack_id, dest_id) > (?1, ?2) AND state = 'retiring'
+    ORDER BY pack_id, dest_id LIMIT 64";
+const ADOPT_ORPHAN_MAP: &str = "UPDATE Packs SET orphaned = 1 WHERE pack_id = ?1";
+const ADOPT_DELETE_RETIRING: &str = "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2";
+
+fn discard_retiring_copies(tx: &Transaction<'_>) -> Result<()> {
+    let mut after = (0_i64, 0_i64);
+    loop {
+        let page = {
+            let mut query = tx.prepare_cached(ADOPT_RETIRING_PAGE)?;
+            query
+                .query_map(params![after.0, after.1], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?
+        };
+        if page.is_empty() {
+            break;
+        }
+        for (pack, dest) in page {
+            tx.execute(ADOPT_ORPHAN_MAP, [pack])?;
+            tx.execute(ADOPT_DELETE_RETIRING, params![pack, dest])?;
+            after = (pack, dest);
+        }
+    }
+    Ok(())
 }
 
 /// The stat cache: the latest observation of each file the latest version has.
@@ -4573,6 +4597,21 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use x25519_dalek::StaticSecret;
+
+    #[test]
+    fn adopting_retiring_rows_uses_persistent_indexes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+        let conn = catalog.pool.get()?;
+        assert_indexed_queries(
+            &conn,
+            [
+                ("retiring page", ADOPT_RETIRING_PAGE),
+                ("orphan map", ADOPT_ORPHAN_MAP),
+                ("retiring delete", ADOPT_DELETE_RETIRING),
+            ],
+        )
+    }
 
     type Open = fn(&Path) -> Result<SqliteCatalog>;
 

@@ -7,13 +7,21 @@ use super::{
     restore_content, unavailable,
 };
 use crate::{
-    db::sqlite::RestoreEntry,
-    engine::{recover::stage_reader_image, scratch::ScratchDirectory},
+    db::sqlite::{Destination, RestoreEntry},
+    engine::{
+        recover::{MAX_READER_ADVANCES, stage_reader_image},
+        scratch::ScratchDirectory,
+    },
     storage::spool::Scratch,
     utils::crypto::backup_keys,
 };
 use anyhow::{Context as _, Result};
-use std::{collections::VecDeque, fs::File, os::unix::fs::FileExt, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    fs::File,
+    os::unix::fs::FileExt,
+    sync::Arc,
+};
 
 /// Each open stage holds its file and the directories needed to publish it.
 pub(super) const STAGED_FILE_BUDGET: usize = 16;
@@ -34,13 +42,14 @@ pub(super) async fn restore_files(
         (a.hash, a.link_group, &a.path).cmp(&(b.hash, b.link_group, &b.path))
     });
     directory.create_database_file(PLAN_FILE)?;
-    let (reader_generation, plan) = {
+    let (reader_generation, source_destinations, plan) = {
         let catalog = context
             .catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             catalog.catalog_generation()?,
+            catalog.destinations()?,
             Arc::new(Plan::open(&catalog, directory.path())?),
         )
     };
@@ -72,6 +81,8 @@ pub(super) async fn restore_files(
         open: FileCache::default(),
         newer_image: None,
         reader_generation,
+        source_destinations,
+        replans: 0,
     };
     execution.run(directory, scratch, report).await
 }
@@ -94,6 +105,8 @@ struct Execution<'a, 'b> {
     open: FileCache,
     newer_image: Option<crate::engine::recover::ReaderImage>,
     reader_generation: u64,
+    source_destinations: Vec<Destination>,
+    replans: u8,
 }
 
 #[derive(Default)]
@@ -159,11 +172,29 @@ impl Execution<'_, '_> {
             if plan.retry_lost_seeds()? {
                 continue;
             }
-            if plan.pending()?.is_some() && plan.refresh(report.version)? {
-                continue;
+            if plan.pending()?.is_some() && self.replans < MAX_READER_ADVANCES {
+                let current = self
+                    .context
+                    .catalog
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .destinations()?;
+                plan.bindings(&self.source_bindings(&current))?;
+                if let Some(added) = plan.refresh(report.version)? {
+                    self.replans += 1;
+                    if added {
+                        continue;
+                    }
+                }
             }
-            if plan.pending()?.is_some() && self.stage_newer(reads, report.version).await? {
-                continue;
+            if plan.pending()?.is_some()
+                && self.replans < MAX_READER_ADVANCES
+                && let Some(added) = self.stage_newer(reads, report.version).await?
+            {
+                self.replans += 1;
+                if added {
+                    continue;
+                }
             }
             break;
         }
@@ -179,7 +210,7 @@ impl Execution<'_, '_> {
         &mut self,
         reads: &mut packs::Reads<'_, '_>,
         version: i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let keys = backup_keys(self.context.mnemonic)?;
         for source in self.context.sources {
             let found = stage_reader_image(
@@ -192,22 +223,11 @@ impl Execution<'_, '_> {
             .await;
             match found {
                 Ok(Some(image)) => {
-                    let previous = self
-                        .context
-                        .catalog
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .destinations()?;
                     let current = image.catalog.destinations()?;
-                    if previous.len() != current.len()
-                        || previous.iter().zip(&current).any(|(a, b)| {
-                            (a.id, a.kind, &a.target, a.ident) != (b.id, b.kind, &b.target, b.ident)
-                        })
-                    {
-                        continue;
-                    }
+                    let pairs = self.source_bindings(&current);
                     reads.stop().await;
-                    self.plan.rebase(&image.catalog, version)?;
+                    self.plan.bindings(&pairs)?;
+                    let added = self.plan.rebase(&image.catalog, version)?;
                     *self
                         .context
                         .catalog
@@ -215,7 +235,7 @@ impl Execution<'_, '_> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = image.catalog.clone();
                     self.reader_generation = image.generation;
                     self.newer_image = Some(image);
-                    return Ok(true);
+                    return Ok(Some(added));
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -223,7 +243,30 @@ impl Execution<'_, '_> {
                 }
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    fn source_bindings(&self, current: &[Destination]) -> Vec<(i64, i64)> {
+        let mut seen = HashSet::new();
+        current
+            .iter()
+            .filter_map(|dest| {
+                let old = self.source_destinations.iter().find(|old| {
+                    old.kind == dest.kind
+                        && match old.ident {
+                            Some(ident) => dest.ident == Some(ident),
+                            None => old.id == dest.id && old.target == dest.target,
+                        }
+                })?;
+                (self
+                    .context
+                    .sources
+                    .iter()
+                    .any(|source| source.id == old.id)
+                    && seen.insert(old.id))
+                .then_some((dest.id, old.id))
+            })
+            .collect()
     }
 
     async fn publish_ready(&mut self, report: &mut RestoreReport) -> Result<()> {
