@@ -162,7 +162,7 @@ async fn retention_keeps_restores_and_the_latest_scan_cache() -> Result<()> {
     }
     let check = verify(&fx.cfg, "t", None, None).await?;
     assert_eq!(check.retention_pending.len(), 1);
-    assert_eq!(check.lost_catalogs, [] as [String; 0]);
+    assert_pending_seal_gap(&check.lost_catalogs);
     fx.check_restore(1, Some(b"original")).await?;
     fx.check_restore(4, None).await?;
     fx.check_restore(5, Some(b"original")).await?;
@@ -293,6 +293,10 @@ async fn verify_reports_a_latest_version_behind_a_pending_retention() -> Result<
     let db = Connection::open(fx.cfg.join("t.db"))?;
     db.execute_batch("UPDATE Versions SET completed_at = version_id * 100;")?;
     fx.retain(Timestamp::from_second(200)?)?;
+    let catalog = SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?;
+    let dest: i64 = db.query_row("SELECT dest_id FROM Destinations", [], |row| row.get(0))?;
+    // Expiring history alone retires no pack and raises no seal.
+    assert_eq!(catalog.without_latest_catalog(&[dest])?, [] as [i64; 0]);
     let check = verify(&fx.cfg, "t", None, None).await?;
     assert_eq!(check.retention_pending.len(), 1);
     assert_eq!(check.lost_catalogs, [] as [String; 0]);
@@ -311,6 +315,15 @@ async fn verify_reports_a_latest_version_behind_a_pending_retention() -> Result<
     assert!(stopped.is_err());
     let check = verify(&fx.cfg, "t", None, None).await?;
     assert_eq!(check.retention_pending.len(), 1);
-    assert_eq!(check.lost_catalogs.len(), 1, "{:?}", check.lost_catalogs);
+    assert_pending_seal_gap(&check.lost_catalogs);
+    // The seal check stays as it was while the retention is pending.
+    assert_eq!(catalog.without_latest_catalog(&[dest])?, [dest]);
     Ok(())
+}
+
+fn assert_pending_seal_gap(lacking: &[String]) {
+    assert!(
+        matches!(lacking, [gap] if gap.ends_with("until the pending retention publication")),
+        "{lacking:?}"
+    );
 }

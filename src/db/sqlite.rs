@@ -1406,15 +1406,7 @@ impl SqliteCatalog {
                  WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1
              )
              SELECT d.dest_id, d.acked_gen < d.prune_barrier_gen AS pending,
-                    -- A pending retention raises the seal on purpose; the
-                    -- latest version is still behind when its own needs are.
-                    coalesce(
-                        CASE WHEN d.acked_gen < d.prune_barrier_gen
-                             THEN d.acked_gen < latest.needs_gen
-                             ELSE d.acked_gen < coalesce(h.seal_gen, latest.needs_gen)
-                        END,
-                        0
-                    ) AS behind
+                    coalesce(d.acked_gen < coalesce(h.seal_gen, latest.needs_gen), 0) AS behind
              FROM Destinations AS d
              LEFT JOIN latest ON true
              LEFT JOIN HeldVersions AS h

@@ -837,10 +837,18 @@ fn unpublished(
             if retention {
                 pending.push(dest.name.clone());
             }
+            // A pending retention raises the seal on purpose, but the gap
+            // may also be a copy no published catalog maps: tell it either
+            // way, naming the pending publication as the likely cause.
             if behind && !lost.iter().any(|lost| lost.dest_id == id) {
+                let cause = if retention {
+                    " until the pending retention publication"
+                } else {
+                    ""
+                };
                 lacking.push(format!(
                     "{}: no catalog published there has the latest version, with the keys as they \
-                     are now",
+                     are now{cause}",
                     dest.name
                 ));
             }
