@@ -18,7 +18,7 @@ pub(super) const SCHEMA: &str = "
     ) WITHOUT ROWID;";
 
 // Use the earliest checked copy that will still count after retirement.
-const CHUNK_GENERATION: &str = "
+pub(super) const CHUNK_GENERATION: &str = "
     SELECT min(pc.recorded_gen) FROM Encodings AS e
     CROSS JOIN PackEntries AS pe USING (enc_id)
     CROSS JOIN PackCopies AS pc USING (pack_id)

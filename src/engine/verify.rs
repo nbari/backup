@@ -605,6 +605,47 @@ async fn check_credited(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) async fn checked_retention_credit(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    credit: Option<&CreditedPublication>,
+) -> Result<bool> {
+    let Some(&credit) = credit else {
+        return Ok(false);
+    };
+    let dest = Dest {
+        id: outlet.dest_id,
+        name: outlet.name.to_owned(),
+        store: outlet.store.clone(),
+        ident: Some(outlet.ident),
+        seen: outlet.seen,
+    };
+    // The caller already authenticated the tip and matched its digest to
+    // this credit. Check the rest of the closure once, by digest.
+    let local = (publisher.config_dir, publisher.name);
+    let Evidence::Valid(closure) = credited_closure(local, publisher.scratch, credit).await else {
+        return Ok(false);
+    };
+    let mut troubles = Sample::default();
+    let mut check = ClosureCheck {
+        dest: &dest,
+        depth: Depth::Bytes,
+        generation: Generation::new(credit.generation)?,
+        lost: None,
+        troubles: &mut troubles,
+    };
+    check
+        .object(
+            "manifest",
+            &ObjectKey::CatalogManifest(credit.manifest),
+            credit.manifest,
+        )
+        .await;
+    check.pieces(&closure, &mut None).await;
+    Ok(check.lost.is_none() && troubles.is_empty())
+}
+
 struct ClosureCheck<'a> {
     dest: &'a Dest,
     depth: Depth,
@@ -1653,33 +1694,39 @@ mod tests {
         Ok((fx, id, good))
     }
 
-    /// The only good copy is unrecorded. Repair confirms it in place
-    /// and repacks its encoding at the destination where the name is taken.
+    /// The orphan supplies both destinations and keeps its original bytes.
     #[tokio::test]
     async fn a_good_copy_without_a_record_is_the_one_to_work_from() -> Result<()> {
         let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
+        let old = first_pack(&fx.catalog()?, &id)?.pack;
+        let damaged = pack_file(&fx, 0, &id)?;
+        let untouched = fs::read(&damaged)?;
+        let orphan = pack_file(&fx, 1, &id)?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-
         assert_eq!(report.missing, 0);
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
-        assert_eq!(report.from_unrecorded, 2);
-        assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (2, 0));
-        assert_eq!(fx.store(1)?.get(&id)?, good);
-        assert_ne!(fx.store(0)?.get(&id)?, good);
-        let uploaded = true;
-        assert_eq!(fx.copies(&id)?, vec![false, uploaded]);
+        assert_eq!(
+            (
+                report.from_unrecorded,
+                report.repaired_by_copy,
+                report.repaired_by_reseal
+            ),
+            (2, 2, 0)
+        );
+        assert_eq!(fs::read(&orphan)?, good);
+        assert_eq!(fs::read(&damaged)?, untouched);
+        assert_eq!(fx.holders(old)?, [] as [i64; 0]);
         assert_eq!(fx.held()?, vec![true, true]);
 
-        fx.store(0)?.remove(&id)?;
+        fs::remove_file(damaged)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
-        assert_eq!(fx.copies(&id)?, vec![false, uploaded]);
+        assert_eq!(fx.holders(old)?, [] as [i64; 0]);
         assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
-
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         Ok(())
     }
 
@@ -1703,34 +1750,25 @@ mod tests {
         Ok(())
     }
 
-    /// A copy without a record counts once it is put on disk again where it
-    /// is, not when it is found: its bytes are those on record, and the file
-    /// and its directory are synced before it counts. That writes nothing, so
-    /// a directory that cannot be written is no hindrance. The destination
-    /// that lacks the blob is repaired from it, under the key on record.
+    /// Repair can read a protected orphan and create fresh copies for debt.
     #[tokio::test]
-    async fn a_copy_without_a_record_counts_once_it_is_put_on_disk_again() -> Result<()> {
-        let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
-        fx.store(0)?.remove(&id)?;
-        let unrecorded = pack_file(&fx, 1, &id)?;
-        let shard = unrecorded
-            .parent()
-            .ok_or_else(|| anyhow!("a pack without a directory"))?;
-        if !deny_writes(shard)? {
-            return Ok(());
-        }
+    async fn a_read_only_orphan_supplies_replacements() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
 
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
-        allow_writes(shard)?;
-        let report = repaired?;
+        let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
+        let old = first_pack(&fx.catalog()?, &id)?.pack;
+        let absent = pack_file(&fx, 0, &id)?;
+        fs::remove_file(&absent)?;
+        let orphan = pack_file(&fx, 1, &id)?;
+        fs::set_permissions(&orphan, fs::Permissions::from_mode(0o400))?;
+
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (2, 2));
-        assert_eq!(fx.store(0)?.get(&id)?, good);
-        assert_eq!(fx.store(1)?.get(&id)?, good);
-        let uploaded = true;
-        assert_eq!(fx.copies(&id)?, vec![uploaded, uploaded]);
+        assert!(!absent.try_exists()?);
+        assert_eq!(fs::read(orphan)?, good);
+        assert_eq!(fx.holders(old)?, [] as [i64; 0]);
         assert_eq!(fx.held()?, vec![true, true]);
-
         Ok(())
     }
 
@@ -1763,7 +1801,7 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (2, 2));
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!(fx.held()?, vec![true, true]);
 
         // With the source, and nothing at the first: sealed again where it can
@@ -1923,14 +1961,19 @@ mod tests {
     async fn a_destination_added_again_keeps_its_packs_after_repair() -> Result<()> {
         let fx = setup(2).await?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
-        let pack = fx.store(0)?.get(&id)?;
+        let orphan = pack_file(&fx, 0, &id)?;
+        let absent = pack_file(&fx, 1, &id)?;
+        let old = first_pack(&fx.catalog()?, &id)?.pack;
+        let pack = fs::read(&orphan)?;
         add_every_destination_again(&fx, &id)?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!((report.from_unrecorded, report.repaired_by_reseal), (2, 0));
-        assert_eq!(fx.store(0)?.get(&id)?, pack);
-        assert_eq!(fx.store(1)?.get(&id)?, pack);
+        assert_eq!(fs::read(orphan)?, pack);
+        assert!(!absent.try_exists()?);
+        assert_eq!(fx.holders(old)?, [] as [i64; 0]);
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         assert_eq!(fx.held()?, vec![true, true]);
         Ok(())
     }

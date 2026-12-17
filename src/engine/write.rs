@@ -90,7 +90,7 @@ pub(crate) async fn write_pack_or_repack(
     place: &Place<'_>,
     scratch: &Scratch,
     pack: &Spooled,
-    before_write: impl Fn(PackHash) -> Result<()>,
+    mut before_write: impl FnMut(PackHash) -> Result<()>,
 ) -> Result<(Wrote, bool)> {
     let hash = PackHash::from_bytes(pack.digest().hash);
     let dest = place.dest_id;
@@ -238,6 +238,34 @@ pub(crate) async fn reconcile_writes(
         }
     }
     Ok(troubles)
+}
+
+/// Settle stopped creates before choosing packs. An earlier conflict pins
+/// its name, and an uncertain attempt stops retention.
+#[cfg(test)]
+pub(crate) async fn reconcile_for_retention(
+    recorder: &Recorder,
+    place: &Place<'_>,
+    scratch: &Scratch,
+) -> Result<()> {
+    let mut after = i64::MIN;
+    let dest = place.dest_id;
+    loop {
+        let page = recorder
+            .call(move |catalog| catalog.intended_packs_page(dest, after))
+            .await?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (id, intent) in page {
+            after = id;
+            if let Some(PackIssue::Failed(why)) =
+                reconcile_pack(recorder, place, scratch, intent, false).await?
+            {
+                anyhow::bail!("{why}");
+            }
+        }
+    }
 }
 
 enum PackIssue {

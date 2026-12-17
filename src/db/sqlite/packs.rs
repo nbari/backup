@@ -482,6 +482,34 @@ impl SqliteCatalog {
         Ok(intents)
     }
 
+    #[cfg(test)]
+    pub(crate) fn intended_packs_page(
+        &self,
+        dest_id: i64,
+        after: i64,
+    ) -> Result<Vec<(i64, WriteIntent)>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT w.pack_id, p.hash, p.len, w.attempt
+             FROM WriteIntents AS w CROSS JOIN Packs AS p USING (pack_id)
+             WHERE w.dest_id = ?1 AND w.pack_id > ?2 AND w.state = 'intended'
+             ORDER BY w.pack_id LIMIT 128",
+        )?;
+        let rows = stmt.query_map(params![dest_id, after], |row| {
+            Ok((
+                row.get(0)?,
+                WriteIntent {
+                    hash: PackHash::from_bytes(row.get(1)?),
+                    len: u64::from(row.get::<_, u32>(2)?),
+                    dest_id,
+                    attempt: row.get(3)?,
+                    conflict: false,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Make a conflicted write pending again after finding the whole pack.
     ///
     /// # Errors

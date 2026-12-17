@@ -545,3 +545,46 @@ fn retention_removes_all_pages_of_an_expired_versions_unread_roots_and_mounts() 
     assert_eq!(integers(&db, "SELECT version_id FROM MountPoints")?, [6]);
     Ok(())
 }
+
+#[test]
+fn prune_repack_charges_one_ordered_allowance_across_markers() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(
+        "UPDATE Destinations SET ident = CASE dest_id WHEN 1 THEN randomblob(16) ELSE zeroblob(16) END;
+         UPDATE Packs SET hash = zeroblob(32) WHERE pack_id = 1;
+         INSERT INTO Packs (pack_id, hash, len) VALUES
+             (5, randomblob(32), 79), (6, randomblob(32), 79), (7, randomblob(32), 58);
+         INSERT INTO PackEntries VALUES
+             (5, 16, 1), (5, 37, 4), (5, 58, 3),
+             (6, 16, 1), (6, 37, 2), (6, 58, 3),
+             (7, 16, 1), (7, 37, 2);
+         INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen) VALUES
+             (1, 2, 'uploaded', 4), (5, 2, 'uploaded', 4),
+             (6, 1, 'uploaded', 4), (7, 2, 'uploaded', 4);",
+    )?;
+    for (allowance, expected) in [
+        (0, &[16][..]),
+        (57, &[16][..]),
+        (58, &[16, 21][..]),
+        (115, &[16, 21][..]),
+        (116, &[16, 21, 27][..]),
+        (174, &[11, 16, 21, 27][..]),
+        (253, &[11, 16, 21, 25, 27][..]),
+    ] {
+        let (_scratch, mut mark) = plan(dir.path(), &catalog)?;
+        mark.select_repack(&RepackLimits {
+            min_dead_percent: 50,
+            max_repack: allowance,
+        })?;
+        assert_eq!(
+            integers(
+                &mark.conn,
+                "SELECT dest_id * 10 + pack_id FROM mark.Retire WHERE pack_id != 2 ORDER BY 1"
+            )?,
+            expected,
+            "allowance {allowance}"
+        );
+    }
+    Ok(())
+}

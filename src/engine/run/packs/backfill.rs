@@ -488,7 +488,7 @@ impl PackRun {
         let damaged = evidence.is_some();
         let salvage = match evidence {
             Some(bytes) if self.active().contains(&dest) => {
-                self.salvage_holder(source, holder, true, bytes).await
+                self.salvage_holder(source, holder, true, bytes, None).await
             }
             _ => Ok(false),
         };
@@ -510,10 +510,11 @@ impl PackRun {
         holder: &Target,
         counted: bool,
         evidence: Spooled,
+        batches: Option<&Batches>,
     ) -> Result<bool> {
         let (pack, dest, hash) = (source.id, holder.id, source.hash);
         let work = self.work.clone();
-        let (entries, pending_cover) = self
+        let (mut entries, pending_cover) = self
             .recorder
             .call(move |_| {
                 work.with(|work| {
@@ -522,12 +523,19 @@ impl PackRun {
                 })
             })
             .await?;
+        let count = entries.len();
+        if let Some(batches) = batches {
+            entries.retain(|entry| !batches.pending(dest, entry.chunk));
+        }
+        // A checked encoding in a builder will be written with that
+        // builder. Until then it cannot support giving up this map.
+        let pending_write = entries.len() != count;
         if let Some((spool, proposal)) =
             repack::salvage(&self.sealing.scratch, evidence, entries).await?
         {
             self.write_repack(dest, spool, proposal).await?;
         }
-        let complete = !pending_cover && self.active().contains(&dest);
+        let complete = !pending_cover && !pending_write && self.active().contains(&dest);
         self.work
             .with(|work| work.record_salvage(hash, dest, complete))?;
         Ok(complete)
@@ -535,7 +543,7 @@ impl PackRun {
 }
 
 pub(super) struct Selection {
-    whole: bool,
+    pub(super) whole: bool,
     entries: Vec<PackEntry>,
     targets: Vec<i64>,
 }

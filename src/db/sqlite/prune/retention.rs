@@ -8,9 +8,11 @@ use crate::db::sqlite::{
 use crate::storage::PackHash;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod proof;
+mod repack;
+pub(crate) use repack::RepackLimits;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -63,7 +65,7 @@ const MARK: &str = "
 pub(crate) struct RetentionMark {
     conn: Connection,
     data_version: i64,
-    scratch_uri: String,
+    scratch: PathBuf,
 }
 
 impl SqliteCatalog {
@@ -118,7 +120,7 @@ impl SqliteCatalog {
         Ok(RetentionMark {
             conn,
             data_version,
-            scratch_uri: catalog_uri(&scratch, "?mode=ro"),
+            scratch,
         })
     }
 }
@@ -209,8 +211,10 @@ impl RetentionMark {
 
         // A late scratch write failure must never follow a catalog commit.
         self.conn.execute_batch("DETACH DATABASE mark")?;
-        self.conn
-            .execute("ATTACH DATABASE ?1 AS mark", [&self.scratch_uri])?;
+        self.conn.execute(
+            "ATTACH DATABASE ?1 AS mark",
+            [catalog_uri(&self.scratch, "?mode=ro")],
+        )?;
         self.conn.execute_batch("PRAGMA mark.cache_size = -2048")?;
         Ok(())
     }
@@ -290,23 +294,32 @@ fn apply_barrier(tx: &Transaction<'_>, latest: Option<i64>, retiring: bool) -> R
 }
 
 fn retire(tx: &Transaction<'_>, generation: i64) -> Result<()> {
-    let mut update = tx.prepare(
-        "UPDATE PackCopies SET state = 'retiring', retired_gen = ?3
-         WHERE (pack_id, dest_id) IN (
-             SELECT pack_id, dest_id FROM mark.Retire WHERE pack_id BETWEEN ?1 AND ?2
+    let mut destinations = tx.prepare(
+        "SELECT d.dest_id FROM Destinations AS d
+         WHERE EXISTS (SELECT 1 FROM mark.Retire AS r WHERE r.dest_id = d.dest_id)",
+    )?;
+    let mut copies = tx.prepare(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = ?4
+         WHERE dest_id = ?1 AND pack_id IN (
+             SELECT pack_id FROM mark.Retire WHERE dest_id = ?1 AND pack_id BETWEEN ?2 AND ?3
          )",
     )?;
-    pages(tx, "Packs", "pack_id", |first, last| {
-        update.execute(params![first, last, generation])?;
-        Ok(())
-    })?;
-    // One threshold per affected destination covers the entire retirement.
-    tx.execute(
-        "UPDATE HeldVersions SET seal_gen = ?1
-         WHERE seal_gen < ?1 AND EXISTS (
-             SELECT 1 FROM mark.Retire AS r WHERE r.dest_id = HeldVersions.dest_id
-         )",
-        [generation],
+    let mut seals = tx.prepare(
+        "UPDATE HeldVersions SET seal_gen = ?4
+         WHERE dest_id = ?1 AND version_id BETWEEN ?2 AND ?3 AND seal_gen < ?4",
     )?;
+    let mut rows = destinations.query([])?;
+    while let Some(row) = rows.next()? {
+        let dest: i64 = row.get(0)?;
+        pages(tx, "Packs", "pack_id", |first, last| {
+            copies.execute(params![dest, first, last, generation])?;
+            Ok(())
+        })?;
+        // One threshold per destination covers the entire retirement.
+        pages(tx, "Versions", "version_id", |first, last| {
+            seals.execute(params![dest, first, last, generation])?;
+            Ok(())
+        })?;
+    }
     Ok(())
 }

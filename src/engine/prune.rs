@@ -10,6 +10,9 @@ pub(crate) mod preflight;
 #[cfg(test)]
 mod tests_retention;
 
+#[cfg(test)]
+mod repack;
+
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// The union of the enabled retention rules.

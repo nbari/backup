@@ -242,7 +242,7 @@ pub(crate) struct Admitted {
 /// The highest head at a destination.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tip {
-    generation: Generation,
+    pub(super) generation: Generation,
     image_commitment: [u8; 32],
     /// The BLAKE3 of the head's bytes.
     pub digest: [u8; 32],

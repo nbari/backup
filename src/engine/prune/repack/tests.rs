@@ -1,0 +1,470 @@
+use super::*;
+use crate::{
+    engine::{
+        create::{CreateBackupRequest, created},
+        destination::admit,
+        lock::CatalogLock,
+        pack::PackBuilder,
+        prune::{Retention, mark},
+        restore::{RestoreOptions, restore, select},
+        run::{RunBackupRequest, run},
+        testing::{TempRoot, pack_path},
+        walk::IgnoreRules,
+        wkey::{self, Keys},
+        write::Recorder,
+    },
+    storage::{Namespace, PackHash, Store, spool::Scratch, store_pack},
+    utils::stat::Unchecked,
+};
+use bip39::Mnemonic;
+use jiff::Timestamp;
+use rusqlite::Connection;
+use std::{
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+};
+
+const KEPT: &[u8] = b"kept file";
+const DEAD: &[u8] = b"dead file";
+
+struct Backup {
+    root: TempRoot,
+    cfg: PathBuf,
+    src: PathBuf,
+    dest: [PathBuf; 2],
+    mnemonic: Mnemonic,
+}
+
+impl Backup {
+    fn new() -> Result<Self> {
+        let root = TempRoot::new()?;
+        let cfg = root.path().join("cfg");
+        let src = root.path().join("src");
+        let dest = [root.path().join("a"), root.path().join("b")];
+        fs::create_dir(&cfg)?;
+        fs::create_dir(&src)?;
+        let backup = created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: dest
+                .iter()
+                .map(|path| Ok(path.to_str().context("non-UTF-8 destination")?.to_owned()))
+                .collect::<Result<Vec<_>>>()?,
+        })?;
+        let mnemonic = Mnemonic::parse(backup.recovery_phrase)?;
+        Ok(Self {
+            root,
+            cfg,
+            src,
+            dest,
+            mnemonic,
+        })
+    }
+
+    fn catalog(&self) -> Result<SqliteCatalog> {
+        SqliteCatalog::open(&self.cfg.join("t.db"))
+    }
+
+    fn keys(&self) -> Result<Keys> {
+        wkey::cached_keys(&self.cfg, "t")
+    }
+
+    async fn seed(&self, chunks: &[&[u8]], at: usize) -> Result<PackHash> {
+        self.seed_write(chunks, at, true).await
+    }
+
+    async fn seed_write(&self, chunks: &[&[u8]], at: usize, count: bool) -> Result<PackHash> {
+        let catalog = self.catalog()?;
+        let key = catalog.public_key()?;
+        let scratch = Scratch::new(&self.cfg);
+        let mut builder = PackBuilder::new(&scratch)?;
+        for chunk in chunks {
+            builder.push(chunk, &self.keys()?.naming_key)?;
+        }
+        let (spool, proposal) = builder.finish(&key)?;
+        let destinations = catalog.destinations()?;
+        let ids: Vec<_> = destinations.iter().take(at).map(|dest| dest.id).collect();
+        let intents = catalog.propose_pack(&proposal, &ids)?;
+        for (destination, intent) in destinations.iter().zip(intents) {
+            let store = Store::open(destination.kind, &destination.target, &Namespace::of(&key))?
+                .context("Missing store")?;
+            store_pack(&store, &spool).await?;
+            if count {
+                catalog.record_pack_copy(intent.hash, destination.id, intent.attempt)?;
+            }
+        }
+        Ok(proposal.hash)
+    }
+
+    async fn run(&self) -> Result<i64> {
+        let keys = self.keys()?;
+        Ok(run(RunBackupRequest {
+            name: "t".into(),
+            config_dir: self.cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key,
+            catalog_key: keys.catalog_key,
+            lock: CatalogLock::try_acquire(&self.cfg, "t")?,
+        })
+        .await?
+        .version)
+    }
+
+    async fn history(&self) -> Result<()> {
+        fs::write(self.src.join("kept"), KEPT)?;
+        fs::write(self.src.join("dead"), DEAD)?;
+        assert_eq!(self.run().await?, 1);
+        fs::remove_file(self.src.join("dead"))?;
+        fs::write(self.src.join("changed"), b"two")?;
+        assert_eq!(self.run().await?, 2);
+        fs::write(self.src.join("changed"), b"three")?;
+        assert_eq!(self.run().await?, 3);
+        Ok(())
+    }
+
+    async fn retire(
+        &self,
+        limits: &RepackLimits,
+        before_write: impl Fn(PackHash) -> Result<()>,
+    ) -> Result<()> {
+        let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
+        let catalog = self.catalog()?;
+        let keys = Arc::new(self.keys()?.catalog_key);
+        let scratch = Scratch::new(&self.cfg);
+        let path = tempfile::NamedTempFile::new_in(&self.cfg)?;
+        let recorder = Recorder::new(catalog.clone(), lock);
+        let public_key = catalog.public_key()?;
+        let mut admitted = Vec::new();
+        let destinations = catalog.destinations()?;
+        let labels: Vec<_> = destinations
+            .iter()
+            .map(crate::db::sqlite::Destination::label)
+            .collect();
+        for dest in &destinations {
+            let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
+                .context("Missing store")?;
+            admitted.push(admit(&catalog, dest, &store, &keys).await?);
+        }
+        let mut outlets = Vec::new();
+        for ((dest, admitted), name) in destinations.iter().zip(&admitted).zip(&labels) {
+            outlets.push(Outlet {
+                dest_id: dest.id,
+                name,
+                store: &admitted.store,
+                ident: dest.ident.context("Missing marker")?,
+                seen: admitted.seen,
+            });
+        }
+        let publisher = Publisher {
+            recorder: &recorder,
+            config_dir: &self.cfg,
+            name: "t",
+            key: &keys,
+            scratch: &scratch,
+            public_key,
+        };
+        let policy = Retention {
+            last: 2,
+            ..Retention::default()
+        };
+        super::retire(
+            || mark(&catalog, path.path(), &policy, Timestamp::UNIX_EPOCH)?.context("Missing mark"),
+            limits,
+            &publisher,
+            &outlets,
+            true,
+            before_write,
+        )
+        .await
+    }
+
+    async fn check_restore(&self, version: i64, drive: usize, expected: &[u8]) -> Result<()> {
+        let selection = select(&self.cfg, "t", None, Some(version))?.context("Missing version")?;
+        let into = self.root.path().join(format!("restore-{version}-{drive}"));
+        fs::create_dir(&into)?;
+        let report = restore(
+            selection,
+            &self.mnemonic,
+            &RestoreOptions {
+                into: into.clone(),
+                overwrite: false,
+                wider_modes: false,
+                temp_dir: None,
+            },
+        )
+        .await?;
+        assert!(report.is_complete(), "{report:?}");
+        let restored = into.join(self.src.strip_prefix("/")?);
+        assert_eq!(fs::read(restored.join("kept"))?, KEPT);
+        assert_eq!(fs::read(restored.join("changed"))?, expected);
+        assert!(!restored.join("dead").try_exists()?);
+        Ok(())
+    }
+
+    fn path(&self, index: usize, hash: PackHash) -> Result<PathBuf> {
+        pack_path(self.dest.get(index).context("Missing drive")?, hash)
+    }
+}
+
+fn salt(path: &Path) -> Result<[u8; 16]> {
+    use std::io::Read;
+    let mut salt = [0; 16];
+    fs::File::open(path)?.read_exact(&mut salt)?;
+    Ok(salt)
+}
+
+#[tokio::test]
+async fn prune_repack_default_leaves_an_equal_fraction_mixed_pack_pinned() -> Result<()> {
+    let backup = Backup::new()?;
+    let original = backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    let db = Connection::open(backup.catalog()?.db_path())?;
+    let counted: i64 = db.query_row(
+        "SELECT count(*) FROM PackCopies JOIN Packs USING (pack_id)
+         WHERE hash = ?1 AND state = 'uploaded'",
+        [original.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(counted, 2);
+    let entries: i64 = db.query_row(
+        "SELECT count(*) FROM PackEntries JOIN Packs USING (pack_id) WHERE hash = ?1",
+        [original.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(entries, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_repack_whole_retirement_set_restores_every_kept_version_on_either_drive()
+-> Result<()> {
+    let backup = Backup::new()?;
+    let original = backup.seed(&[KEPT, DEAD], 2).await?;
+    let alternate = backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    let original_salts = [
+        salt(&backup.path(0, original)?)?,
+        salt(&backup.path(0, alternate)?)?,
+    ];
+    let proposals = RefCell::new(Vec::new());
+    let limits = RepackLimits {
+        min_dead_percent: 49,
+        max_repack: 0,
+    };
+    backup
+        .retire(&limits, |hash| {
+            proposals.borrow_mut().push(hash);
+            Ok(())
+        })
+        .await?;
+    let [left, right] = proposals
+        .into_inner()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Expected one repack per marker"))?;
+    let new_salts = [
+        salt(&backup.path(0, left)?)?,
+        salt(&backup.path(1, right)?)?,
+    ];
+    assert_ne!(new_salts.first(), new_salts.last());
+    assert!(new_salts.iter().all(|salt| !original_salts.contains(salt)));
+    let catalog = backup.catalog()?;
+    let db = Connection::open(catalog.db_path())?;
+    let retired: i64 = db.query_row(
+        "SELECT count(*) FROM PackCopies WHERE state = 'retiring'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(retired, 4);
+    assert!(select(&backup.cfg, "t", None, Some(1)).is_err());
+
+    for drive in 0..2 {
+        for hash in [original, alternate] {
+            fs::remove_file(backup.path(drive, hash)?)?;
+        }
+    }
+    let [a, b] = &backup.dest;
+    for (drive, offline) in [(0, b), (1, a)] {
+        let away = backup.root.path().join("away");
+        fs::rename(offline, &away)?;
+        backup.check_restore(2, drive, b"two").await?;
+        backup.check_restore(3, drive, b"three").await?;
+        fs::rename(away, offline)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_repack_uses_checked_survival_at_each_marker_and_retries_a_conflict() -> Result<()> {
+    let backup = Backup::new()?;
+    let original = backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    let kept = backup.seed(&[KEPT], 1).await?;
+    // A's extra pack is valid. B's counted mixed pack has a bad live
+    // encoding, so B needs checked bytes from an alternative source.
+    let source = backup.path(1, original)?;
+    let mut bytes = fs::read(&source)?;
+    *bytes.get_mut(18).context("Missing encoding")? ^= 1;
+    fs::write(&source, bytes)?;
+    let proposals = RefCell::new(Vec::new());
+    backup
+        .retire(
+            &RepackLimits {
+                min_dead_percent: 49,
+                max_repack: 0,
+            },
+            |hash| {
+                let mut proposed = proposals.borrow_mut();
+                if proposed.is_empty() {
+                    let conflict = backup.path(1, hash)?;
+                    fs::create_dir_all(conflict.parent().context("Missing pack directory")?)?;
+                    fs::write(conflict, b"foreign")?;
+                }
+                proposed.push(hash);
+                Ok(())
+            },
+        )
+        .await?;
+
+    let [conflict, replacement] = proposals.into_inner().try_into().map_err(|_| {
+        anyhow::anyhow!("Expected a conflict and its retry at the second marker only")
+    })?;
+    assert_eq!(fs::read(backup.path(1, conflict)?)?, b"foreign");
+    assert_ne!(
+        salt(&backup.path(1, replacement)?)?,
+        salt(&backup.path(0, original)?)?
+    );
+    assert_ne!(
+        salt(&backup.path(1, replacement)?)?,
+        salt(&backup.path(0, kept)?)?
+    );
+    let catalog = backup.catalog()?;
+    let dests = catalog.destinations()?;
+    let [a, b] = dests.as_slice() else {
+        anyhow::bail!("Expected two markers")
+    };
+    assert!(catalog.pack_conflicted(conflict, b.id)?);
+    assert!(!backup.path(0, replacement)?.try_exists()?);
+    let db = Connection::open(catalog.db_path())?;
+    for (dest, hash) in [(a.id, kept), (b.id, replacement)] {
+        let witnessed: bool = db.query_row(
+            "SELECT pc.recorded_gen <= d.acked_gen FROM PackCopies AS pc
+             JOIN Destinations AS d USING (dest_id) JOIN Packs USING (pack_id)
+             WHERE d.dest_id = ?1 AND hash = ?2",
+            (dest, hash.as_bytes().as_slice()),
+            |row| row.get(0),
+        )?;
+        assert!(witnessed);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_repack_refuses_without_a_checked_alternative() -> Result<()> {
+    let backup = Backup::new()?;
+    let original = backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    for drive in 0..2 {
+        fs::remove_file(backup.path(drive, original)?)?;
+    }
+    let limits = RepackLimits {
+        min_dead_percent: 49,
+        max_repack: 0,
+    };
+    let err = backup
+        .retire(&limits, |_| {
+            anyhow::bail!("A replacement should be impossible")
+        })
+        .await
+        .err()
+        .context("Accepted missing coverage")?;
+    assert!(err.to_string().contains("Run verify --repair"));
+    assert!(select(&backup.cfg, "t", None, Some(1))?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_repack_keeps_confirmed_replacements_if_mark_rolls_back() -> Result<()> {
+    let backup = Backup::new()?;
+    let original = backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    let catalog = backup.catalog()?;
+    let db = Connection::open(catalog.db_path())?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_retirement BEFORE UPDATE OF state ON PackCopies
+         WHEN NEW.state = 'retiring'
+         BEGIN SELECT raise(ABORT, 'retirement refused'); END;",
+    )?;
+    let proposals = RefCell::new(Vec::new());
+    let limits = RepackLimits {
+        min_dead_percent: 49,
+        max_repack: 0,
+    };
+    let err = backup
+        .retire(&limits, |hash| {
+            proposals.borrow_mut().push(hash);
+            Ok(())
+        })
+        .await
+        .err()
+        .context("Retirement should fail")?;
+    assert!(err.to_string().contains("retirement refused"));
+    assert!(select(&backup.cfg, "t", None, Some(1))?.is_some());
+    let hashes = proposals.into_inner();
+    assert_eq!(hashes.len(), 2);
+    for hash in hashes {
+        let credited: i64 = db.query_row(
+            "SELECT count(*) FROM PackCopies JOIN Packs USING (pack_id)
+             JOIN Destinations USING (dest_id)
+             WHERE hash = ?1 AND state = 'uploaded' AND recorded_gen <= acked_gen",
+            [hash.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(credited, 1);
+    }
+    for drive in 0..2 {
+        assert!(backup.path(drive, original)?.try_exists()?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_repack_settles_a_stopped_first_put_before_retiring_its_pack() -> Result<()> {
+    let backup = Backup::new()?;
+    let stopped = backup.seed_write(&[DEAD], 1, false).await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected replacement")
+        })
+        .await?;
+    let catalog = backup.catalog()?;
+    assert_eq!(catalog.latest_version()?, None);
+    let db = Connection::open(catalog.db_path())?;
+    let state: (String, i64) = db.query_row(
+        "SELECT state, retired_gen FROM PackCopies JOIN Packs USING (pack_id) WHERE hash = ?1",
+        [stopped.as_bytes().as_slice()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(state, ("retiring".to_owned(), 1));
+    let barrier: i64 = db.query_row(
+        "SELECT max(prune_barrier_gen) FROM Destinations",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(barrier, 0);
+    assert!(backup.path(0, stopped)?.try_exists()?);
+    Ok(())
+}

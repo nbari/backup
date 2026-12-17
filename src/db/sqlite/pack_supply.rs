@@ -596,7 +596,7 @@ impl SqliteCatalog {
     }
 }
 
-fn pack_entries(
+pub(super) fn pack_entries(
     conn: &Connection,
     filter: &str,
     params: impl rusqlite::Params,
