@@ -6,8 +6,8 @@
 //! under the namespace that the phrase gives, the marker, then the head of
 //! the latest publication (or of the generation it is told), and checks both
 //! with the catalog key before it uses anything in them. The head names
-//! a sealed whole catalog or a manifest of sealed pieces. Both forms are
-//! checked and opened into a private file before SQLite sees the image.
+//! a sealed manifest of pieces checked and opened into a private file
+//! before SQLite sees the image.
 //!
 //! The catalog is opened in a staging directory of its own (the one `new`
 //! uses), checked (a backup catalog of this format, with the phrase's public
@@ -32,22 +32,20 @@ use crate::{
     db::sqlite::{Destination, Rebound, RecoveredFrom, SqliteCatalog},
     engine::{
         catalog_pages::{
-            head::{HEAD_LEN as PAGED_HEAD_LEN, Head as PagedHead},
+            head::{HEAD_LEN, Head},
             recovery::assemble,
         },
         create::{Staging, check_name, directory_of, ensure_names_free, put_in_place},
         lock::CatalogLock,
-        published::{HEAD_LEN, Head, MARKER_LEN, open_catalog, read_marker},
+        published::{MARKER_LEN, read_marker},
         wkey,
     },
     storage::{
-        BlobCopy, BlobStore, DestinationKind, Generation, Namespace, Numbered, ObjectKey, Store,
-        read_object, spool::Scratch,
+        BlobStore, DestinationKind, Generation, Namespace, ObjectKey, Store, spool::Scratch,
     },
     utils::{
         crypto::{BackupKeys, backup_keys},
         format::escaped_path,
-        hash::BlobDigest,
     },
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -187,8 +185,8 @@ impl Recovery {
         put_in_place(&staging, &db_path, &keys)?;
         Ok(Recovered {
             db_path,
-            generation: found.head.generation().get(),
-            version: found.head.version(),
+            generation: found.head.generation.get(),
+            version: found.head.version,
             newer: found.newer,
             at: staged.shown,
             rebound: staged.rebound,
@@ -327,7 +325,7 @@ async fn newer_head(
     asked: Generation,
 ) -> Option<u64> {
     let newest = store
-        .highest(Numbered::Heads)
+        .highest()
         .await
         .ok()
         .flatten()
@@ -338,65 +336,16 @@ async fn newer_head(
         .map(|_| newest.get())
 }
 
-enum RecoveryHead {
-    Whole(Head),
-    Paged(PagedHead),
-}
-
-impl RecoveryHead {
-    fn generation(&self) -> Generation {
-        match self {
-            Self::Whole(head) => head.generation,
-            Self::Paged(head) => head.generation,
-        }
-    }
-
-    fn version(&self) -> u64 {
-        match self {
-            Self::Whole(head) => head.version,
-            Self::Paged(head) => head.version,
-        }
-    }
-
-    fn evidence(&self) -> (BlobDigest, Option<[u8; 32]>) {
-        match self {
-            Self::Whole(head) => (
-                BlobDigest {
-                    len: head.catalog_len,
-                    hash: head.catalog_digest,
-                },
-                None,
-            ),
-            Self::Paged(head) => (head.manifest, Some(head.image_commitment)),
-        }
-    }
-}
-
 async fn read_head(
     store: &Store,
     keys: &BackupKeys,
     ident: [u8; 16],
     generation: Generation,
-) -> Result<(RecoveryHead, [u8; 32])> {
-    let key = ObjectKey::Head(generation);
+) -> Result<(Head, [u8; 32])> {
     let bytes = store
-        .get_small(&key, &[HEAD_LEN as u64, PAGED_HEAD_LEN as u64])
+        .get_small(&ObjectKey::Head(generation), &[HEAD_LEN as u64])
         .await?;
-    let head = if bytes.len() == PAGED_HEAD_LEN {
-        RecoveryHead::Paged(PagedHead::decode(
-            &keys.catalog_key,
-            &bytes,
-            generation,
-            ident,
-        )?)
-    } else {
-        let head = Head::decode(&keys.catalog_key, &bytes, generation)?;
-        anyhow::ensure!(
-            head.destination == ident,
-            "head {generation} was published at another destination of this backup",
-        );
-        RecoveryHead::Whole(head)
-    };
+    let head = Head::decode(&keys.catalog_key, &bytes, generation, ident)?;
     Ok((head, *blake3::hash(&bytes).as_bytes()))
 }
 
@@ -436,7 +385,7 @@ struct Found {
     /// an older one was asked for and the newest there is a head of this
     /// destination.
     newer: Option<u64>,
-    head: RecoveryHead,
+    head: Head,
     head_digest: [u8; 32],
 }
 
@@ -481,7 +430,7 @@ impl Found {
 
         let (generation, newer) = match generation {
             None => {
-                let newest = store.highest(Numbered::Heads).await?.ok_or_else(|| {
+                let newest = store.highest().await?.ok_or_else(|| {
                     anyhow!("{from}: no catalog of the backup was published there")
                 })?;
                 (newest, None)
@@ -519,10 +468,7 @@ impl Found {
             .mode(0o600)
             .open(&path)?;
         let scratch = Scratch::ready(config_dir.to_path_buf())?;
-        let file = match self.head {
-            RecoveryHead::Whole(head) => self.open_whole(head, keys, &scratch, file).await?,
-            RecoveryHead::Paged(head) => assemble(&self.store, head, keys, &scratch, file).await?,
-        };
+        let file = assemble(&self.store, self.head, keys, &scratch, file).await?;
         file.sync_all()?;
         drop(file);
 
@@ -535,47 +481,6 @@ impl Found {
         }
         catalog.check()?;
         catalog.destinations()
-    }
-
-    async fn open_whole(
-        &self,
-        head: Head,
-        keys: &BackupKeys,
-        scratch: &Scratch,
-        file: std::fs::File,
-    ) -> Result<std::fs::File> {
-        let generation = head.generation;
-        let (digest, _) = self.head.evidence();
-        let sealed = match read_object(
-            &self.store,
-            &ObjectKey::Catalog(generation),
-            digest,
-            scratch,
-        )
-        .await?
-        {
-            BlobCopy::Blob(sealed) => sealed,
-            BlobCopy::Gone => {
-                return Err(anyhow!("the catalog of generation {generation} is gone"));
-            }
-            BlobCopy::Damaged => {
-                return Err(anyhow!(
-                    "the catalog of generation {generation} is damaged: it is not the one its head names"
-                ));
-            }
-            BlobCopy::Unread(err) => {
-                return Err(err.context(format!(
-                    "cannot read the catalog of generation {generation}"
-                )));
-            }
-        };
-        open_catalog(
-            &sealed,
-            &keys.private_key,
-            &keys.catalog_key,
-            generation,
-            file,
-        )
     }
 
     /// What the marker at each other S3 destination on record says, when the
@@ -619,16 +524,15 @@ impl Found {
                 (at, Vec::new(), aliases, unread)
             }
         };
-        let (sealed, image_commitment) = self.head.evidence();
         let rebound = catalog.adopt_recovered(&RecoveredFrom {
             ident: self.ident,
             target: &at,
             aliases: &aliases,
-            generation: self.head.generation().get(),
+            generation: self.head.generation.get(),
             head_digest: self.head_digest,
-            catalog: sealed,
-            image_commitment,
-            latest_version: self.head.version(),
+            manifest: self.head.manifest,
+            image_commitment: self.head.image_commitment,
+            latest_version: self.head.version,
         })?;
         let destinations = catalog.destinations()?;
         drop(catalog);
@@ -786,6 +690,7 @@ mod tests {
         run::{IgnoreRules, RunBackupRequest, run},
         testing::{TempRoot, namespace_dir},
     };
+    use crate::utils::hash::BlobDigest;
     use std::{fs, os::unix::fs::PermissionsExt};
 
     struct Fixture {
@@ -1042,7 +947,17 @@ mod tests {
         let fx = fixture().await?;
         let from = fx.dest(0)?;
         let namespace = namespace_dir(from)?;
-        let catalog = namespace.join("catalog").join("1");
+        let keys = crate::engine::catalog_pages::testing::keys(&fx.phrase)?;
+        let store = Store::open(
+            DestinationKind::Filesystem,
+            &from.to_string_lossy(),
+            &Namespace::of(&keys.public_key),
+        )?
+        .context("missing store")?;
+        let marker = fs::read(namespace.join("destination"))?;
+        let ident = read_marker(&keys.catalog_key, &marker)?;
+        let (head, _) = read_head(&store, &keys, ident, Generation::new(1)?).await?;
+        let catalog = paged::object_path(&namespace, "catalog-manifests", head.manifest)?;
         let sealed = fs::read(&catalog)?;
         let cfg = fx.other_host("new-host")?;
 
@@ -1101,26 +1016,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_sealed_catalog_of_another_format_is_refused() -> Result<()> {
-        for paged in [false, true] {
-            wrong_catalog_format(paged).await?;
-        }
-        Ok(())
-    }
-
-    async fn wrong_catalog_format(paged: bool) -> Result<()> {
         let fx = fixture().await?;
         let from = fx.dest(0)?;
         let cfg = fx.other_host("new-host")?;
         let snapshot = fx.tmp.path().join("snapshot");
-        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.snapshot_into(&snapshot)?;
+        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.paged_snapshot_into(&snapshot)?;
         rusqlite::Connection::open(&snapshot)?.pragma_update(None, "user_version", 31)?;
-        if paged {
-            paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
-        } else {
-            let keys = crate::engine::catalog_pages::testing::keys(&fx.phrase)?;
-            let store = crate::storage::local::LocalStore::new(namespace_dir(from)?);
-            publish_whole_test_snapshot(&store, &keys, &snapshot, fx.tmp.path()).await?;
-        }
+        paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
         let Err(err) = fx.recover(&cfg, from, None, &fx.phrase).await else {
             return Err(anyhow!("recovered a format-31 catalog"));
         };
@@ -1131,49 +1033,8 @@ mod tests {
         nothing_in(&cfg)
     }
 
-    async fn publish_whole_test_snapshot(
-        store: &impl BlobStore,
-        keys: &BackupKeys,
-        snapshot: &Path,
-        temp: &Path,
-    ) -> Result<()> {
-        use crate::engine::published::seal_catalog;
-
-        let first = Generation::new(1)?;
-        let head = Head::decode(
-            &keys.catalog_key,
-            &store.get(&ObjectKey::Head(first), None).await?,
-            first,
-        )?;
-
-        let generation = Generation::new(2)?;
-        let sealed = seal_catalog(
-            &mut fs::File::open(snapshot)?,
-            &keys.public_key,
-            &keys.catalog_key,
-            generation,
-            &Scratch::new(temp),
-        )?;
-        let digest = sealed.digest();
-        let head = Head {
-            generation,
-            catalog_len: digest.len,
-            catalog_digest: digest.hash,
-            ..head
-        };
-        store
-            .create_spooled(&ObjectKey::Catalog(generation), &sealed)
-            .await?;
-        store
-            .create_spooled(
-                &ObjectKey::Head(generation),
-                &crate::storage::spool::Spooled::of(head.encode(&keys.catalog_key)?),
-            )
-            .await
-    }
-
     #[tokio::test]
-    async fn a_whole_publication_can_recover_an_eight_kib_catalog() -> Result<()> {
+    async fn publication_refuses_an_eight_kib_catalog() -> Result<()> {
         let fx = fixture().await?;
         let db = fx.cfg.join("t.db");
         {
@@ -1190,9 +1051,10 @@ mod tests {
         run_in(&fx.cfg).await?;
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
-        assert_eq!((recovered.generation, recovered.version), (2, 2));
+        assert_eq!((recovered.generation, recovered.version), (1, 1));
+        assert!(!namespace_dir(fx.dest(0)?)?.join("heads/2").exists());
         let out = fx.tmp.path().join("out");
-        assert_eq!(fx.restored(&cfg, &out, None).await?.0, latest);
+        assert_eq!(fx.restored(&cfg, &out, None).await?.0, b"the first file");
         Ok(())
     }
 
@@ -1201,19 +1063,7 @@ mod tests {
     /// there is detached, its records kept.
     #[tokio::test]
     async fn a_moved_disk_takes_the_path_it_is_at() -> Result<()> {
-        moved_disk(false).await
-    }
-
-    #[tokio::test]
-    async fn a_paged_recovery_takes_the_moved_disk_at_its_current_path() -> Result<()> {
-        moved_disk(true).await
-    }
-
-    async fn moved_disk(paged: bool) -> Result<()> {
         let fx = fixture().await?;
-        if paged {
-            paged::publish_latest(&fx, 2).await?;
-        }
         let (a, b) = (fx.dest(0)?, fx.dest(1)?);
         let a_out = fs::read(fx.src.join("a.txt"))?;
         // Only the first disk is left, and it is mounted where the second was.
@@ -1222,7 +1072,7 @@ mod tests {
 
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, b, None, &fx.phrase).await?;
-        assert_eq!(recovered.generation, if paged { 2 } else { 1 });
+        assert_eq!(recovered.generation, 1);
         let (b_target, a_target) = (b.to_string_lossy(), a.to_string_lossy());
         assert_eq!(recovered.rebound.moved_from.as_deref(), Some(&*a_target));
         let [(was, detached)] =
@@ -1316,18 +1166,8 @@ mod tests {
     /// record, reached through a link, detaches that one all the same.
     #[tokio::test]
     async fn a_link_to_a_destination_is_that_destination() -> Result<()> {
-        for paged in [false, true] {
-            linked_disk(paged).await?;
-        }
-        Ok(())
-    }
-
-    async fn linked_disk(paged: bool) -> Result<()> {
         let fx = fixture().await?;
-        if paged {
-            paged::publish_latest(&fx, 2).await?;
-        }
-        let generation = if paged { 2 } else { 1 };
+        let generation = 1;
         let (a, b) = (fx.dest(0)?, fx.dest(1)?);
         let link = fx.tmp.path().join("link");
         std::os::unix::fs::symlink(a, &link)?;
@@ -1401,13 +1241,6 @@ mod tests {
     /// recovered from all the same, and says which version it holds whole.
     #[tokio::test]
     async fn a_recovery_tells_which_version_its_destination_holds() -> Result<()> {
-        for paged in [false, true] {
-            partial_holding(paged).await?;
-        }
-        Ok(())
-    }
-
-    async fn partial_holding(paged: bool) -> Result<()> {
         let fx = fixture().await?;
         fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
         // Block pack writes at the first destination while allowing publication.
@@ -1419,14 +1252,11 @@ mod tests {
         assert_eq!(fs::read(&packs)?, b"in the way");
         fs::remove_file(&packs)?;
         fs::rename(&aside, &packs)?;
-        if paged {
-            paged::publish_latest(&fx, 3).await?;
-        }
 
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
         assert_eq!(recovered.version, 2);
-        assert_eq!(recovered.generation, if paged { 3 } else { 2 });
+        assert_eq!(recovered.generation, 2);
         assert_eq!(recovered.rebound.held, Some(1));
         Ok(())
     }
@@ -1435,27 +1265,12 @@ mod tests {
     /// when the latest head cannot be taken.
     #[tokio::test]
     async fn an_older_generation_is_recovered_when_asked() -> Result<()> {
-        for paged in [false, true] {
-            corrupt_newer_head(paged).await?;
-        }
-        Ok(())
-    }
-
-    async fn corrupt_newer_head(paged: bool) -> Result<()> {
         let fx = fixture().await?;
         let first = fs::read(fx.src.join("a.txt"))?;
-        let asked = if paged { 3 } else { 1 };
-        let snapshot = fx.tmp.path().join("first");
-        if paged {
-            crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &snapshot)?;
-        }
+        let asked = 1;
         fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
         run_in(&fx.cfg).await?;
         let newer = asked + 1;
-        if paged {
-            paged::publish_snapshot(&fx, &snapshot, asked, 1).await?;
-            paged::publish_latest(&fx, newer).await?;
-        }
         let from = fx.dest(0)?;
         let heads = namespace_dir(from)?.join("heads");
         let latest = heads.join(newer.to_string());

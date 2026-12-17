@@ -216,15 +216,6 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
 /// place (its marker is the destination's) is detached.
 #[tokio::test]
 async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
-    recover_from_s3(false).await
-}
-
-#[tokio::test]
-async fn a_paged_backup_is_recovered_from_an_s3_destination() -> Result<()> {
-    recover_from_s3(true).await
-}
-
-async fn recover_from_s3(paged: bool) -> Result<()> {
     use crate::engine::recover::Recovery;
     use zeroize::Zeroizing;
 
@@ -270,9 +261,6 @@ async fn recover_from_s3(paged: bool) -> Result<()> {
         })
     };
     run(request(&cfg)?).await?;
-    if paged {
-        publish_paged_at(&cfg, &target, &phrase).await?;
-    }
     let before = mock::shared().0.state().log.len();
     std::fs::remove_dir_all(&cfg)?;
 
@@ -286,7 +274,7 @@ async fn recover_from_s3(paged: bool) -> Result<()> {
     deny_metadata.store(false, std::sync::atomic::Ordering::Relaxed);
     let recovered = recovered?;
     assert_eq!(recovered.at, target);
-    assert_eq!(recovered.generation, if paged { 2 } else { 1 });
+    assert_eq!(recovered.generation, 1);
     check_head_read(&prefix, before, recovered.generation);
     assert_eq!(recovered.version, 1);
     assert_eq!(recovered.rebound.held, Some(1));
@@ -311,9 +299,7 @@ async fn recover_from_s3(paged: bool) -> Result<()> {
         b"kept in a bucket"
     );
 
-    if paged {
-        check_page_reads(&prefix, before);
-    }
+    check_page_reads(&prefix, before);
     // The recovered catalog has no credit there: a run publishes again.
     let result = run(request(&other)?).await?;
     let report = result
@@ -388,18 +374,6 @@ fn record_s3_aliases(
     Ok(())
 }
 
-async fn publish_paged_at(cfg: &std::path::Path, target: &str, phrase: &str) -> Result<()> {
-    use crate::{
-        engine::catalog_pages::testing as pages,
-        storage::{DestinationKind, Namespace, Store},
-    };
-    let keys = pages::keys(phrase)?;
-    let namespace = Namespace::of(&keys.public_key);
-    let store = Store::open(DestinationKind::S3, target, &namespace)?
-        .ok_or_else(|| anyhow!("no S3 store"))?;
-    pages::publish_latest(&store, cfg, phrase, 2).await
-}
-
 fn check_page_reads(prefix: &str, before: usize) {
     let state = mock::shared().0.state();
     let requests = state
@@ -431,15 +405,6 @@ fn check_page_reads(prefix: &str, before: usize) {
 /// its own again, is not detached.
 #[tokio::test]
 async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
-    markers_checked_before_install(false).await
-}
-
-#[tokio::test]
-async fn a_paged_recovery_reads_the_other_markers_again() -> Result<()> {
-    markers_checked_before_install(true).await
-}
-
-async fn markers_checked_before_install(paged: bool) -> Result<()> {
     use crate::engine::recover::Recovery;
     use std::sync::{
         Arc,
@@ -478,9 +443,6 @@ async fn markers_checked_before_install(paged: bool) -> Result<()> {
         lock: CatalogLock::try_acquire(&cfg, "t")?,
     })
     .await?;
-    if paged {
-        publish_paged_at(&cfg, &target, &phrase).await?;
-    }
     std::fs::remove_dir_all(&cfg)?;
     let marker = |prefix: &str| {
         names_under(prefix)
@@ -536,7 +498,7 @@ async fn markers_checked_before_install(paged: bool) -> Result<()> {
     let recovered = Recovery::begin(&other, "t")?
         .recover(&target, None, move || Ok(given))
         .await?;
-    assert_eq!(recovered.generation, if paged { 2 } else { 1 });
+    assert_eq!(recovered.generation, 1);
     assert!(
         recovered.rebound.detached.is_empty(),
         "{:?}",

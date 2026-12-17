@@ -518,7 +518,8 @@ mod tests {
         assert_eq!(namespaces.len(), 2, "{namespaces:?}");
         for namespace in &namespaces {
             assert!(namespace.join("heads").join("1").is_file());
-            assert!(namespace.join("catalog").join("1").is_file());
+            assert!(namespace.join("catalog-manifests").is_dir());
+            assert!(namespace.join("catalog-pieces").is_dir());
         }
         let check = |name: &str, repair| Action::Verify {
             name: name.to_string(),

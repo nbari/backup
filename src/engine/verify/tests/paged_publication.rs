@@ -4,7 +4,7 @@ use crate::{
     engine::{
         catalog_pages::PAGE_SIZE,
         publish::{
-            paged_testing::{Event, paged, with_hook},
+            paged_testing::{Event, with_hook},
             publication_dir,
         },
         testing::namespace_dir,
@@ -35,7 +35,7 @@ fn pad_catalog(cfg: &Path) -> Result<()> {
 }
 
 async fn repair(fx: &Fixture) -> Result<VerifyReport> {
-    paged(repair_command(fx)).await
+    repair_command(fx).await
 }
 
 async fn repair_command(fx: &Fixture) -> Result<VerifyReport> {
@@ -86,12 +86,11 @@ impl StopAt {
         match self {
             Self::Reservation | Self::Snapshot => ([0, 0, 0], [1, 1, 2], 0),
             Self::Intent | Self::PartialKeep | Self::Kept => ([0, 0, 0], [1, 1, 2], 2),
-            Self::FirstPiece => ([1, 0, 0], [1, 1, 2], 2),
-            Self::SecondPiece => ([2, 0, 0], [1, 1, 2], 2),
-            Self::Manifest => ([3, 0, 0], [1, 1, 2], 2),
-            Self::Head => ([4, 0, 0], [1, 1, 2], 2),
-            Self::Acknowledgment => ([4, 0, 0], [3, 1, 2], 1),
-            Self::SiblingPiece => ([4, 1, 0], [3, 1, 2], 1),
+            Self::FirstPiece | Self::SiblingPiece => ([1, 1, 0], [1, 1, 2], 2),
+            Self::SecondPiece => ([2, 2, 0], [1, 1, 2], 2),
+            Self::Manifest => ([3, 2, 0], [1, 1, 2], 2),
+            Self::Head => ([4, 2, 0], [1, 1, 2], 2),
+            Self::Acknowledgment => ([4, 2, 0], [3, 1, 2], 1),
             Self::Cleanup => ([4, 4, 0], [3, 3, 2], 0),
         }
     }
@@ -220,7 +219,7 @@ async fn restart_at(stop: StopAt) -> Result<()> {
         );
         assert_eq!(piece_files(&fx.cfg, at)?, [] as [PathBuf; 0]);
     }
-    assert_eq!(fs::read_dir(publication_dir(&fx.cfg, "t"))?.count(), 2);
+    assert_eq!(fs::read_dir(publication_dir(&fx.cfg, "t"))?.count(), 3);
     Ok(())
 }
 
@@ -480,11 +479,10 @@ async fn conflict_at(kind: &str) -> Result<()> {
     assert!(catalog.head_evidence(a, 2)?.ours.is_some());
 
     let namespace = namespace_dir(fx.dests.first().context("first disk")?)?;
-    let foreign = fs::read_dir(namespace.join(kind))?
-        .next()
-        .context("no shard")??
-        .path();
-    let path = fs::read_dir(foreign)?.next().context("no object")??.path();
+    let path = files_below(&namespace.join(kind))?
+        .into_iter()
+        .find_map(|(path, bytes)| (bytes == b"foreign object").then_some(path))
+        .context("missing foreign object")?;
     assert_eq!(fs::read(&path)?, b"foreign object");
     let report = repair(&fx).await?;
     assert!(report.troubles.is_empty(), "{:?}", report.troubles);
@@ -551,7 +549,16 @@ async fn flip_page(compacting: bool) -> Result<()> {
     let fx = setup(1).await?;
     if compacting {
         pad(&fx)?;
-        paged(run_again(&fx)).await?;
+        let [old] = fx
+            .catalog()?
+            .credited_publications()?
+            .try_into()
+            .map_err(|_| anyhow!("expected one credit"))?;
+        {
+            let _lock = fx.lock()?;
+            fx.catalog()?.require_fresh_publication(old.dest_id)?;
+        }
+        run_again(&fx).await?;
     }
     let catalog = fx.catalog()?;
     let previous = catalog.credited_publications()?;
@@ -571,14 +578,8 @@ async fn flip_page(compacting: bool) -> Result<()> {
                         .open(path)?
                         .set_len(100 * u64::from(PAGE_SIZE))?;
                 }
-                Event::Hashed(path) => {
-                    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-                    let offset = (page - 1) * u64::from(PAGE_SIZE);
-                    let mut byte = [0];
-                    file.read_exact_at(&mut byte, offset)?;
-                    let [old] = byte;
-                    file.write_all_at(&[old ^ 1], offset)?;
-                }
+                // Ensure the selected page differs from its credited slot.
+                Event::Snapshot(path) | Event::Hashed(path) => flip_snapshot_byte(&path, page)?,
                 _ => {}
             }
             Ok(())
@@ -586,9 +587,13 @@ async fn flip_page(compacting: bool) -> Result<()> {
         run_again(&fx),
     )
     .await?;
-    assert!(matches!(run.destinations.as_slice(), [outcome]
+    assert!(
+        matches!(run.destinations.as_slice(), [outcome]
         if matches!(&outcome.outcome, crate::engine::run::DestinationOutcome::Failed(reason)
-            if reason.contains(&format!("page {page} changed after hashing")))));
+            if reason.contains(&format!("page {page} changed after hashing")))),
+        "{:?}",
+        run.destinations
+    );
     assert_eq!(catalog.credited_publications()?, previous);
     assert!(
         catalog
@@ -605,11 +610,21 @@ async fn flip_page(compacting: bool) -> Result<()> {
     Ok(())
 }
 
+fn flip_snapshot_byte(path: &Path, page: u64) -> Result<()> {
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let offset = (page - 1) * u64::from(PAGE_SIZE);
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, offset)?;
+    let [old] = byte;
+    file.write_all_at(&[old ^ 1], offset)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn paged_publication_reuses_confirmed_pieces_and_resumes_before_new_run_work() -> Result<()> {
     let fx = setup(1).await?;
     pad(&fx)?;
-    paged(run_again(&fx)).await?;
+    run_again(&fx).await?;
     let catalog = fx.catalog()?;
     let [credit] = catalog
         .credited_publications()?
@@ -632,7 +647,7 @@ async fn paged_publication_reuses_confirmed_pieces_and_resumes_before_new_run_wo
         .try_into()
         .map_err(|_| anyhow!("expected one attempt"))?;
     assert!(attempt.publication.base.is_some_and(
-        |base| base.generation == credit.generation && Some(base.digest) == credit.state_digest
+        |base| base.generation == credit.generation && base.digest == credit.state_digest
     ));
     assert_eq!(piece_files(&fx.cfg, attempt)?.len(), 1);
     assert_eq!(catalog.latest_version()?, Some(3));
@@ -775,7 +790,7 @@ async fn paged_publication_sweep_keeps_foreign_names() -> Result<()> {
     for path in &stopped {
         assert!(!path.exists(), "{}", path.to_string_lossy());
     }
-    paged(run_again(&fx)).await?;
+    run_again(&fx).await?;
     assert_eq!(acked(&fx)?, [3]);
     for path in &foreign {
         assert_eq!(fs::read(path)?, b"personal notes");
@@ -821,7 +836,7 @@ async fn paged_publication_lost_credited_state_requires_fresh_pieces() -> Result
 async fn lost_state(credited: bool, corrupt: bool) -> Result<()> {
     let fx = setup(1).await?;
     pad(&fx)?;
-    paged(run_again(&fx)).await?;
+    run_again(&fx).await?;
     let catalog = fx.catalog()?;
     let [base] = catalog
         .credited_publications()?
@@ -1003,8 +1018,10 @@ async fn paged_publication_uncertain_create_retries_exact_kept_objects() -> Resu
         anyhow::bail!("expected two disks");
     };
     let blocked = namespace_dir(first)?.join("catalog-manifests");
+    let aside = fx.tmp.path().join("prior-manifests");
+    fs::rename(&blocked, &aside)?;
     fs::write(&blocked, b"blocks directory creation")?;
-    paged(run_again(&fx)).await?;
+    run_again(&fx).await?;
     assert_eq!(acked(&fx)?, [1, 2]);
     assert_eq!(sealed(&fx)?, [false, true]);
     assert_eq!(catalog.owed_publication(&[a.id, b.id])?, [a.id]);
@@ -1018,7 +1035,8 @@ async fn paged_publication_uncertain_create_retries_exact_kept_objects() -> Resu
     assert_eq!(generations_at(&fx, 0, "heads")?, [1]);
     assert_eq!(generations_at(&fx, 1, "heads")?, [1, 2]);
     assert_eq!(fs::read(&blocked)?, b"blocks directory creation");
-    fs::remove_file(blocked)?;
+    fs::remove_file(&blocked)?;
+    fs::rename(aside, blocked)?;
     for (path, bytes) in &expected {
         if path
             .parent()
@@ -1057,7 +1075,7 @@ async fn paged_publication_declines_an_uncredited_base_on_resume() -> Result<()>
 async fn resume_after_withdrawal(stale: bool) -> Result<()> {
     let fx = setup(1).await?;
     pad(&fx)?;
-    paged(run_again(&fx)).await?;
+    run_again(&fx).await?;
     let catalog = fx.catalog()?;
     let [pending] = stop_after_keep(&fx)
         .await?

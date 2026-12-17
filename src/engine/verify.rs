@@ -532,20 +532,6 @@ async fn check_credited(
     found: &mut Published,
 ) -> Result<()> {
     let generation = Generation::new(credit.generation)?;
-    let paged = credit.state_digest.is_some();
-    let (what, key, head_len) = if paged {
-        (
-            "manifest",
-            ObjectKey::CatalogManifest(credit.catalog),
-            PAGED_HEAD_LEN,
-        )
-    } else {
-        (
-            "catalog",
-            ObjectKey::Catalog(generation),
-            crate::engine::published::HEAD_LEN,
-        )
-    };
     let before = found.troubles.len();
     let mut checked = ClosureCheck {
         dest,
@@ -555,32 +541,39 @@ async fn check_credited(
         troubles: &mut found.troubles,
     };
     let mut lost_pieces = recorder.map(|_| local.1.bounded_spool(4096));
-    checked.object(what, &key, credit.catalog).await;
+    checked
+        .object(
+            "manifest",
+            &ObjectKey::CatalogManifest(credit.manifest),
+            credit.manifest,
+        )
+        .await;
     checked
         .object(
             "head",
             &ObjectKey::Head(generation),
             BlobDigest {
-                len: head_len as u64,
+                len: PAGED_HEAD_LEN as u64,
                 hash: credit.head,
             },
         )
         .await;
-    let mut missing_evidence = false;
-    if let Some(digest) = credit.state_digest {
-        match credited_closure(local.0, local.1, credit, digest).await {
-            Evidence::Valid(closure) => {
-                checked.pieces(&closure, &mut lost_pieces).await;
-            }
-            Evidence::Lost => missing_evidence = true,
-            Evidence::Unread(err) => checked.troubles.push(format!(
+    let missing_evidence = match credited_closure(local.0, local.1, credit).await {
+        Evidence::Valid(closure) => {
+            checked.pieces(&closure, &mut lost_pieces).await;
+            false
+        }
+        Evidence::Lost => true,
+        Evidence::Unread(err) => {
+            checked.troubles.push(format!(
                 "{}: cannot read the local publication state for generation {generation}: {err:#}",
                 dest.name
-            )),
+            ));
+            false
         }
-    }
+    };
     #[cfg(test)]
-    if paged && recorder.is_none() {
+    if recorder.is_none() {
         crate::engine::publish::paged_testing::hit(
             crate::engine::publish::paged_testing::Event::CheckedCredit(dest.id, credit.generation),
         )?;
@@ -600,7 +593,7 @@ async fn check_credited(
             generation: credit.generation,
             what: lost,
         });
-    } else if paged && checked.troubles.len() != before {
+    } else if checked.troubles.len() != before {
         found.blocked.insert(dest.id);
     }
     if missing_evidence && (!has_loss || recorder.is_none()) {
@@ -899,8 +892,7 @@ async fn publish_repair(
     report: &mut VerifyReport,
 ) -> Result<()> {
     let outcome = publish(publisher, outlets).await?;
-    // Put right where a newer publication than the lost one went through,
-    // the one taken up before the checks or this one.
+    // A newer confirmed publication puts the lost generation right.
     let credits = publisher.recorder.call(SqliteCatalog::destinations).await?;
     for lost in lost {
         let replaced = credits.iter().any(|destination| {
@@ -1151,7 +1143,7 @@ mod tests {
         let digest = BlobDigest::of(&bytes);
         let generation = Generation::new(1)?;
         let head = ObjectKey::Head(generation);
-        let catalog = ObjectKey::Catalog(generation);
+        let catalog = ObjectKey::CatalogManifest(digest);
         for key in [&head, &catalog] {
             store
                 .create_spooled(key, &Spooled::of(bytes.clone()))
@@ -1894,11 +1886,12 @@ mod tests {
     }
 
     /// What the publication directory keeps.
-    fn kept(fx: &Fixture) -> Result<Vec<String>> {
+    fn kept_ciphertext(fx: &Fixture) -> Result<Vec<String>> {
         let directory = crate::engine::publish::publication_dir(&fx.cfg, "t");
         let mut names = fs::read_dir(directory)?
             .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
             .collect::<Result<Vec<_>>>()?;
+        names.retain(|name| Path::new(name).extension() != Some(std::ffi::OsStr::new("state")));
         names.sort();
         Ok(names)
     }
@@ -1916,20 +1909,88 @@ mod tests {
             .collect())
     }
 
-    /// Put `bytes` at destination `dest` as the object `name` of the backup's
-    /// namespace (`catalog/7`), as another host could have.
-    fn put_object(fx: &Fixture, dest: usize, name: &str, bytes: &[u8]) -> Result<()> {
-        let path = crate::engine::testing::namespace_dir(
-            fx.dests
-                .get(dest)
-                .ok_or_else(|| anyhow!("no destination {dest}"))?,
-        )?
-        .join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, bytes)?;
-        Ok(())
+    fn manifest_path(namespace: &Path, digest: BlobDigest) -> Result<PathBuf> {
+        let hash = hex::encode(digest.hash);
+        Ok(namespace
+            .join("catalog-manifests")
+            .join(hash.get(..2).context("no shard")?)
+            .join(hash))
+    }
+
+    fn manifest_at(fx: &Fixture, dest: usize, generation: u64) -> Result<PathBuf> {
+        use crate::engine::catalog_pages::head::Head;
+        let namespace =
+            crate::engine::testing::namespace_dir(fx.dests.get(dest).context("missing disk")?)?;
+        let ident = fx
+            .catalog()?
+            .destinations()?
+            .get(dest)
+            .and_then(|dest| dest.ident)
+            .context("missing identity")?;
+        let head = Head::decode(
+            &fx.keys.catalog_key,
+            &fs::read(namespace.join("heads").join(generation.to_string()))?,
+            Generation::new(generation)?,
+            ident,
+        )?;
+        manifest_path(&namespace, head.manifest)
+    }
+
+    fn pending_manifest(
+        fx: &Fixture,
+        generation: u64,
+    ) -> Result<(PendingPagedPublication, PathBuf)> {
+        let at = fx
+            .catalog()?
+            .pending_paged_publications()?
+            .into_iter()
+            .find(|at| at.generation == generation)
+            .context("no pending publication")?;
+        let path = crate::engine::publish::publication_dir(&fx.cfg, "t")
+            .join(format!("{generation}.{}.manifest", at.publication.dest_id));
+        Ok((at, path))
+    }
+
+    async fn conflict_on_manifest<T>(
+        fx: &Fixture,
+        dest: usize,
+        generation: u64,
+        future: impl Future<Output = Result<T>>,
+    ) -> Result<(T, PathBuf)> {
+        use crate::engine::publish::paged_testing::{Event, with_hook};
+        let id = fx
+            .catalog()?
+            .destinations()?
+            .get(dest)
+            .context("missing destination")?
+            .id;
+        let namespace =
+            crate::engine::testing::namespace_dir(fx.dests.get(dest).context("missing disk")?)?;
+        let directory = crate::engine::publish::publication_dir(&fx.cfg, "t");
+        let kept = directory.join(format!("{generation}.{id}.manifest"));
+        let placed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let remembered = placed.clone();
+        let ran = with_hook(
+            move |event| {
+                if event == Event::Kept {
+                    let path = manifest_path(&namespace, BlobDigest::of(&fs::read(&kept)?))?;
+                    fs::create_dir_all(path.parent().context("no shard")?)?;
+                    fs::write(&path, b"left by another host")?;
+                    *remembered
+                        .lock()
+                        .map_err(|_| anyhow!("conflict path lock"))? = Some(path);
+                }
+                Ok(())
+            },
+            future,
+        )
+        .await?;
+        let path = placed
+            .lock()
+            .map_err(|_| anyhow!("conflict path lock"))?
+            .take()
+            .context("manifest conflict was not placed")?;
+        Ok((ran, path))
     }
 
     /// Every run publishes the catalog at each destination: a generation of
@@ -1940,7 +2001,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_publishes_the_catalog_at_every_destination() -> Result<()> {
         use crate::{
-            engine::published::{Head, open_catalog},
+            engine::catalog_pages::{head::Head, recovery::assemble},
             storage::Generation,
         };
 
@@ -1951,46 +2012,39 @@ mod tests {
             .ok_or_else(|| anyhow!("no version"))?;
         for dest in 0..2 {
             assert_eq!(generations_at(&fx, dest, "heads")?, vec![1]);
-            assert_eq!(generations_at(&fx, dest, "catalog")?, vec![1]);
+            assert!(manifest_at(&fx, dest, 1)?.is_file());
         }
         assert_eq!(acked(&fx)?, vec![1, 1]);
         assert_eq!(sealed(&fx)?, vec![true, true]);
-        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert_eq!(kept_ciphertext(&fx)?, Vec::<String>::new());
 
         let namespace = crate::engine::testing::namespace_dir(
             fx.dests.first().ok_or_else(|| anyhow!("no destination"))?,
         )?;
-        let key = &*fx.keys.catalog_key;
-        let head = Head::decode(
-            key,
-            &fs::read(namespace.join("heads/1"))?,
-            Generation::new(1)?,
-        )?;
-        let sealed_catalog = fs::read(namespace.join("catalog/1"))?;
-        assert_eq!(head.version, u64::try_from(latest)?);
         let ident = catalog
             .destinations()?
             .first()
             .and_then(|destination| destination.ident)
-            .ok_or_else(|| anyhow!("no identity"))?;
-        assert_eq!(head.destination, ident);
-        assert_eq!(
-            BlobDigest::of(&sealed_catalog),
-            BlobDigest {
-                len: head.catalog_len,
-                hash: head.catalog_digest
-            }
-        );
-        let private_key = crate::utils::crypto::backup_keys(&fx.mnemonic)?.private_key;
-        let opened = open_catalog(
-            &Spooled::of(sealed_catalog),
-            &private_key,
-            key,
+            .context("no identity")?;
+        let head = Head::decode(
+            &fx.keys.catalog_key,
+            &fs::read(namespace.join("heads/1"))?,
             Generation::new(1)?,
-            Vec::new(),
+            ident,
         )?;
+        let sealed_manifest = fs::read(manifest_at(&fx, 0, 1)?)?;
+        assert_eq!(head.version, u64::try_from(latest)?);
+        assert_eq!(head.destination, ident);
+        assert_eq!(BlobDigest::of(&sealed_manifest), head.manifest);
+        let keys = crate::utils::crypto::backup_keys(&fx.mnemonic)?;
         let file = fx.cfg.join("opened.db");
-        fs::write(&file, opened)?;
+        let output = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&file)?;
+        let store = crate::storage::local::LocalStore::new(namespace);
+        drop(assemble(&store, head, &keys, &Scratch::new(&fx.cfg), output).await?);
         assert_eq!(
             SqliteCatalog::open_to_read(&file)?.latest_version()?,
             Some(latest)
@@ -2054,7 +2108,17 @@ mod tests {
         assert_eq!(outcomes, vec![false, true]);
         assert_eq!(acked(&fx)?, vec![2, 1]);
         assert_eq!(sealed(&fx)?, vec![true, false]);
-        assert_eq!(kept(&fx)?, vec!["2.catalog".to_string()]);
+        let (_, manifest) = pending_manifest(&fx, 2)?;
+        let kept = kept_ciphertext(&fx)?;
+        assert!(
+            kept.iter()
+                .any(|name| Some(name.as_str())
+                    == manifest.file_name().and_then(|name| name.to_str()))
+        );
+        assert!(
+            kept.iter()
+                .any(|name| Path::new(name).extension() == Some(std::ffi::OsStr::new("piece")))
+        );
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
@@ -2062,7 +2126,7 @@ mod tests {
         assert_eq!(sealed(&fx)?, vec![true, true]);
         assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
         assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 2]);
-        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert_eq!(kept_ciphertext(&fx)?, Vec::<String>::new());
 
         Ok(())
     }
@@ -2083,15 +2147,15 @@ mod tests {
         let ran = run_again(&fx).await;
         allow_writes(&heads)?;
         ran?;
-        fs::remove_file(crate::engine::publish::publication_dir(&fx.cfg, "t").join("2.catalog"))?;
+        fs::remove_file(pending_manifest(&fx, 2)?.1)?;
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
-        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2, 3]);
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
         assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 3]);
-        assert_eq!(acked(&fx)?, vec![3, 3]);
+        assert_eq!(acked(&fx)?, vec![2, 3]);
         assert_eq!(sealed(&fx)?, vec![true, true]);
-        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert_eq!(kept_ciphertext(&fx)?, Vec::<String>::new());
 
         Ok(())
     }
@@ -2113,13 +2177,22 @@ mod tests {
         let ran = run_again(&fx).await;
         allow_writes(&heads)?;
         ran?;
-        assert_eq!(kept(&fx)?, vec!["2.catalog".to_string()]);
-        let catalog = crate::engine::testing::namespace_dir(
-            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
-        )?
-        .join("catalog/2");
-        fs::remove_file(&catalog)?;
-        put_object(&fx, 1, "catalog/2", b"not the catalog of generation 2")?;
+        let (_, manifest) = pending_manifest(&fx, 2)?;
+        let kept = kept_ciphertext(&fx)?;
+        assert!(
+            kept.iter()
+                .any(|name| Some(name.as_str())
+                    == manifest.file_name().and_then(|name| name.to_str()))
+        );
+        assert!(
+            kept.iter()
+                .any(|name| Path::new(name).extension() == Some(std::ffi::OsStr::new("piece")))
+        );
+        let (at, _) = pending_manifest(&fx, 2)?;
+        let namespace =
+            crate::engine::testing::namespace_dir(fx.dests.get(1).context("missing disk")?)?;
+        let catalog = manifest_path(&namespace, at.publication.manifest)?;
+        fs::write(&catalog, b"not the manifest of generation 2")?;
 
         let result = run_again(&fx).await?;
         let outcomes: Vec<bool> = result
@@ -2131,10 +2204,10 @@ mod tests {
         assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 3]);
         assert_eq!(acked(&fx)?, vec![3, 3]);
         assert_eq!(sealed(&fx)?, vec![true, true]);
-        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert_eq!(kept_ciphertext(&fx)?, Vec::<String>::new());
         assert_eq!(
             fs::read(&catalog)?,
-            b"not the catalog of generation 2",
+            b"not the manifest of generation 2",
             "an object that was not written is left as it is"
         );
 
@@ -2149,17 +2222,12 @@ mod tests {
     #[tokio::test]
     async fn an_object_at_the_name_of_a_catalog_holds_back_only_its_destination() -> Result<()> {
         let fx = setup(2).await?;
-        let last = crate::db::sqlite::GENERATION_MAX;
-        put_object(&fx, 0, "catalog/2", b"left by another host")?;
-        put_object(
-            &fx,
-            1,
-            &format!("catalog/{}", last - 1),
-            b"one below the last",
-        )?;
-        put_object(&fx, 1, &format!("catalog/{last}"), b"the last one")?;
-
-        let result = run_again(&fx).await?;
+        let namespace =
+            crate::engine::testing::namespace_dir(fx.dests.get(1).context("missing disk")?)?;
+        let unrelated = manifest_path(&namespace, BlobDigest::of(b"no head"))?;
+        fs::create_dir_all(unrelated.parent().context("missing shard")?)?;
+        fs::write(&unrelated, b"no head")?;
+        let (result, conflict) = conflict_on_manifest(&fx, 0, 2, run_again(&fx)).await?;
         let outcomes: Vec<bool> = result
             .destinations
             .iter()
@@ -2180,14 +2248,9 @@ mod tests {
         assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 2, 3]);
         assert_eq!(acked(&fx)?, vec![3, 3]);
         assert_eq!(sealed(&fx)?, vec![true, true]);
-        assert_eq!(kept(&fx)?, Vec::<String>::new());
-        let namespace = crate::engine::testing::namespace_dir(
-            fx.dests.first().ok_or_else(|| anyhow!("no destination"))?,
-        )?;
-        assert_eq!(
-            fs::read(namespace.join("catalog/2"))?,
-            b"left by another host"
-        );
+        assert_eq!(kept_ciphertext(&fx)?, Vec::<String>::new());
+        assert_eq!(fs::read(conflict)?, b"left by another host");
+        assert_eq!(fs::read(unrelated)?, b"no head");
 
         Ok(())
     }
@@ -2202,7 +2265,7 @@ mod tests {
         let catalog = fx.catalog()?;
         let before = catalog.credited_publications()?;
         assert!(matches!(before.as_slice(), [credit]
-            if credit.generation == 2 && credit.state_digest == Some(paged.state_digest)));
+            if credit.generation == 2 && credit.state_digest == paged.state_digest));
         assert_eq!(
             catalog.without_latest_catalog(&[paged.dest_id])?,
             Vec::<i64>::new()
@@ -2229,7 +2292,7 @@ mod tests {
         );
         assert!(
             matches!(catalog.credited_publications()?.as_slice(), [credit]
-            if credit.generation == 3 && credit.state_digest.is_none())
+            if credit.generation == 3 && !credit.fresh_required)
         );
         assert_eq!(
             catalog.without_latest_catalog(&[paged.dest_id])?,
@@ -2252,11 +2315,16 @@ mod tests {
         run_again(&fx).await?;
         let (_, path) = stage_paged(&fx.cfg, 3, true).await?;
         fs::remove_file(path)?;
-        put_object(&fx, 0, "catalog/4", b"left by another host")?;
 
         let catalog = fx.catalog()?;
         let before = catalog.credited_publications()?;
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        let (repaired, _) = conflict_on_manifest(
+            &fx,
+            0,
+            4,
+            verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())),
+        )
+        .await?;
         assert_eq!(repaired.lost_catalogs, Vec::<String>::new());
         assert_eq!(repaired.republished, Vec::<String>::new());
         assert!(matches!(repaired.republish_requested.as_slice(), [request]
@@ -2435,10 +2503,7 @@ mod tests {
     #[tokio::test]
     async fn a_published_catalog_that_is_lost_is_published_again() -> Result<()> {
         let fx = setup(2).await?;
-        let namespace = crate::engine::testing::namespace_dir(
-            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
-        )?;
-        let catalog = namespace.join("catalog/1");
+        let catalog = manifest_at(&fx, 1, 1)?;
 
         // Other bytes of the same length: only a check that reads them sees it.
         let mut bytes = fs::read(&catalog)?;
@@ -2455,7 +2520,7 @@ mod tests {
             report
                 .lost_catalogs
                 .iter()
-                .all(|lost| lost.contains("catalog 1 is damaged")),
+                .all(|lost| lost.contains("manifest 1 is damaged")),
             "{:?}",
             report.lost_catalogs
         );
@@ -2466,7 +2531,7 @@ mod tests {
             report
                 .lost_catalogs
                 .iter()
-                .all(|lost| lost.contains("catalog 1 is gone")),
+                .all(|lost| lost.contains("manifest 1 is gone")),
             "{:?}",
             report.lost_catalogs
         );
@@ -2477,9 +2542,9 @@ mod tests {
         assert_eq!(report.republished.len(), 1);
         assert_eq!(report.lost_catalogs, Vec::<String>::new());
         assert_eq!(report.troubles, Vec::<String>::new());
-        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1, 2]);
-        assert_eq!(generations_at(&fx, 1, "catalog")?, vec![2]);
-        assert_eq!(acked(&fx)?, vec![2, 2]);
+        assert_eq!(generations_at(&fx, 0, "heads")?, vec![1]);
+        assert!(manifest_at(&fx, 1, 2)?.is_file());
+        assert_eq!(acked(&fx)?, vec![1, 2]);
         assert_eq!(sealed(&fx)?, vec![true, true]);
 
         let report = deep_check(&fx).await?;
@@ -2498,8 +2563,8 @@ mod tests {
         let namespace = crate::engine::testing::namespace_dir(
             fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
         )?;
-        fs::remove_file(namespace.join("catalog/1"))?;
-        let catalogs = namespace.join("catalog");
+        fs::remove_file(manifest_at(&fx, 1, 1)?)?;
+        let catalogs = namespace.join("catalog-manifests");
         if !deny_writes(&catalogs)? {
             return Ok(());
         }
@@ -2517,7 +2582,7 @@ mod tests {
             "{:?}",
             repaired.troubles
         );
-        assert_eq!(acked(&fx)?, vec![2, 0]);
+        assert_eq!(acked(&fx)?, vec![1, 0]);
         assert_eq!(sealed(&fx)?, vec![true, false]);
         let checked = checked?;
         assert_eq!(
@@ -2538,8 +2603,8 @@ mod tests {
         // The publication that did not go through there is taken up.
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
-        assert_eq!(acked(&fx)?, vec![2, 2]);
-        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert_eq!(acked(&fx)?, vec![1, 2]);
+        assert_eq!(kept_ciphertext(&fx)?, Vec::<String>::new());
         let checked = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!(checked.lost_catalogs, Vec::<String>::new());
 
@@ -2660,34 +2725,6 @@ mod tests {
         Ok(())
     }
 
-    /// A lost catalog that the publication taken up before the checks
-    /// replaces is put right: the repair says so, and succeeds.
-    #[tokio::test]
-    async fn a_lost_catalog_replaced_by_a_pending_publication_is_put_right() -> Result<()> {
-        let fx = setup(2).await?;
-        let namespace = crate::engine::testing::namespace_dir(
-            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
-        )?;
-        let heads = namespace.join("heads");
-        if !deny_writes(&heads)? {
-            return Ok(());
-        }
-        let ran = run_again(&fx).await;
-        allow_writes(&heads)?;
-        ran?;
-        assert_eq!(acked(&fx)?, vec![2, 1]);
-        fs::remove_file(namespace.join("catalog/1"))?;
-
-        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!(report.republished.len(), 1, "{:?}", report.lost_catalogs);
-        assert_eq!(report.lost_catalogs, Vec::<String>::new());
-        assert_eq!(report.troubles, Vec::<String>::new());
-        assert_eq!(acked(&fx)?, vec![2, 2]);
-        assert_eq!(sealed(&fx)?, vec![true, true]);
-
-        Ok(())
-    }
-
     /// A destination that is removed changes what the others hold on record,
     /// not what can be recovered from them: a check finds nothing lacking at
     /// the one that is left. One that is added lacks the latest version
@@ -2725,10 +2762,7 @@ mod tests {
     #[tokio::test]
     async fn a_repair_without_its_temporary_directory_records_nothing() -> Result<()> {
         let fx = setup(2).await?;
-        let namespace = crate::engine::testing::namespace_dir(
-            fx.dests.get(1).ok_or_else(|| anyhow!("no destination"))?,
-        )?;
-        fs::remove_file(namespace.join("catalog/1"))?;
+        fs::remove_file(manifest_at(&fx, 1, 1)?)?;
         let missing = fx.cfg.join("no such directory");
         let repaired = verify_to(
             &fx.cfg,
@@ -2809,12 +2843,12 @@ mod tests {
         allow_writes(&heads)?;
         ran?;
         let directory = crate::engine::publish::publication_dir(&fx.cfg, "t");
-        let kept_file = directory.join("2.catalog");
+        let kept_file = pending_manifest(&fx, 2)?.1;
         let target = fx.cfg.join("kept elsewhere");
         fs::rename(&kept_file, &target)?;
         std::os::unix::fs::symlink(&target, &kept_file)?;
         // Left behind by a command that settled its publication and stopped.
-        fs::write(directory.join("1.catalog"), b"settled")?;
+        fs::write(directory.join("1.1.manifest"), b"settled")?;
         let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
         fx.store(0)?.remove(&id)?;
 
@@ -2823,7 +2857,7 @@ mod tests {
         assert_eq!(report.repaired_by_copy, 1);
         assert_eq!(generations_at(&fx, 1, "heads")?, vec![1, 3]);
         assert_eq!(acked(&fx)?, vec![3, 3]);
-        assert_eq!(kept(&fx)?, Vec::<String>::new());
+        assert_eq!(kept_ciphertext(&fx)?, Vec::<String>::new());
         assert!(target.exists(), "what a link leads to is left as it is");
 
         Ok(())

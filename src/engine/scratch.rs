@@ -87,7 +87,6 @@ impl ScratchDirectory {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn database_file(&self) -> Result<fs::File> {
         self.check_name()?;
         let (name, file) = self

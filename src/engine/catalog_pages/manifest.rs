@@ -81,7 +81,6 @@ impl Run {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn write(self, out: &mut impl Write) -> Result<()> {
         let mut bytes = [0; RUN_LEN];
         let (piece, tail) = bytes.split_at_mut(4);
@@ -285,7 +284,6 @@ impl Write for ManifestOutput {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn seal_manifest(
     image: Image,
     pieces: &[Piece],

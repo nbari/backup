@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     storage::{
-        AlreadyThere, BlobStore, Namespace, NotItsEncoding, Numbered, ObjectKey, OtherDigest,
-        OtherLength, PackHash, contract, spool::Scratch, spool::Spooled,
+        AlreadyThere, BlobStore, Namespace, NotItsEncoding, ObjectKey, OtherDigest, OtherLength,
+        PackHash, contract, spool::Scratch, spool::Spooled,
     },
     utils::hash::BlobDigest,
 };
@@ -270,10 +270,7 @@ async fn a_page_that_does_not_answer_its_request_fails_the_listing() -> Result<(
             .await?;
     }
     assert_eq!(
-        store
-            .highest(Numbered::Heads)
-            .await?
-            .map(super::super::Generation::get),
+        store.highest().await?.map(super::super::Generation::get),
         Some(5)
     );
     // A later page that does not echo the token sent.
@@ -287,13 +284,13 @@ async fn a_page_that_does_not_answer_its_request_fails_the_listing() -> Result<(
                 .into(),
         )
     });
-    let err = store.highest(Numbered::Heads).await.unwrap_err();
+    let err = store.highest().await.unwrap_err();
     assert!(matches!(kind(&err), Some(Kind::Protocol(_))), "{err:#}");
     // A name that is not a generation where only generations are.
     mock.hook(|_, _| None);
-    let stray = format!("{}x", store.root().numbered(Numbered::Heads));
+    let stray = format!("{}x", store.root().heads());
     mock.state().objects.insert(stray, b"x".to_vec());
-    assert!(store.highest(Numbered::Heads).await.is_err());
+    assert!(store.highest().await.is_err());
     Ok(())
 }
 
@@ -779,7 +776,9 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
         store.name(&key),
         store.name(&ObjectKey::Marker),
         store.name(&ObjectKey::Head(crate::storage::Generation::new(1)?)),
-        store.name(&ObjectKey::Catalog(crate::storage::Generation::new(1)?)),
+        store.name(&ObjectKey::CatalogManifest(
+            crate::utils::hash::BlobDigest::of(b"manifest"),
+        )),
     ];
     for name in &names {
         // The provider's own error is not shown: only its kind.

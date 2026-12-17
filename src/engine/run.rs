@@ -4103,9 +4103,7 @@ mod tests {
         let first = backup.run().await?;
         let catalog = backup.catalog()?;
         let credits = catalog.credited_publications()?;
-        assert!(
-            matches!(credits.as_slice(), [credit] if credit.generation == 1 && credit.state_digest.is_none())
-        );
+        assert!(matches!(credits.as_slice(), [credit] if credit.generation == 1));
         let (paged, path) = stage_paged(&backup.cfg, 2, false).await?;
         fs::remove_file(path)?;
         let unchanged = backup.run().await?;
@@ -4117,9 +4115,7 @@ mod tests {
             Some(paged.head)
         );
         let credits = catalog.credited_publications()?;
-        assert!(
-            matches!(credits.as_slice(), [credit] if credit.generation == 3 && credit.state_digest.is_none())
-        );
+        assert!(matches!(credits.as_slice(), [credit] if credit.generation == 3));
 
         fs::write(backup.src.join("a.txt"), b"changed")?;
         let changed = backup.run().await?;
@@ -5321,7 +5317,7 @@ mod tests {
         let publishing = cfg.join(".other.publish");
         fs::create_dir_all(&publishing)?;
         fs::write(publishing.join("snapshot"), b"a catalog being sealed")?;
-        fs::write(publishing.join("4.catalog"), b"a sealed catalog")?;
+        fs::write(publishing.join("4.1.manifest"), b"a sealed manifest")?;
         let short_publication = cfg.join(".publish");
         let empty_backup_name = cfg.join("..publish");
         let bare_scratch_prefix = cfg.join(".backup-scratch-");
@@ -5519,15 +5515,6 @@ mod tests {
 
     #[tokio::test]
     async fn backfill_from_a_damaged_pack_requires_intact_encodings() -> Result<()> {
-        damaged_pack_backfill(false).await
-    }
-
-    #[tokio::test]
-    async fn paged_publication_proceeds_after_pack_damage_during_run() -> Result<()> {
-        damaged_pack_backfill(true).await
-    }
-
-    async fn damaged_pack_backfill(paged: bool) -> Result<()> {
         for grown in [false, true] {
             let backup = FileBackup::new()?;
             fs::remove_file(&backup.configured_file)?;
@@ -5552,11 +5539,7 @@ mod tests {
             fs::remove_file(&backup.configured_file)?;
             fs::create_dir(&backup.configured_file)?;
 
-            let result = if paged {
-                crate::engine::publish::paged_testing::paged(backup.run()).await?
-            } else {
-                backup.run().await?
-            };
+            let result = backup.run().await?;
             assert_eq!(fs::read(&copy)?, good);
             assert_eq!(fs::read(&original)?, damaged);
             let [holder, recipient] = result.destinations.as_slice() else {
@@ -5566,11 +5549,9 @@ mod tests {
                 matches!(&holder.outcome, DestinationOutcome::Failed(why) if why.contains("is damaged"))
             );
             assert_eq!((recipient.held, recipient.sealed), (grown, grown));
-            if paged {
-                let credits = backup.catalog()?.credited_publications()?;
-                assert!(matches!(credits.as_slice(), [first, second]
-                    if [first, second].iter().all(|credit| credit.generation == 3 && credit.state_digest.is_some())));
-            }
+            let credits = backup.catalog()?.credited_publications()?;
+            assert!(matches!(credits.as_slice(), [first, second]
+                if [first, second].iter().all(|credit| credit.generation == 3)));
             if !grown {
                 assert!(matches!(recipient.outcome, DestinationOutcome::Failed(_)));
             }

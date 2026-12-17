@@ -8,11 +8,6 @@ use crate::{
     storage::{local::LocalStore, spool::Spooled},
 };
 
-pub(super) async fn publish_latest(fx: &Fixture, generation: u64) -> Result<()> {
-    let store = LocalStore::new(namespace_dir(fx.dest(0)?)?);
-    pages::publish_latest(&store, &fx.cfg, &fx.phrase, generation).await
-}
-
 pub(super) async fn publish_snapshot(
     fx: &Fixture,
     snapshot: &Path,
@@ -37,50 +32,39 @@ pub(super) async fn publish_snapshot(
 }
 
 #[tokio::test]
-async fn every_version_restores_from_a_single_whole_or_paged_publication() -> Result<()> {
-    for paged in [false, true] {
-        restore_history(paged).await?;
-    }
-    Ok(())
-}
-
-async fn restore_history(paged: bool) -> Result<()> {
+async fn every_version_restores_from_a_single_paged_publication() -> Result<()> {
     let fx = fixture().await?;
-    let first = fx.tmp.path().join("first");
-    let second = fx.tmp.path().join("second");
-    let third = fx.tmp.path().join("third");
-    let unchanged = fx.tmp.path().join("unchanged");
+    let snapshots = ["first", "unchanged", "second", "third"].map(|name| fx.tmp.path().join(name));
+    let [first, unchanged, second, third] = &snapshots;
+    pages::snapshot(&fx.cfg, first)?;
     let original = crate::engine::testing::tree(&fx.src)?;
-    pages::snapshot(&fx.cfg, &first)?;
     run_in(&fx.cfg).await?;
-    pages::snapshot(&fx.cfg, &unchanged)?;
+    pages::snapshot(&fx.cfg, unchanged)?;
 
     fs::write(fx.src.join("a.txt"), b"changed")?;
     fs::write(fx.src.join("new"), b"added")?;
     let edited = crate::engine::testing::tree(&fx.src)?;
     run_in(&fx.cfg).await?;
-    pages::snapshot(&fx.cfg, &second)?;
+    pages::snapshot(&fx.cfg, second)?;
 
     fs::remove_file(fx.src.join("dir/b.bin"))?;
     let deleted = crate::engine::testing::tree(&fx.src)?;
     run_in(&fx.cfg).await?;
-    pages::snapshot(&fx.cfg, &third)?;
+    pages::snapshot(&fx.cfg, third)?;
 
     let from = fx.dest(0)?;
     let namespace = namespace_dir(from)?;
-    if paged {
-        publish_history(&fx, &namespace, [&first, &unchanged, &second, &third]).await?;
-        fs::remove_dir_all(namespace.join("catalog"))?;
+    check_history(&fx, &namespace).await?;
+    publish_history(&fx, &namespace, [first, unchanged, second, third]).await?;
+    for generation in 5..=8 {
+        fs::remove_file(namespace.join("heads").join(generation.to_string()))?;
     }
     fs::remove_dir_all(&fx.cfg)?;
     fs::remove_dir_all(&fx.src)?;
     fs::remove_dir_all(fx.dest(1)?)?;
     let cfg = fx.other_host("restored-host")?;
     let recovered = fx.recover(&cfg, from, None, &fx.phrase).await?;
-    assert_eq!(
-        (recovered.version, recovered.generation),
-        (4, if paged { 8 } else { 4 })
-    );
+    assert_eq!((recovered.version, recovered.generation), (4, 4));
     assert_eq!(
         SqliteCatalog::open_to_read(&recovered.db_path)?.credited_publications()?,
         []
@@ -123,26 +107,49 @@ async fn publish_history(fx: &Fixture, namespace: &Path, snapshots: [&Path; 4]) 
         }
         baseline = Some(next);
     }
-    // Asking for a whole-file generation can still report a newer paged head.
+    for manifest in earlier_manifests {
+        fs::remove_file(manifest)?;
+    }
+    let earlier = fx.other_host("reuse-host")?;
+    let recovered = fx
+        .recover(&earlier, fx.dest(0)?, Some(8), &fx.phrase)
+        .await?;
+    assert_eq!((recovered.version, recovered.generation), (4, 8));
+    Ok(())
+}
+
+async fn check_history(fx: &Fixture, namespace: &Path) -> Result<()> {
+    let keys = pages::keys(&fx.phrase)?;
+    let ns = Namespace::of(&keys.public_key);
+    let from = fx.dest(0)?;
+    let store = Store::open(DestinationKind::Filesystem, &from.to_string_lossy(), &ns)?
+        .context("missing store")?;
+    let marker = fs::read(namespace.join("destination"))?;
+    let ident = read_marker(&keys.catalog_key, &marker)?;
+    let mut earlier_manifests = Vec::new();
+    for number in 1..=4 {
+        let (head, _) = read_head(&store, &keys, ident, Generation::new(number)?).await?;
+        let path = object_path(namespace, "catalog-manifests", head.manifest)?;
+        assert_eq!(BlobDigest::of(&fs::read(&path)?), head.manifest);
+        if number < 4 {
+            earlier_manifests.push(path);
+        }
+    }
     let earlier = fx.other_host("earlier")?;
     assert_eq!(
-        fx.recover(&earlier, fx.dest(0)?, Some(1), &fx.phrase)
-            .await?
-            .newer,
-        Some(8)
+        fx.recover(&earlier, from, Some(1), &fx.phrase).await?.newer,
+        Some(4)
     );
     let earlier = fx.other_host("earlier-paged")?;
-    let recovered = fx
-        .recover(&earlier, fx.dest(0)?, Some(7), &fx.phrase)
-        .await?;
-    assert_eq!((recovered.version, recovered.newer), (3, Some(8)));
+    let recovered = fx.recover(&earlier, from, Some(3), &fx.phrase).await?;
+    assert_eq!((recovered.version, recovered.newer), (3, Some(4)));
     for manifest in earlier_manifests {
         fs::remove_file(manifest)?;
     }
     Ok(())
 }
 
-fn object_path(namespace: &Path, kind: &str, digest: BlobDigest) -> Result<PathBuf> {
+pub(super) fn object_path(namespace: &Path, kind: &str, digest: BlobDigest) -> Result<PathBuf> {
     let hash = hex::encode(digest.hash);
     Ok(namespace
         .join(kind)
@@ -200,7 +207,7 @@ async fn paged_recovery_authenticates_piece_image_and_head_before_install() -> R
     store
         .create_spooled(&ObjectKey::CatalogManifest(broken.digest()), &broken)
         .await?;
-    let broken_head = PagedHead {
+    let broken_head = Head {
         generation,
         manifest: broken.digest(),
         ..head
@@ -211,7 +218,7 @@ async fn paged_recovery_authenticates_piece_image_and_head_before_install() -> R
     let head_path = namespace.join("heads/2");
     overwrite(
         &head_path,
-        &PagedHead {
+        &Head {
             image_commitment: [0; 32],
             ..head
         }
@@ -235,7 +242,7 @@ async fn paged_recovery_authenticates_piece_image_and_head_before_install() -> R
     Ok(())
 }
 
-async fn put_head(store: &LocalStore, keys: &BackupKeys, head: PagedHead) -> Result<()> {
+async fn put_head(store: &LocalStore, keys: &BackupKeys, head: Head) -> Result<()> {
     store
         .create_spooled(
             &ObjectKey::Head(head.generation),
@@ -315,8 +322,7 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
             format!("{err:#}").contains("changed after hashing"),
             "{err:#}"
         );
-        // Commit 4 will exercise these assertions through publication and
-        // acknowledgment. Here the helper stops in planning and never credits.
+        // The planner must fail before the snapshot can produce a head.
         assert_eq!(catalog.credited_publications()?, credit);
         assert!(!namespace.join("heads/4").exists());
         file.write_all_at(&old, pos)?;
@@ -326,13 +332,13 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
 
 #[tokio::test]
 async fn paged_publication_admits_a_late_recovered_sibling_by_image_commitment() -> Result<()> {
-    use crate::engine::{destination, publish::paged_testing::paged};
+    use crate::engine::destination;
     use crate::storage::Store;
 
     let fx = fixture().await?;
-    paged(run_in(&fx.cfg)).await?;
+    run_in(&fx.cfg).await?;
     fs::write(fx.src.join("a.txt"), b"edited")?;
-    paged(run_in(&fx.cfg)).await?;
+    run_in(&fx.cfg).await?;
     let a = fx.dest(0)?;
     let b = fx.dest(1)?;
     let namespace = namespace_dir(b)?;
@@ -391,10 +397,10 @@ async fn paged_publication_admits_a_late_recovered_sibling_by_image_commitment()
     assert_eq!(admitted.seen, 3);
     assert_eq!(catalog.credited_publications()?, []);
     drop(lock);
-    paged(run_in(&cfg)).await?;
+    run_in(&cfg).await?;
     let credits = catalog.credited_publications()?;
     assert!(matches!(credits.as_slice(), [first, second]
-        if [first, second].iter().all(|credit| credit.generation == 4 && credit.state_digest.is_some())));
+        if [first, second].iter().all(|credit| credit.generation == 4)));
     let original = fs::read(fx.src.join("dir").join("b.bin"))?;
     fs::remove_dir_all(&fx.src)?;
     for (version, bytes) in [(2, b"the first file".as_slice()), (3, b"edited".as_slice())] {

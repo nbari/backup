@@ -95,7 +95,7 @@ fn pack_in_states<'a>(
 
 fn ack(conn: &Connection, dest: i64, generation: i64) -> Result<()> {
     conn.execute(
-        "UPDATE Destinations SET acked_gen = ?2, floor_gen = ?2, floor_head = zeroblob(32)
+        "UPDATE Destinations SET acked_gen = ?2, acked_state_digest = CASE WHEN ?2 > 0 THEN zeroblob(32) END, floor_gen = ?2, floor_head = zeroblob(32)
          WHERE dest_id = ?1",
         params![dest, generation],
     )?;

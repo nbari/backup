@@ -232,22 +232,29 @@ Stored 2 pack(s).
 ```
 
 Every run publishes the catalog at each destination it could use, once the
-version is recorded: the catalog is sealed to the backup's public key and
-stored in the backup's directory there (`catalog/<n>`), with a small tagged
-head that names it (`heads/<n>`); `<n>` grows with each publication. A
-`verify --repair` that changed something publishes too. Nothing that is
-there is written over. A publication that did not reach a destination (a disk
-that filled up or went away half way) is kept, sealed, in `.<name>.publish/`
-in the configuration directory, and the next `run` or `verify --repair`
-finishes it there before it does anything else; that destination is reported
-as failed until then. Leave that directory alone: a kept catalog that is gone
-is given up, and the next command publishes a new one in its place. A run
-never stores what is in it (the skipped-files log says "Catalog being
-published left out"). `backup verify` checks the published catalog at each
-destination too (its size, or with `--deep` its bytes): one that is gone or
-damaged, or a destination where no catalog published there has the latest
-version (a publication there did not go through), makes the check fail, and
-`verify --repair` publishes it there.
+version is recorded. It uploads the SQLite pages that changed since that
+destination's last confirmed publication, sometimes repacking unchanged pages
+to keep recovery bounded. A first publication sends every page.
+`verify --repair` publishes when needed too.
+
+The pages are batched into pieces under `catalog-pieces/<shard>/<hash>`. A
+manifest under `catalog-manifests/<shard>/<hash>` maps the whole catalog to
+its pieces. Both are sealed to the backup's public key. A tagged head at
+`heads/<n>` names the manifest, and `<n>` grows with each publication. The
+head is written last and every object keeps its original bytes.
+
+In the configuration directory, `.<name>.publish/` keeps the page maps used
+to decide what each destination needs, and the sealed pieces and manifests
+of unfinished publications. Leave it alone. The next `run` or
+`verify --repair` takes up an unfinished publication before writing anything
+new there. Missing kept bytes mean a new publication, and a missing
+confirmed map means sending every page again. A run skips this directory
+when backing up a source.
+
+`backup verify` checks the credited head, manifest and pieces by size, or
+reads and checks their bytes with `--deep`. The check fails when an object
+is gone or damaged, or when the latest version lacks publication credit.
+`verify --repair` publishes again where it can.
 
 A run fills a destination with what is backed up *now*. A copied pack can
 also supply chunks needed by older versions. Use `verify --repair` to supply
@@ -343,11 +350,11 @@ What backup assumes of a bucket, and what to set on it:
   which the next run or repair aborts. A lifecycle rule that aborts incomplete
   multipart uploads after a few days keeps a bucket clean of those that
   nothing comes back for.
-- **Versioned buckets.** backup never replaces or deletes a pack, a head or a
-  catalog, so versioning keeps nothing more of them; what a repair writes again
-  is a new object. Objects that no catalog records (a run stopped before it
-  recorded them) stay until they are removed by hand. Each run, repair and enrollment
-  writes a small probe under `.tmp/probe-` in the backup's objects and
+- **Versioned buckets.** Packs, catalog pieces, manifests and heads stay at
+  their original names with their original bytes. A replacement from a
+  repair gets a new object name. Objects that no catalog records stay until
+  they are removed by hand. Each run, repair and enrollment writes a small
+  probe under `.tmp/probe-` in the backup's objects and
   deletes it; in a versioned bucket every probe leaves a noncurrent version
   and a delete marker. A lifecycle rule for that prefix (`<prefix>/<namespace>/.tmp/`)
   that expires noncurrent versions and expired delete markers keeps them
@@ -364,16 +371,17 @@ backup recover mybackup --from /mnt/disk-a --generation 4   # an older publicati
 backup recover mybackup --from s3://aws/my-bucket/backups   # needs the host in s3m's config
 ```
 
-`recover` asks for the recovery mnemonic on the terminal, reads the catalog
-that the last run (or repair) published at that destination, and checks it
-before it uses it: the destination's marker and the head are tagged with a key
-that only the phrase gives, and the head names the sealed catalog by its
-length and hash. A catalog that is damaged, cut short, of another backup or of
-another destination is refused, and nothing is installed. The recovered
-catalog is put in place as the backup's, with its key cache, under a name that
-must be free in the configuration directory, and only if no catalog there is of
-the same backup under another name (it would be a second writer); nothing is
-written at the destination. `restore` works at once.
+`recover` asks for the recovery mnemonic on the terminal and checks the
+destination's marker and the latest head (or the generation you ask for).
+The head names one manifest by length and hash. The manifest tells which
+pieces to fetch from that destination and where their pages go. Recovery
+checks the pieces and the assembled catalog before opening it. Missing,
+damaged or mismatched objects stop recovery before installation.
+
+The recovered catalog and key cache are installed under a free name in the
+configuration directory. If the same backup is already there under another
+name, recovery refuses it. Recovery only reads from the destination, and
+`restore` works at once.
 
 `recover` says which version the destination holds whole. A catalog published
 there can name a version whose chunks did not all get there (a run that could
@@ -397,8 +405,8 @@ be looked at is reported and kept. A detached destination is taken back only
 at a place of its own kind: a disk at a path, an S3 destination at a target.
 
 A backup recovered from an older publication (`--generation`) restores what
-that publication has; runs and repairs leave the destination it came from
-alone, since it holds catalogs newer than the recovered one.
+that publication has. Runs and repairs leave the destination it came from
+alone while it holds a newer head.
 
 Before the recovered backup runs, stop the former host's scheduled runs: a
 backup has one writer. The destination recovered from is not counted as
@@ -729,22 +737,17 @@ Current limits of `restore`:
   is fetched, so a restore that is run again into the same directory reads
   only what is still missing.
 
-Metadata is stored in SQLite under `~/.backup/<name>.db`, with the naming-key
+Metadata is stored in SQLite under `~/.backup/<name>.db`, with the key
 cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries
 are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version opens catalog format 34
-only. A catalog in another format is refused with a message and left
-untouched: that includes the catalogs of 0.4.1 and earlier (0.1.x stored names
-as text, 0.2.0 did not record what each destination holds, 0.3.0 kept a random
-naming key and wrote its objects at the top of a destination, 0.4.0 and 0.4.1
-wrote formats 12 and 13).
-There are no migrations yet: remove `~/.backup/<name>.db` and
-`~/.backup/<name>.wkey` and create the backup again with `backup new`. The
-whole-file objects from earlier formats stay in storage until removed. An
-earlier release cannot open a catalog made by this version.
+The catalog carries a format number. This version requires format 37 and
+leaves older catalogs untouched. Recovery requires a paged publication.
+There are no migrations yet. To start a new backup with `backup new`, use a
+free name or a separate configuration directory. Objects written by an
+earlier release stay at the destination until removed.
 
 Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:
@@ -905,22 +908,21 @@ content-decryption (private) key.
 - **Naming key:** keys the BLAKE3 content identifiers, so the ids stored in the
   catalog are opaque to anyone without it (no known-file confirmation, no
   cross-backup correlation).
-- **Catalog key:** tags the catalogs of the backup, so that a new machine with
-  only the mnemonic can tell a genuine catalog published at a destination from
-  one made by the store or by anyone who holds the public key.
+- **Catalog key:** tags the destination marker and publication heads. A new
+  machine with only the mnemonic can check the head and the manifest it
+  names. The manifest gives the hashes of the pieces.
 - **Key cache:** the naming key and the catalog key are cached in
   `<name>.wkey` (owner-only, never uploaded) so routine runs stay unattended.
   It is bound to the backup's public key, so the cache of another backup is
   refused. Deleting `<name>.wkey` forces a one-time mnemonic prompt, which
   doubles as a recovery-phrase self-test.
-- **What stays plaintext (by design):** file paths and names in the catalog, to
-  keep the metadata browsable as a map. Content download/decrypt is gated behind
+- **What stays plaintext (by design):** file paths and names in the local
+  catalog, so the metadata can be browsed. Decrypting file contents requires
   the mnemonic.
 - **Limitation:** because `<name>.wkey` is a persistent plaintext cache, a local
   root user can read the naming key and de-anonymize the identifiers, and could
-  tag a catalog for the backup. Content is
-  still never decryptable without the mnemonic. Keyring/TPM-backed key storage
-  is future work.
+  tag a publication head for the backup. Content still needs the mnemonic
+  to decrypt. Keyring/TPM-backed key storage is future work.
 
 Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3 (keyed), and
 BIP-39. Keys, and the program's own buffers that plaintext passes through, are
@@ -944,10 +946,10 @@ object repositories only; metadata should remain the source of truth.
 
 ## Platform support
 
-`backup` targets **unix only — Linux, macOS, and FreeBSD**. It relies on unix file
-semantics (owner-only mode bits for the key cache and the sealed catalogs kept for
-publication, and unix file and directory handling at the destinations and in a restore), so Windows is not supported and the build fails there by
-design. Windows users can run it under WSL.
+`backup` targets **unix only — Linux, macOS, and FreeBSD**. It uses owner-only
+permissions for the key cache and local publication directory, and unix file
+and directory handling at the destinations and in a restore. Windows users
+can run it under WSL.
 
 ## Development
 

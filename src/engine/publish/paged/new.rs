@@ -33,7 +33,7 @@ use std::{
 use tempfile::TempDir;
 use x25519_dalek::PublicKey;
 
-pub(in crate::engine::publish) async fn publish(
+pub(crate) async fn publish(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
 ) -> Result<Published> {
@@ -132,6 +132,7 @@ async fn send_attempts(
     failed: &super::Troubles,
     outcome: &mut Published,
 ) -> Result<()> {
+    let mut group = Vec::new();
     for attempt in attempts {
         let dest = attempt.publication.dest_id;
         let outlet = outlets
@@ -143,14 +144,17 @@ async fn send_attempts(
                 dest,
                 format!("cannot publish the catalog at {}: {reason}", outlet.name),
             ));
-            continue;
+        } else {
+            group.push((outlet, attempt));
         }
-        if let Some(failure) = send(publisher, outlet, attempt).await? {
+    }
+    for (outlet, attempt, failure) in send(publisher, group).await? {
+        if let Some(failure) = failure {
             if let Some(reason) = failure.report(outlet, attempt.generation, false) {
-                outcome.troubles.push((dest, reason));
+                outcome.troubles.push((outlet.dest_id, reason));
             }
         } else {
-            outcome.reached.push(dest);
+            outcome.reached.push(outlet.dest_id);
         }
     }
     Ok(())
@@ -199,12 +203,10 @@ async fn candidates(
                 let baseline = credits
                     .iter()
                     .find(|credit| credit.dest_id == target.id && !credit.fresh_required);
-                let baseline = if let Some((credit, digest)) =
-                    baseline.and_then(|credit| Some((credit, credit.state_digest?)))
-                {
+                let baseline = if let Some(credit) = baseline {
                     let base = PublicationBase {
                         generation: credit.generation,
-                        digest,
+                        digest: credit.state_digest,
                     };
                     match &directory {
                         Ok(Some(directory)) => match load(
@@ -212,8 +214,8 @@ async fn candidates(
                             &scratch,
                             target.id,
                             base.generation,
-                            digest,
-                            credit.catalog,
+                            base.digest,
+                            credit.manifest,
                         ) {
                             Ok(Some(state)) => Some((
                                 base,

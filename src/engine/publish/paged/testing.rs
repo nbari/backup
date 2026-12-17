@@ -32,14 +32,6 @@ pub(in crate::engine) fn with_hook<T>(
     PAGED.scope(Arc::new(hook), Box::pin(future))
 }
 
-pub(in crate::engine) fn paged<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
-    with_hook(|_| Ok(()), future)
-}
-
-pub(in crate::engine::publish) fn enabled() -> bool {
-    PAGED.try_with(|_| ()).is_ok()
-}
-
 pub(super) fn hook() -> Hook {
     PAGED
         .try_with(Arc::clone)

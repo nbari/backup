@@ -238,11 +238,12 @@ the one on record, the highest head fenced against the floor and raising
 it, and the temporary files that stopped writes left in its `.tmp` swept,
 `sweep_exclusive`); one that is refused is a failed destination, never "absent", and gains
 no holding. Below a destination's own directory nothing is opened through a
-link: a link there is not an object. Heads, sealed catalogs and
+link: a link there is not an object. Heads, catalog manifests, catalog pieces and
 the destination marker are written only with `create_spooled`, which never
-replaces an object (`AlreadyThere`), and their bytes are made and checked only
-in `engine::published` (each tagged with the catalog key, the tag checked
-first).
+replaces an object (`AlreadyThere`). The marker (`engine::published`) and
+head (`catalog_pages::head`) are tagged with the catalog key. A head is
+named by generation, and a manifest or piece by the BLAKE3 and length of
+its sealed bytes (`ObjectKey::CatalogManifest`, `ObjectKey::CatalogPiece`).
 
 An S3 destination (`storage::s3`, on s3m-core) is a target
 `s3://host/bucket/prefix`, kept in its canonical spelling, whose host is
@@ -294,22 +295,27 @@ in the configuration directory: `--temp-dir`, the configuration directory
 and the directories above them must be writable only by the user (a sticky
 `/tmp` is fine), or whoever can rename them can redirect what is opened.
 
-`engine::published` uses version-2 framing from `utils::sealing` for the
-sealed catalog body. Version 1 is refused. A zstd stream is sealed in
-authenticated 64 KiB frames under a fresh wrapped key. The frame nonce has
-an 11-byte big-endian counter starting at zero and a final byte that is
-1 for the last frame and 0 otherwise. The decoder checks the zstd header,
-and the opener's output is kept apart until `finish` succeeds. A framing
-change requires a new framing version. The known-answer fixtures must
-keep opening with their original framing and key wrap context.
+`engine::catalog_pages` seals pieces and manifests with version-2 framing
+from `utils::sealing`: a zstd stream in authenticated 64 KiB frames under a
+fresh wrapped key. The wrap and frame context bind the object kind and
+namespace, with the piece identity or the manifest's marker and generation.
+The frame nonce has an 11-byte big-endian counter starting at zero and a
+final byte that is 1 for the last frame and 0 otherwise. The opener checks
+the zstd header and keeps its output apart until `finish` succeeds. A framing
+change requires a new framing version. The known-answer fixtures keep their
+original framing and key wrap context.
 
-`recover` (`src/engine/recover.rs`) puts a catalog published at a destination
-in place as the catalog of a backup whose catalog was lost: the marker, the
-head and the sealed catalog are checked with the catalog key before anything is
-opened as a database, the catalog is adopted (`adopt_recovered`: the source
-rebound by identity, its head its floor, no credit; another destination at its
-directory is detached) in `new`'s staging, and installed as `new` installs one.
-It writes nothing at the destination. A detached destination is taken back, with
+`recover` (`engine::recover`) checks the marker and the selected head, and
+reads from that destination alone. `catalog_pages::recovery::assemble`
+checks the manifest and both fetch bounds, groups its runs by piece on disk,
+reads each mapped piece once, and writes its slots into the image in
+`new`'s staging. It checks image length, hash and head commitment before
+SQLite opens it. `adopt_recovered` rebinds the source by its marker, records
+its head and image commitment, preserves floors and clears credit and pending
+attempts. A sibling of the recovered generation can be admitted by that image
+commitment. `Found::unchanged` rechecks bindings before installation.
+Recovery writes nothing at the destination.
+A detached destination is taken back, with
 its records, by `edit --to` of the disk with its marker
 (`SqliteCatalog::set_destinations`). A disk on record at a path that may name
 S3 (an earlier release took it) with records of any kind is not given up in an
@@ -356,34 +362,49 @@ Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): the
 pack write is on record before the object is put, and a copy counts only by
 the commit that records it.
 
-The catalog is published (`engine::publish`) at the end of a run, and of a
-repair, when an admitted destination is owed one (`owed_publication`: its
-credit is below the generation of a change of copies or of a completed
-version). A publication takes a generation above the
-catalog's and above the head taken at each destination it goes to
-(`Admitted::seen`; the name of a catalog there is no evidence, and an object
-at it is a conflict at that destination alone), and is on record (`record_publication`: the sealed catalog's digest and each
-head's) before the sealed catalog is kept in `.{name}.publish/{g}.catalog` of
-the configuration directory, then created at each destination, catalog
-first, then the head, and acknowledged (`acknowledge`: the floor raised, the
-credit given). What is pending is taken up from the kept catalog (`resume`)
-after the reconcile and before anything else is written; a kept catalog
-that is gone, a link, or not the one on record, gives its publication up,
-and its generation is never used again; one that cannot be read holds back
-only its destinations. A kept catalog that nothing waits for is let go by the
-next command that opens the directory. What cannot be done locally (the
-directory, the seal) is a failure of the destinations, not of the command.
-`verify` looks at the catalog and the head each destination has the credit
-of (`credited_publications`), by size or, with `--deep`, by bytes, also at a
-destination a repair refused for what it holds (its marker is its own; it is
-looked at through the store held to that namespace,
-`destination::identified_store`): one that is gone or damaged, or a destination
-without a catalog that seals the latest version (`without_latest_catalog`,
-the seal rule), fails a check, and a repair takes the credit
-off (`withdraw_credit`, the floor stays) and publishes again. Every change of
-the publication directory is made through `Recorder::call`, under a share of
-the lock. A run never scans
-that directory, and `new` refuses a name that has one.
+The catalog is published (`engine::publish`) at the end of a run or repair
+when an admitted destination owes one (`owed_publication`: credit below a
+change of copies or a completed version, or a fresh publication required).
+`reserve_paged_generation` burns a generation above the counter and the
+admitted heads without making debt. `paged_snapshot_into` makes one checked
+SQLite image with 4 KiB pages and no auto-vacuum. `Frozen::hash` hashes the
+image and every physical page, including freelist pages. `Plans::build`
+compares slots against each distinct credited map and batches selected
+pages in ascending order into pieces up to 4 MiB. Every page sealed is
+checked against the first pass. Plans and page hashes are kept on disk.
+The manifest maps the entire image, with at most twice its length in piece
+plaintext and twice the fresh piece count. `selection::compact` repacks
+live pages from inherited pieces to meet those bounds.
+
+`record_paged_publication` records each manifest, state digest, head and
+reuse baseline, and the generation's shared image commitment. The private
+`.{name}.publish` directory keeps the synced pending manifests and pieces
+and the state files of pending and credited generations. `send_piece`
+reads and hashes shared kept ciphertext once and sends it with up to four
+creates in flight. Each destination confirms its new pieces, manifest and
+head in that order before `acknowledge` raises the floor and gives credit
+with the state digest. A conflicting object stays where it is and a later
+publication takes a new generation. `resume` follows pack reconciliation,
+checking the kept bytes and any exact credited baseline before retrying.
+Missing, invalid or linked kept bytes abandon the attempt. An unreadable
+file holds back its destination. Missing or invalid credited evidence
+requires a fresh publication. `state::sweep` removes obsolete local files
+after a resume, publication or destination edit. Changes of the directory
+run through `Recorder::call` under the lock. A run skips that directory,
+and `new` refuses a name that has one. Published objects stay at the
+destination.
+
+`verify` checks the credited head, manifest and mapped pieces
+(`check_credited`), by size with a read to confirm a mismatch, or by digest
+with `--deep`. A check rereads the credit and pending evidence across a
+concurrent publication (`published_last`). Missing local state makes the
+check inconclusive and repair requests a fresh publication. An uncertain
+remote read preserves credit. On confirmed loss, `withdraw_credit` keeps
+the floor, withdraws credit and cancels pending attempts whose checked
+state cannot prove independence. Only acknowledgment of a fresh publication
+clears the fresh requirement. Repair checks marker-identified destinations
+it refused through `identified_store`, and defers writes there until
+admission. `without_latest_catalog` checks the latest version by the seal rule.
 
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are

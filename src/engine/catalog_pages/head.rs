@@ -30,7 +30,6 @@ pub(crate) struct Head {
 }
 
 impl Head {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn commit_image(
         key: &CatalogKey,
         generation: Generation,
@@ -44,7 +43,6 @@ impl Head {
             .verify(&Tag::from_bytes(self.image_commitment))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn encode(self, key: &CatalogKey) -> Result<Vec<u8>> {
         self.check()?;
         let mut bytes = Vec::with_capacity(HEAD_LEN);
@@ -90,7 +88,7 @@ impl Head {
         };
         ensure!(
             head.destination == destination,
-            "paged head is for a different destination"
+            "head {named} was published at another destination of this backup"
         );
         head.check()?;
         Ok(head)

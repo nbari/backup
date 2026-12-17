@@ -7,11 +7,10 @@
 //! listing.
 
 use crate::storage::{
-    CatalogObjects, Generation, Namespace, Numbered, ObjectKey, PACK_DIR, digest_from_name,
+    CatalogObjects, Generation, Namespace, ObjectKey, PACK_DIR, digest_from_name,
 };
 use anyhow::{Result, anyhow};
 
-const CATALOGS: &str = "catalog/";
 const HEADS: &str = "heads/";
 const MARKER: &str = "destination";
 const PROBES: &str = ".tmp/probe-";
@@ -54,7 +53,6 @@ impl Root {
                 CatalogObjects::Manifests.directory(),
                 hex::encode(digest.hash),
             ),
-            ObjectKey::Catalog(generation) => format!("{root}{CATALOGS}{generation}"),
             ObjectKey::Head(generation) => format!("{root}{HEADS}{generation}"),
             ObjectKey::Marker => format!("{root}{MARKER}"),
         }
@@ -79,14 +77,10 @@ impl Root {
         digest_from_name(hash)
     }
 
-    /// The prefix that every name of `numbered` has.
+    /// The prefix that every head name has.
     #[must_use]
-    pub fn numbered(&self, numbered: Numbered) -> String {
-        let dir = match numbered {
-            Numbered::Heads => HEADS,
-            Numbered::Catalogs => CATALOGS,
-        };
-        format!("{}{dir}", self.0)
+    pub fn heads(&self) -> String {
+        format!("{}{HEADS}", self.0)
     }
 
     /// The prefix that every probe name has.
@@ -126,19 +120,17 @@ impl Root {
             ]
             .into_iter()
             .any(|dir| Self::sharded_hash(&self.sharded_prefix(dir), name).is_some())
-            || [Numbered::Heads, Numbered::Catalogs]
-                .into_iter()
-                .any(|numbered| self.generation(numbered, name).is_ok())
+            || self.generation(name).is_ok()
     }
 
-    /// The generation that the name `name` of `numbered` spells.
+    /// The generation that the head name `name` spells.
     ///
     /// # Errors
-    /// Returns an error if `name` is not under the prefix of `numbered`, or
+    /// Returns an error if `name` is not under the heads prefix, or
     /// is not that of a generation: something else is kept where only
     /// generations are, which fails closed.
-    pub fn generation(&self, numbered: Numbered, name: &str) -> Result<Generation> {
-        let prefix = self.numbered(numbered);
+    pub fn generation(&self, name: &str) -> Result<Generation> {
+        let prefix = self.heads();
         let rest = name
             .strip_prefix(&prefix)
             .ok_or_else(|| anyhow!("an object listed outside of where it was asked for"))?;
@@ -160,12 +152,8 @@ mod tests {
         let root = root(Some("backups/home"));
         assert!(root.as_str().starts_with("backups/home/"));
         let five = Generation::new(5)?;
-        let catalog = root.name(&ObjectKey::Catalog(five));
-        assert!(catalog.ends_with("/catalog/5"));
-        assert_eq!(root.generation(Numbered::Catalogs, &catalog)?, five);
         assert!(root.name(&ObjectKey::Head(five)).ends_with("/heads/5"));
         assert!(root.name(&ObjectKey::Marker).ends_with("/destination"));
-        assert!(root.is_ours(&catalog));
         Ok(())
     }
 
@@ -201,15 +189,15 @@ mod tests {
     #[test]
     fn a_name_that_is_not_one_of_ours_is_not_read_as_one() {
         let root = root(Some("p"));
-        let heads = root.numbered(Numbered::Heads);
+        let heads = root.heads();
         for stray in [
             format!("{heads}05"),
             format!("{heads}0"),
             format!("{heads}x"),
         ] {
-            assert!(root.generation(Numbered::Heads, &stray).is_err(), "{stray}");
+            assert!(root.generation(&stray).is_err(), "{stray}");
         }
-        assert!(root.generation(Numbered::Heads, "other/5").is_err());
+        assert!(root.generation("other/5").is_err());
         assert!(!root.is_ours(&format!("{}destination.bak", root.0)));
     }
 

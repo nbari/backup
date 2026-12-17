@@ -14,13 +14,7 @@ const NEW: &[u8] = b"changed file";
 const STEADY: &[u8] = b"unchanged";
 
 async fn two_files() -> Result<Fixture> {
-    paged(build_with(
-        &[("a.txt", OLD), ("steady", STEADY)],
-        1,
-        false,
-        pad_catalog,
-    ))
-    .await
+    build_with(&[("a.txt", OLD), ("steady", STEADY)], 1, false, pad_catalog).await
 }
 
 fn disk(fx: &Fixture) -> Result<&Path> {
@@ -37,8 +31,7 @@ fn one_credit(fx: &Fixture) -> Result<CreditedPublication> {
 }
 
 async fn closure(fx: &Fixture, credit: CreditedPublication) -> Result<Closure> {
-    let digest = credit.state_digest.context("expected a paged credit")?;
-    match credited_closure((&fx.cfg, "t"), &Scratch::new(&fx.cfg), credit, digest).await {
+    match credited_closure((&fx.cfg, "t"), &Scratch::new(&fx.cfg), credit).await {
         Evidence::Valid(closure) => Ok(closure),
         Evidence::Lost => Err(anyhow!("expected kept state")),
         Evidence::Unread(err) => Err(err),
@@ -100,8 +93,8 @@ async fn inherited_digest(
         fx,
         CreditedPublication {
             generation: attempt.generation,
-            catalog: attempt.publication.manifest,
-            state_digest: Some(attempt.publication.state_digest),
+            manifest: attempt.publication.manifest,
+            state_digest: attempt.publication.state_digest,
             ..old
         },
     )
@@ -234,7 +227,7 @@ async fn cancel_and_restart(loss: Loss, stop: bool) -> Result<()> {
             remote_object(
                 &namespace,
                 "catalog-manifests",
-                &hex::encode(credit.catalog.hash),
+                &hex::encode(credit.manifest.hash),
             )?,
             "manifest",
         ),
@@ -279,7 +272,7 @@ async fn cancel_and_restart(loss: Loss, stop: bool) -> Result<()> {
         .map(|(path, _)| path)
         .collect();
     let old_pieces = files_below(&namespace.join("catalog-pieces"))?;
-    let report = paged(repair_at_depth(&fx, depth)).await?;
+    let report = repair_at_depth(&fx, depth).await?;
     assert!(report.troubles.is_empty(), "{:?}", report.troubles);
     assert_eq!(report.lost_catalogs, Vec::<String>::new());
     assert_eq!(report.republished.len(), usize::from(!stop));
@@ -418,13 +411,7 @@ async fn paged_dependencies_cancel_a_pending_map_that_names_a_lost_piece() -> Re
 
 #[tokio::test]
 async fn paged_dependencies_a_fresh_pending_publication_puts_a_lost_piece_right() -> Result<()> {
-    let fx = paged(build_with(
-        &[("a.txt", OLD), ("steady", STEADY)],
-        2,
-        false,
-        pad_catalog,
-    ))
-    .await?;
+    let fx = build_with(&[("a.txt", OLD), ("steady", STEADY)], 2, false, pad_catalog).await?;
     let catalog = fx.catalog()?;
     let [first, second] = catalog
         .credited_publications()?
@@ -570,7 +557,7 @@ async fn paged_dependencies_recheck_credit_that_changed_during_a_check() -> Resu
     fs::remove_file(remote_object(
         &namespace_dir(disk(&fx)?)?,
         "catalog-manifests",
-        &hex::encode(credit.catalog.hash),
+        &hex::encode(credit.manifest.hash),
     )?)?;
     let config = fx.cfg.clone();
     let keys = fx.keys.clone();
@@ -581,12 +568,12 @@ async fn paged_dependencies_recheck_credit_that_changed_during_a_check() -> Resu
                 let config = config.clone();
                 let keys = keys.clone();
                 let repaired = std::thread::spawn(move || -> Result<_> {
-                    stepping_runtime()?.block_on(paged(verify(
+                    stepping_runtime()?.block_on(verify(
                         &config,
                         "t",
                         Some(CatalogLock::try_acquire(&config, "t")?),
                         Some(keys),
-                    )))
+                    ))
                 })
                 .join()
                 .map_err(|_| anyhow!("repair thread failed"))??;
@@ -602,7 +589,7 @@ async fn paged_dependencies_recheck_credit_that_changed_during_a_check() -> Resu
     assert_eq!(report.lost_catalogs, Vec::<String>::new());
     let current = one_credit(&fx)?;
     assert_eq!(current.generation, pending.generation);
-    assert_eq!(current.state_digest, Some(pending.publication.state_digest));
+    assert_eq!(current.state_digest, pending.publication.state_digest);
     assert_eq!(catalog.pending_paged_publications()?, []);
     assert_eq!(generations_at(&fx, 0, "heads")?, [1, 2]);
     restore_versions(&fx, 2).await
@@ -651,10 +638,10 @@ async fn paged_dependencies_check_pieces_at_an_identified_refused_destination() 
 async fn s3_fixture() -> Result<(Fixture, String)> {
     let prefix = format!("verify-page-{:016x}", rand::random::<u64>());
     let target = format!("s3://mock/bucket/{prefix}");
-    let fx = paged(build_with(&[("a.txt", OLD)], 0, false, |cfg| {
+    let fx = build_with(&[("a.txt", OLD)], 0, false, |cfg| {
         pad_catalog(cfg)?;
         crate::engine::testing::set_destinations(cfg, "t", &[Path::new(&target)])
-    }))
+    })
     .await?;
     Ok((fx, format!("{prefix}/")))
 }
@@ -773,7 +760,7 @@ async fn paged_dependencies_s3_probe_refusal_checks_the_closure_read_only() -> R
 
     deny.store(false, Ordering::Relaxed);
     let start = mock.state().log.len();
-    paged(run_again(&fx)).await?;
+    run_again(&fx).await?;
     let requests = s3_requests(&prefix, start);
     assert!(
         requests.iter().all(|entry| !entry.contains("/heads/2?")),
@@ -819,7 +806,7 @@ async fn uncertain_read(depth: Depth, method: &'static str, what: &str) -> Resul
     assert!(pending.publication.base.is_some());
     let suffix = match what {
         "head" => format!("/heads/{}", credit.generation),
-        "manifest" => format!("/{}", hex::encode(credit.catalog.hash)),
+        "manifest" => format!("/{}", hex::encode(credit.manifest.hash)),
         _ => format!("/{}", hex::encode(first_piece(&fx, credit).await?.hash)),
     };
     let key = s3_key(&prefix, &suffix)?;
@@ -838,7 +825,7 @@ async fn uncertain_read(depth: Depth, method: &'static str, what: &str) -> Resul
             .then(|| Reply::error(403, "AccessDenied").into())
     });
     let checked = verify_to(&fx.cfg, "t", None, None, depth, None).await?;
-    let repaired = paged(repair_at_depth(&fx, depth)).await?;
+    let repaired = repair_at_depth(&fx, depth).await?;
     for report in [&checked, &repaired] {
         assert!(
             report

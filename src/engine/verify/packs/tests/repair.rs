@@ -404,7 +404,7 @@ async fn a_gone_pack_with_no_holder_is_resealed_and_published() -> Result<()> {
     let before = catalog.credited_publications()?;
     assert_eq!(before.len(), 2);
     for (index, credit) in before.iter().enumerate() {
-        let head = backup.store(index)?.highest(Numbered::Heads).await?;
+        let head = backup.store(index)?.highest().await?;
         assert_eq!(
             head.map(crate::storage::Generation::get),
             Some(credit.generation)
@@ -426,7 +426,7 @@ async fn a_gone_pack_with_no_holder_is_resealed_and_published() -> Result<()> {
     for (index, (old, new)) in before.iter().zip(&after).enumerate() {
         assert_eq!(new.dest_id, old.dest_id);
         assert!(new.generation > old.generation);
-        let head = backup.store(index)?.highest(Numbered::Heads).await?;
+        let head = backup.store(index)?.highest().await?;
         assert_eq!(
             head.map(crate::storage::Generation::get),
             Some(new.generation)

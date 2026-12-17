@@ -3,7 +3,7 @@
 //! Each backup has a namespace under the destination. Packs live under
 //! `packs/<shard>/<hash>`. Catalog pieces and manifests have their own
 //! sharded digest directories. Whole catalogs and heads live under
-//! `catalog/<generation>` and `heads/<generation>`. The marker is at
+//! `heads/<generation>` and maps and pieces use digest names. The marker is at
 //! `destination`.
 //! Enrollment makes the destination directory and the namespace. Operations
 //! open the destination relative to its directory handle and report a missing
@@ -17,9 +17,9 @@
 //! component below the root without following links.
 
 use super::{
-    AlreadyThere, BlobStore, CatalogObjects, Generation, Namespace, Numbered, ObjectKey,
-    ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided, digest_from_name,
-    pack_listing, spool::Spooled,
+    AlreadyThere, BlobStore, CatalogObjects, Generation, Namespace, ObjectKey, ObjectMeta,
+    OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided, digest_from_name, pack_listing,
+    spool::Spooled,
 };
 use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Result, anyhow, bail};
@@ -44,9 +44,6 @@ use tokio::{fs, io::AsyncReadExt};
 /// Per-process counter making temp filenames unique, so two writers targeting the
 /// same object key never share a temp path (which would defeat the atomic rename).
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// The directory of the sealed catalogs, under the root.
-const CATALOG_DIR: &str = "catalog";
 
 /// The directory of the heads, under the root.
 const HEADS_DIR: &str = "heads";
@@ -230,9 +227,6 @@ impl LocalStore {
                 CatalogObjects::Manifests.directory(),
                 hex::encode(digest.hash),
             ),
-            ObjectKey::Catalog(generation) => {
-                (vec![CATALOG_DIR.to_string()], generation.to_string())
-            }
             ObjectKey::Head(generation) => (vec![HEADS_DIR.to_string()], generation.to_string()),
             ObjectKey::Marker => (Vec::new(), MARKER_NAME.to_string()),
         }
@@ -513,7 +507,7 @@ enum Durability {
     /// can find missing and write again).
     Lenient,
     /// It is not: an object that is created counts only once its name is on
-    /// disk (heads, sealed catalogs, markers).
+    /// disk (heads, catalog manifests and pieces, markers).
     Strict,
 }
 
@@ -671,17 +665,13 @@ impl BlobStore for LocalStore {
         .await?
     }
 
-    async fn highest(&self, numbered: Numbered) -> Result<Option<Generation>> {
-        let name = match numbered {
-            Numbered::Heads => HEADS_DIR,
-            Numbered::Catalogs => CATALOG_DIR,
-        };
+    async fn highest(&self) -> Result<Option<Generation>> {
         let store = self.unheld();
         tokio::task::spawn_blocking(move || {
             let Some(root) = store.open_root_to_read()? else {
                 return Ok(None);
             };
-            highest_in(&root, &store.root, name)
+            highest_in(&root, &store.root, HEADS_DIR)
         })
         .await?
     }
@@ -1893,28 +1883,32 @@ mod tests {
         let root = dir.path().join("new").join("store");
         let store = LocalStore::new(&root);
 
-        store
-            .put(&ObjectKey::Catalog(generation(1)?), b"one")
-            .await?;
-        let first = vec![root.clone(), root.join("catalog")];
+        store.put(&ObjectKey::Head(generation(1)?), b"one").await?;
+        let first = vec![root.clone(), root.join("heads")];
         assert_eq!(named(&store), (first.clone(), 0));
 
         // Another object in the same place, one at the root, and one written
         // through a copy of the store: nothing new to name.
-        store
-            .put(&ObjectKey::Catalog(generation(2)?), b"two")
-            .await?;
+        store.put(&ObjectKey::Head(generation(2)?), b"two").await?;
         store.put(&ObjectKey::Marker, b"marker").await?;
         store
             .clone()
-            .put(&ObjectKey::Catalog(generation(3)?), b"three")
+            .put(&ObjectKey::Head(generation(3)?), b"three")
             .await?;
         assert_eq!(named(&store), (first.clone(), 0));
 
-        store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
+        let manifest = Spooled::of(b"manifest".to_vec());
+        let hash = hex::encode(manifest.digest().hash);
+        store
+            .create_spooled(&ObjectKey::CatalogManifest(manifest.digest()), &manifest)
+            .await?;
         let mut second = first;
-        second.push(root.join("heads"));
-        assert_eq!(named(&store), (second, 0));
+        let manifests = root.join("catalog-manifests");
+        second.push(manifests.clone());
+        second.push(manifests.join(hash.get(..2).ok_or_else(|| anyhow!("missing shard"))?));
+        second.push(root.join(".tmp"));
+        second.sort_unstable();
+        assert_eq!(named(&store).0, second);
         Ok(())
     }
 
@@ -1924,12 +1918,12 @@ mod tests {
     #[tokio::test]
     async fn an_object_whose_directory_cannot_be_opened_is_not_stored() -> Result<()> {
         let (dir, store) = store()?;
-        let shard = dir.path().join("catalog");
+        let shard = dir.path().join("heads");
         std::fs::create_dir_all(&shard)?;
         // Entries can be made in it, and it cannot be opened.
         set_mode(&shard, 0o300)?;
 
-        let stored = store.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
+        let stored = store.put(&ObjectKey::Head(generation(1)?), b"one").await;
         set_mode(&shard, 0o700)?;
 
         let Err(err) = stored else {
@@ -1958,9 +1952,9 @@ mod tests {
 
         let root = dir.path().join("new").join("store");
         let store = LocalStore::new(&root);
-        let shard = root.join("catalog");
+        let shard = root.join("heads");
         store
-            .put_spooled(&ObjectKey::Catalog(generation(1)?), &spooled)
+            .put_spooled(&ObjectKey::Head(generation(1)?), &spooled)
             .await?;
         assert_eq!(std::fs::read(shard.join("1"))?, bytes);
         assert_eq!(named(&store), (vec![root.clone(), shard.clone()], 0));
@@ -1968,7 +1962,7 @@ mod tests {
         // Entries can be made in it, and it cannot be opened.
         set_mode(&shard, 0o300)?;
         let stored = store
-            .put_spooled(&ObjectKey::Catalog(generation(2)?), &spooled)
+            .put_spooled(&ObjectKey::Head(generation(2)?), &spooled)
             .await;
         set_mode(&shard, 0o700)?;
         let Err(err) = stored else {
@@ -1981,7 +1975,7 @@ mod tests {
         std::fs::create_dir_all(shard.join("4").join("taken"))?;
         assert!(
             store
-                .put_spooled(&ObjectKey::Catalog(generation(4)?), &spooled)
+                .put_spooled(&ObjectKey::Head(generation(4)?), &spooled)
                 .await
                 .is_err()
         );
@@ -1995,7 +1989,7 @@ mod tests {
         // Nothing can be made in it (unless everything can, by this user).
         set_mode(&shard, 0o500)?;
         let stored = store
-            .put_spooled(&ObjectKey::Catalog(generation(3)?), &spooled)
+            .put_spooled(&ObjectKey::Head(generation(3)?), &spooled)
             .await;
         set_mode(&shard, 0o700)?;
         if stored.is_err() {
@@ -2090,7 +2084,7 @@ mod tests {
 
         let mut stored = Vec::new();
         for _ in 0..2 {
-            stored.push(store.put(&ObjectKey::Catalog(generation(1)?), b"one").await);
+            stored.push(store.put(&ObjectKey::Head(generation(1)?), b"one").await);
             stored.push(
                 store
                     .clone()
@@ -2115,10 +2109,10 @@ mod tests {
 
         // What is above the root and was there is not this store's to name.
         set_mode(dir.path(), 0o300)?;
-        let again = store.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
+        let again = store.put(&ObjectKey::Head(generation(1)?), b"one").await;
         set_mode(dir.path(), 0o700)?;
         again?;
-        let synced = vec![root.clone(), root.join("catalog")];
+        let synced = vec![root.clone(), root.join("heads")];
         assert_eq!(named(&store), (synced, 0));
         Ok(())
     }
@@ -2133,7 +2127,7 @@ mod tests {
         std::fs::create_dir(&above)?;
         set_mode(&above, 0o300)?;
         let new = LocalStore::new(above.join("store"));
-        let stored = new.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
+        let stored = new.put(&ObjectKey::Head(generation(1)?), b"one").await;
         set_mode(&above, 0o700)?;
         assert!(stored.is_err());
         assert_eq!(named(&new), (Vec::new(), 0));
@@ -2141,7 +2135,7 @@ mod tests {
         // A shard directory into the root.
         let (dir, store) = store()?;
         set_mode(dir.path(), 0o300)?;
-        let stored = store.put(&ObjectKey::Catalog(generation(1)?), b"one").await;
+        let stored = store.put(&ObjectKey::Head(generation(1)?), b"one").await;
         set_mode(dir.path(), 0o700)?;
         assert!(stored.is_err());
         assert_eq!(named(&store), (vec![dir.path().to_path_buf()], 0));
@@ -2418,7 +2412,7 @@ mod tests {
     #[tokio::test]
     async fn put_overwrites_existing_object() -> Result<()> {
         let (_dir, store) = store()?;
-        let key = ObjectKey::Catalog(generation(1)?);
+        let key = ObjectKey::Head(generation(1)?);
 
         // An orphan/old blob under this key must be replaced, not kept — the
         // caller holds the bytes that match the key it records.
@@ -2436,7 +2430,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let guard: Arc<dyn Any + Send + Sync> = Arc::new(());
         let store = LocalStore::new(dir.path()).holding(guard.clone());
-        let key = ObjectKey::Catalog(generation(1)?);
+        let key = ObjectKey::Head(generation(1)?);
 
         store.put(&key, b"hello world").await?;
         assert_eq!(store.get(&key, None).await?, b"hello world");
@@ -2513,7 +2507,7 @@ mod tests {
         std::fs::create_dir_all(elsewhere.join("heads"))?;
         std::fs::write(elsewhere.join("heads").join("4"), [4])?;
         symlink(elsewhere.join("heads"), root.join("heads"))?;
-        assert!(store.highest(Numbered::Heads).await.is_err());
+        assert!(store.highest().await.is_err());
 
         // A namespace that is a link is not one, pinned or not.
         let linked = dir.path().join("linked");
@@ -2556,7 +2550,7 @@ mod tests {
         // look for an object is an error, not an answer that it is absent.
         let looked = [
             store.head(&key).await.map(|_| ()),
-            store.highest(Numbered::Heads).await.map(|_| ()),
+            store.highest().await.map(|_| ()),
             store.list_packs().await.map(|_| ()),
             store.get(&key, None).await.map(|_| ()),
             store.delete(&key).await,
@@ -2613,17 +2607,17 @@ mod tests {
 
         // What a stopped writer left.
         std::fs::write(tmp.join(".5.123.0.tmp"), b"half a head")?;
-        assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(4)?));
+        assert_eq!(store.highest().await?, Some(generation(4)?));
 
         // A name among the heads that is not a generation is not passed over:
         // the answer would not be about all of them.
         for stray in ["5.tmp", "05", "x"] {
             let path = dir.path().join("heads").join(stray);
             std::fs::write(&path, b"stray")?;
-            assert!(store.highest(Numbered::Heads).await.is_err(), "{stray}");
+            assert!(store.highest().await.is_err(), "{stray}");
             std::fs::remove_file(&path)?;
         }
-        assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(4)?));
+        assert_eq!(store.highest().await?, Some(generation(4)?));
         Ok(())
     }
 
@@ -2705,8 +2699,14 @@ mod tests {
         store
             .create_spooled(&pack, &Spooled::of(b"x".to_vec()))
             .await?;
+        let manifest = Spooled::of(b"manifest".to_vec());
+        let digest = hex::encode(manifest.digest().hash);
+        let catalog_shard = dir
+            .path()
+            .join("catalog-manifests")
+            .join(digest.get(..2).ok_or_else(|| anyhow!("missing shard"))?);
         store
-            .put(&ObjectKey::Catalog(generation(7)?), b"catalog")
+            .create_spooled(&ObjectKey::CatalogManifest(manifest.digest()), &manifest)
             .await?;
         store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
 
@@ -2714,7 +2714,7 @@ mod tests {
 
         for expected in [
             shard.join(name),
-            dir.path().join("catalog").join("7"),
+            catalog_shard.join(&digest),
             dir.path().join("heads").join("1"),
             dir.path().join("destination"),
         ] {
@@ -2724,7 +2724,7 @@ mod tests {
         for directory in [
             dir.path().to_path_buf(),
             shard,
-            dir.path().join("catalog"),
+            catalog_shard,
             dir.path().join("heads"),
         ] {
             for entry in std::fs::read_dir(directory)? {
@@ -2749,9 +2749,9 @@ mod tests {
         for steps in 0..8 {
             stepping_runtime()?.block_on(async {
                 let (dir, store) = store()?;
-                let key = ObjectKey::Catalog(generation(1)?);
+                let key = ObjectKey::Head(generation(1)?);
                 store.put(&key, &[7; 4096]).await?;
-                let path = dir.path().join("catalog").join("1");
+                let path = dir.path().join("heads").join("1");
 
                 let mut stepper = Stepper::hold().await?;
                 let read = tokio::spawn({
@@ -2822,7 +2822,7 @@ mod tests {
         }
 
         let (dir, store) = store()?;
-        let key = ObjectKey::Catalog(generation(1)?);
+        let key = ObjectKey::Head(generation(1)?);
         let bytes = vec![7; READ_LEN * 3];
         let len = u64::try_from(bytes.len())?;
         store.put(&key, &bytes).await?;
@@ -3033,7 +3033,7 @@ mod tests {
     #[tokio::test]
     async fn a_temporary_name_that_is_taken_is_left_alone() -> Result<()> {
         let (dir, store) = store()?;
-        let directory = dir.path().join("catalog");
+        let directory = dir.path().join("heads");
         std::fs::create_dir_all(&directory)?;
         let next = TMP_SEQ.load(Ordering::Relaxed);
         let taken: Vec<PathBuf> = (next..next + 8)
@@ -3044,7 +3044,7 @@ mod tests {
         }
 
         store
-            .put(&ObjectKey::Catalog(generation(1)?), b"the object")
+            .put(&ObjectKey::Head(generation(1)?), b"the object")
             .await?;
 
         assert_eq!(std::fs::read(directory.join("1"))?, b"the object");
@@ -3083,9 +3083,9 @@ mod tests {
             for steps in 0..8 {
                 stepping_runtime()?.block_on(async {
                     let (dir, store) = store()?;
-                    let key = ObjectKey::Catalog(generation(1)?);
+                    let key = ObjectKey::Head(generation(1)?);
                     store.put(&key, &[7; 4096]).await?;
-                    let path = dir.path().join("catalog").join("1");
+                    let path = dir.path().join("heads").join("1");
 
                     let mut stepper = Stepper::hold().await?;
                     let read = tokio::spawn({
@@ -3129,7 +3129,7 @@ mod tests {
 
         if let Some(root) = std::env::var_os(STORE) {
             let store = LocalStore::new(PathBuf::from(root));
-            let key = ObjectKey::Catalog(generation(1)?);
+            let key = ObjectKey::Head(generation(1)?);
             let Err(err) = store.get(&key, Some(0..2 * GIB)).await else {
                 return Err(anyhow!("two GiB were read where one is allowed"));
             };
@@ -3142,11 +3142,11 @@ mod tests {
 
         // An object of four GiB that takes no room on the disk.
         let (dir, store) = store()?;
-        let key = ObjectKey::Catalog(generation(1)?);
+        let key = ObjectKey::Head(generation(1)?);
         store.put(&key, b"").await?;
         std::fs::OpenOptions::new()
             .write(true)
-            .open(dir.path().join("catalog").join("1"))?
+            .open(dir.path().join("heads").join("1"))?
             .set_len(4 * GIB)?;
 
         let output = std::process::Command::new("sh")
@@ -3182,7 +3182,7 @@ mod tests {
         use std::process::Command;
 
         let (dir, store) = store()?;
-        let shard = dir.path().join("catalog");
+        let shard = dir.path().join("heads");
         std::fs::create_dir_all(&shard)?;
 
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
@@ -3196,7 +3196,7 @@ mod tests {
         );
         for id in ["1", "2", "3"] {
             store
-                .delete(&ObjectKey::Catalog(Generation::from_name(id)?))
+                .delete(&ObjectKey::Head(Generation::from_name(id)?))
                 .await?;
             assert!(shard.join(id).symlink_metadata().is_err(), "{id}");
         }
@@ -3208,12 +3208,12 @@ mod tests {
         std::fs::write(directory.join("kept"), b"kept")?;
         assert!(
             store
-                .delete(&ObjectKey::Catalog(generation(4)?))
+                .delete(&ObjectKey::Head(generation(4)?))
                 .await
                 .is_err()
         );
         assert_eq!(std::fs::read(directory.join("kept"))?, b"kept");
-        assert_eq!(store.head(&ObjectKey::Catalog(generation(4)?)).await?, None);
+        assert_eq!(store.head(&ObjectKey::Head(generation(4)?)).await?, None);
 
         Ok(())
     }
@@ -3226,7 +3226,7 @@ mod tests {
         use std::{os::unix::fs::OpenOptionsExt, process::Command, time::Duration};
 
         let (dir, store) = store()?;
-        let shard = dir.path().join("catalog");
+        let shard = dir.path().join("heads");
         std::fs::create_dir_all(&shard)?;
 
         let directory = "1";
@@ -3245,7 +3245,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join(linked))?;
 
         for id in [directory, pipe, device, linked] {
-            let key = ObjectKey::Catalog(Generation::from_name(id)?);
+            let key = ObjectKey::Head(Generation::from_name(id)?);
             assert_eq!(store.head(&key).await?, None, "{id}");
             // Refused at once: nobody ever writes to the pipe.
             for range in [None, Some(0..0)] {
@@ -3266,7 +3266,8 @@ mod tests {
 
         // Where a file is in the place of a shard directory, there is no object
         // (and none can be put there, and there is none to remove).
-        std::fs::write(dir.path().join("heads"), b"not a directory")?;
+        std::fs::rename(&shard, dir.path().join("previous-heads"))?;
+        std::fs::write(&shard, b"not a directory")?;
         let below = ObjectKey::Head(generation(5)?);
         assert_eq!(store.head(&below).await?, None);
         assert!(store.get(&below, None).await.is_err());

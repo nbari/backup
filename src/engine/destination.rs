@@ -23,10 +23,10 @@
 use crate::{
     db::sqlite::{Destination, GENERATION_MAX, Idents, SqliteCatalog},
     engine::{
-        catalog_pages::head::{HEAD_LEN as PAGED_HEAD_LEN, Head as PagedHead},
-        published::{HEAD_LEN, Head, MARKER_LEN, marker, read_marker},
+        catalog_pages::head::{HEAD_LEN, Head},
+        published::{MARKER_LEN, marker, read_marker},
     },
-    storage::{BlobStore, Generation, Numbered, ObjectKey, OtherLength, Store, spool::Spooled},
+    storage::{BlobStore, CatalogObjects, Generation, ObjectKey, Store, spool::Spooled},
     utils::tag::CatalogKey,
 };
 use anyhow::{Result, anyhow};
@@ -198,13 +198,19 @@ async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<([u8; 16], bool)>
         return Ok((ident, false));
     }
 
-    for (numbered, what) in [(Numbered::Heads, "heads"), (Numbered::Catalogs, "catalogs")] {
-        if store.highest(numbered).await?.is_some() {
-            return Err(anyhow!(
-                "it holds {what} of this backup but no marker: it is not a destination this \
-                 backup can take as a new one"
-            ));
-        }
+    if store.highest().await?.is_some()
+        || !store
+            .list_catalog_objects(CatalogObjects::Manifests)
+            .await?
+            .is_empty()
+        || !store
+            .list_catalog_objects(CatalogObjects::Pieces)
+            .await?
+            .is_empty()
+    {
+        return Err(anyhow!(
+            "it holds publication objects of this backup but no marker: it is not a destination              this backup can take as a new one"
+        ));
     }
     let mut ident = [0_u8; 16];
     rand::rng().fill_bytes(&mut ident);
@@ -229,7 +235,7 @@ pub(crate) struct Admitted {
     pub store: Store,
     /// The highest head there, as it was admitted (none: no publication
     /// there yet).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub tip: Option<Tip>,
     /// The generation of the head that was taken there (0: none): a
     /// publication there takes one above it.
@@ -240,15 +246,9 @@ pub(crate) struct Admitted {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tip {
     generation: Generation,
-    binding: HeadBinding,
+    image_commitment: [u8; 32],
     /// The BLAKE3 of the head's bytes.
     pub digest: [u8; 32],
-}
-
-#[derive(Clone, Copy, Debug)]
-enum HeadBinding {
-    Whole([u8; 32]),
-    Paged([u8; 32]),
 }
 
 /// How long a temporary file in the staging place of a destination is to be
@@ -325,11 +325,14 @@ pub(crate) async fn admit(
         Err(err) => tracing::warn!("{target}: {err:#}"),
     }
 
-    // Only a head that was taken counts: the name of a catalog is no
-    // evidence of anything (an object there that is not the catalog of a
-    // publication is a conflict when that publication is written).
+    // The authenticated tip determines the generation fence.
     let seen = tip.as_ref().map_or(0, |tip| tip.generation.get());
-    Ok(Admitted { store, tip, seen })
+    Ok(Admitted {
+        store,
+        #[cfg(test)]
+        tip,
+        seen,
+    })
 }
 
 /// A refusal of a destination that holds its own marker: it is the
@@ -376,7 +379,7 @@ async fn take_tip(
 ) -> Result<Option<Tip>> {
     let target = &destination.label();
     let floor = destination.heads.floor;
-    let tip = match store.highest(Numbered::Heads).await? {
+    let tip = match store.highest().await? {
         None => None,
         Some(generation) => {
             if let Some((floor, _)) = floor
@@ -415,32 +418,15 @@ async fn read_tip(
     ident: [u8; 16],
     target: &str,
 ) -> Result<Tip> {
-    let object = ObjectKey::Head(generation);
-    let (binding, bytes) = match store.get_whole(&object, u64::try_from(HEAD_LEN)?).await {
-        Ok(bytes) => {
-            let head = Head::decode(key, &bytes, generation)
-                .map_err(|err| anyhow!("{target}: {err:#}"))?;
-            if head.destination != ident {
-                return Err(anyhow!(
-                    "{target}: head {generation} was published at another destination of this backup"
-                ));
-            }
-            (HeadBinding::Whole(head.catalog_digest), bytes)
-        }
-        Err(err) if err.downcast_ref::<OtherLength>().is_some() => {
-            let bytes = store
-                .get_whole(&object, u64::try_from(PAGED_HEAD_LEN)?)
-                .await
-                .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
-            let head = PagedHead::decode(key, &bytes, generation, ident)
-                .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
-            (HeadBinding::Paged(head.image_commitment), bytes)
-        }
-        Err(err) => return Err(anyhow!("{target}: head {generation}: {err:#}")),
-    };
+    let bytes = store
+        .get_whole(&ObjectKey::Head(generation), HEAD_LEN as u64)
+        .await
+        .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
+    let head = Head::decode(key, &bytes, generation, ident)
+        .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
     Ok(Tip {
         generation,
-        binding,
+        image_commitment: head.image_commitment,
         digest: *blake3::hash(&bytes).as_bytes(),
     })
 }
@@ -478,12 +464,8 @@ fn fence(
         }
         _ => {
             let known = evidence(generation)?;
-            let known_image = match tip.binding {
-                HeadBinding::Whole(catalog) => known.catalog == Some(catalog),
-                HeadBinding::Paged(commitment) => {
-                    known.ours.is_none() && known.image_commitment == Some(commitment)
-                }
-            };
+            let known_image =
+                known.ours.is_none() && known.image_commitment == Some(tip.image_commitment);
             if known.ours == Some(tip.digest) || known_image {
                 Ok(())
             } else {
@@ -620,8 +602,11 @@ mod tests {
                 generation: Generation::new(generation)?,
                 version: 1,
                 destination,
-                catalog_len: 4096,
-                catalog_digest: [5; 32],
+                manifest: crate::utils::hash::BlobDigest {
+                    len: 4096,
+                    hash: [5; 32],
+                },
+                image_commitment: [6; 32],
             }
             .encode(&*self.key()?)
         }
@@ -782,13 +767,20 @@ mod tests {
             .record(one)?
             .ident
             .ok_or_else(|| anyhow!("not enrolled"))?;
-        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute(
-            "INSERT INTO Publications (gen, catalog_len, catalog_digest, latest_version, state)
-             VALUES (1, 4096, ?1, 1, 'abandoned')",
-            [[5_u8; 32].as_slice()],
-        )?;
         let head = fx.head(1, ident)?;
         let digest = *blake3::hash(&head).as_bytes();
+        let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        db.execute(
+            "INSERT INTO Publications (gen, image_commitment, latest_version, state)
+             VALUES (1, zeroblob(32), 1, 'published')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO PublicationHeads
+                 (gen, dest_id, head_digest, manifest_len, manifest_digest, state_digest, state)
+             VALUES (1, ?1, ?2, 4096, zeroblob(32), zeroblob(32), 'cancelled')",
+            rusqlite::params![fx.record(one)?.id, digest.as_slice()],
+        )?;
         fx.put_head(one, 1, head).await?;
 
         let admitted = fx.admit(one).await?;
@@ -799,9 +791,11 @@ mod tests {
         fs::remove_file(namespace_dir(one)?.join("heads").join("1"))?;
         refused(fx.admit(one).await, "holds no head")?;
 
-        let past = Generation::new(GENERATION_MAX.unsigned_abs() + 1)?;
         fx.store(fx.dest(1)?)?
-            .create_spooled(&ObjectKey::Catalog(past), &Spooled::of(vec![1]))
+            .create_spooled(
+                &ObjectKey::CatalogManifest(crate::utils::hash::BlobDigest::of(&[1])),
+                &Spooled::of(vec![1]),
+            )
             .await?;
         assert_eq!(fx.admit(fx.dest(1)?).await?.seen, 0);
 
@@ -1004,16 +998,15 @@ mod tests {
     fn tip(generation: u64, digest: u8, catalog: u8) -> Result<Tip> {
         Ok(Tip {
             generation: Generation::new(generation)?,
-            binding: HeadBinding::Whole([catalog; 32]),
+            image_commitment: [catalog; 32],
             digest: [digest; 32],
         })
     }
 
-    fn evidence(ours: Option<u8>, catalog: Option<u8>) -> HeadEvidence {
+    fn evidence(ours: Option<u8>, image: Option<u8>) -> HeadEvidence {
         HeadEvidence {
             ours: ours.map(|byte| [byte; 32]),
-            catalog: catalog.map(|byte| [byte; 32]),
-            image_commitment: None,
+            image_commitment: image.map(|byte| [byte; 32]),
         }
     }
 
@@ -1021,12 +1014,12 @@ mod tests {
     fn publication_state_fences_paged_heads_by_exact_evidence_or_recovered_image() -> Result<()> {
         let tip = Tip {
             generation: Generation::new(2)?,
-            binding: HeadBinding::Paged([4; 32]),
+            image_commitment: [4; 32],
             digest: [7; 32],
         };
         let floor = Some((1, [3; 32]));
         fence("/d", floor, Some(&tip), |_| Ok(evidence(Some(7), None)))?;
-        assert!(fence("/d", floor, Some(&tip), |_| Ok(evidence(None, Some(4)))).is_err());
+        assert!(fence("/d", floor, Some(&tip), |_| Ok(evidence(None, Some(5)))).is_err());
         fence("/d", floor, Some(&tip), |_| {
             Ok(HeadEvidence {
                 image_commitment: Some([4; 32]),

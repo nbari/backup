@@ -2,8 +2,8 @@
 //! its own that holds nothing yet.
 
 use super::{
-    AlreadyThere, BlobCopy, BlobStore, CatalogObjects, Generation, NotItsEncoding, Numbered,
-    ObjectKey, ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
+    AlreadyThere, BlobCopy, BlobStore, CatalogObjects, Generation, NotItsEncoding, ObjectKey,
+    ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
     spool::{Scratch, Spooled},
     store_pack,
 };
@@ -51,6 +51,8 @@ pub(super) fn pack_key(bytes: &[u8]) -> ObjectKey {
 fn holding(key: &ObjectKey, bytes: &[u8]) -> ObjectKey {
     match key {
         ObjectKey::Pack(..) => pack_key(bytes),
+        ObjectKey::CatalogPiece(_) => ObjectKey::CatalogPiece(BlobDigest::of(bytes)),
+        ObjectKey::CatalogManifest(_) => ObjectKey::CatalogManifest(BlobDigest::of(bytes)),
         other => other.clone(),
     }
 }
@@ -59,7 +61,7 @@ fn holding(key: &ObjectKey, bytes: &[u8]) -> ObjectKey {
 /// at its key.
 async fn store_bytes<S: BlobStore>(store: &S, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
     match key {
-        ObjectKey::Pack(..) => {
+        ObjectKey::Pack(..) | ObjectKey::CatalogPiece(_) | ObjectKey::CatalogManifest(_) => {
             store
                 .create_spooled(key, &Spooled::of(bytes.to_vec()))
                 .await
@@ -79,14 +81,14 @@ fn content(index: usize) -> Vec<u8> {
 /// The keys the tests use, one or two of each kind. Pack keys name the
 /// [`content`] of their index.
 fn keys() -> Result<Vec<ObjectKey>> {
-    let (hash, len) = pack(&content(5));
     Ok(vec![
         ObjectKey::Marker,
         pack_key(&content(1)),
-        ObjectKey::Catalog(generation(1)?),
-        ObjectKey::Catalog(generation(Generation::MAX)?),
+        ObjectKey::Head(generation(Generation::MAX)?),
         ObjectKey::Head(generation(1)?),
-        ObjectKey::Pack(hash, len),
+        ObjectKey::CatalogManifest(BlobDigest::of(&content(4))),
+        pack_key(&content(5)),
+        ObjectKey::CatalogPiece(BlobDigest::of(&content(6))),
     ])
 }
 
@@ -135,7 +137,7 @@ async fn each_kind_of_object_round_trips<S: BlobStore>(store: &S) -> Result<()> 
 async fn put_replaces<S: BlobStore>(store: &S) -> Result<()> {
     let replaced = keys()?
         .into_iter()
-        .filter(|key| !matches!(key, ObjectKey::Pack(..)));
+        .filter(|key| key.encoding_digest().is_none());
     for key in replaced {
         for bytes in [&b"first"[..], b"a second one that is longer", b"3rd", b""] {
             store.put(&key, bytes).await?;
@@ -162,7 +164,7 @@ async fn ranges_are_read_exactly<S: BlobStore>(store: &S) -> Result<()> {
 
     for key in [
         pack_key(&bytes),
-        ObjectKey::Catalog(generation(2)?),
+        ObjectKey::CatalogManifest(BlobDigest::of(&bytes)),
         ObjectKey::Head(generation(1)?),
     ] {
         store_bytes(store, &key, &bytes).await?;
@@ -228,7 +230,7 @@ async fn a_whole_object_is_read_by_its_length<S: BlobStore>(store: &S) -> Result
 
     for key in [
         pack_key(&bytes),
-        ObjectKey::Catalog(generation(2)?),
+        ObjectKey::CatalogManifest(BlobDigest::of(&bytes)),
         ObjectKey::Head(generation(1)?),
     ] {
         // Nothing is there yet: an error, and not one that says that an
@@ -338,7 +340,7 @@ async fn a_whole_object_goes_to_a_sink<S: BlobStore>(store: &S) -> Result<()> {
 async fn a_spooled_object_is_stored_as_its_bytes<S: BlobStore>(store: &S) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path()).keeping_in_memory(1000);
-    let replaced = ObjectKey::Catalog(generation(5)?);
+    let replaced = ObjectKey::Head(generation(5)?);
 
     for len in [0, 1000, 1001, 300_000] {
         let bytes: Vec<u8> = (0..=250_u8).cycle().take(len).collect();
@@ -441,8 +443,7 @@ async fn catalog_digest_objects<S: BlobStore>(store: &S) -> Result<()> {
                 ObjectMeta { size: digest.len }
             )]
         );
-        assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(7)?));
-        assert_eq!(store.highest(Numbered::Catalogs).await?, None);
+        assert_eq!(store.highest().await?, Some(generation(7)?));
         store.delete(key).await?;
     }
     // Identical digests in all three directories can coexist.
@@ -573,28 +574,24 @@ async fn delete_removes_once<S: BlobStore>(store: &S) -> Result<()> {
     let (gone, kept) = (pack_key(b"gone"), pack_key(b"kept"));
     store_bytes(store, &gone, b"gone").await?;
     store_bytes(store, &kept, b"kept").await?;
-    store
-        .put(&ObjectKey::Catalog(generation(1)?), b"one")
-        .await?;
-    store
-        .put(&ObjectKey::Catalog(generation(2)?), b"two")
-        .await?;
+    store.put(&ObjectKey::Head(generation(1)?), b"one").await?;
+    store.put(&ObjectKey::Head(generation(2)?), b"two").await?;
 
     store.delete(&gone).await?;
-    store.delete(&ObjectKey::Catalog(generation(1)?)).await?;
-    for key in [&gone, &ObjectKey::Catalog(generation(1)?)] {
+    store.delete(&ObjectKey::Head(generation(1)?)).await?;
+    for key in [&gone, &ObjectKey::Head(generation(1)?)] {
         assert_eq!(store.head(key).await?, None, "{key:?}");
         assert!(store.get(key, None).await.is_err(), "{key:?}");
         store.delete(key).await?;
     }
     assert_eq!(store.get(&kept, None).await?, b"kept");
     assert_eq!(
-        store.get(&ObjectKey::Catalog(generation(2)?), None).await?,
+        store.get(&ObjectKey::Head(generation(2)?), None).await?,
         b"two"
     );
 
     store.delete(&kept).await?;
-    store.delete(&ObjectKey::Catalog(generation(2)?)).await?;
+    store.delete(&ObjectKey::Head(generation(2)?)).await?;
 
     Ok(())
 }
@@ -630,7 +627,7 @@ async fn create_never_replaces<S: BlobStore>(store: &S) -> Result<()> {
     spool.write_all(&big)?;
     let spooled = spool.finish();
     assert!(spooled.in_memory().is_none());
-    let catalog = ObjectKey::Catalog(generation(3)?);
+    let catalog = ObjectKey::CatalogManifest(spooled.digest());
     store.create_spooled(&catalog, &spooled).await?;
     store.create_spooled(&catalog, &spooled).await?;
     assert_eq!(store.get(&catalog, None).await?, big);
@@ -674,43 +671,39 @@ async fn create_never_replaces<S: BlobStore>(store: &S) -> Result<()> {
     Ok(())
 }
 
-/// The highest generation of the heads and of the catalogs, each apart: by
+/// The highest generation of the heads: by
 /// number, not by name (10 is above 9), and none when there is none.
 async fn the_highest_generation_is_found<S: BlobStore>(store: &S) -> Result<()> {
-    assert_eq!(store.highest(Numbered::Heads).await?, None);
-    assert_eq!(store.highest(Numbered::Catalogs).await?, None);
+    assert_eq!(store.highest().await?, None);
 
     for number in [9, 10, 2] {
         store
             .create_spooled(&ObjectKey::Head(generation(number)?), &Spooled::of(vec![1]))
             .await?;
     }
-    // A catalog above the newest head: one whose head was never written.
+    // A manifest whose head was never written does not affect the tip.
+    let manifest = ObjectKey::CatalogManifest(BlobDigest::of(&[2]));
     store
-        .create_spooled(&ObjectKey::Catalog(generation(11)?), &Spooled::of(vec![2]))
+        .create_spooled(&manifest, &Spooled::of(vec![2]))
         .await?;
     // Packs and the marker are not numbered.
     let numbered_not = pack_key(b"pack");
     store_bytes(store, &numbered_not, b"pack").await?;
     store.put(&ObjectKey::Marker, b"marker").await?;
 
-    assert_eq!(store.highest(Numbered::Heads).await?, Some(generation(10)?));
-    assert_eq!(
-        store.highest(Numbered::Catalogs).await?,
-        Some(generation(11)?)
-    );
+    assert_eq!(store.highest().await?, Some(generation(10)?));
 
     for key in [
         ObjectKey::Head(generation(9)?),
         ObjectKey::Head(generation(10)?),
         ObjectKey::Head(generation(2)?),
-        ObjectKey::Catalog(generation(11)?),
+        manifest,
         numbered_not,
         ObjectKey::Marker,
     ] {
         store.delete(&key).await?;
     }
-    assert_eq!(store.highest(Numbered::Heads).await?, None);
+    assert_eq!(store.highest().await?, None);
     Ok(())
 }
 

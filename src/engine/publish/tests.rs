@@ -14,7 +14,8 @@ use crate::{
         testing::{TempRoot, set_destinations},
         wkey,
     },
-    storage::Namespace,
+    storage::{BlobStore, Generation, Namespace, ObjectKey, spool::Spooled},
+    utils::hash::BlobDigest,
 };
 use std::os::unix::fs::symlink;
 
@@ -189,8 +190,8 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
         dest_id: publication.dest_id,
         generation: 1,
         head: publication.head,
-        catalog: publication.manifest,
-        state_digest: Some(publication.state_digest),
+        manifest: publication.manifest,
+        state_digest: publication.state_digest,
         fresh_required: false,
     };
     let at = (tmp.path(), "t");
@@ -198,19 +199,6 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
         credited_evidence(at, &scratch, credit(a)).await,
         Evidence::Lost
     ));
-    assert!(matches!(
-        credited_evidence(
-            at,
-            &scratch,
-            crate::db::sqlite::CreditedPublication {
-                state_digest: None,
-                ..credit(a)
-            }
-        )
-        .await,
-        Evidence::Valid(())
-    ));
-
     let state_bytes = |publication: PagedPublication| -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         encode(&mut bytes, publication.manifest, 1, &[piece], [Ok(page)])?;
@@ -310,8 +298,8 @@ async fn publication_state_spill_failure_is_unread() -> Result<()> {
         dest_id: publication.dest_id,
         generation: 1,
         head: publication.head,
-        catalog: publication.manifest,
-        state_digest: Some(*blake3::hash(&bytes).as_bytes()),
+        manifest: publication.manifest,
+        state_digest: *blake3::hash(&bytes).as_bytes(),
         fresh_required: false,
     };
     let at = (tmp.path(), "t");
@@ -402,7 +390,7 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
         catalog
             .credited_publications()?
             .first()
-            .and_then(|credit| credit.state_digest),
+            .map(|credit| credit.state_digest),
         Some(one.state_digest)
     );
 

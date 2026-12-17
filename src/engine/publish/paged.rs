@@ -1,22 +1,24 @@
 //! A pending paged head is sent only from its anchored local evidence.
 
-#[cfg_attr(not(test), allow(dead_code))]
 mod new;
 #[cfg(test)]
 pub(in crate::engine) mod testing;
-#[cfg(test)]
-pub(super) use new::publish;
+pub(crate) use new::publish;
 
-use super::{Kept, Outlet, PublicationDir, Publisher, Troubles, read_kept, state, sync_directory};
+use super::{Outlet, PublicationDir, Publisher, Troubles, open_kept_file, state, sync_directory};
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, Refused, SqliteCatalog},
     engine::catalog_pages::{Piece, head::Head, state::State},
     storage::{AlreadyThere, BlobStore, Generation, ObjectKey, spool::Spooled},
     utils::{format::escaped_path, hash::BlobDigest},
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use futures::future::join_all;
 use std::{
     collections::HashSet,
+    fs::File,
+    io::{self, Read as _},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -27,20 +29,25 @@ pub(super) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) ->
         .await?;
     let mut troubles = Troubles::new();
     let mut cancelled_reuse = HashSet::new();
-    for attempt in pending {
-        let dest = attempt.publication.dest_id;
-        let Some(outlet) = outlets.iter().find(|outlet| outlet.dest_id == dest) else {
-            continue;
-        };
-        if attempt.publication.base.is_some() && cancelled_reuse.contains(&dest) {
-            continue;
-        }
-        if let Some(failed) = send(publisher, outlet, attempt).await? {
-            if matches!(failed, Failed::LostState) {
-                cancelled_reuse.insert(dest);
+    for generation in pending.chunk_by(|a, b| a.generation == b.generation) {
+        let group = generation
+            .iter()
+            .filter_map(|&attempt| {
+                let dest = attempt.publication.dest_id;
+                if attempt.publication.base.is_some() && cancelled_reuse.contains(&dest) {
+                    return None;
+                }
+                let outlet = outlets.iter().find(|outlet| outlet.dest_id == dest)?;
+                Some((outlet, attempt))
+            })
+            .collect();
+        for (outlet, at, failure) in send(publisher, group).await? {
+            let Some(failure) = failure else { continue };
+            if matches!(failure, Failed::LostState) {
+                cancelled_reuse.insert(outlet.dest_id);
             }
-            if let Some(reason) = failed.report(outlet, attempt.generation, true) {
-                troubles.push((dest, reason));
+            if let Some(reason) = failure.report(outlet, at.generation, true) {
+                troubles.push((outlet.dest_id, reason));
             }
         }
     }
@@ -97,19 +104,65 @@ fn head(attempt: PendingPagedPublication, destination: [u8; 16]) -> Result<Head>
     })
 }
 
-async fn send(
-    publisher: &Publisher<'_>,
-    outlet: &Outlet<'_>,
+struct Sending<'a> {
+    outlet: &'a Outlet<'a>,
     attempt: PendingPagedPublication,
-) -> Result<Option<Failed>> {
-    let (generation, dest) = (attempt.generation, outlet.dest_id);
-    let failure = match ready(publisher, outlet, attempt).await? {
-        Ok(ready) => match upload(publisher, outlet, attempt, ready).await? {
-            None => return Ok(None),
-            Some(failure) => failure,
-        },
-        Err(failure) => failure,
-    };
+    ready: Ready,
+    failure: Option<Failed>,
+}
+
+type Sent<'a> = (&'a Outlet<'a>, PendingPagedPublication, Option<Failed>);
+
+// All attempts here are for one generation. Keep one verified piece in
+// flight and bound concurrent creates even when many destinations need it.
+async fn send<'a>(
+    publisher: &Publisher<'_>,
+    attempts: Vec<(&'a Outlet<'a>, PendingPagedPublication)>,
+) -> Result<Vec<Sent<'a>>> {
+    let mut sending = Vec::new();
+    let mut results = Vec::new();
+    for (outlet, attempt) in attempts {
+        match ready(publisher, outlet, attempt).await? {
+            Ok(ready) => sending.push(Sending {
+                outlet,
+                attempt,
+                ready,
+                failure: None,
+            }),
+            Err(failure) => {
+                record_failure(publisher, attempt, &failure).await?;
+                results.push((outlet, attempt, Some(failure)));
+            }
+        }
+    }
+    while let Some(piece) = sending
+        .iter()
+        .filter(|at| at.failure.is_none())
+        .filter_map(|at| at.ready.pieces.last())
+        .max_by_key(|piece| piece.sealed.hash)
+        .copied()
+    {
+        send_piece(publisher, &mut sending, piece).await?;
+    }
+    for at in sending {
+        let failure = match at.failure {
+            Some(failure) => Some(failure),
+            None => finish(publisher, at.outlet, at.attempt, at.ready).await?,
+        };
+        if let Some(failure) = &failure {
+            record_failure(publisher, at.attempt, failure).await?;
+        }
+        results.push((at.outlet, at.attempt, failure));
+    }
+    Ok(results)
+}
+
+async fn record_failure(
+    publisher: &Publisher<'_>,
+    attempt: PendingPagedPublication,
+    failure: &Failed,
+) -> Result<()> {
+    let (generation, dest) = (attempt.generation, attempt.publication.dest_id);
     match failure {
         Failed::LostState => {
             publisher
@@ -125,7 +178,7 @@ async fn send(
         }
         Failed::Uncertain(_) => {}
     }
-    Ok(Some(failure))
+    Ok(())
 }
 
 async fn ready(
@@ -154,7 +207,7 @@ async fn ready(
                     credit.dest_id == at.dest_id
                         && !credit.fresh_required
                         && credit.generation == base.generation
-                        && credit.state_digest == Some(base.digest)
+                        && credit.state_digest == base.digest
                 });
                 let Some(credit) = credit else {
                     return Ok(Err(Failed::LostState));
@@ -210,7 +263,7 @@ fn read_attempt(
                 at.dest_id,
                 base.generation,
                 base.digest,
-                credit.catalog,
+                credit.manifest,
             )
             .map_err(Failed::Uncertain)?
             .ok_or(Failed::LostState)
@@ -226,7 +279,8 @@ fn read_attempt(
     )
     .map_err(Failed::Uncertain)?
     .ok_or(Failed::LostBytes)?;
-    let pieces = new_pieces(next.pieces(), inherited.as_ref().map(State::pieces));
+    let mut pieces = new_pieces(next.pieces(), inherited.as_ref().map(State::pieces));
+    pieces.sort_unstable_by_key(|piece| piece.sealed.hash);
     let manifest = kept(
         &directory
             .path
@@ -267,40 +321,157 @@ fn piece_path(directory: &PublicationDir, generation: u64, dest: i64, piece: Pie
     ))
 }
 
-fn kept(path: &Path, digest: BlobDigest, scratch: &super::Scratch) -> Result<Spooled, Failed> {
-    match read_kept(path, digest, scratch) {
-        Kept::Found(bytes) => Ok(bytes),
-        Kept::Lost => Err(Failed::LostBytes),
-        Kept::Unread(err) => Err(Failed::Uncertain(err)),
+fn open_kept(path: &Path, digest: BlobDigest) -> Result<File, Failed> {
+    let opened = open_kept_file(path).map_err(|err| {
+        Failed::Uncertain(anyhow!(
+            "cannot read the kept publication file {}: {err}",
+            escaped_path(path)
+        ))
+    })?;
+    match opened {
+        Some((file, len)) if len == digest.len => Ok(file),
+        _ => Err(Failed::LostBytes),
     }
 }
 
-async fn upload(
+fn checked_bytes(
+    path: &Path,
+    file: File,
+    digest: BlobDigest,
+    scratch: &super::Scratch,
+    memory: usize,
+) -> Result<Spooled, Failed> {
+    let mut spool = scratch.bounded_spool(memory);
+    io::copy(&mut file.take(digest.len + 1), &mut spool)
+        .map_err(|err| Failed::Uncertain(anyhow!("cannot read {}: {err}", escaped_path(path))))?;
+    let bytes = spool.finish();
+    if bytes.digest() == digest {
+        Ok(bytes)
+    } else {
+        Err(Failed::LostBytes)
+    }
+}
+
+fn kept(path: &Path, digest: BlobDigest, scratch: &super::Scratch) -> Result<Spooled, Failed> {
+    checked_bytes(path, open_kept(path, digest)?, digest, scratch, 0)
+}
+
+// Each destination must still name a regular kept file. The writer makes
+// those names hard links, so one checked spool serves all of them.
+fn prepare_piece(
+    digest: BlobDigest,
+    paths: Vec<PathBuf>,
+    scratch: &super::Scratch,
+) -> (Option<Spooled>, Vec<Result<(), Failed>>) {
+    let mut shared = None;
+    let mut identity = None;
+    let checks = paths
+        .into_iter()
+        .map(|path| {
+            let file = open_kept(&path, digest)?;
+            let meta = file
+                .metadata()
+                .map_err(|err| Failed::Uncertain(err.into()))?;
+            let found = (meta.dev(), meta.ino());
+            if identity != Some(found) {
+                let bytes = checked_bytes(
+                    &path,
+                    file,
+                    digest,
+                    scratch,
+                    crate::storage::spool::SPOOL_MEMORY,
+                )?;
+                if shared.is_none() {
+                    shared = Some(bytes);
+                    identity = Some(found);
+                }
+            }
+            Ok(())
+        })
+        .collect();
+    (shared, checks)
+}
+
+async fn send_piece(
+    publisher: &Publisher<'_>,
+    sending: &mut [Sending<'_>],
+    piece: Piece,
+) -> Result<()> {
+    let targets: Vec<_> = sending
+        .iter_mut()
+        .filter(|at| at.failure.is_none() && at.ready.pieces.last() == Some(&piece))
+        .collect();
+    let paths = targets
+        .iter()
+        .map(|at| {
+            piece_path(
+                &at.ready.directory,
+                at.attempt.generation,
+                at.outlet.dest_id,
+                piece,
+            )
+        })
+        .collect();
+    let scratch = publisher.scratch.clone();
+    let digest = piece.sealed;
+    let (bytes, checks) =
+        tokio::task::spawn_blocking(move || prepare_piece(digest, paths, &scratch)).await?;
+    let key = ObjectKey::CatalogPiece(digest);
+    let mut targets = targets.into_iter().zip(checks);
+    loop {
+        let batch: Vec<_> = targets.by_ref().take(4).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let sends: Vec<_> = batch
+            .iter()
+            .filter(|(_, check)| check.is_ok())
+            .map(|(at, _)| create_piece(at.outlet.store, &key, bytes.as_ref()))
+            .collect();
+        let mut replies = join_all(sends).await.into_iter();
+        #[cfg(test)]
+        let mut stopped = None;
+        for (at, check) in batch {
+            at.ready.pieces.pop();
+            let result = check.and_then(|()| replies.next().unwrap_or(Err(Failed::LostBytes)));
+            match result {
+                Ok(()) => {
+                    #[cfg(test)]
+                    if let Err(err) = testing::hit(testing::Event::Piece(at.outlet.dest_id, digest))
+                    {
+                        stopped.get_or_insert(err);
+                    }
+                }
+                Err(failure) => at.failure = Some(failure),
+            }
+        }
+        #[cfg(test)]
+        if let Some(err) = stopped {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+async fn create_piece(
+    store: &crate::storage::Store,
+    key: &ObjectKey,
+    bytes: Option<&Spooled>,
+) -> Result<(), Failed> {
+    let bytes = bytes.ok_or(Failed::LostBytes)?;
+    store
+        .create_spooled(key, bytes)
+        .await
+        .map_err(Failed::remote)
+}
+
+async fn finish(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
     attempt: PendingPagedPublication,
     ready: Ready,
 ) -> Result<Option<Failed>> {
     let (generation, at) = (attempt.generation, attempt.publication);
-    for piece in ready.pieces {
-        let path = piece_path(&ready.directory, generation, outlet.dest_id, piece);
-        let scratch = publisher.scratch.clone();
-        let bytes =
-            tokio::task::spawn_blocking(move || kept(&path, piece.sealed, &scratch)).await?;
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(failure) => return Ok(Some(failure)),
-        };
-        if let Err(err) = outlet
-            .store
-            .create_spooled(&ObjectKey::CatalogPiece(piece.sealed), &bytes)
-            .await
-        {
-            return Ok(Some(Failed::remote(err)));
-        }
-        #[cfg(test)]
-        testing::hit(testing::Event::Piece(outlet.dest_id, piece.sealed))?;
-    }
     if let Err(err) = outlet
         .store
         .create_spooled(&ObjectKey::CatalogManifest(at.manifest), &ready.manifest)
@@ -332,4 +503,44 @@ async fn upload(
     #[cfg(test)]
     testing::hit(testing::Event::Acknowledged(outlet.dest_id))?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::testing::TempRoot;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn a_shared_piece_requires_each_kept_name_to_pass() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let first = tmp.path().join("first");
+        let sibling = tmp.path().join("sibling");
+        let missing = tmp.path().join("missing");
+        let linked = tmp.path().join("linked");
+        let changed = tmp.path().join("changed");
+        let original = b"sealed pages";
+        fs::write(&first, original)?;
+        fs::hard_link(&first, &sibling)?;
+        symlink(&first, &linked)?;
+        fs::write(&changed, b"other pages!")?;
+        let digest = BlobDigest::of(original);
+        let (shared, checked) = prepare_piece(
+            digest,
+            vec![first, missing, linked, sibling, changed],
+            &super::super::Scratch::new(tmp.path()),
+        );
+        assert_eq!(shared.map(|bytes| bytes.digest()), Some(digest));
+        assert!(matches!(
+            checked.as_slice(),
+            [
+                Ok(()),
+                Err(Failed::LostBytes),
+                Err(Failed::LostBytes),
+                Ok(()),
+                Err(Failed::LostBytes)
+            ]
+        ));
+        Ok(())
+    }
 }

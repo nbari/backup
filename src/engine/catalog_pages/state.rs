@@ -349,17 +349,14 @@ impl State {
         self.bytes.digest().hash
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn map_digest(&self) -> [u8; 32] {
         self.map_digest
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pieces(&self) -> &[Piece] {
         &self.pieces
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pages(&self) -> impl ExactSizeIterator<Item = Result<Page>> + '_ {
         let mut input = reader(&self.bytes, self.page_offset);
         (0..self.page_count).map(move |_| Page::read(&mut input))
@@ -367,7 +364,6 @@ impl State {
 }
 
 /// Write a state to private scratch before its digest is recorded.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode(
     out: &mut impl Write,
     manifest: BlobDigest,

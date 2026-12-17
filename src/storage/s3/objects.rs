@@ -7,8 +7,8 @@ use super::{
     error::{Kind, Op},
 };
 use crate::storage::{
-    BlobStore, CatalogObjects, Generation, Numbered, ObjectKey, ObjectMeta, PACK_DIR, PackHash,
-    pack_listing, spool::Spooled,
+    BlobStore, CatalogObjects, Generation, ObjectKey, ObjectMeta, PACK_DIR, PackHash, pack_listing,
+    spool::Spooled,
 };
 use crate::utils::hash::BlobDigest;
 use anyhow::Result;
@@ -132,31 +132,21 @@ impl BlobStore for S3Store {
         self.create(key, blob).await
     }
 
-    async fn highest(&self, numbered: Numbered) -> Result<Option<Generation>> {
-        let what = Listing(match numbered {
-            Numbered::Heads => "the heads",
-            Numbered::Catalogs => "the catalogs",
-        });
+    async fn highest(&self) -> Result<Option<Generation>> {
+        let what = Listing("the heads");
         let root = self.root();
         let mut highest = None;
-        self.list(
-            &root.numbered(numbered),
-            self.inner.policy.page,
-            &what,
-            |entry| {
-                let generation = root.generation(numbered, &entry.key).map_err(|_| {
-                    self.error(
-                        Op::List,
-                        &what,
-                        Kind::Protocol(
-                            "a name that is not a generation where only generations are",
-                        ),
-                    )
-                })?;
-                highest = highest.max(Some(generation));
-                Ok(())
-            },
-        )
+        self.list(&root.heads(), self.inner.policy.page, &what, |entry| {
+            let generation = root.generation(&entry.key).map_err(|_| {
+                self.error(
+                    Op::List,
+                    &what,
+                    Kind::Protocol("a name that is not a generation where only generations are"),
+                )
+            })?;
+            highest = highest.max(Some(generation));
+            Ok(())
+        })
         .await?;
         Ok(highest)
     }

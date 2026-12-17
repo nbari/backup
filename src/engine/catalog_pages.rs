@@ -7,7 +7,6 @@
 
 pub(crate) mod head;
 pub(crate) mod manifest;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod plan;
 pub(crate) mod recovery;
 pub(crate) mod state;
@@ -99,7 +98,6 @@ impl Envelope<'_> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn prefix(self) -> Vec<u8> {
         let mut prefix = Vec::new();
         match self {
@@ -119,7 +117,6 @@ impl Envelope<'_> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn seal_piece(
     pages: &[u8],
     recipient: &PublicKey,
@@ -174,7 +171,6 @@ pub(crate) fn open_piece(
     Ok(plain)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn seal(
     envelope: Envelope<'_>,
     recipient: &PublicKey,

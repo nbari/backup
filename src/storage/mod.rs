@@ -168,8 +168,6 @@ pub enum ObjectKey {
     CatalogPiece(BlobDigest),
     /// A sealed catalog page map, named by its sealed digest.
     CatalogManifest(BlobDigest),
-    /// The sealed catalog of a publication.
-    Catalog(Generation),
     /// The head of a publication: which catalog it is, and its tag.
     Head(Generation),
     /// What tells that the destination is the one on record.
@@ -209,15 +207,6 @@ impl CatalogObjects {
     }
 }
 
-/// The objects of a store that are numbered by generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Numbered {
-    /// The heads.
-    Heads,
-    /// The sealed catalogs.
-    Catalogs,
-}
-
 impl fmt::Display for ObjectKey {
     /// Digest names use their hash, and numbered objects use their generation.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -227,7 +216,6 @@ impl fmt::Display for ObjectKey {
             Self::CatalogManifest(digest) => {
                 write!(f, "catalog manifest {}", hex::encode(digest.hash))
             }
-            Self::Catalog(generation) => write!(f, "catalog {generation}"),
             Self::Head(generation) => write!(f, "head {generation}"),
             Self::Marker => f.write_str("the destination marker"),
         }
@@ -475,16 +463,13 @@ pub trait BlobStore: Send + Sync {
         blob: &Spooled,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// The highest generation of the objects of `numbered`, or `None` when there
+    /// The highest generation of the heads, or `None` when there
     /// are none. Every name where they are must be that of a generation.
     ///
     /// # Errors
     /// Returns an error if they cannot all be listed, or if a name there is not
     /// that of a generation: the answer is about all of them or there is none.
-    fn highest(
-        &self,
-        numbered: Numbered,
-    ) -> impl Future<Output = Result<Option<Generation>>> + Send;
+    fn highest(&self) -> impl Future<Output = Result<Option<Generation>>> + Send;
 
     /// Remove what writes of this store that were stopped left of
     /// themselves, as only the holder of the backup's lock may, at
@@ -1261,10 +1246,10 @@ impl BlobStore for Store {
         }
     }
 
-    async fn highest(&self, numbered: Numbered) -> Result<Option<Generation>> {
+    async fn highest(&self) -> Result<Option<Generation>> {
         match self {
-            Self::Local(store) => store.highest(numbered).await,
-            Self::S3(store) => Box::pin(store.highest(numbered)).await,
+            Self::Local(store) => store.highest().await,
+            Self::S3(store) => Box::pin(store.highest()).await,
         }
     }
 
@@ -1546,11 +1531,7 @@ mod tests {
         // Made when the destination is added.
         std::fs::create_dir(dir.path().join(namespace.as_str()))?;
         let guard: Arc<dyn Any + Send + Sync> = Arc::new(Watch {
-            path: dir
-                .path()
-                .join(namespace.as_str())
-                .join("catalog")
-                .join("1"),
+            path: dir.path().join(namespace.as_str()).join("heads").join("1"),
             seen: seen.clone(),
         });
         let store = Store::open(DestinationKind::Filesystem, root, &namespace)?
@@ -1570,11 +1551,11 @@ mod tests {
             // The store's share and this one.
             assert_eq!(Arc::strong_count(&guard), 2);
 
-            let key = ObjectKey::Catalog(Generation::new(1)?);
+            let key = ObjectKey::Head(Generation::new(1)?);
             let path = dir
                 .path()
                 .join(namespace().as_str())
-                .join("catalog")
+                .join("heads")
                 .join("1");
             store.put(&key, b"x").await?;
             assert!(path.is_file());
@@ -1616,11 +1597,11 @@ mod tests {
         for steps in 0..12 {
             stepping_runtime()?.block_on(async {
                 let (dir, store, guard, seen) = watched_store()?;
-                let key = ObjectKey::Catalog(Generation::new(1)?);
+                let key = ObjectKey::Head(Generation::new(1)?);
                 let path = dir
                     .path()
                     .join(namespace().as_str())
-                    .join("catalog")
+                    .join("heads")
                     .join("1");
 
                 let mut stepper = Stepper::hold().await?;
@@ -1667,11 +1648,11 @@ mod tests {
     fn a_blob_from_a_file_is_published_under_the_guard() -> Result<()> {
         stepping_runtime()?.block_on(async {
             let (dir, store, guard, seen) = watched_store()?;
-            let key = ObjectKey::Catalog(Generation::new(1)?);
+            let key = ObjectKey::Head(Generation::new(1)?);
             let path = dir
                 .path()
                 .join(namespace().as_str())
-                .join("catalog")
+                .join("heads")
                 .join("1");
             let scratch = dir.path().join("scratch");
             std::fs::create_dir(&scratch)?;

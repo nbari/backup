@@ -112,33 +112,3 @@ pub(crate) async fn publish_after_hash(
         .await?;
     Ok((head, state))
 }
-
-pub(crate) async fn publish_latest(
-    store: &impl BlobStore,
-    cfg: &Path,
-    phrase: &str,
-    generation: u64,
-) -> Result<()> {
-    let keys = keys(phrase)?;
-    let marker = store
-        .get_whole(
-            &ObjectKey::Marker,
-            crate::engine::published::MARKER_LEN as u64,
-        )
-        .await?;
-    let destination = crate::engine::published::read_marker(&keys.catalog_key, &marker)?;
-    let catalog = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
-    let version = u64::try_from(catalog.latest_version()?.context("no version")?)?;
-    let stage = tempfile::tempdir_in(cfg)?;
-    let snapshot = stage.path().join("snapshot");
-    catalog.paged_snapshot_into(&snapshot)?;
-    publish(
-        store,
-        &snapshot,
-        (&keys, destination),
-        (generation, version),
-        None,
-    )
-    .await?;
-    Ok(())
-}

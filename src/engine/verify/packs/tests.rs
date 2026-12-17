@@ -16,7 +16,7 @@ use crate::{
         wkey,
     },
     storage::{
-        Numbered, PackHash,
+        PackHash,
         local::LocalStore,
         s3::mock::Answer,
         spool::{Scratch, Spooled},
@@ -417,7 +417,7 @@ async fn invalid_catalogs_fail_verify_and_publication_at_every_destination() -> 
             );
         }
         let store = LocalStore::new(namespace_dir(backup.dest()?)?);
-        let original = store.highest(Numbered::Heads).await?;
+        let original = store.highest().await?;
         assert!(original.is_some());
 
         assert_eq!(backup.raw()?.execute(sql, [])?, 1, "{sql}");
@@ -440,7 +440,7 @@ async fn invalid_catalogs_fail_verify_and_publication_at_every_destination() -> 
             );
             assert!(!dest.sealed);
         }
-        assert_eq!(store.highest(Numbered::Heads).await?, original);
+        assert_eq!(store.highest().await?, original);
     }
     Ok(())
 }

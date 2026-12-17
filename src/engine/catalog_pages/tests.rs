@@ -497,7 +497,7 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
         sibling
     );
     let err = error(Head::decode(&key, &sibling_bytes, generation, destination))?;
-    assert!(err.contains("different destination"), "{err}");
+    assert!(err.contains("published at another destination"), "{err}");
     for offset in [0, 8, 9, 17, 25, 41, 49, 81, 113] {
         let mut changed = bytes.clone();
         *changed
