@@ -6,8 +6,9 @@ mod tests;
 
 use super::{
     ManifestAt, PAGE_SIZE, PIECE_PAGES, Piece, array,
-    manifest::{Image, Run, seal_manifest},
+    manifest::{Image, Run, seal_mapped_manifest},
     reader, seal_piece,
+    send_list::PieceList,
     state::{self, Page, State},
     work::Work,
 };
@@ -43,6 +44,13 @@ const SCHEMA: &str = "
         piece INTEGER NOT NULL,
         live INTEGER NOT NULL,
         PRIMARY KEY (plan, piece)
+    ) WITHOUT ROWID;
+    CREATE TABLE Ordinals (
+        plan INTEGER NOT NULL,
+        piece INTEGER NOT NULL,
+        ordinal INTEGER NOT NULL,
+        PRIMARY KEY (plan, piece),
+        UNIQUE (plan, ordinal)
     ) WITHOUT ROWID;
     CREATE TABLE Dense (plan INTEGER PRIMARY KEY);
     CREATE TABLE Selected (
@@ -131,7 +139,7 @@ pub(crate) struct Plans<'a> {
 pub(crate) struct SealedPlan {
     pub(crate) manifest: Spooled,
     pub(crate) state: Spooled,
-    pub(crate) pieces: Vec<Piece>,
+    pub(in crate::engine) pieces: PieceList,
 }
 
 impl<'a> Plans<'a> {
@@ -156,7 +164,7 @@ impl<'a> Plans<'a> {
             let plan = match distinct.entry(baseline.map(State::map_digest)) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    merge(&db, plan, frozen, baseline)?;
+                    merge(&db, plan, frozen, baseline, scratch)?;
                     *entry.insert(plan)
                 }
             };
@@ -171,6 +179,11 @@ impl<'a> Plans<'a> {
             keep: &mut keep,
         };
         stage.seal(&db)?;
+        db.execute_batch(
+            "INSERT INTO Ordinals
+             SELECT plan, piece, row_number() OVER (PARTITION BY plan ORDER BY hash) - 1
+             FROM Live JOIN Pieces ON id = piece;",
+        )?;
         db.commit()?;
         Ok(Self {
             frozen,
@@ -200,90 +213,87 @@ impl<'a> Plans<'a> {
     ) -> Result<SealedPlan> {
         let plan = self.plan_for(plan)?;
         let db = &self.work.db;
-        let piece_ids = db
-            .prepare(
-                "SELECT p.id, p.hash, p.len, p.pages FROM Pieces p
-             WHERE p.id IN (SELECT DISTINCT piece FROM Map WHERE plan = ?1)
-             ORDER BY p.hash",
-            )?
-            .query_map([plan], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    Piece {
-                        sealed: BlobDigest {
-                            hash: row.get(1)?,
-                            len: u64::from(row.get::<_, u32>(2)?),
-                        },
-                        pages: row.get(3)?,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut indices = std::collections::BTreeMap::new();
-        let mut pieces = Vec::with_capacity(piece_ids.len());
-        for (id, piece) in piece_ids {
-            indices.insert(id, u32::try_from(pieces.len())?);
-            pieces.push(piece);
-        }
-        let mapping = || -> Result<_> {
-            Ok(db.prepare_cached("SELECT piece, slot FROM Map WHERE plan = ?1 ORDER BY page")?)
-        };
-        let mut stmt = mapping()?;
-        let mut rows = stmt.query([plan])?;
-        let locations = std::iter::from_fn(|| location(&mut rows, &indices).transpose());
-        let (run_count, runs) = runs(locations, scratch)?;
+        let pieces = dictionary(db, plan, scratch)?;
+        let mut stmt = db.prepare_cached(
+            "SELECT o.ordinal, m.slot FROM Map m
+             LEFT JOIN Ordinals o ON o.plan = m.plan AND o.piece = m.piece
+             WHERE m.plan = ?1 ORDER BY m.page",
+        )?;
+        let locations = stmt.query_map([plan], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let (run_count, runs) = runs(locations.map(|location| Ok(location?)), scratch)?;
         let mut input = reader(&runs, 0);
-        let manifest = seal_manifest(
+        let manifest = seal_mapped_manifest(
             self.image(),
-            &pieces,
+            pieces.dictionary(),
             run_count,
             (0..run_count).map(move |_| Run::read(&mut input)),
             recipient,
             at,
             scratch,
         )?;
-        let mut stmt = mapping()?;
-        let mut rows = stmt.query([plan])?;
-        let mut bytes = BufWriter::new(scratch.bounded_spool(0));
-        state::encode(
-            &mut bytes,
-            manifest.digest(),
-            self.image().pages,
-            &pieces,
-            self.frozen.hashes().map(|hash| {
-                let (piece, slot) =
-                    location(&mut rows, &indices)?.context("missing page location")?;
-                Ok(Page {
-                    hash: hash?,
-                    piece,
-                    slot,
-                })
-            }),
-        )?;
-        let bytes = bytes
-            .into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?
-            .finish();
+        let state = self.encode_state(manifest.digest(), &pieces, &runs, scratch)?;
         Ok(SealedPlan {
             manifest,
-            state: bytes,
+            state,
             pieces,
         })
     }
+
+    fn encode_state(
+        &self,
+        manifest: BlobDigest,
+        pieces: &PieceList,
+        runs: &Spooled,
+        scratch: &Scratch,
+    ) -> Result<Spooled> {
+        let mut input = reader(runs, 0);
+        let mut run = Run {
+            piece: 0,
+            slot: 0,
+            count: 0,
+        };
+        let mut bytes = BufWriter::new(scratch.bounded_spool(0));
+        state::encode_mapped(
+            &mut bytes,
+            manifest,
+            self.image().pages,
+            pieces.dictionary(),
+            self.frozen.hashes().map(|hash| {
+                if run.count == 0 {
+                    run = Run::read(&mut input)?;
+                }
+                let page = Page {
+                    hash: hash?,
+                    piece: run.piece,
+                    slot: run.slot,
+                };
+                run.slot += 1;
+                run.count -= 1;
+                Ok(page)
+            }),
+        )?;
+        Ok(bytes
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?
+            .finish())
+    }
 }
 
-fn location(
-    rows: &mut rusqlite::Rows<'_>,
-    indices: &std::collections::BTreeMap<i64, u32>,
-) -> Result<Option<(u32, u16)>> {
-    rows.next()?
-        .map(|row| {
-            let index = *indices
-                .get(&row.get(0)?)
-                .context("unknown piece in page map")?;
-            Ok((index, row.get(1)?))
+fn dictionary(db: &Connection, plan: u32, scratch: &Scratch) -> Result<PieceList> {
+    let mut stmt = db.prepare_cached(
+        "SELECT p.hash, p.len, p.pages FROM Ordinals o
+         JOIN Pieces p ON p.id = o.piece WHERE o.plan = ?1 ORDER BY o.ordinal",
+    )?;
+    let rows = stmt.query_map([plan], |row| {
+        Ok(Piece {
+            sealed: BlobDigest {
+                hash: row.get(0)?,
+                len: u64::from(row.get::<_, u32>(1)?),
+            },
+            pages: row.get(2)?,
         })
-        .transpose()
+    })?;
+    PieceList::write(rows.map(|row| Ok(row?)), scratch)
 }
 
 fn runs(
@@ -323,29 +333,52 @@ fn runs(
     ))
 }
 
-fn merge(db: &Connection, plan: u32, frozen: &Frozen, baseline: Option<&State>) -> Result<()> {
-    let pieces = baseline
-        .map_or(&[][..], State::pieces)
-        .iter()
-        .map(|piece| register_piece(db, *piece))
-        .collect::<Result<Vec<_>>>()?;
-    let mut old = baseline.map(State::pages).into_iter().flatten();
+fn merge(
+    db: &Connection,
+    plan: u32,
+    frozen: &Frozen,
+    baseline: Option<&State>,
+    scratch: &Scratch,
+) -> Result<()> {
+    let mut ids = BufWriter::new(scratch.bounded_spool(8 * 1024));
+    for piece in baseline.into_iter().flat_map(State::pieces) {
+        ids.write_all(&register_piece(db, piece?)?.to_be_bytes())?;
+    }
+    let ids = ids
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?
+        .finish();
+    let mut last = None;
+    let mut old = baseline.into_iter().flat_map(State::pages);
     let mut insert = db.prepare_cached("INSERT INTO Map VALUES (?1, ?2, ?3, ?4)")?;
     for (page, hash) in frozen.hashes().enumerate() {
         let hash = hash?;
         let (piece, slot) = if let Some(prior) = old.next().transpose()?
             && prior.hash == hash
         {
-            (
-                pieces.get(usize::try_from(prior.piece)?).copied(),
-                Some(prior.slot),
-            )
+            let id = piece_id(&ids, &mut last, prior.piece)?;
+            (Some(id), Some(prior.slot))
         } else {
             (None, None)
         };
         insert.execute(params![plan, u32::try_from(page)?, piece, slot])?;
     }
     Ok(())
+}
+
+fn piece_id(ids: &Spooled, last: &mut Option<(u32, i64)>, index: u32) -> Result<i64> {
+    if let Some((prior, id)) = *last
+        && prior == index
+    {
+        return Ok(id);
+    }
+    let bytes = array(&mut super::Reader {
+        blob: ids,
+        offset: u64::from(index) * 8,
+    })?;
+    let id = i64::from_be_bytes(bytes);
+    *last = Some((index, id));
+    Ok(id)
 }
 
 fn register_piece(db: &Connection, piece: Piece) -> Result<i64> {

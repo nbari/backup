@@ -48,7 +48,8 @@ pub(crate) async fn assemble(
     drop(sealed);
     let image = manifest.image();
     let grouped = group_runs(&manifest, scratch)?;
-    for (index, piece) in manifest.pieces().iter().copied().enumerate() {
+    for (index, piece) in manifest.pieces().enumerate() {
+        let piece = piece?;
         let sealed = fetch(
             store,
             ObjectKey::CatalogPiece(piece.sealed),

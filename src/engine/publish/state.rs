@@ -93,7 +93,7 @@ pub(super) fn load_state(
 ) -> Result<Option<State>> {
     checked_state(
         read_state(path, manifest, scratch.bounded_spool(0))?,
-        |bytes| State::open(bytes, digest, manifest),
+        |bytes| State::open(bytes, digest, manifest, scratch),
     )
 }
 

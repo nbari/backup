@@ -96,11 +96,14 @@ async fn publish_history(fx: &Fixture, namespace: &Path, snapshots: [&Path; 4]) 
         if version < 4 {
             earlier_manifests.push(object_path(namespace, "catalog-manifests", head.manifest)?);
         } else {
-            assert!(baseline.as_ref().is_some_and(|old| {
+            let current = next.pieces().collect::<Result<Vec<_>>>()?;
+            let old = baseline.as_ref().context("missing baseline")?;
+            assert!(
                 old.pieces()
+                    .collect::<Result<Vec<_>>>()?
                     .iter()
-                    .any(|piece| next.pieces().contains(piece))
-            }));
+                    .any(|piece| current.contains(piece))
+            );
         }
         baseline = Some(next);
     }
@@ -178,7 +181,7 @@ async fn paged_recovery_authenticates_piece_image_and_head_before_install() -> R
     let snapshot = fx.tmp.path().join("snapshot");
     pages::snapshot(&fx.cfg, &snapshot)?;
     let (head, state) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
-    let piece = state.pieces().first().context("no piece")?;
+    let piece = state.pieces().next().context("no piece")??;
     let path = object_path(&namespace, "catalog-pieces", piece.sealed)?;
     let original = fs::read(&path)?;
     let mut damaged = original.clone();
@@ -203,7 +206,7 @@ async fn paged_recovery_authenticates_piece_image_and_head_before_install() -> R
             digest: [0; 32],
             ..map.image()
         },
-        map.pieces(),
+        &map.pieces().collect::<Result<Vec<_>>>()?,
         u32::try_from(map.runs().len())?,
         map.runs(),
         &keys.public_key,
@@ -297,15 +300,18 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
     file.set_len(size)?;
     let (_, compacted) =
         pages::publish(&store, &snapshot, (&keys, ident), (3, 1), Some(&baseline)).await?;
+    let prior = baseline.pieces().collect::<Result<Vec<_>>>()?;
     assert!(
         compacted
             .pieces()
+            .collect::<Result<Vec<_>>>()?
             .iter()
-            .all(|piece| !baseline.pieces().contains(piece))
+            .all(|piece| !prior.contains(piece))
     );
     assert_eq!(
         compacted
             .pieces()
+            .collect::<Result<Vec<_>>>()?
             .iter()
             .map(|piece| u64::from(piece.pages))
             .sum::<u64>(),

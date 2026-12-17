@@ -8,7 +8,7 @@ pub(crate) use new::publish;
 use super::{Outlet, PublicationDir, Publisher, Troubles, open_kept_file, state, sync_directory};
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, Refused, SqliteCatalog},
-    engine::catalog_pages::{Piece, head::Head, state::State},
+    engine::catalog_pages::{Piece, head::Head, send_list::PieceList, state::State},
     storage::{AlreadyThere, BlobStore, Generation, ObjectKey, spool::Spooled},
     utils::{format::escaped_path, hash::BlobDigest},
 };
@@ -20,7 +20,6 @@ use std::{
     io::{self, Read as _},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 pub(super) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
@@ -107,16 +106,22 @@ struct Sending<'a> {
     outlet: &'a Outlet<'a>,
     attempt: PendingPagedPublication,
     ready: Ready,
-    pieces: Arc<[Piece]>,
-    remaining: usize,
+    pieces: PieceList,
+    remaining: u32,
+    next: Option<Piece>,
     failure: Option<Failed>,
 }
 
 impl Sending<'_> {
-    fn next_piece(&self) -> Option<&Piece> {
-        self.remaining
-            .checked_sub(1)
-            .and_then(|index| self.pieces.get(index))
+    fn advance(&mut self) {
+        self.next = None;
+        if let Some(index) = self.remaining.checked_sub(1) {
+            self.remaining = index;
+            match self.pieces.get(index) {
+                Ok(piece) => self.next = Some(piece),
+                Err(err) => self.failure = Some(Failed::Uncertain(err)),
+            }
+        }
     }
 }
 
@@ -130,26 +135,20 @@ async fn send<'a>(
 ) -> Result<Vec<Sent<'a>>> {
     let mut sending = Vec::new();
     let mut results = Vec::new();
-    let mut plans = HashSet::<Arc<[Piece]>>::new();
     for (outlet, attempt) in attempts {
         match ready(publisher, outlet, attempt).await? {
             Ok((ready, pieces)) => {
-                // Each attempt was checked against its own anchored state.
-                let pieces = if let Some(shared) = plans.get(pieces.as_slice()) {
-                    shared.clone()
-                } else {
-                    let shared: Arc<[Piece]> = pieces.into();
-                    plans.insert(shared.clone());
-                    shared
-                };
-                sending.push(Sending {
+                let mut at = Sending {
                     outlet,
                     attempt,
                     ready,
                     remaining: pieces.len(),
                     pieces,
+                    next: None,
                     failure: None,
-                });
+                };
+                at.advance();
+                sending.push(at);
             }
             Err(failure) => {
                 record_failure(publisher, attempt, &failure).await?;
@@ -157,13 +156,11 @@ async fn send<'a>(
             }
         }
     }
-    drop(plans);
     while let Some(piece) = sending
         .iter()
         .filter(|at| at.failure.is_none())
-        .filter_map(Sending::next_piece)
+        .filter_map(|at| at.next)
         .max_by_key(|piece| piece.sealed.hash)
-        .copied()
     {
         send_piece(publisher, &mut sending, piece).await?;
     }
@@ -208,7 +205,7 @@ async fn ready(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
     attempt: PendingPagedPublication,
-) -> Result<Result<(Ready, Vec<Piece>), Failed>> {
+) -> Result<Result<(Ready, PieceList), Failed>> {
     let (generation, bytes) = match head(attempt, outlet.ident)
         .and_then(|head| Ok((head.generation, head.encode(publisher.key)?)))
     {
@@ -275,7 +272,7 @@ fn read_attempt(
     credit: Option<CreditedPublication>,
     scratch: &super::Scratch,
     (numbered, head): (Generation, Vec<u8>),
-) -> Result<(Ready, Vec<Piece>), Failed> {
+) -> Result<(Ready, PieceList), Failed> {
     let (at, generation) = (attempt.publication, attempt.generation);
     let inherited = credit
         .zip(at.base)
@@ -302,8 +299,12 @@ fn read_attempt(
     )
     .map_err(Failed::Uncertain)?
     .ok_or(Failed::LostBytes)?;
-    let mut pieces = new_pieces(next.pieces(), inherited.as_ref().map(State::pieces));
-    pieces.sort_unstable_by_key(|piece| piece.sealed.hash);
+    let pieces = PieceList::difference(
+        next.pieces(),
+        inherited.as_ref().into_iter().flat_map(State::pieces),
+        scratch,
+    )
+    .map_err(Failed::Uncertain)?;
     // An interrupted keep can leave synced files named in an unsynced
     // directory. Make their names durable before the destination sees them.
     sync_directory(&directory.path).map_err(Failed::Uncertain)?;
@@ -315,19 +316,6 @@ fn read_attempt(
         },
         pieces,
     ))
-}
-
-fn new_pieces(pieces: &[Piece], baseline: Option<&[Piece]>) -> Vec<Piece> {
-    let inherited: HashSet<_> = baseline
-        .unwrap_or_default()
-        .iter()
-        .map(|piece| piece.sealed)
-        .collect();
-    pieces
-        .iter()
-        .copied()
-        .filter(|piece| !inherited.contains(&piece.sealed))
-        .collect()
 }
 
 fn piece_path(directory: &PublicationDir, generation: u64, dest: i64, piece: Piece) -> PathBuf {
@@ -416,7 +404,7 @@ async fn send_piece(
 ) -> Result<()> {
     let targets: Vec<_> = sending
         .iter_mut()
-        .filter(|at| at.failure.is_none() && at.next_piece() == Some(&piece))
+        .filter(|at| at.failure.is_none() && at.next == Some(piece))
         .collect();
     let paths = targets
         .iter()
@@ -449,10 +437,10 @@ async fn send_piece(
         #[cfg(test)]
         let mut stopped = None;
         for (at, check) in batch {
-            at.remaining -= 1;
             let result = check.and_then(|()| replies.next().unwrap_or(Err(Failed::LostBytes)));
             match result {
                 Ok(()) => {
+                    at.advance();
                     #[cfg(test)]
                     if let Err(err) = testing::hit(testing::Event::Piece(at.outlet.dest_id, digest))
                     {

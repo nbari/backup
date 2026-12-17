@@ -4,7 +4,8 @@
 
 use super::{
     Piece, array,
-    manifest::{Image, MapCheck, Run, check_sealed_len},
+    dictionary::{Dictionary, PIECE_LEN, SlotCheck},
+    manifest::{Image, check_sealed_len},
     reader,
 };
 use crate::{
@@ -12,15 +13,10 @@ use crate::{
     utils::hash::BlobDigest,
 };
 use anyhow::{Result, ensure};
-use std::{
-    fs::File,
-    io::{Read, Write},
-    os::unix::fs::FileExt as _,
-};
+use std::io::{Read, Write};
 
 const MAGIC: [u8; 9] = *b"backupS\0\x01";
 pub(crate) const HEADER_LEN: usize = 9 + 4 + 32 + 8 + 4;
-const PIECE_LEN: usize = 32 + 8 + 2;
 const PAGE_LEN: usize = 32 + 4 + 2;
 struct Header {
     image: Image,
@@ -80,31 +76,13 @@ impl Page {
             slot: u16::from_be_bytes(array(input)?),
         })
     }
-
-    fn check(self, map: &mut MapCheck<'_>) -> Result<()> {
-        map.take_slots(Run {
-            piece: self.piece,
-            slot: self.slot,
-            count: 1,
-        })
-    }
-}
-
-fn read_piece(input: &mut impl Read) -> Result<Piece> {
-    Ok(Piece {
-        sealed: BlobDigest {
-            hash: array(input)?,
-            len: u64::from_be_bytes(array(input)?),
-        },
-        pages: u16::from_be_bytes(array(input)?),
-    })
 }
 
 /// An authenticated, checked state for verification, with the dictionary
 /// and map in a bounded spool.
 pub(crate) struct Closure {
     bytes: Spooled,
-    count: u32,
+    header: Header,
 }
 
 impl Closure {
@@ -113,6 +91,16 @@ impl Closure {
         anchor: [u8; 32],
         manifest: BlobDigest,
         scratch: &Scratch,
+    ) -> Result<Self> {
+        Self::checked(bytes, anchor, manifest, scratch, None)
+    }
+
+    fn checked(
+        bytes: Spooled,
+        anchor: [u8; 32],
+        manifest: BlobDigest,
+        scratch: &Scratch,
+        mut digest: Option<&mut blake3::Hasher>,
     ) -> Result<Self> {
         ensure!(
             bytes.digest().hash == anchor,
@@ -123,18 +111,28 @@ impl Closure {
             bytes.digest().len == header.len(),
             "invalid publication state length"
         );
-        let closure = Self {
-            bytes,
-            count: header.count,
-        };
-        closure.check_dictionary(header.image)?;
-        closure.check_map(&header, scratch)?;
+        if let Some(digest) = digest.as_deref_mut() {
+            digest.update(&header.count.to_be_bytes());
+            digest.update(&header.image.pages.to_be_bytes());
+        }
+        let closure = Self { bytes, header };
+        closure
+            .dictionary()
+            .check(closure.header.image, digest.as_deref_mut())?;
+        closure.check_map(scratch, digest)?;
         Ok(closure)
     }
 
-    pub(crate) fn pieces(&self) -> impl Iterator<Item = Result<Piece>> + '_ {
-        let mut input = reader(&self.bytes, HEADER_LEN as u64);
-        (0..self.count).map(move |_| read_piece(&mut input))
+    fn dictionary(&self) -> Dictionary<'_> {
+        Dictionary {
+            bytes: &self.bytes,
+            offset: HEADER_LEN as u64,
+            count: self.header.count,
+        }
+    }
+
+    pub(crate) fn pieces(&self) -> impl ExactSizeIterator<Item = Result<Piece>> + '_ {
+        self.dictionary().pieces()
     }
 
     /// Both streams are ordered by digest.
@@ -156,270 +154,102 @@ impl Closure {
         Ok(false)
     }
 
-    fn check_dictionary(&self, image: Image) -> Result<()> {
-        let mut previous = None;
-        let mut total = 0;
-        for piece in self.pieces() {
-            let piece = piece?;
-            piece.check()?;
-            ensure!(
-                previous.is_none_or(|hash| hash < piece.sealed.hash),
-                "unordered or duplicate piece digest"
-            );
-            previous = Some(piece.sealed.hash);
-            total += u32::from(piece.pages);
-            ensure!(
-                total <= 2 * image.pages,
-                "pieces exceed the plaintext fetch bound"
-            );
-        }
-        Ok(())
-    }
-
-    fn check_map(&self, header: &Header, scratch: &Scratch) -> Result<()> {
-        let mut seen = SlotBits::new(self.count, scratch)?;
-        let mut slots = Slots::default();
-        let mut used = 0;
-        let mut input = reader(&self.bytes, header.page_offset());
-        for _ in 0..header.image.pages {
-            let page = Page::read(&mut input)?;
-            ensure!(page.piece < self.count, "unknown piece in page map");
-            if slots.piece != Some(page.piece) {
-                slots.load(page.piece, &mut seen, &self.bytes)?;
+    fn check_map(&self, scratch: &Scratch, mut digest: Option<&mut blake3::Hasher>) -> Result<()> {
+        let mut slots = SlotCheck::new(self.dictionary(), scratch)?;
+        let mut input = reader(&self.bytes, self.header.page_offset());
+        for _ in 0..self.header.image.pages {
+            let record = array::<PAGE_LEN>(&mut input)?;
+            if let Some(digest) = digest.as_deref_mut() {
+                digest.update(&record);
             }
-            used += u32::from(slots.mark(page.slot)?);
+            let page = Page::read(&mut record.as_slice())?;
+            slots.take(page.piece, page.slot, 1)?;
         }
-        ensure!(used == self.count, "unreferenced dictionary piece");
-        Ok(())
-    }
-}
-
-const SLOT_BYTES: usize = super::PIECE_PAGES as usize / 8;
-
-enum SlotBits {
-    Memory(Vec<[u8; SLOT_BYTES]>),
-    File(File),
-}
-
-impl SlotBits {
-    fn new(count: u32, scratch: &Scratch) -> Result<Self> {
-        let len = u64::from(count) * SLOT_BYTES as u64;
-        if len <= scratch.memory_limit() as u64 {
-            let count = usize::try_from(count)?;
-            let mut bits = Vec::new();
-            bits.try_reserve_exact(count)?;
-            bits.resize(count, [0; SLOT_BYTES]);
-            Ok(Self::Memory(bits))
-        } else {
-            let file = scratch.file()?;
-            file.set_len(len)?;
-            Ok(Self::File(file))
-        }
-    }
-
-    fn save(&mut self, piece: u32, bits: &[u8; SLOT_BYTES]) -> Result<()> {
-        match self {
-            Self::Memory(all) => {
-                *all.get_mut(usize::try_from(piece)?)
-                    .ok_or_else(|| anyhow::anyhow!("missing piece bitmap"))? = *bits;
-            }
-            Self::File(file) => file.write_all_at(bits, u64::from(piece) * SLOT_BYTES as u64)?,
-        }
-        Ok(())
-    }
-
-    fn read(&self, piece: u32, bits: &mut [u8; SLOT_BYTES]) -> Result<()> {
-        match self {
-            Self::Memory(all) => {
-                *bits = *all
-                    .get(usize::try_from(piece)?)
-                    .ok_or_else(|| anyhow::anyhow!("missing piece bitmap"))?;
-            }
-            Self::File(file) => file.read_exact_at(bits, u64::from(piece) * SLOT_BYTES as u64)?,
-        }
-        Ok(())
-    }
-}
-
-// Keep one piece's slot bits in memory. Consecutive pages from that piece
-// need no extra reads or writes of the bitmap.
-struct Slots {
-    piece: Option<u32>,
-    pages: u16,
-    bits: [u8; SLOT_BYTES],
-    used: bool,
-}
-
-impl Default for Slots {
-    fn default() -> Self {
-        Self {
-            piece: None,
-            pages: 0,
-            bits: [0; SLOT_BYTES],
-            used: false,
-        }
-    }
-}
-
-impl Slots {
-    fn load(&mut self, piece: u32, seen: &mut SlotBits, state: &Spooled) -> Result<()> {
-        if let Some(previous) = self.piece {
-            seen.save(previous, &self.bits)?;
-        }
-        seen.read(piece, &mut self.bits)?;
-        let offset = HEADER_LEN as u64 + u64::from(piece) * PIECE_LEN as u64;
-        self.pages = read_piece(&mut super::Reader {
-            blob: state,
-            offset,
-        })?
-        .pages;
-        self.piece = Some(piece);
-        self.used = self.bits.iter().any(|&byte| byte != 0);
-        Ok(())
-    }
-
-    fn mark(&mut self, slot: u16) -> Result<bool> {
-        ensure!(slot < self.pages, "page slot outside its piece");
-        let byte = self
-            .bits
-            .get_mut(usize::from(slot / 8))
-            .ok_or_else(|| anyhow::anyhow!("missing piece slot bit"))?;
-        let bit = 1 << (slot % 8);
-        ensure!(*byte & bit == 0, "page slots overlap in a piece");
-        *byte |= bit;
-        Ok(!std::mem::replace(&mut self.used, true))
+        slots.finish()
     }
 }
 
 pub(crate) struct State {
-    bytes: Spooled,
-    pieces: Vec<Piece>,
-    page_count: u32,
-    page_offset: u64,
+    closure: Closure,
     map_digest: [u8; 32],
 }
 
 impl State {
-    pub(crate) fn open(bytes: Spooled, anchor: [u8; 32], manifest: BlobDigest) -> Result<Self> {
-        ensure!(
-            bytes.digest().hash == anchor,
-            "publication state digest differs"
-        );
-        let mut input = reader(&bytes, 0);
-        let header = Header::read(&mut input, manifest)?;
-        ensure!(
-            bytes.digest().len == header.len(),
-            "invalid publication state length"
-        );
-        let (image, count) = (header.image, header.count);
-        let page_offset = header.page_offset();
-        let page_count = image.pages;
-
-        // Include the section counts to delimit the records. The manifest
-        // binds this state to a destination and generation, while the map
-        // can be shared by destinations that hold the same pieces and pages.
+    pub(crate) fn open(
+        bytes: Spooled,
+        anchor: [u8; 32],
+        manifest: BlobDigest,
+        scratch: &Scratch,
+    ) -> Result<Self> {
+        // The section counts delimit the shared map. Its digest excludes
+        // the destination-bound manifest.
         let mut digest = blake3::Hasher::new();
-        digest.update(&count.to_be_bytes());
-        digest.update(&page_count.to_be_bytes());
-        let mut pieces = Vec::new();
-        pieces.try_reserve_exact(usize::try_from(count)?)?;
-        for _ in 0..count {
-            let record = array::<PIECE_LEN>(&mut input)?;
-            digest.update(&record);
-            pieces.push(read_piece(&mut record.as_slice())?);
-        }
-        let mut map = MapCheck::new(image, &pieces)?;
-        for _ in 0..page_count {
-            let record = array::<PAGE_LEN>(&mut input)?;
-            Page::read(&mut record.as_slice())?.check(&mut map)?;
-            digest.update(&record);
-        }
-        map.finish()?;
+        let closure = Closure::checked(bytes, anchor, manifest, scratch, Some(&mut digest))?;
         Ok(Self {
-            bytes,
-            pieces,
-            page_count,
-            page_offset,
+            closure,
             map_digest: *digest.finalize().as_bytes(),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn digest(&self) -> [u8; 32] {
-        self.bytes.digest().hash
+        self.closure.bytes.digest().hash
     }
 
     pub(crate) fn map_digest(&self) -> [u8; 32] {
         self.map_digest
     }
 
-    pub(crate) fn pieces(&self) -> &[Piece] {
-        &self.pieces
+    pub(crate) fn pieces(&self) -> impl ExactSizeIterator<Item = Result<Piece>> + '_ {
+        self.closure.pieces()
     }
 
     pub(crate) fn pages(&self) -> impl ExactSizeIterator<Item = Result<Page>> + '_ {
-        let mut input = reader(&self.bytes, self.page_offset);
-        (0..self.page_count).map(move |_| Page::read(&mut input))
+        let mut input = reader(&self.closure.bytes, self.closure.header.page_offset());
+        (0..self.closure.header.image.pages).map(move |_| Page::read(&mut input))
     }
 }
 
 /// Write a state to private scratch before its digest is recorded.
+pub(super) fn encode_mapped(
+    out: &mut impl Write,
+    manifest: BlobDigest,
+    pages: u32,
+    dictionary: Dictionary<'_>,
+    mapping: impl IntoIterator<Item = Result<Page>>,
+) -> Result<()> {
+    // The manifest already checked these locations as runs and the dictionary
+    // is the same one. Write the locations in identical image order.
+    out.write_all(&MAGIC)?;
+    out.write_all(&pages.to_be_bytes())?;
+    out.write_all(&manifest.hash)?;
+    out.write_all(&manifest.len.to_be_bytes())?;
+    out.write_all(&dictionary.count.to_be_bytes())?;
+    for piece in dictionary.pieces() {
+        piece?.write(out)?;
+    }
+    let mut mapping = mapping.into_iter();
+    for _ in 0..pages {
+        let page = mapping
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing page location"))??;
+        out.write_all(&page.hash)?;
+        out.write_all(&page.piece.to_be_bytes())?;
+        out.write_all(&page.slot.to_be_bytes())?;
+    }
+    ensure!(mapping.next().is_none(), "extra page location");
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn encode(
     out: &mut impl Write,
     manifest: BlobDigest,
     pages: u32,
     pieces: &[Piece],
     mapping: impl IntoIterator<Item = Result<Page>>,
+    scratch: &Scratch,
 ) -> Result<()> {
-    let image = Image {
-        pages,
-        digest: [0; 32],
-    };
-    let count = u32::try_from(pieces.len())?;
-    image.check()?;
-    image.check_pieces(count)?;
-    check_sealed_len(manifest.len)?;
-    let mut map = MapCheck::new(image, pieces)?;
-    out.write_all(&MAGIC)?;
-    out.write_all(&pages.to_be_bytes())?;
-    out.write_all(&manifest.hash)?;
-    out.write_all(&manifest.len.to_be_bytes())?;
-    out.write_all(&count.to_be_bytes())?;
-    for piece in pieces {
-        out.write_all(&piece.sealed.hash)?;
-        out.write_all(&piece.sealed.len.to_be_bytes())?;
-        out.write_all(&piece.pages.to_be_bytes())?;
-    }
-    for page in mapping {
-        let page = page?;
-        page.check(&mut map)?;
-        out.write_all(&page.hash)?;
-        out.write_all(&page.piece.to_be_bytes())?;
-        out.write_all(&page.slot.to_be_bytes())?;
-    }
-    map.finish()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paged_dependencies_slot_bits_spill_above_the_memory_limit() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let scratch = Scratch::new(directory.path().join("missing")).keeping_in_memory(SLOT_BYTES);
-        assert!(matches!(SlotBits::new(1, &scratch)?, SlotBits::Memory(_)));
-        assert!(SlotBits::new(2, &scratch).is_err());
-
-        let scratch = Scratch::new(directory.path()).keeping_in_memory(SLOT_BYTES);
-        let mut seen = SlotBits::new(2, &scratch)?;
-        assert!(matches!(seen, SlotBits::File(_)));
-        seen.save(0, &[1; SLOT_BYTES])?;
-        let mut bits = [0; SLOT_BYTES];
-        seen.read(1, &mut bits)?;
-        assert_eq!(bits, [0; SLOT_BYTES]);
-        seen.read(0, &mut bits)?;
-        assert_eq!(bits, [1; SLOT_BYTES]);
-        Ok(())
-    }
+    let list = super::send_list::PieceList::write(pieces.iter().copied().map(Ok), scratch)?;
+    encode_mapped(out, manifest, pages, list.dictionary(), mapping)
 }

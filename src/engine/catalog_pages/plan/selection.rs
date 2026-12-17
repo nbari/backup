@@ -173,8 +173,11 @@ impl<F: FnMut(Piece, &Spooled) -> Result<()>> Stage<'_, F> {
         };
         let mut set = db
             .prepare_cached("UPDATE Map SET piece = ?1, slot = ?2 WHERE plan = ?3 AND page = ?4")?;
+        let mut live = db
+            .prepare_cached("INSERT OR IGNORE INTO Live (plan, piece, live) VALUES (?1, ?2, ?3)")?;
         for plan in group.strip_prefix("dense:").unwrap_or(group).split(',') {
             let plan = plan.parse::<u32>()?;
+            live.execute(params![plan, piece, u16::try_from(pages.len())?])?;
             for (slot, page) in pages.iter().enumerate() {
                 set.execute(params![piece, u16::try_from(slot)?, plan, page])?;
             }

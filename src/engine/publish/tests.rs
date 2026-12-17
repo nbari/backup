@@ -105,7 +105,12 @@ pub(in crate::engine) async fn stage_paged(
         image_commitment,
     }
     .encode(&key)?;
-    let bytes = Spooled::of(encode_fixture_state(manifest, piece, image.digest)?);
+    let bytes = Spooled::of(encode_fixture_state(
+        manifest,
+        piece,
+        image.digest,
+        &scratch,
+    )?);
     let publication = PagedPublication {
         dest_id: dest.id,
         head: *blake3::hash(&head).as_bytes(),
@@ -162,6 +167,7 @@ fn encode_fixture_state(
     manifest: BlobDigest,
     piece: crate::engine::catalog_pages::Piece,
     hash: [u8; 32],
+    scratch: &Scratch,
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     encode(
@@ -174,6 +180,7 @@ fn encode_fixture_state(
             piece: 0,
             slot: 0,
         })],
+        scratch,
     )?;
     Ok(bytes)
 }
@@ -229,7 +236,14 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
     ));
     let state_bytes = |publication: PagedPublication| -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        encode(&mut bytes, publication.manifest, 1, &[piece], [Ok(page)])?;
+        encode(
+            &mut bytes,
+            publication.manifest,
+            1,
+            &[piece],
+            [Ok(page)],
+            &scratch,
+        )?;
         Ok(bytes)
     };
     let a_bytes = state_bytes(a)?;
@@ -237,8 +251,8 @@ async fn publication_state_requires_its_exact_bytes_and_layout() -> Result<()> {
     let a_state = Spooled::of(a_bytes.clone());
     a.state_digest = a_state.digest().hash;
     b.state_digest = *blake3::hash(&b_bytes).as_bytes();
-    let state = State::open(a_state.clone(), a.state_digest, a.manifest)?;
-    assert_eq!(state.pieces(), &[piece]);
+    let state = State::open(a_state.clone(), a.state_digest, a.manifest, &scratch)?;
+    assert_eq!(state.pieces().collect::<Result<Vec<_>>>()?, &[piece]);
     assert_eq!(state.pages().collect::<Result<Vec<_>>>()?, vec![page]);
     let lock = Arc::new(CatalogLock::try_acquire(tmp.path(), "t")?);
     let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
@@ -319,6 +333,7 @@ async fn publication_state_spill_failure_is_unread() -> Result<()> {
         u32::try_from(pieces.len())? * u32::from(PIECE_PAGES),
         &pieces,
         pages,
+        &scratch,
     )?;
     assert!(bytes.len() > SPOOL_MEMORY);
     fs::write(&path, &bytes)?;

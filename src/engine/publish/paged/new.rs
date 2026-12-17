@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use super::testing;
-use super::{head, load, new_pieces, piece_path, send, state, sync_directory};
+use super::{head, load, piece_path, send, state, sync_directory};
 use crate::{
     db::sqlite::{PagedPublication, PendingPagedPublication, PublicationBase},
     engine::{
@@ -10,7 +10,9 @@ use crate::{
             ManifestAt, Piece,
             head::Head,
             plan::{Frozen, Plans, SealedPlan},
+            send_list::PieceList,
             state::State,
+            work::Work,
         },
         publish::{Outlet, PublicationDir, Published, Publisher},
         scratch::{ScratchDirectory, close_work, scratch},
@@ -22,8 +24,9 @@ use crate::{
     utils::{format::escaped_path, tag::CatalogKey},
 };
 use anyhow::{Context as _, Result};
+use rusqlite::Connection;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io,
     os::unix::fs::OpenOptionsExt as _,
@@ -338,7 +341,7 @@ struct Inputs {
 
 struct Staged {
     pending: PendingPagedPublication,
-    pieces: Arc<[Piece]>,
+    pieces: Arc<PieceList>,
 }
 
 struct Draft {
@@ -426,7 +429,7 @@ impl Draft {
         (plans, index): (&Plans<'_>, usize),
         candidate: &Candidate,
         image_commitment: [u8; 32],
-        by_plan: &mut Option<Arc<[Piece]>>,
+        by_plan: &mut Option<Arc<PieceList>>,
     ) -> Result<Staged> {
         let destination = candidate.target.ident;
         let dest_id = candidate.target.id;
@@ -448,9 +451,21 @@ impl Draft {
             &sealed,
         )?;
         stage_bytes(&stage.join(format!("{dest_id}.state")), &bytes)?;
-        let baseline = candidate.baseline.as_ref().map(|(_, state)| state.pieces());
-        let pieces =
-            Arc::clone(by_plan.get_or_insert_with(|| new_pieces(&closure, baseline).into()));
+        let pieces = if let Some(pieces) = by_plan {
+            Arc::clone(pieces)
+        } else {
+            let inherited = candidate
+                .baseline
+                .iter()
+                .flat_map(|(_, state)| state.pieces());
+            let pieces = Arc::new(PieceList::difference(
+                closure.pieces(),
+                inherited,
+                &inputs.scratch,
+            )?);
+            *by_plan = Some(Arc::clone(&pieces));
+            pieces
+        };
         let base = candidate
             .baseline
             .as_ref()
@@ -477,15 +492,20 @@ impl Draft {
         directory: &PublicationDir,
         before_attempt: impl Fn(i64) -> Result<()>,
     ) -> Result<super::Troubles> {
-        let mut shared = HashSet::new();
+        let mut shared = Work::new(
+            self.stage.path(),
+            "CREATE TABLE Installed (hash BLOB PRIMARY KEY) WITHOUT ROWID;",
+        )?;
+        let shared = shared.db.transaction()?;
         let mut troubles = Vec::new();
         for attempt in &self.attempts {
             let dest = attempt.pending.publication.dest_id;
             before_attempt(dest)?;
-            if let Err(err) = self.keep_attempt(directory, attempt, &mut shared) {
+            if let Err(err) = self.keep_attempt(directory, attempt, &shared) {
                 troubles.push((dest, format!("{err:#}")));
             }
         }
+        shared.commit()?;
         Ok(troubles)
     }
 
@@ -493,21 +513,27 @@ impl Draft {
         &self,
         directory: &PublicationDir,
         attempt: &Staged,
-        shared: &mut HashSet<crate::utils::hash::BlobDigest>,
+        shared: &Connection,
     ) -> Result<()> {
         let (generation, dest) = (
             attempt.pending.generation,
             attempt.pending.publication.dest_id,
         );
         let stage = self.stage.path();
-        for &piece in attempt.pieces.iter() {
+        for piece in attempt.pieces.pieces() {
+            let piece = piece?;
             let common = directory.path.join(state::shared_piece_name(
                 generation,
                 &hex::encode(piece.sealed.hash),
             ));
-            if !shared.contains(&piece.sealed) {
+            let installed: bool = shared
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM Installed WHERE hash = ?1)")?
+                .query_row([piece.sealed.hash], |row| row.get(0))?;
+            if !installed {
                 move_kept(&staged_piece(stage, piece), &common)?;
-                shared.insert(piece.sealed);
+                shared
+                    .prepare_cached("INSERT INTO Installed VALUES (?1)")?
+                    .execute([piece.sealed.hash])?;
             }
             let own = piece_path(directory, generation, dest, piece);
             keep_link(&common, &own, |from, to| fs::hard_link(from, to))

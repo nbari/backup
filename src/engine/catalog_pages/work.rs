@@ -7,9 +7,9 @@ use std::path::Path;
 
 const NAME: &str = "pages.sqlite";
 
-pub(super) struct Work {
+pub(in crate::engine) struct Work {
     // Drop the connection before removing its file.
-    pub(super) db: Connection,
+    pub(in crate::engine) db: Connection,
     _directory: Directory,
 }
 
@@ -24,7 +24,7 @@ impl Drop for Directory {
 }
 
 impl Work {
-    pub(super) fn new(base: &Path, schema: &str) -> Result<Self> {
+    pub(in crate::engine) fn new(base: &Path, schema: &str) -> Result<Self> {
         let (directory, _) = scratch(base)?;
         let mut directory = Directory(directory);
         directory.0.create_database_file(NAME)?;

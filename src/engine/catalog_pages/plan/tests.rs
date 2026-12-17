@@ -78,7 +78,12 @@ impl Fixture {
         } = plan.finish(index, &self.public, at, &self.scratch)?;
         Ok((
             Manifest::open(&sealed, sealed.digest(), &self.secret, at, &self.scratch)?,
-            State::open(state.clone(), state.digest().hash, sealed.digest())?,
+            State::open(
+                state.clone(),
+                state.digest().hash,
+                sealed.digest(),
+                &self.scratch,
+            )?,
         ))
     }
 }
@@ -111,7 +116,10 @@ fn unchanged_slots_and_identical_plans_share_pieces() -> Result<()> {
     };
     let (_, same) = fx.finish_at(&plans, 1, sibling)?;
     assert_ne!(first.digest(), same.digest());
-    assert_eq!(first.pieces(), same.pieces());
+    assert_eq!(
+        first.pieces().collect::<Result<Vec<_>>>()?,
+        same.pieces().collect::<Result<Vec<_>>>()?
+    );
     assert!(
         first
             .pages()
@@ -122,7 +130,13 @@ fn unchanged_slots_and_identical_plans_share_pieces() -> Result<()> {
     let plans = fx.plan(&initial, &[Some(&first), Some(&same)], &mut pieces)?;
     assert_eq!(plans.destinations, [0, 0]);
     assert_eq!(pieces, []);
-    assert_eq!(fx.finish(&plans, 0, 3)?.0.pieces(), first.pieces());
+    assert_eq!(
+        fx.finish(&plans, 0, 3)?
+            .0
+            .pieces()
+            .collect::<Result<Vec<_>>>()?,
+        first.pieces().collect::<Result<Vec<_>>>()?
+    );
 
     change(&path, 0, 91)?;
     let edited = fx.frozen(&path)?;
@@ -135,8 +149,18 @@ fn unchanged_slots_and_identical_plans_share_pieces() -> Result<()> {
         .iter()
         .find(|piece| piece.pages == 1)
         .context("missing shared piece")?;
-    assert!(edited_map.pieces().contains(shared));
-    assert!(fresh_map.pieces().contains(shared));
+    assert!(
+        edited_map
+            .pieces()
+            .collect::<Result<Vec<_>>>()?
+            .contains(shared)
+    );
+    assert!(
+        fresh_map
+            .pieces()
+            .collect::<Result<Vec<_>>>()?
+            .contains(shared)
+    );
     Ok(())
 }
 
@@ -160,7 +184,11 @@ fn count_compaction_rewrites_fully_live_small_pieces_below_the_byte_cap() -> Res
             kept.as_slice().iter().map(|p| p.pages).sum::<u16>(),
             expected
         );
-        assert!(map.pieces().iter().map(|p| u32::from(p.pages)).sum::<u32>() <= 1104);
+        assert!(
+            map.pieces().try_fold(0, |sum, p| Ok::<_, anyhow::Error>(
+                sum + u32::from(p?.pages)
+            ))? <= 1104
+        );
         previous = next;
     }
     Ok(())
@@ -199,7 +227,7 @@ fn byte_compaction_copies_live_slots_from_the_current_image() -> Result<()> {
     kept.clear();
     let (map, _) = fx.finish(&fx.plan(&small, &[Some(&baseline)], &mut kept)?, 0, 2)?;
     assert_eq!(kept.iter().map(|piece| piece.pages).sum::<u16>(), 100);
-    assert_eq!(map.pieces(), kept);
+    assert_eq!(map.pieces().collect::<Result<Vec<_>>>()?, kept);
     assert_eq!(map.image(), small.image);
 
     // Page 100 would have been reused if the byte cap had left it in its
@@ -253,11 +281,13 @@ fn sqlite_freelist_reuse_keeps_unchanged_physical_slots() -> Result<()> {
     assert!(copied > 0 && u32::from(copied) < reused.image.pages);
     let packed = kept.iter().map(|piece| piece.pages).sum::<u16>();
     assert!(packed >= copied && u32::from(packed) < reused.image.pages);
+    let reused_pieces = third.pieces().collect::<Result<Vec<_>>>()?;
     assert!(
         second
             .pieces()
+            .collect::<Result<Vec<_>>>()?
             .iter()
-            .any(|piece| third.pieces().contains(piece))
+            .any(|piece| reused_pieces.contains(piece))
     );
     for (hash, page) in reused.hashes().zip(third.pages()) {
         assert_eq!(hash?, page?.hash);

@@ -5,12 +5,14 @@
 //! zstd v2 blob. Piece plaintext is a sequence of whole pages in slot order.
 //! The tagged head authenticates the manifest, which authenticates the pieces.
 
+mod dictionary;
 pub(crate) mod head;
 pub(crate) mod manifest;
 pub(crate) mod plan;
 pub(crate) mod recovery;
+pub(in crate::engine) mod send_list;
 pub(crate) mod state;
-mod work;
+pub(in crate::engine) mod work;
 
 #[cfg(test)]
 pub(crate) mod testing;

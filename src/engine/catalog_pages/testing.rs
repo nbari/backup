@@ -80,9 +80,10 @@ pub(crate) async fn publish_after_hash(
     } = plans.finish(0, &keys.public_key, at, &scratch)?;
     let manifest_digest = manifest.digest();
     let state_digest = state.digest().hash;
-    let state = State::open(state, state_digest, manifest_digest)?;
+    let state = State::open(state, state_digest, manifest_digest, &scratch)?;
     for piece in state.pieces() {
-        match File::open(piece_path(*piece)) {
+        let piece = piece?;
+        match File::open(piece_path(piece)) {
             Ok(mut file) => {
                 let mut bytes = scratch.spool();
                 io::copy(&mut file, &mut bytes)?;

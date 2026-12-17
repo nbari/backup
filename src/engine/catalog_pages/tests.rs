@@ -56,7 +56,7 @@ fn pages_round_trip_in_image_order() -> Result<()> {
     let manifest = seal_manifest(image, &[piece], 2, runs.map(Ok), &public, at, &scratch)?;
     let opened = Manifest::open(&manifest, manifest.digest(), &recipient, at, &scratch)?;
     assert_eq!(opened.image(), image);
-    assert_eq!(opened.pieces(), [piece]);
+    assert_eq!(opened.pieces().collect::<Result<Vec<_>>>()?, [piece]);
     assert_eq!(opened.runs().collect::<Result<Vec<_>>>()?, runs);
     let plain = open_piece(&sealed, piece, &recipient, &namespace, &scratch)?;
     let mut assembled = Vec::new();
@@ -366,7 +366,7 @@ fn a_spilled_two_piece_map_replays_its_runs() -> Result<()> {
     let manifest = open_raw(&raw, &scratch, &scratch)?;
     assert!(manifest.is_spilled());
     assert_eq!(manifest.image().pages, 4);
-    assert_eq!(manifest.pieces(), pieces);
+    assert_eq!(manifest.pieces().collect::<Result<Vec<_>>>()?, pieces);
     for _ in 0..2 {
         assert_eq!(
             manifest.runs().collect::<Result<Vec<_>>>()?,
@@ -616,7 +616,7 @@ fn known_piece_manifest_and_head_open_together() -> Result<()> {
         sealed: known_digest(PIECE_DIGEST, PIECE_LENGTH)?,
         pages: 1,
     };
-    assert_eq!(manifest.pieces(), [piece]);
+    assert_eq!(manifest.pieces().collect::<Result<Vec<_>>>()?, [piece]);
     assert_eq!(manifest.runs().collect::<Result<Vec<_>>>()?, [run(0, 0, 1)]);
     let sealed = Spooled::of(hex::decode(PIECE_BYTES)?);
     let plain = open_piece(&sealed, piece, &recipient, &namespace, &scratch)?;

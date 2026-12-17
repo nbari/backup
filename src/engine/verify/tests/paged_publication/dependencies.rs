@@ -971,3 +971,57 @@ async fn paged_dependencies_rebuild_missing_local_evidence_with_credit_intact() 
     assert!(!one_credit(&fx)?.fresh_required);
     restore_versions(&fx, 3).await
 }
+
+#[tokio::test]
+async fn fresh_publication_resumes_and_all_versions_restore_after_an_unchanged_run() -> Result<()> {
+    let fx = two_files().await?;
+    let initial = one_credit(&fx)?;
+    let prior = closure(&fx, initial)
+        .await?
+        .pieces()
+        .collect::<Result<Vec<_>>>()?;
+    {
+        let _lock = fx.lock()?;
+        fx.catalog()?.require_fresh_publication(initial.dest_id)?;
+    }
+    let pending = pending_edit(&fx).await?;
+    assert_eq!(pending.publication.base, None);
+    let report = repair_at_depth(&fx, Depth::Bytes).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    let fresh = one_credit(&fx)?;
+    assert_eq!(fresh.generation, pending.generation);
+    let pieces = closure(&fx, fresh)
+        .await?
+        .pieces()
+        .collect::<Result<Vec<_>>>()?;
+    assert!(pieces.len() >= 2);
+    assert!(pieces.iter().all(|piece| !prior.contains(piece)));
+
+    run_again(&fx).await?;
+    let tip = one_credit(&fx)?;
+    assert_eq!(tip.generation, fresh.generation + 1);
+    assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+    restore_through(&fx, tip.generation, 3).await
+}
+
+#[tokio::test]
+async fn unchanged_run_creates_one_piece_manifest_and_head() -> Result<()> {
+    let (fx, prefix) = s3_fixture().await?;
+    let before = one_credit(&fx)?;
+    let start = mock::shared().0.state().log.len();
+    run_again(&fx).await?;
+    let after = one_credit(&fx)?;
+    assert_eq!(after.generation, before.generation + 1);
+    let requests = s3_requests(&prefix, start);
+    let puts = requests.iter().filter(|entry| entry.starts_with("PUT "));
+    let objects = puts
+        .filter(|entry| !entry.contains("/.tmp/"))
+        .collect::<Vec<_>>();
+    let [piece, manifest, head] = objects.as_slice() else {
+        anyhow::bail!("unexpected publication requests: {requests:?}");
+    };
+    assert!(piece.contains("/catalog-pieces/"));
+    assert!(manifest.contains("/catalog-manifests/"));
+    assert!(head.contains("/heads/"));
+    Ok(())
+}
