@@ -80,7 +80,9 @@ CREATE TABLE PackCopies (
     dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
     state   TEXT NOT NULL CHECK (state IN ('uploaded', 'verified', 'retiring')),
     recorded_gen INTEGER NOT NULL CHECK (recorded_gen >= 1),
+    retired_gen INTEGER CHECK (retired_gen BETWEEN recorded_gen AND 4611686018427387904),
     uploaded_at INTEGER, verified_at INTEGER,
+    CHECK ((state = 'retiring') = (retired_gen IS NOT NULL)),
     PRIMARY KEY (pack_id, dest_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_packcopies_destination ON PackCopies(dest_id, pack_id);
@@ -421,7 +423,8 @@ impl SqliteCatalog {
             .optional()?;
         if let Some(pack_id) = pack_id
             && tx.execute(
-                "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2",
+                "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2
+                   AND state IN ('uploaded', 'verified')",
                 params![pack_id, dest_id],
             )? != 0
         {

@@ -95,8 +95,8 @@ fn missing_through(conn: &Connection, version: i64, dest: i64) -> Result<i64> {
         .unwrap_or(i64::MAX))
 }
 
-// Only uploaded and verified copies count. When prune moves a copy to
-// retiring, it must call lose_pack_holding in the same transaction.
+// Only uploaded and verified copies count. Retention proves coverage before
+// retiring any copies.
 macro_rules! chunk_generation_query {
     ($chunks:literal, $generation_chunks:literal) => {
         concat!(

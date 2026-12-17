@@ -7,6 +7,9 @@ use std::{path::Path, time::Duration};
 
 pub(crate) mod preflight;
 
+#[cfg(test)]
+mod tests_retention;
+
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
 /// The union of the enabled retention rules.
@@ -49,6 +52,24 @@ pub(crate) fn preview(
         }
         emit(record)
     })
+}
+
+#[cfg(test)]
+fn mark(
+    catalog: &SqliteCatalog,
+    scratch: &Path,
+    policy: &Retention,
+    now: Timestamp,
+) -> Result<Option<crate::db::sqlite::RetentionMark>> {
+    let mut selection = Selection::new(policy, now);
+    if !selection.active() {
+        return Ok(None);
+    }
+    catalog
+        .mark_retention(scratch, |completed_at, latest| {
+            selection.keep(completed_at, latest)
+        })
+        .map(Some)
 }
 
 #[derive(Clone, Copy)]

@@ -2,6 +2,11 @@ use super::{DestinationKind, SqliteCatalog};
 use anyhow::{Context, Result};
 use rusqlite::Transaction;
 
+#[cfg(test)]
+mod retention;
+#[cfg(test)]
+pub(crate) use retention::RetentionMark;
+
 const LATEST_COMPLETED: &str =
     "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL";
 

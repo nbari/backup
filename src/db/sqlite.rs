@@ -40,6 +40,8 @@ pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::PruneRecord;
+#[cfg(test)]
+pub(crate) use prune::RetentionMark;
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
@@ -81,8 +83,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 34 recorded only whole-file catalog publications.
 /// Format 35 kept exact heads only while their destinations were configured.
 /// Format 36 allowed whole-file publication alongside paged publication.
-/// Format 38 indexes completed versions in completion order.
-pub(crate) const CATALOG_FORMAT: i64 = 38;
+/// Format 39 records pruned versions, retiring copies and publication barriers.
+pub(crate) const CATALOG_FORMAT: i64 = 39;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -1414,7 +1416,8 @@ impl SqliteCatalog {
     /// Which of the destinations `dest_ids` are owed a catalog: one that has
     /// a completed version this catalog has, and whose credit is below what a
     /// catalog published now would give them (a version they have no catalog
-    /// of, or a copy recorded written or lost since).
+    /// of, or a copy recorded written or lost since). A retention barrier
+    /// also owes a publication until credit reaches it.
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
@@ -1433,12 +1436,11 @@ impl SqliteCatalog {
             )
             .optional()?
             .flatten();
-        let Some(owed) = owed else {
-            return Ok(Vec::new());
-        };
         let mut stmt = conn.prepare(
             "SELECT dest_id FROM Destinations
-             WHERE acked_gen < ?1 OR publication_fresh = 1 ORDER BY dest_id",
+             WHERE acked_gen < prune_barrier_gen
+                OR (?1 IS NOT NULL AND (acked_gen < ?1 OR publication_fresh = 1))
+             ORDER BY dest_id",
         )?;
         let rows = stmt.query_map(params![owed], |row| row.get(0))?;
         let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1902,6 +1904,7 @@ impl SqliteCatalog {
              FROM Entries
              JOIN Paths ON Paths.path_id = Entries.path_id
              WHERE Entries.kind <> 'file'
+               AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)
                AND Entries.first_version <= ?1
                AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)",
         )?;
@@ -1972,6 +1975,7 @@ impl SqliteCatalog {
                  JOIN Paths ON Paths.path_id = Entries.path_id
                  WHERE Entries.entry_id = ?1
                    AND Entries.kind = 'file'
+                   AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?2 AND pruned = 1)
                    AND Entries.first_version <= ?2
                    AND (Entries.last_version IS NULL OR Entries.last_version >= ?2)",
                 params![entry_id, version],
@@ -2021,7 +2025,7 @@ impl SqliteCatalog {
 
         let timestamp = conn
             .query_row(
-                "SELECT timestamp FROM Versions WHERE version_id = ?1",
+                "SELECT timestamp FROM Versions WHERE version_id = ?1 AND pruned = 0",
                 params![version],
                 |row| row.get::<_, Option<i64>>(0),
             )
@@ -2168,6 +2172,10 @@ const LINK_SCHEMA: &str = "
     CREATE INDEX idx_entries_link_group
         ON Entries(link_group)
         WHERE link_group IS NOT NULL AND last_version IS NULL;
+
+    -- Retention can release a group only after its last historical name.
+    CREATE INDEX idx_entries_link_group_history
+        ON Entries(link_group) WHERE link_group IS NOT NULL;
 ";
 
 const UNREAD_SCHEMA: &str = "
@@ -2233,6 +2241,9 @@ const DESTINATION_SCHEMA: &str = "
             CHECK (floor_gen BETWEEN 0 AND 4611686018427387904),
         floor_head BLOB CHECK (length(floor_head) = 32),
         pack_hold_dirty INTEGER NOT NULL DEFAULT 1 CHECK (pack_hold_dirty IN (0, 1)),
+        -- The earliest publication that includes the pending retention work.
+        prune_barrier_gen INTEGER NOT NULL DEFAULT 0
+            CHECK (prune_barrier_gen BETWEEN 0 AND 4611686018427387904),
 
         CHECK ((floor_gen = 0) = (floor_head IS NULL)),
         -- Credit is had only where a head was confirmed: never above the floor.
@@ -2464,7 +2475,9 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Config (
             timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
             completed_at INTEGER,
             needs_gen INTEGER NOT NULL
-                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905)
+                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905),
+            pruned INTEGER NOT NULL DEFAULT 0 CHECK (pruned IN (0, 1)),
+            CHECK (pruned = 0 OR completed_at IS NULL)
         ) STRICT;
 
         CREATE INDEX idx_versions_completed
@@ -3408,6 +3421,7 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
          JOIN Paths ON Paths.path_id = Entries.path_id
          JOIN Contents ON Contents.content_id = Entries.content_id
          WHERE Entries.first_version <= ?1
+           AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)
            AND (
                Entries.last_version IS NULL
                OR Entries.last_version >= ?1
@@ -3455,12 +3469,19 @@ fn view_sql(names: NamesOf, scoped: bool) -> String {
     } else {
         ""
     };
+    let retained = match names {
+        NamesOf::At(_) => {
+            "AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)"
+        }
+        NamesOf::Latest => "",
+    };
     format!(
         "SELECT Entries.entry_id, Paths.path, Entries.name
          FROM {}
          JOIN Paths ON Paths.path_id = Entries.path_id
          WHERE {}
            AND Entries.kind = 'file'
+           {retained}
            {scope_sql}
          ORDER BY Paths.path, Entries.name",
         names.table(),
@@ -4298,6 +4319,7 @@ fn check_open_scan_version(conn: &Connection, version: i64) -> Result<()> {
              SELECT 1 FROM Versions
              WHERE version_id = ?1
                AND completed_at IS NULL
+               AND pruned = 0
                AND version_id > (
                    SELECT COALESCE(MAX(version_id), 0) FROM Versions
                    WHERE completed_at IS NOT NULL

@@ -84,8 +84,8 @@ fn pack_in_states<'a>(
     }
     for (dest, generation, state) in copies {
         tx.execute(
-            "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, retired_gen)
+             VALUES (?1, ?2, ?3, ?4, CASE WHEN ?3 = 'retiring' THEN ?4 END)",
             params![pack, dest, state, generation],
         )?;
     }

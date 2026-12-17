@@ -134,7 +134,7 @@ fn check_packs(conn: &Connection) -> Result<()> {
 
 /// Bound each page by parent id and stream its children in index order. A
 /// single content's manifest can itself be larger than a page.
-fn pages(
+pub(super) fn pages(
     conn: &Connection,
     table: &str,
     id: &str,
