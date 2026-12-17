@@ -5098,6 +5098,11 @@ mod tests {
                 "--nocapture",
             ])
             .env(LIMITED, "1")
+            // glibc reserves 64 MiB of address space for each thread's arena,
+            // used or not, and enough threads starting at once reach the
+            // limit with nothing allocated. The limit is there for what the
+            // run allocates.
+            .env("MALLOC_ARENA_MAX", "2")
             .output()?;
         assert!(
             output.status.success(),
