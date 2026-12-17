@@ -416,7 +416,8 @@ fn uploads_page(
     if !page.is_truncated {
         // A final page's markers, when it gives them, name its last upload
         // and nothing beyond it.
-        let blank = |marker: &Option<String>| marker.as_deref().is_none_or(|m| m.trim().is_empty());
+        // Absent or empty only: a marker of spaces names something else.
+        let blank = |marker: &Option<String>| marker.as_deref().is_none_or(str::is_empty);
         return match (&page.next_key_marker, &page.next_upload_id_marker) {
             (key, id) if blank(key) && blank(id) => Ok(None),
             (Some(key), Some(id)) if last == Some((key.as_str(), id.as_str())) => Ok(None),
@@ -459,6 +460,11 @@ mod tests {
             (
                 "<NextUploadIdMarker/>",
                 "<NextUploadIdMarker>more</NextUploadIdMarker>",
+            ),
+            ("<NextKeyMarker/>", "<NextKeyMarker>&#x20;</NextKeyMarker>"),
+            (
+                "<NextUploadIdMarker/>",
+                "<NextUploadIdMarker>&#x20;</NextUploadIdMarker>",
             ),
         ] {
             let listed = uploads_xml(page.replace(before, after).into_bytes());
