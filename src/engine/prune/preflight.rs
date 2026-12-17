@@ -253,6 +253,7 @@ async fn settle_canary(
     let ready = !matches!(canary.state, State::Waiting)
         || canary.modified.elapsed().unwrap_or_default() >= destination::STAGING_IDLE;
     let key = canary.key();
+    // If HEAD misses an S3 canary, confirm it with the bounded absence listing.
     let present = store.head(&key).await?.is_some();
     ensure!(!must_exist || present, "the created {key} is absent");
     if present {

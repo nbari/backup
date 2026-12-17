@@ -790,8 +790,6 @@ async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> R
             "versions",
             "<NextVersionIdMarker>more</NextVersionIdMarker>",
         ),
-        ("versions", "<NextKeyMarker/>"),
-        ("versions", "<NextVersionIdMarker/>"),
         ("versions", "<Versions><Version/></Versions>"),
     ] {
         let (mock, s3) = mocked().await?;
@@ -841,7 +839,7 @@ async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> R
 }
 
 #[tokio::test]
-async fn s3_xml_astra_last_page_preserves_the_canary_journal() -> Result<()> {
+async fn s3_xml_canary_recovery_preserves_journal_and_bytes() -> Result<()> {
     let (mock, s3) = mocked().await?;
     let store = Store::S3(s3.clone());
     let dir = tempfile::tempdir()?;
@@ -862,38 +860,53 @@ async fn s3_xml_astra_last_page_preserves_the_canary_journal() -> Result<()> {
     let name = s3.name(&key);
     let bytes = store.get_whole(&key, CANARY_LEN as u64).await?;
 
-    mock.hook(move |request, _| {
-        if request.method == "HEAD" && request.key == name {
-            return Some(Reply::error(404, "NoSuchKey").into());
-        }
-        if request.query.get("prefix")? != &name || !request.query.contains_key("list-type") {
-            return None;
-        }
-        let max = request.query.get("max-keys")?;
-        Some(Reply::new(200).body(format!(
-            "<ListBucketResult><Name>bucket</Name><Prefix>{name}</Prefix><MaxKeys>{max}</MaxKeys>\
-             <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextMarker>more</NextMarker>\
-             </ListBucketResult>"
-        )).into())
-    });
-    let err = prove_delete(&store, &staging, ident)
-        .await
-        .err()
-        .context("the contradictory listing settled the journal")?;
-    assert!(
-        matches!(
-            err.downcast_ref::<S3Error>().map(|err| err.kind),
-            Some(Kind::Protocol(_))
-        ),
-        "{err:#}"
-    );
-    assert_eq!(fs::read(&journal)?, saved);
-    assert_eq!(store.get_whole(&key, CANARY_LEN as u64).await?, bytes);
+    for field in [
+        "<NextMarker>more</NextMarker>",
+        "<NextKeyMarker>more</NextKeyMarker>",
+        "<NextVersionIdMarker>more</NextVersionIdMarker>",
+        "<NextContinuationToken>more</NextContinuationToken>",
+        "<Error><Code>InternalError</Code></Error>",
+        "InternalError",
+        "&lt;Error&gt;InternalError&lt;/Error&gt;",
+        "<![CDATA[<Error><Code>InternalError</Code></Error>]]>",
+    ] {
+        let name = name.clone();
+        mock.hook(move |request, _| {
+            if request.method == "HEAD" && request.key == name {
+                return Some(Reply::error(404, "NoSuchKey").into());
+            }
+            if request.query.get("prefix")? != &name || !request.query.contains_key("list-type") {
+                return None;
+            }
+            let max = request.query.get("max-keys")?;
+            Some(Reply::new(200).body(format!(
+                "<ListBucketResult><Name>bucket</Name><Prefix>{name}</Prefix><MaxKeys>{max}</MaxKeys>\
+                 <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{field}</ListBucketResult>"
+            )).into())
+        });
+        let err = prove_delete(&store, &staging, ident)
+            .await
+            .err()
+            .with_context(|| format!("the contradictory listing settled the journal: {field}"))?;
+        assert!(
+            matches!(
+                err.downcast_ref::<S3Error>().map(|err| err.kind),
+                Some(Kind::Protocol(_))
+            ),
+            "{field}: {err:#}"
+        );
+        assert_eq!(fs::read(&journal)?, saved, "{field}");
+        assert_eq!(
+            store.get_whole(&key, CANARY_LEN as u64).await?,
+            bytes,
+            "{field}"
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn prune_canary_keeps_the_journal_when_absence_list_contradicts_itself() -> Result<()> {
+async fn s3_xml_canary_keeps_journal_after_false_delete_acknowledgment() -> Result<()> {
     let (mock, s3) = mocked().await?;
     let store = Store::S3(s3);
     let dir = tempfile::tempdir()?;
@@ -908,8 +921,7 @@ async fn prune_canary_keeps_the_journal_when_absence_list_contradicts_itself() -
         "<NextVersionIdMarker>more</NextVersionIdMarker>",
         "<NextMarker>more</NextMarker>",
         "<NextContinuationToken>more</NextContinuationToken>",
-        "<NextContinuationToken/>",
-        "<Delimiter/>",
+        "&lt;Error&gt;InternalError&lt;/Error&gt;",
     ] {
         mock.hook(move |request, state| {
             if request.query.contains_key("delete") {

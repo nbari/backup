@@ -85,12 +85,11 @@ impl S3Store {
         key: &ObjectKey,
         name: &str,
     ) -> Result<Option<ObjectMeta>, S3Error> {
-        let mut listed = false;
-        self.list(name, 2, key, |entry| {
-            listed |= entry.key == name;
-            Ok(())
-        })
-        .await?;
+        let listed = if matches!(key, ObjectKey::PruneCanary(_)) {
+            self.canary_listed(key, name).await?
+        } else {
+            self.listed_entry(key, name).await?.is_some()
+        };
         if !listed {
             return Ok(None);
         }

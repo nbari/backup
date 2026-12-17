@@ -1,4 +1,4 @@
-//! Read the control responses whose proof needs fields s3m does not expose.
+//! Read and check XML control responses before deserializing them.
 
 use super::{S3Store, error::Kind};
 use quick_xml::{
@@ -11,13 +11,13 @@ use s3m_core::s3::{
     error::Error,
     request, tools,
 };
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 const LIMIT: usize = 32 << 20;
 const TIMEOUT: Duration = Duration::from_mins(5);
 
 impl S3Store {
-    pub(super) async fn proof_response(
+    pub(super) async fn xml_response(
         &self,
         action: &impl Action,
         payload: Option<&str>,
@@ -60,7 +60,7 @@ async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
     while let Some(chunk) = response.chunk().await? {
         if chunk.len() > LIMIT - body.len() {
             return Err(Error::Other(
-                "S3 proof response exceeds its size limit".into(),
+                "S3 XML response exceeds its size limit".into(),
             ));
         }
         body.extend_from_slice(&chunk);
@@ -76,77 +76,227 @@ pub(super) fn check_xml(
     containers: &[&str],
     mut allows: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), Kind> {
-    let invalid = Kind::Protocol("an invalid S3 proof response");
+    scan_xml(xml, root, false, |parent, name| {
+        allows(parent, name).then_some(if containers.contains(&name) {
+            Field::Container
+        } else {
+            Field::Scalar
+        })
+    })
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Field {
+    Container,
+    Scalar,
+    Cursor,
+    Truncated,
+    // Listing requests can receive empty placeholders for unrequested fields.
+    Empty,
+    // Provider metadata can be a scalar or contain elements.
+    Metadata,
+}
+
+pub(super) const INVALID_LISTING: Kind = Kind::Protocol("an invalid S3 listing");
+
+/// Check a listing before reading its entries. Remove empty extensions so
+/// a deserializer that knows them from another request can ignore them too.
+pub(super) fn check_listing(
+    xml: &mut Vec<u8>,
+    root: &str,
+    fields: impl Fn(&str, &str) -> Field,
+) -> Result<(), Kind> {
+    let omitted = scan_xml(xml, root, true, |parent, name| Some(fields(parent, name)))?;
+    if !omitted.is_empty() {
+        omit_fields(xml, omitted);
+    }
+    Ok(())
+}
+
+fn omit_fields(xml: &mut Vec<u8>, omitted: Vec<Range<usize>>) {
+    let mut read = 0;
+    let mut write = 0;
+    for field in omitted {
+        xml.copy_within(read..field.start, write);
+        write += field.start - read;
+        read = field.end;
+    }
+    xml.copy_within(read.., write);
+    xml.truncate(write + xml.len() - read);
+}
+
+struct Frame<'a> {
+    tag: BytesStart<'a>,
+    field: Field,
+    has_child: bool,
+    has_text: bool,
+}
+
+impl Frame<'_> {
+    fn child(&mut self) -> bool {
+        self.has_child = true;
+        match self.field {
+            Field::Container => true,
+            Field::Metadata => !self.has_text,
+            Field::Scalar | Field::Cursor | Field::Truncated | Field::Empty => false,
+        }
+    }
+
+    fn text(&mut self, empty: bool, whitespace: bool) -> bool {
+        self.has_text |= !whitespace;
+        match self.field {
+            Field::Container => whitespace,
+            Field::Metadata => !self.has_child || whitespace,
+            Field::Empty => empty,
+            Field::Scalar | Field::Cursor | Field::Truncated => true,
+        }
+    }
+}
+
+fn scan_xml(
+    xml: &[u8],
+    root: &str,
+    listing: bool,
+    mut fields: impl FnMut(&str, &str) -> Option<Field>,
+) -> Result<Vec<Range<usize>>, Kind> {
+    let invalid = if listing {
+        INVALID_LISTING
+    } else {
+        Kind::Protocol("an invalid S3 proof response")
+    };
     let mut reader = Reader::from_reader(xml);
-    let mut parents: Vec<(BytesStart<'_>, bool)> = Vec::new();
+    let mut parents: Vec<Frame<'_>> = Vec::new();
     let mut seen_root = false;
+    let mut next_cursor = false;
+    let mut field_start = 0;
+    let mut omitted = Vec::new();
+    let mut truncation = None;
     loop {
+        let before = reader.buffer_position();
         let event = reader.read_event().map_err(|_| invalid)?;
-        let element_only = parents.last().is_none_or(|(_, element_only)| *element_only);
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
                 let name = tag.local_name();
-                if let Some((parent, _)) = parents.last() {
-                    if !allows(parent.local_name().as_ref(), name.as_ref()) {
+                if listing && name.as_ref() == "Error" {
+                    return Err(invalid);
+                }
+                let field = if let Some(parent) = parents.last_mut() {
+                    if !parent.child() {
                         return Err(invalid);
+                    }
+                    match parent.field {
+                        Field::Metadata => Field::Metadata,
+                        _ => fields(parent.tag.local_name().as_ref(), name.as_ref())
+                            .ok_or(invalid)?,
                     }
                 } else {
                     if seen_root || name.as_ref() != root {
                         return Err(invalid);
                     }
                     seen_root = true;
-                }
+                    Field::Container
+                };
                 for attr in tag.attributes() {
                     let attr = attr.map_err(|_| invalid)?;
-                    if attr.key.as_ref() != "xmlns" && !attr.key.as_ref().starts_with("xmlns:") {
+                    if !matches!(field, Field::Metadata | Field::Empty)
+                        && attr.key.as_ref() != "xmlns"
+                        && !attr.key.as_ref().starts_with("xmlns:")
+                    {
                         return Err(invalid);
                     }
                 }
-                let element_only = parents.is_empty() || containers.contains(&name.as_ref());
                 if let Event::Start(tag) = event {
-                    parents.push((tag, element_only));
+                    if matches!(field, Field::Truncated | Field::Empty) {
+                        field_start = before;
+                    }
+                    parents.push(Frame {
+                        tag,
+                        field,
+                        has_child: false,
+                        has_text: false,
+                    });
+                } else if matches!(field, Field::Empty) {
+                    omitted.push(byte_range(before, reader.buffer_position())?);
                 }
             }
             Event::End(_) => {
-                parents.pop().ok_or(invalid)?;
+                let parent = parents.pop().ok_or(invalid)?;
+                match parent.field {
+                    Field::Truncated => {
+                        truncation = Some(byte_range(field_start, reader.buffer_position())?);
+                    }
+                    Field::Empty => {
+                        omitted.push(byte_range(field_start, reader.buffer_position())?);
+                    }
+                    _ => {}
+                }
             }
-            Event::Text(text) if element_only => {
-                if !text.as_ref().chars().all(xml_whitespace) {
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                if let Some(parent) = parents.last_mut() {
+                    let (empty, whitespace) = character_data(&event).map_err(|()| invalid)?;
+                    if !parent.text(empty, whitespace) {
+                        return Err(invalid);
+                    }
+                    next_cursor |= matches!(parent.field, Field::Cursor) && !empty;
+                } else if !matches!(event, Event::Text(ref text) if xml_whitespace(text.as_ref())) {
                     return Err(invalid);
                 }
             }
-            Event::CData(text) if element_only => {
-                if parents.is_empty() || !text.as_ref().chars().all(xml_whitespace) {
-                    return Err(invalid);
-                }
+            Event::Eof if seen_root && parents.is_empty() => {
+                check_next_cursor(xml, next_cursor, truncation)?;
+                return Ok(omitted);
             }
-            Event::GeneralRef(reference) if element_only => {
-                if parents.is_empty()
-                    || !reference
-                        .resolve_char_ref()
-                        .map_err(|_| invalid)?
-                        .is_some_and(xml_whitespace)
-                {
-                    return Err(invalid);
-                }
-            }
-            Event::Eof if seen_root && parents.is_empty() => return Ok(()),
             Event::DocType(_) | Event::Eof => return Err(invalid),
             _ => {}
         }
     }
 }
 
-fn xml_whitespace(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\r' | '\n')
+fn byte_range(start: u64, end: u64) -> Result<Range<usize>, Kind> {
+    let start = usize::try_from(start).map_err(|_| INVALID_LISTING)?;
+    let end = usize::try_from(end).map_err(|_| INVALID_LISTING)?;
+    Ok(start..end)
 }
 
-pub(super) fn object_metadata_field(parent: &str, name: &str) -> bool {
-    matches!(
-        (parent, name),
-        ("Owner", "ID" | "DisplayName")
-            | ("RestoreStatus", "IsRestoreInProgress" | "RestoreExpiryDate")
-    )
+// Read just the truncation flag when the raw page supplies a next cursor.
+fn check_next_cursor(
+    xml: &[u8],
+    next_cursor: bool,
+    truncation: Option<Range<usize>>,
+) -> Result<(), Kind> {
+    if !next_cursor {
+        return Ok(());
+    }
+    let flag = truncation
+        .and_then(|range| xml.get(range))
+        .ok_or(INVALID_LISTING)?;
+    if quick_xml::de::from_reader::<_, bool>(flag).map_err(|_| INVALID_LISTING)? {
+        Ok(())
+    } else {
+        Err(Kind::Protocol("a last page of a listing with a way on"))
+    }
+}
+
+fn character_data(event: &Event<'_>) -> Result<(bool, bool), ()> {
+    let bytes = match event {
+        Event::Text(text) => text.as_ref(),
+        Event::CData(text) => text.as_ref(),
+        Event::GeneralRef(reference) => {
+            let whitespace = reference
+                .resolve_char_ref()
+                .map_err(|_| ())?
+                .is_some_and(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
+            return Ok((false, whitespace));
+        }
+        _ => return Err(()),
+    };
+    Ok((bytes.is_empty(), xml_whitespace(bytes)))
+}
+
+fn xml_whitespace(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 #[cfg(test)]

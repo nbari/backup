@@ -6,8 +6,9 @@
 use super::{
     S3Store,
     error::{Kind, Op, S3Error},
-    proof_xml::{check_xml, object_metadata_field},
+    proof_xml::{Field, INVALID_LISTING, check_listing},
 };
+use crate::storage::ObjectKey;
 use s3m_core::s3::{actions::ListObjectsV2, responses::ListBucketResult};
 use std::{collections::HashSet, fmt};
 
@@ -91,7 +92,6 @@ impl S3Store {
         };
         let mut token: Option<String> = None;
         let mut seen = HashSet::new();
-        let proof = through.is_some();
         loop {
             let start_after = match cursor {
                 Cursor::Tokens => None,
@@ -105,11 +105,8 @@ impl S3Store {
             request.continuation_token.clone_from(&token);
             let page = self
                 .retrying(Op::List, object, || async {
-                    if proof {
-                        self.absence_page(&request).await
-                    } else {
-                        Ok(request.request(self.s3()).await?)
-                    }
+                    let (_, xml) = self.xml_response(&request, None, false).await?;
+                    object_page(xml)
                 })
                 .await?;
             let asked = Asked {
@@ -151,49 +148,54 @@ impl S3Store {
         }
     }
 
-    async fn absence_page(&self, request: &ListObjectsV2) -> Result<ListBucketResult, Kind> {
-        let (_, xml) = self.proof_response(request, None, false).await?;
-        let mut has_next = false;
-        check_xml(
-            &xml,
-            "ListBucketResult",
-            &["Contents", "Owner", "RestoreStatus"],
-            |parent, name| {
-                has_next |= parent == "ListBucketResult" && name == "NextContinuationToken";
-                matches!(
-                    (parent, name),
-                    (
-                        "ListBucketResult",
-                        "Name"
-                            | "Prefix"
-                            | "MaxKeys"
-                            | "KeyCount"
-                            | "IsTruncated"
-                            | "StartAfter"
-                            | "NextContinuationToken"
-                            | "Contents"
-                    ) | (
-                        "Contents",
-                        "Key"
-                            | "Size"
-                            | "LastModified"
-                            | "ETag"
-                            | "StorageClass"
-                            | "Owner"
-                            | "ChecksumAlgorithm"
-                            | "ChecksumType"
-                            | "RestoreStatus"
-                    )
-                ) || object_metadata_field(parent, name)
+    /// Prove absence in a window ending at the exact canary name.
+    pub(super) async fn canary_listed(&self, key: &ObjectKey, name: &str) -> Result<bool, S3Error> {
+        let mut found = false;
+        self.walk_list(
+            name,
+            2,
+            key,
+            Cursor::Names {
+                after: None,
+                through: Some(name),
             },
-        )?;
-        let page: ListBucketResult = quick_xml::de::from_reader(xml.as_slice())
-            .map_err(|_| Kind::Protocol("an invalid absence listing"))?;
-        if !page.is_truncated && has_next {
-            return Err(Kind::Protocol("a last page of a listing with a way on"));
-        }
-        Ok(page)
+            |entry| {
+                found |= entry.key == name;
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(found)
     }
+}
+
+fn object_page(mut xml: Vec<u8>) -> Result<ListBucketResult, Kind> {
+    check_listing(&mut xml, "ListBucketResult", |parent, name| {
+        use Field::{Container, Cursor, Empty, Metadata, Scalar, Truncated};
+        match (parent, name) {
+            (
+                "ListBucketResult",
+                "Name" | "Prefix" | "MaxKeys" | "KeyCount" | "ContinuationToken" | "StartAfter",
+            )
+            | ("Contents", "Key" | "Size" | "LastModified" | "ETag" | "StorageClass") => Scalar,
+            ("ListBucketResult", "NextContinuationToken") => Cursor,
+            ("ListBucketResult", "IsTruncated") => Truncated,
+            ("ListBucketResult", "Contents") | ("Contents", "Owner" | "RestoreStatus") => Container,
+            // Delimiter and EncodingType were not requested, so only empty echoes count.
+            ("ListBucketResult", _) => Empty,
+            _ => Metadata,
+        }
+    })?;
+    let page: ListBucketResult =
+        quick_xml::de::from_reader(xml.as_slice()).map_err(|_| INVALID_LISTING)?;
+    if page
+        .contents
+        .iter()
+        .any(|entry| !super::is_etag(&entry.e_tag) || entry.last_modified.trim().is_empty())
+    {
+        return Err(INVALID_LISTING);
+    }
+    Ok(page)
 }
 
 /// Check that `page` answers `asked`, whose last key before it was `last`,
@@ -209,24 +211,6 @@ fn check(
     }
     if u32::try_from(page.max_keys).ok() != Some(asked.max_keys) {
         return Err("a page of a listing with another page size");
-    }
-    if [
-        &page.marker,
-        &page.next_marker,
-        &page.delimiter,
-        &page.encoding_type,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|value| !value.is_empty())
-        || page
-            .common_prefixes
-            .as_ref()
-            .is_some_and(|common| !common.is_empty())
-    {
-        return Err(
-            "a page of a listing with a cursor, grouping or encoding that was not asked for",
-        );
     }
     let read = page.contents.len();
     match page.key_count.value() {
@@ -267,14 +251,6 @@ fn check(
         return Err("a page of a listing with a token that cannot be sent");
     }
     if !page.is_truncated {
-        // The last page gives no way on: one that does cannot be told.
-        if page
-            .next_continuation_token
-            .as_ref()
-            .is_some_and(|next| !next.is_empty())
-        {
-            return Err("a last page of a listing with a way on");
-        }
         return Ok(None);
     }
     match &page.next_continuation_token {
@@ -285,15 +261,23 @@ fn check(
 
 #[cfg(test)]
 mod tests {
+    use super::super::proof_xml::mixed_content;
     use super::*;
-    use crate::storage::{BlobStore, Generation, ObjectFamily, ObjectKey};
+    use crate::storage::{BlobStore, Generation, ObjectFamily};
     use anyhow::Result;
 
     fn page(xml: &str) -> Result<ListBucketResult> {
-        Ok(quick_xml::de::from_str(&format!(
-            "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys>{xml}\
+        raw_page(xml).map_err(|kind| anyhow::anyhow!("{kind}"))
+    }
+
+    fn raw_page(xml: &str) -> Result<ListBucketResult, Kind> {
+        object_page(
+            format!(
+                "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys>{xml}\
              </ListBucketResult>"
-        ))?)
+            )
+            .into_bytes(),
+        )
     }
 
     fn contents(keys: &[&str]) -> String {
@@ -301,7 +285,7 @@ mod tests {
         keys.iter().fold(String::new(), |mut xml, key| {
             let _ = write!(
                 xml,
-                "<Contents><Key>{key}</Key><LastModified>x</LastModified><Size>1</Size>\
+                "<Contents><Key>{key}</Key><LastModified>2026-12-01T00:00:00Z</LastModified><ETag>tag</ETag><Size>1</Size>\
                  </Contents>"
             );
             xml
@@ -325,79 +309,145 @@ mod tests {
     fn s3_xml_routine_pages_accept_empty_optional_fields() -> Result<()> {
         let page = page(
             "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><Marker/><NextMarker/>\
-             <Delimiter/><EncodingType/><NextContinuationToken/><ContinuationToken/><StartAfter/>",
+             <Delimiter/><EncodingType/><NextContinuationToken/><ContinuationToken/><StartAfter/>\
+             <CommonPrefixes></CommonPrefixes><FutureOptional/>",
         )?;
         assert_eq!(check(&FIRST, &page, None), Ok(None));
         Ok(())
     }
 
     #[test]
-    fn s3_xml_routine_pages_refuse_unrequested_fields() -> Result<()> {
+    fn s3_xml_routine_pages_refuse_unrequested_fields() {
+        assert!(object_page(b"<ListVersionsResult/>".to_vec()).is_err());
         for field in [
             "<Marker>some/key</Marker>",
-            "<NextMarker>more</NextMarker>",
             "<Delimiter>/</Delimiter>",
             "<EncodingType>url</EncodingType>",
             "<CommonPrefixes><Prefix>p/group/</Prefix></CommonPrefixes>",
-            "<NextContinuationToken>more</NextContinuationToken>",
+            "<ProviderExtension><Child/></ProviderExtension>",
+            "<NextContinuationToken>&#x20;</NextContinuationToken>",
         ] {
-            let page = page(&format!(
-                "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{field}"
-            ))?;
-            assert!(check(&FIRST, &page, None).is_err(), "{field}");
+            assert!(
+                page(&format!(
+                    "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{field}"
+                ))
+                .is_err(),
+                "{field}"
+            );
         }
-        Ok(())
     }
 
     #[tokio::test]
-    async fn s3_xml_astra_last_page_fails_highest_and_inventory() -> Result<()> {
+    async fn s3_xml_contradictory_pages_fail_highest_and_inventory() -> Result<()> {
         use super::super::{mock::Reply, tests::store};
         let (mock, store) = store().await?;
         let head = Generation::new(20)?;
         store.put(&ObjectKey::Head(head), b"head").await?;
         assert_eq!(store.highest().await?, Some(head));
-        mock.hook(|request, _| {
-            let prefix = request.query.get("prefix")?;
-            let max = request.query.get("max-keys")?;
-            Some(Reply::new(200).body(format!(
-                "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><MaxKeys>{max}</MaxKeys>\
-                 <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated><NextMarker>more</NextMarker>\
-                 </ListBucketResult>"
-            )).into())
-        });
-        assert!(store.highest().await.is_err());
-        assert!(
-            store
-                .inventory(ObjectFamily::Heads, |_| Ok(()))
-                .await
-                .is_err()
-        );
-        assert!(store.list_packs().await.is_err());
+        for field in [
+            "<NextMarker>more</NextMarker>",
+            "<NextKeyMarker>more</NextKeyMarker>",
+            "<NextVersionIdMarker>more</NextVersionIdMarker>",
+            "<NextContinuationToken>more</NextContinuationToken>",
+            "<Error/>",
+            "<Error><Code>InternalError</Code></Error>",
+            "InternalError",
+            "&lt;Error&gt;InternalError&lt;/Error&gt;",
+            "<![CDATA[<Error><Code>InternalError</Code></Error>]]>",
+        ] {
+            mock.hook(move |request, _| {
+                let prefix = request.query.get("prefix")?;
+                let max = request.query.get("max-keys")?;
+                Some(Reply::new(200).body(format!(
+                    "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><MaxKeys>{max}</MaxKeys>\
+                     <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{field}</ListBucketResult>"
+                )).into())
+            });
+            assert!(store.highest().await.is_err(), "{field}");
+            assert!(
+                store
+                    .inventory(ObjectFamily::Heads, |_| anyhow::bail!(
+                        "unexpected inventory entry"
+                    ))
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+            assert!(store.list_packs().await.is_err(), "{field}");
+        }
         Ok(())
     }
 
-    #[tokio::test]
-    async fn s3_xml_absence_proof_refuses_mixed_content() -> Result<()> {
-        use super::super::{mock::Reply, proof_xml::mixed_content, tests::store};
-        let (mock, store) = store().await?;
-        let request = ListObjectsV2::new(Some("p/".into()), None, Some("2".into()));
-        let xml = "<ListBucketResult><Name>bucket</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys>\
-                   <KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents>\
-                   <Key>p/key</Key><LastModified>2026-12-01T00:00:00Z</LastModified><Size>1</Size>\
-                   <Owner><ID>id</ID></Owner><RestoreStatus><IsRestoreInProgress>false</IsRestoreInProgress>\
-                   </RestoreStatus></Contents></ListBucketResult>";
-        for container in ["ListBucketResult", "Contents", "Owner", "RestoreStatus"] {
-            for reply in mixed_content(xml, container) {
-                mock.hook(move |_, _| Some(Reply::new(200).body(reply.clone()).into()));
-                assert!(
-                    matches!(
-                        store.absence_page(&request).await,
-                        Err(Kind::Protocol("an invalid S3 proof response"))
-                    ),
-                    "{container}"
-                );
+    #[test]
+    fn s3_xml_object_records_refuse_mixed_content_and_nested_errors() -> Result<()> {
+        let fields = "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents>\
+                      <Key>p/key</Key><LastModified>2026-12-01T00:00:00Z</LastModified>\
+                      <Size>1</Size><ETag>tag</ETag><Owner><ID>id</ID></Owner>\
+                      <RestoreStatus><IsRestoreInProgress>false</IsRestoreInProgress></RestoreStatus>\
+                      <Provider><Nested><Value>metadata</Value></Nested></Provider></Contents>";
+        assert_eq!(check(&FIRST, &page(fields)?, None), Ok(None));
+        for container in ["Contents", "Owner", "RestoreStatus", "Provider", "Nested"] {
+            for reply in mixed_content(fields, container)
+                .into_iter()
+                .chain(std::iter::once(fields.replace(
+                    &format!("</{container}>"),
+                    &format!("<s:Error xmlns:s=\"urn:s3\"/></{container}>"),
+                )))
+            {
+                assert!(matches!(raw_page(&reply), Err(INVALID_LISTING)), "{reply}");
             }
         }
+        for (before, after) in [
+            ("<Key>p/key</Key>", ""),
+            ("<ETag>tag</ETag>", ""),
+            ("<Size>1</Size>", "<Size>one</Size>"),
+            (
+                "<LastModified>2026-12-01T00:00:00Z</LastModified>",
+                "<LastModified/>",
+            ),
+            ("<Key>p/key</Key>", "<Key>p/key<Unexpected/></Key>"),
+        ] {
+            assert!(page(&fields.replace(before, after)).is_err(), "{before}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn s3_xml_aws_and_rustfs_objects() -> Result<()> {
+        // AWS ListObjectsV2 general-purpose bucket example, reduced to one object.
+        // https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+        let aws = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Name>bucket</Name><Prefix/><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>
+                <IsTruncated>false</IsTruncated>
+                <Contents><Key>my-image.jpg</Key><LastModified>2009-10-12T17:50:30.000Z</LastModified>
+                <ETag>"fba9dede5f27731c9771645a39863328"</ETag><Size>434234</Size>
+                <StorageClass>STANDARD</StorageClass></Contents>
+            </ListBucketResult>"#;
+        let asked = Asked {
+            bucket: "bucket",
+            prefix: "",
+            max_keys: 1000,
+            ..FIRST
+        };
+        let aws = object_page(aws.to_vec()).map_err(|kind| anyhow::anyhow!("{kind}"))?;
+        assert_eq!(check(&asked, &aws, None), Ok(None));
+
+        // RustFS 1.0.0 puts ETag first. Add empty echoes and an object metadata extension.
+        let rustfs = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name>
+            <Prefix>shape/</Prefix><MaxKeys>2</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>
+            <Delimiter/><Optional/><NextContinuationToken></NextContinuationToken>
+            <Contents><ETag>"fe1e505aab473669d193f2e9e3c4ed62"</ETag><Key>shape/example.txt</Key>
+            <LastModified>2026-12-17T05:03:13.223Z</LastModified><Size>2703</Size>
+            <StorageClass>STANDARD</StorageClass><ProviderInfo><Checksum>value</Checksum></ProviderInfo>
+            </Contents></ListBucketResult>"#;
+        let asked = Asked {
+            prefix: "shape/",
+            ..FIRST
+        };
+        let rustfs = object_page(rustfs.to_vec()).map_err(|kind| anyhow::anyhow!("{kind}"))?;
+        assert_eq!(check(&asked, &rustfs, None), Ok(None));
         Ok(())
     }
 
@@ -458,7 +508,12 @@ mod tests {
             (FIRST, format!("<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><NextContinuationToken>t\u{e9}</NextContinuationToken>{}", contents(&["p/a"])), None),
         ];
         for (asked, xml, last) in refused {
-            assert!(check(&asked, &page(&xml)?, last).is_err(), "{xml}");
+            assert!(
+                page(&xml)
+                    .and_then(|page| check(&asked, &page, last).map_err(anyhow::Error::msg))
+                    .is_err(),
+                "{xml}"
+            );
         }
         let other = |name: &str, prefix: &str, max: &str| -> Result<ListBucketResult> {
             Ok(quick_xml::de::from_str(&format!(

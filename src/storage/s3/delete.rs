@@ -3,7 +3,7 @@
 use super::{
     S3Store,
     error::{Kind, Op},
-    proof_xml::{check_xml, object_metadata_field},
+    proof_xml::{Field, INVALID_LISTING, check_listing, check_xml},
 };
 use crate::storage::ObjectKey;
 use anyhow::{Result, ensure};
@@ -36,7 +36,7 @@ impl S3Store {
         payload.push_str("<Quiet>false</Quiet></Delete>");
         let (result, versioned) = self
             .retrying(Op::Delete, &what, || async {
-                let (_, xml) = self.proof_response(&request, Some(&payload), false).await?;
+                let (_, xml) = self.xml_response(&request, Some(&payload), false).await?;
                 delete_result(&xml)
             })
             .await?;
@@ -97,7 +97,7 @@ impl S3Store {
         let what = "the bucket Object Lock configuration";
         let request = GetObjectLockConfiguration::new();
         self.retrying(Op::Get, &what, || async {
-            let (status, xml) = self.proof_response(&request, None, true).await?;
+            let (status, xml) = self.xml_response(&request, None, true).await?;
             object_lock_off(status, &xml)
         })
         .await?;
@@ -110,15 +110,8 @@ impl S3Store {
         let request = ListObjectVersions::new(&name);
         let page: ListVersionsResult = self
             .retrying(Op::List, key, || async {
-                let (_, xml) = self.proof_response(&request, None, false).await?;
-                check_xml(
-                    &xml,
-                    "ListVersionsResult",
-                    &["Version", "DeleteMarker", "Owner", "RestoreStatus"],
-                    version_field,
-                )?;
-                quick_xml::de::from_reader(xml.as_slice())
-                    .map_err(|_| Kind::Protocol("an invalid canary version listing"))
+                let (_, xml) = self.xml_response(&request, None, false).await?;
+                version_page(xml)
             })
             .await?;
         let blank = |marker: Option<&str>| marker.is_none_or(str::is_empty);
@@ -207,38 +200,29 @@ fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> 
     }
 }
 
-fn version_field(parent: &str, name: &str) -> bool {
-    // One page must list every version. No cursor for a later page is allowed.
-    matches!(
-        (parent, name),
-        (
-            "ListVersionsResult",
-            "Name"
-                | "Prefix"
-                | "MaxKeys"
-                | "IsTruncated"
-                | "KeyMarker"
-                | "VersionIdMarker"
-                | "Version"
-                | "DeleteMarker"
-        ) | (
-            "Version",
-            "Key"
-                | "VersionId"
-                | "IsLatest"
-                | "Size"
-                | "LastModified"
-                | "ETag"
-                | "StorageClass"
-                | "Owner"
-                | "ChecksumAlgorithm"
-                | "ChecksumType"
-                | "RestoreStatus"
-        ) | (
-            "DeleteMarker",
-            "Key" | "VersionId" | "IsLatest" | "LastModified" | "Owner"
-        )
-    ) || object_metadata_field(parent, name)
+fn version_page(mut xml: Vec<u8>) -> Result<ListVersionsResult, Kind> {
+    use Field::{Container, Empty, Metadata, Scalar};
+    check_listing(&mut xml, "ListVersionsResult", |parent, name| {
+        match (parent, name) {
+            ("ListVersionsResult", "Version" | "DeleteMarker")
+            | ("Version", "Owner" | "RestoreStatus")
+            | ("DeleteMarker", "Owner") => Container,
+            (
+                "ListVersionsResult",
+                "Name" | "Prefix" | "MaxKeys" | "IsTruncated" | "KeyMarker" | "VersionIdMarker",
+            )
+            | (
+                "Version",
+                "Key" | "VersionId" | "IsLatest" | "Size" | "LastModified" | "ETag"
+                | "StorageClass" | "ChecksumAlgorithm" | "ChecksumType",
+            )
+            | ("DeleteMarker", "Key" | "VersionId" | "IsLatest" | "LastModified") => Scalar,
+            ("Version" | "Owner" | "RestoreStatus", _) => Metadata,
+            // A complete ungrouped version listing cannot supply a next cursor.
+            _ => Empty,
+        }
+    })?;
+    quick_xml::de::from_reader(xml.as_slice()).map_err(|_| INVALID_LISTING)
 }
 
 #[cfg(test)]
@@ -324,12 +308,46 @@ mod tests {
                     .await
                     .err()
                     .ok_or_else(|| anyhow::anyhow!("accepted mixed content in {container}"))?;
-                assert_eq!(
-                    kind(&err),
-                    Some(Kind::Protocol("an invalid S3 proof response"))
-                );
+                assert_eq!(kind(&err), Some(INVALID_LISTING));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn s3_xml_aws_and_rustfs_versions() -> Result<()> {
+        let (mock, store) = store().await?;
+        let key = super::super::tests::pack_key(b"canary");
+        let name = store.name(&key);
+        let aws = format!(
+            // AWS ListObjectVersions prefix example, with the requested bucket and key.
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01">
+                <Name>bucket</Name><Prefix>{name}</Prefix><KeyMarker/><VersionIdMarker/>
+                <MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+                <DeleteMarker><Key>{name}</Key><VersionId>marker</VersionId><IsLatest>true</IsLatest>
+                <LastModified>2009-12-10T16:38:11.000Z</LastModified><Owner><ID>owner</ID></Owner>
+                </DeleteMarker>
+                <Version><Key>{name}</Key><VersionId>old</VersionId><IsLatest>false</IsLatest>
+                <LastModified>2009-12-10T16:37:44.000Z</LastModified><ETag>"tag"</ETag>
+                <Size>217</Size><Owner><ID>owner</ID></Owner><StorageClass>STANDARD</StorageClass>
+                <ProviderInfo><Checksum>value</Checksum></ProviderInfo></Version>
+            </ListVersionsResult>"#
+        );
+        mock.hook(move |_, _| Some(Reply::new(200).body(aws.clone()).into()));
+        assert!(store.canary_has_versions(&key).await?);
+
+        // RustFS 1.0.0 returns marker echoes as empty pairs of tags.
+        let rustfs = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>
+            <KeyMarker></KeyMarker><MaxKeys>1000</MaxKeys><Name>bucket</Name><Prefix>{name}</Prefix>
+            <VersionIdMarker></VersionIdMarker><NextKeyMarker/><NextVersionIdMarker/>
+            </ListVersionsResult>"#
+        );
+        mock.hook(move |_, _| Some(Reply::new(200).body(rustfs.clone()).into()));
+        assert!(!store.canary_has_versions(&key).await?);
         Ok(())
     }
 
@@ -479,7 +497,6 @@ mod tests {
         let key = ObjectKey::Head(Generation::new(10)?);
         store.put(&key, b"live").await?;
         for field in [
-            "<Marker/>",
             "<NextMarker>more</NextMarker>",
             "<EncodingType>url</EncodingType>",
             "<Delimiter>/</Delimiter>",

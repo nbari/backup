@@ -5,6 +5,7 @@
 use super::{
     S3Store,
     error::{Kind, Op},
+    proof_xml::{Field, INVALID_LISTING, check_listing},
 };
 use crate::storage::{
     BlobStore, CatalogObjects, Generation, InventoryEntry, ObjectFamily, ObjectKey, ObjectMeta,
@@ -167,7 +168,7 @@ impl BlobStore for S3Store {
         loop {
             let page = self
                 .retrying(Op::List, &what, || async {
-                    Ok(request.request(self.s3()).await?)
+                    self.uploads_listing(&request).await
                 })
                 .await?;
             let next = uploads_page(
@@ -282,13 +283,15 @@ impl BlobStore for S3Store {
     }
 }
 
-/// Whether `page` answers `request`, a listing of the uploads of `bucket`
-/// with pages of `page_size`: the bucket, the prefix, the page size and the
-/// markers it was asked for, the uploads under the prefix, and when it is
-/// cut short the last upload it gave as the markers to go on from, not
-/// given before (in `seen`); and each upload once across the pages (in
-/// `listed`). Gives them.
 impl S3Store {
+    async fn uploads_listing(
+        &self,
+        request: &ListMultipartUploads,
+    ) -> Result<ListMultipartUploadsResult, Kind> {
+        let (_, xml) = self.xml_response(request, None, false).await?;
+        uploads_xml(xml)
+    }
+
     /// Settle multipart uploads at the journaled name after a stopped proof.
     pub(crate) async fn settle_canary_uploads(&self, key: &ObjectKey) -> Result<()> {
         let name = self.name(key);
@@ -297,7 +300,7 @@ impl S3Store {
         request.prefix = Some(name.clone());
         let page = self
             .retrying(Op::List, key, || async {
-                Ok(request.request(self.s3()).await?)
+                self.uploads_listing(&request).await
             })
             .await?;
         let next = uploads_page(
@@ -331,6 +334,35 @@ impl S3Store {
     }
 }
 
+fn uploads_xml(mut xml: Vec<u8>) -> Result<ListMultipartUploadsResult, Kind> {
+    use Field::{Container, Cursor, Empty, Metadata, Scalar, Truncated};
+    check_listing(
+        &mut xml,
+        "ListMultipartUploadsResult",
+        |parent, name| match (parent, name) {
+            (
+                "ListMultipartUploadsResult",
+                "Bucket" | "Prefix" | "MaxUploads" | "KeyMarker" | "UploadIdMarker",
+            )
+            | ("Upload", "Key" | "UploadId" | "Initiated" | "StorageClass") => Scalar,
+            ("ListMultipartUploadsResult", "NextKeyMarker" | "NextUploadIdMarker") => Cursor,
+            ("ListMultipartUploadsResult", "IsTruncated") => Truncated,
+            ("ListMultipartUploadsResult", "Upload") | ("Upload", "Initiator" | "Owner") => {
+                Container
+            }
+            ("Initiator" | "Owner", _) => Metadata,
+            _ => Empty,
+        },
+    )?;
+    quick_xml::de::from_reader(xml.as_slice()).map_err(|_| INVALID_LISTING)
+}
+
+/// Whether `page` answers `request`, a listing of the uploads of `bucket`
+/// with pages of `page_size`: the bucket, the prefix, the page size and the
+/// markers it was asked for, the uploads under the prefix, and when it is
+/// cut short the last upload it gave as the markers to go on from, not
+/// given before (in `seen`); and each upload once across the pages (in
+/// `listed`). Gives them.
 fn uploads_page(
     request: &ListMultipartUploads,
     page: &ListMultipartUploadsResult,
@@ -364,10 +396,6 @@ fn uploads_page(
         return Err("a listing of uploads with another page size");
     }
     if uploads.len() > page_size
-        || page
-            .common_prefixes
-            .as_ref()
-            .is_some_and(|common| !common.is_empty())
         || uploads.iter().any(|upload| {
             !request
                 .prefix
@@ -395,5 +423,39 @@ fn uploads_page(
             Ok(Some((key.clone(), id.clone())))
         }
         _ => Err("a listing of uploads cut short without a way on"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_xml_upload_listings_check_fields_and_cursors() {
+        // RustFS 1.0.0 empty upload listing, with empty optional echoes.
+        let page = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+            <Bucket>bucket</Bucket><IsTruncated>false</IsTruncated><MaxUploads>1000</MaxUploads>
+            <Prefix>absent</Prefix><NextKeyMarker/><NextUploadIdMarker/></ListMultipartUploadsResult>"#;
+        assert!(uploads_xml(page.as_bytes().to_vec()).is_ok());
+        for (before, after) in [
+            ("<NextKeyMarker/>", "<NextKeyMarker>more</NextKeyMarker>"),
+            (
+                "<NextUploadIdMarker/>",
+                "<NextUploadIdMarker>more</NextUploadIdMarker>",
+            ),
+            (
+                "<NextKeyMarker/>",
+                "<NextVersionIdMarker>more</NextVersionIdMarker>",
+            ),
+            ("<NextKeyMarker/>", "<Error/>"),
+            ("<NextKeyMarker/>", "<![CDATA[InternalError]]>"),
+            ("<NextKeyMarker/>", "InternalError"),
+        ] {
+            assert!(
+                uploads_xml(page.replace(before, after).into_bytes()).is_err(),
+                "{after}"
+            );
+        }
     }
 }
