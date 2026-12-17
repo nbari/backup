@@ -335,22 +335,27 @@ impl S3Store {
 }
 
 fn uploads_xml(mut xml: Vec<u8>) -> Result<ListMultipartUploadsResult, Kind> {
-    use Field::{Container, Cursor, Empty, Metadata, Scalar, Truncated};
+    use Field::{Container, Empty, Metadata, Scalar, Truncated};
     check_listing(
         &mut xml,
         "ListMultipartUploadsResult",
         |parent, name| match (parent, name) {
+            // `uploads_page` checks NextKeyMarker and NextUploadIdMarker
+            // against the uploads listed: a final page may name its last
+            // upload in them, as AWS does.
             (
                 "ListMultipartUploadsResult",
-                "Bucket" | "Prefix" | "MaxUploads" | "KeyMarker" | "UploadIdMarker",
+                "Bucket" | "Prefix" | "MaxUploads" | "KeyMarker" | "UploadIdMarker"
+                | "NextKeyMarker" | "NextUploadIdMarker",
             )
             | ("Upload", "Key" | "UploadId" | "Initiated" | "StorageClass") => Scalar,
-            ("ListMultipartUploadsResult", "NextKeyMarker" | "NextUploadIdMarker") => Cursor,
             ("ListMultipartUploadsResult", "IsTruncated") => Truncated,
             ("ListMultipartUploadsResult", "Upload") | ("Upload", "Initiator" | "Owner") => {
                 Container
             }
-            ("Initiator" | "Owner", _) => Metadata,
+            // An upload's other fields are metadata providers add to, as
+            // AWS does with ChecksumAlgorithm, ChecksumType and VersionId.
+            ("Upload" | "Initiator" | "Owner", _) => Metadata,
             _ => Empty,
         },
     )?;
@@ -405,14 +410,21 @@ fn uploads_page(
     {
         return Err("a listing of uploads with uploads that were not asked for");
     }
-    if !page.is_truncated {
-        return Ok(None);
-    }
-    // A page cut short goes on from the last upload it gave, and from
-    // nowhere it went on from before: nothing is skipped, nothing repeats.
     let last = uploads
         .last()
         .map(|upload| (upload.key.as_str(), upload.upload_id.as_str()));
+    if !page.is_truncated {
+        // A final page's markers, when it gives them, name its last upload
+        // and nothing beyond it.
+        let blank = |marker: &Option<String>| marker.as_deref().is_none_or(|m| m.trim().is_empty());
+        return match (&page.next_key_marker, &page.next_upload_id_marker) {
+            (key, id) if blank(key) && blank(id) => Ok(None),
+            (Some(key), Some(id)) if last == Some((key.as_str(), id.as_str())) => Ok(None),
+            _ => Err("a final listing of uploads that names more"),
+        };
+    }
+    // A page cut short goes on from the last upload it gave, and from
+    // nowhere it went on from before: nothing is skipped, nothing repeats.
     match (&page.next_key_marker, &page.next_upload_id_marker) {
         (Some(key), Some(id))
             if !key.trim().is_empty()
@@ -438,12 +450,33 @@ mod tests {
             <Bucket>bucket</Bucket><IsTruncated>false</IsTruncated><MaxUploads>1000</MaxUploads>
             <Prefix>absent</Prefix><NextKeyMarker/><NextUploadIdMarker/></ListMultipartUploadsResult>"#;
         assert!(uploads_xml(page.as_bytes().to_vec()).is_ok());
+        // A final page whose markers name more than it lists is refused by
+        // the paging check.
+        let mut request = ListMultipartUploads::new(Some("1000".to_string()));
+        request.prefix = Some("absent".to_string());
         for (before, after) in [
             ("<NextKeyMarker/>", "<NextKeyMarker>more</NextKeyMarker>"),
             (
                 "<NextUploadIdMarker/>",
                 "<NextUploadIdMarker>more</NextUploadIdMarker>",
             ),
+        ] {
+            let listed = uploads_xml(page.replace(before, after).into_bytes());
+            assert!(
+                listed.is_err()
+                    || listed.is_ok_and(|listed| uploads_page(
+                        &request,
+                        &listed,
+                        "bucket",
+                        1000,
+                        &mut HashSet::new(),
+                        &mut HashSet::new(),
+                    )
+                    .is_err()),
+                "{after}"
+            );
+        }
+        for (before, after) in [
             (
                 "<NextKeyMarker/>",
                 "<NextVersionIdMarker>more</NextVersionIdMarker>",
@@ -457,5 +490,81 @@ mod tests {
                 "{after}"
             );
         }
+    }
+
+    #[test]
+    fn s3_xml_upload_listings_take_the_metadata_aws_sends() -> anyhow::Result<()> {
+        // An upload as AWS lists it, with the checksum and version fields
+        // its documentation gives values for.
+        let page = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+            <Bucket>bucket</Bucket><KeyMarker/><UploadIdMarker/>
+            <NextKeyMarker>k</NextKeyMarker><NextUploadIdMarker>u</NextUploadIdMarker>
+            <Prefix>k</Prefix><MaxUploads>1000</MaxUploads><IsTruncated>false</IsTruncated>
+            <Upload><Key>k</Key><UploadId>u</UploadId>
+            <Initiator><ID>i</ID><DisplayName>d</DisplayName></Initiator>
+            <Owner><ID>o</ID><DisplayName>d</DisplayName></Owner>
+            <StorageClass>STANDARD</StorageClass><Initiated>2026-12-17T00:00:00.000Z</Initiated>
+            <ChecksumAlgorithm>CRC64NVME</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType>
+            <VersionId>v1</VersionId></Upload></ListMultipartUploadsResult>"#;
+        let listed = uploads_xml(page.as_bytes().to_vec())
+            .map_err(|_| anyhow::anyhow!("the listing was refused"))?;
+        // A final page may name its last upload in its markers.
+        let mut request = ListMultipartUploads::new(Some("1000".to_string()));
+        request.prefix = Some("k".to_string());
+        assert_eq!(
+            uploads_page(
+                &request,
+                &listed,
+                "bucket",
+                1000,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+            ),
+            Ok(None)
+        );
+        let named_more = uploads_xml(
+            page.replace(
+                "<NextKeyMarker>k</NextKeyMarker>",
+                "<NextKeyMarker>z</NextKeyMarker>",
+            )
+            .into_bytes(),
+        )
+        .map_err(|_| anyhow::anyhow!("the listing was refused"))?;
+        assert!(
+            uploads_page(
+                &request,
+                &named_more,
+                "bucket",
+                1000,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+            )
+            .is_err()
+        );
+        let uploads = listed.upload.unwrap_or_default();
+        assert_eq!(uploads.len(), 1);
+        assert!(
+            uploads
+                .first()
+                .is_some_and(|upload| upload.key == "k" && upload.upload_id == "u")
+        );
+        // Metadata still refuses an error and text where only elements go.
+        for (before, after) in [
+            (
+                "<VersionId>v1</VersionId>",
+                "<VersionId><Error/></VersionId>",
+            ),
+            (
+                "<VersionId>v1</VersionId>",
+                "<Error><Code>InternalError</Code></Error>",
+            ),
+        ] {
+            assert!(
+                uploads_xml(page.replace(before, after).into_bytes()).is_err(),
+                "{after}"
+            );
+        }
+        Ok(())
     }
 }
