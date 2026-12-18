@@ -777,16 +777,37 @@ async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
     let reason = report.reason.as_deref().context("the cleanup went on")?;
     assert!(reason.contains("not below"), "{reason}");
     assert_eq!(report.removed, 0);
-    // Nothing was sent, the head below it included, and both stay journaled.
+    // Nothing was sent, the head below it included. The delete of the
+    // retained head is given up for good; the other one waits.
     assert_eq!(heads()?, before);
     let pending = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
-    assert_eq!(pending.len(), 2);
-    assert!(pending.iter().all(|intent| {
-        intent
-            .reason
-            .as_deref()
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending.first().map(|intent| &intent.key),
+        Some(crate::storage::ObjectKey::Head(generation)) if generation.get() == 1
+    ));
+    let refused = catalog.delete_intents_page(ident, "pending", false, 0, 10)?;
+    assert_eq!(refused.len(), 1);
+    assert!(
+        refused
+            .first()
+            .and_then(|intent| intent.reason.as_deref())
             .is_some_and(|text| text.contains("not below"))
-    }));
+    );
+    // The next cleanup goes on without it: the older heads go, the pair stays.
+    let report = backup.clean_heads(0).await?;
+    assert!(report.reason.is_none(), "{report:?}");
+    assert!(report.removed > 0, "{report:?}");
+    let left = heads()?;
+    assert!(!left.contains(&1), "{left:?}");
+    for witness in catalog.retained_closures(dest.id)? {
+        assert!(left.contains(&witness.publication.generation), "{left:?}");
+    }
+    assert!(
+        catalog
+            .delete_intents_page(ident, "pending", true, 0, 10)?
+            .is_empty()
+    );
     Ok(())
 }
 

@@ -8,7 +8,9 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
-/// Dispatch name-ordered pages, then settle checked results after a fresh fence.
+/// Dispatch name-ordered pages, then settle checked results after a fresh
+/// fence. A head is never sent from here: only [`resume_heads`], whose
+/// caller proved the two retained catalogs, sends one.
 pub(crate) async fn resume(
     catalog: &SqliteCatalog,
     dest: &Destination,
@@ -20,8 +22,9 @@ pub(crate) async fn resume(
 
 /// Dispatch the journaled deletes of heads, and of nothing else: every one
 /// of a generation below `older`, the older of the two retained catalogs
-/// that the caller proved at the destination in this invocation. One that
-/// is not is never sent, by this call or with it: nothing is dispatched.
+/// that the caller proved at the destination in this invocation. A delete
+/// of another head is given up in the journal, and nothing is sent by the
+/// call that finds one.
 #[cfg(test)]
 pub(crate) async fn resume_heads(
     catalog: &SqliteCatalog,
@@ -33,17 +36,42 @@ pub(crate) async fn resume_heads(
     let ident = dest
         .ident
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
-    if let Some(highest) = catalog.highest_pending_head_delete(ident)?
-        && highest >= older
-    {
-        let reason = format!(
-            "a journaled delete names the head of generation {highest}, which is not below \
-             the older retained catalog (generation {older})"
-        );
-        note_all(catalog, ident, &reason, true)?;
-        anyhow::bail!("{}: {reason}", dest.label());
+    let reason = format!(
+        "the delete named a head that is not below the older retained catalog \
+         (generation {older}) and was given up"
+    );
+    let refused = catalog.refuse_head_deletes(ident, older, &reason)?;
+    if refused != 0 {
+        return Err(anyhow::Error::new(HeadsRefused(refused)).context(format!(
+            "{}: {refused} journaled delete(s) named a head that is not below the older \
+             retained catalog (generation {older}) and were given up; nothing was sent",
+            dest.label()
+        )));
     }
     resume_for(catalog, dest, store, key, true).await
+}
+
+/// How many journaled deletes of heads [`resume_heads`] gave up, sending
+/// nothing.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct HeadsRefused(pub u64);
+
+#[cfg(test)]
+impl std::fmt::Display for HeadsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} deletes of heads were given up", self.0)
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for HeadsRefused {}
+
+/// Where the journal's name order begins for a dispatch: at the heads, the
+/// first family, or right after them (no kind sorts between `head` and
+/// this).
+fn start(only_heads: bool) -> Option<(String, String, i64)> {
+    (!only_heads).then(|| ("head\0".to_owned(), String::new(), 0))
 }
 
 async fn resume_for(
@@ -57,7 +85,7 @@ async fn resume_for(
         .ident
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
     let held = store.pinned().await?;
-    let mut cursor: Option<(String, String, i64)> = None;
+    let mut cursor = start(only_heads);
     let mut denied = false;
     loop {
         let first = name_page(catalog, ident, cursor.as_ref(), only_heads)?;
@@ -175,7 +203,7 @@ fn note_all(
     reason: &str,
     only_heads: bool,
 ) -> Result<()> {
-    let mut cursor: Option<(String, String, i64)> = None;
+    let mut cursor = start(only_heads);
     loop {
         let page = name_page(catalog, ident, cursor.as_ref(), only_heads)?;
         let Some(last) = page.last() else {
@@ -298,6 +326,33 @@ mod tests {
         Ok(())
     }
 
+    /// Put `count` pieces that no delete names at the mock destination
+    /// under `prefix`.
+    fn live_pieces(prefix: &str, count: u32) -> Result<()> {
+        let mut state = mock::shared().0.state();
+        let marker = state
+            .objects
+            .keys()
+            .find(|key| key.starts_with(prefix) && key.ends_with("/destination"))
+            .cloned()
+            .context("the marker")?;
+        let base = marker
+            .strip_suffix("destination")
+            .context("the marker's directory")?;
+        for piece in 0..count {
+            let mut hash = [0; 32];
+            hash.get_mut(..4)
+                .context("hash prefix")?
+                .copy_from_slice(&piece.to_be_bytes());
+            let hex = hex::encode(hash);
+            let shard = hex.get(..2).context("shard")?;
+            state
+                .objects
+                .insert(format!("{base}catalog-pieces/{shard}/{hex}"), vec![0]);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_batch_is_of_one_family_and_lists_only_between_its_own_names() -> Result<()> {
         let root = TempRoot::new()?;
@@ -332,29 +387,7 @@ mod tests {
             keys.push(ObjectKey::CatalogManifest(BlobDigest { hash, len: 1 }));
         }
         catalog.record_delete_intents(dest.id, ident, &keys, 1, 0)?;
-        {
-            let mut state = mock::shared().0.state();
-            let marker = state
-                .objects
-                .keys()
-                .find(|key| key.starts_with(&prefix) && key.ends_with("/destination"))
-                .cloned()
-                .context("the marker")?;
-            let base = marker
-                .strip_suffix("destination")
-                .context("the marker's directory")?;
-            for piece in 0..5000_u32 {
-                let mut hash = [0; 32];
-                hash.get_mut(..4)
-                    .context("hash prefix")?
-                    .copy_from_slice(&piece.to_be_bytes());
-                let hex = hex::encode(hash);
-                let shard = hex.get(..2).context("shard")?;
-                state
-                    .objects
-                    .insert(format!("{base}catalog-pieces/{shard}/{hex}"), vec![0]);
-            }
-        }
+        live_pieces(&prefix, 5000)?;
         let namespace = Namespace::of(&catalog.public_key()?);
         let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
         let deletes = Arc::new(AtomicUsize::new(0));
@@ -381,7 +414,20 @@ mod tests {
             None
         });
         let keys = wkey::cached_keys(&cfg, "t")?;
+        // The dispatch of everything else never sends a head, though heads
+        // come first in the journal's order.
         resume(&catalog, &dest, &store, &keys.catalog_key).await?;
+        assert_eq!(deletes.load(Ordering::Relaxed), 1);
+        assert_eq!(windows.load(Ordering::Relaxed), 1);
+        assert_eq!(catalog.pending_head_deletes(ident)?, 5);
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .len(),
+            5
+        );
+        // The dispatch of heads sends those below the older retained one.
+        resume_heads(&catalog, &dest, &store, &keys.catalog_key, 6).await?;
         assert!(
             catalog
                 .delete_intents_page(ident, "pending", true, 0, 1)?

@@ -528,7 +528,7 @@ async fn journal_heads(
             .await?;
         let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key, older).await;
         let pending = catalog.pending_head_deletes(ident)?;
-        report.removed += count.saturating_sub(pending);
+        report.removed += count.saturating_sub(pending + refused_by(&sent));
         report.deferred += pending;
         if let Err(error) = sent {
             report.reason = Some(format!("head deletion did not complete: {error:#}"));
@@ -536,6 +536,14 @@ async fn journal_heads(
         }
     }
     Ok(())
+}
+
+/// The deletes a dispatch gave up without sending: they are not removals.
+fn refused_by(sent: &Result<()>) -> u64 {
+    sent.as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<delete::HeadsRefused>())
+        .map_or(0, |refused| refused.0)
 }
 
 async fn resume_pending_heads(
@@ -570,7 +578,7 @@ async fn resume_pending_heads(
     )?;
     let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key, older).await;
     let pending = catalog.pending_head_deletes(ident)?;
-    report.removed += count.saturating_sub(pending);
+    report.removed += count.saturating_sub(pending + refused_by(&sent));
     report.deferred += pending;
     Ok(sent
         .err()

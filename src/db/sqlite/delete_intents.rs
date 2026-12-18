@@ -132,16 +132,42 @@ impl SqliteCatalog {
         u64::try_from(count).map_err(Into::into)
     }
 
-    /// The highest generation a pending delete of a head names at the marker.
+    /// Give up every pending delete of a head of generation `older` or above
+    /// at the marker, with the reason: such a head is retained, pending or
+    /// the newest, and no delete of it is ever sent. How many there were.
     #[cfg(test)]
-    pub(crate) fn highest_pending_head_delete(&self, ident: [u8; 16]) -> Result<Option<u64>> {
-        let highest: Option<i64> = self.pool.get()?.query_row(
-            "SELECT max(generation) FROM DeleteIntents
-             WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'",
-            [ident.as_slice()],
-            |row| row.get(0),
-        )?;
-        highest.map(u64::try_from).transpose().map_err(Into::into)
+    pub(crate) fn refuse_head_deletes(
+        &self,
+        ident: [u8; 16],
+        older: u64,
+        reason: &str,
+    ) -> Result<u64> {
+        let older = i64::try_from(older)?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut refused = 0_u64;
+        loop {
+            // A row given up leaves this page, so there is no cursor to keep.
+            let page = tx
+                .prepare_cached(
+                    "SELECT intent_id FROM DeleteIntents
+                     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'
+                       AND generation >= ?2 LIMIT 64",
+                )?
+                .query_map(params![ident.as_slice(), older], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if page.is_empty() {
+                break;
+            }
+            for id in page {
+                refused += u64::try_from(tx.execute(
+                    "UPDATE DeleteIntents SET active = 0, reason = ?2 WHERE intent_id = ?1",
+                    params![id, reason],
+                )?)?;
+            }
+        }
+        tx.commit()?;
+        Ok(refused)
     }
 
     /// Commit a bounded batch before touching any object. The caller holds the catalog lock.
@@ -931,9 +957,15 @@ mod tests {
                     true,
                 ),
                 (
-                    "highest pending head",
-                    "SELECT max(generation) FROM DeleteIntents
-                     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'",
+                    "refused head page",
+                    "SELECT intent_id FROM DeleteIntents
+                     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'
+                       AND generation >= ?2 LIMIT 64",
+                    false,
+                ),
+                (
+                    "refuse head delete",
+                    "UPDATE DeleteIntents SET active = 0, reason = ?2 WHERE intent_id = ?1",
                     false,
                 ),
                 (
