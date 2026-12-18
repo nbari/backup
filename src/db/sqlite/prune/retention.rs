@@ -68,6 +68,7 @@ pub(crate) struct RetentionMark {
     conn: Connection,
     data_version: i64,
     scratch: PathBuf,
+    planned: bool,
 }
 
 impl SqliteCatalog {
@@ -76,11 +77,31 @@ impl SqliteCatalog {
         scratch: &Path,
         mut keep: impl FnMut(i64, bool) -> Result<bool>,
     ) -> Result<RetentionMark> {
+        let mut mark = self.open_retention_mark(scratch)?;
+        prepare_mark(&mark.conn, &mark.scratch)?;
+        let tx = mark.conn.transaction()?;
+        check_ready(&tx)?;
+        fill_mark(&tx, &mut keep)?;
+        tx.commit()?;
+        Ok(mark)
+    }
+
+    /// The live fast path holds the writer lock throughout. It leaves this
+    /// plan on disk only when there are no writes or retirements to reconcile.
+    pub(crate) fn resume_retention_mark(&self, scratch: &Path) -> Result<RetentionMark> {
+        let mut mark = self.open_retention_mark(scratch)?;
+        attach_mark(&mark.conn, &mark.scratch)?;
+        check_ready(&mark.conn)?;
+        mark.planned = true;
+        Ok(mark)
+    }
+
+    fn open_retention_mark(&self, scratch: &Path) -> Result<RetentionMark> {
         ensure!(
             !self.pool.get()?.is_readonly("main")?,
             "Retention requires a writable catalog"
         );
-        let mut conn = Connection::open_with_flags(
+        let conn = Connection::open_with_flags(
             &self.db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_URI
@@ -91,22 +112,23 @@ impl SqliteCatalog {
         conn.execute_batch(
             "PRAGMA main.synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA foreign_keys = ON;",
         )?;
-        let scratch = scratch.canonicalize()?;
-        prepare_mark(&conn, &scratch)?;
-        let tx = conn.transaction()?;
-        let data_version = data_version(&tx)?;
-        check_ready(&tx)?;
-        fill_mark(&tx, &mut keep)?;
-        tx.commit()?;
         Ok(RetentionMark {
+            data_version: data_version(&conn)?,
             conn,
-            data_version,
-            scratch,
+            scratch: scratch.canonicalize()?,
+            planned: false,
         })
     }
 }
 
 pub(super) fn prepare_mark(conn: &Connection, scratch: &Path) -> Result<()> {
+    attach_mark(conn, scratch)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(proof::SCHEMA)?;
+    Ok(())
+}
+
+fn attach_mark(conn: &Connection, scratch: &Path) -> Result<()> {
     conn.execute(
         "ATTACH DATABASE ?1 AS mark",
         [catalog_uri(scratch, "?mode=rw")],
@@ -115,8 +137,6 @@ pub(super) fn prepare_mark(conn: &Connection, scratch: &Path) -> Result<()> {
         "PRAGMA mark.journal_mode = OFF; PRAGMA mark.synchronous = OFF;
                         PRAGMA mark.cache_size = -2048;",
     )?;
-    conn.execute_batch(SCHEMA)?;
-    conn.execute_batch(proof::SCHEMA)?;
     Ok(())
 }
 

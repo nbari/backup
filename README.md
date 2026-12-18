@@ -467,8 +467,9 @@ writer lock and opens no destination.
 `backup prune mybackup` with no positive rule only settles work. It can
 finish retirements and clean up old catalog objects without expiring any more
 versions. If a prune stops or leaves work pending, run it again to resume.
-It checks the evidence again before deleting. Pass the retention rules again
-if you still want to apply them after settlement.
+It checks the evidence again before deleting. An invocation that starts with
+recorded prune work settles it first. Pass the retention rules in a later
+invocation to apply them.
 
 The live summary counts versions removed from history and, for each
 destination, pack copies confirmed gone (with their bytes), heads removed,

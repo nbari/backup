@@ -15,10 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, params};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 /// Counts and the first reason this marker could not finish its head cleanup.
 #[derive(Debug, Default)]
@@ -40,7 +37,6 @@ struct PairProof {
     pair: [RetainedClosure; 2],
     ident: [u8; 16],
     index: Index,
-    present: AtomicBool,
 }
 
 impl HeadCleanupReport {
@@ -84,14 +80,7 @@ impl HeadCleanupReport {
             .proof
             .as_ref()
             .context("head cleanup has no proof for this pair")?;
-        if proof.present.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let found = check_index(publisher, outlet, &proof.index, true).await?;
-        if found.is_none() {
-            proof.present.store(true, Ordering::Relaxed);
-        }
-        Ok(found)
+        check_index(publisher, outlet, &proof.index, true).await
     }
 }
 
@@ -219,9 +208,19 @@ pub(super) async fn remove_old_heads(
             dest_id: outlet.dest_id,
             ..HeadCleanupReport::default()
         };
-        if let Some((_, reason)) = blocked.iter().find(|(id, _)| *id == outlet.dest_id) {
-            report.reason = Some(reason.clone());
-        } else if let Err(error) = clean_at(publisher, outlet, &mut report).await {
+        let result = match retained(publisher, outlet.dest_id).await {
+            Ok(pair) => {
+                report.kept_witnesses = pair.iter().filter(|at| at.valid).count() as u64;
+                if let Some((_, reason)) = blocked.iter().find(|(id, _)| *id == outlet.dest_id) {
+                    report.reason = Some(reason.clone());
+                    Ok(())
+                } else {
+                    clean_at(publisher, outlet, &pair, &mut report).await
+                }
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
             report.reason = Some(format!("{error:#}"));
         }
         reports.push(report);
@@ -232,24 +231,25 @@ pub(super) async fn remove_old_heads(
 async fn clean_at(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
+    pair: &[RetainedClosure],
     report: &mut HeadCleanupReport,
 ) -> Result<()> {
-    let pair = retained(publisher, outlet.dest_id).await?;
-    report.kept_witnesses = u64::try_from(pair.iter().filter(|at| at.valid).count())?;
     let id = outlet.dest_id;
-    let [newer, older] = pair.as_slice() else {
+    let [newer, older] = pair else {
         let catalog = super::open_catalog(publisher.config_dir, publisher.name)?;
         if catalog.never_published()? {
             fence_at(&catalog, publisher, outlet).await?;
             report.headless_marker = Some(outlet.ident);
         } else {
             report.reason = Some("two valid retained heads are required".into());
-            if catalog.latest_version()?.is_some() {
-                let generation = pair
-                    .first()
-                    .map_or(outlet.seen.max(1), |at| at.publication.generation);
-                request_publication(publisher, report, generation).await?;
-            }
+            anyhow::ensure!(
+                catalog.latest_version()?.is_some(),
+                "A catalog with published heads and no completed version cannot publish a retained witness"
+            );
+            let generation = pair
+                .first()
+                .map_or(outlet.seen.max(1), |at| at.publication.generation);
+            request_publication(publisher, report, generation).await?;
         }
         return Ok(());
     };
@@ -267,7 +267,7 @@ async fn clean_at(
         return Ok(());
     }
     let index = Index::new(publisher)?;
-    if let Some(reason) = prove_pair(publisher, outlet, &pair, &index).await? {
+    if let Some(reason) = prove_pair(publisher, outlet, pair, &index).await? {
         if !reason.uncertain {
             request_publication(publisher, report, newer.publication.generation).await?;
         }
@@ -299,7 +299,6 @@ async fn clean_at(
             pair: [*newer, *older],
             ident: outlet.ident,
             index,
-            present: AtomicBool::new(false),
         });
     }
     Ok(())

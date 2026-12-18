@@ -26,10 +26,13 @@ use crate::{
         catalog_pages::head::{HEAD_LEN, Head},
         published::{MARKER_LEN, marker, read_marker},
     },
-    storage::{BlobStore, CatalogObjects, Generation, ObjectKey, Store, spool::Spooled},
+    storage::{
+        BlobStore, CatalogObjects, Generation, ObjectKey, OtherLength, Store,
+        spool::{Scratch, Spooled},
+    },
     utils::tag::CatalogKey,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use rand::Rng;
 
 /// Enroll the local destinations `made`, each with the store that making its
@@ -317,6 +320,25 @@ pub(crate) async fn pin_and_fence(
     store: &Store,
     key: &CatalogKey,
 ) -> Result<(Store, Option<Tip>)> {
+    pin_for(catalog, destination, store, key, false).await
+}
+
+pub(in crate::engine) async fn pin_for_prune(
+    catalog: &SqliteCatalog,
+    destination: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+) -> Result<(Store, Option<Tip>)> {
+    pin_for(catalog, destination, store, key, true).await
+}
+
+async fn pin_for(
+    catalog: &SqliteCatalog,
+    destination: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+    prune: bool,
+) -> Result<(Store, Option<Tip>)> {
     let target = &destination.label();
     let ident = destination.ident.ok_or_else(|| {
         anyhow!("{target} was not enrolled: remove it (`backup edit --rm-to`) and add it again")
@@ -341,7 +363,7 @@ pub(crate) async fn pin_and_fence(
         ));
     }
 
-    match take_tip(catalog, destination, &store, key, ident).await {
+    match take_tip(catalog, destination, &store, key, ident, prune).await {
         Ok(tip) => Ok((store, tip)),
         Err(error) => Err(anyhow::Error::new(Identified { error, store })),
     }
@@ -387,6 +409,7 @@ async fn take_tip(
     store: &Store,
     key: &CatalogKey,
     ident: [u8; 16],
+    prune: bool,
 ) -> Result<Option<Tip>> {
     let target = &destination.label();
     let floor = destination.heads.floor;
@@ -398,19 +421,105 @@ async fn take_tip(
             {
                 return Err(rolled_back(target, &format!("head {generation}"), floor));
             }
-            if generation.get() > GENERATION_MAX.unsigned_abs() {
-                return Err(anyhow!(
-                    "{target} holds head {generation}, past every generation this backup \
+            if prune
+                && let Some((floor, _)) = floor
+                && generation.get() > floor
+            {
+                prune_tip(store, key, ident, generation, floor).await?
+            } else {
+                if generation.get() > GENERATION_MAX.unsigned_abs() {
+                    return Err(anyhow!(
+                        "{target} holds head {generation}, past every generation this backup \
                      publishes: it is not a head of this catalog"
-                ));
+                    ));
+                }
+                Some(read_tip(store, key, generation, ident, target).await?)
             }
-            Some(read_tip(store, key, generation, ident, target).await?)
         }
     };
     fence(target, floor, tip.as_ref(), |generation| {
         catalog.head_evidence(destination.id, generation)
     })?;
     Ok(tip)
+}
+
+// Prune can leave a conclusively invalid head in place. Every name above
+// the floor must still be examined before using a lower head as the tip.
+async fn prune_tip(
+    store: &Store,
+    key: &CatalogKey,
+    ident: [u8; 16],
+    mut generation: Generation,
+    floor: u64,
+) -> Result<Option<Tip>> {
+    if let Some(tip) = checked_tip(store, key, ident, generation).await? {
+        return Ok(Some(tip));
+    }
+    loop {
+        let page = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let names = page.clone();
+        store
+            .head_names(move |name| {
+                if let Some(name) = name.filter(|name| name.get() >= floor && *name < generation) {
+                    let mut page = names
+                        .lock()
+                        .map_err(|_| anyhow!("head names unavailable"))?;
+                    page.insert(name);
+                    if page.len() > 64 {
+                        page.pop_first();
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        let page = std::sync::Arc::into_inner(page)
+            .context("head names still held")?
+            .into_inner()
+            .map_err(|_| anyhow!("head names unavailable"))?;
+        if page.is_empty() {
+            return Ok(None);
+        }
+        for name in page.into_iter().rev() {
+            generation = name;
+            if let Some(tip) = checked_tip(store, key, ident, name).await? {
+                return Ok(Some(tip));
+            }
+        }
+    }
+}
+
+async fn checked_tip(
+    store: &Store,
+    key: &CatalogKey,
+    ident: [u8; 16],
+    generation: Generation,
+) -> Result<Option<Tip>> {
+    let object = ObjectKey::Head(generation);
+    let bytes = Scratch::new(std::env::temp_dir()).bounded_spool(HEAD_LEN);
+    let (spool, tag) =
+        match Box::pin(store.get_whole_tagged_into(&object, HEAD_LEN as u64, bytes)).await {
+            Ok(found) => found,
+            Err(error) if error.is::<OtherLength>() => return Ok(None),
+            Err(error) => return Err(error.context(format!("head {generation} is unreadable"))),
+        };
+    let blob = spool.finish();
+    let mut bytes = [0; HEAD_LEN];
+    anyhow::ensure!(
+        blob.read_at(&mut bytes, 0)? == HEAD_LEN,
+        "head {generation} is unreadable"
+    );
+    if let Ok(head) = Head::decode(key, &bytes, generation, ident) {
+        return Ok(Some(Tip {
+            generation,
+            image_commitment: head.image_commitment,
+            digest: *blake3::hash(&bytes).as_bytes(),
+        }));
+    }
+    anyhow::ensure!(
+        store.confirms_other(&object, HEAD_LEN as u64, tag).await?,
+        "head {generation} could not be read conclusively"
+    );
+    Ok(None)
 }
 
 async fn read_tip(

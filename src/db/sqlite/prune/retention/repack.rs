@@ -73,7 +73,9 @@ impl RetentionMark {
         let tx = self.conn.transaction()?;
         check_snapshot(&tx, self.data_version)?;
         check::pack_extents(&tx).context("Catalog check failed")?;
-        plan_repack(&tx, limits)?;
+        if !self.planned {
+            plan_repack(&tx, limits)?;
+        }
         tx.commit()?;
         Ok(())
     }

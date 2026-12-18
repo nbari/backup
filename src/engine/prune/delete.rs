@@ -139,6 +139,10 @@ async fn resume_for(
             };
             cursor = Some(cursor_of(last));
             let keys: Vec<_> = page.iter().map(|intent| intent.key.clone()).collect();
+            #[cfg(test)]
+            if family == Some("pack") {
+                super::fault::check(super::fault::Point::BeforePackRequest)?;
+            }
             let outcomes = match pinned.delete_batch_reasons(&keys).await {
                 Ok(outcomes) => outcomes,
                 Err(error) => {
@@ -146,6 +150,10 @@ async fn resume_for(
                     return Err(error);
                 }
             };
+            #[cfg(test)]
+            if family == Some("pack") {
+                super::fault::check(super::fault::Point::AfterPackRequest)?;
+            }
             if outcomes.len() != page.len() {
                 catalog
                     .note_delete_page(&page, "store returned the wrong number of delete results")?;
@@ -251,7 +259,7 @@ pub(super) async fn fence(
     store: &Store,
     key: &CatalogKey,
 ) -> Result<Store> {
-    let (pinned, tip) = destination::pin_and_fence(catalog, dest, store, key).await?;
+    let (pinned, tip) = destination::pin_for_prune(catalog, dest, store, key).await?;
     let found = tip.map(|tip| tip.digest);
     let expected = dest.heads.floor.map(|(_, digest)| digest);
     ensure!(

@@ -406,7 +406,8 @@ async fn pack_delete_requires_both_acknowledgments_at_its_destination() -> Resul
 }
 
 #[tokio::test]
-async fn pack_delete_refuses_missing_kept_holdings_or_seals() -> Result<()> {
+async fn pack_delete_requests_newer_witnesses_for_a_seal_and_refuses_missing_holdings() -> Result<()>
+{
     let mixed = Mixed::new(&[false]).await?;
     let pass = Pass::new(&mixed.backup).await?;
     let heads = pass.clean_catalog(true).await?;
@@ -1143,4 +1144,46 @@ async fn pack_cleanup_requires_head_proof_in_this_pass() -> Result<()> {
             .is_some_and(|reason| reason.contains("head cleanup"))
     );
     mixed.kept()
+}
+
+mod live_faults;
+
+#[tokio::test]
+async fn deferred_prepared_cleanup_counts_stopped_intents_without_retiring_rows() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.seed(&[KEPT, DEAD]).await?;
+    backup.seed(&[DEAD]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let pass = Pass::new(&backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let dest = pass.first()?;
+    let ident = dest.ident.context("marker")?;
+    let copy = ObjectKey::Pack(original, fs::metadata(backup.path(original)?)?.len());
+    pass.catalog
+        .record_archival_deletes(dest.id, ident, &[copy], barrier(&pass.catalog)?)?;
+    Connection::open(pass.catalog.db_path())?.execute(
+        "UPDATE PackCopies SET state = 'deleted'
+         WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+        [original.as_bytes().as_slice()],
+    )?;
+    let publisher = pass.publisher()?;
+    let outlets = pass.outlets()?;
+    let outlet = outlets.first().context("destination")?;
+    let mut report = PackDeleteReport::default();
+    let prepared = prepare_at(
+        &publisher,
+        &pass.catalog,
+        outlet,
+        heads.first(),
+        None,
+        false,
+        &mut report,
+    )
+    .await?
+    .context("stopped pack intents")?;
+    prepared.defer("waiting for peer evidence", &mut report)?;
+    assert_eq!(report.deferred, 2, "{report:?}");
+    assert!(backup.path(original)?.is_file());
+    Ok(())
 }

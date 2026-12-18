@@ -39,6 +39,10 @@ const PENDING_PACK: &str = "SELECT prune_barrier_gen > 0 OR EXISTS (
 ) OR EXISTS (
     SELECT 1 FROM DeleteIntents WHERE ident = ?2 AND active = 1 AND state = 'pending' AND kind = 'pack'
 ) FROM Destinations WHERE dest_id = ?1";
+const PENDING_PRUNE_INPUT: &str = "SELECT
+    EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1 AND state = 'intended')
+    OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1 AND state = 'pending')";
+
 const NO_HISTORY_OR_HEADS: &str = "SELECT
     NOT EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL OR pruned = 1)
     AND NOT EXISTS (SELECT 1 FROM Destinations WHERE floor_gen > 0)
@@ -95,11 +99,56 @@ impl SqliteCatalog {
             .query_row(PENDING_ARCHIVAL, [ident.as_slice()], |r| r.get(0))?)
     }
 
+    pub(crate) fn prune_work_pending(&self, dest: i64, ident: [u8; 16]) -> Result<bool> {
+        Ok(self.archival_pending(ident)?
+            || self.pack_cleanup_pending(dest, ident)?
+            || self
+                .pool
+                .get()?
+                .query_row(PENDING_PRUNE_INPUT, [dest], |r| r.get(0))?)
+    }
+
+    pub(crate) fn would_expire(
+        &self,
+        mut keep: impl FnMut(i64, bool) -> Result<bool>,
+    ) -> Result<bool> {
+        let conn = self.pool.get()?;
+        let latest = conn.query_row(LATEST_COMPLETED, [], |row| row.get::<_, Option<i64>>(0))?;
+        let mut stmt = conn.prepare(VERSIONS_BY_COMPLETION)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let is_latest = Some(row.get(0)?) == latest;
+            if !keep(row.get(1)?, is_latest)? && !is_latest {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn never_published(&self) -> Result<bool> {
         Ok(self
             .pool
             .get()?
             .query_row(NO_HISTORY_OR_HEADS, [], |r| r.get(0))?)
+    }
+
+    /// Plan once in scratch for a live prune that otherwise appears clean.
+    pub(crate) fn plan_prune(
+        &self,
+        file: &std::path::Path,
+        limits: &RepackLimits,
+        mut keep: impl FnMut(i64, bool) -> Result<bool>,
+    ) -> Result<bool> {
+        let mut conn = Connection::open_in_memory()?;
+        self.attach_work(&conn)?;
+        retention::prepare_mark(&conn, file)?;
+        let tx = conn.transaction()?;
+        retention::fill_mark(&tx, &mut keep)?;
+        retention::plan_repack(&tx, limits)?;
+        let work = tx.query_row(MARK_WORK, [], |r| r.get::<_, bool>(0))?
+            || tx.query_row(UNREFERENCED, [], |r| r.get::<_, bool>(0))?;
+        tx.commit()?;
+        Ok(work)
     }
 
     /// The mark goes in a file of the caller's private scratch directory,
@@ -177,6 +226,8 @@ fn visit_destinations(
     Ok(())
 }
 
+const MARK_WORK: &str = "SELECT EXISTS (SELECT 1 FROM mark.Expired)
+    OR EXISTS (SELECT 1 FROM mark.Retire)";
 const UNREFERENCED: &str = "SELECT EXISTS (
     SELECT 1 FROM Contents AS c
     WHERE NOT EXISTS (SELECT 1 FROM mark.LiveContents AS live WHERE live.content_id = c.content_id)
@@ -342,10 +393,12 @@ mod tests {
             &tx,
             [
                 PENDING_PACK,
+                PENDING_PRUNE_INPUT,
                 PENDING_ARCHIVAL,
                 NO_HISTORY_OR_HEADS,
                 EXPIRED,
                 UNREFERENCED,
+                MARK_WORK,
                 POLICY_PACKS,
                 SETTLEMENT_PACKS,
                 PACK_WRITES,

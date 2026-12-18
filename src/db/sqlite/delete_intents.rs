@@ -611,7 +611,7 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
             tx.execute("UPDATE PackCopies SET state = 'deleted' WHERE dest_id = ?1 AND pack_id = ?2 AND state = 'retiring'", params![dest, pack_id])?;
             // The deleted copy pins nothing: once no other copy and no write
             // is left, the map goes with its unused encodings and wraps.
-            super::packs::drop_orphan_pack(tx, pack_id)?;
+            super::packs::drop_settled_pack(tx, pack_id)?;
         }
     }
     tx.execute(
@@ -686,6 +686,10 @@ mod tests {
                 ("pending packs", PENDING_PACKS),
                 ("deactivate a pack delete", DEACTIVATE_PACK_DELETE),
                 ("clear a settled barrier", CLEAR_PACK_BARRIER),
+                (
+                    "free an unreferenced chunk after settlement",
+                    super::super::packs::DELETE_UNUSED_CHUNK,
+                ),
             ],
         )
     }

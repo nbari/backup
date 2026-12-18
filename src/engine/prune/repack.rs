@@ -5,7 +5,7 @@ use crate::{
         CreditedPublication, Destination, PackToCheck, RepackLimits, RetentionMark, SqliteCatalog,
     },
     engine::{
-        destination::{Tip, pin_and_fence},
+        destination::{Tip, pin_for_prune},
         pack::repack::{Repack, Repacked, prune::gather},
         publish::{Outlet, Publisher, publish},
         verify::checked_retention_credit,
@@ -44,6 +44,8 @@ pub(super) async fn retire(
         replacing.at(&mut mark, outlet).await?;
     }
     baseline(&mut mark, publisher, outlets).await?;
+    #[cfg(test)]
+    super::fault::check(super::fault::Point::BeforeMark)?;
     let expired = mark.expired()?;
     mark.commit()?;
     Ok(expired)
@@ -327,6 +329,6 @@ async fn fenced_tip(
         .iter()
         .find(|dest| dest.id == outlet.dest_id)
         .context("Retention destination disappeared")?;
-    let (_, tip) = pin_and_fence(catalog, dest, outlet.store, publisher.key).await?;
+    let (_, tip) = pin_for_prune(catalog, dest, outlet.store, publisher.key).await?;
     Ok(tip)
 }

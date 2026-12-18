@@ -793,6 +793,18 @@ pub(super) fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
 /// Copies, intents, and the need to check for surviving copies keep the map.
 /// A copy deleted on purpose does not, and its row goes with the map.
 pub(super) fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
+    reclaim_pack(tx, pack_id, false)
+}
+
+pub(super) fn drop_settled_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
+    reclaim_pack(tx, pack_id, true)
+}
+
+pub(super) const DELETE_UNUSED_CHUNK: &str = "DELETE FROM Chunks WHERE chunk_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM ContentChunks WHERE chunk_id = ?1)
+    AND NOT EXISTS (SELECT 1 FROM Encodings WHERE chunk_id = ?1)";
+
+fn reclaim_pack(tx: &Transaction<'_>, pack_id: i64, settled: bool) -> Result<()> {
     let needed: bool = tx
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
@@ -814,15 +826,21 @@ pub(super) fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()>
     let mut delete_encoding = tx.prepare_cached(
         "DELETE FROM Encodings WHERE enc_id = ?1
          AND NOT EXISTS (SELECT 1 FROM PackEntries WHERE enc_id = ?1)
-         RETURNING key_id",
+         RETURNING key_id, chunk_id",
     )?;
     let mut keys = HashSet::new();
+    let mut delete_chunk = tx.prepare_cached(DELETE_UNUSED_CHUNK)?;
     for encoding in encodings {
-        if let Some(key_id) = delete_encoding
-            .query_row([encoding], |row| row.get::<_, i64>(0))
+        if let Some((key_id, chunk_id)) = delete_encoding
+            .query_row([encoding], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
             .optional()?
         {
             keys.insert(key_id);
+            if settled {
+                delete_chunk.execute([chunk_id])?;
+            }
         }
     }
     for key_id in keys {

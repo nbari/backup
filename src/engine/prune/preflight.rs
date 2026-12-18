@@ -72,7 +72,7 @@ impl Admitted {
                 .with_context(|| format!("Cannot prove deletion at {label}"))?;
         }
         for (dest, label, store, tip) in &mut self.entries {
-            *tip = destination::pin_and_fence(&self.catalog, dest, store, &self.key)
+            *tip = destination::pin_for_prune(&self.catalog, dest, store, &self.key)
                 .await
                 .with_context(|| format!("Cannot recheck {label} after preflight"))?
                 .1;
@@ -137,7 +137,7 @@ pub(super) async fn open(
     let mut entries = Vec::with_capacity(stores.len());
     for (dest, store) in destinations.into_iter().zip(stores) {
         let label = dest.label();
-        let (store, tip) = destination::pin_and_fence(&catalog, &dest, &store, &key)
+        let (store, tip) = destination::pin_for_prune(&catalog, &dest, &store, &key)
             .await
             .with_context(|| format!("Cannot admit {label}"))?;
         entries.push((dest, label, store, tip));

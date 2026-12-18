@@ -1466,3 +1466,56 @@ async fn live_prune_refuses_aws_override_and_missing_admin_before_s3_requests() 
     assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn live_prune_clean_s3_path_checks_object_lock_without_a_version_canary() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let admin = fx.admin()?;
+    fx.prune(&admin, 2).await?.0?;
+    let key = format!("admin-{}", fx.prefix);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let locks = checks.clone();
+    let deny = Arc::new(AtomicUsize::new(0));
+    let enabled = deny.clone();
+    shared().0.add_hook(move |request, _| {
+        if !signed_by(request, &key) {
+            return None;
+        }
+        if request.query.contains_key("versions") {
+            return Some(Reply::error(403, "AccessDenied").into());
+        }
+        if request.query.contains_key("object-lock") {
+            locks.fetch_add(1, Ordering::Relaxed);
+            if enabled.load(Ordering::Relaxed) != 0 {
+                return Some(Reply::new(200)
+                    .body("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>")
+                    .into());
+            }
+        }
+        None
+    });
+    let traffic = Traffic::watch(&fx);
+    fx.prune(&admin, 0).await?.0?;
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
+    deny.store(1, Ordering::Relaxed);
+    let refusal = crate::engine::prune::run(
+        &crate::engine::prune::Request {
+            config: &fx.config,
+            name: "t",
+            admin: Some(&admin),
+            policy: &crate::engine::prune::Retention::default(),
+            limits: crate::engine::prune::RepackLimits::default(),
+            deep: false,
+        },
+        Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
+        || anyhow::bail!("missing key"),
+        |_| Ok(()),
+    )
+    .await;
+    assert!(refusal.is_err());
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+    assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
+    Ok(())
+}

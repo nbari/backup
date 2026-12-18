@@ -30,6 +30,12 @@ const RETIRING: &str = "INSERT INTO Retiring (hash, pack_id, len, gen)
 
 // The kept versions, apart: an interval then finds its first kept version
 // with one seek, however many pruned versions lie between.
+const STOPPED_OUTSIDE_RETIREMENT: &str = "SELECT count(*)
+    FROM catalog.DeleteIntents AS intent
+    WHERE intent.ident = ?1 AND intent.active = 1 AND intent.state = 'pending'
+      AND intent.kind = 'pack'
+      AND NOT EXISTS (SELECT 1 FROM Retiring WHERE hash = intent.hash)";
+
 const KEPT: &str = "INSERT INTO Kept
     SELECT version_id FROM catalog.Versions WHERE completed_at IS NOT NULL";
 
@@ -158,6 +164,15 @@ impl PackRetirements {
         Ok((u64::try_from(total)?, u64::try_from(ready)?))
     }
 
+    pub(crate) fn deferred(&self, ident: [u8; 16], retiring: u64) -> Result<u64> {
+        let outside = self
+            .0
+            .query_row(STOPPED_OUTSIDE_RETIREMENT, [ident.as_slice()], |row| {
+                row.get::<_, i64>(0)
+            })?;
+        Ok(retiring + u64::try_from(outside)?)
+    }
+
     pub(crate) fn seals(&self, dest: i64) -> Result<(i64, i64)> {
         self.pair(SEALS, [dest])
     }
@@ -240,6 +255,7 @@ fn retirement_proof_uses_indexed_pages_and_joins() -> Result<()> {
         &work.0,
         [
             RETIRING,
+            STOPPED_OUTSIDE_RETIREMENT,
             KEPT,
             CONTENTS,
             LIVE,

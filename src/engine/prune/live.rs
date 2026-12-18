@@ -1,10 +1,8 @@
 //! Settle and prune under the command's writer lock.
 
-use super::{
-    Retention, Selection, heads, mark, packs, preflight, preview_with_limits, repack, sweep,
-};
+use super::{Retention, Selection, heads, mark, packs, preflight, repack, sweep};
 use crate::{
-    db::sqlite::{PruneRecord, RepackLimits, SqliteCatalog},
+    db::sqlite::{RepackLimits, SqliteCatalog},
     engine::{
         lock::CatalogLock,
         publish::{self, Evidence, Outlet, Published, Publisher, Troubles},
@@ -92,7 +90,10 @@ pub(crate) async fn run(
         public_key: admitted.public,
         scratch: &scratch,
     };
-    if let Some(summary) = already_clean(request, &admitted, &publisher, now).await? {
+    let mut prepared_mark = None;
+    if let Some(summary) =
+        already_clean(request, &admitted, &publisher, now, &mut prepared_mark).await?
+    {
         return emit(Event::Summary(&summary));
     }
     admitted.prove(request.config, request.name).await?;
@@ -107,7 +108,9 @@ pub(crate) async fn run(
     let outlets = admitted.outlets()?;
     let mut prune = Prune::new(&publisher, &outlets, &catalog);
     // What was removed before a later step failed is still told.
-    let done = prune.execute(request, now, &mut emit).await;
+    let done = prune
+        .execute(request, now, &mut emit, prepared_mark.as_ref())
+        .await;
     emit(Event::Summary(&prune.summary))?;
     done?;
     anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
@@ -119,40 +122,26 @@ async fn already_clean(
     admitted: &preflight::Admitted,
     publisher: &Publisher<'_>,
     now: Timestamp,
+    prepared_mark: &mut Option<tempfile::NamedTempFile>,
 ) -> Result<Option<Summary>> {
     if admitted.raised_tip() || preflight::staging(request.config, request.name).try_exists()? {
         return Ok(None);
     }
-    let mut work = false;
-    preview_with_limits(
-        &admitted.catalog,
-        publisher.scratch.directory(),
-        request.policy,
-        &request.limits,
-        now,
-        |record| {
-            work |= match record {
-                PruneRecord::Version { .. }
-                | PruneRecord::Unreferenced
-                | PruneRecord::Intent { .. } => true,
-                PruneRecord::Pack { action, .. } => {
-                    action.starts_with("would") || action == "retirement pending"
-                }
-                PruneRecord::Destination {
-                    write_intents,
-                    pending_heads,
-                    barrier,
-                    ..
-                } => write_intents != 0 || pending_heads != 0 || barrier != 0,
-                PruneRecord::Closure { .. } => false,
-            };
-            Ok(())
-        },
-    )?;
-    if work {
+    let outlets = admitted.outlets()?;
+    for at in &outlets {
+        if admitted.catalog.prune_work_pending(at.dest_id, at.ident)? {
+            return Ok(None);
+        }
+    }
+    let mut selection = Selection::new(request.policy, now);
+    let active = selection.active();
+    if active
+        && admitted
+            .catalog
+            .would_expire(|time, latest| selection.keep(time, latest))?
+    {
         return Ok(None);
     }
-    let outlets = admitted.outlets()?;
     let mut summary = Summary::default();
     for outlet in &outlets {
         let mut report = sweep::CatalogSweepReport::default();
@@ -169,6 +158,21 @@ async fn already_clean(
             young: report.deferred_young,
             ..Default::default()
         });
+    }
+    if active {
+        #[cfg(test)]
+        super::fault::check(super::fault::Point::Preview)?;
+        let mut selection = Selection::new(request.policy, now);
+        let file = tempfile::NamedTempFile::new_in(publisher.scratch.directory())?;
+        if admitted
+            .catalog
+            .plan_prune(file.path(), &request.limits, |time, latest| {
+                selection.keep(time, latest)
+            })?
+        {
+            *prepared_mark = Some(file);
+            return Ok(None);
+        }
     }
     Ok(Some(summary))
 }
@@ -210,6 +214,7 @@ impl<'a> Prune<'a> {
         request: &Request<'_>,
         now: Timestamp,
         emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+        prepared_mark: Option<&tempfile::NamedTempFile>,
     ) -> Result<()> {
         emit(Event::Phase("Settling stopped writes and publications"))?;
         let stopped = repack::settle(self.publisher, self.outlets).await?;
@@ -220,33 +225,33 @@ impl<'a> Prune<'a> {
                     || self.catalog.archival_pending(at.ident)?,
             )
         })?;
+        let active = Selection::new(request.policy, now).active();
         if old_work {
             emit(Event::Phase("Settling earlier prune work"))?;
             self.cleanup(&stopped).await?;
-        }
-        let active = Selection::new(request.policy, now).active();
-        let apply_policy = active && stopped.is_empty() && !self.summary.pending();
-        if apply_policy {
-            emit(Event::Phase("Checking and applying the retention policy"))?;
-            if let Err(error) = self.retire(request, now).await {
-                self.summary.retention_pending = Some(format!("{error:#}"));
+            if active {
+                self.summary.retention_pending = Some(
+                    "apply the policy in a later invocation after earlier work settles".into(),
+                );
             }
-        } else if active {
-            self.summary.retention_pending = Some(
-                if stopped.is_empty() {
-                    "earlier work must settle before applying the policy"
-                } else {
-                    "a destination with stopped work must settle before applying the policy"
+            return Ok(());
+        }
+        if active {
+            if stopped.is_empty() {
+                emit(Event::Phase("Checking and applying the retention policy"))?;
+                if let Err(error) = self.retire(request, now, prepared_mark).await {
+                    self.summary.retention_pending = Some(format!("{error:#}"));
                 }
-                .into(),
-            );
+            } else {
+                self.summary.retention_pending = Some(
+                    "a destination with stopped work must settle before applying the policy".into(),
+                );
+            }
         }
-        if !old_work || (apply_policy && self.has_pack_work()?) {
-            emit(Event::Phase(
-                "Publishing retention barriers and reclaiming objects",
-            ))?;
-            self.cleanup(&stopped).await?;
-        }
+        emit(Event::Phase(
+            "Publishing retention barriers and reclaiming objects",
+        ))?;
+        self.cleanup(&stopped).await?;
         Ok(())
     }
 
@@ -256,10 +261,18 @@ impl<'a> Prune<'a> {
         })
     }
 
-    async fn retire(&mut self, request: &Request<'_>, now: Timestamp) -> Result<()> {
+    async fn retire(
+        &mut self,
+        request: &Request<'_>,
+        now: Timestamp,
+        prepared_mark: Option<&tempfile::NamedTempFile>,
+    ) -> Result<()> {
         let file = tempfile::NamedTempFile::new_in(self.publisher.scratch.directory())?;
         self.summary.versions = repack::retire(
             || {
+                if let Some(mark) = prepared_mark {
+                    return self.catalog.resume_retention_mark(mark.path());
+                }
                 mark(self.catalog, file.path(), request.policy, now)?
                     .ok_or_else(|| anyhow::anyhow!("retention policy is empty"))
             },
@@ -298,7 +311,6 @@ impl<'a> Prune<'a> {
         let heads = heads::remove_old_heads(self.publisher, self.outlets, &failures).await;
         let mut blocked = None;
         let mut retry = false;
-        let pack_work = self.has_pack_work()?;
         for ((at, head), summary) in self
             .outlets
             .iter()
@@ -308,6 +320,8 @@ impl<'a> Prune<'a> {
             summary.reasons.clear();
             summary.heads += head.removed;
             summary.witnesses = head.kept_witnesses;
+            summary.pinned = 0;
+            summary.young = 0;
             summary.foreign_heads = head.kept_invalid + head.kept_newer;
             let mut proof_failed = false;
             if let Some(reason) = &head.reason {
@@ -316,18 +330,13 @@ impl<'a> Prune<'a> {
                 proof_failed = true;
             } else if !headless {
                 proof_failed |= Self::sweep_at(self.publisher, at, head, summary).await;
-                if pack_work
-                    && let Some(reason) =
-                        presence_failure(self.catalog, self.publisher, at, head).await
-                {
-                    summary.reasons.push(reason);
-                    proof_failed = true;
-                }
             }
             if proof_failed && blocked.is_none() {
                 blocked = Some(format!("pack deletion waits for proof at {}", at.name));
             }
         }
+        #[cfg(test)]
+        super::fault::check(super::fault::Point::AfterHeads)?;
         Ok(self.clean_packs(&heads, blocked, headless).await? || retry)
     }
 
@@ -340,6 +349,7 @@ impl<'a> Prune<'a> {
         let mut retry = false;
         let mut prepared = Vec::with_capacity(self.outlets.len());
         let initial_block = blocked.clone();
+        let pack_work = self.has_pack_work()?;
         for (at, head) in self.outlets.iter().zip(heads) {
             let mut report = packs::PackDeleteReport::default();
             let plan = match packs::prepare_at(
@@ -359,6 +369,24 @@ impl<'a> Prune<'a> {
                     None
                 }
             };
+            if pack_work
+                && !headless
+                && blocked.is_none()
+                && plan.is_none()
+                && report.kept_reason.is_none()
+                && report.deferred_reason.is_none()
+            {
+                let presence = async {
+                    heads::fence_at(self.catalog, self.publisher, at).await?;
+                    head.recheck_presence(self.publisher, at).await
+                }
+                .await;
+                report.deferred_reason = match presence {
+                    Ok(None) => None,
+                    Ok(Some(failure)) => Some(failure.message),
+                    Err(error) => Some(format!("retained closure presence: {error:#}")),
+                };
+            }
             if (report.kept_reason.is_some() || report.deferred_reason.is_some())
                 && blocked.is_none()
             {
@@ -410,26 +438,6 @@ impl<'a> Prune<'a> {
     }
 }
 
-async fn presence_failure(
-    catalog: &SqliteCatalog,
-    publisher: &Publisher<'_>,
-    at: &Outlet<'_>,
-    head: &heads::HeadCleanupReport,
-) -> Option<String> {
-    if let Err(error) = heads::fence_at(catalog, publisher, at).await {
-        return Some(format!("pack deletion fence: {error:#}"));
-    }
-    match head.recheck_presence(publisher, at).await {
-        Ok(Some(failure)) if failure.uncertain => Some(failure.message),
-        Ok(Some(failure)) => Some(format!(
-            "{}; a fresh publication is required",
-            failure.message
-        )),
-        Ok(None) => None,
-        Err(error) => Some(format!("retained closure presence: {error:#}")),
-    }
-}
-
 pub(super) async fn publish_barriers(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
@@ -454,6 +462,10 @@ pub(super) async fn publish_barriers(
         *budget -= 1;
         let result = publish::publish(publisher, &selected).await?;
         let okay = !result.reached.is_empty();
+        #[cfg(test)]
+        if okay {
+            super::fault::check(super::fault::Point::BarrierAcknowledged)?;
+        }
         total.reached.extend(result.reached);
         total.troubles.extend(result.troubles);
         if !okay {

@@ -84,7 +84,10 @@ impl Prepared<'_> {
     }
 
     pub(super) fn defer(self, reason: &str, report: &mut PackDeleteReport) -> Result<()> {
-        report.deferred = self.cleanup.work.counts(0)?.0;
+        report.deferred = self
+            .cleanup
+            .work
+            .deferred(self.cleanup.outlet.ident, self.cleanup.work.counts(0)?.0)?;
         report.deferred_reason = Some(reason.into());
         Ok(())
     }
@@ -136,7 +139,7 @@ impl Cleanup<'_> {
         let (total, _) = self.work.counts(0)?;
         let pending = self.catalog.pending_pack_deletes(self.outlet.ident)?;
         if let Some(reason) = blocked {
-            report.deferred = total.max(pending);
+            report.deferred = self.work.deferred(self.outlet.ident, total)?;
             report.deferred_reason = Some(reason.into());
             return Ok(None);
         }
@@ -160,7 +163,7 @@ impl Cleanup<'_> {
                 report.kept_reason = Some(reason);
             }
             Gate::Deferred(reason) => {
-                report.deferred = total.max(pending);
+                report.deferred = self.work.deferred(self.outlet.ident, total)?;
                 report.deferred_reason = Some(reason);
             }
             Gate::Publish(generation) => {
@@ -249,8 +252,11 @@ impl Cleanup<'_> {
         if !self.catalog.prune_barrier_met(id)? {
             return Ok(Gate::Deferred("the publication barrier is pending".into()));
         }
-        if total == 0 && pending == 0 {
-            return Ok(Gate::Ready(barrier));
+        if total != 0 || pending != 0 {
+            self.work.plan(id, barrier, older_gen)?;
+            if let Some(gate) = self.prove_survivors().await? {
+                return Ok(gate);
+            }
         }
         if let Some(failure) = head.recheck_presence(self.publisher, self.outlet).await? {
             return Ok(if failure.uncertain {
@@ -259,11 +265,7 @@ impl Cleanup<'_> {
                 Gate::Kept(failure.message)
             });
         }
-        self.work.plan(id, barrier, older_gen)?;
-        Ok(self
-            .prove_survivors()
-            .await?
-            .unwrap_or(Gate::Ready(barrier)))
+        Ok(Gate::Ready(barrier))
     }
 
     async fn prove_survivors(&self) -> Result<Option<Gate>> {
@@ -369,9 +371,15 @@ impl Cleanup<'_> {
         let pending = self.catalog.pending_pack_deletes(self.outlet.ident)?;
         (report.deleted, report.deleted_bytes) = self.work.deleted(self.dest.id)?;
         report.deferred = pending;
+        #[cfg(test)]
+        let sent_ok = sent.is_ok();
         report.deferred_reason = sent
             .err()
             .map(|error| format!("pack deletion stopped: {error:#}"));
+        #[cfg(test)]
+        if sent_ok {
+            super::fault::check(super::fault::Point::BeforeBarrierClear)?;
+        }
         self.catalog
             .clear_pack_barrier(self.dest.id, self.outlet.ident)?;
         Ok(())

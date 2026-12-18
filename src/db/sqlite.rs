@@ -1375,9 +1375,19 @@ impl SqliteCatalog {
         .map_err(Into::into)
     }
 
-    /// A cancelled head in the witness gap requires one more acknowledgment.
+    /// A head in the witness gap, a kept seal, or a counted survivor can
+    /// require a newer retained pair.
     pub(crate) fn advance_prune_barrier(&self, dest_id: i64, generation: u64) -> Result<()> {
-        self.pool.get()?.execute(
+        let conn = self.pool.get()?;
+        let current: i64 =
+            conn.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
+        if generation > u64::try_from(current)? + 1 {
+            let source = prune_barrier_source(&conn, dest_id, i64::try_from(generation)?)?;
+            return Err(anyhow!(
+                "Corrupt {source} at destination {dest_id}: generation {generation} exceeds catalog generation {current} plus one"
+            ));
+        }
+        conn.execute(
             "UPDATE Destinations SET prune_barrier_gen = max(prune_barrier_gen, ?2)
              WHERE dest_id = ?1",
             params![dest_id, i64::try_from(generation)?],
@@ -4845,6 +4855,36 @@ impl<'a> IndexedQuery<'a> for (&'a str, &'a str, bool) {
     }
 }
 
+const PRUNE_SEAL_SOURCE: &str = "SELECT version_id FROM HeldVersions
+    WHERE dest_id = ?1 AND seal_gen = ?2 ORDER BY version_id LIMIT 1";
+const PRUNE_COPY_SOURCE: &str = "SELECT p.hash
+    FROM PackCopies AS pc CROSS JOIN Packs AS p USING (pack_id)
+    WHERE pc.dest_id = ?1 AND pc.recorded_gen = ?2 AND pc.state IN ('uploaded', 'verified')
+    ORDER BY pc.pack_id LIMIT 1";
+
+fn prune_barrier_source(conn: &Connection, dest: i64, generation: i64) -> Result<String> {
+    if let Some(version) = conn
+        .query_row(PRUNE_SEAL_SOURCE, params![dest, generation], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()?
+    {
+        return Ok(format!("seal for version {version}"));
+    }
+    if let Some(hash) = conn
+        .query_row(PRUNE_COPY_SOURCE, params![dest, generation], |row| {
+            row.get::<_, [u8; 32]>(0)
+        })
+        .optional()?
+    {
+        return Ok(format!(
+            "copy of pack {}",
+            crate::storage::PackHash::from_bytes(hash)
+        ));
+    }
+    Ok("prune barrier".into())
+}
+
 /// Whether the retention barrier of the `Destinations` row `d` is pending:
 /// it is until the older of two valid closures retained there covers the
 /// barrier and the highest seal threshold the destination keeps.
@@ -4919,6 +4959,8 @@ mod tests {
                 ("retiring page", ADOPT_RETIRING_PAGE),
                 ("orphan map", ADOPT_ORPHAN_MAP),
                 ("retiring delete", ADOPT_DELETE_RETIRING),
+                ("bad seal source", PRUNE_SEAL_SOURCE),
+                ("bad copy source", PRUNE_COPY_SOURCE),
             ],
         )
     }

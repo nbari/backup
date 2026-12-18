@@ -1,0 +1,1243 @@
+use super::*;
+use crate::{
+    cli::exit,
+    engine::prune::{
+        fault::{HOOK, Point},
+        live::{Event, Request, Summary},
+    },
+};
+use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+const LIMITS: RepackLimits = RepackLimits {
+    min_dead_percent: 1,
+    max_repack: 0,
+};
+
+impl Backup {
+    fn admin(&self) -> Result<PathBuf> {
+        let path = self.cfg.join("admin.yml");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        writeln!(
+            file,
+            "hosts:\n  mock:\n    endpoint: {}\n    region: us-east-1\n    access_key: archival\n    secret_key: archival-secret",
+            mock::shared().0.endpoint()
+        )?;
+        Ok(path)
+    }
+
+    async fn prune(&self, admin: Option<&Path>, last: u64) -> (Result<()>, Option<Summary>) {
+        let mut summary = None;
+        let lock = match CatalogLock::try_acquire(&self.cfg, "t") {
+            Ok(lock) => lock,
+            Err(error) => return (Err(error), None),
+        };
+        let result = crate::engine::prune::run(
+            &Request {
+                config: &self.cfg,
+                name: "t",
+                admin,
+                deep: false,
+                limits: LIMITS,
+                policy: &Retention {
+                    last,
+                    ..Retention::default()
+                },
+            },
+            Arc::new(lock),
+            || Ok(Zeroizing::new(self.mnemonic.to_string())),
+            |event| {
+                if let Event::Summary(value) = event {
+                    summary = Some(value.clone());
+                }
+                Ok(())
+            },
+        )
+        .await;
+        (result, summary)
+    }
+
+    async fn stopped(&self, admin: Option<&Path>, last: u64, point: Point) -> Result<Summary> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let (result, summary) = HOOK
+            .scope(
+                Box::new(move |at| {
+                    if at == point {
+                        count.fetch_add(1, Relaxed);
+                        anyhow::bail!("stopped at {at:?}");
+                    }
+                    Ok(())
+                }),
+                self.prune(admin, last),
+            )
+            .await;
+        assert_eq!(exit::status(&result.err().context("prune must stop")?), 1);
+        assert!(hits.load(Relaxed) > 0, "{point:?}");
+        summary.context("missing summary after stop")
+    }
+
+    fn db(&self) -> Result<Connection> {
+        Ok(Connection::open(self.cfg.join("t.db"))?)
+    }
+
+    fn remote_object(&self, i: usize, relative: &str) -> Result<String> {
+        let namespace = Namespace::of(&self.catalog()?.public_key()?);
+        Ok(format!("{}{namespace}/{relative}", remote_prefix(self, i)?))
+    }
+
+    fn remote_pack(&self, i: usize, hash: PackHash) -> Result<String> {
+        let hex = hash.to_string();
+        self.remote_object(
+            i,
+            &format!("packs/{}/{hex}", hex.get(..2).context("shard")?),
+        )
+    }
+
+    async fn recover_at(&self, index: usize, generation: Option<u64>) -> Result<PathBuf> {
+        let cfg = tempfile::tempdir_in(self.root.path())?.keep();
+        Recovery::begin(&cfg, "t")?
+            .recover(
+                self.targets.get(index).context("destination")?,
+                generation,
+                || Ok(Zeroizing::new(self.mnemonic.to_string())),
+            )
+            .await?;
+        Ok(cfg)
+    }
+
+    async fn assert_version(
+        &self,
+        cfg: &Path,
+        version: i64,
+        expected: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let into = tempfile::tempdir_in(self.root.path())?;
+        let selection = select(cfg, "t", None, Some(version))?.context("kept version")?;
+        let result = restore(
+            selection,
+            &self.mnemonic,
+            &RestoreOptions {
+                into: into.path().to_path_buf(),
+                overwrite: false,
+                wider_modes: false,
+                temp_dir: None,
+            },
+        )
+        .await?;
+        assert!(result.is_complete(), "{result:?}");
+        let src = into.path().join(self.src.strip_prefix("/")?);
+        for (name, bytes) in expected {
+            assert_eq!(fs::read(src.join(name))?, *bytes, "{name} in {version}");
+        }
+        Ok(())
+    }
+
+    async fn assert_kept(&self, cfg: &Path) -> Result<()> {
+        self.assert_version(cfg, 2, &[("kept", KEPT), ("changed", b"two")])
+            .await?;
+        self.assert_version(cfg, 3, &[("kept", KEPT), ("changed", b"three")])
+            .await
+    }
+
+    async fn each_alone(&self) -> Result<()> {
+        let catalog = self.catalog()?;
+        for at in catalog.destinations()? {
+            let cfg = tempfile::tempdir_in(self.root.path())?;
+            let db = cfg.path().join("t.db");
+            catalog.paged_snapshot_into(&db)?;
+            keep_destination(&db, &at.target)?;
+            self.assert_kept(cfg.path()).await?;
+        }
+        Ok(())
+    }
+
+    async fn history_with_mixed_pack(&self) -> Result<PackHash> {
+        let original = self.seed(&[KEPT, DEAD]).await?;
+        self.history().await?;
+        Ok(original)
+    }
+}
+
+fn keep_destination(db: &Path, target: &str) -> Result<()> {
+    Connection::open(db)?.execute(
+        "UPDATE Destinations SET kind = 'detached', target = 'detached:' || dest_id WHERE target != ?1",
+        [target],
+    )?;
+    Ok(())
+}
+
+fn archive_requests(backup: &Backup, index: usize) -> Result<Arc<AtomicUsize>> {
+    let prefix = remote_prefix(backup, index)?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let traffic = count.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        let body = String::from_utf8_lossy(&req.body);
+        if req.query.contains_key("delete") && body.contains(&prefix) && !body.contains(".canary") {
+            traffic.fetch_add(1, Relaxed);
+        }
+        None
+    });
+    Ok(count)
+}
+
+async fn assert_resumes_at(point: Point) -> Result<()> {
+    for last in [0, 3] {
+        let backup = Backup::new(&[false, true])?;
+        let original = backup.history_with_mixed_pack().await?;
+        let admin = backup.admin()?;
+        let archive = archive_requests(&backup, 1)?;
+        backup.stopped(Some(&admin), 2, point).await?;
+        backup.each_alone().await?;
+        let catalog = backup.catalog()?;
+        let has_old_version = select(&backup.cfg, "t", None, Some(1)).is_ok();
+        assert_eq!(has_old_version, point == Point::BeforeMark);
+        if point == Point::BeforeMark {
+            assert!(
+                catalog.catalog_generation()? > 3,
+                "replacement baseline was published"
+            );
+            assert_eq!(barrier(&catalog)?, 0);
+        } else {
+            assert!(barrier(&catalog)? > 0, "{point:?}");
+        }
+        let report = verify::verify(&backup.cfg, "t", None, None).await?;
+        assert_eq!(
+            (report.missing, report.damaged),
+            (0, 0),
+            "{point:?}: {:?}",
+            report.retention_pending
+        );
+        assert!(
+            report.lost_catalogs.is_empty(),
+            "{:?}",
+            report.lost_catalogs
+        );
+        assert!(
+            report
+                .retention_pending
+                .iter()
+                .all(|reason| reason.contains("retention publication is pending"))
+        );
+        let before = archive.load(Relaxed);
+        let retained = [
+            backup.path(original)?.exists(),
+            mock::shared()
+                .0
+                .state()
+                .objects
+                .contains_key(&backup.remote_pack(1, original)?),
+        ];
+        backup.run().await?;
+        backup.repair().await?;
+        assert_eq!(archive.load(Relaxed), before, "{point:?}");
+        assert_eq!(
+            [
+                backup.path(original)?.exists(),
+                mock::shared()
+                    .0
+                    .state()
+                    .objects
+                    .contains_key(&backup.remote_pack(1, original)?)
+            ],
+            retained,
+            "{point:?}"
+        );
+        let (result, summary) = backup.prune(Some(&admin), last).await;
+        if point == Point::BeforeMark || last == 0 {
+            result?;
+            if point == Point::BeforeMark && last == 0 {
+                assert!(backup.path(original)?.exists());
+                backup.prune(Some(&admin), 3).await.0?;
+            }
+        } else {
+            assert!(result.is_err());
+            assert_eq!(summary.context("deferred rule")?.versions, 0);
+            backup.prune(Some(&admin), last).await.0?;
+        }
+        backup.each_alone().await?;
+        assert!(!backup.path(original)?.exists(), "{point:?}");
+        assert!(
+            !mock::shared()
+                .0
+                .state()
+                .objects
+                .contains_key(&backup.remote_pack(1, original)?)
+        );
+        assert_eq!(barrier(&catalog)?, 0, "{point:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_resumes_after_writing_replacements() -> Result<()> {
+    assert_resumes_at(Point::BeforeMark).await
+}
+
+#[tokio::test]
+async fn live_prune_resumes_after_one_barrier_acknowledgment() -> Result<()> {
+    assert_resumes_at(Point::BarrierAcknowledged).await
+}
+
+#[tokio::test]
+async fn live_prune_resumes_after_syncing_delete_intents() -> Result<()> {
+    assert_resumes_at(Point::BeforePackRequest).await
+}
+
+#[tokio::test]
+async fn live_prune_resumes_after_provider_deletion() -> Result<()> {
+    assert_resumes_at(Point::AfterPackRequest).await
+}
+
+#[tokio::test]
+async fn live_prune_resumes_after_settlement_before_clearing_barriers() -> Result<()> {
+    assert_resumes_at(Point::BeforeBarrierClear).await
+}
+
+#[tokio::test]
+async fn live_prune_rolls_back_failed_mark_after_writing_replacements() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    let conn = backup.db()?;
+    conn.execute_batch(
+        "CREATE TRIGGER fail_mark BEFORE UPDATE OF pruned ON Versions
+         WHEN NEW.pruned = 1 BEGIN SELECT RAISE(ABORT, 'mark interrupted'); END;",
+    )?;
+    let (result, summary) = backup.prune(Some(&admin), 2).await;
+    assert_eq!(
+        exit::status(&result.err().context("mark transaction must fail")?),
+        1
+    );
+    let summary = summary.context("summary")?;
+    assert!(
+        summary
+            .retention_pending
+            .is_some_and(|reason| reason.contains("mark interrupted"))
+    );
+    assert!(select(&backup.cfg, "t", None, Some(1)).is_ok());
+    assert_eq!(barrier(&backup.catalog()?)?, 0);
+    assert_eq!(state(&backup.catalog()?, original)?.0, "uploaded");
+    backup.each_alone().await?;
+    conn.execute_batch("DROP TRIGGER fail_mark")?;
+    let archive = archive_requests(&backup, 1)?;
+    backup.run().await?;
+    backup.repair().await?;
+    assert_eq!(archive.load(Relaxed), 0);
+    backup.prune(Some(&admin), 0).await.0?;
+    assert!(backup.path(original)?.is_file());
+    backup.prune(Some(&admin), 3).await.0?;
+    backup.each_alone().await?;
+    assert!(!backup.path(original)?.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_reports_removal_before_later_error_and_preserves_barrier() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let summary = backup.stopped(None, 2, Point::AfterHeads).await?;
+    assert!(summary.destinations.first().context("disk summary")?.heads > 0);
+    assert!(backup.path(original)?.exists());
+    let summary = backup.stopped(None, 0, Point::BeforeBarrierClear).await?;
+    assert!(summary.destinations.first().context("disk summary")?.packs > 0);
+    assert!(!backup.path(original)?.exists());
+    assert!(barrier(&backup.catalog()?)? > 0);
+    backup.prune(None, 0).await.0?;
+    assert_eq!(barrier(&backup.catalog()?)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_checks_local_work_before_building_a_preview_mark() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    backup.history_with_mixed_pack().await?;
+    let no_preview = |at| {
+        assert_ne!(at, Point::Preview);
+        Ok(())
+    };
+    HOOK.scope(Box::new(no_preview), backup.prune(None, 2))
+        .await
+        .0?;
+    fs::write(backup.src.join("changed"), b"four")?;
+    backup.run().await?;
+    backup.stopped(None, 2, Point::BeforePackRequest).await?;
+    let (_, summary) = HOOK
+        .scope(Box::new(no_preview), backup.prune(None, 2))
+        .await;
+    assert_eq!(summary.context("old work summary")?.versions, 0);
+    assert_eq!(barrier(&backup.catalog()?)?, 0);
+    Ok(())
+}
+
+fn deny_pack_deletes(backup: &Backup, index: usize) -> Result<Arc<AtomicBool>> {
+    let prefix = remote_prefix(backup, index)?;
+    let deny = Arc::new(AtomicBool::new(true));
+    let active = deny.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        let body = String::from_utf8_lossy(&req.body);
+        (active.load(Relaxed)
+            && req.query.contains_key("delete")
+            && body.contains(&prefix)
+            && body.contains("/packs/")
+            && !body.contains(".canary"))
+        .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    Ok(deny)
+}
+
+#[tokio::test]
+async fn live_prune_journals_a_late_denial_and_waits_for_the_offline_disk() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    let deny = deny_pack_deletes(&backup, 1)?;
+    let (result, _) = backup.prune(Some(&admin), 2).await;
+    assert_eq!(exit::status(&result.err().context("late denial")?), 1);
+    let conn = backup.db()?;
+    let reason: String = conn.query_row(
+        "SELECT reason FROM DeleteIntents WHERE kind = 'pack' AND active = 1 AND state = 'pending' LIMIT 1",
+        [], |r| r.get(0),
+    )?;
+    assert!(
+        reason.contains("403") || reason.contains("denied") || reason.contains("AccessDenied"),
+        "{reason}"
+    );
+    let offline = backup.root.path().join("offline");
+    fs::rename(backup.disk()?, &offline)?;
+    let (result, _) = backup.prune(Some(&admin), 1).await;
+    assert!(format!("{:#}", result.err().context("offline refusal")?).contains("Cannot admit"));
+    fs::rename(&offline, backup.disk()?)?;
+    let (result, summary) = backup.prune(Some(&admin), 1).await;
+    assert!(result.is_err());
+    assert_eq!(summary.context("denial summary")?.versions, 0);
+    assert!(select(&backup.cfg, "t", None, Some(2)).is_ok());
+    deny.store(false, Relaxed);
+    let (result, summary) = backup.prune(Some(&admin), 1).await;
+    assert!(result.is_err());
+    assert_eq!(summary.context("settlement summary")?.versions, 0);
+    assert!(select(&backup.cfg, "t", None, Some(2)).is_ok());
+    assert!(
+        !mock::shared()
+            .0
+            .state()
+            .objects
+            .contains_key(&backup.remote_pack(1, original)?)
+    );
+    backup.prune(Some(&admin), 1).await.0?;
+    assert!(select(&backup.cfg, "t", None, Some(2)).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_delayed_delete_after_recovery_removes_only_an_orphan() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    let prefix = remote_prefix(&backup, 0)?;
+    let held = Arc::new(std::sync::Mutex::new(None));
+    let delayed = held.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        let body = String::from_utf8_lossy(&req.body);
+        if req.query.contains_key("delete")
+            && body.contains(&prefix)
+            && body.contains("/packs/")
+            && !body.contains(".canary")
+            && let Ok(mut saved) = delayed.lock()
+        {
+            *saved = Some(req.clone());
+            return Some(Reply::error(403, "AccessDenied").into());
+        }
+        None
+    });
+    assert!(backup.prune(Some(&admin), 2).await.0.is_err());
+    let existing: i64 = backup.db()?.query_row(
+        "SELECT count(*) FROM DeleteIntents WHERE kind = 'pack' AND active = 1 AND state = 'pending'",
+        [], |r| r.get(0),
+    )?;
+    assert!(existing > 0);
+    assert_eq!(backup.run().await?, 4);
+    let cfg = backup.recover_at(0, None).await?;
+    let conn = Connection::open(cfg.join("t.db"))?;
+    let orphan: bool = conn.query_row(
+        "SELECT orphaned FROM Packs WHERE hash = ?1",
+        [original.as_bytes().as_slice()],
+        |r| r.get(0),
+    )?;
+    assert!(orphan);
+    let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+    assert_eq!(
+        count("SELECT count(*) FROM PackCopies WHERE state IN ('retiring', 'deleted')")?,
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM DeleteIntents")?, 0);
+    let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+    let marker = dest(&catalog)?;
+    let len: u32 = conn.query_row(
+        "SELECT len FROM Packs WHERE hash = ?1",
+        [original.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    assert!(
+        catalog
+            .record_archival_deletes(
+                marker.id,
+                marker.ident.context("recovered marker")?,
+                &[ObjectKey::Pack(original, u64::from(len))],
+                i64::try_from(catalog.catalog_generation()?)?,
+            )
+            .is_err(),
+        "the adopted map alone cannot journal an archival delete"
+    );
+    let request = held
+        .lock()
+        .map_err(|_| anyhow::anyhow!("delayed request"))?
+        .take()
+        .context("archival request")?;
+    assert_eq!(mock::shared().0.state().answer(&request).status, 200);
+    assert!(
+        !mock::shared()
+            .0
+            .state()
+            .objects
+            .contains_key(&backup.remote_pack(0, original)?)
+    );
+    backup.assert_kept(&cfg).await?;
+    let checked = verify::verify(&cfg, "t", None, None).await?;
+    assert_eq!((checked.missing, checked.damaged), (0, 0));
+    Ok(())
+}
+
+fn newest_pair(backup: &Backup) -> Result<Vec<u64>> {
+    let catalog = backup.catalog()?;
+    Ok(catalog
+        .retained_closures(dest(&catalog)?.id)?
+        .into_iter()
+        .map(|at| at.publication.generation)
+        .collect())
+}
+
+fn counted_survivor(backup: &Backup, original: PackHash) -> Result<PackHash> {
+    let chunk = blake3::keyed_hash(&backup.keys()?.naming_key, KEPT);
+    let hash: [u8; 32] = backup.db()?.query_row(
+        "SELECT p.hash FROM Chunks c JOIN Encodings e USING (chunk_id)
+         JOIN PackEntries pe USING (enc_id) JOIN Packs p USING (pack_id)
+         JOIN PackCopies pc USING (pack_id)
+         WHERE c.hash = ?1 AND p.hash != ?2 AND pc.state IN ('uploaded', 'verified')
+           AND pc.dest_id = (SELECT min(dest_id) FROM Destinations)
+         ORDER BY p.pack_id DESC LIMIT 1",
+        params![chunk.as_bytes().as_slice(), original.as_bytes().as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(PackHash::from_bytes(hash))
+}
+
+fn damage(backup: &Backup, remote: bool, pack: PackHash, gone: bool) -> Result<()> {
+    let flip = |bytes: &mut Vec<u8>| -> Result<()> {
+        *bytes.last_mut().context("pack bytes")? ^= 1;
+        Ok(())
+    };
+    if remote {
+        let name = backup.remote_pack(0, pack)?;
+        let mut bus = mock::shared().0.state();
+        if gone {
+            bus.objects.remove(&name).context("replacement pack")?;
+        } else {
+            flip(bus.objects.get_mut(&name).context("replacement pack")?)?;
+        }
+    } else {
+        let path = backup.path(pack)?;
+        if gone {
+            fs::remove_file(path)?;
+        } else {
+            let mut bytes = fs::read(&path)?;
+            flip(&mut bytes)?;
+            fs::write(path, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn pack_exists(backup: &Backup, remote: bool, pack: PackHash) -> Result<bool> {
+    if remote {
+        let key = backup.remote_pack(0, pack)?;
+        Ok(mock::shared().0.state().objects.contains_key(&key))
+    } else {
+        Ok(backup.path(pack)?.is_file())
+    }
+}
+
+#[tokio::test]
+async fn live_prune_checks_same_length_and_missing_replacements_after_old_heads_go() -> Result<()> {
+    for remote in [false, true] {
+        for gone in [false, true] {
+            let backup = Backup::new(&[remote])?;
+            let original = backup.history_with_mixed_pack().await?;
+            let admin = remote.then(|| backup.admin()).transpose()?;
+            backup
+                .stopped(admin.as_deref(), 2, Point::AfterHeads)
+                .await?;
+            let old = counted_survivor(&backup, original)?;
+            damage(&backup, remote, old, gone)?;
+            let (result, _) = backup.prune(admin.as_deref(), 0).await;
+            assert!(result.is_err());
+            assert!(pack_exists(&backup, remote, original)?);
+            let cfg = backup.recover_at(0, None).await?;
+            backup.assert_kept(&cfg).await?;
+            fs::remove_file(backup.src.join("kept"))?;
+            let report = backup.repair().await?;
+            assert_eq!(report.missing, 0);
+            let new = counted_survivor(&backup, original)?;
+            assert_ne!(new, old);
+            assert!(pack_exists(&backup, remote, new)?);
+            backup.prune(admin.as_deref(), 0).await.0?;
+            assert!(!pack_exists(&backup, remote, original)?);
+            for generation in newest_pair(&backup)? {
+                backup
+                    .assert_kept(&backup.recover_at(0, Some(generation)).await?)
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_waits_for_both_images_after_run_backfill_is_corrupted() -> Result<()> {
+    for remote in [false, true] {
+        let backup = Backup::new(&[remote])?;
+        let original = backup.history_with_mixed_pack().await?;
+        let admin = remote.then(|| backup.admin()).transpose()?;
+        backup
+            .stopped(admin.as_deref(), 2, Point::AfterHeads)
+            .await?;
+        let survivor = counted_survivor(&backup, original)?;
+        damage(&backup, remote, survivor, true)?;
+        assert!(backup.prune(admin.as_deref(), 0).await.0.is_err());
+        fs::write(backup.src.join("new-name"), KEPT)?;
+        assert_eq!(backup.run().await?, 4);
+        let backfilled = counted_survivor(&backup, original)?;
+        assert_ne!(backfilled, survivor);
+        damage(&backup, remote, backfilled, false)?;
+        assert!(backup.prune(admin.as_deref(), 0).await.0.is_err());
+        assert!(pack_exists(&backup, remote, original)?);
+        backup.repair().await?;
+        let repaired = counted_survivor(&backup, original)?;
+        assert_ne!(repaired, backfilled);
+        let before = backup.catalog()?.catalog_generation()?;
+        backup.prune(admin.as_deref(), 0).await.0?;
+        assert!(
+            newest_pair(&backup)?
+                .into_iter()
+                .min()
+                .context("older witness")?
+                >= before
+        );
+        assert!(!pack_exists(&backup, remote, original)?);
+        for generation in newest_pair(&backup)? {
+            let cfg = backup.recover_at(0, Some(generation)).await?;
+            backup
+                .assert_version(&cfg, 4, &[("new-name", KEPT), ("kept", KEPT)])
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_keeps_disk_pack_when_s3_cannot_publish_the_mark() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    let heads = backup.remote_object(1, "heads/")?;
+    let fail = Arc::new(AtomicBool::new(false));
+    let flag = fail.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        (flag.load(Relaxed) && req.method == "PUT" && req.key.starts_with(&heads))
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |point| {
+                if point == Point::BeforeMark {
+                    fail.store(true, Relaxed);
+                }
+                Ok(())
+            }),
+            backup.prune(Some(&admin), 2),
+        )
+        .await;
+    assert!(result.is_err());
+    let summary = summary.context("publication failure summary")?;
+    assert_eq!(summary.versions, 1);
+    let remote = backup.catalog()?.destinations()?.get(1).context("S3")?.id;
+    let recorded = backup
+        .catalog()?
+        .retained_closures(remote)?
+        .iter()
+        .filter(|head| head.valid)
+        .count();
+    assert!(recorded > 0);
+    assert_eq!(
+        summary.destinations.get(1).context("S3 summary")?.witnesses,
+        u64::try_from(recorded)?
+    );
+
+    assert!(backup.path(original)?.exists());
+    let retirement: i64 = backup.db()?.query_row(
+        "SELECT retired_gen FROM PackCopies JOIN Packs USING (pack_id)
+         WHERE hash = ?1 AND state = 'retiring' LIMIT 1",
+        [original.as_bytes().as_slice()],
+        |r| r.get(0),
+    )?;
+    let pair = newest_pair(&backup)?;
+    assert_eq!(pair.len(), 2);
+    assert!(
+        pair.iter()
+            .all(|&generation| generation >= u64::try_from(retirement).unwrap_or(u64::MAX)),
+        "{pair:?}"
+    );
+    let cfg = backup.recover_at(1, None).await?;
+    keep_destination(&cfg.join("t.db"), backup.targets.first().context("disk")?)?;
+    // Recovery binds the remote source. Reattach the disk at the same marker
+    // before using its copy records alone.
+    let disk = backup.targets.first().context("disk")?;
+    Connection::open(cfg.join("t.db"))?.execute(
+        "UPDATE Destinations SET kind = 'filesystem', target = ?1 WHERE dest_id = 1",
+        [disk],
+    )?;
+    backup.assert_kept(&cfg).await
+}
+
+#[cfg(target_os = "linux")]
+mod measurement;
+
+#[tokio::test]
+async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() -> Result<()> {
+    use crate::engine::catalog_pages::head::HEAD_LEN;
+    for remote in [false, true] {
+        let backup = Backup::new(&[remote])?;
+        let original = backup.history_with_mixed_pack().await?;
+        let admin = remote.then(|| backup.admin()).transpose()?;
+        backup
+            .stopped(admin.as_deref(), 2, Point::AfterHeads)
+            .await?;
+        let above = newest_pair(&backup)?
+            .into_iter()
+            .max()
+            .context("retained head")?
+            + 50;
+        let mut fake = [7; HEAD_LEN];
+        if remote {
+            let below = backup.remote_object(0, "heads/1")?;
+            let upper = backup.remote_object(0, &format!("heads/{above}"))?;
+            mock::shared()
+                .0
+                .state()
+                .objects
+                .insert(below.clone(), b"foreign".to_vec());
+            mock::shared()
+                .0
+                .state()
+                .objects
+                .insert(upper.clone(), fake.to_vec());
+            let denied = Arc::new(AtomicUsize::new(1));
+            let gate = denied.clone();
+            let low = below.clone();
+            let high = upper.clone();
+            mock::shared().0.add_hook(move |req, _| {
+                let name = match gate.load(Relaxed) {
+                    1 => &high,
+                    2 => &low,
+                    _ => return None,
+                };
+                (req.method == "GET" && req.key == *name)
+                    .then(|| Reply::error(403, "AccessDenied").into())
+            });
+            assert!(backup.prune(admin.as_deref(), 0).await.0.is_err());
+            assert!(pack_exists(&backup, remote, original)?);
+            denied.store(2, Relaxed);
+            assert!(backup.prune(admin.as_deref(), 0).await.0.is_err());
+            assert!(pack_exists(&backup, remote, original)?);
+            denied.store(0, Relaxed);
+            let (_, summary) = backup.prune(admin.as_deref(), 0).await;
+            assert_eq!(
+                summary
+                    .context("summary")?
+                    .destinations
+                    .first()
+                    .context("S3")?
+                    .foreign_heads,
+                2
+            );
+            assert!(mock::shared().0.state().objects.contains_key(&below));
+            assert!(mock::shared().0.state().objects.contains_key(&upper));
+        } else {
+            let heads = namespace_dir(backup.disk()?)?.join("heads");
+            let below = heads.join("1");
+            let upper = heads.join(above.to_string());
+            fs::write(&below, b"foreign")?;
+            fs::create_dir(&upper)?;
+            assert!(backup.prune(None, 0).await.0.is_err());
+            assert!(backup.path(original)?.exists());
+            fs::remove_dir(&upper)?;
+            fake.fill(9);
+            fs::write(&upper, fake)?;
+            let (_, summary) = backup.prune(None, 0).await;
+            assert_eq!(
+                summary
+                    .context("summary")?
+                    .destinations
+                    .first()
+                    .context("disk")?
+                    .foreign_heads,
+                2
+            );
+            assert_eq!(fs::read(below)?, b"foreign");
+            assert_eq!(fs::read(upper)?, fake);
+        }
+        assert!(!pack_exists(&backup, remote, original)?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_reseals_a_retiring_only_chunk_with_a_destination_offline() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
+    let disk = dest(&backup.catalog()?)?.id;
+    let lost = counted_survivor(&backup, original)?;
+    damage(&backup, false, lost, true)?;
+    backup.catalog()?.record_pack_lost(lost, disk)?;
+    let offline = backup.root.path().join("offline");
+    fs::rename(backup.disk()?, &offline)?;
+    fs::write(backup.src.join("reuses-retiring"), KEPT)?;
+    assert_eq!(backup.run().await?, 4);
+    assert_eq!(backup.catalog()?.without_latest_catalog(&[disk])?, [disk]);
+    fs::rename(offline, backup.disk()?)?;
+    assert!(backup.path(original)?.is_file());
+    backup.repair().await?;
+    assert_eq!(
+        backup.catalog()?.without_latest_catalog(&[disk])?,
+        [] as [i64; 0]
+    );
+    backup.prune(Some(&admin), 0).await.0?;
+    assert!(!backup.path(original)?.exists());
+    for destination in backup.catalog()?.destinations()? {
+        let id = usize::from(destination.kind == crate::storage::DestinationKind::S3);
+        let cfg = backup.recover_at(id, None).await?;
+        keep_destination(&cfg.join("t.db"), &destination.target)?;
+        backup
+            .assert_version(&cfg, 4, &[("reuses-retiring", KEPT)])
+            .await?;
+    }
+    Ok(())
+}
+
+async fn recovered_without_debt() -> Result<(Backup, PackHash, PathBuf, PathBuf)> {
+    let backup = Backup::new(&[true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
+    let cfg = backup.recover_at(0, None).await?;
+    let prefix = backup.remote_object(0, "packs/")?;
+    let creates = Arc::new(AtomicUsize::new(0));
+    let writes = creates.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        if req.method == "PUT" && req.key.starts_with(&prefix) {
+            writes.fetch_add(1, Relaxed);
+        }
+        None
+    });
+    let keys = backup.keys()?;
+    for _ in 0..2 {
+        let checked = verify::verify(
+            &cfg,
+            "t",
+            Some(CatalogLock::try_acquire(&cfg, "t")?),
+            Some(keys.clone()),
+        )
+        .await?;
+        assert_eq!((checked.missing, checked.from_unrecorded), (0, 0));
+        assert!(pack_exists(&backup, true, original)?);
+    }
+    assert_eq!(creates.load(Relaxed), 0);
+    backup.assert_kept(&cfg).await?;
+    Ok((backup, original, cfg, admin))
+}
+
+#[tokio::test]
+async fn live_prune_recovery_from_retiring_image_repairs_twice_without_creating_packs() -> Result<()>
+{
+    recovered_without_debt().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "recovery erases the marker-specific retirement evidence; a new policy does not yet inventory orphan maps for fresh retirement"]
+async fn live_prune_reclaims_a_recovered_orphan_only_under_a_new_policy() -> Result<()> {
+    let (mut backup, original, cfg, admin) = recovered_without_debt().await?;
+    backup.cfg = cfg;
+    backup.prune(Some(&admin), 0).await.0?;
+    assert!(pack_exists(&backup, true, original)?);
+    backup.prune(Some(&admin), 2).await.0?;
+    assert!(!pack_exists(&backup, true, original)?);
+    Ok(())
+}
+
+async fn cancelled_gap(backup: &Backup, index: usize) -> Result<u64> {
+    use crate::engine::publish::paged_testing::{Event, with_hook};
+    let catalog = backup.catalog()?;
+    let id = catalog
+        .destinations()?
+        .get(index)
+        .context("destination")?
+        .id;
+    let newer = catalog
+        .retained_closures(id)?
+        .first()
+        .context("newer head")?
+        .publication
+        .generation;
+    catalog.advance_prune_barrier(id, newer)?;
+    let stopped = with_hook(
+        |event| {
+            if matches!(event, Event::Head(_)) {
+                anyhow::bail!("stopped head");
+            }
+            Ok(())
+        },
+        async {
+            let pass = Pass::new(backup).await?;
+            let outlets = pass.outlets()?;
+            let target = outlets.get(index).context("destination")?;
+            crate::engine::publish::publish(&pass.publisher()?, std::slice::from_ref(target)).await
+        },
+    )
+    .await;
+    assert!(stopped.is_err());
+    let generation = catalog
+        .pending_paged_publications()?
+        .first()
+        .context("pending head")?
+        .generation;
+    catalog.cancel_paged_publication(id, generation)?;
+    {
+        let pass = Pass::new(backup).await?;
+        let outlets = pass.outlets()?;
+        let target = outlets.get(index).context("destination")?;
+        let sent =
+            crate::engine::publish::publish(&pass.publisher()?, std::slice::from_ref(target))
+                .await?;
+        assert_eq!(sent.troubles, [] as [(i64, String); 0]);
+    }
+    Ok(generation)
+}
+
+#[tokio::test]
+async fn live_prune_acknowledges_and_cleans_a_cancelled_head_in_the_gap() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    backup.history_with_mixed_pack().await?;
+    backup.stopped(None, 2, Point::AfterHeads).await?;
+    let catalog = backup.catalog()?;
+    let generation = cancelled_gap(&backup, 0).await?;
+    let head = namespace_dir(backup.disk()?)?
+        .join("heads")
+        .join(generation.to_string());
+    assert!(head.is_file());
+    let pair = newest_pair(&backup)?;
+    assert!(
+        pair.first().context("newer")? > &generation && pair.last().context("older")? < &generation
+    );
+    backup.prune(None, 0).await.0?;
+    assert!(!head.exists());
+    assert_eq!(catalog.latest_version()?, Some(3));
+    Ok(())
+}
+
+fn edit_disk(backup: &Backup, remove: bool) -> Result<()> {
+    use crate::engine::edit::{EditBackupRequest, edit};
+    let disk = backup.targets.first().context("lost disk")?.clone();
+    edit(EditBackupRequest {
+        name: "t".into(),
+        config_dir: backup.cfg.clone(),
+        add_directories: vec![],
+        add_files: vec![],
+        add_destinations: if remove { vec![] } else { vec![disk.clone()] },
+        remove_directories: vec![],
+        remove_files: vec![],
+        remove_destinations: if remove { vec![disk] } else { vec![] },
+        remove_destination_ids: vec![],
+        ask_phrase: None,
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_lost_disk_edit_archives_intents_without_replaying_them() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    backup
+        .stopped(Some(&admin), 2, Point::BeforePackRequest)
+        .await?;
+    let ident = dest(&backup.catalog()?)?.ident.context("marker")?;
+    let archive = archive_requests(&backup, 1)?;
+    let lost = backup.root.path().join("lost");
+    fs::rename(backup.disk()?, &lost)?;
+    edit_disk(&backup, true)?;
+    let conn = backup.db()?;
+    let journal = conn.query_row(
+        "SELECT intent_id, active FROM DeleteIntents WHERE ident = ?1 AND kind = 'pack' LIMIT 1",
+        [ident.as_slice()],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+    )?;
+    assert!(!journal.1);
+    assert_eq!(archive.load(Relaxed), 0);
+    fs::rename(&lost, backup.disk()?)?;
+    edit_disk(&backup, false)?;
+    assert!(backup.path(original)?.exists());
+    assert_eq!(archive.load(Relaxed), 0);
+    let active: bool = conn.query_row(
+        "SELECT active FROM DeleteIntents WHERE intent_id = ?1",
+        [journal.0],
+        |r| r.get(0),
+    )?;
+    assert!(!active);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_allows_lock_free_restore_and_verify_to_finish_across_deletion() -> Result<()> {
+    use crate::storage::s3::mock::Answer;
+    let backup = Backup::new(&[true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    let name = backup.remote_pack(0, original)?;
+    let mut releases = Vec::new();
+    let mut holds = Vec::new();
+    for _ in 0..2 {
+        let (release, hold) = tokio::sync::oneshot::channel();
+        releases.push(release);
+        holds.push(hold);
+    }
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let arrived = ready.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        if req.method == "GET"
+            && req.key == name
+            && let Some(reply) = holds.pop()
+        {
+            if holds.is_empty() {
+                arrived.notify_one();
+            }
+            return Some(Answer::Await(reply));
+        }
+        None
+    });
+    let backup = Arc::new(backup);
+    let reader = backup.clone();
+    let restoring = tokio::spawn(async move {
+        reader
+            .assert_version(&reader.cfg, 3, &[("kept", KEPT), ("changed", b"three")])
+            .await
+    });
+    let reader = backup.clone();
+    let checking = tokio::spawn(async move {
+        verify::verify_to(&reader.cfg, "t", None, None, verify::Depth::Bytes, None).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), ready.notified()).await?;
+    let (result, summary) = backup.prune(Some(&admin), 2).await;
+    result?;
+    assert!(
+        summary
+            .context("prune summary")?
+            .destinations
+            .first()
+            .context("S3")?
+            .heads
+            > 0
+    );
+    assert!(!pack_exists(&backup, true, original)?);
+    for release in releases {
+        release
+            .send(Reply::error(404, "NoSuchKey"))
+            .map_err(|_| anyhow::anyhow!("reader stopped before deletion"))?;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), restoring).await???;
+    let checked = tokio::time::timeout(std::time::Duration::from_secs(5), checking).await???;
+    assert_eq!((checked.missing, checked.damaged), (0, 0));
+    assert!(
+        checked.lost_catalogs.is_empty(),
+        "{:?}",
+        checked.lost_catalogs
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_frees_chunks_unpinned_by_the_last_deleted_copy() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    backup.prune(Some(&admin), 2).await.0?;
+    let conn = backup.db()?;
+    let present = |data| -> Result<bool> {
+        let chunk = crate::utils::chunk::ChunkHash::of(data, &backup.keys()?.naming_key);
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM Chunks WHERE hash = ?1)",
+            [chunk.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?)
+    };
+    assert!(!present(DEAD)?);
+    assert!(present(KEPT)?);
+    reclaimed(&backup.catalog()?, original)?;
+    backup.each_alone().await
+}
+
+#[tokio::test]
+async fn prune_barrier_rejects_corrupt_seal_and_copy_generations_by_name() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let pack = backup.history_with_mixed_pack().await?;
+    let catalog = backup.catalog()?;
+    let id = dest(&catalog)?.id;
+    let high = catalog.catalog_generation()? + 2;
+    let conn = backup.db()?;
+    conn.execute(
+        "UPDATE HeldVersions SET seal_gen = ?1 WHERE version_id = 3",
+        [i64::try_from(high)?],
+    )?;
+    let error = catalog
+        .advance_prune_barrier(id, high)
+        .err()
+        .context("corrupt seal accepted")?;
+    assert!(error.to_string().contains("seal for version 3"));
+    assert_eq!(barrier(&catalog)?, 0);
+    conn.execute(
+        "UPDATE HeldVersions SET seal_gen = ?1 WHERE version_id = 3",
+        [i64::try_from(high - 1)?],
+    )?;
+    conn.execute(
+        "UPDATE PackCopies SET recorded_gen = ?1 WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+        params![i64::try_from(high)?, pack.as_bytes().as_slice()],
+    )?;
+    let error = catalog
+        .advance_prune_barrier(id, high)
+        .err()
+        .context("corrupt copy accepted")?;
+    assert!(error.to_string().contains(&format!("copy of pack {pack}")));
+    assert_eq!(barrier(&catalog)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_explains_why_a_published_catalog_without_versions_cannot_add_a_witness()
+-> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    backup.stopped(None, 2, Point::BarrierAcknowledged).await?;
+    backup.db()?.execute_batch(
+        "UPDATE PublicationHeads SET retained = 0 WHERE gen < (SELECT max(gen) FROM PublicationHeads);
+         UPDATE Versions SET completed_at = NULL;",
+    )?;
+    let (result, summary) = backup.prune(None, 0).await;
+    assert!(result.is_err());
+    let disk = summary.context("summary")?;
+    assert!(disk.destinations.first().context("disk summary")?.reasons.iter()
+        .any(|reason| reason.contains("no completed version cannot publish a retained witness")));
+    assert!(backup.path(original)?.is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_clears_sweep_counts_when_a_later_pass_skips_the_disk() -> Result<()> {
+    use crate::storage::spool::Spooled;
+    let backup = Backup::new(&[false, true])?;
+    backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
+    cancelled_gap(&backup, 1).await?;
+    let catalog = backup.catalog()?;
+    let disk = dest(&catalog)?;
+    let namespace = Namespace::of(&catalog.public_key()?);
+    let store = Store::open(disk.kind, &disk.target, &namespace)?.context("disk")?;
+    let loose = Spooled::of(b"young, unpinned piece".to_vec());
+    store
+        .create_spooled(&ObjectKey::CatalogPiece(loose.digest()), &loose)
+        .await?;
+    let marker = namespace_dir(backup.disk()?)?.join("destination");
+    let passes = Arc::new(AtomicUsize::new(0));
+    let seen = passes.clone();
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |point| {
+                if point == Point::AfterHeads && seen.fetch_add(1, Relaxed) == 0 {
+                    // The remote head in the gap needs another pass. The disk's first
+                    // sweep succeeded, and the next pass must refuse its new marker.
+                    fs::write(&marker, b"foreign marker")?;
+                }
+                Ok(())
+            }),
+            backup.prune(Some(&admin), 0),
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(passes.load(Relaxed), 2);
+    let summary = summary.context("prune summary")?;
+    let disk = summary.destinations.first().context("disk summary")?;
+    assert_eq!(
+        (disk.witnesses, disk.pinned, disk.young),
+        (2, 0, 0),
+        "{disk:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_rechecks_closure_presence_after_reading_pack_survivors() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
+    let catalog = backup.catalog()?;
+    let id = dest(&catalog)?.id;
+    let witness = catalog
+        .retained_closures(id)?
+        .last()
+        .context("older witness")?
+        .publication;
+    let hash = hex::encode(witness.manifest.hash);
+    let shard = hash.get(..2).context("manifest shard")?;
+    let manifest = backup.remote_object(0, &format!("catalog-manifests/{shard}/{hash}"))?;
+    let survivor = backup.remote_pack(0, counted_survivor(&backup, original)?)?;
+    let saw_survivor = Arc::new(AtomicBool::new(false));
+    let read = saw_survivor.clone();
+    mock::shared().0.add_hook(move |req, state| {
+        if req.method == "GET" && req.key == survivor {
+            read.store(state.objects.remove(&manifest).is_some(), Relaxed);
+        }
+        None
+    });
+    let (result, summary) = backup.prune(Some(&admin), 0).await;
+    assert!(result.is_err());
+    assert!(saw_survivor.load(Relaxed));
+    let summary = summary.context("prune summary")?;
+    assert!(
+        summary
+            .destinations
+            .first()
+            .context("S3")?
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("retained closure object is lost"))
+    );
+    assert!(pack_exists(&backup, true, original)?);
+    assert!(catalog.retained_closures(id)?.iter().all(|at| !at.valid));
+    Ok(())
+}

@@ -79,6 +79,8 @@ pub enum Answer {
     Cut(Reply, usize),
     /// `reply`, sent after this pause: [`State::late`] counts it until then.
     Late(Reply, std::time::Duration),
+    /// Release a response after the test lets another request finish.
+    Await(tokio::sync::oneshot::Receiver<Reply>),
 }
 
 impl From<Reply> for Answer {
@@ -234,6 +236,10 @@ impl Mock {
         let (reply, cut) = match answer {
             Answer::Reply(reply) => (reply, None),
             Answer::Disconnect => return,
+            Answer::Await(reply) => match reply.await {
+                Ok(reply) => (reply, None),
+                Err(_) => return,
+            },
             Answer::Cut(reply, len) => (reply, Some(len)),
             Answer::Late(reply, pause) => {
                 tokio::time::sleep(pause).await;

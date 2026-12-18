@@ -6,6 +6,8 @@ use jiff::{Timestamp, tz::TimeZone};
 use std::{path::Path, time::Duration};
 
 mod delete;
+#[cfg(test)]
+mod fault;
 mod heads;
 mod live;
 mod packs;
