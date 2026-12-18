@@ -189,7 +189,10 @@ fn object_page(mut xml: Vec<u8>, strict_time: bool) -> Result<ListBucketResult, 
     let page: ListBucketResult =
         quick_xml::de::from_reader(xml.as_slice()).map_err(|_| INVALID_LISTING)?;
     if page.contents.iter().any(|entry| {
+        // Every listing names a time for each object; one that proves
+        // absence or age also has to be able to read it.
         !super::is_etag(&entry.e_tag)
+            || entry.last_modified.trim().is_empty()
             || (strict_time && entry.last_modified.parse::<jiff::Timestamp>().is_err())
     }) {
         return Err(INVALID_LISTING);
@@ -287,12 +290,15 @@ mod tests {
             "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys>{xml}</ListBucketResult>"
         );
         assert_eq!(
-            object_page(bytes.into_bytes(), false)
+            object_page(bytes.clone().into_bytes(), false)
                 .map_err(|kind| anyhow::anyhow!("{kind}"))?
                 .contents
                 .len(),
             1
         );
+        // A listing that names no time at all is refused, as it always was.
+        let blank = bytes.replace("<LastModified>unusual</LastModified>", "<LastModified/>");
+        assert!(object_page(blank.into_bytes(), false).is_err());
         Ok(())
     }
 
