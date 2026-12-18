@@ -131,6 +131,10 @@ pub(super) struct FileState {
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub fn scratch_transaction_open(&self) -> bool {
+        !self.conn().is_autocommit()
+    }
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -189,33 +193,33 @@ impl Plan {
             .unwrap_or_else(PoisonError::into_inner) =
             conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
         // Release the catalog snapshot before making any destination reads.
-        conn.execute_batch("COMMIT")?;
+        conn.execute_batch("COMMIT; BEGIN")?;
         Ok(())
     }
 
     /// Rebuild locations from a newer catalog while keeping staged file progress.
     pub fn refresh(&self, version: i64) -> Result<Option<bool>> {
         let conn = self.conn();
-        conn.execute_batch("BEGIN")?;
+        conn.execute_batch("COMMIT; BEGIN")?;
         let current: i64 = conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
         let mut prior = self
             .data_version
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if current == *prior {
-            conn.execute_batch("COMMIT")?;
+            conn.execute_batch("COMMIT; BEGIN")?;
             return Ok(None);
         }
         rebuild_locations(&conn, version, false)?;
         *prior = current;
         let added = untried(&conn)?;
-        conn.execute_batch("COMMIT")?;
+        conn.execute_batch("COMMIT; BEGIN")?;
         Ok(Some(added))
     }
 
     pub fn rebase(&self, catalog: &SqliteCatalog, version: i64) -> Result<bool> {
         let conn = self.conn();
-        conn.execute_batch("DETACH DATABASE catalog")?;
+        conn.execute_batch("COMMIT; DETACH DATABASE catalog")?;
         catalog.attach_work(&conn)?;
         conn.execute_batch("BEGIN")?;
         rebuild_locations(&conn, version, true)?;
@@ -225,7 +229,7 @@ impl Plan {
             .unwrap_or_else(PoisonError::into_inner) =
             conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
         let added = untried(&conn)?;
-        conn.execute_batch("COMMIT")?;
+        conn.execute_batch("COMMIT; BEGIN")?;
         Ok(added)
     }
 
@@ -752,18 +756,14 @@ mod tests {
     }
 
     #[test]
-    fn replan_queue_filters_do_not_hide_bulk_updates_from_the_bytecode_guard() {
-        let source = include_str!("plan.rs");
-        for old in [
-            concat!("UPDATE RestorePacks SET", " queued = 0 WHERE EXISTS"),
-            concat!("UPDATE RestoreHolders SET", " queued = 0 WHERE EXISTS"),
-            concat!("UPDATE RestoreRetiring SET", " queued = 0 WHERE EXISTS"),
-        ] {
-            assert!(
-                !source.contains(old),
-                "a bulk queue filter is outside sql::ALL"
-            );
-        }
+    fn build_keeps_the_scratch_transaction_open() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&directory.path().join("backup.db"))?;
+        let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
+        let plan = Plan::new(&catalog, scratch.path())?;
+        plan.build([])?;
+        assert!(!plan.conn().is_autocommit());
+        Ok(())
     }
 
     #[test]

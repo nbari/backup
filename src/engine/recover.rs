@@ -518,7 +518,7 @@ struct Found {
 
 impl Found {
     async fn final_check(&mut self, keys: &BackupKeys, explicit: bool) -> Result<bool> {
-        if !self.head_still_there(keys).await? {
+        if !explicit && !self.head_still_there(keys).await? {
             return self.follow_retired(keys, explicit).await;
         }
         if !explicit && self.advance(keys).await? {

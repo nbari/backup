@@ -23,6 +23,11 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static STAGE_WATCH: Arc<std::sync::Mutex<Vec<(u64, u8)>>>;
+}
+
 /// Each open stage holds its file and the directories needed to publish it.
 pub(super) const STAGED_FILE_BUDGET: usize = 16;
 
@@ -221,9 +226,13 @@ impl Execution<'_, '_> {
         candidates.sort_by_key(|(head, _)| std::cmp::Reverse(*head));
         let baseline = self.reader_generation;
         let mut staged_any = false;
-        for (_, source) in candidates {
+        let mut staged = HashSet::new();
+        for (head, source) in candidates {
             if self.replans >= MAX_READER_ADVANCES {
                 break;
+            }
+            if staged.contains(&head.get()) {
+                continue;
             }
             let found = stage_reader_image(
                 &source.store,
@@ -235,7 +244,15 @@ impl Execution<'_, '_> {
             .await;
             match found {
                 Ok(Some(image)) => {
+                    staged.insert(image.generation);
                     self.replans += 1;
+                    #[cfg(test)]
+                    let _ = STAGE_WATCH.try_with(|watch| {
+                        watch
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((image.generation, self.replans));
+                    });
                     staged_any = true;
                     let current = image.catalog.destinations()?;
                     let pairs = self.source_bindings(&current);

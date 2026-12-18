@@ -201,9 +201,19 @@ queries! {
     OFF_RECORD_UNTRIED = "SELECT NOT EXISTS (SELECT 1 FROM RestoreTried
         WHERE hash = ?1 AND dest = ?2 AND tier = 2)";
 
-    UNTRIED = "SELECT EXISTS (SELECT 1 FROM RestoreHolders WHERE queued
-        UNION ALL SELECT 1 FROM RestoreRetiring WHERE queued
-        UNION ALL SELECT 1 FROM RestorePacks WHERE queued LIMIT 1)";
+    UNTRIED = "SELECT EXISTS (
+        SELECT 1 FROM RestoreHolders h
+        CROSS JOIN RestoreLocations l ON l.pack = h.pack
+        CROSS JOIN RestoreChunks c ON c.chunk = l.chunk
+        WHERE h.queued AND NOT c.done
+        UNION ALL SELECT 1 FROM RestoreRetiring h
+        CROSS JOIN RestoreLocations l ON l.pack = h.pack
+        CROSS JOIN RestoreChunks c ON c.chunk = l.chunk
+        WHERE h.queued AND NOT c.done
+        UNION ALL SELECT 1 FROM RestorePacks p
+        CROSS JOIN RestoreLocations l ON l.pack = p.id
+        CROSS JOIN RestoreChunks c ON c.chunk = l.chunk
+        WHERE p.queued AND NOT c.done LIMIT 1)";
 
     QUEUE_HOLDERS = "UPDATE RestoreHolders SET queued = ?2 WHERE pack = ?1";
 

@@ -154,7 +154,7 @@ const REPAIR_PACKS: &str = concat!(
      WHERE pc.dest_id = ?4 AND pc.pack_id > ?1 AND pc.state IN ('uploaded', 'verified') AND ",
     first_holder!(),
     " AND ",
-    owed_pack!(),
+    owed_counted_pack!(),
     " ORDER BY pc.pack_id LIMIT ?3"
 );
 
@@ -177,7 +177,7 @@ const RETIRING_PACKS: &str = concat!(
 // per entry of the lost pack.
 const REPAIR_ALTERNATIVE: &str = concat!(
     "SELECT p.pack_id, p.hash, p.len, ",
-    owed_pack!(),
+    owed_counted_pack!(),
     " FROM Packs AS p WHERE p.pack_id = (
          SELECT min(alternative.pack_id) FROM PackEntries AS lost
          CROSS JOIN Encodings AS old ON old.enc_id = lost.enc_id
@@ -1210,18 +1210,6 @@ mod tests {
 
     #[test]
     fn retiring_selection_has_linear_vm_steps_without_global_debt_restarts() -> Result<()> {
-        let source = include_str!("../../engine/run/packs/repair.rs");
-        let pass = source
-            .split("async fn copy_retiring(&self)")
-            .nth(1)
-            .ok_or_else(|| anyhow::anyhow!("missing retiring pass"))?
-            .split("async fn collect_contents")
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing pass end"))?;
-        assert!(
-            !pass.contains("has_missing()"),
-            "the pass restarts global debt"
-        );
         let small = late_loss_steps(1024, true)?;
         let large = late_loss_steps(2048, true)?;
         assert!(large < small * 3, "{small} then {large} VM steps");

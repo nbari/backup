@@ -2636,6 +2636,50 @@ async fn a_counted_whole_copy_supplies_a_target_with_a_retiring_row() -> Result<
 }
 
 #[tokio::test]
+async fn counted_peers_supply_two_retiring_only_debtors() -> Result<()> {
+    let fx = Backup::with_destinations(5, None)?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    let ids = fx.ids()?;
+    let debtors = ids.get(..2).context("debtors")?;
+    for (index, &id) in debtors.iter().enumerate() {
+        let (replacement, intents) = fx.propose(&[id])?;
+        let intent = intents.first().context("replacement intent")?;
+        store_pack(&fx.store(index)?, &replacement).await?;
+        fx.catalog()?
+            .record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+        fs::remove_file(fx.pack_path(index, intent.hash)?)?;
+        fs::remove_file(fx.pack_path(index, old)?)?;
+    }
+    let db = rusqlite::Connection::open(fx.root().join("t.db"))?;
+    let first = debtors.first().context("first debtor")?;
+    let second = debtors.get(1).context("second debtor")?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+         WHERE dest_id IN (?1, ?2) AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?3)",
+        rusqlite::params![first, second, old.as_bytes().as_slice()],
+    )?;
+    fs::remove_file(fx.source.join("a"))?;
+    let report = fx.repair(Depth::Bytes).await?;
+    assert_eq!(report.missing, 0);
+    for (index, &id) in debtors.iter().enumerate() {
+        let copies = fx.copies(id)?;
+        assert_eq!(copies.len(), 1);
+        let copy = *copies.first().context("new counted copy")?;
+        assert_ne!(copy, old);
+        assert!(fx.pack_path(index, copy)?.exists());
+        assert!(!fx.pack_path(index, old)?.exists());
+        let state: String = db.query_row(
+            "SELECT state FROM PackCopies WHERE dest_id = ?1 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+            rusqlite::params![id, old.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(state, "retiring");
+    }
+    fx.assert_restore(1, CONTENT).await
+}
+
+#[tokio::test]
 async fn counted_alternative_finishes_before_a_retiring_reader_is_tried() -> Result<()> {
     let (fx, prefix) = remote_backup()?;
     fx.run().await?;

@@ -338,6 +338,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     );
 
     check_page_reads(&prefix, before);
+    explicit_recovery_reads_head_once(tmp.path(), &target, &phrase, &prefix).await?;
     // The recovered catalog has no credit there: a run publishes again.
     let result = run(request(&other)?).await?;
     let report = result
@@ -346,6 +347,35 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
         .find(|report| report.target == target)
         .ok_or_else(|| anyhow!("{:?}", result.destinations))?;
     assert!(report.held && report.sealed, "{report:?}");
+    Ok(())
+}
+
+async fn explicit_recovery_reads_head_once(
+    root: &std::path::Path,
+    target: &str,
+    phrase: &str,
+    prefix: &str,
+) -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use zeroize::Zeroizing;
+
+    let explicit_dir = root.join("explicit");
+    std::fs::create_dir_all(&explicit_dir)?;
+    let before = mock::shared().0.state().log.len();
+    Recovery::begin(&explicit_dir, "t")?
+        .recover(target, Some(1), || Ok(Zeroizing::new(phrase.to_string())))
+        .await?;
+    let reads = mock::shared()
+        .0
+        .state()
+        .log
+        .iter()
+        .skip(before)
+        .filter(|request| {
+            request.starts_with("GET ") && request.contains(prefix) && request.contains("/heads/1?")
+        })
+        .count();
+    assert_eq!(reads, 2);
     Ok(())
 }
 

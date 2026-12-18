@@ -18,6 +18,25 @@ use anyhow::Context as _;
 use rusqlite::{Connection, params};
 use std::sync::PoisonError;
 
+#[tokio::test]
+#[ignore = "manual restore timing comparison"]
+async fn restore_time_many_small_files() -> Result<()> {
+    let fx = backup(1)?;
+    for index in 0..2_000 {
+        fx.put(
+            &format!("small-{index:04}"),
+            format!("small file content {index}").as_bytes(),
+        )?;
+    }
+    fx.run().await?;
+    let out = fx.out("many-small-files");
+    let start = std::time::Instant::now();
+    let report = fx.restore_all(&out).await?;
+    println!("restore 2000 files: {:.3} s", start.elapsed().as_secs_f64());
+    assert!(report.is_complete(), "{report:?}");
+    Ok(())
+}
+
 pub(super) fn encoding(fx: &Fixture, content: &[u8], seq: u64) -> Result<EncodingSource> {
     let catalog = fx.catalog()?;
     let manifest = catalog.content_manifest(&fx.id(content))?;
@@ -1542,6 +1561,7 @@ async fn retiring_holder_follows_counted_holder_in_restore_plan() -> Result<()> 
     let entry = catalog.restore_entries(1)?.remove(0);
     plan.add(1, entry.hash)?;
     plan.build([1, 2])?;
+    assert!(plan.scratch_transaction_open());
     let counted = plan.peek_pack()?.context("counted holder")?;
     assert_eq!(counted.holder, Some(2));
     assert!(!counted.retiring);
@@ -1575,10 +1595,12 @@ async fn unfinished_restore_plan_finds_a_new_counted_holder() -> Result<()> {
         [first.id],
     )?;
     assert_eq!(plan.refresh(1)?, Some(true));
+    assert!(plan.scratch_transaction_open());
     let newer = plan.peek_pack()?.context("refreshed holder")?;
     assert_eq!(newer.holder, Some(2));
     plan.take_pack(&newer)?;
     assert!(!plan.rebase(&catalog, 1)?);
+    assert!(plan.scratch_transaction_open());
     assert!(plan.peek_pack()?.is_none());
     db.execute(
         "UPDATE PackCopies SET recorded_gen = recorded_gen + 1 WHERE dest_id = 1",
@@ -1750,27 +1772,37 @@ async fn a_rebased_chunk_is_found_by_hash_when_its_row_id_changes() -> Result<()
 
 #[tokio::test]
 async fn a_rebase_keeps_done_chunk_locations_for_a_lost_seed() -> Result<()> {
-    let fx = backup(1)?;
+    let fx = backup(2)?;
     fx.put("file", b"completed chunk needed again after a lost seed")?;
     fx.run().await?;
     let original = fx.cfg.join("t.db");
     let db = Connection::open(&original)?;
+    db.execute("DELETE FROM PackCopies WHERE dest_id = 2", [])?;
     let chunk: i64 = db.query_row("SELECT chunk_id FROM Chunks LIMIT 1", [], |row| row.get(0))?;
     let catalog = fx.catalog()?;
     let scratch = fx.out("done-chunk-rebase");
     fs::create_dir(&scratch)?;
     let plan = crate::engine::restore::plan::Plan::new(&catalog, &scratch)?;
     plan.add(1, catalog.restore_entries(1)?.remove(0).hash)?;
-    plan.build([1])?;
+    plan.build([2])?;
     let first = plan.peek_pack()?.context("first pack")?;
+    assert!(first.holder.is_none(), "pack was never recorded at disk 2");
     plan.complete(chunk)?;
+    assert!(!plan.needs_pack(first.id)?);
+    for _ in 0..3 {
+        db.execute(
+            "UPDATE Destinations SET pack_hold_dirty = 1 - pack_hold_dirty",
+            [],
+        )?;
+        assert_eq!(plan.refresh(1)?, Some(false), "done pack is not progress");
+    }
     let sibling = fx.out("done-chunk-sibling.db");
     db.execute(
         "VACUUM INTO ?1",
         [sibling.to_str().context("sibling path")?],
     )?;
     let newer = crate::db::sqlite::SqliteCatalog::open_to_read(&sibling)?;
-    plan.rebase(&newer, 1)?;
+    assert!(!plan.rebase(&newer, 1)?, "done pack is not new work");
     plan.lost_seed(1, 0)?;
     assert!(plan.retry_lost_seeds()?);
     assert!(
@@ -2039,6 +2071,53 @@ async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
     .await?;
     assert!(report.is_complete(), "{report:?}");
     assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_same_unhelpful_head_is_staged_once_across_three_disks() -> Result<()> {
+    let fx = backup(3)?;
+    let content = b"content lost at every original holder";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let original = encoding(&fx, content, 0)?;
+    fx.put("unrelated", b"an unrelated second generation")?;
+    fx.run().await?;
+    let cfg = fx.out("recovered-before-shared-head");
+    fs::create_dir(&cfg)?;
+    Recovery::begin(&cfg, "t")?
+        .recover(
+            &escaped_path(fx.dests.first().context("first disk")?),
+            Some(1),
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+        )
+        .await?;
+    for index in 0..3 {
+        fs::remove_file(pack_path(&fx, index, &original)?)?;
+    }
+    let selection = select(&cfg, "t", None, Some(1))?.context("old version")?;
+    let out = fx.out("shared-head-output");
+    let watch = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let report = super::super::planned::STAGE_WATCH
+        .scope(watch.clone(), async {
+            restore(
+                selection,
+                &fx.mnemonic,
+                &RestoreOptions {
+                    temp_dir: None,
+                    into: out,
+                    overwrite: false,
+                    wider_modes: false,
+                },
+            )
+            .await
+        })
+        .await?;
+    assert!(!report.is_complete());
+    assert_eq!(
+        *watch.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![(2, 1)]
+    );
     Ok(())
 }
 
