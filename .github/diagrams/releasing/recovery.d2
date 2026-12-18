@@ -18,7 +18,7 @@ ci: "Inspect CI or the guard\nfor the candidate SHA" {
 new_commit: Need a new commit? {
   class: question
 }
-retry: "Fix the cause and rerun\nfailed jobs on the original run" {
+retry: "Fix the cause, then run just release again\nIt retries failed jobs on the original run" {
   class: step
 }
 tag: Version tagged? {
