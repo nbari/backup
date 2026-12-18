@@ -365,7 +365,7 @@ const PAGE_COUNT: &str = "PRAGMA main.page_count";
 
 fn keep_copy(source: &Connection, path: &Path, from: i64) -> Result<PathBuf> {
     use rusqlite::backup::{Backup, StepResult};
-    use rustix::fs::{Mode, fchmod};
+    use rustix::fs::{Gid, Mode, Uid, fchmod, fchown};
     let mut name = path
         .file_name()
         .context("Catalog has no file name")?
@@ -376,6 +376,15 @@ fn keep_copy(source: &Connection, path: &Path, from: i64) -> Result<PathBuf> {
     name.push("-tmp-");
     let tmp = tempfile::Builder::new().prefix(&name).tempfile_in(dir)?;
     fchmod(tmp.as_file(), Mode::RUSR | Mode::WUSR)?;
+    if rustix::process::geteuid().is_root() {
+        // Like the reader lock: what root makes here is the catalog owner's.
+        let catalog = rustix::fs::stat(path)?;
+        fchown(
+            tmp.as_file(),
+            Some(Uid::from_raw(catalog.st_uid)),
+            Some(Gid::from_raw(catalog.st_gid)),
+        )?;
+    }
     let pages: i64 = source.query_row(PAGE_COUNT, [], |row| row.get(0))?;
     {
         let mut dest = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -408,7 +417,8 @@ fn keep_copy(source: &Connection, path: &Path, from: i64) -> Result<PathBuf> {
             "The copy does not match the catalog mark, format and page count"
         );
     }
-    tmp.persist(&copy)?;
+    // The error would keep the temporary copy for as long as it lives.
+    tmp.persist(&copy).map_err(|err| err.error)?;
     File::open(dir)?.sync_all()?;
     Ok(copy)
 }

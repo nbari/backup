@@ -933,7 +933,9 @@ This release opens format 45 and supports migrations starting at format 45.
 When a newer release changes the format, the first `backup run NAME`,
 `verify --repair`, live `prune` or `edit` with changes brings a supported
 older catalog forward before it works. A read-only command or dry run
-tells you to run a writing command first. A format below the supported
+tells you to run a writing command first. `backup show` lists such a backup
+with that note, or as busy while another command brings it forward, and goes
+on with the others. A format below the supported
 range needs an intermediate release. A newer format needs a newer release.
 Recovery can bring a supported older published catalog forward in staging
 while leaving its original at the destination.

@@ -72,7 +72,7 @@ impl fmt::Display for CatalogBusy {
         }
         write!(
             f,
-            "; nothing was changed. Try again when it has finished (`run` and \
+            "; nothing was changed. Try again when it has finished (`run`, \
              `verify --repair` and `prune` wait for it with --wait)."
         )
     }
@@ -234,7 +234,7 @@ impl CatalogLock {
 /// The independent lock held by readers, and exclusively by a migration.
 pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<File> {
     let path = db.with_extension("read");
-    let file = open_reader_lock(db, &path)?;
+    let file = open_reader_lock(db, &path, exclusive)?;
     lock_reader_file(db, &path, file, exclusive)
 }
 
@@ -242,7 +242,7 @@ pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<File> {
 /// prevent opening the lock file. An opened file must still be locked.
 pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<File>> {
     let path = db.with_extension("read");
-    let Ok(file) = open_reader_lock(db, &path) else {
+    let Ok(file) = open_reader_lock(db, &path, false) else {
         return Ok(None);
     };
     lock_reader_file(db, &path, file, false).map(Some)
@@ -270,26 +270,43 @@ fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Resu
 
 /// Open or establish the permanent file before the catalog is installed.
 pub(crate) fn prepare_reader_lock(db: &Path, staged: &Path) -> Result<()> {
-    open_reader_lock(staged, &db.with_extension("read"))?;
+    open_reader_lock(staged, &db.with_extension("read"), false)?;
     Ok(())
 }
 
-fn open_reader_lock(db: &Path, path: &Path) -> Result<File> {
-    let options = || {
+/// A reader opens the file to read, which is all `flock` asks for. A
+/// migration opens it to write as well where it may: a filesystem that keeps
+/// `flock` as a byte-range lock (NFS) gives an exclusive one only to a
+/// descriptor that can write.
+fn open_reader_lock(db: &Path, path: &Path, exclusive: bool) -> Result<File> {
+    use std::io::ErrorKind;
+    let options = |write: bool| {
         let mut options = OpenOptions::new();
-        options.read(true).custom_flags(
+        options.read(true).write(write).custom_flags(
             (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
                 .bits()
                 .cast_signed(),
         );
         options
     };
-    let file = match options().open(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    let open = || match options(exclusive).open(path) {
+        Err(err)
+            if exclusive
+                && matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            options(false).open(path)
+        }
+        result => result,
+    };
+    let file = match open() {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
             let metadata = rustix::fs::stat(db)?;
             match create_reader_lock(path, &metadata) {
-                Ok(()) => options().open(path),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => options().open(path),
+                Ok(()) => open(),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => open(),
                 Err(err) => Err(err),
             }
         }

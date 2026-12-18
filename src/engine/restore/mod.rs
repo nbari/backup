@@ -1,7 +1,8 @@
 //! Restore: write files of a version back from the destinations.
 //!
-//! A restore reads: it takes no lock and records nothing, in the catalog or at
-//! a destination. What it writes is under the directory it is given.
+//! A restore reads: it shares the reader lock while it has the catalog open,
+//! and records nothing, in the catalog or at a destination. What it writes is
+//! under the directory it is given.
 //!
 //! The work is in two parts, so that nothing is asked of the user for a
 //! restore that cannot begin: [`select`] finds the version and the files, and
@@ -912,7 +913,7 @@ fn open_output(
             .filter(|destination| destination.kind == DestinationKind::Filesystem)
             .map(|destination| PathBuf::from(&destination.target)),
     );
-    let files = ["db", "wkey", "lock"]
+    let files = ["db", "wkey", "lock", "read"]
         .map(|kind| backup.config_dir.join(format!("{}.{kind}", backup.name)));
     let mut kept_out = Vec::new();
     for path in directories.chain(files) {
@@ -925,14 +926,18 @@ fn open_output(
         kept_out.push(way.reached);
         kept_out.extend(way.links);
     }
-    // What SQLite keeps next to the catalog, where the catalog itself is.
+    // What SQLite keeps next to the catalog, where the catalog itself is,
+    // and the lock its readers share there.
     let catalog = follow(backup.catalog)?.reached;
     let mut kept_free = Vec::new();
-    for sidecar in ["-wal", "-shm", "-journal"] {
+    let beside = ["-wal", "-shm", "-journal"].map(|sidecar| {
         let mut path = catalog.clone().into_os_string();
         path.push(sidecar);
-        kept_out.push(PathBuf::from(&path));
-        kept_free.push(PathBuf::from(path));
+        PathBuf::from(path)
+    });
+    for path in beside.into_iter().chain([catalog.with_extension("read")]) {
+        kept_out.push(path.clone());
+        kept_free.push(path);
     }
 
     let root = follow(&options.into)?.reached;
@@ -3709,6 +3714,10 @@ mod tests {
         let alike = fx.name_kept_apart_from("t.db-journal")?;
         fx.put("catalogs/t.db", b"a file, once")?;
         fx.put("catalogs/t.db-wal", b"another, once")?;
+        fx.put(
+            "catalogs/t.read",
+            b"a file that is the lock of its readers now",
+        )?;
         fx.put(&format!("catalogs/{alike}"), b"a journal, once")?;
         fx.put("plain.txt", b"plain")?;
         fx.run().await?;
@@ -3734,11 +3743,14 @@ mod tests {
         let journal = fx.src.join("catalogs").join(&alike);
         fs::write(&journal, b"as it is now")?;
         let catalog = fs::metadata(&moved)?.ino();
+        // Readers of the catalog share the lock beside the file itself.
+        let lock = fx.src.join("catalogs/t.read");
+        let readers = fs::metadata(&lock)?.ino();
 
         // To the original paths, replacing what is there.
         let report = fx.restore(Path::new("/"), None, None, true).await?;
 
-        assert_eq!((report.selected, report.restored), (4, 1));
+        assert_eq!((report.selected, report.restored), (5, 1));
         let mut failed: Vec<&Path> = report
             .failed
             .iter()
@@ -3746,7 +3758,12 @@ mod tests {
             .collect();
         failed.sort();
         let log = fx.src.join("catalogs/t.db-wal");
-        let mut expected = vec![journal.as_path(), moved.as_path(), log.as_path()];
+        let mut expected = vec![
+            journal.as_path(),
+            moved.as_path(),
+            log.as_path(),
+            lock.as_path(),
+        ];
         expected.sort();
         assert_eq!(failed, expected);
         for (path, reason) in &report.failed {
@@ -3760,6 +3777,7 @@ mod tests {
         assert_eq!(fs::read(&journal)?, b"as it is now");
         // Still the catalog, where it was, and still what the link leads to.
         assert_eq!(fs::metadata(&moved)?.ino(), catalog);
+        assert_eq!(fs::metadata(&lock)?.ino(), readers);
         assert!(fs::symlink_metadata(fx.cfg.join("t.db"))?.is_symlink());
         assert!(fx.catalog()?.latest_version()?.is_some());
         assert_eq!(fs::read(fx.src.join("plain.txt"))?, b"plain");

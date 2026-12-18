@@ -1,5 +1,6 @@
 use crate::{
     db::sqlite::{NeedsMigration, SqliteCatalog},
+    engine::lock::CatalogBusy,
     utils::format::escaped_path,
 };
 use anyhow::{Context, Result, anyhow};
@@ -32,10 +33,18 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
         ));
         let catalog = match SqliteCatalog::open_to_read(&db_file) {
             Ok(catalog) => catalog,
-            Err(err) if err.is::<NeedsMigration>() => {
+            // One that is being brought forward right now is busy, no more.
+            Err(err) if err.is::<NeedsMigration>() || err.is::<CatalogBusy>() => {
+                let note = if err.is::<CatalogBusy>() {
+                    "Another command is bringing this catalog to a newer format. Try again \
+                     when it has finished."
+                        .to_owned()
+                } else {
+                    err.to_string()
+                };
                 backups.push(BackupDefinition {
                     name,
-                    migration: Some(err.to_string()),
+                    migration: Some(note),
                     directories: Vec::new(),
                     files: Vec::new(),
                     destinations: Vec::new(),

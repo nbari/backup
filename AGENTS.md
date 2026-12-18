@@ -599,7 +599,9 @@ given it by the caller, which takes it before anything else; `edit` and `new`
 take it themselves. Under that lock, a writing command brings a supported
 older catalog forward before opening it. Migration takes the exclusive
 `{name}.read` lock and keeps a pre-migration SQLite copy as
-`{name}.db.format-{N}`. Both names are excluded from scans. Connections from
+`{name}.db.format-{N}`. Both names are excluded from scans, and both files
+are given to the catalog's owner when root makes them. A restore does not
+write over the reader lock. Connections from
 `SqliteCatalog::open_to_read` share `{name}.read` with each other for their full
 lifetime, including pooled connections and scratch attachments. They leave
 the catalog's journal mode as it is. A reader that uses the immutable mode

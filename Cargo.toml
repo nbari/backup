@@ -79,6 +79,10 @@ x25519-dalek = { version = "3.0.0", features = ["getrandom", "static_secrets"] }
 zeroize = "1"
 zstd = "0.14.5"
 
+[dev-dependencies]
+# The commit hook counts the commits of a migration step.
+rusqlite = { version = "0.43", features = ["hooks"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1.1", features = ["fs", "process"] }

@@ -430,6 +430,8 @@ fn migration_copy_carries_committed_wal_and_can_be_restored_after_kill() -> Resu
     let log = dir.path().join("t.db-wal");
     assert!(fs::metadata(&log)?.len() > 32);
     let copy = dir.path().join("t.db.format-43");
+    // One file that needs no log: the header says rollback journal, not WAL.
+    assert_eq!(fs::read(&copy)?.get(18..20), Some(&[1, 1][..]));
     assert_eq!(value(&copy)?, "committed only in WAL");
     fs::remove_file(log)?;
     fs::remove_file(dir.path().join("t.db-shm"))?;
@@ -734,4 +736,212 @@ fn migration_recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
     conn.pragma_update(None, "application_id", 0)?;
     assert!(recovery_public_key(&path).is_err());
     Ok(())
+}
+
+/// The format moves in the commit of the step, not in one after it: a stop
+/// between the two would leave the new schema under the old number.
+#[test]
+fn migration_step_commits_once_with_its_format() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (_dir, path) = fixture()?;
+    let mut conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+    let commits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&commits);
+    conn.commit_hook(Some(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        false
+    }))?;
+    run_step(&mut conn, ONE_STEP, 43, 44)?;
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert_eq!(format_number(&conn)?, 44);
+    assert_eq!(value(&path)?, "first!");
+    Ok(())
+}
+
+/// What root makes beside a catalog is the catalog owner's, the copy as the
+/// reader lock. Without root the owner is the one who runs the test.
+#[test]
+fn migration_copy_belongs_to_the_catalog_owner() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (dir, path) = fixture()?;
+    if rustix::process::geteuid().is_root() {
+        let nobody = rustix::fs::Uid::from_raw(65534);
+        let group = rustix::fs::Gid::from_raw(65534);
+        rustix::fs::chown(&path, Some(nobody), Some(group))?;
+    }
+    let _test = test_formats(ONE_STEP);
+    let lock = CatalogLock::try_acquire(dir.path(), "t")?;
+    bring_forward(&path, &lock)?;
+    let catalog = fs::metadata(&path)?;
+    let copy = fs::metadata(dir.path().join("t.db.format-43"))?;
+    assert_eq!((copy.uid(), copy.gid()), (catalog.uid(), catalog.gid()));
+    assert_eq!(copy.permissions().mode() & 0o7777, 0o600);
+    Ok(())
+}
+
+/// The lock held is the lock of the catalog brought forward.
+#[test]
+fn migration_needs_the_lock_of_its_own_backup() -> Result<()> {
+    let (dir, path) = fixture()?;
+    let before = fs::read(&path)?;
+    fs::copy(&path, dir.path().join("other.db"))?;
+    let _test = test_formats(TWO_STEPS);
+    let other = CatalogLock::try_acquire(dir.path(), "other")?;
+    let err = refusal(bring_forward(&path, &other))?;
+    assert!(
+        format!("{err:#}").contains("not the lock of backup"),
+        "{err:#}"
+    );
+    assert_eq!(fs::read(&path)?, before);
+    assert!(!dir.path().join("t.db.format-43").exists());
+    Ok(())
+}
+
+#[test]
+fn migration_show_lists_a_catalog_that_is_being_brought_forward() -> Result<()> {
+    let (dir, path) = fixture()?;
+    super::super::create_metadata_schema(&path.with_file_name("current.db"))?;
+    let _migrating = reader_lock(&path, true)?;
+    let backups = crate::engine::show::list(dir.path())?;
+    assert_eq!(backups.len(), 2);
+    for backup in &backups {
+        let note = backup.migration.as_deref();
+        if backup.name == "t" {
+            assert!(note.is_some_and(|note| note.contains("Another command")));
+        } else {
+            assert_eq!(note, None);
+        }
+    }
+    Ok(())
+}
+
+/// A real catalog one format behind, by a step that changes nothing.
+const BEHIND: Formats = Formats {
+    oldest: CATALOG_FORMAT - 1,
+    current: CATALOG_FORMAT,
+    schemas: &[super::SCHEMAS[0], super::SCHEMAS[0]],
+    steps: &[Migration {
+        release: "test release",
+        apply: |_, _| Ok(()),
+    }],
+};
+
+fn a_run() -> crate::cli::actions::Action {
+    crate::cli::actions::Action::Run {
+        name: "t".to_owned(),
+        gitignore: false,
+        no_ignore: false,
+        dry_run: false,
+        rehash: false,
+        ignore_inode: false,
+        ignore_ctime: false,
+        accept_unmounted: vec![],
+        temp_dir: None,
+        wait: false,
+    }
+}
+
+/// Each command that writes brings the catalog forward itself, before its
+/// own work, and keeps the copy.
+#[tokio::test]
+async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<()> {
+    use crate::{
+        cli::{
+            actions::{Action, prune, run, verify},
+            globals::GlobalArgs,
+        },
+        engine::{
+            create::{CreateBackupRequest, created},
+            edit::{EditBackupRequest, edit},
+        },
+    };
+    let dir = crate::engine::testing::TempRoot::new()?;
+    let cfg = dir.path().join("cfg");
+    let src = dir.path().join("src");
+    let disk = dir.path().join("disk");
+    for made in [&cfg, &src, &disk, &dir.path().join("more")] {
+        fs::create_dir(made)?;
+    }
+    fs::write(src.join("a.txt"), b"hello")?;
+    created(CreateBackupRequest {
+        name: "t".to_owned(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: vec![],
+        destinations: vec![
+            disk.to_str()
+                .context("Temporary path is not text")?
+                .to_owned(),
+        ],
+    })?;
+    let path = cfg.join("t.db");
+    let copy = cfg.join(format!("t.db.format-{}", BEHIND.oldest));
+    let behind = || -> Result<()> {
+        Connection::open(&path)?.pragma_update(None, "user_version", BEHIND.oldest)?;
+        Ok(())
+    };
+    let arrived = |command: &str| -> Result<()> {
+        ensure!(
+            format_at(&path)? == BEHIND.current,
+            "{command} left the catalog behind"
+        );
+        fs::remove_file(&copy).with_context(|| format!("{command} kept no copy"))
+    };
+    let _test = test_formats(BEHIND);
+    let globals = GlobalArgs::new(&cfg, true);
+
+    behind()?;
+    run::handle(a_run(), GlobalArgs::new(&cfg, true)).await?;
+    arrived("run")?;
+
+    behind()?;
+    verify::handle(
+        Action::Verify {
+            name: "t".to_owned(),
+            repair: true,
+            temp_dir: None,
+            deep: false,
+            wait: false,
+        },
+        &globals,
+    )
+    .await?;
+    arrived("verify --repair")?;
+
+    behind()?;
+    let limits = crate::engine::prune::RepackLimits::default();
+    prune::handle(
+        Action::Prune {
+            name: "t".to_owned(),
+            policy: crate::engine::prune::Retention::default(),
+            min_dead_percent: limits.min_dead_percent,
+            max_repack: limits.max_repack,
+            s3_admin_config: None,
+            deep: false,
+            wait: false,
+            dry_run: false,
+        },
+        &globals,
+    )
+    .await?;
+    arrived("prune")?;
+
+    behind()?;
+    edit(EditBackupRequest {
+        name: "t".to_owned(),
+        config_dir: cfg.clone(),
+        add_directories: vec![dir.path().join("more")],
+        add_files: vec![],
+        add_destinations: vec![],
+        remove_directories: vec![],
+        remove_files: vec![],
+        remove_destinations: vec![],
+        remove_destination_ids: vec![],
+        ask_phrase: None,
+    })?;
+    arrived("edit")
 }
