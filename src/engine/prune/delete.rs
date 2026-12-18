@@ -510,4 +510,65 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_refused_delete_keeps_what_the_store_said_of_it() -> Result<()> {
+        let root = TempRoot::new()?;
+        let cfg = root.path().join("cfg");
+        let src = root.path().join("src");
+        let disk = root.path().join("disk");
+        std::fs::create_dir(&cfg)?;
+        std::fs::create_dir(&src)?;
+        created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![disk.to_str().context("disk path")?.into()],
+        })?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("destination")?;
+        let ident = dest.ident.context("marker")?;
+        let namespace = Namespace::of(&catalog.public_key()?);
+        let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
+        // One piece is there to delete; a directory has the name of another.
+        let bytes = b"old sealed piece";
+        let piece = ObjectKey::CatalogPiece(BlobDigest::of(bytes));
+        store
+            .create_spooled(&piece, &Spooled::of(bytes.to_vec()))
+            .await?;
+        let blocked = BlobDigest::of(b"a directory has this name");
+        let hex = hex::encode(blocked.hash);
+        let shard = crate::engine::testing::namespace_dir(&disk)?
+            .join("catalog-pieces")
+            .join(hex.get(..2).context("shard")?);
+        std::fs::create_dir_all(shard.join(&hex))?;
+        let blocked = ObjectKey::CatalogPiece(blocked);
+        catalog.record_delete_intents(dest.id, ident, &[piece.clone(), blocked], 1, 0)?;
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        let Err(error) = resume(&catalog, &dest, &store, &keys.catalog_key).await else {
+            anyhow::bail!("a delete that was refused is not done")
+        };
+        assert!(format!("{error:#}").contains("remain pending"), "{error:#}");
+        assert!(store.head(&piece).await?.is_none());
+        assert!(shard.join(&hex).is_dir());
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "settled", true, 0, 10)?
+                .len(),
+            1
+        );
+        let pending = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
+        assert_eq!(pending.len(), 1);
+        let reason = pending
+            .first()
+            .and_then(|intent| intent.reason.as_deref())
+            .context("no reason")?;
+        assert!(reason.contains("not a regular object"), "{reason}");
+        Ok(())
+    }
 }

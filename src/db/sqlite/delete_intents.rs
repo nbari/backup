@@ -314,7 +314,8 @@ impl SqliteCatalog {
         for (intent, confirmed) in page.iter().zip(outcomes) {
             if *confirmed {
                 settle_in(&tx, dest, intent)?;
-            } else {
+            } else if intent.reason.is_none() {
+                // What the store said of this object stays on its row.
                 note_in(&tx, intent, "the delete was denied or unacknowledged")?;
             }
         }
