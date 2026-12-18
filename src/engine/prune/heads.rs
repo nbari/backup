@@ -1,0 +1,754 @@
+//! Remove catalog heads below two checked retained witnesses.
+
+use super::{delete, publish_barriers};
+use crate::{
+    db::sqlite::{RetainedClosure, SqliteCatalog},
+    engine::{
+        catalog_pages::head::{HEAD_LEN, Head},
+        publish::{self, Evidence, Outlet, Publisher},
+    },
+    storage::{
+        BlobCopy, BlobStore, Generation, ObjectFamily, ObjectKey, check_object, read_object,
+    },
+    utils::hash::BlobDigest,
+};
+use anyhow::{Context, Result, anyhow};
+use rusqlite::{Connection, params};
+use std::sync::{Arc, Mutex};
+
+/// Counts and the first reason this marker could not finish its head cleanup.
+#[derive(Debug, Default)]
+pub(crate) struct HeadCleanupReport {
+    pub dest_id: i64,
+    pub removed: u64,
+    pub kept_witnesses: u64,
+    pub kept_invalid: u64,
+    pub kept_newer: u64,
+    pub deferred: u64,
+    pub reason: Option<String>,
+}
+
+struct Index {
+    _directory: tempfile::TempDir,
+    db: Arc<Mutex<Connection>>,
+}
+
+const INDEX_SCHEMA: &str = "CREATE TABLE Proof (
+    id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, hash BLOB NOT NULL,
+    len INTEGER NOT NULL, gen INTEGER NOT NULL,
+    UNIQUE(kind, hash, gen), CHECK (len >= 0)
+) STRICT;
+CREATE TABLE Heads (gen INTEGER PRIMARY KEY, eligible INTEGER NOT NULL DEFAULT 0) STRICT;";
+
+impl Index {
+    fn new(publisher: &Publisher<'_>) -> Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix(".backup-head-proof-")
+            .tempdir_in(publisher.scratch.directory())?;
+        let db = Connection::open(directory.path().join("heads.sqlite"))?;
+        db.execute_batch(INDEX_SCHEMA)?;
+        Ok(Self {
+            _directory: directory,
+            db: Arc::new(Mutex::new(db)),
+        })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow!("head proof index is unavailable"))?;
+        f(&db)
+    }
+
+    fn insert_proof(&self, kind: i64, digest: BlobDigest, generation: u64) -> Result<()> {
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO Proof (kind, hash, len, gen) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(kind, hash, gen) DO UPDATE SET len =
+                   CASE WHEN len = excluded.len THEN len ELSE -1 END",
+                params![
+                    kind,
+                    digest.hash.as_slice(),
+                    i64::try_from(digest.len)?,
+                    i64::try_from(generation)?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn proof_page(&self, after: i64) -> Result<Vec<(i64, i64, BlobDigest, u64)>> {
+        self.with(|db| {
+            let mut statement = db.prepare(
+                "SELECT id, kind, hash, len, gen FROM Proof WHERE id > ?1 ORDER BY id LIMIT 128",
+            )?;
+            let rows = statement.query_map([after], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (id, kind, hash, len, generation) = row?;
+                Ok((
+                    id,
+                    kind,
+                    BlobDigest {
+                        hash: hash.try_into().map_err(|_| anyhow!("invalid proof hash"))?,
+                        len: u64::try_from(len)?,
+                    },
+                    u64::try_from(generation)?,
+                ))
+            })
+            .collect()
+        })
+    }
+
+    fn head_page(&self, after: u64) -> Result<Vec<u64>> {
+        self.with(|db| {
+            let mut statement =
+                db.prepare("SELECT gen FROM Heads WHERE gen > ?1 ORDER BY gen LIMIT 128")?;
+            statement
+                .query_map([i64::try_from(after)?], |row| row.get::<_, i64>(0))?
+                .map(|row| Ok(u64::try_from(row?)?))
+                .collect()
+        })
+    }
+
+    fn eligible_page(&self, after: u64) -> Result<Vec<ObjectKey>> {
+        self.with(|db| {
+            let mut statement = db.prepare(
+                "SELECT gen FROM Heads WHERE eligible = 1 AND gen > ?1 ORDER BY gen LIMIT 1000",
+            )?;
+            statement
+                .query_map([i64::try_from(after)?], |row| row.get::<_, i64>(0))?
+                .map(|row| Ok(ObjectKey::Head(Generation::new(u64::try_from(row?)?)?)))
+                .collect()
+        })
+    }
+}
+
+/// Settle publications, prove both witnesses, and journal old authenticated heads.
+/// The caller holds the backup lock and supplies admitted outlets.
+pub(crate) async fn remove_old_heads(
+    publisher: &Publisher<'_>,
+    outlets: &[Outlet<'_>],
+) -> Result<Vec<HeadCleanupReport>> {
+    let _ = publish::resume(publisher, outlets).await?;
+    let mut reports = Vec::with_capacity(outlets.len());
+    for outlet in outlets {
+        let mut report = HeadCleanupReport {
+            dest_id: outlet.dest_id,
+            ..HeadCleanupReport::default()
+        };
+        for advance in 0..2 {
+            let pair = retained(publisher, outlet.dest_id).await?;
+            if pair.len() != 2 || pair.iter().any(|at| !at.valid) {
+                report.reason = Some("two valid retained heads are required".into());
+                break;
+            }
+            report.kept_witnesses = 2;
+            let id = outlet.dest_id;
+            if !publisher
+                .recorder
+                .call(move |db| db.prune_barrier_met(id))
+                .await?
+            {
+                report.reason = Some("the publication barrier is pending".into());
+                break;
+            }
+            if publisher
+                .recorder
+                .call(move |db| db.has_pending_publication(id))
+                .await?
+            {
+                report.reason = Some("a publication is still pending".into());
+                break;
+            }
+            let index = Index::new(publisher)?;
+            if let Some(reason) = prove_pair(publisher, outlet, &pair, &index).await? {
+                report.reason = Some(reason);
+                break;
+            }
+            if let Some(reason) = resume_pending_heads(publisher, outlet, &mut report).await? {
+                report.reason = Some(reason);
+                break;
+            }
+            index_heads(outlet, &index).await?;
+            let older = pair
+                .get(1)
+                .context("older retained head")?
+                .publication
+                .generation;
+            let newer = pair
+                .first()
+                .context("newer retained head")?
+                .publication
+                .generation;
+            let classification =
+                classify_heads(publisher, outlet, &index, older, newer, &mut report).await?;
+            match classification {
+                HeadClassification::Ready => {}
+                HeadClassification::Retry if advance == 0 => {
+                    report.kept_invalid = 0;
+                    report.kept_newer = 0;
+                    report.deferred = 0;
+                    continue;
+                }
+                HeadClassification::Retry => {
+                    report.reason =
+                        Some("a head in the witness gap still needs an acknowledgment".into());
+                    break;
+                }
+                HeadClassification::Blocked(reason) => {
+                    report.reason = Some(reason);
+                    break;
+                }
+            }
+            if report.deferred > 0 {
+                report.reason = Some("an old head could not be read conclusively".into());
+                break;
+            }
+            journal_heads(publisher, outlet, &index, older, &mut report).await?;
+            break;
+        }
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+async fn retained(publisher: &Publisher<'_>, id: i64) -> Result<Vec<RetainedClosure>> {
+    publisher
+        .recorder
+        .call(move |db| db.retained_closures(id))
+        .await
+}
+
+async fn prove_pair(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    pair: &[RetainedClosure],
+    index: &Index,
+) -> Result<Option<String>> {
+    for witness in pair {
+        let at = witness.publication;
+        index.insert_proof(
+            1,
+            BlobDigest {
+                hash: at.head,
+                len: HEAD_LEN as u64,
+            },
+            at.generation,
+        )?;
+        match publish::visit_closure_objects(
+            (publisher.config_dir, publisher.name),
+            publisher.scratch,
+            (outlet.dest_id, at.generation, at.state_digest, at.manifest),
+            |object| match object {
+                ObjectKey::CatalogManifest(digest) => index.insert_proof(2, digest, 0),
+                ObjectKey::CatalogPiece(digest) => index.insert_proof(3, digest, 0),
+                _ => Ok(()),
+            },
+        )
+        .await?
+        {
+            Evidence::Valid(()) => {}
+            Evidence::Lost => {
+                let dest = outlet.dest_id;
+                publisher
+                    .recorder
+                    .call(move |db| db.invalidate_retained(dest, at.generation))
+                    .await?;
+                return Ok(Some("retained local closure evidence is missing".into()));
+            }
+            Evidence::Unread(error) => {
+                return Ok(Some(format!(
+                    "retained local closure evidence is unreadable: {error:#}"
+                )));
+            }
+        }
+    }
+    let mut after = 0;
+    loop {
+        let page = index.proof_page(after)?;
+        if page.is_empty() {
+            break;
+        }
+        for (id, kind, digest, generation) in page {
+            after = id;
+            let key = match kind {
+                1 => ObjectKey::Head(Generation::new(generation)?),
+                2 => ObjectKey::CatalogManifest(digest),
+                _ => ObjectKey::CatalogPiece(digest),
+            };
+            match check_proof_object(publisher, outlet, &key, digest).await? {
+                BlobCopy::Blob(()) => {}
+                BlobCopy::Damaged | BlobCopy::Gone => {
+                    let dest = outlet.dest_id;
+                    publisher
+                        .recorder
+                        .call(move |db| db.distrust_closures(dest))
+                        .await?;
+                    return Ok(Some(format!("a retained closure object is lost: {key}")));
+                }
+                BlobCopy::Unread(error) => {
+                    return Ok(Some(format!(
+                        "a retained closure object is unreadable: {error:#}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn check_proof_object(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    key: &ObjectKey,
+    digest: BlobDigest,
+) -> Result<BlobCopy<()>> {
+    let ObjectKey::Head(generation) = key else {
+        return check_object(outlet.store, key, digest).await;
+    };
+    Ok(
+        match read_object(outlet.store, key, digest, publisher.scratch).await? {
+            BlobCopy::Blob(blob) => {
+                let mut bytes = [0; HEAD_LEN];
+                if blob.read_at(&mut bytes, 0)? != HEAD_LEN
+                    || Head::decode(publisher.key, &bytes, *generation, outlet.ident).is_err()
+                {
+                    BlobCopy::Damaged
+                } else {
+                    BlobCopy::Blob(())
+                }
+            }
+            BlobCopy::Damaged => BlobCopy::Damaged,
+            BlobCopy::Gone => BlobCopy::Gone,
+            BlobCopy::Unread(error) => BlobCopy::Unread(error),
+        },
+    )
+}
+
+async fn index_heads(outlet: &Outlet<'_>, index: &Index) -> Result<()> {
+    let db = index.db.clone();
+    outlet
+        .store
+        .inventory(ObjectFamily::Heads, move |entry| {
+            if let ObjectKey::Head(generation) = entry.key {
+                db.lock()
+                    .map_err(|_| anyhow!("head inventory index is unavailable"))?
+                    .execute(
+                        "INSERT OR IGNORE INTO Heads (gen) VALUES (?1)",
+                        [i64::try_from(generation.get())?],
+                    )?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+async fn classify_heads(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    index: &Index,
+    older: u64,
+    newer: u64,
+    report: &mut HeadCleanupReport,
+) -> Result<HeadClassification> {
+    let mut after = 0;
+    loop {
+        let page = index.head_page(after)?;
+        if page.is_empty() {
+            return Ok(HeadClassification::Ready);
+        }
+        for generation in page {
+            after = generation;
+            if generation == older || generation == newer {
+                continue;
+            }
+            if generation > newer {
+                report.kept_newer += 1;
+                continue;
+            }
+            let key = ObjectKey::Head(Generation::new(generation)?);
+            match authenticate_head(publisher, outlet, &key).await? {
+                HeadLook::Authentic if generation < older => index.with(|db| {
+                    db.execute(
+                        "UPDATE Heads SET eligible = 1 WHERE gen = ?1",
+                        [i64::try_from(generation)?],
+                    )?;
+                    Ok(())
+                })?,
+                HeadLook::Authentic if generation > older && generation < newer => {
+                    let id = outlet.dest_id;
+                    publisher
+                        .recorder
+                        .call(move |db| db.advance_prune_barrier(id, newer))
+                        .await?;
+                    let selected = [Outlet {
+                        dest_id: outlet.dest_id,
+                        name: outlet.name,
+                        store: outlet.store,
+                        ident: outlet.ident,
+                        seen: outlet.seen,
+                    }];
+                    let reached = publish_barriers(publisher, &selected).await?;
+                    if reached.reached.contains(&id) {
+                        return Ok(HeadClassification::Retry);
+                    }
+                    return Ok(HeadClassification::Blocked(
+                        "a head in the witness gap waits for another acknowledgment".into(),
+                    ));
+                }
+                HeadLook::Invalid => report.kept_invalid += 1,
+                HeadLook::Uncertain => report.deferred += 1,
+                HeadLook::Gone | HeadLook::Authentic => {}
+            }
+        }
+    }
+}
+
+enum HeadClassification {
+    Ready,
+    Retry,
+    Blocked(String),
+}
+
+enum HeadLook {
+    Authentic,
+    Invalid,
+    Gone,
+    Uncertain,
+}
+
+async fn authenticate_head(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    key: &ObjectKey,
+) -> Result<HeadLook> {
+    let ObjectKey::Head(generation) = key else {
+        return Ok(HeadLook::Invalid);
+    };
+    let read = outlet
+        .store
+        .get_complete_into(key, publisher.scratch.bounded_spool(HEAD_LEN))
+        .await;
+    let Ok((spool, tag)) = read else {
+        return Ok(match outlet.store.head(key).await {
+            Ok(None) => HeadLook::Gone,
+            Ok(Some(_)) | Err(_) => HeadLook::Uncertain,
+        });
+    };
+    let blob = spool.finish();
+    let digest = blob.digest();
+    if !outlet
+        .store
+        .confirms_other(key, digest.len, tag)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(HeadLook::Uncertain);
+    }
+    if digest.len != HEAD_LEN as u64 {
+        return Ok(HeadLook::Invalid);
+    }
+    let mut bytes = [0; HEAD_LEN];
+    if blob.read_at(&mut bytes, 0)? != HEAD_LEN {
+        return Ok(HeadLook::Uncertain);
+    }
+    Ok(
+        if Head::decode(publisher.key, &bytes, *generation, outlet.ident).is_ok() {
+            HeadLook::Authentic
+        } else {
+            HeadLook::Invalid
+        },
+    )
+}
+
+async fn journal_heads(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    index: &Index,
+    older: u64,
+    report: &mut HeadCleanupReport,
+) -> Result<()> {
+    let id = outlet.dest_id;
+    let ident = outlet.ident;
+    let dest = publisher
+        .recorder
+        .call(move |db| {
+            db.destinations()?
+                .into_iter()
+                .find(|at| at.id == id)
+                .context("destination left the catalog")
+        })
+        .await?;
+    let catalog = SqliteCatalog::open(
+        publisher
+            .config_dir
+            .join(format!("{}.db", publisher.name))
+            .as_path(),
+    )?;
+    let mut after = 0;
+    loop {
+        let page = index.eligible_page(after)?;
+        if page.is_empty() {
+            break;
+        }
+        let Some(ObjectKey::Head(last)) = page.last() else {
+            return Err(anyhow!("invalid head page"));
+        };
+        after = last.get();
+        let count = u64::try_from(page.len())?;
+        let barrier = i64::try_from(older)?;
+        publisher
+            .recorder
+            .call(move |db| db.record_archival_deletes(id, ident, &page, barrier))
+            .await?;
+        let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key).await;
+        let pending = catalog.pending_head_deletes(ident)?;
+        report.removed += count.saturating_sub(pending);
+        report.deferred += pending;
+        if let Err(error) = sent {
+            report.reason = Some(format!("head deletion did not complete: {error:#}"));
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+async fn resume_pending_heads(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    report: &mut HeadCleanupReport,
+) -> Result<Option<String>> {
+    let id = outlet.dest_id;
+    let ident = outlet.ident;
+    let count = publisher
+        .recorder
+        .call(move |db| db.pending_head_deletes(ident))
+        .await?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let dest = publisher
+        .recorder
+        .call(move |db| {
+            db.destinations()?
+                .into_iter()
+                .find(|at| at.id == id)
+                .context("destination left the catalog")
+        })
+        .await?;
+    let catalog = SqliteCatalog::open(
+        publisher
+            .config_dir
+            .join(format!("{}.db", publisher.name))
+            .as_path(),
+    )?;
+    let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key).await;
+    let pending = catalog.pending_head_deletes(ident)?;
+    report.removed += count.saturating_sub(pending);
+    report.deferred += pending;
+    Ok(sent
+        .err()
+        .map(|error| format!("an earlier head delete did not complete: {error:#}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engine::{
+            create::{CreateBackupRequest, created},
+            destination::admit,
+            lock::CatalogLock,
+            run::{RunBackupRequest, run},
+            testing::TempRoot,
+            walk::IgnoreRules,
+            wkey,
+            write::Recorder,
+        },
+        storage::{
+            Namespace, Store,
+            s3::mock::{self, Reply},
+            spool::Scratch,
+        },
+        utils::stat::Unchecked,
+    };
+    use std::{
+        collections::HashSet,
+        fs,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn head_proof_pages_use_their_indexes() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(INDEX_SCHEMA)?;
+        crate::db::sqlite::assert_indexed_queries(
+            &db,
+            [
+                (
+                    "proof page",
+                    "SELECT id, kind, hash, len, gen FROM Proof WHERE id > ?1 ORDER BY id LIMIT 128",
+                    false,
+                ),
+                (
+                    "head page",
+                    "SELECT gen FROM Heads WHERE gen > ?1 ORDER BY gen LIMIT 128",
+                    false,
+                ),
+                (
+                    "eligible page",
+                    "SELECT gen FROM Heads WHERE eligible = 1 AND gen > ?1 ORDER BY gen LIMIT 1000",
+                    false,
+                ),
+            ],
+        )
+    }
+
+    async fn run_s3(cfg: &std::path::Path, content: &[u8]) -> Result<()> {
+        fs::write(cfg.join("source").join("file"), content)?;
+        let keys = wkey::cached_keys(cfg, "t")?;
+        run(RunBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.to_path_buf(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key,
+            catalog_key: keys.catalog_key,
+            lock: CatalogLock::try_acquire(cfg, "t")?,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn s3_history() -> Result<(TempRoot, std::path::PathBuf, String)> {
+        let root = TempRoot::new()?;
+        let cfg = root.path().join("cfg");
+        let src = cfg.join("source");
+        fs::create_dir(&cfg)?;
+        fs::create_dir(&src)?;
+        let prefix = format!("head-proof-{:016x}", rand::random::<u64>());
+        created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![format!("s3://mock/bucket/{prefix}")],
+        })?;
+        for bytes in [b"one".as_slice(), b"two", b"three"] {
+            run_s3(&cfg, bytes).await?;
+        }
+        Ok((root, cfg, prefix))
+    }
+
+    #[tokio::test]
+    async fn shared_witness_pieces_are_read_once_at_s3() -> Result<()> {
+        let (_root, cfg, prefix) = s3_history().await?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("destination")?;
+        let mut pieces = HashSet::new();
+        for witness in catalog.retained_closures(dest.id)? {
+            let at = witness.publication;
+            let evidence = publish::visit_closure_objects(
+                (&cfg, "t"),
+                &crate::storage::spool::Scratch::new(&cfg),
+                (dest.id, at.generation, at.state_digest, at.manifest),
+                |key| {
+                    if let ObjectKey::CatalogPiece(digest) = key {
+                        pieces.insert(digest.hash);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            assert!(matches!(evidence, Evidence::Valid(())));
+        }
+        let lock = Arc::new(CatalogLock::try_acquire(&cfg, "t")?);
+        let keys = Arc::new(wkey::cached_keys(&cfg, "t")?.catalog_key);
+        let recorder = Recorder::new(catalog.clone(), lock);
+        let public_key = catalog.public_key()?;
+        let store =
+            Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?.context("store")?;
+        let admitted = admit(&catalog, &dest, &store, &keys).await?;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = reads.clone();
+        let deny = Arc::new(AtomicBool::new(true));
+        let blocked = deny.clone();
+        let blocked_prefix = prefix.clone();
+        mock::shared().0.add_hook(move |request, _| {
+            if blocked.load(Ordering::Relaxed)
+                && request.method == "GET"
+                && request.key.contains(&blocked_prefix)
+                && request.key.contains("/catalog-pieces/")
+            {
+                return Some(Reply::error(503, "ServiceUnavailable").into());
+            }
+            None
+        });
+        mock::shared().0.add_hook(move |request, _| {
+            if request.method == "GET"
+                && request.key.contains(&prefix)
+                && request.key.contains("/catalog-pieces/")
+            {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        });
+        let label = dest.label();
+        let outlet = Outlet {
+            dest_id: dest.id,
+            name: &label,
+            store: &admitted.store,
+            ident: dest.ident.context("marker")?,
+            seen: admitted.seen,
+        };
+        let scratch = Scratch::new(&cfg);
+        let publisher = Publisher {
+            recorder: &recorder,
+            config_dir: &cfg,
+            name: "t",
+            key: &keys,
+            scratch: &scratch,
+            public_key,
+        };
+        let first = remove_old_heads(&publisher, std::slice::from_ref(&outlet)).await?;
+        assert_eq!(first.first().context("first report")?.removed, 0);
+        assert!(
+            first
+                .first()
+                .context("first report")?
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("unreadable"))
+        );
+        assert!(
+            catalog
+                .retained_closures(dest.id)?
+                .iter()
+                .all(|at| at.valid)
+        );
+        deny.store(false, Ordering::Relaxed);
+        reads.store(0, Ordering::Relaxed);
+        let report = remove_old_heads(&publisher, &[outlet]).await?;
+        assert_eq!(report.first().context("report")?.removed, 1);
+        assert_eq!(reads.load(Ordering::Relaxed), pieces.len());
+        Ok(())
+    }
+}

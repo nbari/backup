@@ -14,7 +14,11 @@ use crate::{
         wkey::{self, Keys},
         write::Recorder,
     },
-    storage::{Namespace, PackHash, Store, spool::Scratch, store_pack},
+    storage::{
+        BlobStore, Namespace, ObjectKey, PackHash, Store,
+        spool::{Scratch, Spooled},
+        store_pack,
+    },
     utils::{format::escaped_path, stat::Unchecked},
 };
 use bip39::Mnemonic;
@@ -231,6 +235,47 @@ impl Backup {
         Ok(result.reached.len())
     }
 
+    async fn clean_heads(&self, index: usize) -> Result<crate::engine::prune::HeadCleanupReport> {
+        self.clean_heads_after(index, || Ok(())).await
+    }
+
+    async fn clean_heads_after(
+        &self,
+        index: usize,
+        after_admit: impl FnOnce() -> Result<()>,
+    ) -> Result<crate::engine::prune::HeadCleanupReport> {
+        let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
+        let catalog = self.catalog()?;
+        let keys = Arc::new(self.keys()?.catalog_key);
+        let scratch = Scratch::new(&self.cfg);
+        let recorder = Recorder::new(catalog.clone(), lock);
+        let public_key = catalog.public_key()?;
+        let destinations = catalog.destinations()?;
+        let dest = destinations.get(index).context("Missing destination")?;
+        let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
+            .context("Missing store")?;
+        let admitted = admit(&catalog, dest, &store, &keys).await?;
+        after_admit()?;
+        let label = dest.label();
+        let outlet = Outlet {
+            dest_id: dest.id,
+            name: &label,
+            store: &admitted.store,
+            ident: dest.ident.context("Missing marker")?,
+            seen: admitted.seen,
+        };
+        let publisher = Publisher {
+            recorder: &recorder,
+            config_dir: &self.cfg,
+            name: "t",
+            key: &keys,
+            scratch: &scratch,
+            public_key,
+        };
+        let reports = crate::engine::prune::remove_old_heads(&publisher, &[outlet]).await?;
+        reports.into_iter().next().context("Missing cleanup report")
+    }
+
     async fn check_restore(
         &self,
         cfg: &Path,
@@ -322,6 +367,494 @@ async fn prune_barrier_publishes_twice_per_admitted_marker_and_stops() -> Result
     fs::remove_file(local)?;
     assert_eq!(backup.publish_pending(&[0]).await?, 1);
     assert!(catalog.prune_barrier_met(first.id)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn older_heads_are_removed_after_two_checked_witnesses() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let report = backup.clean_heads(0).await?;
+    assert_eq!(
+        report.dest_id,
+        backup
+            .catalog()?
+            .destinations()?
+            .first()
+            .context("destination")?
+            .id
+    );
+    assert!(report.removed > 0, "{report:?}");
+    assert_eq!(report.kept_witnesses, 2);
+    assert_eq!(report.kept_newer, 0);
+    assert!(report.reason.is_none(), "{report:?}");
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    for witness in catalog.retained_closures(dest.id)? {
+        let generation = witness.publication.generation;
+        let cfg = backup
+            .root
+            .path()
+            .join(format!("after-cleanup-{generation}"));
+        fs::create_dir(&cfg)?;
+        let recovered = Recovery::begin(&cfg, "t")?
+            .recover(&escaped_path(&backup.dest[0]), Some(generation), || {
+                Ok(Zeroizing::new(backup.mnemonic.to_string()))
+            })
+            .await?;
+        SqliteCatalog::open_to_read(&recovered.db_path)?.check()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_retained_head_keeps_older_heads() -> Result<()> {
+    let backup = Backup::new()?;
+    fs::write(backup.src.join("kept"), KEPT)?;
+    backup.run().await?;
+    let report = backup.clean_heads(0).await?;
+    assert_eq!(report.removed, 0);
+    assert!(report.reason.is_some());
+    Ok(())
+}
+
+fn catalog_object_path(
+    backup: &Backup,
+    family: &str,
+    digest: crate::utils::hash::BlobDigest,
+) -> Result<PathBuf> {
+    let namespace = Namespace::of(&backup.catalog()?.public_key()?);
+    let hash = hex::encode(digest.hash);
+    Ok(backup.dest[0]
+        .join(namespace.as_str())
+        .join(family)
+        .join(hash.get(..2).context("shard")?)
+        .join(hash))
+}
+
+#[tokio::test]
+async fn a_damaged_retained_manifest_keeps_every_older_head() -> Result<()> {
+    for witness_index in 0..2 {
+        let backup = Backup::new()?;
+        backup.seed(&[KEPT, DEAD], 2).await?;
+        backup.history().await?;
+        backup
+            .retire(&RepackLimits::default(), |_| {
+                anyhow::bail!("Unexpected pack write")
+            })
+            .await?;
+        assert_eq!(backup.publish_pending(&[0]).await?, 2);
+        let catalog = backup.catalog()?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("destination")?;
+        let witness = catalog
+            .retained_closures(dest.id)?
+            .get(witness_index)
+            .context("retained witness")?
+            .publication;
+        let path = catalog_object_path(&backup, "catalog-manifests", witness.manifest)?;
+        let mut bytes = fs::read(&path)?;
+        *bytes.first_mut().context("manifest bytes")? ^= 1;
+        fs::write(&path, bytes)?;
+        let report = backup.clean_heads(0).await?;
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert!(
+            report
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("lost"))
+        );
+        assert!(
+            catalog
+                .retained_closures(dest.id)?
+                .iter()
+                .all(|at| !at.valid)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_or_missing_retained_piece_keeps_older_heads() -> Result<()> {
+    for (witness_index, remove) in [(0, false), (0, true), (1, false), (1, true)] {
+        let backup = Backup::new()?;
+        backup.seed(&[KEPT, DEAD], 2).await?;
+        backup.history().await?;
+        backup
+            .retire(&RepackLimits::default(), |_| {
+                anyhow::bail!("Unexpected pack write")
+            })
+            .await?;
+        assert_eq!(backup.publish_pending(&[0]).await?, 2);
+        let catalog = backup.catalog()?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("destination")?;
+        let witness = catalog
+            .retained_closures(dest.id)?
+            .get(witness_index)
+            .context("retained witness")?
+            .publication;
+        let mut piece = None;
+        let evidence = crate::engine::publish::visit_closure_objects(
+            (&backup.cfg, "t"),
+            &Scratch::new(&backup.cfg),
+            (
+                dest.id,
+                witness.generation,
+                witness.state_digest,
+                witness.manifest,
+            ),
+            |object| {
+                if let crate::storage::ObjectKey::CatalogPiece(digest) = object {
+                    piece.get_or_insert(digest);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(matches!(
+            evidence,
+            crate::engine::publish::Evidence::Valid(())
+        ));
+        let path = catalog_object_path(&backup, "catalog-pieces", piece.context("piece")?)?;
+        if remove {
+            fs::remove_file(path)?;
+        } else {
+            let mut bytes = fs::read(&path)?;
+            *bytes.first_mut().context("piece bytes")? ^= 1;
+            fs::write(path, bytes)?;
+        }
+        let report = backup.clean_heads(0).await?;
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert!(
+            catalog
+                .retained_closures(dest.id)?
+                .iter()
+                .all(|at| !at.valid)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_retained_head_keeps_older_heads() -> Result<()> {
+    for witness_index in 0..2 {
+        let backup = Backup::new()?;
+        backup.seed(&[KEPT, DEAD], 2).await?;
+        backup.history().await?;
+        backup
+            .retire(&RepackLimits::default(), |_| {
+                anyhow::bail!("Unexpected pack write")
+            })
+            .await?;
+        assert_eq!(backup.publish_pending(&[0]).await?, 2);
+        let catalog = backup.catalog()?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("destination")?;
+        let generation = catalog
+            .retained_closures(dest.id)?
+            .get(witness_index)
+            .context("retained witness")?
+            .publication
+            .generation;
+        let namespace = Namespace::of(&catalog.public_key()?);
+        let path = backup.dest[0]
+            .join(namespace.as_str())
+            .join(format!("heads/{generation}"));
+        let mut bytes = fs::read(&path)?;
+        *bytes.first_mut().context("head bytes")? ^= 1;
+        let report = backup
+            .clean_heads_after(0, || {
+                fs::write(path, bytes)?;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(report.removed, 0, "{report:?}");
+        assert!(
+            catalog
+                .retained_closures(dest.id)?
+                .iter()
+                .all(|at| !at.valid)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unauthentic_old_head_stays_while_authenticated_ones_go() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let namespace = Namespace::of(&backup.catalog()?.public_key()?);
+    let foreign = backup.dest[0].join(namespace.as_str()).join("heads/1");
+    fs::write(&foreign, b"another backup's head")?;
+    let report = backup.clean_heads(0).await?;
+    assert!(report.removed > 0, "{report:?}");
+    assert_eq!(report.kept_invalid, 1);
+    assert_eq!(fs::read(foreign)?, b"another backup's head");
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_sibling_below_witness_is_removed() -> Result<()> {
+    use crate::engine::catalog_pages::head::Head;
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let older = catalog
+        .retained_closures(dest.id)?
+        .last()
+        .context("witness")?
+        .publication;
+    let generation = crate::storage::Generation::new(1)?;
+    let sibling = Head {
+        generation,
+        version: 1,
+        destination: dest.ident.context("marker")?,
+        manifest: older.manifest,
+        image_commitment: [0; 32],
+    }
+    .encode(&backup.keys()?.catalog_key)?;
+    let namespace = Namespace::of(&catalog.public_key()?);
+    let path = backup.dest[0].join(namespace.as_str()).join("heads/1");
+    fs::write(&path, sibling)?;
+    let report = backup.clean_heads(0).await?;
+    assert!(report.removed > 0, "{report:?}");
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_head_intent_resumes_after_witness_proof() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let ident = dest.ident.context("marker")?;
+    let old = crate::storage::ObjectKey::Head(crate::storage::Generation::new(1)?);
+    catalog.record_archival_deletes(dest.id, ident, &[old], 0)?;
+    assert_eq!(
+        catalog
+            .delete_intents_page(ident, "pending", true, 0, 10)?
+            .len(),
+        1
+    );
+    let report = backup.clean_heads(0).await?;
+    assert!(report.reason.is_none(), "{report:?}");
+    assert!(
+        catalog
+            .delete_intents_page(ident, "pending", true, 0, 10)?
+            .is_empty()
+    );
+    assert!(
+        !catalog
+            .delete_intents_page(ident, "settled", true, 0, 10)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_head_in_witness_gap_forces_one_more_acknowledgment() -> Result<()> {
+    use crate::engine::catalog_pages::head::Head;
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let newer = catalog
+        .retained_closures(dest.id)?
+        .first()
+        .context("newer witness")?
+        .publication;
+    let burned = catalog
+        .reserve_paged_generation(newer.generation)?
+        .context("generation")?
+        .generation();
+    catalog.advance_prune_barrier(dest.id, newer.generation)?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 1);
+    let fake = ObjectKey::Head(crate::storage::Generation::new(burned)?);
+    let bytes = Head {
+        generation: crate::storage::Generation::new(burned)?,
+        version: 3,
+        destination: dest.ident.context("marker")?,
+        manifest: newer.manifest,
+        image_commitment: [0; 32],
+    }
+    .encode(&backup.keys()?.catalog_key)?;
+    let store = Store::open(
+        dest.kind,
+        &dest.target,
+        &Namespace::of(&catalog.public_key()?),
+    )?
+    .context("store")?;
+    store.create_spooled(&fake, &Spooled::of(bytes)).await?;
+    let report = backup.clean_heads(0).await?;
+    assert!(report.removed > 0, "{report:?}");
+    assert!(report.reason.is_none(), "{report:?}");
+    assert!(store.head(&fake).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_head_publication_is_settled_before_old_heads_go() -> Result<()> {
+    use crate::engine::publish::paged_testing::{Event, with_hook};
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let newest = catalog
+        .retained_closures(dest.id)?
+        .first()
+        .context("witness")?
+        .publication
+        .generation;
+    catalog.advance_prune_barrier(dest.id, newest)?;
+    let stopped = with_hook(
+        |event| {
+            if matches!(event, Event::Head(_)) {
+                anyhow::bail!("stopped head");
+            }
+            Ok(())
+        },
+        backup.publish_pending(&[0]),
+    )
+    .await;
+    assert!(stopped.is_err());
+    assert_ne!(catalog.pending_paged_publications()?, []);
+    let report = backup.clean_heads(0).await?;
+    assert!(report.removed > 0, "{report:?}");
+    assert!(report.reason.is_none(), "{report:?}");
+    assert_eq!(catalog.pending_paged_publications()?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_head_between_witnesses_forces_another_acknowledgment() -> Result<()> {
+    use crate::engine::publish::paged_testing::{Event, with_hook};
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let newest = catalog
+        .retained_closures(dest.id)?
+        .first()
+        .context("witness")?
+        .publication
+        .generation;
+    catalog.advance_prune_barrier(dest.id, newest)?;
+    let stopped = with_hook(
+        |event| {
+            if matches!(event, Event::Head(_)) {
+                anyhow::bail!("stopped head");
+            }
+            Ok(())
+        },
+        backup.publish_pending(&[0]),
+    )
+    .await;
+    assert!(stopped.is_err());
+    let cancelled = catalog
+        .pending_paged_publications()?
+        .first()
+        .context("pending")?
+        .generation;
+    catalog.cancel_paged_publication(dest.id, cancelled)?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 1);
+    let before = catalog.retained_closures(dest.id)?;
+    assert!(before.first().context("newer")?.publication.generation > cancelled);
+    assert!(before.last().context("older")?.publication.generation < cancelled);
+    let report = backup.clean_heads(0).await?;
+    assert!(report.removed > 0, "{report:?}");
+    assert!(report.reason.is_none(), "{report:?}");
+    let namespace = Namespace::of(&catalog.public_key()?);
+    assert!(
+        !backup.dest[0]
+            .join(namespace.as_str())
+            .join(format!("heads/{cancelled}"))
+            .exists()
+    );
     Ok(())
 }
 

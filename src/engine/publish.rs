@@ -25,6 +25,8 @@ pub(in crate::engine) mod tests;
 #[cfg(test)]
 pub(in crate::engine) use paged::testing as paged_testing;
 
+#[cfg(test)]
+pub(in crate::engine) use state::visit_closure_objects;
 pub(super) use state::{
     Evidence, credited_closure, pending_state_evidence, withdraw_publication_credit,
 };

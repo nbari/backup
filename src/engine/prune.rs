@@ -77,6 +77,10 @@ pub(crate) async fn publish_barriers(
 
 #[allow(dead_code)] // Prune still refuses after preflight; later work wires dispatch.
 pub(crate) mod delete;
+#[cfg(test)]
+mod heads;
+#[cfg(test)]
+pub(crate) use heads::{HeadCleanupReport, remove_old_heads};
 pub(crate) mod preflight;
 
 #[cfg(test)]

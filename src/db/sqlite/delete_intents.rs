@@ -9,6 +9,11 @@ use anyhow::{Result, anyhow, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub(super) const SCHEMA: &str = "
+CREATE TABLE DeleteAttemptCounter (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    next_attempt INTEGER NOT NULL CHECK (next_attempt > 0)
+) STRICT;
+INSERT INTO DeleteAttemptCounter VALUES (1, 1);
 CREATE TABLE DeleteIntents (
     intent_id INTEGER PRIMARY KEY,
     ident BLOB NOT NULL CHECK (length(ident) = 16),
@@ -93,6 +98,40 @@ fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
 }
 
 impl SqliteCatalog {
+    /// Allocate a never-reused attempt and commit a batch before dispatch.
+    #[cfg(test)]
+    pub(crate) fn record_archival_deletes(
+        &self,
+        dest: i64,
+        ident: [u8; 16],
+        keys: &[ObjectKey],
+        barrier: i64,
+    ) -> Result<i64> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attempt: i64 = tx.query_row(
+            "UPDATE DeleteAttemptCounter SET next_attempt = next_attempt + 1
+             WHERE singleton = 1 RETURNING next_attempt - 1",
+            [],
+            |row| row.get(0),
+        )?;
+        record_batch(&tx, dest, ident, keys, attempt, barrier)?;
+        tx.commit()?;
+        Ok(attempt)
+    }
+
+    /// Active head deletions that a stopped cleanup can resume.
+    #[cfg(test)]
+    pub(crate) fn pending_head_deletes(&self, ident: [u8; 16]) -> Result<u64> {
+        let count: i64 = self.pool.get()?.query_row(
+            "SELECT count(*) FROM DeleteIntents
+             WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'",
+            [ident.as_slice()],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).map_err(Into::into)
+    }
+
     /// Commit a bounded batch before touching any object. The caller holds the catalog lock.
     pub(crate) fn record_delete_intents(
         &self,
@@ -102,43 +141,69 @@ impl SqliteCatalog {
         attempt: i64,
         barrier: i64,
     ) -> Result<()> {
-        ensure!(
-            !keys.is_empty() && keys.len() <= 1000,
-            "delete batch must have 1..=1000 keys"
-        );
-        ensure!(
-            attempt > 0 && barrier >= 0,
-            "invalid delete attempt or barrier"
-        );
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let enrolled: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?1 AND ident = ?2 AND kind != 'detached')",
-            params![dest, ident.as_slice()], |row| row.get(0)
+        record_batch(&tx, dest, ident, keys, attempt, barrier)?;
+        tx.execute(
+            "UPDATE DeleteAttemptCounter SET next_attempt = max(next_attempt, ?1 + 1)
+             WHERE singleton = 1",
+            [attempt],
         )?;
-        ensure!(enrolled, "destination marker is not active");
-        for object in keys {
-            let (kind, hash, len, generation) = fields(object)?;
-            if kind == "pack" {
-                let retiring: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM PackCopies pc JOIN Packs p ON p.pack_id = pc.pack_id
-                     WHERE pc.dest_id = ?1 AND p.hash = ?2 AND p.len = ?4 AND pc.state = 'retiring'
-                       AND pc.retired_gen <= ?3)",
-                    params![dest, hash.as_slice(), barrier, len], |row| row.get(0)
-                )?;
-                ensure!(retiring, "pack is not retired behind the barrier");
-            }
-            tx.execute(
-                "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![ident.as_slice(), kind, physical_name(kind, &hash, generation),
-                    rand::random::<[u8; 16]>().as_slice(), hash.as_slice(), len, generation, attempt, barrier],
-            )?;
-        }
         tx.commit()?;
         Ok(())
     }
+}
 
+fn record_batch(
+    tx: &Transaction<'_>,
+    dest: i64,
+    ident: [u8; 16],
+    keys: &[ObjectKey],
+    attempt: i64,
+    barrier: i64,
+) -> Result<()> {
+    ensure!(
+        !keys.is_empty() && keys.len() <= 1000,
+        "delete batch must have 1..=1000 keys"
+    );
+    ensure!(
+        attempt > 0 && barrier >= 0,
+        "invalid delete attempt or barrier"
+    );
+    let enrolled: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?1 AND ident = ?2 AND kind != 'detached')",
+            params![dest, ident.as_slice()], |row| row.get(0)
+        )?;
+    ensure!(enrolled, "destination marker is not active");
+    for object in keys {
+        let (kind, hash, len, generation) = fields(object)?;
+        if kind == "pack" {
+            let retiring: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM PackCopies pc JOIN Packs p ON p.pack_id = pc.pack_id
+                     WHERE pc.dest_id = ?1 AND p.hash = ?2 AND p.len = ?4 AND pc.state = 'retiring'
+                       AND pc.retired_gen <= ?3)",
+                params![dest, hash.as_slice(), barrier, len],
+                |row| row.get(0),
+            )?;
+            ensure!(retiring, "pack is not retired behind the barrier");
+        }
+        let name = physical_name(kind, &hash, generation);
+        tx.execute(
+            "UPDATE DeleteIntents SET active = 0, reason = 'superseded by a new attempt'
+                 WHERE ident = ?1 AND kind = ?2 AND name = ?3 AND active = 1 AND state = 'pending'",
+            params![ident.as_slice(), kind, name],
+        )?;
+        tx.execute(
+                "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![ident.as_slice(), kind, name,
+                    rand::random::<[u8; 16]>().as_slice(), hash.as_slice(), len, generation, attempt, barrier],
+            )?;
+    }
+    Ok(())
+}
+
+impl SqliteCatalog {
     /// Read at most `limit` rows after a stable journal key.
     pub(crate) fn delete_intents_page(
         &self,
@@ -765,6 +830,44 @@ mod tests {
     }
 
     #[test]
+    fn allocated_attempts_never_repeat_and_replace_pending_names() -> Result<()> {
+        let (_dir, catalog, ident, _) = fixture()?;
+        let first = ObjectKey::Head(Generation::new(10)?);
+        catalog.record_delete_intents(1, ident, std::slice::from_ref(&first), 7, 0)?;
+        let next = catalog.record_archival_deletes(1, ident, std::slice::from_ref(&first), 0)?;
+        assert!(next > 7);
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .len(),
+            1
+        );
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "pending", false, 0, 10)?
+                .len(),
+            1
+        );
+        let last = catalog.record_archival_deletes(1, ident, std::slice::from_ref(&first), 0)?;
+        assert!(last > next);
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .len(),
+            1
+        );
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "pending", false, 0, 10)?
+                .len(),
+            2
+        );
+        let later = ObjectKey::Head(Generation::new(11)?);
+        assert!(catalog.record_archival_deletes(1, ident, &[later], 0)? > last);
+        Ok(())
+    }
+
+    #[test]
     fn journal_pages_use_indexes_without_a_sorter() -> Result<()> {
         let (_dir, catalog, _, _) = fixture()?;
         let conn = catalog.pool.get()?;
@@ -810,6 +913,18 @@ mod tests {
                     false,
                 ),
                 (
+                    "superseded pending name",
+                    "UPDATE DeleteIntents SET active = 0, reason = 'superseded by a new attempt'
+                     WHERE ident = ?1 AND kind = ?2 AND name = ?3 AND active = 1 AND state = 'pending'",
+                    true,
+                ),
+                (
+                    "pending head count",
+                    "SELECT count(*) FROM DeleteIntents
+                     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'",
+                    false,
+                ),
+                (
                     "edit pending fence",
                     "SELECT EXISTS(SELECT 1 FROM DeleteIntents di JOIN Packs p ON p.hash = di.hash AND p.len = di.object_len JOIN PackCopies pc ON pc.pack_id = p.pack_id AND pc.dest_id = ?2 WHERE di.active = 1 AND di.state = 'pending' AND di.kind = 'pack' AND di.ident != ?1 AND pc.state IN ('uploaded', 'verified'))",
                     false,
@@ -851,6 +966,12 @@ mod tests {
                     "insert intent",
                     "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    true,
+                ),
+                (
+                    "allocate attempt",
+                    "UPDATE DeleteAttemptCounter SET next_attempt = next_attempt + 1
+                     WHERE singleton = 1 RETURNING next_attempt - 1",
                     true,
                 ),
                 (

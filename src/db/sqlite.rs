@@ -90,8 +90,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 39 records pruned versions, retiring copies and publication barriers.
 /// Format 40 preserves entry IDs across retention. Format 41 journals deletes.
 /// Format 42 records physical delete names and non-reusable receipts.
-/// Format 43 retains two acknowledged heads and records prune proof attempts.
-pub(crate) const CATALOG_FORMAT: i64 = 43;
+/// Format 44 adds a persistent archival delete attempt counter.
+pub(crate) const CATALOG_FORMAT: i64 = 44;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -1309,6 +1309,31 @@ impl SqliteCatalog {
             |row| row.get(0),
         )
         .map_err(Into::into)
+    }
+
+    /// A cancelled head in the witness gap requires one more acknowledgment.
+    #[cfg(test)]
+    pub(crate) fn advance_prune_barrier(&self, dest_id: i64, generation: u64) -> Result<()> {
+        self.pool.get()?.execute(
+            "UPDATE Destinations SET prune_barrier_gen = max(prune_barrier_gen, ?2)
+             WHERE dest_id = ?1",
+            params![dest_id, i64::try_from(generation)?],
+        )?;
+        Ok(())
+    }
+
+    /// Whether this marker still has a publication whose head might be sent.
+    #[cfg(test)]
+    pub(crate) fn has_pending_publication(&self, dest_id: i64) -> Result<bool> {
+        self.pool
+            .get()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM PublicationHeads
+             WHERE dest_id = ?1 AND state = 'pending' LIMIT 1)",
+                [dest_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     /// A failed closure check leaves its exact head and floor on record,
@@ -5406,6 +5431,16 @@ mod tests {
                     "pending proof",
                     "SELECT prune_proof FROM PublicationHeads
               WHERE dest_id = ?1 AND gen = ?2 AND state = 'pending'",
+                ),
+                (
+                    "pending head publication",
+                    "SELECT EXISTS(SELECT 1 FROM PublicationHeads
+                     WHERE dest_id = ?1 AND state = 'pending' LIMIT 1)",
+                ),
+                (
+                    "advance prune barrier",
+                    "UPDATE Destinations SET prune_barrier_gen = max(prune_barrier_gen, ?2)
+                     WHERE dest_id = ?1",
                 ),
             ],
         )

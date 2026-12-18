@@ -15,6 +15,26 @@ pub(crate) async fn resume(
     store: &Store,
     key: &CatalogKey,
 ) -> Result<()> {
+    resume_for(catalog, dest, store, key, false).await
+}
+
+#[cfg(test)]
+pub(crate) async fn resume_heads(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+) -> Result<()> {
+    resume_for(catalog, dest, store, key, true).await
+}
+
+async fn resume_for(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+    only_heads: bool,
+) -> Result<()> {
     let ident = dest
         .ident
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
@@ -22,14 +42,14 @@ pub(crate) async fn resume(
     let mut cursor: Option<(String, String, i64)> = None;
     let mut denied = false;
     loop {
-        let first = name_page(catalog, ident, cursor.as_ref())?;
+        let first = name_page(catalog, ident, cursor.as_ref(), only_heads)?;
         if first.is_empty() {
             break;
         }
         let pinned = match fence(catalog, dest, &held, key).await {
             Ok(pinned) => pinned,
             Err(error) => {
-                note_all(catalog, ident, &format!("{error:#}"))?;
+                note_all(catalog, ident, &format!("{error:#}"), only_heads)?;
                 return Err(error);
             }
         };
@@ -39,7 +59,7 @@ pub(crate) async fn resume(
         for _ in 0..10 {
             let page = match next.take() {
                 Some(page) => page,
-                None => name_page(catalog, ident, cursor.as_ref())?,
+                None => name_page(catalog, ident, cursor.as_ref(), only_heads)?,
             };
             let Some(last) = page.last() else {
                 break;
@@ -62,7 +82,7 @@ pub(crate) async fn resume(
             catalog.mark_delete_page(&page, &outcomes)?;
         }
         if let Err(error) = fence(catalog, dest, &pinned, key).await {
-            note_all(catalog, ident, &format!("{error:#}"))?;
+            note_all(catalog, ident, &format!("{error:#}"), only_heads)?;
             return Err(error);
         }
         let end = cursor
@@ -70,7 +90,7 @@ pub(crate) async fn resume(
             .ok_or_else(|| anyhow::anyhow!("empty delete phase"))?;
         let mut settling = start;
         loop {
-            let page = name_page(catalog, ident, settling.as_ref())?;
+            let page = name_page(catalog, ident, settling.as_ref(), only_heads)?;
             let page: Vec<_> = page
                 .into_iter()
                 .take_while(|row| cursor_of(row) <= *end)
@@ -95,12 +115,21 @@ fn name_page(
     catalog: &SqliteCatalog,
     ident: [u8; 16],
     cursor: Option<&(String, String, i64)>,
+    only_heads: bool,
 ) -> Result<Vec<crate::db::sqlite::DeleteIntent>> {
-    catalog.delete_intents_name_page(
+    let mut page = catalog.delete_intents_name_page(
         ident,
         cursor.map(|(kind, name, id)| (kind.as_str(), name.as_str(), *id)),
         1000,
-    )
+    )?;
+    if only_heads {
+        page.truncate(
+            page.iter()
+                .take_while(|at| matches!(at.key, crate::storage::ObjectKey::Head(_)))
+                .count(),
+        );
+    }
+    Ok(page)
 }
 
 fn cursor_of(intent: &crate::db::sqlite::DeleteIntent) -> (String, String, i64) {
@@ -122,10 +151,15 @@ fn kind_of(key: &crate::storage::ObjectKey) -> &'static str {
     }
 }
 
-fn note_all(catalog: &SqliteCatalog, ident: [u8; 16], reason: &str) -> Result<()> {
+fn note_all(
+    catalog: &SqliteCatalog,
+    ident: [u8; 16],
+    reason: &str,
+    only_heads: bool,
+) -> Result<()> {
     let mut cursor: Option<(String, String, i64)> = None;
     loop {
-        let page = name_page(catalog, ident, cursor.as_ref())?;
+        let page = name_page(catalog, ident, cursor.as_ref(), only_heads)?;
         let Some(last) = page.last() else {
             break;
         };

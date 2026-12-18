@@ -210,6 +210,16 @@ ancestor is synced and the path is checked again from the pinned namespace.
 An edit preserves another marker's pending pack deletion when the removed
 destination holds a counted copy of that pack. Pending head or catalog object
 deletes do not fence an unrelated destination edit.
+The archival journal allocates cleanup attempts from a persistent counter.
+Recording a new attempt deactivates an older pending intent for the same
+marker and object name in that transaction. Head cleanup runs under the lock
+after publication settlement. It checks both retained heads and the distinct
+manifest and piece objects of their local closures at the destination before
+resuming or recording a head delete. A confirmed remote loss distrusts both
+closures and requires a fresh publication; an uncertain read leaves older
+heads in place. Only authenticated heads below the older witness are deleted.
+An authenticated head between the witnesses raises the publication barrier
+and gets another acknowledgment before deletion. Invalid heads stay in place.
 
 Before sealing a missing chunk from source, run looks for a counted copy in
 the catalog. Backfill tries counted locations in destination order, then
