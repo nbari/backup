@@ -1,0 +1,486 @@
+//! Settle and prune under the command's writer lock.
+
+use super::{
+    Retention, Selection, heads, mark, packs, preflight, preview_with_limits, repack, sweep,
+};
+use crate::{
+    db::sqlite::{PruneRecord, RepackLimits, SqliteCatalog},
+    engine::{
+        lock::CatalogLock,
+        publish::{self, Evidence, Outlet, Published, Publisher, Troubles},
+        write::Recorder,
+    },
+    storage::spool::Scratch,
+};
+use anyhow::Result;
+use jiff::Timestamp;
+use std::{path::Path, sync::Arc};
+use zeroize::Zeroizing;
+
+pub(crate) struct Request<'a> {
+    pub config: &'a Path,
+    pub name: &'a str,
+    pub admin: Option<&'a Path>,
+    pub policy: &'a Retention,
+    pub limits: RepackLimits,
+    pub deep: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Event<'a> {
+    Phase(&'static str),
+    Summary(&'a Summary),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Summary {
+    pub versions: u64,
+    pub destinations: Vec<DestinationSummary>,
+    pub retention_pending: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DestinationSummary {
+    pub label: String,
+    pub heads: u64,
+    pub witnesses: u64,
+    pub foreign_heads: u64,
+    pub catalog: u64,
+    pub pinned: u64,
+    pub young: u64,
+    pub packs: u64,
+    pub bytes: u64,
+    pub kept_packs: u64,
+    pub deferred_packs: u64,
+    pub reasons: Vec<String>,
+}
+
+impl Summary {
+    fn pending(&self) -> bool {
+        self.retention_pending.is_some()
+            || self.destinations.iter().any(|at| !at.reasons.is_empty())
+    }
+}
+
+pub(crate) async fn run(
+    request: &Request<'_>,
+    lock: Arc<CatalogLock>,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+    mut emit: impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
+    let now = Timestamp::now();
+    emit(Event::Phase("Checking prune destinations"))?;
+    let mut admitted = preflight::open(
+        request.config,
+        request.name,
+        request.admin,
+        lock.clone(),
+        ask,
+    )
+    .await?;
+    let directory = tempfile::Builder::new()
+        .prefix(crate::engine::scratch::SCRATCH_PREFIX)
+        .tempdir_in(request.config)?;
+    let scratch = Scratch::ready(directory.path())?;
+    let readonly = Recorder::new(admitted.catalog.clone(), lock.clone());
+    let key = admitted.key.clone();
+    let publisher = Publisher {
+        recorder: &readonly,
+        config_dir: request.config,
+        name: request.name,
+        key: &key,
+        public_key: admitted.public,
+        scratch: &scratch,
+    };
+    if let Some(summary) = already_clean(request, &admitted, &publisher, now).await? {
+        return emit(Event::Summary(&summary));
+    }
+    admitted.prove(request.config, request.name).await?;
+    let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
+    admitted.persist_floors(&catalog)?;
+    let recorder = Recorder::new(catalog.clone(), lock);
+    let publisher = Publisher {
+        recorder: &recorder,
+        key: &admitted.key,
+        ..publisher
+    };
+    let outlets = admitted.outlets()?;
+    let mut prune = Prune::new(&publisher, &outlets, &catalog);
+    prune.execute(request, now, &mut emit).await?;
+    emit(Event::Summary(&prune.summary))?;
+    anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
+    Ok(())
+}
+
+async fn already_clean(
+    request: &Request<'_>,
+    admitted: &preflight::Admitted,
+    publisher: &Publisher<'_>,
+    now: Timestamp,
+) -> Result<Option<Summary>> {
+    if admitted.raised_tip() || preflight::staging(request.config, request.name).try_exists()? {
+        return Ok(None);
+    }
+    let mut work = false;
+    preview_with_limits(
+        &admitted.catalog,
+        request.policy,
+        &request.limits,
+        now,
+        |record| {
+            work |= match record {
+                PruneRecord::Version { .. }
+                | PruneRecord::Unreferenced
+                | PruneRecord::Intent { .. } => true,
+                PruneRecord::Pack { action, .. } => {
+                    action.starts_with("would") || action == "retirement pending"
+                }
+                PruneRecord::Destination {
+                    write_intents,
+                    pending_heads,
+                    barrier,
+                    ..
+                } => write_intents != 0 || pending_heads != 0 || barrier != 0,
+                PruneRecord::Closure { .. } => false,
+            };
+            Ok(())
+        },
+    )?;
+    if work {
+        return Ok(None);
+    }
+    let outlets = admitted.outlets()?;
+    let mut summary = Summary::default();
+    for outlet in &outlets {
+        let mut report = sweep::CatalogSweepReport::default();
+        let Ok(Some(witnesses)) = sweep::already_clean(publisher, outlet, &mut report).await else {
+            return Ok(None);
+        };
+        if let crate::storage::Store::S3(s3) = outlet.store {
+            s3.require_object_lock_off().await?;
+        }
+        summary.destinations.push(DestinationSummary {
+            label: outlet.name.into(),
+            witnesses,
+            pinned: report.kept,
+            young: report.deferred_young,
+            ..Default::default()
+        });
+    }
+    Ok(Some(summary))
+}
+
+struct Prune<'a> {
+    publisher: &'a Publisher<'a>,
+    outlets: &'a [Outlet<'a>],
+    catalog: &'a SqliteCatalog,
+    summary: Summary,
+    remaining_publications: u8,
+}
+
+impl<'a> Prune<'a> {
+    fn new(
+        publisher: &'a Publisher<'a>,
+        outlets: &'a [Outlet<'a>],
+        catalog: &'a SqliteCatalog,
+    ) -> Self {
+        Self {
+            publisher,
+            outlets,
+            catalog,
+            remaining_publications: 2,
+            summary: Summary {
+                destinations: outlets
+                    .iter()
+                    .map(|at| DestinationSummary {
+                        label: at.name.into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    async fn execute(
+        &mut self,
+        request: &Request<'_>,
+        now: Timestamp,
+        emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+    ) -> Result<()> {
+        emit(Event::Phase("Settling stopped writes and publications"))?;
+        let stopped = repack::settle(self.publisher, self.outlets).await?;
+        let old_work = self.outlets.iter().try_fold(false, |pending, at| {
+            Ok::<_, anyhow::Error>(
+                pending
+                    || self.catalog.pack_cleanup_pending(at.dest_id, at.ident)?
+                    || self.catalog.archival_pending(at.ident)?,
+            )
+        })?;
+        if old_work {
+            emit(Event::Phase("Settling earlier prune work"))?;
+            self.cleanup(&stopped).await?;
+        }
+        let active = Selection::new(request.policy, now).active();
+        let apply_policy = active && stopped.is_empty() && !self.summary.pending();
+        if apply_policy {
+            emit(Event::Phase("Checking and applying the retention policy"))?;
+            if let Err(error) = self.retire(request, now).await {
+                self.summary.retention_pending = Some(format!("{error:#}"));
+            }
+        } else if active {
+            self.summary.retention_pending =
+                Some("earlier work must settle before applying the policy".into());
+        }
+        if !old_work || (apply_policy && self.has_pack_work()?) {
+            emit(Event::Phase(
+                "Publishing retention barriers and reclaiming objects",
+            ))?;
+            self.cleanup(&stopped).await?;
+        }
+        Ok(())
+    }
+
+    fn has_pack_work(&self) -> Result<bool> {
+        self.outlets.iter().try_fold(false, |pending, at| {
+            Ok(pending || self.catalog.pack_cleanup_pending(at.dest_id, at.ident)?)
+        })
+    }
+
+    async fn retire(&mut self, request: &Request<'_>, now: Timestamp) -> Result<()> {
+        let file = tempfile::NamedTempFile::new_in(self.publisher.scratch.directory())?;
+        self.summary.versions = repack::retire(
+            || {
+                mark(self.catalog, file.path(), request.policy, now)?
+                    .ok_or_else(|| anyhow::anyhow!("retention policy is empty"))
+            },
+            &request.limits,
+            self.publisher,
+            self.outlets,
+            request.deep,
+            |_| Ok(()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn cleanup(&mut self, stopped: &Troubles) -> Result<()> {
+        for _ in 0..=2 {
+            let selected: Vec<_> = self
+                .outlets
+                .iter()
+                .copied()
+                .filter(|at| !stopped.iter().any(|(id, _)| *id == at.dest_id))
+                .collect();
+            let published =
+                publish_barriers(self.publisher, &selected, &mut self.remaining_publications)
+                    .await?;
+            let retry = self.clean_once(stopped, &published.troubles).await?;
+            if !retry || self.remaining_publications == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn clean_once(&mut self, stopped: &Troubles, publications: &Troubles) -> Result<bool> {
+        let headless = self.catalog.never_published()?;
+        let failures: Vec<_> = stopped.iter().chain(publications).cloned().collect();
+        let heads = heads::remove_old_heads(self.publisher, self.outlets, &failures).await;
+        let mut blocked = None;
+        let mut retry = false;
+        let pack_work = self.has_pack_work()?;
+        for ((at, head), summary) in self
+            .outlets
+            .iter()
+            .zip(&heads)
+            .zip(&mut self.summary.destinations)
+        {
+            summary.reasons.clear();
+            summary.heads += head.removed;
+            summary.witnesses = head.kept_witnesses;
+            summary.foreign_heads = head.kept_invalid + head.kept_newer;
+            let mut proof_failed = false;
+            if let Some(reason) = &head.reason {
+                retry |= head.publication_requested;
+                summary.reasons.push(reason.clone());
+                proof_failed = true;
+            } else if !headless {
+                proof_failed |= Self::sweep_at(self.publisher, at, head, summary).await;
+                if pack_work
+                    && let Some(reason) =
+                        presence_failure(self.catalog, self.publisher, at, head).await
+                {
+                    summary.reasons.push(reason);
+                    proof_failed = true;
+                }
+            }
+            if proof_failed && blocked.is_none() {
+                blocked = Some(format!("pack deletion waits for proof at {}", at.name));
+            }
+        }
+        Ok(self.clean_packs(&heads, blocked, headless).await? || retry)
+    }
+
+    async fn clean_packs(
+        &mut self,
+        heads: &[heads::HeadCleanupReport],
+        mut blocked: Option<String>,
+        headless: bool,
+    ) -> Result<bool> {
+        let mut retry = false;
+        let mut prepared = Vec::with_capacity(self.outlets.len());
+        let initial_block = blocked.clone();
+        for (at, head) in self.outlets.iter().zip(heads) {
+            let mut report = packs::PackDeleteReport::default();
+            let plan = match packs::prepare_at(
+                self.publisher,
+                self.catalog,
+                at,
+                Some(head),
+                initial_block.as_deref(),
+                headless,
+                &mut report,
+            )
+            .await
+            {
+                Ok(plan) => plan,
+                Err(error) => {
+                    report.deferred_reason = Some(format!("pack cleanup: {error:#}"));
+                    None
+                }
+            };
+            if (report.kept_reason.is_some() || report.deferred_reason.is_some())
+                && blocked.is_none()
+            {
+                blocked = Some(format!("pack deletion waits for proof at {}", at.name));
+            }
+            retry |= report.publication_asked_for.is_some();
+            prepared.push((plan, report));
+        }
+        for ((plan, mut report), summary) in
+            prepared.into_iter().zip(&mut self.summary.destinations)
+        {
+            if let Some(plan) = plan {
+                let result = if let Some(reason) = blocked.as_deref() {
+                    plan.defer(reason, &mut report)
+                } else {
+                    plan.dispatch(&mut report).await
+                };
+                if let Err(error) = result {
+                    report.deferred_reason = Some(format!("pack cleanup: {error:#}"));
+                }
+            }
+            summary.packs += report.deleted;
+            summary.bytes += report.deleted_bytes;
+            summary.kept_packs = report.kept;
+            summary.deferred_packs = report.deferred;
+            summary.reasons.extend(report.kept_reason);
+            summary.reasons.extend(report.deferred_reason);
+        }
+        Ok(retry)
+    }
+
+    async fn sweep_at(
+        publisher: &Publisher<'_>,
+        at: &Outlet<'_>,
+        head: &heads::HeadCleanupReport,
+        summary: &mut DestinationSummary,
+    ) -> bool {
+        let mut report = sweep::CatalogSweepReport::default();
+        if let Err(error) = sweep::sweep_at(publisher, at, head, &mut report).await {
+            report.reason = Some(format!("catalog sweep: {error:#}"));
+        }
+        summary.catalog += report.removed;
+        summary.pinned = report.kept;
+        summary.young = report.deferred_young;
+        summary.foreign_heads = summary.foreign_heads.max(report.deferred_heads);
+        let failed = report.reason.is_some() && report.deferred_heads == 0;
+        summary.reasons.extend(report.reason);
+        failed
+    }
+}
+
+async fn presence_failure(
+    catalog: &SqliteCatalog,
+    publisher: &Publisher<'_>,
+    at: &Outlet<'_>,
+    head: &heads::HeadCleanupReport,
+) -> Option<String> {
+    if let Err(error) = heads::fence_at(catalog, publisher, at).await {
+        return Some(format!("pack deletion fence: {error:#}"));
+    }
+    match head.recheck_presence(publisher, at).await {
+        Ok(Some(failure)) if failure.uncertain => Some(failure.message),
+        Ok(Some(failure)) => Some(format!(
+            "{}; a fresh publication is required",
+            failure.message
+        )),
+        Ok(None) => None,
+        Err(error) => Some(format!("retained closure presence: {error:#}")),
+    }
+}
+
+pub(super) async fn publish_barriers(
+    publisher: &Publisher<'_>,
+    outlets: &[Outlet<'_>],
+    budget: &mut u8,
+) -> Result<Published> {
+    let mut total = Published::default();
+    while *budget > 0 {
+        let mut selected = Vec::new();
+        for at in outlets {
+            if total.troubles.iter().any(|(id, _)| *id == at.dest_id) {
+                continue;
+            }
+            match barrier_at(publisher, at).await {
+                Ok(false) => {}
+                Ok(true) => selected.push(*at),
+                Err(error) => total.troubles.push((at.dest_id, format!("{error:#}"))),
+            }
+        }
+        if selected.is_empty() {
+            break;
+        }
+        *budget -= 1;
+        let result = publish::publish(publisher, &selected).await?;
+        let okay = !result.reached.is_empty();
+        total.reached.extend(result.reached);
+        total.troubles.extend(result.troubles);
+        if !okay {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+async fn barrier_at(publisher: &Publisher<'_>, outlet: &Outlet<'_>) -> Result<bool> {
+    let id = outlet.dest_id;
+    let retained = publisher
+        .recorder
+        .call(move |catalog| catalog.retained_closures(id))
+        .await?;
+    for witness in retained.into_iter().filter(|at| at.valid) {
+        match publish::credited_closure(
+            (publisher.config_dir, publisher.name),
+            publisher.scratch,
+            witness.publication,
+        )
+        .await
+        {
+            Evidence::Valid(_) => {}
+            Evidence::Lost => {
+                let generation = witness.publication.generation;
+                publisher
+                    .recorder
+                    .call(move |catalog| catalog.invalidate_retained(id, generation))
+                    .await?;
+            }
+            Evidence::Unread(err) => return Err(err),
+        }
+    }
+    Ok(!publisher
+        .recorder
+        .call(move |catalog| catalog.prune_barrier_met(id))
+        .await?)
+}

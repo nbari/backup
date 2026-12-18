@@ -180,6 +180,7 @@ impl Backup {
             |_| Ok(()),
         )
         .await
+        .map(|_| ())
     }
 
     async fn repair(&self) -> Result<verify::VerifyReport> {
@@ -978,6 +979,168 @@ async fn the_pack_gate_rechecks_the_destination_marker_after_head_cleanup() -> R
             .deferred_reason
             .context("fence refusal")?
             .contains("fence")
+    );
+    mixed.kept()
+}
+
+async fn live(backup: &Backup, last: u64, limits: RepackLimits) -> Result<()> {
+    crate::cli::actions::prune::handle(
+        crate::cli::actions::Action::Prune {
+            name: "t".into(),
+            policy: Retention {
+                last,
+                ..Retention::default()
+            },
+            min_dead_percent: limits.min_dead_percent,
+            max_repack: limits.max_repack,
+            s3_admin_config: None,
+            deep: true,
+            dry_run: false,
+            wait: false,
+        },
+        &crate::cli::globals::GlobalArgs::new(&backup.cfg, true),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn live_prune_repack_allowance_is_charged_only_below_the_threshold() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let mixed = backup.seed(&[KEPT, DEAD]).await?;
+    backup.history().await?;
+    let original = backup.path(mixed)?;
+    let len = fs::metadata(&original)?.len();
+    live(&backup, 2, RepackLimits::default()).await?;
+    assert!(original.is_file());
+    live(
+        &backup,
+        2,
+        RepackLimits {
+            min_dead_percent: 50,
+            max_repack: len - 1,
+        },
+    )
+    .await?;
+    assert!(original.is_file());
+    live(
+        &backup,
+        2,
+        RepackLimits {
+            min_dead_percent: 50,
+            max_repack: len,
+        },
+    )
+    .await?;
+    assert!(!original.exists());
+    let catalog = backup.catalog()?;
+    reclaimed(&catalog, mixed)?;
+    let marker = dest(&catalog)?;
+    for witness in catalog.retained_closures(marker.id)? {
+        check_recovery(&backup, witness.publication.generation).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_publishes_for_a_late_survivor_in_the_same_invocation() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let catalog = mixed.backup.catalog()?;
+    let id = dest(&catalog)?.id;
+    {
+        let pass = Pass::new(&mixed.backup).await?;
+        pass.clean_catalog(true).await?;
+    }
+    catalog.record_pack_lost(mixed.survivor, id)?;
+    mixed.backup.seed(&[KEPT]).await?;
+    catalog.hold_complete_versions(&[id])?;
+    let before = catalog.catalog_generation()?;
+    live(&mixed.backup, 0, RepackLimits::default()).await?;
+    assert_eq!(catalog.catalog_generation()?, before + 2);
+    assert!(!mixed.backup.path(mixed.original)?.exists());
+    assert_eq!(barrier(&catalog)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_reconciles_and_removes_a_stopped_first_pack_put() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let catalog = backup.catalog()?;
+    let place = dest(&catalog)?;
+    let scratch = Scratch::new(&backup.cfg);
+    let mut builder = PackBuilder::new(&scratch)?;
+    builder.push(DEAD, &backup.keys()?.naming_key)?;
+    let public = catalog.public_key()?;
+    let (spool, proposal) = builder.finish(&public)?;
+    let store = Store::open(place.kind, &place.target, &Namespace::of(&public))?.context("disk")?;
+    catalog.propose_pack(&proposal, &[place.id])?;
+    store_pack(&store, &spool).await?;
+    let path = backup.path(proposal.hash)?;
+    assert!(path.exists());
+    live(&backup, 1, RepackLimits::default()).await?;
+    assert!(!path.exists());
+    reclaimed(&catalog, proposal.hash)?;
+    assert!(catalog.never_published()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_rechecks_after_a_run_reuses_a_retiring_chunk() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let catalog = mixed.backup.catalog()?;
+    let id = dest(&catalog)?.id;
+    {
+        let pass = Pass::new(&mixed.backup).await?;
+        pass.clean_catalog(true).await?;
+    }
+    let original = mixed.backup.path(mixed.original)?;
+    let lost = mixed.backup.path(mixed.survivor)?;
+    fs::remove_file(lost)?;
+    catalog.record_pack_lost(mixed.survivor, id)?;
+    fs::write(mixed.backup.src.join("new-name"), KEPT)?;
+    assert_eq!(mixed.backup.run().await?, 4);
+    assert!(original.exists());
+    let report = mixed.backup.repair().await?;
+    assert_eq!(report.missing, 0);
+    assert!(original.exists());
+    assert_eq!(catalog.without_latest_catalog(&[id])?, [] as [i64; 0]);
+    live(&mixed.backup, 0, RepackLimits::default()).await?;
+    assert!(!original.exists());
+    let into = mixed.backup.root.path().join("after-reuse");
+    fs::create_dir(&into)?;
+    let selection =
+        select(&mixed.backup.cfg, "t", None, Some(4))?.context("version after reuse")?;
+    let report = restore(
+        selection,
+        &mixed.backup.mnemonic,
+        &RestoreOptions {
+            into: into.clone(),
+            overwrite: false,
+            wider_modes: false,
+            temp_dir: None,
+        },
+    )
+    .await?;
+    assert!(report.is_complete(), "{report:?}");
+    let src = into.join(mixed.backup.src.strip_prefix("/")?);
+    assert_eq!(fs::read(src.join("kept"))?, KEPT);
+    assert_eq!(fs::read(src.join("new-name"))?, KEPT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pack_cleanup_requires_head_proof_in_this_pass() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    {
+        let pass = Pass::new(&mixed.backup).await?;
+        pass.clean_catalog(true).await?;
+    }
+    let pass = Pass::new(&mixed.backup).await?;
+    let report = pass.packs(&[]).await?;
+    assert_eq!(report.deleted, 0);
+    assert!(
+        report
+            .deferred_reason
+            .is_some_and(|reason| reason.contains("head cleanup"))
     );
     mixed.kept()
 }

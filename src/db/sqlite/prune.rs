@@ -1,14 +1,12 @@
 use super::{DestinationKind, SqliteCatalog};
+use crate::storage::PackHash;
+use crate::utils::hash::BlobDigest;
 use anyhow::{Context, Result};
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction, params};
 
-#[cfg(test)]
 mod retention;
-#[cfg(test)]
 mod retire_packs;
-#[cfg(test)]
 pub(crate) use retention::{RepackLimits, RetentionMark};
-#[cfg(test)]
 pub(crate) use retire_packs::PackRetirements;
 
 const LATEST_COMPLETED: &str =
@@ -25,13 +23,26 @@ const DESTINATION_WORK: &str = "SELECT d.dest_id, d.kind, d.target, h.gen,
         (SELECT count(*) FROM WriteIntents w
          WHERE w.dest_id = d.dest_id AND w.state = 'intended'),
         (SELECT count(*) FROM PublicationHeads p
-         WHERE p.dest_id = d.dest_id AND p.state = 'pending')
+         WHERE p.dest_id = d.dest_id AND p.state = 'pending'), d.prune_barrier_gen
     FROM Destinations d
     LEFT JOIN PublicationHeads h
       ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
       AND h.state_digest = d.acked_state_digest
     WHERE d.kind != 'detached'
     ORDER BY d.dest_id";
+
+const PENDING_ARCHIVAL: &str = "SELECT EXISTS (
+    SELECT 1 FROM DeleteIntents WHERE ident = ?1 AND active = 1 AND state = 'pending'
+)";
+const PENDING_PACK: &str = "SELECT prune_barrier_gen > 0 OR EXISTS (
+    SELECT 1 FROM PackCopies WHERE dest_id = ?1 AND state = 'retiring'
+) OR EXISTS (
+    SELECT 1 FROM DeleteIntents WHERE ident = ?2 AND active = 1 AND state = 'pending' AND kind = 'pack'
+) FROM Destinations WHERE dest_id = ?1";
+const NO_HISTORY_OR_HEADS: &str = "SELECT
+    NOT EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL OR pruned = 1)
+    AND NOT EXISTS (SELECT 1 FROM Destinations WHERE floor_gen > 0)
+    AND NOT EXISTS (SELECT 1 FROM PublicationHeads)";
 
 pub(crate) enum PruneRecord {
     Version {
@@ -44,22 +55,81 @@ pub(crate) enum PruneRecord {
         write_intents: i64,
         pending_heads: i64,
         acknowledged: Option<i64>,
+        barrier: i64,
+    },
+    Unreferenced,
+    Pack {
+        label: String,
+        hash: PackHash,
+        len: u64,
+        dead: u64,
+        action: &'static str,
+    },
+    Intent {
+        label: String,
+        name: String,
+        reason: Option<String>,
+    },
+    Closure {
+        label: String,
+        dest: i64,
+        generation: u64,
+        state: [u8; 32],
+        manifest: BlobDigest,
+        evidence: &'static str,
     },
 }
 
 impl SqliteCatalog {
-    /// Stream preview records from one snapshot using the catalog indexes.
-    pub(crate) fn visit_prune_snapshot(
+    pub(crate) fn pack_cleanup_pending(&self, dest: i64, ident: [u8; 16]) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()?
+            .query_row(PENDING_PACK, params![dest, ident.as_slice()], |r| r.get(0))?)
+    }
+
+    pub(crate) fn archival_pending(&self, ident: [u8; 16]) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()?
+            .query_row(PENDING_ARCHIVAL, [ident.as_slice()], |r| r.get(0))?)
+    }
+
+    pub(crate) fn never_published(&self) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()?
+            .query_row(NO_HISTORY_OR_HEADS, [], |r| r.get(0))?)
+    }
+
+    pub(crate) fn preview_prune(
         &self,
-        select_versions: bool,
+        limits: Option<&RepackLimits>,
+        mut keep: impl FnMut(i64, bool) -> Result<bool>,
         mut visit: impl FnMut(PruneRecord) -> Result<()>,
     ) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
-        if select_versions {
-            visit_versions(&tx, &mut visit)?;
+        let file = tempfile::NamedTempFile::new()?;
+        let mut db = Connection::open_in_memory()?;
+        self.attach_work(&db)?;
+        retention::prepare_mark(&db, file.path())?;
+        let tx = db.transaction()?;
+        if let Some(limits) = limits {
+            retention::fill_mark(&tx, &mut keep)?;
+            retention::plan_repack(&tx, limits)?;
+            if tx.query_row(UNREFERENCED, [], |r| r.get::<_, bool>(0))? {
+                visit(PruneRecord::Unreferenced)?;
+            }
+            visit_versions(&tx, &mut |record| {
+                if let PruneRecord::Version { id, .. } = record
+                    && tx.query_row(EXPIRED, [id], |r| r.get::<_, bool>(0))?
+                {
+                    visit(record)?;
+                }
+                Ok(())
+            })?;
         }
-        visit_destinations(&tx, &mut visit)
+        visit_destinations(&tx, &mut visit)?;
+        visit_details(&tx, limits.is_some(), &mut visit)
     }
 }
 
@@ -98,6 +168,136 @@ fn visit_destinations(
             acknowledged: row.get(3)?,
             write_intents: row.get(4)?,
             pending_heads: row.get(5)?,
+            barrier: row.get(6)?,
+        })?;
+    }
+    Ok(())
+}
+
+const UNREFERENCED: &str = "SELECT EXISTS (
+    SELECT 1 FROM Contents AS c
+    WHERE NOT EXISTS (SELECT 1 FROM mark.LiveContents AS live WHERE live.content_id = c.content_id)
+) OR EXISTS (
+    SELECT 1 FROM Entries AS e
+    WHERE NOT EXISTS (SELECT 1 FROM mark.LiveEntries AS live WHERE live.entry_id = e.entry_id)
+)";
+const EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mark.Expired WHERE version_id = ?1)";
+const POLICY_PACKS: &str = "SELECT p.hash, p.len, coalesce(m.dead, p.len),
+    CASE WHEN r.pack_id IS NULL THEN 'pinned by the repack limits'
+         WHEN m.pack_id IS NULL THEN 'would retire'
+         ELSE 'would repack and retire' END
+    FROM mark.PackDead AS dead CROSS JOIN Packs AS p USING (pack_id)
+    CROSS JOIN PackCopies AS pc USING (pack_id)
+    LEFT JOIN mark.Mixed AS m ON m.dest_id = pc.dest_id AND m.pack_id = pc.pack_id
+    LEFT JOIN mark.Retire AS r ON r.dest_id = pc.dest_id AND r.pack_id = pc.pack_id
+    WHERE pc.dest_id = ?1 AND pc.state IN ('uploaded', 'verified')
+      AND (r.pack_id IS NOT NULL OR m.pack_id IS NOT NULL)";
+const SETTLEMENT_PACKS: &str = "SELECT p.hash, p.len, 0,
+    CASE WHEN pc.state = 'retiring' THEN 'retirement pending' ELSE 'known orphan map pinned' END
+    FROM PackCopies AS pc CROSS JOIN Packs AS p USING (pack_id)
+    WHERE pc.dest_id = ?1 AND (pc.state = 'retiring' OR p.orphaned = 1)";
+const PACK_WRITES: &str = "SELECT p.hash, p.len, 0,
+    CASE WHEN w.state = 'intended' THEN 'pack write pending' ELSE 'pack key pinned by a conflict' END
+    FROM WriteIntents AS w CROSS JOIN Packs AS p USING (pack_id) WHERE w.dest_id = ?1";
+const INTENTS: &str = "SELECT name, reason FROM DeleteIntents
+    WHERE ident = ?1 AND active = 1 AND state = 'pending' ORDER BY intent_id";
+const CLOSURES: &str = "SELECT gen, state_digest, manifest_digest, manifest_len,
+    CASE WHEN retained = 1 THEN 'retained' WHEN state = 'pending' THEN 'pending' ELSE 'reuse base' END,
+    closure_valid FROM PublicationHeads AS h WHERE dest_id = ?1 AND state_digest IS NOT NULL
+      AND (retained = 1 OR state = 'pending' OR EXISTS (
+        SELECT 1 FROM PublicationHeads AS p WHERE p.dest_id = h.dest_id AND p.state = 'pending'
+          AND p.base_gen = h.gen AND p.base_state_digest = h.state_digest))
+    ORDER BY gen";
+const DETAILS_DESTS: &str =
+    "SELECT dest_id, kind, target, ident FROM Destinations ORDER BY dest_id";
+
+fn visit_details(
+    tx: &Transaction<'_>,
+    policy: bool,
+    visit: &mut impl FnMut(PruneRecord) -> Result<()>,
+) -> Result<()> {
+    let mut query = tx.prepare(DETAILS_DESTS)?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let kind = DestinationKind::from_tag(row.get_ref(1)?.as_str()?)
+            .context("Unknown destination kind in the catalog")?;
+        let label = crate::storage::label(kind, id, row.get_ref(2)?.as_str()?);
+        visit_packs(tx, id, &label, SETTLEMENT_PACKS, visit)?;
+        visit_packs(tx, id, &label, PACK_WRITES, visit)?;
+        if let Some(ident) = row.get::<_, Option<Vec<u8>>>(3)? {
+            let mut query = tx.prepare_cached(INTENTS)?;
+            let mut intents = query.query([ident])?;
+            while let Some(row) = intents.next()? {
+                visit(PruneRecord::Intent {
+                    label: label.clone(),
+                    name: row.get(0)?,
+                    reason: row.get(1)?,
+                })?;
+            }
+        }
+        visit_closures(tx, id, &label, visit)?;
+        if policy {
+            visit_packs(tx, id, &label, POLICY_PACKS, visit)?;
+        }
+    }
+    Ok(())
+}
+
+fn visit_packs(
+    tx: &Transaction<'_>,
+    id: i64,
+    label: &str,
+    sql: &str,
+    visit: &mut impl FnMut(PruneRecord) -> Result<()>,
+) -> Result<()> {
+    let mut query = tx.prepare_cached(sql)?;
+    let mut rows = query.query([id])?;
+    while let Some(row) = rows.next()? {
+        visit(PruneRecord::Pack {
+            label: label.into(),
+            hash: PackHash::from_bytes(row.get(0)?),
+            len: u64::try_from(row.get::<_, i64>(1)?)?,
+            dead: u64::try_from(row.get::<_, i64>(2)?)?,
+            action: match row.get_ref(3)?.as_str()? {
+                "would retire" => "would retire",
+                "would repack and retire" => "would repack and retire",
+                "retirement pending" => "retirement pending",
+                "pack write pending" => "pack write pending",
+                "pack key pinned by a conflict" => "pack key pinned by a conflict",
+                "known orphan map pinned" => "known orphan map pinned",
+                _ => "pinned by the repack limits",
+            },
+        })?;
+    }
+    Ok(())
+}
+
+fn visit_closures(
+    tx: &Transaction<'_>,
+    dest: i64,
+    label: &str,
+    visit: &mut impl FnMut(PruneRecord) -> Result<()>,
+) -> Result<()> {
+    let mut query = tx.prepare_cached(CLOSURES)?;
+    let mut rows = query.query([dest])?;
+    while let Some(row) = rows.next()? {
+        let evidence = match (row.get_ref(4)?.as_str()?, row.get::<_, bool>(5)?) {
+            ("retained", true) => "retained",
+            ("retained", false) => "invalid retained",
+            ("pending", _) => "pending",
+            _ => "reuse base",
+        };
+        visit(PruneRecord::Closure {
+            label: label.into(),
+            dest,
+            generation: u64::try_from(row.get::<_, i64>(0)?)?,
+            state: super::digest_of(row.get(1)?)?,
+            manifest: BlobDigest {
+                hash: super::digest_of(row.get(2)?)?,
+                len: u64::try_from(row.get::<_, i64>(3)?)?,
+            },
+            evidence,
         })?;
     }
     Ok(())
@@ -126,13 +326,42 @@ mod tests {
     }
 
     #[test]
+    fn prune_live_and_preview_details_use_indexes_without_temporary_b_trees() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tempfile::NamedTempFile::new_in(tmp.path())?;
+        let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
+        let mut db = Connection::open_in_memory()?;
+        catalog.attach_work(&db)?;
+        retention::prepare_mark(&db, file.path())?;
+        let tx = db.transaction()?;
+        retention::plan_repack(&tx, &RepackLimits::default())?;
+        super::super::assert_indexed_queries(
+            &tx,
+            [
+                PENDING_PACK,
+                PENDING_ARCHIVAL,
+                NO_HISTORY_OR_HEADS,
+                EXPIRED,
+                UNREFERENCED,
+                POLICY_PACKS,
+                SETTLEMENT_PACKS,
+                PACK_WRITES,
+                INTENTS,
+                CLOSURES,
+                DETAILS_DESTS,
+            ]
+            .map(|sql| (sql, sql)),
+        )
+    }
+
+    #[test]
     fn prune_preview_uses_one_snapshot_across_a_concurrent_commit() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("t.db");
         let writer = SqliteCatalog::initialize(&path)?;
         let conn = Connection::open(&path)?;
         conn.execute_batch(
-            "INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (1, 10, 1);
+            "INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (1, 10, 1), (2, 15, 1);
              INSERT INTO Destinations (dest_id, kind, target, ident)
              VALUES (1, 'filesystem', '/one', zeroblob(16));
              INSERT INTO Packs (pack_id, hash, len) VALUES (1, zeroblob(32), 1000);
@@ -146,33 +375,38 @@ mod tests {
         )?;
         let reader = SqliteCatalog::open_to_read(&path)?;
         let mut destinations = Vec::new();
-        reader.visit_prune_snapshot(true, |row| {
-            match row {
-                PruneRecord::Version {
-                    id: 1,
-                    latest: true,
-                    ..
-                } => conn.execute_batch(
-                    "BEGIN;
-                     INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (2, 20, 1);
+        reader.preview_prune(
+            Some(&RepackLimits::default()),
+            |_, _| Ok(false),
+            |row| {
+                match row {
+                    PruneRecord::Version {
+                        id: 1,
+                        latest: false,
+                        ..
+                    } => conn.execute_batch(
+                        "BEGIN;
+                     INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (3, 20, 1);
                      INSERT INTO Destinations (kind, target, ident)
                      VALUES ('filesystem', '/two', randomblob(16));
                      UPDATE WriteIntents SET state = 'conflict';
                      UPDATE PublicationHeads SET state = 'cancelled';
                      COMMIT;",
-                )?,
-                PruneRecord::Version { id, .. } => anyhow::bail!("Unexpected version {id}"),
-                PruneRecord::Destination {
-                    label,
-                    write_intents,
-                    pending_heads,
-                    ..
-                } => destinations.push((label, write_intents, pending_heads)),
-            }
-            Ok(())
-        })?;
+                    )?,
+                    PruneRecord::Version { id, .. } => anyhow::bail!("Unexpected version {id}"),
+                    PruneRecord::Destination {
+                        label,
+                        write_intents,
+                        pending_heads,
+                        ..
+                    } => destinations.push((label, write_intents, pending_heads)),
+                    _ => {}
+                }
+                Ok(())
+            },
+        )?;
         assert_eq!(destinations, [("/one".to_string(), 1, 1)]);
-        assert_eq!(reader.latest_version()?, Some(2));
+        assert_eq!(reader.latest_version()?, Some(3));
         drop(writer);
         Ok(())
     }

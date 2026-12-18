@@ -19,13 +19,13 @@ mod paged;
 mod state;
 
 pub(crate) use paged::publish;
+pub(crate) use state::preview_closure;
 
 #[cfg(test)]
 pub(in crate::engine) mod tests;
 #[cfg(test)]
 pub(in crate::engine) use paged::testing as paged_testing;
 
-#[cfg(test)]
 pub(in crate::engine) use state::visit_closure_objects;
 pub(super) use state::{
     Evidence, credited_closure, pending_state_evidence, withdraw_publication_credit,
@@ -33,6 +33,7 @@ pub(super) use state::{
 
 /// A destination that a publication can go to: admitted for the command,
 /// its store held to the namespace that was admitted.
+#[derive(Clone, Copy)]
 pub(crate) struct Outlet<'a> {
     pub dest_id: i64,
     pub name: &'a str,

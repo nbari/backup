@@ -2,7 +2,6 @@
 //! belongs to one destination and generation, even when pieces are shared.
 
 use super::{PublicationDir, open_kept_file, remove_file, sync_directory};
-#[cfg(test)]
 use crate::storage::ObjectKey;
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, SqliteCatalog},
@@ -63,27 +62,61 @@ async fn read_evidence(
     let config = config.to_path_buf();
     let name = name.to_owned();
     tokio::task::spawn_blocking(move || {
-        let directory = match PublicationDir::open(&config, &name, false) {
-            Ok(Some(directory)) => directory,
-            Ok(None) => return Evidence::Lost,
-            Err(err) => return Evidence::Unread(err),
-        };
-        let path = state_path(&directory, dest, generation);
-        let closure = read_state(&path, manifest, scratch.spool()).and_then(|bytes| {
-            checked_state(bytes, |bytes| {
-                Closure::open(bytes, digest, manifest, &scratch)
-            })
-        });
-        match closure {
-            Ok(Some(closure)) => Evidence::Valid(closure),
-            Ok(None) => Evidence::Lost,
-            Err(err) => {
-                Evidence::Unread(err.context(format!("cannot read {}", escaped_path(&path))))
-            }
-        }
+        read_local_evidence(
+            (&config, &name),
+            &scratch,
+            (dest, generation),
+            digest,
+            manifest,
+        )
     })
     .await
     .unwrap_or_else(|err| Evidence::Unread(err.into()))
+}
+
+fn read_local_evidence(
+    (config, name): (&Path, &str),
+    scratch: &Scratch,
+    (dest, generation): (i64, u64),
+    digest: [u8; 32],
+    manifest: BlobDigest,
+) -> Evidence<Closure> {
+    let directory = match PublicationDir::open(config, name, false) {
+        Ok(Some(directory)) => directory,
+        Ok(None) => return Evidence::Lost,
+        Err(err) => return Evidence::Unread(err),
+    };
+    let path = state_path(&directory, dest, generation);
+    let closure = read_state(&path, manifest, scratch.spool()).and_then(|bytes| {
+        checked_state(bytes, |bytes| {
+            Closure::open(bytes, digest, manifest, scratch)
+        })
+    });
+    match closure {
+        Ok(Some(closure)) => Evidence::Valid(closure),
+        Ok(None) => Evidence::Lost,
+        Err(err) => Evidence::Unread(err.context(format!("cannot read {}", escaped_path(&path)))),
+    }
+}
+
+pub(crate) fn preview_closure(
+    at: (&Path, &str),
+    scratch: &Scratch,
+    (dest, generation, anchor, manifest): (i64, u64, [u8; 32], BlobDigest),
+    visit: impl FnMut(ObjectKey) -> Result<()>,
+) -> Result<Option<String>> {
+    Ok(
+        match visit_objects(
+            read_local_evidence(at, scratch, (dest, generation), anchor, manifest),
+            generation,
+            manifest,
+            visit,
+        )? {
+            Evidence::Valid(()) => None,
+            Evidence::Lost => Some("local closure evidence is missing or invalid".into()),
+            Evidence::Unread(error) => Some(format!("{error:#}")),
+        },
+    )
 }
 
 // Copy and authenticate the exact bytes the planner will consume.
@@ -155,15 +188,22 @@ pub(in crate::engine) async fn pending_state_evidence(
 
 /// Visit a closure's typed objects in dictionary order, without keeping a
 /// list of pieces in memory. The caller can page them into its own index.
-#[cfg(test)]
-#[allow(dead_code)] // Prune uses this when its object sweep is wired.
 pub(in crate::engine) async fn visit_closure_objects(
     at: (&Path, &str),
     scratch: &Scratch,
     (dest, generation, anchor, manifest): (i64, u64, [u8; 32], BlobDigest),
-    mut visit: impl FnMut(ObjectKey) -> Result<()>,
+    visit: impl FnMut(ObjectKey) -> Result<()>,
 ) -> Result<Evidence> {
     let evidence = read_evidence(at, scratch, (dest, generation), anchor, manifest).await;
+    visit_objects(evidence, generation, manifest, visit)
+}
+
+fn visit_objects(
+    evidence: Evidence<Closure>,
+    generation: u64,
+    manifest: BlobDigest,
+    mut visit: impl FnMut(ObjectKey) -> Result<()>,
+) -> Result<Evidence> {
     let closure = match evidence {
         Evidence::Valid(closure) => closure,
         Evidence::Lost => return Ok(Evidence::Lost),

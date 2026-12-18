@@ -182,6 +182,9 @@ impl Backup {
             last: 2,
             ..Retention::default()
         };
+        if let Some((_, reason)) = super::settle(&publisher, &outlets).await?.first() {
+            anyhow::bail!("{reason}");
+        }
         super::retire(
             || mark(&catalog, path.path(), &policy, Timestamp::UNIX_EPOCH)?.context("Missing mark"),
             limits,
@@ -191,6 +194,7 @@ impl Backup {
             before_write,
         )
         .await
+        .map(|_| ())
     }
 
     async fn publish_pending(&self, indices: &[usize]) -> Result<usize> {

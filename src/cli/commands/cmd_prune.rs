@@ -75,6 +75,12 @@ pub fn command() -> Command {
                 .value_parser(value_parser!(PathBuf)),
         )
         .arg(
+            Arg::new("deep")
+                .long("deep")
+                .help("Check the digest of every pack used to prove retention")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("wait")
                 .long("wait")
                 .help("Wait for another writer to release the backup lock")
@@ -136,6 +142,7 @@ mod tests {
             min_dead_percent,
             max_repack,
             s3_admin_config,
+            deep,
             wait,
             dry_run,
             ..
@@ -159,6 +166,7 @@ mod tests {
 
         assert!(s3_admin_config.is_none());
         assert!(!wait);
+        assert!(!deep);
 
         let mut args = vec![
             "prune",
@@ -173,6 +181,7 @@ mod tests {
             "--s3-admin-config",
             "private.yml",
             "--wait",
+            "--deep",
         ];
         for (flag, n) in COUNTS.into_iter().zip(["1", "2", "3", "4", "5", "6"]) {
             args.extend([flag, n]);
@@ -183,6 +192,7 @@ mod tests {
             min_dead_percent,
             max_repack,
             s3_admin_config,
+            deep,
             wait,
             dry_run,
             ..
@@ -205,6 +215,7 @@ mod tests {
         assert_eq!((min_dead_percent, max_repack, dry_run), (100, 123, true));
         assert_eq!(s3_admin_config, Some(PathBuf::from("private.yml")));
         assert!(wait);
+        assert!(deep);
         Ok(())
     }
 

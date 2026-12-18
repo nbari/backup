@@ -27,7 +27,6 @@ use x25519_dalek::PublicKey;
 
 mod check;
 mod contents;
-#[allow(dead_code)] // The live prune command does not dispatch archival deletes yet.
 mod delete_intents;
 mod holding;
 mod pack_supply;
@@ -36,7 +35,6 @@ mod prune;
 mod scan_files;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
-#[allow(unused_imports)]
 pub(crate) use delete_intents::DeleteIntent;
 pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 #[cfg(test)]
@@ -44,7 +42,6 @@ pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::PruneRecord;
-#[cfg(test)]
 pub(crate) use prune::{PackRetirements, RepackLimits, RetentionMark};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
@@ -363,15 +360,13 @@ pub(crate) struct PendingPagedPublication {
 }
 
 /// An acknowledged head selected as one of a marker's two witnesses.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RetainedClosure {
     pub publication: CreditedPublication,
     pub valid: bool,
 }
 
 /// Checked local evidence needed to pin a pending publication or its base.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SweepClosure {
     pub generation: u64,
@@ -379,7 +374,6 @@ pub(crate) struct SweepClosure {
     pub manifest: BlobDigest,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingSweepClosure {
     pub pending: SweepClosure,
@@ -1282,7 +1276,6 @@ impl SqliteCatalog {
 
     /// The retained witnesses, newest first. Validity is withdrawn on a
     /// confirmed loss or when the local evidence cannot be used.
-    #[cfg(test)]
     pub(crate) fn retained_closures(&self, dest_id: i64) -> Result<Vec<RetainedClosure>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
@@ -1315,7 +1308,6 @@ impl SqliteCatalog {
     }
 
     /// Page pending closures and the exact checked base named by each attempt.
-    #[cfg(test)]
     pub(crate) fn pending_sweep_closures(
         &self,
         dest_id: i64,
@@ -1373,7 +1365,6 @@ impl SqliteCatalog {
 
     /// The older retained witness must cover both the retirement and seal
     /// threshold. A marker with no retirement debt needs no extra witness.
-    #[cfg(test)]
     pub(crate) fn prune_barrier_met(&self, dest_id: i64) -> Result<bool> {
         let conn = self.pool.get()?;
         conn.query_row(
@@ -1385,7 +1376,6 @@ impl SqliteCatalog {
     }
 
     /// A cancelled head in the witness gap requires one more acknowledgment.
-    #[cfg(test)]
     pub(crate) fn advance_prune_barrier(&self, dest_id: i64, generation: u64) -> Result<()> {
         self.pool.get()?.execute(
             "UPDATE Destinations SET prune_barrier_gen = max(prune_barrier_gen, ?2)
@@ -1396,7 +1386,6 @@ impl SqliteCatalog {
     }
 
     /// Whether this marker still has a publication whose head might be sent.
-    #[cfg(test)]
     pub(crate) fn has_pending_publication(&self, dest_id: i64) -> Result<bool> {
         self.pool
             .get()?
@@ -1411,7 +1400,6 @@ impl SqliteCatalog {
 
     /// A failed closure check leaves its exact head and floor on record,
     /// while requiring a new generation in the retained pair.
-    #[cfg(test)]
     pub(crate) fn invalidate_retained(&self, dest_id: i64, generation: u64) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

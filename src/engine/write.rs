@@ -242,7 +242,6 @@ pub(crate) async fn reconcile_writes(
 
 /// Settle stopped creates before choosing packs. An earlier conflict pins
 /// its name, and an uncertain attempt stops retention.
-#[cfg(test)]
 pub(crate) async fn reconcile_for_retention(
     recorder: &Recorder,
     place: &Place<'_>,

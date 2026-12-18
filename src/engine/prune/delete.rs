@@ -28,7 +28,6 @@ pub(crate) async fn resume(
 /// that the caller proved at the destination in this invocation. A delete
 /// of another head is given up in the journal, and nothing is sent by the
 /// call that finds one.
-#[cfg(test)]
 pub(crate) async fn resume_heads(
     catalog: &SqliteCatalog,
     dest: &Destination,
@@ -54,7 +53,6 @@ pub(crate) async fn resume_heads(
     resume_for(catalog, dest, store, key, Some("head")).await
 }
 
-#[cfg(test)]
 pub(crate) async fn resume_family(
     catalog: &SqliteCatalog,
     dest: &Destination,
@@ -70,7 +68,6 @@ pub(crate) async fn resume_family(
 }
 
 /// Send only pack intents that passed this invocation's pack proof.
-#[cfg(test)]
 pub(super) async fn resume_packs(
     catalog: &SqliteCatalog,
     dest: &Destination,
@@ -82,18 +79,15 @@ pub(super) async fn resume_packs(
 
 /// How many journaled deletes of heads [`resume_heads`] gave up, sending
 /// nothing.
-#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct HeadsRefused(pub u64);
 
-#[cfg(test)]
 impl std::fmt::Display for HeadsRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} deletes of heads were given up", self.0)
     }
 }
 
-#[cfg(test)]
 impl std::error::Error for HeadsRefused {}
 
 /// Where the journal's name order begins for a dispatch: before the first
@@ -119,7 +113,7 @@ async fn resume_for(
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
     let held = store.pinned().await?;
     let mut cursor = start(family);
-    let mut denied = false;
+    let mut denied = None;
     loop {
         let first = name_page(catalog, ident, cursor.as_ref(), family)?;
         if first.is_empty() {
@@ -157,7 +151,9 @@ async fn resume_for(
                     .note_delete_page(&page, "store returned the wrong number of delete results")?;
                 anyhow::bail!("store returned the wrong number of delete results");
             }
-            denied |= outcomes.iter().any(Option::is_some);
+            if denied.is_none() {
+                denied = outcomes.iter().find_map(Clone::clone);
+            }
             catalog.mark_delete_page(&page, &outcomes)?;
         }
         if let Err(error) = fence(catalog, dest, &pinned, key).await {
@@ -182,11 +178,12 @@ async fn resume_for(
             catalog.settle_delete_page(dest.id, &page, &outcomes)?;
         }
     }
-    ensure!(
-        !denied,
-        "{}: one or more deletes remain pending",
-        dest.label()
-    );
+    if let Some(reason) = denied {
+        anyhow::bail!(
+            "{}: one or more deletes remain pending ({reason})",
+            dest.label()
+        );
+    }
     Ok(())
 }
 

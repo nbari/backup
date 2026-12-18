@@ -1,6 +1,6 @@
 //! Prove and dispatch retiring pack copies under the backup lock.
 
-use super::{HeadCleanupReport, delete, heads::prove_retained_pair};
+use super::{delete, heads::HeadCleanupReport};
 use crate::{
     db::sqlite::{DeleteIntent, Destination, PackRetirements, SqliteCatalog},
     engine::{
@@ -16,8 +16,10 @@ use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 /// Counts and the first reason at each stage of this marker's pack cleanup.
 #[derive(Debug, Default)]
 pub(crate) struct PackDeleteReport {
+    #[cfg(test)]
     pub dest_id: i64,
     pub deleted: u64,
+    pub deleted_bytes: u64,
     pub kept: u64,
     pub kept_reason: Option<String>,
     pub deferred: u64,
@@ -33,39 +35,82 @@ enum Gate {
     Publish(u64),
 }
 
-/// Run after barrier publications, head cleanup and the catalog sweep under
-/// the same lock. A deferred catalog sweep (for example, a young object)
-/// does not affect pack eligibility. The head cleanup must cover this pair.
+pub(super) async fn prepare_at<'a>(
+    publisher: &'a Publisher<'a>,
+    catalog: &'a SqliteCatalog,
+    outlet: &'a Outlet<'a>,
+    head: Option<&HeadCleanupReport>,
+    blocked: Option<&str>,
+    headless: bool,
+    report: &mut PackDeleteReport,
+) -> Result<Option<Prepared<'a>>> {
+    if !catalog.pack_cleanup_pending(outlet.dest_id, outlet.ident)? {
+        return Ok(None);
+    }
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .find(|dest| dest.id == outlet.dest_id && dest.ident == Some(outlet.ident))
+        .context("pack cleanup destination is no longer enrolled")?;
+    let directory = tempfile::Builder::new()
+        .prefix(SCRATCH_PREFIX)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(publisher.scratch.directory())?;
+    let file = tempfile::NamedTempFile::new_in(directory.path())?;
+    let work = catalog.pack_retirements(file.path(), dest.id)?;
+    let cleanup = Cleanup {
+        publisher,
+        outlet,
+        catalog,
+        dest,
+        work,
+        _file: file,
+        _directory: directory,
+    };
+    Ok(cleanup
+        .prove(head, blocked, headless, report)
+        .await?
+        .map(|barrier| Prepared { cleanup, barrier }))
+}
+
+pub(super) struct Prepared<'a> {
+    cleanup: Cleanup<'a>,
+    barrier: i64,
+}
+
+impl Prepared<'_> {
+    pub(super) async fn dispatch(self, report: &mut PackDeleteReport) -> Result<()> {
+        self.cleanup.dispatch(self.barrier, report).await
+    }
+
+    pub(super) fn defer(self, reason: &str, report: &mut PackDeleteReport) -> Result<()> {
+        report.deferred = self.cleanup.work.counts(0)?.0;
+        report.deferred_reason = Some(reason.into());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn remove_retiring_packs(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
     heads: &[HeadCleanupReport],
 ) -> Result<Vec<PackDeleteReport>> {
-    let catalog =
-        SqliteCatalog::open(&publisher.config_dir.join(format!("{}.db", publisher.name)))?;
-    let destinations = catalog.destinations()?;
-    let mut reports = Vec::with_capacity(outlets.len());
+    let mut reports = Vec::new();
     for outlet in outlets {
-        let dest = destinations
-            .iter()
-            .find(|dest| dest.id == outlet.dest_id)
-            .filter(|dest| dest.ident == Some(outlet.ident))
-            .context("pack cleanup destination is no longer enrolled")?;
-        let head = heads.iter().find(|at| at.dest_id == dest.id);
-        let directory = tempfile::Builder::new()
-            .prefix(SCRATCH_PREFIX)
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(publisher.scratch.directory())?;
-        let file = tempfile::NamedTempFile::new_in(directory.path())?;
-        let work = catalog.pack_retirements(file.path(), dest.id)?;
-        let cleanup = Cleanup {
-            publisher,
-            outlet,
-            catalog: &catalog,
-            dest,
-            work: &work,
+        let mut report = PackDeleteReport {
+            dest_id: outlet.dest_id,
+            ..Default::default()
         };
-        reports.push(cleanup.run(head).await?);
+        let head = heads.iter().find(|head| head.dest_id == outlet.dest_id);
+        let catalog =
+            SqliteCatalog::open(&publisher.config_dir.join(format!("{}.db", publisher.name)))?;
+        if let Some(prepared) =
+            prepare_at(publisher, &catalog, outlet, head, None, false, &mut report).await?
+        {
+            prepared.dispatch(&mut report).await?;
+        }
+        reports.push(report);
     }
     Ok(reports)
 }
@@ -74,23 +119,41 @@ struct Cleanup<'a> {
     publisher: &'a Publisher<'a>,
     outlet: &'a Outlet<'a>,
     catalog: &'a SqliteCatalog,
-    dest: &'a Destination,
-    work: &'a PackRetirements,
+    dest: Destination,
+    work: PackRetirements,
+    _file: tempfile::NamedTempFile,
+    _directory: tempfile::TempDir,
 }
 
 impl Cleanup<'_> {
-    async fn run(&self, head: Option<&HeadCleanupReport>) -> Result<PackDeleteReport> {
+    async fn prove(
+        &self,
+        head: Option<&HeadCleanupReport>,
+        blocked: Option<&str>,
+        headless: bool,
+        report: &mut PackDeleteReport,
+    ) -> Result<Option<i64>> {
         let (total, _) = self.work.counts(0)?;
         let pending = self.catalog.pending_pack_deletes(self.outlet.ident)?;
-        let mut report = PackDeleteReport {
-            dest_id: self.dest.id,
-            ..Default::default()
-        };
-        if total == 0 && pending == 0 && self.work.barrier(self.dest.id)? == 0 {
-            return Ok(report);
+        if let Some(reason) = blocked {
+            report.deferred = total.max(pending);
+            report.deferred_reason = Some(reason.into());
+            return Ok(None);
         }
-        match self.gate(head, total, pending).await? {
-            Gate::Ready(barrier) => self.dispatch(barrier, &mut report).await?,
+        let gate = if headless {
+            // The head cleanup fenced an empty tip before allowing this
+            // stopped first run's packs to go.
+            if !head.is_some_and(|head| head.headless(self.outlet))
+                || !self.catalog.never_published()?
+            {
+                anyhow::bail!("pack cleanup needs proof of an empty history and tip");
+            }
+            Gate::Ready(i64::try_from(self.catalog.catalog_generation()?)?.saturating_add(1))
+        } else {
+            self.gate(head, total, pending).await?
+        };
+        match gate {
+            Gate::Ready(barrier) => return Ok(Some(barrier)),
             Gate::Kept(reason) => {
                 report.intents_given_up = self.recheck_pending(0, Some(&reason))?;
                 report.kept = total;
@@ -113,7 +176,7 @@ impl Cleanup<'_> {
                 report.publication_asked_for = Some(generation);
             }
         }
-        Ok(report)
+        Ok(None)
     }
 
     async fn gate(
@@ -178,17 +241,18 @@ impl Cleanup<'_> {
                 return Ok(Gate::Publish(u64::try_from(needed)?));
             }
         }
-        if head.is_none_or(|at| at.witnesses != Some((older, newer.generation)))
-            || !self.catalog.prune_barrier_met(id)?
-        {
+        let Some(head) = head.filter(|at| at.matches(self.outlet, &pair)) else {
             return Ok(Gate::Deferred(
                 "head cleanup and publication must finish for this retained pair".into(),
             ));
+        };
+        if !self.catalog.prune_barrier_met(id)? {
+            return Ok(Gate::Deferred("the publication barrier is pending".into()));
         }
         if total == 0 && pending == 0 {
             return Ok(Gate::Ready(barrier));
         }
-        if let Some(failure) = prove_retained_pair(self.publisher, self.outlet, &pair).await? {
+        if let Some(failure) = head.recheck_presence(self.publisher, self.outlet).await? {
             return Ok(if failure.uncertain {
                 Gate::Deferred(failure.message)
             } else {
@@ -242,7 +306,7 @@ impl Cleanup<'_> {
     async fn fence(&self) -> Result<()> {
         delete::fence(
             self.catalog,
-            self.dest,
+            &self.dest,
             self.outlet.store,
             self.publisher.key,
         )
@@ -295,16 +359,15 @@ impl Cleanup<'_> {
             report.deferred_reason = Some(format!("pack delete journaling stopped: {error:#}"));
             return Ok(());
         }
-        let initial = self.catalog.pending_pack_deletes(self.outlet.ident)?;
         let sent = delete::resume_packs(
             self.catalog,
-            self.dest,
+            &self.dest,
             self.outlet.store,
             self.publisher.key,
         )
         .await;
         let pending = self.catalog.pending_pack_deletes(self.outlet.ident)?;
-        report.deleted = initial.saturating_sub(pending);
+        (report.deleted, report.deleted_bytes) = self.work.deleted(self.dest.id)?;
         report.deferred = pending;
         report.deferred_reason = sent
             .err()
@@ -339,4 +402,5 @@ impl Cleanup<'_> {
     }
 }
 
+#[cfg(test)]
 mod tests;

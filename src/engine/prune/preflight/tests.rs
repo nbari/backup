@@ -77,13 +77,14 @@ fn prune_aws_variables_alone_stop_all_store_opening() {
 }
 
 struct Fixture {
-    _tmp: TempRoot,
+    root: TempRoot,
     config: PathBuf,
     disk: PathBuf,
     file: PathBuf,
     target: String,
     prefix: String,
     namespace: Namespace,
+    phrase: String,
 }
 
 impl Fixture {
@@ -98,7 +99,7 @@ impl Fixture {
         fs::write(&file, b"first")?;
         let prefix = format!("prune-{:032x}", rand::random::<u128>());
         let target = format!("s3://mock/bucket/{prefix}");
-        created(CreateBackupRequest {
+        let backup = created(CreateBackupRequest {
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![source],
@@ -111,13 +112,14 @@ impl Fixture {
         let namespace =
             Namespace::of(&SqliteCatalog::open_to_read(&cfg.join("t.db"))?.public_key()?);
         Ok(Self {
-            _tmp: tmp,
+            root: tmp,
             config: cfg,
             disk,
             file,
             target,
             prefix,
             namespace,
+            phrase: backup.recovery_phrase,
         })
     }
 
@@ -148,6 +150,7 @@ impl Fixture {
                 min_dead_percent: 50,
                 max_repack: 0,
                 s3_admin_config: Some(admin.to_path_buf()),
+                deep: false,
                 wait: false,
                 dry_run: false,
             },
@@ -372,11 +375,11 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
 }
 
 async fn assert_preflight_passes(fx: &Fixture, admin: &Path) -> Result<()> {
-    let err = fx.live(admin).await.err().context("live prune succeeded")?;
-    assert!(
-        err.to_string().contains("Prune preflight passed"),
-        "{err:#}"
-    );
+    let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
+    check(&fx.config, "t", Some(admin), lock, || {
+        anyhow::bail!("missing cached key")
+    })
+    .await?;
     assert!(!fx.staging().exists());
     Ok(())
 }
@@ -1030,5 +1033,436 @@ async fn prune_admin_config_path_and_contents_are_absent_from_the_full_error() -
         assert_eq!(disk_tree(&fx.disk)?, disk_before);
         assert_eq!(objects(mock, &prefix), remote_before);
     }
+    Ok(())
+}
+
+struct Traffic {
+    writes: AtomicUsize,
+    reads: AtomicUsize,
+    closure_gets: Mutex<BTreeMap<String, usize>>,
+    deny_packs: AtomicUsize,
+    deny_pins: AtomicUsize,
+}
+
+impl Traffic {
+    fn watch(fx: &Fixture) -> Arc<Self> {
+        let traffic = Arc::new(Self {
+            writes: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+            closure_gets: Mutex::new(BTreeMap::new()),
+            deny_packs: AtomicUsize::new(0),
+            deny_pins: AtomicUsize::new(0),
+        });
+        let counters = traffic.clone();
+        let prefix = format!("{}/", fx.prefix);
+        shared().0.add_hook(move |request, _| {
+            let body = std::str::from_utf8(&request.body).unwrap_or_default();
+            if !request.key.starts_with(&prefix)
+                && !request.query.values().any(|value| value.contains(&prefix))
+                && !body.contains(&prefix)
+            {
+                return None;
+            }
+            counters.reads.fetch_add(1, Ordering::Relaxed);
+            if matches!(request.method.as_str(), "POST" | "PUT" | "DELETE") {
+                counters.writes.fetch_add(1, Ordering::Relaxed);
+            }
+            if request.method == "GET"
+                && request.key.contains("/catalog-")
+                && let Ok(mut by_key) = counters.closure_gets.lock()
+            {
+                *by_key.entry(request.key.clone()).or_default() += 1;
+            }
+            let denied = (counters.deny_packs.load(Ordering::Relaxed) != 0
+                && request.query.contains_key("delete")
+                && body.contains("/packs/")
+                && !body.contains(".canary"))
+                || (counters.deny_pins.load(Ordering::Relaxed) != 0
+                    && request
+                        .query
+                        .get("prefix")
+                        .is_some_and(|name| name.contains("/catalog-pieces/")));
+            denied.then(|| Reply::error(403, "AccessDenied").into())
+        });
+        traffic
+    }
+}
+
+impl Fixture {
+    async fn history(&self) -> Result<()> {
+        let source = self.file.parent().context("source directory")?;
+        fs::write(source.join("stable"), b"unchanged")?;
+        fs::write(source.join("dead"), b"only in the first version")?;
+        self.run().await?;
+        fs::remove_file(source.join("dead"))?;
+        fs::write(&self.file, b"second")?;
+        self.run().await?;
+        fs::write(&self.file, b"third")?;
+        self.run().await
+    }
+
+    fn catalog(&self) -> Result<SqliteCatalog> {
+        SqliteCatalog::open_to_read(&self.config.join("t.db"))
+    }
+
+    fn admin(&self) -> Result<PathBuf> {
+        config(
+            &self.config,
+            &format!("admin-{}", self.prefix),
+            &shared().0.endpoint(),
+        )
+    }
+
+    async fn prune(
+        &self,
+        admin: &Path,
+        last: u64,
+    ) -> Result<(Result<()>, crate::engine::prune::live::Summary)> {
+        use crate::engine::prune::{Event, RepackLimits, Request, Retention, run};
+        let mut summary = None;
+        let lock = Arc::new(CatalogLock::try_acquire(&self.config, "t")?);
+        let result = run(
+            &Request {
+                config: &self.config,
+                name: "t",
+                admin: Some(admin),
+                policy: &Retention {
+                    last,
+                    ..Retention::default()
+                },
+                limits: RepackLimits::default(),
+                deep: false,
+            },
+            lock,
+            || anyhow::bail!("missing cached key"),
+            |event| {
+                if let Event::Summary(value) = event {
+                    summary = Some(value.clone());
+                }
+                Ok(())
+            },
+        )
+        .await;
+        Ok((result, summary.context("live prune did not report")?))
+    }
+
+    async fn loose_piece(&self, store: &Store, bytes: &[u8], old: bool) -> Result<ObjectKey> {
+        let spool = Spooled::of(bytes.to_vec());
+        let digest = spool.digest();
+        let key = ObjectKey::CatalogPiece(digest);
+        store.create_spooled(&key, &spool).await?;
+        if old && matches!(store, Store::Local(_)) {
+            self.age_disk_piece(&key)?;
+        }
+        Ok(key)
+    }
+
+    fn age_disk_piece(&self, key: &ObjectKey) -> Result<()> {
+        let ObjectKey::CatalogPiece(digest) = key else {
+            anyhow::bail!("expected a catalog piece");
+        };
+        let hash = hex::encode(digest.hash);
+        fs::File::open(
+            self.disk
+                .join(self.namespace.as_str())
+                .join("catalog-pieces")
+                .join(hash.get(..2).context("piece shard")?)
+                .join(hash),
+        )?
+        .set_modified(SystemTime::now() - destination::STAGING_IDLE - Duration::from_secs(60))?;
+        Ok(())
+    }
+
+    async fn recover_kept(&self, target: &str, slot: &str) -> Result<()> {
+        use crate::engine::{
+            recover::Recovery,
+            restore::{RestoreOptions, restore, select},
+        };
+        let config = self.root.path().join(slot);
+        fs::create_dir(&config)?;
+        let recovered = Recovery::begin(&config, "t")?
+            .recover(target, None, || Ok(Zeroizing::new(self.phrase.clone())))
+            .await?;
+        assert_eq!(recovered.version, 3);
+        assert!(select(&config, "t", None, Some(1)).is_err());
+        // Leave only the chosen destination available to the reader.
+        let catalog = SqliteCatalog::open(&recovered.db_path)?;
+        for at in catalog.destinations()? {
+            if at.target != target && at.kind != DestinationKind::Detached {
+                let db = rusqlite::Connection::open(&recovered.db_path)?;
+                db.execute(
+                    "UPDATE Destinations SET kind = 'detached', target = ?1 WHERE dest_id = ?2",
+                    (format!("detached-test:{}", at.id), at.id),
+                )?;
+            }
+        }
+        let mnemonic = bip39::Mnemonic::parse(&self.phrase)?;
+        for (version, expected) in [(2, b"second".as_slice()), (3, b"third")] {
+            let into = self.root.path().join(format!("{slot}-restore-{version}"));
+            fs::create_dir(&into)?;
+            let selection = select(&config, "t", None, Some(version))?.context("kept version")?;
+            let report = restore(
+                selection,
+                &mnemonic,
+                &RestoreOptions {
+                    into: into.clone(),
+                    overwrite: false,
+                    wider_modes: false,
+                    temp_dir: None,
+                },
+            )
+            .await?;
+            assert!(report.is_complete(), "{report:?}");
+            let src = into.join(self.file.parent().context("source")?.strip_prefix("/")?);
+            assert_eq!(fs::read(src.join("file"))?, expected);
+            assert_eq!(fs::read(src.join("stable"))?, b"unchanged");
+            assert!(!src.join("dead").exists());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn live_prune_reclaims_both_destinations_and_restores_kept_history() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let admin = fx.admin()?;
+    let disk = Store::open(
+        DestinationKind::Filesystem,
+        fx.disk.to_str().context("disk")?,
+        &fx.namespace,
+    )?
+    .context("disk store")?;
+    let remote = Store::S3(S3Store::open(
+        &S3Target::parse(&fx.target)?,
+        &fx.namespace,
+        &shared().1,
+    )?);
+    let old_disk = fx.loose_piece(&disk, b"aged disk piece", true).await?;
+    let young = fx.loose_piece(&disk, b"young disk piece", false).await?;
+    let old_remote = fx.loose_piece(&remote, b"aged remote piece", true).await?;
+    let traffic = Traffic::watch(&fx);
+
+    let prefix = format!("{}/", fx.prefix);
+    let before = (
+        fs::read(fx.config.join("t.db"))?,
+        disk_tree(&fx.disk)?,
+        objects(&shared().0, &prefix),
+    );
+    actions::prune::handle(
+        Action::Prune {
+            name: "t".into(),
+            policy: crate::engine::prune::Retention {
+                last: 2,
+                ..Default::default()
+            },
+            min_dead_percent: 50,
+            max_repack: 0,
+            s3_admin_config: None,
+            deep: false,
+            wait: false,
+            dry_run: true,
+        },
+        &GlobalArgs::new(&fx.config, true),
+    )
+    .await?;
+    assert_eq!(traffic.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        before,
+        (
+            fs::read(fx.config.join("t.db"))?,
+            disk_tree(&fx.disk)?,
+            objects(&shared().0, &prefix)
+        )
+    );
+
+    let (result, summary) = fx.prune(&admin, 2).await?;
+    result?;
+    assert_eq!(summary.versions, 1);
+    for at in &summary.destinations {
+        assert!(
+            at.packs > 0 && at.bytes > 0 && at.heads >= 2 && at.catalog > 0,
+            "{at:?}"
+        );
+    }
+    assert!(summary.destinations.iter().any(|at| at.young > 0));
+    assert!(disk.head(&old_disk).await?.is_none());
+    assert!(remote.head(&old_remote).await?.is_none());
+    assert!(disk.head(&young).await?.is_some());
+    assert!(crate::engine::restore::select(&fx.config, "t", None, Some(1)).is_err());
+    let writes = traffic.writes.load(Ordering::Relaxed);
+    let catalog = fs::read(fx.config.join("t.db"))?;
+    for last in [2, 0] {
+        let (result, summary) = fx.prune(&admin, last).await?;
+        result?;
+        assert_eq!(summary.versions, 0);
+        assert_eq!(traffic.writes.load(Ordering::Relaxed), writes);
+        assert_eq!(fs::read(fx.config.join("t.db"))?, catalog);
+    }
+    fx.age_disk_piece(&young)?;
+    let (result, sweep) = fx.prune(&admin, 0).await?;
+    result?;
+    assert_eq!(sweep.versions, 0);
+    assert!(disk.head(&young).await?.is_none());
+    run_verify(&fx, false).await?;
+    run_verify(&fx, true).await?;
+    fx.recover_kept(fx.disk.to_str().context("disk")?, "from-disk")
+        .await?;
+    fx.recover_kept(&fx.target, "from-s3").await
+}
+
+async fn run_verify(fx: &Fixture, deep: bool) -> Result<()> {
+    actions::verify::handle(
+        Action::Verify {
+            name: "t".into(),
+            repair: false,
+            temp_dir: None,
+            deep,
+            wait: false,
+        },
+        &GlobalArgs::new(&fx.config, true),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn live_prune_keeps_all_packs_on_a_failed_catalog_listing_then_resumes() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let admin = fx.admin()?;
+    let traffic = Traffic::watch(&fx);
+    traffic.deny_pins.store(1, Ordering::Relaxed);
+    let (result, summary) = fx.prune(&admin, 2).await?;
+    assert_eq!(
+        crate::cli::exit::status(&result.err().context("failure did not affect status")?),
+        1
+    );
+    assert_eq!(summary.versions, 1);
+    assert!(summary.destinations.iter().any(|at| {
+        at.label.starts_with("s3://")
+            && at
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("catalog sweep"))
+    }));
+    assert!(
+        summary
+            .destinations
+            .iter()
+            .any(|at| !at.label.starts_with("s3://") && at.heads > 0)
+    );
+    assert!(summary.destinations.iter().all(|at| at.packs == 0));
+    let clean_proof = traffic
+        .closure_gets
+        .lock()
+        .map_err(|_| anyhow::anyhow!("request counters"))?
+        .clone();
+    traffic.deny_pins.store(0, Ordering::Relaxed);
+    traffic.deny_packs.store(1, Ordering::Relaxed);
+    traffic
+        .closure_gets
+        .lock()
+        .map_err(|_| anyhow::anyhow!("request counters"))?
+        .clear();
+    let (result, summary) = fx.prune(&admin, 0).await?;
+    assert!(result.is_err());
+    assert_eq!(summary.versions, 0);
+    assert!(
+        summary
+            .destinations
+            .iter()
+            .any(|at| at.reasons.iter().any(|r| r.contains("pack deletion")))
+    );
+    let resumed_proof = traffic
+        .closure_gets
+        .lock()
+        .map_err(|_| anyhow::anyhow!("request counters"))?
+        .clone();
+    assert!(!resumed_proof.is_empty());
+    assert!(
+        resumed_proof
+            .iter()
+            .all(|(key, count)| *count == 1 && clean_proof.contains_key(key))
+    );
+    traffic.deny_packs.store(0, Ordering::Relaxed);
+    traffic
+        .closure_gets
+        .lock()
+        .map_err(|_| anyhow::anyhow!("request counters"))?
+        .clear();
+    let (result, summary) = fx.prune(&admin, 0).await?;
+    result?;
+    assert!(summary.destinations.iter().any(|at| at.packs > 0));
+    assert_eq!(
+        *traffic
+            .closure_gets
+            .lock()
+            .map_err(|_| anyhow::anyhow!("request counters"))?,
+        resumed_proof
+    );
+    assert_eq!(fx.catalog()?.latest_version()?, Some(3));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_refuses_aws_override_and_missing_admin_before_s3_requests() -> Result<()> {
+    const CHILD: &str = "BACKUP_PRUNE_REFUSAL_CONFIG";
+    if let Some(cfg) = std::env::var_os(CHILD) {
+        let cfg = PathBuf::from(cfg);
+        let rejected = actions::prune::handle(
+            Action::Prune {
+                name: "t".into(),
+                policy: crate::engine::prune::Retention::default(),
+                min_dead_percent: 50,
+                max_repack: 0,
+                s3_admin_config: std::env::var_os("BACKUP_PRUNE_REFUSAL_ADMIN").map(PathBuf::from),
+                deep: false,
+                dry_run: false,
+                wait: false,
+            },
+            &GlobalArgs::new(&cfg, true),
+        )
+        .await
+        .err()
+        .context("prune unexpectedly succeeded")?;
+        let expected = if std::env::var_os("AWS_ACCESS_KEY_ID").is_some() {
+            "Unset AWS_ACCESS_KEY_ID"
+        } else {
+            "S3 prune requires --s3-admin-config"
+        };
+        assert!(format!("{rejected:#}").contains(expected), "{rejected:#}");
+        return Ok(());
+    }
+
+    let fx = Fixture::new()?;
+    let admin = fx.admin()?;
+    let traffic = Traffic::watch(&fx);
+    for overridden in [false, true] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "live_prune_refuses_aws_override_and_missing_admin_before_s3_requests",
+                "--nocapture",
+            ])
+            .env(CHILD, &fx.config)
+            .env_remove("BACKUP_PRUNE_REFUSAL_ADMIN")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY");
+        if overridden {
+            child
+                .env("AWS_ACCESS_KEY_ID", "")
+                .env("BACKUP_PRUNE_REFUSAL_ADMIN", &admin);
+        }
+        let output = child.output()?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+    assert_eq!(traffic.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
     Ok(())
 }

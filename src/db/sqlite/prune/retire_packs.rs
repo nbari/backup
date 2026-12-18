@@ -44,8 +44,6 @@ const LIVE: &str = "INSERT OR IGNORE INTO Live
     SELECT cc.chunk_id FROM LiveContents AS live
     CROSS JOIN catalog.ContentChunks AS cc USING (content_id)";
 
-const BARRIER: &str = "SELECT prune_barrier_gen FROM catalog.Destinations WHERE dest_id = ?1";
-
 const CREDIT: &str = "SELECT coalesce(min(coalesce(p.gen, 0)), 0)
     FROM catalog.Destinations AS d
     LEFT JOIN catalog.PublicationHeads AS h ON h.dest_id = d.dest_id AND h.gen = d.acked_gen
@@ -114,6 +112,10 @@ const CANDIDATES: &str = "SELECT hash, len FROM Retiring
 
 const RETIREMENT_COUNTS: &str = "SELECT count(*), coalesce(sum(gen <= ?1), 0) FROM Retiring";
 
+const DELETED: &str = "SELECT count(*), coalesce(sum(r.len), 0) FROM Retiring AS r
+    WHERE NOT EXISTS (SELECT 1 FROM catalog.PackCopies AS pc
+       WHERE pc.pack_id = r.pack_id AND pc.dest_id = ?1 AND pc.state = 'retiring')";
+
 pub(crate) struct PackRetirements(Connection);
 
 impl SqliteCatalog {
@@ -140,8 +142,11 @@ impl SqliteCatalog {
 }
 
 impl PackRetirements {
-    pub(crate) fn barrier(&self, dest: i64) -> Result<i64> {
-        Ok(self.0.query_row(BARRIER, [dest], |row| row.get(0))?)
+    pub(crate) fn deleted(&self, dest: i64) -> Result<(u64, u64)> {
+        let (packs, bytes): (i64, i64) = self
+            .0
+            .query_row(DELETED, [dest], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok((u64::try_from(packs)?, u64::try_from(bytes)?))
     }
 
     pub(crate) fn credit(&self) -> Result<i64> {
@@ -238,7 +243,6 @@ fn retirement_proof_uses_indexed_pages_and_joins() -> Result<()> {
             KEPT,
             CONTENTS,
             LIVE,
-            BARRIER,
             CREDIT,
             SEALS,
             COVERAGE,
@@ -252,6 +256,7 @@ fn retirement_proof_uses_indexed_pages_and_joins() -> Result<()> {
             ACCEPT,
             CANDIDATES,
             RETIREMENT_COUNTS,
+            DELETED,
         ]
         .map(|sql| (sql, sql)),
     )

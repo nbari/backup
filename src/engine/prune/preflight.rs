@@ -2,13 +2,13 @@
 
 use crate::{
     db::sqlite::{Destination, SqliteCatalog},
-    engine::{destination, lock::CatalogLock, scratch::SCRATCH_PREFIX, wkey},
+    engine::{destination, lock::CatalogLock, publish::Outlet, scratch::SCRATCH_PREFIX, wkey},
     storage::{
         BlobStore, DestinationKind, Namespace, ObjectKey, Store,
         s3::{
             S3Store,
             error::{Kind, S3Error},
-            open,
+            open as s3_open,
             target::S3Target,
         },
         spool::Spooled,
@@ -28,13 +28,98 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) async fn check(
+pub(super) struct Admitted {
+    pub(super) catalog: SqliteCatalog,
+    pub(super) key: Arc<CatalogKey>,
+    pub(super) public: x25519_dalek::PublicKey,
+    entries: Vec<(Destination, String, Store, Option<destination::Tip>)>,
+}
+
+impl Admitted {
+    pub(super) fn outlets(&self) -> Result<Vec<Outlet<'_>>> {
+        self.entries
+            .iter()
+            .map(|(dest, label, store, tip)| {
+                Ok(Outlet {
+                    dest_id: dest.id,
+                    name: label,
+                    store,
+                    ident: dest.ident.context("missing authenticated marker")?,
+                    seen: tip.as_ref().map_or(0, |tip| tip.generation.get()),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn raised_tip(&self) -> bool {
+        self.entries.iter().any(|(dest, _, _, tip)| {
+            tip.as_ref().is_some_and(|tip| {
+                dest.heads
+                    .floor
+                    .is_none_or(|(floor, _)| floor < tip.generation.get())
+            })
+        })
+    }
+
+    pub(super) async fn prove(&mut self, config: &Path, name: &str) -> Result<()> {
+        let staging = staging(config, name);
+        for (dest, label, store, _) in &self.entries {
+            let ident = dest
+                .ident
+                .context("missing authenticated destination identity")?;
+            prove_delete(store, &staging, ident)
+                .await
+                .with_context(|| format!("Cannot prove deletion at {label}"))?;
+        }
+        for (dest, label, store, tip) in &mut self.entries {
+            *tip = destination::pin_and_fence(&self.catalog, dest, store, &self.key)
+                .await
+                .with_context(|| format!("Cannot recheck {label} after preflight"))?
+                .1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn persist_floors(&self, catalog: &SqliteCatalog) -> Result<()> {
+        for (dest, _, _, tip) in &self.entries {
+            if let Some(tip) = tip
+                && dest
+                    .heads
+                    .floor
+                    .is_none_or(|(floor, _)| floor < tip.generation.get())
+            {
+                catalog.raise_floor(dest.id, tip.generation.get(), &tip.digest)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn staging(config: &Path, name: &str) -> std::path::PathBuf {
+    config.join(format!("{SCRATCH_PREFIX}prune-{name}"))
+}
+
+#[cfg(test)]
+async fn check(
     config: &Path,
     name: &str,
     admin: Option<&Path>,
     lock: Arc<CatalogLock>,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<()> {
+    open(config, name, admin, lock, ask)
+        .await?
+        .prove(config, name)
+        .await
+}
+
+pub(super) async fn open(
+    config: &Path,
+    name: &str,
+    admin: Option<&Path>,
+    lock: Arc<CatalogLock>,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<Admitted> {
     lock.ensure_covers(config, name)?;
     let catalog = SqliteCatalog::open_to_read(&config.join(format!("{name}.db")))?;
     let destinations = catalog.destinations()?;
@@ -49,17 +134,20 @@ pub(crate) async fn check(
         Some(keys) => keys.catalog_key,
         None => wkey::derive_keys(name, &public, ask)?.catalog_key,
     };
-    let stores = authenticate(&catalog, &destinations, stores, &key).await?;
-    let staging = config.join(format!("{SCRATCH_PREFIX}prune-{name}"));
-    for (dest, store) in destinations.iter().zip(&stores) {
-        let ident = dest
-            .ident
-            .context("missing authenticated destination identity")?;
-        prove_delete(store, &staging, ident)
+    let mut entries = Vec::with_capacity(stores.len());
+    for (dest, store) in destinations.into_iter().zip(stores) {
+        let label = dest.label();
+        let (store, tip) = destination::pin_and_fence(&catalog, &dest, &store, &key)
             .await
-            .with_context(|| format!("Cannot prove deletion at {}", dest.label()))?;
+            .with_context(|| format!("Cannot admit {label}"))?;
+        entries.push((dest, label, store, tip));
     }
-    Ok(())
+    Ok(Admitted {
+        catalog,
+        key: Arc::new(key),
+        public,
+        entries,
+    })
 }
 
 fn open_stores(
@@ -100,27 +188,11 @@ fn open_store(dest: &Destination, namespace: &Namespace, admin: Option<&Path>) -
         return Ok(Store::S3(S3Store::for_prune(
             &parsed,
             namespace,
-            &open::config_file(),
+            &s3_open::config_file(),
             admin,
         )?));
     }
     Store::open(dest.kind, &dest.target, namespace)?.context("the destination is detached")
-}
-
-async fn authenticate(
-    catalog: &SqliteCatalog,
-    destinations: &[Destination],
-    stores: Vec<Store>,
-    key: &CatalogKey,
-) -> Result<Vec<Store>> {
-    let mut pinned = Vec::with_capacity(stores.len());
-    for (dest, store) in destinations.iter().zip(stores) {
-        let (store, _) = destination::pin_and_fence(catalog, dest, &store, key)
-            .await
-            .with_context(|| format!("Cannot admit {}", dest.label()))?;
-        pinned.push(store);
-    }
-    Ok(pinned)
 }
 
 const CANARY_LEN: usize = 16;

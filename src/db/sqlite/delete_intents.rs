@@ -97,14 +97,11 @@ fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
     format!("{dir}/{}/{hex}", hex.get(..2).unwrap_or_default())
 }
 
-#[cfg(test)]
 const PENDING_PACKS: &str = "SELECT count(*) FROM DeleteIntents
     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'pack'";
 
-#[cfg(test)]
 const DEACTIVATE_PACK_DELETE: &str = "UPDATE DeleteIntents SET active = 0 WHERE intent_id = ?1";
 
-#[cfg(test)]
 const CLEAR_PACK_BARRIER: &str = "UPDATE Destinations AS d SET prune_barrier_gen = 0
     WHERE dest_id = ?1 AND ident = ?2 AND prune_barrier_gen > 0
       AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE dest_id = d.dest_id AND state = 'retiring')
@@ -112,7 +109,6 @@ const CLEAR_PACK_BARRIER: &str = "UPDATE Destinations AS d SET prune_barrier_gen
           WHERE ident = d.ident AND active = 1 AND state = 'pending' AND kind = 'pack')";
 
 impl SqliteCatalog {
-    #[cfg(test)]
     pub(crate) fn pending_pack_deletes(&self, ident: [u8; 16]) -> Result<u64> {
         let count: i64 = self
             .pool
@@ -122,7 +118,6 @@ impl SqliteCatalog {
     }
 
     /// Give up stopped pack intents whose current proof was refused.
-    #[cfg(test)]
     pub(crate) fn deactivate_pack_deletes(
         &self,
         page: &[DeleteIntent],
@@ -143,7 +138,6 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn clear_pack_barrier(&self, dest: i64, ident: [u8; 16]) -> Result<()> {
         self.pool
             .get()?
@@ -152,7 +146,6 @@ impl SqliteCatalog {
     }
 
     /// Allocate a never-reused attempt and commit a batch before dispatch.
-    #[cfg(test)]
     pub(crate) fn record_archival_deletes(
         &self,
         dest: i64,
@@ -174,7 +167,6 @@ impl SqliteCatalog {
     }
 
     /// Active head deletions that a stopped cleanup can resume.
-    #[cfg(test)]
     pub(crate) fn pending_head_deletes(&self, ident: [u8; 16]) -> Result<u64> {
         let count: i64 = self.pool.get()?.query_row(
             "SELECT count(*) FROM DeleteIntents
@@ -188,7 +180,6 @@ impl SqliteCatalog {
     /// Give up every pending delete of a head of generation `older` or above
     /// at the marker, with the reason: such a head is retained, pending or
     /// the newest, and no delete of it is ever sent. How many there were.
-    #[cfg(test)]
     pub(crate) fn refuse_head_deletes(
         &self,
         ident: [u8; 16],
@@ -224,7 +215,6 @@ impl SqliteCatalog {
     }
 
     /// Stop a sweep intent whose name is now pinned or too young to delete.
-    #[cfg(test)]
     pub(crate) fn deactivate_sweep_intent(
         &self,
         intent: &DeleteIntent,
@@ -254,7 +244,6 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn pending_sweep_deletes(&self, ident: [u8; 16], kind: &str) -> Result<u64> {
         ensure!(kind == "manifest" || kind == "piece", "not a sweep family");
         let count: i64 = self.pool.get()?.query_row(
@@ -267,6 +256,7 @@ impl SqliteCatalog {
     }
 
     /// Commit a bounded batch before touching any object. The caller holds the catalog lock.
+    #[cfg(test)]
     pub(crate) fn record_delete_intents(
         &self,
         dest: i64,
@@ -339,6 +329,7 @@ fn record_batch(
 
 impl SqliteCatalog {
     /// Read at most `limit` rows after a stable journal key.
+    #[cfg(test)]
     pub(crate) fn delete_intents_page(
         &self,
         ident: [u8; 16],
@@ -484,11 +475,13 @@ impl SqliteCatalog {
     }
 
     /// Record a refusal or uncertainty without changing a pending intent.
+    #[cfg(test)]
     pub(crate) fn note_delete_failure(&self, intent: &DeleteIntent, reason: &str) -> Result<()> {
         self.note_delete_page(std::slice::from_ref(intent), reason)
     }
 
     /// Settle only after the store has proved absence, while the marker is active.
+    #[cfg(test)]
     pub(crate) fn settle_delete_intent(&self, dest: i64, intent: &DeleteIntent) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

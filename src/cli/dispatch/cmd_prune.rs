@@ -29,6 +29,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .context("Missing dead byte percentage")?,
         max_repack: count("max-repack")?,
         s3_admin_config: matches.get_one("s3-admin-config").cloned(),
+        deep: matches.get_flag("deep"),
         wait: matches.get_flag("wait"),
         dry_run: matches.get_flag("dry-run"),
     })

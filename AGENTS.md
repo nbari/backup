@@ -152,7 +152,7 @@ its names were seen (read or given it), at most 65,536 at once. A restore goes t
 the names of a content one set at a time, and gives a name the file of the
 first name of its set it put in place on that volume (`Output::link`: the
 file held open, linked in the staging, checked to be that file, put in
-place like a file), and writes it apart where it cannot. Pruning is not there yet.
+place like a file), and writes it apart where it cannot.
 
 Each regular file names a row in `Contents`. Its ordered `ContentChunks`
 manifest covers its size with dense sequence numbers and contiguous offsets.
@@ -468,8 +468,42 @@ requires a fresh publication. `state::sweep` removes obsolete local files
 after a resume, publication or destination edit. The cleanup runs under the
 lock through `Recorder::call` for resume and publication, and inline through
 `Recorder::call_inline` for edit. A run skips that directory,
-and `new` refuses a name that has one. Published objects stay at the
-destination.
+and `new` refuses a name that has one. Prune can reclaim old published
+objects after it proves the retained closures.
+
+`prune` takes the writer lock before opening the catalog. It pins every
+configured destination, authenticates its marker and fences its tip. It uses
+the catalog key from the cache or derives it in memory. S3 requires a private
+`--s3-admin-config` with a different key at the same place and both AWS
+credential override variables unset, even if their value would be empty.
+Before changing the catalog, prune proves deletion with a journaled canary at
+every destination, including the S3 Object Lock and version checks, and
+rechecks the markers and tips. A read-only check can finish a prune that has
+no committed work, retention changes, or aged unpinned catalog objects
+without sending a create or delete.
+
+Prune reconciles pack writes and resumes pending publications, then settles
+earlier retirements and delete intents. With a positive rule it marks the
+union of kept versions using one time, always keeps the latest completed
+ID, checks counted coverage, repacks selected mixed copies and confirms their
+baseline before committing retention. The expired IDs remain as pruned rows
+to preserve interval endpoints. Each destination keeps enough counted data
+to restore the kept versions. Prune publishes retirement barriers, removes
+older heads, sweeps unreachable catalog objects, and proves retiring packs
+can go. Each pass uses the same marker-pinned stores. If the survivor proof
+requires newer retained catalogs, prune can repeat those stages within two
+barrier publications for the invocation. A stopped pass resumes with fresh
+proof even without a policy. A failure at one destination does not stop
+another destination from cleaning up its catalog. A failed proof of credit
+or surviving data keeps the pack deletes that depend on it pending.
+
+`prune --dry-run` uses one read-only catalog snapshot and private scratch.
+It streams expired versions, pack candidates and repack input costs, recorded
+work and the pins in available local closure evidence. It opens no destination
+and takes no writer lock. Live prune reports expired versions, deleted packs
+and bytes, heads removed, catalog objects swept, and why work remains. Age
+alone is a successful deferral. Unsettled work that needs attention returns
+status 1, and a busy lock returns 75.
 
 Each marker retains the local checked state of its two latest acknowledged
 heads. `PublicationHeads.retained` selects them, and `closure_valid` is cleared
@@ -484,7 +518,7 @@ up, leaves no closure retained at the marker valid, and makes the next
 publication a fresh one that inherits nothing; credit stays until
 `verify --repair` withdraws it. An uncertain read leaves the attempt pending. Floors and exact head evidence remain on record.
 
-The test-gated catalog sweep follows completed older-head removal. It checks
+The catalog sweep follows completed older-head removal. It checks
 that every head left at a marker belongs to a retained or pending closure,
 including names that typed inventory cannot classify. It pins manifests and
 pieces from the checked local state of both retained heads, pending attempts
@@ -500,8 +534,10 @@ under the same lock. It takes the head report for the retained pair and fences
 the marker and tip. A retiring copy can go only when the kept versions remain
 held and sealed there, both retained heads there cover the retirement, and
 every other configured marker has valid credit at least that old. Cleanup
-checks both closures again. It selects one encoding from a counted copy
-recorded by the older head for each live chunk in the retiring packs. The
+uses the head cleanup proof for that exact pair, checks that the objects
+are still present, and proves the closures again on a later invocation. It
+selects one encoding from a counted copy recorded by the older head for each
+live chunk in the retiring packs. The
 selection is indexed in scratch and grouped by survivor pack. It checks
 digests in merged ranges or in the whole pack when most of it is needed.
 A later survivor raises the publication barrier for a later pass. A failed
@@ -513,8 +549,7 @@ that fails the gate is given up with its reason. Pack dispatch sends the
 proved intents by name. A settled copy is deleted on record and pins
 nothing: once no other copy and no write of the pack is left, its map goes in
 that transaction with the encodings and wraps nothing else uses. The barrier clears after the last retiring copy and pending
-pack intent are settled. Live prune still stops after preflight, and run
-and repair do not send archival deletes.
+pack intent are settled. Run and repair do not send archival deletes.
 
 `verify` checks the credited head, manifest and mapped pieces
 (`check_credited`), by size with a read to confirm a mismatch, or by digest
@@ -529,7 +564,7 @@ it refused through `identified_store`, and defers writes there until
 admission. `without_latest_catalog` checks the latest version by the seal rule.
 
 A command that writes to a catalog or to a destination works under the backup's
-lock (`CatalogLock` in `src/engine/lock.rs`): `run` and `verify --repair` are
+lock (`CatalogLock` in `src/engine/lock.rs`): `prune`, `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`
 take it themselves. Commands that only read take no lock and open the catalog with
 `SqliteCatalog::open_to_read` (read-only, no change of journal mode); a `verify`

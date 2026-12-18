@@ -4,38 +4,60 @@ use crate::{
         globals::GlobalArgs,
     },
     db::sqlite::PruneRecord,
-    engine::prune::{Retention, open_catalog, preflight, preview},
+    engine::{
+        prune::{self, Event, RepackLimits, Request, Retention, open_catalog, preview_with_limits},
+        publish::preview_closure,
+    },
+    storage::{ObjectKey, spool::Scratch},
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use jiff::Timestamp;
 use std::{
     io::{self, Write},
     sync::Arc,
 };
 
-/// Preview retention or prove that live prune can use each destination.
+/// Preview or apply retention and settle archival deletes.
 ///
 /// # Errors
-/// Returns an error for live prune or if the catalog or output cannot be accessed.
+/// Returns an error when the lock, preflight or prune fails, or work needs another pass.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     if let Action::Prune {
         name,
+        policy,
+        min_dead_percent,
+        max_repack,
         s3_admin_config,
+        deep,
         wait,
         dry_run: false,
-        ..
     } = action
     {
         let lock = lock_backup(globals, &name, wait).await?;
-        preflight::check(
-            &globals.home,
-            &name,
-            s3_admin_config.as_deref(),
+        let request = Request {
+            config: &globals.home,
+            name: &name,
+            admin: s3_admin_config.as_deref(),
+            policy: &policy,
+            deep,
+            limits: RepackLimits {
+                min_dead_percent,
+                max_repack,
+            },
+        };
+        return prune::run(
+            &request,
             Arc::new(lock),
             ask_phrase(&globals.home, &name),
+            |event| {
+                if globals.quiet {
+                    Ok(())
+                } else {
+                    print_live(event, &mut io::stdout().lock())
+                }
+            },
         )
-        .await?;
-        bail!("Prune preflight passed. Live prune is unavailable.");
+        .await;
     }
     if globals.quiet {
         handle_to(action, globals, io::sink())
@@ -44,64 +66,190 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     }
 }
 
+fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
+    match event {
+        Event::Phase(phase) => writeln!(output, "{phase}")?,
+        Event::Summary(summary) => {
+            writeln!(output, "Removed {} version(s).", summary.versions)?;
+            if let Some(reason) = &summary.retention_pending {
+                writeln!(output, "Retention pending ({reason})")?;
+            }
+            for at in &summary.destinations {
+                writeln!(
+                    output,
+                    "{} removed {} pack(s) ({} bytes), {} head(s), and {} catalog object(s).",
+                    at.label, at.packs, at.bytes, at.heads, at.catalog
+                )?;
+                writeln!(
+                    output,
+                    "  Retained {} witness head(s), {} other head(s), and {} pinned catalog object(s).",
+                    at.witnesses, at.foreign_heads, at.pinned
+                )?;
+                if at.young > 0 {
+                    writeln!(
+                        output,
+                        "  Deferred {} young catalog object(s) until the staging window passes.",
+                        at.young
+                    )?;
+                }
+                if at.kept_packs + at.deferred_packs > 0 {
+                    writeln!(
+                        output,
+                        "  Kept {} retiring pack(s) and deferred {}.",
+                        at.kept_packs, at.deferred_packs
+                    )?;
+                }
+                for reason in &at.reasons {
+                    writeln!(output, "  Pending ({reason})")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_to(action: Action, globals: &GlobalArgs, mut output: impl Write) -> Result<()> {
     let Action::Prune {
         name,
         policy,
+        min_dead_percent,
+        max_repack,
         dry_run: true,
         ..
     } = action
     else {
         return Err(anyhow!("Expected a prune action"));
     };
-    print_preview(&name, &policy, globals, &mut output)
+    let limits = RepackLimits {
+        min_dead_percent,
+        max_repack,
+    };
+    print_preview(&name, &policy, &limits, globals, &mut output)
 }
 
 fn print_preview(
     name: &str,
     policy: &Retention,
+    limits: &RepackLimits,
     globals: &GlobalArgs,
     output: &mut impl Write,
 ) -> Result<()> {
     let catalog = open_catalog(&globals.home, name)?;
+    let scratch = Scratch::ready(std::env::temp_dir())?;
     let mut any_expired = false;
     writeln!(output, "Prune dry run for \"{name}\"")?;
-    preview(&catalog, policy, Timestamp::now(), |record| {
-        match record {
-            PruneRecord::Version {
-                id, completed_at, ..
-            } => {
-                let time = Timestamp::from_second(completed_at).map_or_else(
-                    |_| format!("{completed_at} Unix seconds"),
-                    |time| time.to_string(),
-                );
-                writeln!(output, "Would remove version {id} (completed {time})")?;
-                any_expired = true;
-            }
-            PruneRecord::Destination {
-                label,
-                write_intents,
-                pending_heads,
-                acknowledged,
-            } => {
-                writeln!(
-                    output,
-                    "{label} has {write_intents} pending pack writes and {pending_heads} pending publication heads"
-                )?;
-                if let Some(generation) = acknowledged {
-                    writeln!(
-                        output,
-                        "  Recorded catalog credit for generation {generation}"
-                    )?;
-                }
-            }
-        }
-        Ok(())
+    writeln!(
+        output,
+        "Policy candidates after settlement, based on the catalog (reconciled writes may change these estimates)."
+    )?;
+    preview_with_limits(&catalog, policy, limits, Timestamp::now(), |record| {
+        any_expired |= matches!(record, PruneRecord::Version { .. });
+        preview_record(record, (&globals.home, name), &scratch, output)
     })?;
     if !any_expired {
         writeln!(output, "No versions would be removed.")?;
     }
-    writeln!(output, "Pack reclamation estimates are unavailable.")?;
+    Ok(())
+}
+
+fn preview_record(
+    record: PruneRecord,
+    at: (&std::path::Path, &str),
+    scratch: &Scratch,
+    output: &mut impl Write,
+) -> Result<()> {
+    match record {
+        PruneRecord::Version {
+            id, completed_at, ..
+        } => {
+            let time = Timestamp::from_second(completed_at).map_or_else(
+                |_| format!("{completed_at} Unix seconds"),
+                |time| time.to_string(),
+            );
+            writeln!(output, "Would remove version {id} (completed {time})")?;
+        }
+        PruneRecord::Destination {
+            label,
+            write_intents,
+            pending_heads,
+            acknowledged,
+            barrier,
+        } => {
+            writeln!(
+                output,
+                "{label} has {write_intents} pending pack writes and {pending_heads} pending publication heads"
+            )?;
+            if let Some(generation) = acknowledged {
+                writeln!(
+                    output,
+                    "  Recorded catalog credit for generation {generation}"
+                )?;
+            }
+            if barrier > 0 {
+                writeln!(
+                    output,
+                    "  Retention requires publication through generation {barrier}"
+                )?;
+            }
+        }
+        PruneRecord::Unreferenced => writeln!(
+            output,
+            "The policy would clear unreferenced catalog entries or contents."
+        )?,
+        PruneRecord::Pack {
+            label,
+            hash,
+            len,
+            dead,
+            action,
+        } => {
+            let key = ObjectKey::Pack(hash, len);
+            if dead == 0 {
+                writeln!(output, "{label} {action} {key} ({len} bytes)")?;
+            } else {
+                writeln!(
+                    output,
+                    "{label} {action} {key} ({len} input bytes, {dead} dead bytes)"
+                )?;
+            }
+        }
+        PruneRecord::Intent {
+            label,
+            name,
+            reason,
+        } => {
+            writeln!(
+                output,
+                "{label} has a pending delete of {name}{}",
+                reason.map_or_else(String::new, |reason| format!(" ({reason})"))
+            )?;
+        }
+        PruneRecord::Closure {
+            label,
+            dest,
+            generation,
+            state,
+            manifest,
+            evidence,
+        } => {
+            writeln!(
+                output,
+                "{label} records a {evidence} closure at generation {generation}"
+            )?;
+            let unavailable =
+                preview_closure(at, scratch, (dest, generation, state, manifest), |key| {
+                    writeln!(output, "  Closure pins {key}")?;
+                    Ok(())
+                })?;
+            if let Some(reason) = unavailable {
+                writeln!(
+                    output,
+                    "  Recorded {} ({reason})",
+                    ObjectKey::CatalogManifest(manifest)
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -281,6 +429,8 @@ mod tests {
             output.contains("Recorded catalog credit for generation"),
             "{output}"
         );
+        assert!(output.contains("would retire pack"), "{output}");
+        assert!(output.contains("Closure pins"), "{output}");
         assert_eq!(fs::read(&backup.db_path)?, catalog_before);
         assert_eq!(tree(&dest)?, dest_before);
 

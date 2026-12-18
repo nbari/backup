@@ -605,7 +605,6 @@ async fn check_credited(
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) async fn checked_retention_credit(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,

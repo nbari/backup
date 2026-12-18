@@ -510,7 +510,6 @@ impl SqliteCatalog {
         Ok(intents)
     }
 
-    #[cfg(test)]
     pub(crate) fn intended_packs_page(
         &self,
         dest_id: i64,

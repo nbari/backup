@@ -1,6 +1,6 @@
 //! Sweep aged catalog objects outside every checked retained or pending closure.
 
-use super::{HeadCleanupReport, delete};
+use super::{delete, heads::HeadCleanupReport};
 use crate::{
     db::sqlite::{PendingSweepClosure, SqliteCatalog, SweepClosure},
     engine::{
@@ -20,6 +20,7 @@ use std::sync::{
 /// Counts and the first reason a marker's catalog object sweep remains open.
 #[derive(Debug, Default)]
 pub(crate) struct CatalogSweepReport {
+    #[cfg(test)]
     pub dest_id: i64,
     pub removed: u64,
     pub kept: u64,
@@ -164,87 +165,107 @@ impl Index {
     }
 }
 
-/// Sweep one marker only after its head report says that cleanup completed.
-/// The caller holds the backup lock and supplies admitted outlets.
-pub(crate) async fn sweep_catalog_objects(
-    publisher: &Publisher<'_>,
-    outlets: &[Outlet<'_>],
-    heads: &[HeadCleanupReport],
-) -> Result<Vec<CatalogSweepReport>> {
-    let mut reports = Vec::with_capacity(outlets.len());
-    for outlet in outlets {
-        let mut report = CatalogSweepReport {
-            dest_id: outlet.dest_id,
-            ..Default::default()
-        };
-        let head = heads.iter().find(|at| at.dest_id == outlet.dest_id);
-        if !head.is_some_and(|at| {
-            at.reason.is_none()
-                && at.kept_witnesses == 2
-                && at.kept_invalid == 0
-                && at.kept_newer == 0
-                && at.deferred == 0
-        }) {
-            report.deferred_heads = 1;
-            report.reason = Some("head cleanup is incomplete or a foreign head remains".into());
-            reports.push(report);
-            continue;
-        }
-        let index = Index::new(publisher)?;
-        if let Some(reason) = pin_closures(publisher, outlet, &index).await? {
-            report.reason = Some(reason);
-            reports.push(report);
-            continue;
-        }
-        report.deferred_heads = unknown_heads(outlet, &index).await?;
-        if report.deferred_heads > 0 {
-            report.reason = Some("a head outside the retained or pending closures remains".into());
-            reports.push(report);
-            continue;
-        }
-        for (family, objects, kind) in [
-            (1, CatalogObjects::Manifests, "manifest"),
-            (2, CatalogObjects::Pieces, "piece"),
-        ] {
-            inventory(outlet, &index, family, objects).await?;
-            let (kept, young) = index.counts(family)?;
-            report.kept += kept;
-            report.deferred_young += young;
-            if let Some(reason) =
-                sweep_family(publisher, outlet, &index, family, kind, &mut report).await?
-            {
-                report.reason = Some(reason);
-                break;
-            }
-        }
-        reports.push(report);
-    }
-    Ok(reports)
-}
-
-async fn pin_closures(
+/// A sweep uses the exact retained pair proved by this pass's head cleanup.
+pub(super) async fn sweep_at(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
-    index: &Index,
-) -> Result<Option<String>> {
+    head: &HeadCleanupReport,
+    report: &mut CatalogSweepReport,
+) -> Result<()> {
+    if head.kept_invalid > 0 || head.kept_newer > 0 || head.deferred > 0 {
+        report.deferred_heads = (head.kept_invalid + head.kept_newer + head.deferred).max(1);
+        report.reason = Some("head cleanup is incomplete or a foreign head remains".into());
+        return Ok(());
+    }
     let id = outlet.dest_id;
     let pair = publisher
         .recorder
         .call(move |db| db.retained_closures(id))
         .await?;
-    if pair.len() != 2 || pair.iter().any(|at| !at.valid) {
-        return Ok(Some("two valid retained closures are required".into()));
+    if !head.matches(outlet, &pair) {
+        report.deferred_heads = 1;
+        report.reason = Some("head cleanup is incomplete for the retained pair".into());
+        return Ok(());
     }
-    for at in pair {
+    let index = Index::new(publisher)?;
+    head.visit_proved(|key, _| index.pin(&key))?;
+    if let Some(reason) = pin_pending(publisher, outlet, &index).await? {
+        report.reason = Some(reason);
+        return Ok(());
+    }
+    report.deferred_heads = unknown_heads(outlet, &index).await?;
+    if report.deferred_heads > 0 {
+        report.reason = Some("a head outside the retained or pending closures remains".into());
+        return Ok(());
+    }
+    for (family, objects, kind) in FAMILIES {
+        inventory(outlet, &index, family, objects).await?;
+        let (kept, young) = index.counts(family)?;
+        report.kept += kept;
+        report.deferred_young += young;
+        if let Some(reason) = sweep_family(publisher, outlet, &index, family, kind, report).await? {
+            report.reason = Some(reason);
+            break;
+        }
+    }
+    Ok(())
+}
+
+const FAMILIES: [(i64, CatalogObjects, &str); 2] = [
+    (1, CatalogObjects::Manifests, "manifest"),
+    (2, CatalogObjects::Pieces, "piece"),
+];
+
+/// A read-only fast path for an invocation with no local work. Any
+/// unfamiliar head or aged unpinned object goes through regular preflight.
+pub(super) async fn already_clean(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    report: &mut CatalogSweepReport,
+) -> Result<Option<u64>> {
+    let index = Index::new(publisher)?;
+    let id = outlet.dest_id;
+    let pair = publisher
+        .recorder
+        .call(move |db| db.retained_closures(id))
+        .await?;
+    if pair.iter().any(|at| !at.valid) {
+        return Ok(None);
+    }
+    for at in &pair {
         let closure = SweepClosure {
             generation: at.publication.generation,
             state_digest: at.publication.state_digest,
             manifest: at.publication.manifest,
         };
-        if let Some(reason) = pin_closure(publisher, outlet, index, closure, true).await? {
-            return Ok(Some(reason));
+        if pin_closure(publisher, outlet, &index, closure, true)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
         }
     }
+    if unknown_heads(outlet, &index).await? > 0 {
+        return Ok(None);
+    }
+    for (family, objects, _) in FAMILIES {
+        inventory(outlet, &index, family, objects).await?;
+        if !index.candidates(family, &[])?.is_empty() {
+            return Ok(None);
+        }
+        let (kept, young) = index.counts(family)?;
+        report.kept += kept;
+        report.deferred_young += young;
+    }
+    Ok(Some(u64::try_from(pair.len())?))
+}
+
+async fn pin_pending(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    index: &Index,
+) -> Result<Option<String>> {
+    let id = outlet.dest_id;
     let mut after = 0;
     loop {
         let page = publisher
@@ -465,6 +486,24 @@ fn reprove_pending(
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn sweep_catalog_objects(
+    publisher: &Publisher<'_>,
+    outlets: &[Outlet<'_>],
+    heads: &[HeadCleanupReport],
+) -> Result<Vec<CatalogSweepReport>> {
+    let mut reports = Vec::new();
+    for (outlet, head) in outlets.iter().zip(heads) {
+        let mut report = CatalogSweepReport {
+            dest_id: outlet.dest_id,
+            ..Default::default()
+        };
+        sweep_at(publisher, outlet, head, &mut report).await?;
+        reports.push(report);
+    }
+    Ok(reports)
 }
 
 #[cfg(test)]

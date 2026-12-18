@@ -2,10 +2,11 @@
 
 use super::{PruneRecord, visit_versions};
 use crate::db::sqlite::{
-    GENERATION_MAX, PackToCheck, SqliteCatalog, catalog_cache, catalog_uri, check::pages,
-    check_catalog_format, prune::LATEST_COMPLETED,
+    GENERATION_MAX, SqliteCatalog, catalog_cache, catalog_uri, check::pages, check_catalog_format,
+    prune::LATEST_COMPLETED,
 };
-use crate::storage::PackHash;
+#[cfg(test)]
+use crate::{db::sqlite::PackToCheck, storage::PackHash};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 mod proof;
 mod repack;
 pub(crate) use repack::RepackLimits;
+pub(super) use repack::plan_repack;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -90,32 +92,11 @@ impl SqliteCatalog {
             "PRAGMA main.synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA foreign_keys = ON;",
         )?;
         let scratch = scratch.canonicalize()?;
-        conn.execute(
-            "ATTACH DATABASE ?1 AS mark",
-            [catalog_uri(&scratch, "?mode=rw")],
-        )?;
-        conn.execute_batch("PRAGMA mark.journal_mode = OFF; PRAGMA mark.cache_size = -2048;")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(proof::SCHEMA)?;
+        prepare_mark(&conn, &scratch)?;
         let tx = conn.transaction()?;
         let data_version = data_version(&tx)?;
         check_ready(&tx)?;
-        let mut kept = tx.prepare("INSERT INTO mark.Kept VALUES (?1)")?;
-        let mut expired = tx.prepare("INSERT INTO mark.Expired VALUES (?1)")?;
-        visit_versions(&tx, &mut |record| {
-            if let PruneRecord::Version {
-                id,
-                completed_at,
-                latest,
-            } = record
-            {
-                let keep = keep(completed_at, latest)? || latest;
-                (if keep { &mut kept } else { &mut expired }).execute([id])?;
-            }
-            Ok(())
-        })?;
-        drop((kept, expired));
-        tx.execute_batch(MARK)?;
+        fill_mark(&tx, &mut keep)?;
         tx.commit()?;
         Ok(RetentionMark {
             conn,
@@ -123,6 +104,42 @@ impl SqliteCatalog {
             scratch,
         })
     }
+}
+
+pub(super) fn prepare_mark(conn: &Connection, scratch: &Path) -> Result<()> {
+    conn.execute(
+        "ATTACH DATABASE ?1 AS mark",
+        [catalog_uri(scratch, "?mode=rw")],
+    )?;
+    conn.execute_batch(
+        "PRAGMA mark.journal_mode = OFF; PRAGMA mark.synchronous = OFF;
+                        PRAGMA mark.cache_size = -2048;",
+    )?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(proof::SCHEMA)?;
+    Ok(())
+}
+
+pub(super) fn fill_mark(
+    tx: &Transaction<'_>,
+    keep: &mut impl FnMut(i64, bool) -> Result<bool>,
+) -> Result<()> {
+    let mut kept = tx.prepare("INSERT INTO mark.Kept VALUES (?1)")?;
+    let mut expired = tx.prepare("INSERT INTO mark.Expired VALUES (?1)")?;
+    visit_versions(tx, &mut |record| {
+        if let PruneRecord::Version {
+            id,
+            completed_at,
+            latest,
+        } = record
+        {
+            let keep = keep(completed_at, latest)? || latest;
+            (if keep { &mut kept } else { &mut expired }).execute([id])?;
+        }
+        Ok(())
+    })?;
+    tx.execute_batch(MARK)?;
+    Ok(())
 }
 
 fn check_ready(conn: &Connection) -> Result<()> {
@@ -157,6 +174,7 @@ fn data_version(conn: &Connection) -> Result<i64> {
 impl RetentionMark {
     /// Record which surviving counted copies passed the caller's inventory or
     /// digest check. A witness is tied to this snapshot, marker and pack key.
+    #[cfg(test)]
     pub(crate) fn check_witnesses(
         mut self,
         mut checked: impl FnMut(i64, [u8; 16], PackToCheck) -> Result<bool>,
@@ -197,6 +215,14 @@ impl RetentionMark {
         drop((stmt, record));
         tx.commit()?;
         Ok(self)
+    }
+
+    pub(crate) fn expired(&self) -> Result<u64> {
+        Ok(u64::try_from(self.conn.query_row(
+            "SELECT count(*) FROM mark.Expired",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?)?)
     }
 
     pub(crate) fn commit(mut self) -> Result<()> {

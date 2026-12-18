@@ -5,96 +5,49 @@ use anyhow::{Result, ensure};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{path::Path, time::Duration};
 
-/// Advance each admitted marker until its older retained head covers the
-/// retirement and kept seal threshold. A healthy marker needs at most two
-/// publications after its baseline.
-#[cfg(test)]
-#[allow(dead_code)] // The live command still stops after preflight.
-pub(crate) async fn publish_barriers(
-    publisher: &crate::engine::publish::Publisher<'_>,
-    outlets: &[crate::engine::publish::Outlet<'_>],
-) -> Result<crate::engine::publish::Published> {
-    let mut total = crate::engine::publish::Published::default();
-    for _ in 0..3 {
-        let mut waiting = Vec::new();
-        for outlet in outlets {
-            let id = outlet.dest_id;
-            let retained = publisher
-                .recorder
-                .call(move |catalog| catalog.retained_closures(id))
-                .await?;
-            for witness in retained.into_iter().filter(|at| at.valid) {
-                match crate::engine::publish::credited_closure(
-                    (publisher.config_dir, publisher.name),
-                    publisher.scratch,
-                    witness.publication,
-                )
-                .await
-                {
-                    crate::engine::publish::Evidence::Valid(_) => {}
-                    crate::engine::publish::Evidence::Lost => {
-                        let generation = witness.publication.generation;
-                        publisher
-                            .recorder
-                            .call(move |catalog| catalog.invalidate_retained(id, generation))
-                            .await?;
-                    }
-                    crate::engine::publish::Evidence::Unread(err) => return Err(err),
-                }
-            }
-            if !publisher
-                .recorder
-                .call(move |catalog| catalog.prune_barrier_met(id))
-                .await?
-            {
-                waiting.push(id);
-            }
-        }
-        if waiting.is_empty() {
-            break;
-        }
-        let selected: Vec<_> = outlets
-            .iter()
-            .filter(|outlet| waiting.contains(&outlet.dest_id))
-            .map(|outlet| crate::engine::publish::Outlet {
-                dest_id: outlet.dest_id,
-                name: outlet.name,
-                store: outlet.store,
-                ident: outlet.ident,
-                seen: outlet.seen,
-            })
-            .collect();
-        let result = crate::engine::publish::publish(publisher, &selected).await?;
-        if result.reached.is_empty() {
-            total.troubles.extend(result.troubles);
-            break;
-        }
-        total.reached.extend(result.reached);
-        total.troubles.extend(result.troubles);
-    }
-    Ok(total)
-}
-
-#[allow(dead_code)] // Prune still refuses after preflight; later work wires dispatch.
-pub(crate) mod delete;
-#[cfg(test)]
+mod delete;
 mod heads;
-#[cfg(test)]
-pub(crate) mod packs;
-#[cfg(test)]
-pub(crate) use heads::{HeadCleanupReport, remove_old_heads};
-#[cfg(test)]
+mod live;
+mod packs;
+mod preflight;
+mod repack;
 mod sweep;
-#[cfg(test)]
-#[allow(unused_imports)] // The live command stops after preflight.
-pub(crate) use sweep::{CatalogSweepReport, sweep_catalog_objects};
-pub(crate) mod preflight;
 
+pub(crate) use crate::db::sqlite::RepackLimits;
+pub(crate) use live::{Event, Request, run};
+
+#[cfg(test)]
+use heads::HeadCleanupReport;
+#[cfg(test)]
+use sweep::{CatalogSweepReport, sweep_catalog_objects};
 #[cfg(test)]
 mod tests_retention;
 
 #[cfg(test)]
-mod repack;
+async fn publish_barriers(
+    publisher: &crate::engine::publish::Publisher<'_>,
+    outlets: &[crate::engine::publish::Outlet<'_>],
+) -> Result<crate::engine::publish::Published> {
+    live::publish_barriers(publisher, outlets, &mut 3).await
+}
+
+#[cfg(test)]
+async fn remove_old_heads(
+    publisher: &crate::engine::publish::Publisher<'_>,
+    outlets: &[crate::engine::publish::Outlet<'_>],
+) -> Result<Vec<HeadCleanupReport>> {
+    crate::engine::publish::resume(publisher, outlets).await?;
+    let mut reports = heads::remove_old_heads(publisher, outlets, &[]).await;
+    if reports.iter().any(|r| {
+        r.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("witness gap"))
+    }) {
+        publish_barriers(publisher, outlets).await?;
+        reports = heads::remove_old_heads(publisher, outlets, &[]).await;
+    }
+    Ok(reports)
+}
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
@@ -119,28 +72,31 @@ pub(crate) fn open_catalog(config: &Path, name: &str) -> Result<SqliteCatalog> {
     SqliteCatalog::open_to_read(&path)
 }
 
-pub(crate) fn preview(
+#[cfg(test)]
+fn preview(
     catalog: &SqliteCatalog,
     policy: &Retention,
     now: Timestamp,
-    mut emit: impl FnMut(PruneRecord) -> Result<()>,
+    emit: impl FnMut(PruneRecord) -> Result<()>,
 ) -> Result<()> {
-    let mut selection = Selection::new(policy, now);
-    catalog.visit_prune_snapshot(selection.active(), |record| {
-        if let PruneRecord::Version {
-            completed_at,
-            latest,
-            ..
-        } = record
-            && selection.keep(completed_at, latest)?
-        {
-            return Ok(());
-        }
-        emit(record)
-    })
+    preview_with_limits(catalog, policy, &RepackLimits::default(), now, emit)
 }
 
-#[cfg(test)]
+pub(crate) fn preview_with_limits(
+    catalog: &SqliteCatalog,
+    policy: &Retention,
+    limits: &RepackLimits,
+    now: Timestamp,
+    emit: impl FnMut(PruneRecord) -> Result<()>,
+) -> Result<()> {
+    let mut selection = Selection::new(policy, now);
+    catalog.preview_prune(
+        selection.active().then_some(limits),
+        |time, latest| selection.keep(time, latest),
+        emit,
+    )
+}
+
 fn mark(
     catalog: &SqliteCatalog,
     scratch: &Path,

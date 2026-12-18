@@ -7,13 +7,11 @@ use crate::{
     engine::{
         destination::{Tip, pin_and_fence},
         pack::repack::{Repack, Repacked, prune::gather},
-        publish::{Outlet, Publisher, publish, resume},
+        publish::{Outlet, Publisher, publish},
         verify::checked_retention_credit,
         write::{Place, Wrote, propose_repack, reconcile_for_retention, write_pack_or_repack},
     },
-    storage::{
-        BlobCopy, BlobStore, DestinationKind, ObjectFamily, ObjectKey, PackHash, check_pack,
-    },
+    storage::{BlobCopy, BlobStore, ObjectFamily, ObjectKey, PackHash, check_pack},
 };
 use anyhow::{Context, Result, ensure};
 use std::sync::{Arc, Mutex};
@@ -28,12 +26,13 @@ pub(super) async fn retire(
     outlets: &[Outlet<'_>],
     deep: bool,
     before_write: impl Fn(PackHash) -> Result<()>,
-) -> Result<()> {
-    settle(publisher, outlets).await?;
+) -> Result<u64> {
     let mut mark = build_mark()?;
     mark.select_repack(limits)?;
     for outlet in outlets {
-        check_copies(&mark, outlet, deep).await?;
+        check_copies(&mark, outlet, deep)
+            .await
+            .with_context(|| format!("Checking packs at {}", outlet.name))?;
     }
     mark.check_current()?;
     let replacing = Replacing {
@@ -45,35 +44,32 @@ pub(super) async fn retire(
         replacing.at(&mut mark, outlet).await?;
     }
     baseline(&mut mark, publisher, outlets).await?;
-    mark.commit()
+    let expired = mark.expired()?;
+    mark.commit()?;
+    Ok(expired)
 }
 
-// All outlets have passed preflight and are pinned under the writer lock.
-async fn settle(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<()> {
-    let destinations = publisher.recorder.call(SqliteCatalog::destinations).await?;
-    ensure!(
-        !outlets.is_empty()
-            && destinations.len() == outlets.len()
-            && destinations.iter().all(|dest| {
-                dest.kind != DestinationKind::Detached
-                    && outlets
-                        .iter()
-                        .any(|at| at.dest_id == dest.id && Some(at.ident) == dest.ident)
-            }),
-        "Retention requires every configured destination and its marker"
-    );
+pub(super) async fn settle(
+    publisher: &Publisher<'_>,
+    outlets: &[Outlet<'_>],
+) -> Result<crate::engine::publish::Troubles> {
+    let mut troubles = Vec::new();
     for at in outlets {
         let place = Place {
             dest_id: at.dest_id,
             name: at.name,
             store: at.store,
         };
-        reconcile_for_retention(publisher.recorder, &place, publisher.scratch).await?;
+        if let Err(error) =
+            reconcile_for_retention(publisher.recorder, &place, publisher.scratch).await
+        {
+            troubles.push((at.dest_id, format!("stopped pack write: {error:#}")));
+        }
     }
-    if let Some((_, err)) = resume(publisher, outlets).await?.first() {
-        anyhow::bail!("{err}");
+    for (id, reason) in crate::engine::publish::resume(publisher, outlets).await? {
+        troubles.push((id, reason));
     }
-    Ok(())
+    Ok(troubles)
 }
 
 async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, deep: bool) -> Result<()> {

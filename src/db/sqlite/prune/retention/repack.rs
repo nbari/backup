@@ -73,16 +73,7 @@ impl RetentionMark {
         let tx = self.conn.transaction()?;
         check_snapshot(&tx, self.data_version)?;
         check::pack_extents(&tx).context("Catalog check failed")?;
-        tx.execute_batch(SCHEMA)?;
-        tx.execute_batch(MIXED)?;
-        tx.execute(
-            "INSERT INTO mark.Retire
-             SELECT dest_id, pack_id FROM mark.Mixed WHERE dead * 100 > (len - 16) * ?1",
-            [limits.min_dead_percent],
-        )?;
-        if limits.max_repack > 0 {
-            charge_allowance(&tx, limits)?;
-        }
+        plan_repack(&tx, limits)?;
         tx.commit()?;
         Ok(())
     }
@@ -117,7 +108,9 @@ impl RetentionMark {
     pub(crate) fn inventory(&self) -> Result<Connection> {
         self.conn.execute("DELETE FROM mark.Inventory", [])?;
         let conn = Connection::open(&self.scratch)?;
-        conn.execute_batch("PRAGMA journal_mode = OFF; PRAGMA cache_size = -2048; BEGIN")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA cache_size = -2048; BEGIN",
+        )?;
         Ok(conn)
     }
 
@@ -286,6 +279,23 @@ impl RetentionMark {
         )?;
         Ok(Some(ack < needs.max(copies).unwrap_or(0)))
     }
+}
+
+pub(in crate::db::sqlite::prune) fn plan_repack(
+    tx: &Connection,
+    limits: &RepackLimits,
+) -> Result<()> {
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(MIXED)?;
+    tx.execute(
+        "INSERT INTO mark.Retire
+             SELECT dest_id, pack_id FROM mark.Mixed WHERE dead * 100 > (len - 16) * ?1",
+        [limits.min_dead_percent],
+    )?;
+    if limits.max_repack > 0 {
+        charge_allowance(tx, limits)?;
+    }
+    Ok(())
 }
 
 fn charge_allowance(conn: &Connection, limits: &RepackLimits) -> Result<()> {
