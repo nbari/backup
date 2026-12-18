@@ -484,6 +484,18 @@ up, leaves no closure retained at the marker valid, and makes the next
 publication a fresh one that inherits nothing; credit stays until
 `verify --repair` withdraws it. An uncertain read leaves the attempt pending. Floors and exact head evidence remain on record.
 
+The test-gated catalog sweep follows completed older-head removal. It checks
+that every head left at a marker belongs to a retained or pending closure,
+including names that typed inventory cannot classify. It pins manifests and
+pieces from the checked local state of both retained heads, pending attempts
+and their exact reuse bases in indexed scratch. Pins use family and hash,
+regardless of a listing's length. A timestamped S3 inventory or no-follow
+disk inventory supplies age; objects younger than `STAGING_IDLE` remain for
+retry. An old object outside every pin gets a synced delete intent before
+its family is dispatched. A stopped intent is checked against the current
+pins and age again before dispatch. Live prune still stops after preflight,
+and run and repair do not send archival deletes.
+
 `verify` checks the credited head, manifest and mapped pieces
 (`check_credited`), by size with a read to confirm a mismatch, or by digest
 with `--deep`. A check rereads the credit and pending evidence across a

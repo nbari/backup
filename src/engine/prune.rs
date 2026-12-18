@@ -81,6 +81,11 @@ pub(crate) mod delete;
 mod heads;
 #[cfg(test)]
 pub(crate) use heads::{HeadCleanupReport, remove_old_heads};
+#[cfg(test)]
+mod sweep;
+#[cfg(test)]
+#[allow(unused_imports)] // The live command stops after preflight.
+pub(crate) use sweep::{CatalogSweepReport, sweep_catalog_objects};
 pub(crate) mod preflight;
 
 #[cfg(test)]

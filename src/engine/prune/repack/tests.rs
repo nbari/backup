@@ -276,6 +276,53 @@ impl Backup {
         reports.into_iter().next().context("Missing cleanup report")
     }
 
+    async fn sweep_catalog(
+        &self,
+        index: usize,
+        head: crate::engine::prune::HeadCleanupReport,
+    ) -> Result<crate::engine::prune::CatalogSweepReport> {
+        self.sweep_catalog_after(index, head, || Ok(())).await
+    }
+
+    async fn sweep_catalog_after(
+        &self,
+        index: usize,
+        head: crate::engine::prune::HeadCleanupReport,
+        after_admit: impl FnOnce() -> Result<()>,
+    ) -> Result<crate::engine::prune::CatalogSweepReport> {
+        let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
+        let catalog = self.catalog()?;
+        let keys = Arc::new(self.keys()?.catalog_key);
+        let scratch = Scratch::new(&self.cfg);
+        let recorder = Recorder::new(catalog.clone(), lock);
+        let public_key = catalog.public_key()?;
+        let destinations = catalog.destinations()?;
+        let dest = destinations.get(index).context("Missing destination")?;
+        let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
+            .context("Missing store")?;
+        let admitted = admit(&catalog, dest, &store, &keys).await?;
+        after_admit()?;
+        let label = dest.label();
+        let outlet = Outlet {
+            dest_id: dest.id,
+            name: &label,
+            store: &admitted.store,
+            ident: dest.ident.context("Missing marker")?,
+            seen: admitted.seen,
+        };
+        let publisher = Publisher {
+            recorder: &recorder,
+            config_dir: &self.cfg,
+            name: "t",
+            key: &keys,
+            scratch: &scratch,
+            public_key,
+        };
+        let reports =
+            crate::engine::prune::sweep_catalog_objects(&publisher, &[outlet], &[head]).await?;
+        reports.into_iter().next().context("Missing sweep report")
+    }
+
     async fn check_restore(
         &self,
         cfg: &Path,
@@ -441,6 +488,176 @@ fn catalog_object_path(
         .join(family)
         .join(hash.get(..2).context("shard")?)
         .join(hash))
+}
+
+fn loose_catalog_object(
+    backup: &Backup,
+    family: &str,
+    bytes: &[u8],
+    old: bool,
+) -> Result<(crate::utils::hash::BlobDigest, PathBuf)> {
+    let digest = crate::utils::hash::BlobDigest::of(bytes);
+    let path = catalog_object_path(backup, family, digest)?;
+    fs::create_dir_all(path.parent().context("object parent")?)?;
+    fs::write(&path, bytes)?;
+    if old {
+        fs::File::open(&path)?.set_modified(
+            std::time::SystemTime::now()
+                - crate::engine::destination::STAGING_IDLE
+                - std::time::Duration::from_secs(60),
+        )?;
+    }
+    Ok((digest, path))
+}
+
+#[tokio::test]
+async fn sweep_keeps_pins_and_young_objects_and_resumes_old_intents() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.history().await?;
+    let head = backup.clean_heads(0).await?;
+    assert!(head.reason.is_none(), "{head:?}");
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let ident = dest.ident.context("marker")?;
+    let retained = catalog.retained_closures(dest.id)?;
+    let witness = retained.first().context("witness")?.publication;
+    let manifest = catalog_object_path(&backup, "catalog-manifests", witness.manifest)?;
+    fs::File::open(&manifest)?.set_modified(
+        std::time::SystemTime::now()
+            - crate::engine::destination::STAGING_IDLE
+            - std::time::Duration::from_secs(60),
+    )?;
+    let mut pinned_piece_paths = Vec::new();
+    let scratch = Scratch::new(&backup.cfg);
+    for closure in &retained {
+        let at = closure.publication;
+        let evidence = crate::engine::publish::visit_closure_objects(
+            (&backup.cfg, "t"),
+            &scratch,
+            (dest.id, at.generation, at.state_digest, at.manifest),
+            |key| {
+                if let ObjectKey::CatalogPiece(digest) = key {
+                    let path = catalog_object_path(&backup, "catalog-pieces", digest)?;
+                    fs::File::open(&path)?.set_modified(
+                        std::time::SystemTime::now()
+                            - crate::engine::destination::STAGING_IDLE
+                            - std::time::Duration::from_secs(60),
+                    )?;
+                    pinned_piece_paths.push(path);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(matches!(
+            evidence,
+            crate::engine::publish::Evidence::Valid(())
+        ));
+    }
+    let (loose_manifest, old_manifest) =
+        loose_catalog_object(&backup, "catalog-manifests", b"loose manifest", true)?;
+    let (loose_piece, old_piece) =
+        loose_catalog_object(&backup, "catalog-pieces", b"loose piece", true)?;
+    let (young_piece, young_path) =
+        loose_catalog_object(&backup, "catalog-pieces", b"young piece", false)?;
+    catalog.record_archival_deletes(
+        dest.id,
+        ident,
+        &[
+            ObjectKey::CatalogManifest(witness.manifest),
+            ObjectKey::CatalogManifest(loose_manifest),
+            ObjectKey::CatalogPiece(young_piece),
+        ],
+        0,
+    )?;
+    let report = backup.sweep_catalog(0, head).await?;
+    assert_eq!(report.dest_id, dest.id);
+    assert!(report.reason.is_none(), "{report:?}");
+    assert!(report.removed >= 2, "{report:?}");
+    assert!(report.kept >= 1, "{report:?}");
+    assert!(report.deferred_young >= 1, "{report:?}");
+    assert!(manifest.exists());
+    assert!(!old_manifest.exists());
+    assert!(!old_piece.exists());
+    assert!(young_path.exists());
+    assert!(pinned_piece_paths.iter().all(|path| path.exists()));
+    assert_eq!(catalog.pending_sweep_deletes(ident, "manifest")?, 0);
+    assert_eq!(catalog.pending_sweep_deletes(ident, "piece")?, 0);
+    assert_eq!(loose_piece.len, u64::try_from(b"loose piece".len())?);
+    for closure in retained {
+        let generation = closure.publication.generation;
+        let cfg = backup.root.path().join(format!("after-sweep-{generation}"));
+        fs::create_dir(&cfg)?;
+        let recovered = Recovery::begin(&cfg, "t")?
+            .recover(&escaped_path(&backup.dest[0]), Some(generation), || {
+                Ok(Zeroizing::new(backup.mnemonic.to_string()))
+            })
+            .await?;
+        SqliteCatalog::open_to_read(&recovered.db_path)?.check()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreign_head_defers_catalog_sweep() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.history().await?;
+    let first = backup.clean_heads(0).await?;
+    assert!(first.reason.is_none(), "{first:?}");
+    let namespace = Namespace::of(&backup.catalog()?.public_key()?);
+    let foreign = backup.dest[0]
+        .join(namespace.as_str())
+        .join("heads")
+        .join("1");
+    fs::write(&foreign, b"foreign")?;
+    let (_, old_piece) = loose_catalog_object(&backup, "catalog-pieces", b"foreign wait", true)?;
+    let head = backup.clean_heads(0).await?;
+    assert!(head.kept_invalid > 0, "{head:?}");
+    let report = backup.sweep_catalog(0, head).await?;
+    assert!(report.deferred_heads > 0, "{report:?}");
+    assert!(old_piece.exists());
+    fs::remove_file(&foreign)?;
+    let report = backup
+        .sweep_catalog_after(0, first, || {
+            fs::write(foreign.with_file_name("not-a-generation"), b"foreign")?;
+            Ok(())
+        })
+        .await?;
+    assert!(report.deferred_heads > 0, "{report:?}");
+    assert!(old_piece.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_and_repair_leave_pending_catalog_sweep_intent_untouched() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.history().await?;
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let ident = dest.ident.context("marker")?;
+    let (digest, path) = loose_catalog_object(&backup, "catalog-pieces", b"pending sweep", true)?;
+    catalog.record_archival_deletes(dest.id, ident, &[ObjectKey::CatalogPiece(digest)], 0)?;
+    backup.run().await?;
+    assert!(path.exists());
+    assert_eq!(catalog.pending_sweep_deletes(ident, "piece")?, 1);
+    crate::engine::verify::verify(
+        &backup.cfg,
+        "t",
+        Some(CatalogLock::try_acquire(&backup.cfg, "t")?),
+        Some(backup.keys()?),
+    )
+    .await?;
+    assert!(path.exists());
+    assert_eq!(catalog.pending_sweep_deletes(ident, "piece")?, 1);
+    Ok(())
 }
 
 #[tokio::test]

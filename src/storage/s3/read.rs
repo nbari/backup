@@ -77,6 +77,22 @@ impl S3Store {
         Ok(found)
     }
 
+    async fn strictly_listed_entry(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+    ) -> Result<Option<super::list::Listed>, S3Error> {
+        let mut found = None;
+        self.list_window(name, 2, key, None, |entry| {
+            if entry.key == name {
+                found = Some(entry);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(found)
+    }
+
     /// After a 404: `None` when a listing of the exact name does not have it,
     /// what a second look finds when it has. A listing that fails (no bucket
     /// included) is an error.
@@ -88,7 +104,7 @@ impl S3Store {
         let listed = if matches!(key, ObjectKey::PruneCanary(_)) {
             self.canary_listed(key, name).await?
         } else {
-            self.listed_entry(key, name).await?.is_some()
+            self.strictly_listed_entry(key, name).await?.is_some()
         };
         if !listed {
             return Ok(None);

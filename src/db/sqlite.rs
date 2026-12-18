@@ -91,7 +91,7 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 40 preserves entry IDs across retention. Format 41 journals deletes.
 /// Format 42 records physical delete names and non-reusable receipts.
 /// Format 44 adds a persistent archival delete attempt counter.
-pub(crate) const CATALOG_FORMAT: i64 = 44;
+pub(crate) const CATALOG_FORMAT: i64 = 45;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -368,6 +368,22 @@ pub(crate) struct PendingPagedPublication {
 pub(crate) struct RetainedClosure {
     pub publication: CreditedPublication,
     pub valid: bool,
+}
+
+/// Checked local evidence needed to pin a pending publication or its base.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SweepClosure {
+    pub generation: u64,
+    pub state_digest: [u8; 32],
+    pub manifest: BlobDigest,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingSweepClosure {
+    pub pending: SweepClosure,
+    pub base: Option<SweepClosure>,
 }
 
 /// A generation burned before a snapshot. Only the command that reserved it
@@ -1296,6 +1312,63 @@ impl SqliteCatalog {
             });
         }
         Ok(found)
+    }
+
+    /// Page pending closures and the exact checked base named by each attempt.
+    #[cfg(test)]
+    pub(crate) fn pending_sweep_closures(
+        &self,
+        dest_id: i64,
+        after: u64,
+    ) -> Result<Vec<PendingSweepClosure>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT h.gen, h.state_digest, h.manifest_digest, h.manifest_len,
+                    h.base_gen, b.state_digest, b.manifest_digest, b.manifest_len
+             FROM PublicationHeads h LEFT JOIN PublicationHeads b
+               ON b.dest_id = h.dest_id AND b.gen = h.base_gen
+                 AND b.state_digest = h.base_state_digest
+             WHERE h.dest_id = ?1 AND h.state = 'pending' AND h.gen > ?2
+             ORDER BY h.gen LIMIT 64",
+        )?;
+        let rows = stmt.query_map(params![dest_id, i64::try_from(after)?], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+                row.get::<_, Option<Vec<u8>>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (generation, state, hash, len, base_generation, base_state, base_hash, base_size) =
+                row?;
+            let pending = SweepClosure {
+                generation: u64::try_from(generation)?,
+                state_digest: digest_of(state)?,
+                manifest: BlobDigest {
+                    hash: digest_of(hash)?,
+                    len: u64::try_from(len)?,
+                },
+            };
+            let base = match (base_generation, base_state, base_hash, base_size) {
+                (None, _, _, _) => None,
+                (Some(base_generation), Some(state), Some(hash), Some(len)) => Some(SweepClosure {
+                    generation: u64::try_from(base_generation)?,
+                    state_digest: digest_of(state)?,
+                    manifest: BlobDigest {
+                        hash: digest_of(hash)?,
+                        len: u64::try_from(len)?,
+                    },
+                }),
+                _ => return Err(anyhow!("pending publication reuse base is unavailable")),
+            };
+            Ok(PendingSweepClosure { pending, base })
+        })
+        .collect()
     }
 
     /// The older retained witness must cover both the retirement and seal
@@ -3206,21 +3279,14 @@ fn record_paged_head(tx: &Transaction<'_>, generation: i64, at: &PagedPublicatio
         None => (None, None),
     };
     tx.execute(
-        "INSERT INTO PublicationHeads
+        &format!(
+            "INSERT INTO PublicationHeads
              (gen, dest_id, head_digest, state, manifest_len, manifest_digest,
               state_digest, base_gen, base_state_digest, prune_proof)
          VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8,
                  EXISTS (SELECT 1 FROM Destinations d WHERE d.dest_id = ?2
-                   AND d.prune_barrier_gen > 0 AND NOT EXISTS (
-                     SELECT 1 FROM PublicationHeads older
-                     WHERE older.dest_id = d.dest_id AND older.retained = 1
-                       AND older.closure_valid = 1 AND older.gen >= max(
-                         d.prune_barrier_gen,
-                         coalesce((SELECT max(seal_gen) FROM HeldVersions
-                                   WHERE dest_id = d.dest_id), 0))
-                       AND EXISTS (SELECT 1 FROM PublicationHeads newer
-                         WHERE newer.dest_id = d.dest_id AND newer.retained = 1
-                           AND newer.closure_valid = 1 AND newer.gen > older.gen))))",
+                   AND {BARRIER_PENDING}))"
+        ),
         params![
             generation,
             at.dest_id,
@@ -3517,7 +3583,7 @@ fn set_destinations_in(
             )?;
             anyhow::ensure!(
                 !other_pending,
-                "Cannot remove {} while another destination has pending deletes",
+                "Cannot remove {}: it holds a pack needed as evidence for another destination's pending delete",
                 destination.label()
             );
             packs::delete_destination(tx, destination.id)?;
@@ -5442,8 +5508,41 @@ mod tests {
                     "UPDATE Destinations SET prune_barrier_gen = max(prune_barrier_gen, ?2)
                      WHERE dest_id = ?1",
                 ),
+                (
+                    "pending sweep closure",
+                    "SELECT h.gen FROM PublicationHeads h
+                     LEFT JOIN PublicationHeads b ON b.dest_id = h.dest_id
+                       AND b.gen = h.base_gen AND b.state_digest = h.base_state_digest
+                     WHERE h.dest_id = ?1 AND h.state = 'pending' AND h.gen > ?2
+                     ORDER BY h.gen LIMIT 64",
+                ),
             ],
         )
+    }
+
+    #[test]
+    fn pending_sweep_closure_keeps_its_exact_reuse_base() -> Result<()> {
+        let (_dir, catalog, dest, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let version = u64::try_from(scan(&catalog, &[])?)?;
+        let first = paged(dest, 1);
+        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[7; 32], &[first])?;
+        catalog.acknowledge(1, dest, &first.head)?;
+        let mut second = paged(dest, 2);
+        second.base = Some(PublicationBase {
+            generation: 1,
+            digest: first.state_digest,
+        });
+        catalog.record_paged_publication(reserve(&catalog, 2)?, version, &[8; 32], &[second])?;
+        let page = catalog.pending_sweep_closures(dest, 0)?;
+        let found = page
+            .first()
+            .ok_or_else(|| anyhow!("pending sweep closure"))?;
+        assert_eq!(found.pending.generation, 2);
+        assert_eq!(found.pending.manifest, second.manifest);
+        assert_eq!(found.base.map(|at| at.generation), Some(1));
+        assert_eq!(found.base.map(|at| at.manifest), Some(first.manifest));
+        assert!(catalog.pending_sweep_closures(dest, 2)?.is_empty());
+        Ok(())
     }
 
     #[test]

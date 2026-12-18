@@ -36,7 +36,7 @@ CREATE TABLE DeleteIntents (
 CREATE INDEX idx_delete_intents_page ON DeleteIntents(ident, active, state, intent_id);
 CREATE INDEX idx_delete_intents_name ON DeleteIntents(ident, active, state, kind, name, intent_id);
 CREATE INDEX idx_delete_intents_archive ON DeleteIntents(ident, active, intent_id);
-CREATE INDEX idx_delete_intents_active ON DeleteIntents(active, state, ident);
+CREATE INDEX idx_delete_intents_active ON DeleteIntents(active, state, kind, ident);
 ";
 
 /// One journal row. Its identity is stable across a stopped dispatch.
@@ -168,6 +168,49 @@ impl SqliteCatalog {
         }
         tx.commit()?;
         Ok(refused)
+    }
+
+    /// Stop a sweep intent whose name is now pinned or too young to delete.
+    #[cfg(test)]
+    pub(crate) fn deactivate_sweep_intent(
+        &self,
+        intent: &DeleteIntent,
+        reason: &str,
+    ) -> Result<()> {
+        let (kind, hash, len, generation) = fields(&intent.key)?;
+        ensure!(kind == "manifest" || kind == "piece", "not a sweep intent");
+        let changed = self.pool.get()?.execute(
+            "UPDATE DeleteIntents SET active = 0, reason = ?10
+             WHERE intent_id = ?1 AND ident = ?2 AND receipt = ?3 AND kind = ?4
+               AND hash = ?5 AND object_len = ?6 AND generation = ?7 AND attempt = ?8
+               AND state = 'pending' AND active = 1 AND name = ?9",
+            params![
+                intent.id,
+                intent.ident.as_slice(),
+                intent.receipt.as_slice(),
+                kind,
+                hash.as_slice(),
+                len,
+                generation,
+                intent.attempt,
+                intent.name,
+                reason
+            ],
+        )?;
+        ensure!(changed == 1, "sweep intent changed before deactivation");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_sweep_deletes(&self, ident: [u8; 16], kind: &str) -> Result<u64> {
+        ensure!(kind == "manifest" || kind == "piece", "not a sweep family");
+        let count: i64 = self.pool.get()?.query_row(
+            "SELECT count(*) FROM DeleteIntents WHERE ident = ?1 AND active = 1
+             AND state = 'pending' AND kind = ?2",
+            params![ident.as_slice(), kind],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).map_err(Into::into)
     }
 
     /// Commit a bounded batch before touching any object. The caller holds the catalog lock.
@@ -838,10 +881,13 @@ mod tests {
             [],
         )?;
         catalog.record_delete_intents(1, ident, &[ObjectKey::Pack(hash, 100)], 1, 2)?;
+        let error = catalog
+            .set_destinations(&["/disk".into()], &super::super::Idents::new())
+            .err()
+            .ok_or_else(|| anyhow!("edit should have been refused"))?;
         assert!(
-            catalog
-                .set_destinations(&["/disk".into()], &super::super::Idents::new())
-                .is_err()
+            error.to_string().contains("pack needed as evidence"),
+            "{error:#}"
         );
         assert_eq!(catalog.destinations()?.len(), 2);
         catalog.set_destinations(&["/other".into()], &super::super::Idents::new())?;
@@ -864,6 +910,18 @@ mod tests {
         catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 1, 0)?;
         catalog.set_destinations(&["/disk".into()], &super::super::Idents::new())?;
         assert_eq!(catalog.destinations()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_fence_index_selects_pending_pack_rows() -> Result<()> {
+        let (_dir, catalog, _, _) = fixture()?;
+        let conn = catalog.pool.get()?;
+        let mut query = conn.prepare("PRAGMA index_info(idx_delete_intents_active)")?;
+        let columns = query
+            .query_map([], |row| row.get::<_, String>(2))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(columns, ["active", "state", "kind", "ident"]);
         Ok(())
     }
 

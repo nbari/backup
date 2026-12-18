@@ -260,6 +260,27 @@ impl BlobStore for S3Store {
         .await
     }
 
+    async fn head_names(
+        &self,
+        mut visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let prefix = self.root().sharded_prefix("heads");
+        self.list_names(
+            &prefix,
+            self.inner.policy.page,
+            &Listing("heads"),
+            |entry| {
+                visit(
+                    entry
+                        .key
+                        .strip_prefix(&prefix)
+                        .and_then(|name| Generation::from_name(name).ok()),
+                )
+            },
+        )
+        .await
+    }
+
     async fn delete_batch(&self, keys: &[ObjectKey]) -> Result<()> {
         self.remove_batch(keys).await
     }

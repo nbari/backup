@@ -228,6 +228,24 @@ async fn an_absence_is_one_that_a_listing_confirms() -> Result<()> {
 }
 
 #[tokio::test]
+async fn absent_object_needs_a_strict_timestamped_listing() -> Result<()> {
+    let (mock, store) = store().await?;
+    let key = ObjectKey::Marker;
+    let later = format!("{}-later", store.name(&key));
+    mock.hook(move |request, _| {
+        let prefix = request.query.get("prefix")?;
+        Some(Reply::new(200).body(format!(
+            "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><MaxKeys>2</MaxKeys>\
+             <KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>\
+             <Contents><Key>{later}</Key><LastModified>bad</LastModified><ETag>\"etag\"</ETag><Size>1</Size></Contents>\
+             </ListBucketResult>"
+        )).into())
+    });
+    assert!(store.head(&key).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_the_documented_success_counts() -> Result<()> {
     let (mock, store) = store().await?;
     store.put(&ObjectKey::Marker, b"m").await?;

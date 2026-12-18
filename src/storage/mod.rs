@@ -491,6 +491,12 @@ pub trait BlobStore: Send + Sync {
         visit: impl FnMut(InventoryEntry) -> Result<()> + Send + 'static,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// Visit every head name, with `None` for a foreign name or obstruction.
+    fn head_names(
+        &self,
+        visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     /// Delete the named objects and confirm their absence. A failed batch may
     /// have removed some objects. The caller retains their intents for retry.
     ///
@@ -1373,6 +1379,16 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.inventory(family, visit).await,
             Self::S3(store) => Box::pin(store.inventory(family, visit)).await,
+        }
+    }
+
+    async fn head_names(
+        &self,
+        visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        match self {
+            Self::Local(store) => store.head_names(visit).await,
+            Self::S3(store) => Box::pin(store.head_names(visit)).await,
         }
     }
 

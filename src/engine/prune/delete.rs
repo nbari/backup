@@ -9,15 +9,18 @@ use crate::{
 use anyhow::{Result, ensure};
 
 /// Dispatch name-ordered pages, then settle checked results after a fresh
-/// fence. A head is never sent from here: only [`resume_heads`], whose
-/// caller proved the two retained catalogs, sends one.
+/// fence: the dispatch itself, for its own tests. It checks nothing of what
+/// may go, so a command sends a family only through the entry point whose
+/// caller proved that ([`resume_heads`], [`resume_family`]). A head is never
+/// sent from here.
+#[cfg(test)]
 pub(crate) async fn resume(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
     key: &CatalogKey,
 ) -> Result<()> {
-    resume_for(catalog, dest, store, key, false).await
+    resume_for(catalog, dest, store, key, None).await
 }
 
 /// Dispatch the journaled deletes of heads, and of nothing else: every one
@@ -48,7 +51,22 @@ pub(crate) async fn resume_heads(
             dest.label()
         )));
     }
-    resume_for(catalog, dest, store, key, true).await
+    resume_for(catalog, dest, store, key, Some("head")).await
+}
+
+#[cfg(test)]
+pub(crate) async fn resume_family(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+    family: &str,
+) -> Result<()> {
+    ensure!(
+        family == "manifest" || family == "piece",
+        "not a sweep family"
+    );
+    resume_for(catalog, dest, store, key, Some(family)).await
 }
 
 /// How many journaled deletes of heads [`resume_heads`] gave up, sending
@@ -67,11 +85,15 @@ impl std::fmt::Display for HeadsRefused {
 #[cfg(test)]
 impl std::error::Error for HeadsRefused {}
 
-/// Where the journal's name order begins for a dispatch: at the heads, the
-/// first family, or right after them (no kind sorts between `head` and
-/// this).
-fn start(only_heads: bool) -> Option<(String, String, i64)> {
-    (!only_heads).then(|| ("head\0".to_owned(), String::new(), 0))
+/// Where the journal's name order begins for a dispatch: before the first
+/// name of its family, or, for every family but the heads, right after the
+/// heads (no kind sorts between `head` and this).
+fn start(family: Option<&str>) -> Option<(String, String, i64)> {
+    match family {
+        Some("head") => None,
+        Some(kind) => Some((kind.to_owned(), String::new(), 0)),
+        None => Some(("head\0".to_owned(), String::new(), 0)),
+    }
 }
 
 async fn resume_for(
@@ -79,23 +101,23 @@ async fn resume_for(
     dest: &Destination,
     store: &Store,
     key: &CatalogKey,
-    only_heads: bool,
+    family: Option<&str>,
 ) -> Result<()> {
     let ident = dest
         .ident
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
     let held = store.pinned().await?;
-    let mut cursor = start(only_heads);
+    let mut cursor = start(family);
     let mut denied = false;
     loop {
-        let first = name_page(catalog, ident, cursor.as_ref(), only_heads)?;
+        let first = name_page(catalog, ident, cursor.as_ref(), family)?;
         if first.is_empty() {
             break;
         }
         let pinned = match fence(catalog, dest, &held, key).await {
             Ok(pinned) => pinned,
             Err(error) => {
-                note_all(catalog, ident, &format!("{error:#}"), only_heads)?;
+                note_all(catalog, ident, &format!("{error:#}"), family)?;
                 return Err(error);
             }
         };
@@ -105,7 +127,7 @@ async fn resume_for(
         for _ in 0..10 {
             let page = match next.take() {
                 Some(page) => page,
-                None => name_page(catalog, ident, cursor.as_ref(), only_heads)?,
+                None => name_page(catalog, ident, cursor.as_ref(), family)?,
             };
             let Some(last) = page.last() else {
                 break;
@@ -128,7 +150,7 @@ async fn resume_for(
             catalog.mark_delete_page(&page, &outcomes)?;
         }
         if let Err(error) = fence(catalog, dest, &pinned, key).await {
-            note_all(catalog, ident, &format!("{error:#}"), only_heads)?;
+            note_all(catalog, ident, &format!("{error:#}"), family)?;
             return Err(error);
         }
         let end = cursor
@@ -136,7 +158,7 @@ async fn resume_for(
             .ok_or_else(|| anyhow::anyhow!("empty delete phase"))?;
         let mut settling = start;
         loop {
-            let page = name_page(catalog, ident, settling.as_ref(), only_heads)?;
+            let page = name_page(catalog, ident, settling.as_ref(), family)?;
             let page: Vec<_> = page
                 .into_iter()
                 .take_while(|row| cursor_of(row) <= *end)
@@ -161,17 +183,17 @@ fn name_page(
     catalog: &SqliteCatalog,
     ident: [u8; 16],
     cursor: Option<&(String, String, i64)>,
-    only_heads: bool,
+    family: Option<&str>,
 ) -> Result<Vec<crate::db::sqlite::DeleteIntent>> {
     let mut page = catalog.delete_intents_name_page(
         ident,
         cursor.map(|(kind, name, id)| (kind.as_str(), name.as_str(), *id)),
         1000,
     )?;
-    if only_heads {
+    if let Some(family) = family {
         page.truncate(
             page.iter()
-                .take_while(|at| matches!(at.key, crate::storage::ObjectKey::Head(_)))
+                .take_while(|at| kind_of(&at.key) == family)
                 .count(),
         );
     }
@@ -201,11 +223,11 @@ fn note_all(
     catalog: &SqliteCatalog,
     ident: [u8; 16],
     reason: &str,
-    only_heads: bool,
+    family: Option<&str>,
 ) -> Result<()> {
-    let mut cursor = start(only_heads);
+    let mut cursor = start(family);
     loop {
-        let page = name_page(catalog, ident, cursor.as_ref(), only_heads)?;
+        let page = name_page(catalog, ident, cursor.as_ref(), family)?;
         let Some(last) = page.last() else {
             break;
         };

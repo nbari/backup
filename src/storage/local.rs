@@ -925,6 +925,44 @@ impl BlobStore for LocalStore {
         .await?
     }
 
+    async fn head_names(
+        &self,
+        mut visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let store = self.unheld();
+        tokio::task::spawn_blocking(move || {
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(());
+            };
+            let path = store.root.join("heads");
+            let Some(heads) = directory_in(&root, "heads", &path)? else {
+                return Ok(());
+            };
+            let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(&path));
+            for entry in rustix::fs::Dir::read_from(&heads).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
+                let name = entry.file_name();
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
+                let regular = matches!(
+                    rustix::fs::statat(&heads, name, AtFlags::SYMLINK_NOFOLLOW),
+                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                );
+                let generation = regular
+                    .then(|| {
+                        name.to_str()
+                            .ok()
+                            .and_then(|text| Generation::from_name(text).ok())
+                    })
+                    .flatten();
+                visit(generation)?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     async fn delete_batch(&self, keys: &[ObjectKey]) -> Result<()> {
         for batch in keys.chunks(1000) {
             let (store, keys, hold) = (self.unheld(), batch.to_vec(), self.hold.clone());
@@ -941,15 +979,12 @@ impl BlobStore for LocalStore {
     }
 
     async fn delete_batch_confirmed(&self, keys: &[ObjectKey]) -> Result<Vec<bool>> {
-        let (store, keys, hold) = (self.unheld(), keys.to_vec(), self.hold.clone());
-        tokio::task::spawn_blocking(move || {
-            let _hold = hold;
-            keys.iter()
-                .map(|key| store.unlink_object(key).is_ok())
-                .collect()
-        })
-        .await
-        .map_err(Into::into)
+        Ok(self
+            .delete_batch_reasons(keys)
+            .await?
+            .into_iter()
+            .map(|reason| reason.is_none())
+            .collect())
     }
 
     async fn delete_batch_reasons(&self, keys: &[ObjectKey]) -> Result<Vec<Option<String>>> {

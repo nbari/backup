@@ -55,8 +55,30 @@ impl S3Store {
         object: &(dyn fmt::Display + Sync),
         mut take: impl FnMut(Listed) -> Result<(), S3Error>,
     ) -> Result<(), S3Error> {
-        self.walk_list(prefix, max_keys, object, Cursor::Tokens, &mut take)
+        self.walk_list(prefix, max_keys, object, Cursor::Tokens, false, &mut take)
             .await
+    }
+
+    /// A stable name-cursor listing for head names, without requiring age metadata.
+    pub(super) async fn list_names<E: From<S3Error>>(
+        &self,
+        prefix: &str,
+        max_keys: u32,
+        object: &(dyn fmt::Display + Sync),
+        take: impl FnMut(Listed) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.walk_list(
+            prefix,
+            max_keys,
+            object,
+            Cursor::Names {
+                after: None,
+                through: None,
+            },
+            false,
+            take,
+        )
+        .await
     }
 
     pub(super) async fn list_window<E: From<S3Error>>(
@@ -73,6 +95,7 @@ impl S3Store {
             max_keys,
             object,
             Cursor::Names { after, through },
+            true,
             take,
         )
         .await
@@ -84,6 +107,7 @@ impl S3Store {
         max_keys: u32,
         object: &(dyn fmt::Display + Sync),
         cursor: Cursor<'_>,
+        strict_time: bool,
         mut take: impl FnMut(Listed) -> Result<(), E>,
     ) -> Result<(), E> {
         let (mut last, through) = match cursor {
@@ -106,7 +130,7 @@ impl S3Store {
             let page = self
                 .retrying(Op::List, object, || async {
                     let (_, xml) = self.xml_response(&request, None, false).await?;
-                    object_page(xml, matches!(cursor, Cursor::Names { .. }))
+                    object_page(xml, strict_time)
                 })
                 .await?;
             let asked = Asked {
@@ -159,6 +183,7 @@ impl S3Store {
                 after: None,
                 through: Some(name),
             },
+            true,
             |entry| {
                 found |= entry.key == name;
                 Ok(())
