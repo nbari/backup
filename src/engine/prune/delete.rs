@@ -69,6 +69,17 @@ pub(crate) async fn resume_family(
     resume_for(catalog, dest, store, key, Some(family)).await
 }
 
+/// Send only pack intents that passed this invocation's pack proof.
+#[cfg(test)]
+pub(super) async fn resume_packs(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    key: &CatalogKey,
+) -> Result<()> {
+    resume_for(catalog, dest, store, key, Some("pack")).await
+}
+
 /// How many journaled deletes of heads [`resume_heads`] gave up, sending
 /// nothing.
 #[cfg(test)]
@@ -237,7 +248,7 @@ fn note_all(
     Ok(())
 }
 
-async fn fence(
+pub(super) async fn fence(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,

@@ -97,7 +97,60 @@ fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
     format!("{dir}/{}/{hex}", hex.get(..2).unwrap_or_default())
 }
 
+#[cfg(test)]
+const PENDING_PACKS: &str = "SELECT count(*) FROM DeleteIntents
+    WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'pack'";
+
+#[cfg(test)]
+const DEACTIVATE_PACK_DELETE: &str = "UPDATE DeleteIntents SET active = 0 WHERE intent_id = ?1";
+
+#[cfg(test)]
+const CLEAR_PACK_BARRIER: &str = "UPDATE Destinations AS d SET prune_barrier_gen = 0
+    WHERE dest_id = ?1 AND ident = ?2 AND prune_barrier_gen > 0
+      AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE dest_id = d.dest_id AND state = 'retiring')
+      AND NOT EXISTS (SELECT 1 FROM DeleteIntents
+          WHERE ident = d.ident AND active = 1 AND state = 'pending' AND kind = 'pack')";
+
 impl SqliteCatalog {
+    #[cfg(test)]
+    pub(crate) fn pending_pack_deletes(&self, ident: [u8; 16]) -> Result<u64> {
+        let count: i64 = self
+            .pool
+            .get()?
+            .query_row(PENDING_PACKS, [ident.as_slice()], |row| row.get(0))?;
+        Ok(u64::try_from(count)?)
+    }
+
+    /// Give up stopped pack intents whose current proof was refused.
+    #[cfg(test)]
+    pub(crate) fn deactivate_pack_deletes(
+        &self,
+        page: &[DeleteIntent],
+        reason: &str,
+    ) -> Result<()> {
+        ensure!(page.len() <= 1000, "invalid pack intent page");
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for intent in page {
+            ensure!(
+                matches!(intent.key, ObjectKey::Pack(..)),
+                "not a pack intent"
+            );
+            note_in(&tx, intent, reason)?;
+            tx.execute(DEACTIVATE_PACK_DELETE, [intent.id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_pack_barrier(&self, dest: i64, ident: [u8; 16]) -> Result<()> {
+        self.pool
+            .get()?
+            .execute(CLEAR_PACK_BARRIER, params![dest, ident.as_slice()])?;
+        Ok(())
+    }
+
     /// Allocate a never-reused attempt and commit a batch before dispatch.
     #[cfg(test)]
     pub(crate) fn record_archival_deletes(
@@ -563,7 +616,6 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
             .optional()?;
         if let Some(pack_id) = pack_id {
             tx.execute("UPDATE PackCopies SET state = 'deleted' WHERE dest_id = ?1 AND pack_id = ?2 AND state = 'retiring'", params![dest, pack_id])?;
-            super::packs::retain_lost_map(tx, pack_id)?;
         }
     }
     tx.execute(
@@ -627,6 +679,20 @@ pub(super) fn archive_destination(tx: &Transaction<'_>, dest: i64) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_delete_journal_checks_use_indexes() -> Result<()> {
+        let (_dir, catalog, _, _) = fixture()?;
+        let conn = catalog.pool.get()?;
+        super::super::assert_indexed_queries(
+            &conn,
+            [
+                ("pending packs", PENDING_PACKS),
+                ("deactivate a pack delete", DEACTIVATE_PACK_DELETE),
+                ("clear a settled barrier", CLEAR_PACK_BARRIER),
+            ],
+        )
+    }
 
     #[test]
     fn pack_length_and_catalog_key_length_are_preserved() -> Result<()> {

@@ -4,7 +4,7 @@ use super::{Repack, Repacked, SALT_LEN, extent, merge_range, needs_most, read_ra
 use crate::{
     db::sqlite::{PackEntry, PackToCheck},
     storage::{
-        Absent, BlobCopy, BlobStore, ObjectKey, read_pack,
+        Absent, BlobCopy, BlobStore, ObjectKey, check_pack, read_pack,
         spool::{Scratch, Spooled},
     },
     utils::chunk::ChunkHash,
@@ -106,6 +106,69 @@ fn prefer_whole(entries: &[PackEntry], len: u64) -> bool {
             .map(|(range, _)| range.end - range.start)
             .sum::<u64>()
             >= len.saturating_sub(SALT_LEN as u64)
+}
+
+/// Check the selected encoding bytes without writing a replacement.
+pub(crate) async fn prove_survivor(
+    store: &impl BlobStore,
+    source: &PackToCheck,
+    scratch: &Scratch,
+    entries: &[PackEntry],
+) -> Result<BlobCopy<()>> {
+    let mut buffer = vec![0; super::CHECK_BUFFER];
+    if prefer_whole(entries, source.len) {
+        return match read_pack(store, source.hash, source.len, scratch).await? {
+            BlobCopy::Blob(spool) => Ok(if check_extents(entries, &spool, 0, &mut buffer)? {
+                BlobCopy::Blob(())
+            } else {
+                BlobCopy::Unread(anyhow::anyhow!("pack encoding does not match its map"))
+            }),
+            other => Ok(other.map(|_| ())),
+        };
+    }
+    let key = ObjectKey::Pack(source.hash, source.len);
+    for (range, group) in groups(entries) {
+        let problem = match read_range(store, &key, &range, scratch).await? {
+            Ok(spool) if check_extents(group, &spool, range.start, &mut buffer)? => continue,
+            Ok(_) => anyhow::anyhow!("encoding digest differs"),
+            Err(err) => err,
+        };
+        // Establish loss from the object itself. A range that failed while
+        // the whole object checks out is still an uncertain read.
+        return Ok(match check_pack(store, source.hash, source.len).await? {
+            BlobCopy::Blob(()) => BlobCopy::Unread(problem),
+            other => other,
+        });
+    }
+    Ok(BlobCopy::Blob(()))
+}
+
+fn check_extents(
+    entries: &[PackEntry],
+    spool: &Spooled,
+    base: u64,
+    buffer: &mut [u8],
+) -> Result<bool> {
+    for entry in entries {
+        let offset = entry
+            .offset
+            .checked_sub(base)
+            .context("encoding precedes its range")?;
+        let mut done = 0;
+        let mut hash = blake3::Hasher::new();
+        while done < entry.digest.len {
+            let size = usize::try_from(entry.digest.len - done)?.min(buffer.len());
+            let out = buffer.get_mut(..size).context("encoding buffer")?;
+            let n = spool.read_at(out, offset + done)?;
+            anyhow::ensure!(n != 0, "short encoding in proof spool");
+            hash.update(out.get(..n).context("encoding read length")?);
+            done += u64::try_from(n)?;
+        }
+        if hash.finalize().as_bytes() != &entry.digest.hash {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) async fn gather(

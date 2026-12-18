@@ -45,7 +45,7 @@ pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::PruneRecord;
 #[cfg(test)]
-pub(crate) use prune::{RepackLimits, RetentionMark};
+pub(crate) use prune::{PackRetirements, RepackLimits, RetentionMark};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any

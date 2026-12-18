@@ -1,0 +1,939 @@
+use super::*;
+use crate::{
+    db::sqlite::RepackLimits,
+    engine::{
+        create::{CreateBackupRequest, created},
+        destination::{Admitted, admit},
+        lock::CatalogLock,
+        pack::PackBuilder,
+        prune::{
+            Retention, mark, publish_barriers, remove_old_heads, repack, sweep_catalog_objects,
+        },
+        recover::Recovery,
+        restore::{RestoreOptions, restore, select},
+        run::{RunBackupRequest, run},
+        testing::{TempRoot, namespace_dir, pack_path},
+        verify,
+        walk::IgnoreRules,
+        wkey::{self, Keys},
+        write::Recorder,
+    },
+    storage::{
+        BlobStore, Generation, Namespace, PackHash, Store,
+        s3::mock::{self, Reply},
+        spool::Scratch,
+        store_pack,
+    },
+    utils::{hash::BlobDigest, stat::Unchecked, tag::CatalogKey},
+};
+use bip39::Mnemonic;
+use jiff::Timestamp;
+use rusqlite::{Connection, params};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+};
+use zeroize::Zeroizing;
+
+const KEPT: &[u8] = b"unchanged live chunk";
+const DEAD: &[u8] = b"expired data";
+
+struct Backup {
+    root: TempRoot,
+    cfg: PathBuf,
+    src: PathBuf,
+    targets: Vec<String>,
+    mnemonic: Mnemonic,
+}
+
+impl Backup {
+    fn new(remote: &[bool]) -> Result<Self> {
+        let root = TempRoot::new()?;
+        let cfg = root.path().join("cfg");
+        let src = root.path().join("src");
+        fs::create_dir(&cfg)?;
+        fs::create_dir(&src)?;
+        let targets = remote
+            .iter()
+            .enumerate()
+            .map(|(i, remote)| {
+                if *remote {
+                    Ok(format!(
+                        "s3://mock/bucket/pack-deletes-{:016x}",
+                        rand::random::<u64>()
+                    ))
+                } else {
+                    Ok(root
+                        .path()
+                        .join(format!("disk-{i}"))
+                        .to_str()
+                        .context("destination path")?
+                        .to_owned())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let new = created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: targets.clone(),
+        })?;
+        Ok(Self {
+            root,
+            cfg,
+            src,
+            targets,
+            mnemonic: Mnemonic::parse(new.recovery_phrase)?,
+        })
+    }
+
+    fn catalog(&self) -> Result<SqliteCatalog> {
+        SqliteCatalog::open(&self.cfg.join("t.db"))
+    }
+
+    fn keys(&self) -> Result<Keys> {
+        wkey::cached_keys(&self.cfg, "t")
+    }
+
+    fn disk(&self) -> Result<&Path> {
+        Ok(Path::new(self.targets.first().context("disk")?))
+    }
+
+    fn path(&self, hash: PackHash) -> Result<PathBuf> {
+        pack_path(self.disk()?, hash)
+    }
+
+    async fn seed(&self, chunks: &[&[u8]]) -> Result<PackHash> {
+        let catalog = self.catalog()?;
+        let key = catalog.public_key()?;
+        let scratch = Scratch::new(&self.cfg);
+        let mut builder = PackBuilder::new(&scratch)?;
+        let keys = self.keys()?;
+        for chunk in chunks {
+            builder.push(chunk, &keys.naming_key)?;
+        }
+        let (spool, proposal) = builder.finish(&key)?;
+        let dests = catalog.destinations()?;
+        let ids: Vec<_> = dests.iter().map(|d| d.id).collect();
+        for (dest, intent) in dests.iter().zip(catalog.propose_pack(&proposal, &ids)?) {
+            let store =
+                Store::open(dest.kind, &dest.target, &Namespace::of(&key))?.context("store")?;
+            store_pack(&store, &spool).await?;
+            catalog.record_pack_copy(intent.hash, dest.id, intent.attempt)?;
+        }
+        Ok(proposal.hash)
+    }
+
+    async fn run(&self) -> Result<i64> {
+        let keys = self.keys()?;
+        Ok(run(RunBackupRequest {
+            name: "t".into(),
+            config_dir: self.cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key,
+            catalog_key: keys.catalog_key,
+            lock: CatalogLock::try_acquire(&self.cfg, "t")?,
+        })
+        .await?
+        .version)
+    }
+
+    async fn history(&self) -> Result<()> {
+        fs::write(self.src.join("kept"), KEPT)?;
+        fs::write(self.src.join("dead"), DEAD)?;
+        assert_eq!(self.run().await?, 1);
+        fs::remove_file(self.src.join("dead"))?;
+        fs::write(self.src.join("changed"), b"two")?;
+        assert_eq!(self.run().await?, 2);
+        fs::write(self.src.join("changed"), b"three")?;
+        assert_eq!(self.run().await?, 3);
+        Ok(())
+    }
+
+    async fn retire(&self) -> Result<()> {
+        let pass = Pass::new(self).await?;
+        let file = tempfile::NamedTempFile::new_in(&self.cfg)?;
+        let policy = Retention {
+            last: 2,
+            ..Default::default()
+        };
+        repack::retire(
+            || mark(&pass.catalog, file.path(), &policy, Timestamp::UNIX_EPOCH)?.context("mark"),
+            &RepackLimits {
+                min_dead_percent: 1,
+                max_repack: 0,
+            },
+            &pass.publisher()?,
+            &pass.outlets()?,
+            false,
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    async fn repair(&self) -> Result<verify::VerifyReport> {
+        verify::verify(
+            &self.cfg,
+            "t",
+            Some(CatalogLock::try_acquire(&self.cfg, "t")?),
+            Some(self.keys()?),
+        )
+        .await
+    }
+}
+
+struct Pass<'a> {
+    backup: &'a Backup,
+    catalog: SqliteCatalog,
+    recorder: Recorder,
+    key: Arc<CatalogKey>,
+    scratch: Scratch,
+    stores: Vec<(Destination, String, Admitted)>,
+}
+
+impl<'a> Pass<'a> {
+    async fn new(backup: &'a Backup) -> Result<Self> {
+        let lock = Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
+        let catalog = backup.catalog()?;
+        let key = backup.keys()?.catalog_key;
+        let scratch = Scratch::new(&backup.cfg);
+        let recorder = Recorder::new(catalog.clone(), lock);
+        let namespace = Namespace::of(&catalog.public_key()?);
+        let mut stores = Vec::new();
+        for dest in catalog.destinations()? {
+            let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
+            let admitted = admit(&catalog, &dest, &store, &key).await?;
+            stores.push((dest.clone(), dest.label(), admitted));
+        }
+        Ok(Self {
+            backup,
+            catalog,
+            recorder,
+            key,
+            scratch,
+            stores,
+        })
+    }
+
+    fn publisher(&self) -> Result<Publisher<'_>> {
+        Ok(Publisher {
+            recorder: &self.recorder,
+            config_dir: &self.backup.cfg,
+            name: "t",
+            key: &self.key,
+            public_key: self.catalog.public_key()?,
+            scratch: &self.scratch,
+        })
+    }
+
+    fn outlets(&self) -> Result<Vec<Outlet<'_>>> {
+        self.stores
+            .iter()
+            .map(|(dest, label, at)| {
+                Ok(Outlet {
+                    dest_id: dest.id,
+                    name: label,
+                    store: &at.store,
+                    ident: dest.ident.context("marker")?,
+                    seen: at.seen,
+                })
+            })
+            .collect()
+    }
+
+    async fn clean_catalog(&self, publish: bool) -> Result<Vec<HeadCleanupReport>> {
+        let publisher = self.publisher()?;
+        let outlets = self.outlets()?;
+        if publish {
+            let result = publish_barriers(&publisher, &outlets).await?;
+            assert!(result.troubles.is_empty(), "{result:?}");
+        }
+        let heads = remove_old_heads(&publisher, &outlets).await?;
+        sweep_catalog_objects(&publisher, &outlets, &heads).await?;
+        Ok(heads)
+    }
+
+    async fn packs(&self, heads: &[HeadCleanupReport]) -> Result<PackDeleteReport> {
+        remove_retiring_packs(&self.publisher()?, &self.outlets()?, heads)
+            .await?
+            .into_iter()
+            .next()
+            .context("pack delete report")
+    }
+
+    fn first(&self) -> Result<&Destination> {
+        Ok(&self.stores.first().context("destination")?.0)
+    }
+}
+
+struct Mixed {
+    backup: Backup,
+    original: PackHash,
+    survivor: PackHash,
+}
+
+impl Mixed {
+    async fn new(remote: &[bool]) -> Result<Self> {
+        let backup = Backup::new(remote)?;
+        let original = backup.seed(&[KEPT, DEAD]).await?;
+        let survivor = backup.seed(&[KEPT]).await?;
+        backup.history().await?;
+        backup.retire().await?;
+        Ok(Self {
+            backup,
+            original,
+            survivor,
+        })
+    }
+
+    fn kept(&self) -> Result<()> {
+        assert!(self.backup.path(self.original)?.is_file());
+        assert_eq!(
+            state(&self.backup.catalog()?, self.original)?,
+            ("retiring".into(), false, 2)
+        );
+        Ok(())
+    }
+}
+
+fn state(catalog: &SqliteCatalog, hash: PackHash) -> Result<(String, bool, i64)> {
+    Ok(Connection::open(catalog.db_path())?.query_row(
+        "SELECT pc.state, p.orphaned, (SELECT count(*) FROM PackEntries WHERE pack_id = p.pack_id)
+         FROM Packs AS p JOIN PackCopies AS pc USING (pack_id)
+         WHERE p.hash = ?1 ORDER BY pc.dest_id LIMIT 1",
+        [hash.as_bytes().as_slice()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?)
+}
+
+fn dest(catalog: &SqliteCatalog) -> Result<Destination> {
+    catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")
+}
+
+fn barrier(catalog: &SqliteCatalog) -> Result<i64> {
+    Ok(Connection::open(catalog.db_path())?.query_row(
+        "SELECT prune_barrier_gen FROM Destinations ORDER BY dest_id LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn journal(catalog: &SqliteCatalog, hash: PackHash) -> Result<i64> {
+    let dest = dest(catalog)?;
+    let len: u32 = Connection::open(catalog.db_path())?.query_row(
+        "SELECT len FROM Packs WHERE hash = ?1",
+        [hash.as_bytes().as_slice()],
+        |r| r.get(0),
+    )?;
+    catalog.record_archival_deletes(
+        dest.id,
+        dest.ident.context("marker")?,
+        &[ObjectKey::Pack(hash, u64::from(len))],
+        barrier(catalog)?,
+    )
+}
+
+#[tokio::test]
+async fn pack_delete_requires_both_acknowledgments_at_its_destination() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let pass = Pass::new(&mixed.backup).await?;
+    publish_barriers(&pass.publisher()?, &pass.outlets()?).await?;
+    Connection::open(pass.catalog.db_path())?.execute(
+        "UPDATE PublicationHeads SET retained = 0 WHERE gen < (SELECT max(gen) FROM PublicationHeads)", [],
+    )?;
+    let report = pass.packs(&pass.clean_catalog(false).await?).await?;
+    assert_eq!(report.kept, 1, "{report:?}");
+    assert!(report.kept_reason.context("reason")?.contains("two valid"));
+    mixed.kept()?;
+    assert!(barrier(&pass.catalog)? > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pack_delete_refuses_missing_kept_holdings_or_seals() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let pass = Pass::new(&mixed.backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let conn = Connection::open(pass.catalog.db_path())?;
+    conn.execute("UPDATE HeldVersions SET seal_gen = seal_gen + 100", [])?;
+    let seal = pass.packs(&heads).await?;
+    assert!(
+        seal.kept_reason
+            .context("seal refusal")?
+            .contains("holding or valid seal")
+    );
+    conn.execute("DELETE FROM HeldVersions", [])?;
+    let holding = pass.packs(&heads).await?;
+    assert!(
+        holding
+            .kept_reason
+            .context("holding refusal")?
+            .contains("holding or valid seal")
+    );
+    mixed.kept()
+}
+
+#[tokio::test]
+async fn pack_delete_excludes_missing_and_retiring_only_survivors() -> Result<()> {
+    for retire_survivor in [false, true] {
+        let mixed = Mixed::new(&[false]).await?;
+        let pass = Pass::new(&mixed.backup).await?;
+        let heads = pass.clean_catalog(true).await?;
+        let conn = Connection::open(pass.catalog.db_path())?;
+        let sql = if retire_survivor {
+            "UPDATE PackCopies SET state = 'retiring', retired_gen = ?2
+             WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)"
+        } else {
+            "DELETE FROM PackCopies WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)
+             AND recorded_gen <= ?2"
+        };
+        conn.execute(
+            sql,
+            params![
+                mixed.survivor.as_bytes().as_slice(),
+                barrier(&pass.catalog)?
+            ],
+        )?;
+        let report = pass.packs(&heads).await?;
+        assert_eq!(report.dest_id, pass.first()?.id);
+        assert_eq!(report.kept, if retire_survivor { 2 } else { 1 });
+        assert!(
+            report
+                .kept_reason
+                .context("survivor refusal")?
+                .contains("without a counted survivor")
+        );
+        mixed.kept()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pack_delete_requests_publication_for_a_late_survivor_then_deletes() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let catalog = mixed.backup.catalog()?;
+    let id = dest(&catalog)?.id;
+    {
+        let pass = Pass::new(&mixed.backup).await?;
+        pass.clean_catalog(true).await?;
+    }
+    catalog.record_pack_lost(mixed.survivor, id)?;
+    mixed.backup.seed(&[KEPT]).await?;
+    catalog.hold_complete_versions(&[id])?;
+    {
+        let pass = Pass::new(&mixed.backup).await?;
+        let report = pass.packs(&pass.clean_catalog(false).await?).await?;
+        let generation = report
+            .publication_asked_for
+            .context("publication requested")?;
+        assert_eq!(u64::try_from(barrier(&catalog)?)?, generation);
+        assert_eq!(report.deleted, 0);
+        mixed.kept()?;
+    }
+    let pass = Pass::new(&mixed.backup).await?;
+    let report = pass.packs(&pass.clean_catalog(true).await?).await?;
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert_eq!(barrier(&catalog)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dead_pack_and_mixed_pack_delete_with_both_images_still_restorable() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.seed(&[KEPT, DEAD]).await?;
+    let dead = backup.seed(&[DEAD]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let pass = Pass::new(&backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.dest_id, pass.first()?.id);
+    assert_eq!(report.deleted, 2, "{report:?}");
+    for (hash, entries) in [(original, 2), (dead, 1)] {
+        assert_eq!(
+            state(&pass.catalog, hash)?,
+            ("deleted".into(), false, entries)
+        );
+        assert!(!backup.path(hash)?.exists());
+    }
+    assert_eq!(barrier(&pass.catalog)?, 0);
+    for head in pass.catalog.retained_closures(pass.first()?.id)? {
+        check_recovery(&backup, head.publication.generation).await?;
+    }
+    Ok(())
+}
+
+async fn check_recovery(backup: &Backup, generation: u64) -> Result<()> {
+    let cfg = backup.root.path().join(format!("recover-{generation}"));
+    fs::create_dir(&cfg)?;
+    Recovery::begin(&cfg, "t")?
+        .recover(
+            backup.targets.first().context("target")?,
+            Some(generation),
+            || Ok(Zeroizing::new(backup.mnemonic.to_string())),
+        )
+        .await?;
+    assert!(select(&cfg, "t", None, Some(1)).is_err());
+    for (version, bytes) in [(2, b"two".as_slice()), (3, b"three".as_slice())] {
+        let into = backup
+            .root
+            .path()
+            .join(format!("restore-{generation}-{version}"));
+        fs::create_dir(&into)?;
+        let selection = select(&cfg, "t", None, Some(version))?.context("kept version")?;
+        let result = restore(
+            selection,
+            &backup.mnemonic,
+            &RestoreOptions {
+                into: into.clone(),
+                overwrite: false,
+                wider_modes: false,
+                temp_dir: None,
+            },
+        )
+        .await?;
+        let dir = into.join(backup.src.strip_prefix("/")?);
+        assert!(result.is_complete(), "{result:?}");
+        assert_eq!(fs::read(dir.join("kept"))?, KEPT);
+        assert_eq!(fs::read(dir.join("changed"))?, bytes);
+        assert!(!dir.join("dead").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_pack_delete_rechecks_corruption_and_repair_uses_the_retiring_map() -> Result<()> {
+    for missing in [false, true] {
+        let mixed = Mixed::new(&[false]).await?;
+        let catalog = mixed.backup.catalog()?;
+        let id = dest(&catalog)?.id;
+        {
+            let pass = Pass::new(&mixed.backup).await?;
+            pass.clean_catalog(true).await?;
+            journal(&catalog, mixed.original)?;
+        }
+        let path = mixed.backup.path(mixed.survivor)?;
+        if missing {
+            fs::remove_file(path)?;
+        } else {
+            let mut bytes = fs::read(&path)?;
+            *bytes.last_mut().context("pack bytes")? ^= 1;
+            fs::write(path, bytes)?;
+        }
+        {
+            let pass = Pass::new(&mixed.backup).await?;
+            let report = pass.packs(&pass.clean_catalog(false).await?).await?;
+            assert_eq!(report.deleted, 0, "{report:?}");
+            assert_eq!(report.intents_given_up, 1);
+            assert!(
+                report
+                    .kept_reason
+                    .context("loss reason")?
+                    .contains("survivor")
+            );
+            assert_eq!(catalog.losses()?, 1);
+            let inactive = catalog.delete_intents_page(
+                pass.first()?.ident.context("marker")?,
+                "pending",
+                false,
+                0,
+                1000,
+            )?;
+            assert!(
+                inactive
+                    .iter()
+                    .any(|at| at.reason.as_deref().is_some_and(|r| r.contains("survivor")))
+            );
+            mixed.kept()?;
+            assert!(barrier(&catalog)? > 0);
+            assert_ne!(catalog.missing_chunks_page(id, 0, 10)?, [] as [i64; 0]);
+        }
+        let repaired = mixed.backup.repair().await?;
+        assert_eq!(repaired.missing, 0);
+        assert_eq!(catalog.missing_chunks_page(id, 0, 10)?, [] as [i64; 0]);
+        let held: i64 = Connection::open(catalog.db_path())?.query_row(
+            "SELECT count(*) FROM HeldVersions WHERE dest_id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(held, 2);
+        let pass = Pass::new(&mixed.backup).await?;
+        let report = pass.packs(&pass.clean_catalog(true).await?).await?;
+        assert_eq!(report.deleted, 1, "{report:?}");
+        assert_eq!(barrier(&catalog)?, 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pack_delete_proves_retained_pieces_again_after_head_cleanup() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let pass = Pass::new(&mixed.backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let id = pass.first()?.id;
+    let older = pass
+        .catalog
+        .retained_closures(id)?
+        .last()
+        .context("older witness")?
+        .publication;
+    let mut lost = None;
+    let evidence = crate::engine::publish::visit_closure_objects(
+        (&mixed.backup.cfg, "t"),
+        &pass.scratch,
+        (id, older.generation, older.state_digest, older.manifest),
+        |object| {
+            if let ObjectKey::CatalogPiece(digest) = object {
+                lost = Some(digest.hash);
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    assert!(matches!(
+        evidence,
+        crate::engine::publish::Evidence::Valid(())
+    ));
+    let hash = hex::encode(lost.context("retained piece")?);
+    fs::remove_file(
+        namespace_dir(mixed.backup.disk()?)?
+            .join("catalog-pieces")
+            .join(hash.get(..2).context("piece shard")?)
+            .join(&hash),
+    )?;
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.dest_id, pass.first()?.id);
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert!(
+        report
+            .kept_reason
+            .context("closure loss")?
+            .contains("closure object is lost")
+    );
+    assert!(
+        pass.catalog
+            .retained_closures(id)?
+            .iter()
+            .all(|at| !at.valid)
+    );
+    mixed.kept()
+}
+
+#[tokio::test]
+async fn pack_dispatch_isolated_and_routine_commands_never_send_pack_deletes() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let catalog = mixed.backup.catalog()?;
+    let ident = dest(&catalog)?.ident.context("marker")?;
+    let attempt = journal(&catalog, mixed.original)?;
+    mixed.backup.run().await?;
+    mixed.backup.repair().await?;
+    mixed.kept()?;
+    assert_eq!(catalog.pending_pack_deletes(ident)?, 1);
+    let pass = Pass::new(&mixed.backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    mixed.kept()?;
+    let head = ObjectKey::Head(Generation::new(1)?);
+    let digest = BlobDigest {
+        hash: [42; 32],
+        len: 1,
+    };
+    let other = [
+        head,
+        ObjectKey::CatalogManifest(digest),
+        ObjectKey::CatalogPiece(digest),
+    ];
+    catalog.record_archival_deletes(pass.first()?.id, ident, &other, barrier(&catalog)?)?;
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.dest_id, pass.first()?.id);
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert_eq!(catalog.pending_head_deletes(ident)?, 1);
+    assert_eq!(catalog.pending_sweep_deletes(ident, "manifest")?, 1);
+    assert_eq!(catalog.pending_sweep_deletes(ident, "piece")?, 1);
+    let settled = catalog.delete_intents_page(ident, "settled", true, 0, 1000)?;
+    assert!(
+        settled
+            .iter()
+            .any(|at| at.attempt == attempt && matches!(at.key, ObjectKey::Pack(..)))
+    );
+    assert_eq!(barrier(&catalog)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_markers_failed_publication_preserves_the_retiring_pack() -> Result<()> {
+    let mixed = Mixed::new(&[false, true]).await?;
+    let pass = Pass::new(&mixed.backup).await?;
+    let id = pass.first()?.id;
+    let publisher = pass.publisher()?;
+    let outlets = pass.outlets()?;
+    let prefix = remote_prefix(&mixed.backup, 1)?;
+    mock::shared().0.add_hook(move |request, _| {
+        (request.method == "PUT"
+            && request.key.starts_with(&prefix)
+            && request.key.contains("/heads/"))
+        .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let result = publish_barriers(&publisher, &outlets).await?;
+    assert_eq!(result.reached.iter().filter(|at| **at == id).count(), 2);
+    assert_ne!(result.troubles, [] as [(i64, String); 0]);
+    let heads = pass.clean_catalog(false).await?;
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.dest_id, pass.first()?.id);
+    assert_eq!(report.kept, 1, "{report:?}");
+    assert!(
+        report
+            .kept_reason
+            .context("credit gate")?
+            .contains("retirement generation")
+    );
+    assert!(barrier(&pass.catalog)? > 0);
+    mixed.kept()
+}
+
+fn remote_prefix(backup: &Backup, index: usize) -> Result<String> {
+    Ok(format!(
+        "{}/",
+        backup
+            .targets
+            .get(index)
+            .context("remote")?
+            .strip_prefix("s3://mock/bucket/")
+            .context("mock prefix")?
+    ))
+}
+
+#[tokio::test]
+async fn shared_pack_survivor_is_read_once_and_uncertainty_sends_nothing() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let original = backup.seed(&[KEPT, DEAD]).await?;
+    backup.seed(&[KEPT, DEAD]).await?;
+    let survivor = backup.seed(&[KEPT]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let pass = Pass::new(&backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let attempt = journal(&pass.catalog, original)?;
+    let (reads, deny) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    watch_survivor(&backup, survivor, &reads, &deny)?;
+    let before = pack_journal(&pass)?;
+    let deferred = pass.packs(&heads).await?;
+    assert_eq!(deferred.deferred, 2, "{deferred:?}");
+    assert!(
+        deferred
+            .deferred_reason
+            .context("uncertainty")?
+            .contains("unreadable")
+    );
+    assert_eq!(pack_journal(&pass)?, before);
+    assert_eq!(pass.catalog.losses()?, 0);
+    assert_eq!(state(&pass.catalog, original)?.0, "retiring");
+    assert!(barrier(&pass.catalog)? > 0);
+    deny.store(false, Relaxed);
+    reads.store(0, Relaxed);
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.dest_id, pass.first()?.id);
+    assert_eq!(report.deleted, 2, "{report:?}");
+    assert_eq!(reads.load(Relaxed), 1);
+    assert_eq!(state(&pass.catalog, original)?.0, "deleted");
+    assert!(
+        pass.catalog
+            .delete_intents_page(
+                pass.first()?.ident.context("marker")?,
+                "settled",
+                true,
+                0,
+                1000
+            )?
+            .iter()
+            .any(|at| at.attempt == attempt)
+    );
+    assert_eq!(barrier(&pass.catalog)?, 0);
+    Ok(())
+}
+
+fn pack_journal(pass: &Pass<'_>) -> Result<Vec<(i64, Option<String>, bool)>> {
+    Ok(pass
+        .catalog
+        .delete_intents_page(
+            pass.first()?.ident.context("marker")?,
+            "pending",
+            true,
+            0,
+            1000,
+        )?
+        .into_iter()
+        .map(|at| (at.attempt, at.reason, at.confirmed))
+        .collect())
+}
+
+fn watch_survivor(
+    backup: &Backup,
+    hash: PackHash,
+    reads: &Arc<AtomicUsize>,
+    deny: &Arc<AtomicBool>,
+) -> Result<()> {
+    let prefix = remote_prefix(backup, 0)?;
+    let name = hash.to_hex();
+    let (reads, deny) = (reads.clone(), deny.clone());
+    mock::shared().0.add_hook(move |request, _| {
+        if request.method == "GET"
+            && request.key.starts_with(&prefix)
+            && request.key.ends_with(&name)
+        {
+            reads.fetch_add(1, Relaxed);
+            if deny.load(Relaxed) {
+                return Some(Reply::error(403, "AccessDenied").into());
+            }
+        }
+        None
+    });
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_survivor_range_requires_a_whole_pack_check_before_recording_loss() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let original = backup.seed(&[KEPT, DEAD]).await?;
+    let extra = rand::random::<[u8; 8192]>();
+    fs::write(backup.src.join("extra"), extra)?;
+    let survivor = backup.seed(&[KEPT, &extra]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let pass = Pass::new(&backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let prefix = remote_prefix(&backup, 0)?;
+    let name = survivor.to_hex();
+    let (ranges, wholes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (range_reads, whole_reads) = (ranges.clone(), wholes.clone());
+    let (look_prefix, look_name) = (prefix.clone(), name.clone());
+    let mock = &mock::shared().0;
+    mock.add_hook(move |request, _| {
+        if request.method == "GET"
+            && request.key.starts_with(&look_prefix)
+            && request.key.ends_with(&look_name)
+        {
+            if request.headers.contains_key("range") {
+                range_reads.fetch_add(1, Relaxed);
+                return Some(Reply::error(403, "AccessDenied").into());
+            }
+            whole_reads.fetch_add(1, Relaxed);
+        }
+        None
+    });
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.dest_id, pass.first()?.id);
+    assert_eq!(report.deferred, 1, "{report:?}");
+    assert_eq!(pass.catalog.losses()?, 0);
+    assert_eq!((ranges.load(Relaxed), wholes.load(Relaxed)), (1, 1));
+    let object_len = {
+        let mut state = mock.state();
+        let (key, bytes) = state
+            .objects
+            .iter_mut()
+            .find(|(key, _)| key.starts_with(&prefix) && key.ends_with(&name))
+            .context("survivor object")?;
+        assert!(key.contains("/packs/"));
+        *bytes.last_mut().context("survivor bytes")? ^= 1;
+        u64::try_from(bytes.len())?
+    };
+    assert!(
+        pass.outlets()?
+            .first()
+            .context("outlet")?
+            .store
+            .head(&ObjectKey::Pack(survivor, object_len))
+            .await?
+            .is_some()
+    );
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.dest_id, pass.first()?.id);
+    assert_eq!(report.kept, 1, "{report:?}");
+    assert_eq!(pass.catalog.losses()?, 1);
+    assert_eq!((ranges.load(Relaxed), wholes.load(Relaxed)), (2, 2));
+    assert_eq!(state(&pass.catalog, original)?.0, "retiring");
+    Ok(())
+}
+
+#[tokio::test]
+async fn denied_pack_dispatch_keeps_the_barrier_until_a_proved_retry_settles() -> Result<()> {
+    let mixed = Mixed::new(&[true]).await?;
+    let deny = Arc::new(AtomicBool::new(true));
+    let blocked = deny.clone();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let requests = sent.clone();
+    let prefix = remote_prefix(&mixed.backup, 0)?;
+    let name = mixed.original.to_hex();
+    mock::shared().0.add_hook(move |request, _| {
+        if request.query.contains_key("delete")
+            && request
+                .body
+                .windows(prefix.len())
+                .any(|part| part == prefix.as_bytes())
+            && request
+                .body
+                .windows(name.len())
+                .any(|part| part == name.as_bytes())
+        {
+            requests.fetch_add(1, Relaxed);
+            if blocked.load(Relaxed) {
+                return Some(Reply::error(403, "AccessDenied").into());
+            }
+        }
+        None
+    });
+    {
+        let pass = Pass::new(&mixed.backup).await?;
+        let report = pass.packs(&pass.clean_catalog(true).await?).await?;
+        assert_eq!(report.deferred, 1, "{report:?}");
+        assert_eq!(state(&pass.catalog, mixed.original)?.0, "retiring");
+        assert!(barrier(&pass.catalog)? > 0);
+        assert_eq!(
+            pass.catalog
+                .pending_pack_deletes(pass.first()?.ident.context("marker")?)?,
+            1
+        );
+    }
+    deny.store(false, Relaxed);
+    let pass = Pass::new(&mixed.backup).await?;
+    let report = pass.packs(&pass.clean_catalog(false).await?).await?;
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert_eq!(sent.load(Relaxed), 2);
+    assert_eq!(barrier(&pass.catalog)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_pack_gate_rechecks_the_destination_marker_after_head_cleanup() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let pass = Pass::new(&mixed.backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let marker = namespace_dir(mixed.backup.disk()?)?.join("destination");
+    fs::write(marker, b"foreign marker")?;
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.deferred, 1, "{report:?}");
+    assert!(
+        report
+            .deferred_reason
+            .context("fence refusal")?
+            .contains("fence")
+    );
+    mixed.kept()
+}

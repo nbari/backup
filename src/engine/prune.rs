@@ -80,6 +80,8 @@ pub(crate) mod delete;
 #[cfg(test)]
 mod heads;
 #[cfg(test)]
+pub(crate) mod packs;
+#[cfg(test)]
 pub(crate) use heads::{HeadCleanupReport, remove_old_heads};
 #[cfg(test)]
 mod sweep;

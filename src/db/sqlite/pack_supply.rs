@@ -771,7 +771,7 @@ pub(super) fn pack_entries(
     Ok(entries)
 }
 
-fn pack_entries_sql(filter: &str) -> String {
+pub(super) fn pack_entries_sql(filter: &str) -> String {
     format!(
         "SELECT c.hash, c.size, k.ident, e.seq, e.codec, pe.offset, e.enc_len, e.enc_hash
          FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)

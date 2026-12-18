@@ -5,7 +5,11 @@ use rusqlite::Transaction;
 #[cfg(test)]
 mod retention;
 #[cfg(test)]
+mod retire_packs;
+#[cfg(test)]
 pub(crate) use retention::{RepackLimits, RetentionMark};
+#[cfg(test)]
+pub(crate) use retire_packs::PackRetirements;
 
 const LATEST_COMPLETED: &str =
     "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL";

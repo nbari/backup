@@ -27,6 +27,7 @@ pub(crate) struct HeadCleanupReport {
     pub kept_newer: u64,
     pub deferred: u64,
     pub reason: Option<String>,
+    pub witnesses: Option<(u64, u64)>,
 }
 
 struct Index {
@@ -179,7 +180,7 @@ pub(crate) async fn remove_old_heads(
             }
             let index = Index::new(publisher)?;
             if let Some(reason) = prove_pair(publisher, outlet, &pair, &index).await? {
-                report.reason = Some(reason);
+                report.reason = Some(reason.message);
                 break;
             }
             let older = pair
@@ -224,6 +225,9 @@ pub(crate) async fn remove_old_heads(
                 break;
             }
             journal_heads(publisher, outlet, &index, older, &mut report).await?;
+            if report.reason.is_none() {
+                report.witnesses = Some((older, newer));
+            }
             break;
         }
         reports.push(report);
@@ -238,12 +242,25 @@ async fn retained(publisher: &Publisher<'_>, id: i64) -> Result<Vec<RetainedClos
         .await
 }
 
+pub(super) struct ClosureFailure {
+    pub message: String,
+    pub uncertain: bool,
+}
+
+pub(super) async fn prove_retained_pair(
+    publisher: &Publisher<'_>,
+    outlet: &Outlet<'_>,
+    pair: &[RetainedClosure],
+) -> Result<Option<ClosureFailure>> {
+    prove_pair(publisher, outlet, pair, &Index::new(publisher)?).await
+}
+
 async fn prove_pair(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
     pair: &[RetainedClosure],
     index: &Index,
-) -> Result<Option<String>> {
+) -> Result<Option<ClosureFailure>> {
     for witness in pair {
         let at = witness.publication;
         index.insert_proof(
@@ -273,12 +290,16 @@ async fn prove_pair(
                     .recorder
                     .call(move |db| db.invalidate_retained(dest, at.generation))
                     .await?;
-                return Ok(Some("retained local closure evidence is missing".into()));
+                return Ok(Some(ClosureFailure {
+                    message: "retained local closure evidence is missing".into(),
+                    uncertain: false,
+                }));
             }
             Evidence::Unread(error) => {
-                return Ok(Some(format!(
-                    "retained local closure evidence is unreadable: {error:#}"
-                )));
+                return Ok(Some(ClosureFailure {
+                    message: format!("retained local closure evidence is unreadable: {error:#}"),
+                    uncertain: true,
+                }));
             }
         }
     }
@@ -303,12 +324,16 @@ async fn prove_pair(
                         .recorder
                         .call(move |db| db.distrust_closures(dest))
                         .await?;
-                    return Ok(Some(format!("a retained closure object is lost: {key}")));
+                    return Ok(Some(ClosureFailure {
+                        message: format!("a retained closure object is lost: {key}"),
+                        uncertain: false,
+                    }));
                 }
                 BlobCopy::Unread(error) => {
-                    return Ok(Some(format!(
-                        "a retained closure object is unreadable: {error:#}"
-                    )));
+                    return Ok(Some(ClosureFailure {
+                        message: format!("a retained closure object is unreadable: {error:#}"),
+                        uncertain: true,
+                    }));
                 }
             }
         }

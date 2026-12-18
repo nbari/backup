@@ -1,0 +1,251 @@
+//! Index retiring copies and their counted survivors for one delete pass.
+
+use super::super::{DeleteIntent, PackEntry, PackToCheck, SqliteCatalog, catalog_uri, pack_supply};
+use crate::storage::{ObjectKey, PackHash};
+use anyhow::Result;
+use rusqlite::{Connection, OpenFlags, params};
+use std::path::Path;
+
+const SCHEMA: &str = "
+    CREATE TABLE Retiring (
+        hash BLOB PRIMARY KEY, pack_id INTEGER NOT NULL, len INTEGER NOT NULL,
+        gen INTEGER NOT NULL, pending INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE TABLE LiveContents (content_id INTEGER PRIMARY KEY);
+    CREATE TABLE Live (chunk_id INTEGER PRIMARY KEY);
+    CREATE TABLE Coverage (chunk_id INTEGER PRIMARY KEY, gen INTEGER);
+    CREATE TABLE Needed (chunk_id INTEGER PRIMARY KEY);
+    CREATE TABLE Chosen (chunk_id INTEGER PRIMARY KEY, pack_id INTEGER NOT NULL);
+    CREATE TABLE Extents (
+        pack_id INTEGER NOT NULL, offset INTEGER NOT NULL,
+        PRIMARY KEY (pack_id, offset)
+    ) WITHOUT ROWID;
+    CREATE TABLE Survivors (pack_id INTEGER PRIMARY KEY);";
+
+const RETIRING: &str = "INSERT INTO Retiring (hash, pack_id, len, gen)
+    SELECT p.hash, p.pack_id, p.len, pc.retired_gen
+    FROM catalog.PackCopies AS pc CROSS JOIN catalog.Packs AS p USING (pack_id)
+    WHERE pc.dest_id = ?1 AND pc.state = 'retiring'";
+
+const CONTENTS: &str = "INSERT OR IGNORE INTO LiveContents
+    SELECT e.content_id FROM catalog.Entries AS e
+    WHERE e.kind = 'file' AND (
+        SELECT v.version_id FROM catalog.Versions AS v
+        WHERE v.version_id >= e.first_version AND v.completed_at IS NOT NULL
+        ORDER BY v.version_id LIMIT 1
+    ) <= coalesce(e.last_version, 9223372036854775807)";
+
+const LIVE: &str = "INSERT OR IGNORE INTO Live
+    SELECT cc.chunk_id FROM LiveContents AS live
+    CROSS JOIN catalog.ContentChunks AS cc USING (content_id)";
+
+const BARRIER: &str = "SELECT prune_barrier_gen FROM catalog.Destinations WHERE dest_id = ?1";
+
+const CREDIT: &str = "SELECT coalesce(min(coalesce(p.gen, 0)), 0)
+    FROM catalog.Destinations AS d
+    LEFT JOIN catalog.PublicationHeads AS h ON h.dest_id = d.dest_id AND h.gen = d.acked_gen
+      AND h.state = 'acknowledged' AND h.state_digest = d.acked_state_digest
+      AND h.retained = 1 AND h.closure_valid = 1 AND d.publication_fresh = 0
+    LEFT JOIN catalog.Publications AS p ON p.gen = h.gen
+    WHERE d.kind != 'detached'";
+
+const SEALS: &str = "SELECT
+    coalesce(sum(h.seal_gen IS NULL OR h.seal_gen < v.needs_gen), 0),
+    coalesce(max(h.seal_gen), 0)
+    FROM catalog.Versions AS v LEFT JOIN catalog.HeldVersions AS h
+      ON h.version_id = v.version_id AND h.dest_id = ?1
+    WHERE v.completed_at IS NOT NULL";
+
+const COVERAGE: &str = "INSERT INTO Coverage
+    SELECT live.chunk_id, (
+        SELECT min(pc.recorded_gen) FROM catalog.Encodings AS e
+        CROSS JOIN catalog.PackEntries AS pe USING (enc_id)
+        CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
+        WHERE e.chunk_id = live.chunk_id AND pc.dest_id = ?1
+          AND pc.state IN ('uploaded', 'verified')
+    ) FROM Live AS live";
+
+const COVERAGE_STATUS: &str = "SELECT coalesce(sum(gen IS NULL), 0), coalesce(max(gen), 0)
+    FROM Coverage";
+
+const NEEDED: &str = "INSERT OR IGNORE INTO Needed
+    SELECT e.chunk_id FROM Retiring AS r
+    CROSS JOIN catalog.PackEntries AS pe USING (pack_id)
+    CROSS JOIN catalog.Encodings AS e USING (enc_id)
+    CROSS JOIN Live AS live USING (chunk_id)
+    WHERE r.gen <= ?1";
+
+const CHOOSE: &str = "INSERT INTO Chosen
+    SELECT n.chunk_id, (
+        SELECT pe.pack_id FROM catalog.Encodings AS e
+        CROSS JOIN catalog.PackEntries AS pe USING (enc_id)
+        CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
+        WHERE e.chunk_id = n.chunk_id AND pc.dest_id = ?1
+          AND pc.state IN ('uploaded', 'verified') AND pc.recorded_gen <= ?2 LIMIT 1
+    ) FROM Needed AS n";
+
+const EXTENTS: &str = "INSERT OR IGNORE INTO Extents
+    SELECT c.pack_id, (
+        SELECT min(pe.offset) FROM catalog.Encodings AS e
+        CROSS JOIN catalog.PackEntries AS pe USING (enc_id)
+        WHERE e.chunk_id = c.chunk_id AND pe.pack_id = c.pack_id
+    ) FROM Chosen AS c";
+
+const SURVIVORS: &str = "INSERT OR IGNORE INTO Survivors SELECT pack_id FROM Extents";
+
+const SOURCES: &str = "SELECT s.pack_id, p.hash, p.len FROM Survivors AS s
+    CROSS JOIN catalog.Packs AS p USING (pack_id)
+    WHERE s.pack_id > ?1 ORDER BY s.pack_id LIMIT 128";
+
+const ENTRIES: &str = "EXISTS (
+    SELECT 1 FROM Extents AS ex WHERE ex.pack_id = pe.pack_id AND ex.offset = pe.offset
+)";
+
+const ACCEPT: &str = "UPDATE Retiring SET pending = 1
+    WHERE hash = ?1 AND len = ?2 AND gen <= ?3";
+
+const CANDIDATES: &str = "SELECT hash, len FROM Retiring
+    WHERE hash > ?1 AND gen <= ?2 AND pending = 0 ORDER BY hash LIMIT 1000";
+
+const RETIREMENT_COUNTS: &str = "SELECT count(*), coalesce(sum(gen <= ?1), 0) FROM Retiring";
+
+pub(crate) struct PackRetirements(Connection);
+
+impl SqliteCatalog {
+    /// The backup lock keeps the catalog facts in the index stable. Journal
+    /// writes and settling a retiring copy cannot affect any survivor.
+    pub(crate) fn pack_retirements(&self, file: &Path, dest: i64) -> Result<PackRetirements> {
+        let db = Connection::open_with_flags(
+            file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        db.execute_batch(
+            "PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA cache_size = -2048;",
+        )?;
+        db.execute(
+            "ATTACH DATABASE ?1 AS catalog",
+            [catalog_uri(&self.db_path, "?mode=ro")],
+        )?;
+        db.execute_batch(SCHEMA)?;
+        db.execute(RETIRING, [dest])?;
+        Ok(PackRetirements(db))
+    }
+}
+
+impl PackRetirements {
+    pub(crate) fn barrier(&self, dest: i64) -> Result<i64> {
+        Ok(self.0.query_row(BARRIER, [dest], |row| row.get(0))?)
+    }
+
+    pub(crate) fn credit(&self) -> Result<i64> {
+        Ok(self.0.query_row(CREDIT, [], |row| row.get(0))?)
+    }
+
+    pub(crate) fn counts(&self, generation: i64) -> Result<(u64, u64)> {
+        let (total, ready) = self.pair(RETIREMENT_COUNTS, [generation])?;
+        Ok((u64::try_from(total)?, u64::try_from(ready)?))
+    }
+
+    pub(crate) fn seals(&self, dest: i64) -> Result<(i64, i64)> {
+        self.pair(SEALS, [dest])
+    }
+
+    pub(crate) fn coverage(&self, dest: i64) -> Result<(i64, i64)> {
+        self.0.execute(CONTENTS, [])?;
+        self.0.execute(LIVE, [])?;
+        self.0.execute(COVERAGE, [dest])?;
+        self.pair(COVERAGE_STATUS, [])
+    }
+
+    fn pair(&self, sql: &str, params: impl rusqlite::Params) -> Result<(i64, i64)> {
+        Ok(self
+            .0
+            .query_row(sql, params, |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }
+
+    pub(crate) fn plan(&self, dest: i64, barrier: i64, older: i64) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(NEEDED, [barrier])?;
+        tx.execute(CHOOSE, params![dest, older])?;
+        tx.execute(EXTENTS, [])?;
+        tx.execute(SURVIVORS, [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn sources(&self, after: i64) -> Result<Vec<PackToCheck>> {
+        let mut stmt = self.0.prepare_cached(SOURCES)?;
+        let rows = stmt.query_map([after], |row| {
+            Ok(PackToCheck {
+                id: row.get(0)?,
+                hash: PackHash::from_bytes(row.get(1)?),
+                len: u64::from(row.get::<_, u32>(2)?),
+                recorded_gen: None,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn entries(&self, pack: i64) -> Result<Vec<PackEntry>> {
+        pack_supply::pack_entries(&self.0, ENTRIES, [pack])
+    }
+
+    pub(crate) fn accept(&self, intent: &DeleteIntent, barrier: i64) -> Result<bool> {
+        let ObjectKey::Pack(hash, len) = intent.key else {
+            return Ok(false);
+        };
+        if intent.barrier > barrier {
+            return Ok(false);
+        }
+        Ok(self.0.prepare_cached(ACCEPT)?.execute(params![
+            hash.as_bytes().as_slice(),
+            i64::try_from(len)?,
+            intent.barrier
+        ])? == 1)
+    }
+
+    pub(crate) fn candidates(&self, after: &[u8], barrier: i64) -> Result<Vec<ObjectKey>> {
+        let mut stmt = self.0.prepare_cached(CANDIDATES)?;
+        let rows = stmt.query_map(params![after, barrier], |row| {
+            Ok(ObjectKey::Pack(
+                PackHash::from_bytes(row.get(0)?),
+                u64::from(row.get::<_, u32>(1)?),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[test]
+fn retirement_proof_uses_indexed_pages_and_joins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+    let file = tempfile::NamedTempFile::new_in(dir.path())?;
+    let work = catalog.pack_retirements(file.path(), 1)?;
+    let entries = pack_supply::pack_entries_sql(ENTRIES);
+    super::super::assert_indexed_queries(
+        &work.0,
+        [
+            RETIRING,
+            CONTENTS,
+            LIVE,
+            BARRIER,
+            CREDIT,
+            SEALS,
+            COVERAGE,
+            COVERAGE_STATUS,
+            NEEDED,
+            CHOOSE,
+            EXTENTS,
+            SURVIVORS,
+            SOURCES,
+            &entries,
+            ACCEPT,
+            CANDIDATES,
+            RETIREMENT_COUNTS,
+        ]
+        .map(|sql| (sql, sql)),
+    )
+}

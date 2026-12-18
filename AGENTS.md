@@ -493,8 +493,27 @@ regardless of a listing's length. A timestamped S3 inventory or no-follow
 disk inventory supplies age; objects younger than `STAGING_IDLE` remain for
 retry. An old object outside every pin gets a synced delete intent before
 its family is dispatched. A stopped intent is checked against the current
-pins and age again before dispatch. Live prune still stops after preflight,
-and run and repair do not send archival deletes.
+pins and age again before dispatch.
+
+Pack cleanup follows barrier publication, head cleanup and the catalog sweep
+under the same lock. It takes the head report for the retained pair and fences
+the marker and tip. A retiring copy can go only when the kept versions remain
+held and sealed there, both retained heads there cover the retirement, and
+every other configured marker has valid credit at least that old. Cleanup
+checks both closures again. It selects one encoding from a counted copy
+recorded by the older head for each live chunk in the retiring packs. The
+selection is indexed in scratch and grouped by survivor pack. It checks
+digests in merged ranges or in the whole pack when most of it is needed.
+A later survivor raises the publication barrier for a later pass. A failed
+range needs a whole-object check before cleanup can record a loss. A
+confirmed loss leaves the retiring bytes and map for repair, which refills
+holdings when it restores coverage. Uncertain reads leave the evidence and
+bytes in place. A stopped pack intent needs the same proof again, and one
+that fails the gate is given up with its reason. Pack dispatch sends the
+proved intents by name. A settled copy is deleted on record and no longer
+pins its map. The barrier clears after the last retiring copy and pending
+pack intent are settled. Live prune still stops after preflight, and run
+and repair do not send archival deletes.
 
 `verify` checks the credited head, manifest and mapped pieces
 (`check_credited`), by size with a read to confirm a mismatch, or by digest
