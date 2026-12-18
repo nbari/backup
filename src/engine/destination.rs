@@ -493,8 +493,8 @@ async fn prune_tip(
     }
     anyhow::ensure!(
         !more,
-        "more than 64 objects in the place of heads above the floor are no heads of this backup \
-         and must be removed by hand"
+        "64 objects in the place of heads at or above the floor are no heads of this backup and \
+         more remain: remove them by hand"
     );
     Ok(None)
 }

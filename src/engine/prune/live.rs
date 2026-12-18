@@ -280,12 +280,15 @@ impl<'a> Prune<'a> {
         let file = tempfile::NamedTempFile::new_in(self.publisher.scratch.directory())?;
         self.summary.versions = repack::retire(
             || {
-                if let Some(prepared) = &prepared_mark
-                    && let Some(mark) = self
+                if let Some(prepared) = &prepared_mark {
+                    if let Some(mark) = self
                         .catalog
                         .resume_retention_mark(prepared.file.path(), &prepared.plan)?
-                {
-                    return Ok(mark);
+                    {
+                        return Ok(mark);
+                    }
+                    #[cfg(test)]
+                    super::fault::check(super::fault::Point::MarkRebuilt)?;
                 }
                 mark(self.catalog, file.path(), request.policy, now)?
                     .ok_or_else(|| anyhow::anyhow!("retention policy is empty"))

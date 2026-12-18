@@ -384,9 +384,10 @@ each destination has enough data for the versions to keep. If retiring a
 pack would leave it short, prune copies the needed chunks into new packs
 and confirms the replacements. It publishes a current catalog if needed,
 then removes expired versions from the history and marks the selected pack
-copies for retirement. A prune with a retention rule also reclaims packs
-left behind by recovery once it identifies their copies and proves that
-counted copies cover the kept data.
+copies for retirement. A prune with a retention rule also reclaims orphaned
+packs (those a recovery left behind, and those kept on record after a loss
+or after their destination was removed) once it identifies their copies and
+proves that counted copies cover the kept data.
 Prune examines at most 64 candidate heads at or above the recorded floor
 and requires manual removal if all 64 are conclusively invalid and more
 candidates remain.

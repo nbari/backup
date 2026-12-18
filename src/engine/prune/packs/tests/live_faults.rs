@@ -1582,6 +1582,33 @@ async fn live_prune_refuses_a_head_name_that_changes_after_highest() -> Result<(
 }
 
 #[tokio::test]
+async fn live_prune_refuses_a_head_that_appears_above_the_highest() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let high = newest_pair(&backup)?.into_iter().max().context("tip")? + 2;
+    place_head(&backup, false, high, b"foreign")?;
+    let heads = namespace_dir(backup.disk()?)?.join("heads");
+    let (result, _) = HOOK
+        .scope(
+            Box::new(move |at| {
+                if at == Point::BeforeHeadNames {
+                    fs::write(heads.join((high + 1).to_string()), b"foreign")?;
+                }
+                Ok(())
+            }),
+            backup.prune(None, 2),
+        )
+        .await;
+    let error = result.err().context("prune passed a head it never read")?;
+    assert!(
+        format!("{error:#}").contains("the highest head changed during listing"),
+        "{error:#}"
+    );
+    assert!(backup.path(original)?.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_prune_bounds_the_number_of_invalid_heads_it_can_pass() -> Result<()> {
     let backup = Backup::new(&[false])?;
     let original = backup.history_with_mixed_pack().await?;
@@ -1594,7 +1621,7 @@ async fn live_prune_bounds_the_number_of_invalid_heads_it_can_pass() -> Result<(
         .err()
         .context("prune passed too many invalid heads")?;
     assert!(
-        format!("{error:#}").contains("more than 64 objects"),
+        format!("{error:#}").contains("64 objects in the place of heads"),
         "{error:#}"
     );
     assert!(backup.path(original)?.exists());
@@ -1611,6 +1638,41 @@ async fn live_prune_bounds_the_number_of_invalid_heads_it_can_pass() -> Result<(
             .versions,
         1
     );
+    assert!(!backup.path(original)?.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_uses_the_mark_it_planned_when_nothing_was_committed() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    // The first prune expires a version and leaves the mixed pack, so the
+    // next one expires nothing and finds its work only by planning a mark.
+    live(&backup, 2, RepackLimits::default()).await?;
+    assert!(backup.path(original)?.is_file());
+    let planned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = planned.clone();
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |at| match at {
+                Point::AfterPlan => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                Point::MarkRebuilt => anyhow::bail!("the planned mark was built again"),
+                _ => Ok(()),
+            }),
+            backup.prune(None, 2),
+        )
+        .await;
+    let summary = summary.context("summary")?;
+    assert!(
+        summary.retention_pending.is_none(),
+        "{:?} {:?}",
+        summary.retention_pending,
+        result.err()
+    );
+    assert_eq!(planned.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(!backup.path(original)?.exists());
     Ok(())
 }

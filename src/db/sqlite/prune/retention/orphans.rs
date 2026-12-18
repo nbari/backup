@@ -105,6 +105,9 @@ impl RetentionMark {
     pub(crate) fn check_orphan_survivors(&self) -> Result<OrphanSummary> {
         // Keep the whole orphan map available to repair if any identified
         // copy is still needed. Settling its last retirement removes the map.
+        // The mark's own proof already refuses to commit while a live chunk
+        // lacks a counted copy at a destination: this is a second guard, and
+        // it gives the summary its count.
         orphan_pages(&self.conn, |first, last| {
             self.conn
                 .prepare_cached(FIND_MISSING_SURVIVORS)?

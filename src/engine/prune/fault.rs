@@ -6,6 +6,7 @@ use anyhow::Result;
 pub(in crate::engine) enum Point {
     Preview,
     AfterPlan,
+    MarkRebuilt,
     BeforeHeadNames,
     AfterMark,
     SurvivorRead(i64),

@@ -224,6 +224,38 @@ async fn live_prune_resumes_an_orphan_retirement_with_fresh_proof() -> Result<()
 }
 
 #[tokio::test]
+async fn live_prune_records_no_orphan_copy_when_the_version_mark_fails() -> Result<()> {
+    let (backup, original, admin) = recovered().await?;
+    let conn = backup.db()?;
+    let record = |conn: &rusqlite::Connection| -> Result<(i64, i64, i64)> {
+        Ok(conn.query_row(
+            "SELECT (SELECT count(*) FROM PackCopies),
+                    (SELECT count(*) FROM PackCopies WHERE state = 'retiring'),
+                    (SELECT coalesce(max(prune_barrier_gen), 0) FROM Destinations)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?)
+    };
+    let before = record(&conn)?;
+    conn.execute_batch(
+        "CREATE TRIGGER fail_mark BEFORE UPDATE OF pruned ON Versions WHEN NEW.pruned = 1
+         BEGIN SELECT RAISE(ABORT, 'mark interrupted'); END;",
+    )?;
+    let (result, _) = backup.prune(Some(&admin), 1).await;
+    assert!(result.is_err());
+    assert_eq!(
+        orphan_state(&backup, original)?,
+        (true, 0),
+        "orphan retired outside the failed mark"
+    );
+    assert_eq!(record(&conn)?, before, "copies or barrier changed");
+    conn.execute_batch("DROP TRIGGER fail_mark")?;
+    backup.prune(Some(&admin), 1).await.0?;
+    assert!(!pack_exists(&backup, true, original)?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_prune_commits_retention_and_identified_orphan_copies_together() -> Result<()> {
     let backup = Backup::new(&[true, true])?;
     let original = backup.history_with_mixed_pack().await?;
