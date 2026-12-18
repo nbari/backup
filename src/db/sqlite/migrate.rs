@@ -145,7 +145,7 @@ pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
     drop(source);
     let release = formats.release_for(from)?.map_or_else(
         || "No release opens this intermediate format directly".to_owned(),
-        |release| format!("The copy can be read by {release}"),
+        |release| format!("The copy can be read by backup {release}"),
     );
     let saved = format!(
         "Copy of format {from} kept at {}. {release}",

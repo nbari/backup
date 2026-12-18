@@ -61,9 +61,9 @@ catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 `src/db/sqlite.rs`. Use lowercase hex (`to_hex`) for textual output.
 
 A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`.
-Before the first release meant for real backups, bump `OLDEST_FORMAT` with it.
-The owner freezes `OLDEST_FORMAT` and sets `OLDEST_RELEASE` for that release.
-After the freeze, append one step per format to `MIGRATIONS` in
+`OLDEST_FORMAT` is frozen at 45, the format of 0.5.0 (`OLDEST_RELEASE`), the
+first release meant for real backups: a format change never moves it.
+Append one step per format to `MIGRATIONS` in
 `src/db/sqlite/migrate.rs`, name its first release and embed the new schema with
 `include_str!`. Keep shipped steps and schemas fixed. Keep the catalog mark,
 `Config(name, value)` and the base64 encoding of its 32-byte `public_key`
@@ -71,7 +71,8 @@ fixed so recovery can identify other backups across releases.
 
 Generate the schema with the ignored `migration_write_catalog_fixture` test.
 While the oldest and current formats coincide it also builds the oldest
-catalog and its expected listing through the engine. It refuses a changed
+catalog and its expected listing through the engine; leave `format-45.db` as
+it is, the catalog 0.5.0 writes. It refuses a changed
 schema at an existing number. The listing ends with every row of every
 table of that catalog. Add a test that brings a copy of the oldest
 fixture to the new step's source, applies the step, checks the new schema,

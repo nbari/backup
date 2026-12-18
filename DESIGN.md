@@ -113,9 +113,10 @@ Three choices define it:
   and takes one line. Destinations are text (a local path or an S3 target).
 - The SQLite application mark is `PRAGMA application_id` ("bckp") and
   the format is `PRAGMA user_version`. `CATALOG_FORMAT` is the format this
-  build writes and `OLDEST_FORMAT` is the first it can migrate. Both are
-  45 until the owner freezes the oldest format with the first release
-  meant for real backups. Reads and ordinary opens require the current
+  build writes and `OLDEST_FORMAT` is the first it can migrate.
+  `OLDEST_FORMAT` is frozen at 45, the format of 0.5.0, the first release
+  meant for real backups. `CATALOG_FORMAT` is 45 too until a release
+  changes the schema. Reads and ordinary opens require the current
   format. Recovery identifies peer catalogs from the mark, format and
   stable `Config.public_key` encoding in one snapshot.
 - The ordered migration list has one transaction per format increment
