@@ -455,6 +455,17 @@ lock through `Recorder::call` for resume and publication, and inline through
 and `new` refuses a name that has one. Published objects stay at the
 destination.
 
+Each marker retains the local checked state of its two latest acknowledged
+heads. `PublicationHeads.retained` selects them, and `closure_valid` is cleared
+when credit or its local evidence is lost. A pending retention barrier makes
+`owed_publication` select the marker until the older valid retained head covers
+both `prune_barrier_gen` and its highest kept `seal_gen`. Such an attempt records
+`prune_proof`; before its head is sent, the publisher reads and hashes every
+piece inherited from its credited baseline. Resume uses the recorded flag.
+The sweep keeps both retained state files and pending state, manifest and
+piece files. A failed proof cancels that attempt and a later publication uses
+a fresh generation. Floors and exact head evidence remain on record.
+
 `verify` checks the credited head, manifest and mapped pieces
 (`check_credited`), by size with a read to confirm a mismatch, or by digest
 with `--deep`. A check rereads the credit and pending evidence across a

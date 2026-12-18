@@ -189,6 +189,48 @@ impl Backup {
         .await
     }
 
+    async fn publish_pending(&self, indices: &[usize]) -> Result<usize> {
+        let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
+        let catalog = self.catalog()?;
+        let keys = Arc::new(self.keys()?.catalog_key);
+        let scratch = Scratch::new(&self.cfg);
+        let recorder = Recorder::new(catalog.clone(), lock);
+        let public_key = catalog.public_key()?;
+        let destinations = catalog.destinations()?;
+        let mut admitted = Vec::new();
+        for index in indices {
+            let dest = destinations.get(*index).context("Missing destination")?;
+            let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
+                .context("Missing store")?;
+            admitted.push((dest, admit(&catalog, dest, &store, &keys).await?));
+        }
+        let labels: Vec<_> = admitted.iter().map(|(dest, _)| dest.label()).collect();
+        let outlets: Vec<_> = admitted
+            .iter()
+            .zip(&labels)
+            .map(|((dest, at), name)| {
+                Ok(Outlet {
+                    dest_id: dest.id,
+                    name,
+                    store: &at.store,
+                    ident: dest.ident.context("Missing marker")?,
+                    seen: at.seen,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let publisher = Publisher {
+            recorder: &recorder,
+            config_dir: &self.cfg,
+            name: "t",
+            key: &keys,
+            scratch: &scratch,
+            public_key,
+        };
+        let result = crate::engine::prune::publish_barriers(&publisher, &outlets).await?;
+        assert!(result.troubles.is_empty(), "{:?}", result.troubles);
+        Ok(result.reached.len())
+    }
+
     async fn check_restore(
         &self,
         cfg: &Path,
@@ -228,6 +270,59 @@ fn salt(path: &Path) -> Result<[u8; 16]> {
     let mut salt = [0; 16];
     fs::File::open(path)?.read_exact(&mut salt)?;
     Ok(salt)
+}
+
+#[tokio::test]
+async fn prune_barrier_publishes_twice_per_admitted_marker_and_stops() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    let catalog = backup.catalog()?;
+    let destinations = catalog.destinations()?;
+    let [first, second] = destinations.as_slice() else {
+        anyhow::bail!("Expected two destinations")
+    };
+    assert!(!catalog.prune_barrier_met(first.id)?);
+    assert!(!catalog.prune_barrier_met(second.id)?);
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    assert!(catalog.prune_barrier_met(first.id)?);
+    assert!(!catalog.prune_barrier_met(second.id)?);
+    assert_eq!(backup.publish_pending(&[0]).await?, 0);
+    assert_eq!(backup.publish_pending(&[1]).await?, 2);
+    assert!(catalog.prune_barrier_met(second.id)?);
+    assert_eq!(catalog.retained_closures(first.id)?.len(), 2);
+    assert_eq!(catalog.retained_closures(second.id)?.len(), 2);
+    for witness in catalog.retained_closures(first.id)? {
+        let generation = witness.publication.generation;
+        let cfg = backup.root.path().join(format!("retained-{generation}"));
+        fs::create_dir(&cfg)?;
+        let recovered = Recovery::begin(&cfg, "t")?
+            .recover(&escaped_path(&backup.dest[0]), Some(generation), || {
+                Ok(Zeroizing::new(backup.mnemonic.to_string()))
+            })
+            .await?;
+        assert_eq!(recovered.generation, generation);
+        let image = SqliteCatalog::open_to_read(&recovered.db_path)?;
+        image.check()?;
+        assert_eq!(image.latest_version()?, Some(3));
+    }
+    let older = catalog
+        .retained_closures(first.id)?
+        .last()
+        .context("Missing older witness")?
+        .publication
+        .generation;
+    let local = crate::engine::publish::publication_dir(&backup.cfg, "t")
+        .join(format!("{older}.{}.state", first.id));
+    fs::remove_file(local)?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 1);
+    assert!(catalog.prune_barrier_met(first.id)?);
+    Ok(())
 }
 
 #[tokio::test]

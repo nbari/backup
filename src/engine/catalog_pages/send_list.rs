@@ -49,6 +49,28 @@ impl PieceList {
         Self::write(selected, scratch)
     }
 
+    /// Select pieces of a closure that came from its credited baseline.
+    pub(in crate::engine) fn intersection(
+        pieces: impl ExactSizeIterator<Item = Result<Piece>>,
+        mut baseline: impl Iterator<Item = Result<Piece>>,
+        scratch: &Scratch,
+    ) -> Result<Self> {
+        let mut inherited = baseline.next().transpose()?;
+        let selected = pieces.filter_map(|piece| {
+            let result = (|| {
+                let piece = piece?;
+                while inherited.is_some_and(|old| old.sealed.hash < piece.sealed.hash) {
+                    inherited = baseline.next().transpose()?;
+                }
+                Ok(inherited
+                    .is_some_and(|old| old.sealed == piece.sealed)
+                    .then_some(piece))
+            })();
+            result.transpose()
+        });
+        Self::write(selected, scratch)
+    }
+
     pub(super) fn dictionary(&self) -> Dictionary<'_> {
         Dictionary {
             bytes: &self.bytes,

@@ -219,7 +219,7 @@ async fn restart_at(stop: StopAt) -> Result<()> {
         );
         assert_eq!(piece_files(&fx.cfg, at)?, [] as [PathBuf; 0]);
     }
-    assert_eq!(fs::read_dir(publication_dir(&fx.cfg, "t"))?.count(), 3);
+    assert_eq!(fs::read_dir(publication_dir(&fx.cfg, "t"))?.count(), 6);
     Ok(())
 }
 
@@ -377,6 +377,85 @@ fn remote_object(namespace: &Path, kind: &str, hash: &str) -> Result<PathBuf> {
         .join(kind)
         .join(hash.get(..2).context("missing shard")?)
         .join(hash))
+}
+
+async fn inherited_piece_at(fx: &Fixture) -> Result<(PathBuf, u64, i64)> {
+    let credit = fx
+        .catalog()?
+        .credited_publications()?
+        .into_iter()
+        .next()
+        .context("no credited publication")?;
+    let scratch = Scratch::new(&fx.cfg);
+    let Evidence::Valid(closure) =
+        crate::engine::publish::credited_closure((&fx.cfg, "t"), &scratch, credit).await
+    else {
+        anyhow::bail!("no checked baseline")
+    };
+    let piece = closure.pieces().next().context("no baseline piece")??;
+    let namespace = namespace_dir(fx.dests.first().context("no destination")?)?;
+    Ok((
+        remote_object(
+            &namespace,
+            "catalog-pieces",
+            &hex::encode(piece.sealed.hash),
+        )?,
+        credit.generation,
+        credit.dest_id,
+    ))
+}
+
+#[tokio::test]
+async fn prune_publication_checks_inherited_piece_before_head_on_send_and_resume() -> Result<()> {
+    for stopped in [false, true] {
+        let fx = setup(1).await?;
+        pad(&fx)?;
+        run_again(&fx).await?;
+        let (piece, baseline, dest) = inherited_piece_at(&fx).await?;
+        let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        db.execute(
+            "UPDATE Destinations SET prune_barrier_gen = ?1 WHERE dest_id = ?2",
+            rusqlite::params![i64::try_from(baseline + 1)?, dest],
+        )?;
+        if stopped {
+            let pending = stop_after_keep(&fx).await?;
+            assert!(pending.iter().any(|at| {
+                at.publication.base.is_some()
+                    && fx.catalog().is_ok_and(|catalog| {
+                        catalog
+                            .pending_prune_proof(dest, at.generation)
+                            .is_ok_and(|needed| needed)
+                    })
+            }));
+            let file = fs::OpenOptions::new().write(true).open(&piece)?;
+            file.write_all_at(b"bad", 0)?;
+            let _ = run_again(&fx).await;
+        } else {
+            let damaged = piece.clone();
+            let _ = with_hook(
+                move |event| {
+                    if event == Event::Manifest(dest) {
+                        let file = fs::OpenOptions::new().write(true).open(&damaged)?;
+                        file.write_all_at(b"bad", 0)?;
+                    }
+                    Ok(())
+                },
+                run_again(&fx),
+            )
+            .await;
+        }
+        let catalog = fx.catalog()?;
+        assert_eq!(
+            catalog
+                .credited_publications()?
+                .first()
+                .map(|at| at.generation),
+            Some(baseline)
+        );
+        assert_eq!(generations_at(&fx, 0, "heads")?, [1, baseline]);
+        assert!(!catalog.prune_barrier_met(dest)?);
+    }
+    Ok(())
 }
 
 fn kept_objects(

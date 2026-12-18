@@ -90,7 +90,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 39 records pruned versions, retiring copies and publication barriers.
 /// Format 40 preserves entry IDs across retention. Format 41 journals deletes.
 /// Format 42 records physical delete names and non-reusable receipts.
-pub(crate) const CATALOG_FORMAT: i64 = 42;
+/// Format 43 retains two acknowledged heads and records prune proof attempts.
+pub(crate) const CATALOG_FORMAT: i64 = 43;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -359,6 +360,14 @@ pub(crate) struct PendingPagedPublication {
     pub latest_version: u64,
     pub image_commitment: [u8; 32],
     pub publication: PagedPublication,
+}
+
+/// An acknowledged head selected as one of a marker's two witnesses.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetainedClosure {
+    pub publication: CreditedPublication,
+    pub valid: bool,
 }
 
 /// A generation burned before a snapshot. Only the command that reserved it
@@ -920,6 +929,11 @@ impl SqliteCatalog {
             [],
         )?;
         tx.execute(
+            "UPDATE PublicationHeads SET retained = 0, closure_valid = 0
+             WHERE retained = 1",
+            [],
+        )?;
+        tx.execute(
             "UPDATE PublicationHeads SET state = 'cancelled' WHERE state = 'pending'",
             [],
         )?;
@@ -1223,7 +1237,7 @@ impl SqliteCatalog {
             "SELECT dest_id, gen, 1 FROM PublicationHeads
              WHERE state = 'pending'
              UNION ALL
-             SELECT dest_id, acked_gen, 0 FROM Destinations WHERE acked_state_digest IS NOT NULL",
+             SELECT dest_id, gen, 0 FROM PublicationHeads WHERE retained = 1",
         )?;
         let mut rows = stmt.query([])?;
         let mut kept = Vec::new();
@@ -1237,6 +1251,96 @@ impl SqliteCatalog {
         Ok(kept)
     }
 
+    /// An attempt that must prove every inherited piece before its head.
+    pub(crate) fn pending_prune_proof(&self, dest_id: i64, generation: u64) -> Result<bool> {
+        self.pool
+            .get()?
+            .query_row(
+                "SELECT prune_proof FROM PublicationHeads
+             WHERE dest_id = ?1 AND gen = ?2 AND state = 'pending'",
+                params![dest_id, i64::try_from(generation)?],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// The retained witnesses, newest first. Validity is withdrawn on a
+    /// confirmed loss or when the local evidence cannot be used.
+    #[cfg(test)]
+    pub(crate) fn retained_closures(&self, dest_id: i64) -> Result<Vec<RetainedClosure>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT gen, head_digest, manifest_len, manifest_digest, state_digest, closure_valid
+             FROM PublicationHeads
+             WHERE dest_id = ?1 AND retained = 1 ORDER BY gen DESC",
+        )?;
+        let mut rows = stmt.query([dest_id])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Some(state) = row.get::<_, Option<Vec<u8>>>(4)? else {
+                continue;
+            };
+            found.push(RetainedClosure {
+                publication: CreditedPublication {
+                    dest_id,
+                    generation: u64::try_from(row.get::<_, i64>(0)?)?,
+                    head: digest_of(row.get(1)?)?,
+                    manifest: BlobDigest {
+                        len: u64::try_from(row.get::<_, i64>(2)?)?,
+                        hash: digest_of(row.get(3)?)?,
+                    },
+                    state_digest: digest_of(state)?,
+                    fresh_required: false,
+                },
+                valid: row.get(5)?,
+            });
+        }
+        Ok(found)
+    }
+
+    /// The older retained witness must cover both the retirement and seal
+    /// threshold. A marker with no retirement debt needs no extra witness.
+    #[cfg(test)]
+    pub(crate) fn prune_barrier_met(&self, dest_id: i64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        conn.query_row(
+            "SELECT prune_barrier_gen = 0 OR EXISTS (
+               SELECT 1 FROM PublicationHeads older
+               WHERE older.dest_id = d.dest_id AND older.retained = 1
+                 AND older.closure_valid = 1 AND older.gen >= max(
+                   d.prune_barrier_gen,
+                   coalesce((SELECT max(seal_gen) FROM HeldVersions
+                             WHERE dest_id = d.dest_id), 0))
+                 AND EXISTS (SELECT 1 FROM PublicationHeads newer
+                   WHERE newer.dest_id = d.dest_id AND newer.retained = 1
+                     AND newer.closure_valid = 1 AND newer.gen > older.gen))
+             FROM Destinations d WHERE d.dest_id = ?1",
+            [dest_id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    /// A failed closure check leaves its exact head and floor on record,
+    /// while requiring a new generation in the retained pair.
+    #[cfg(test)]
+    pub(crate) fn invalidate_retained(&self, dest_id: i64, generation: u64) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE PublicationHeads SET closure_valid = 0
+             WHERE dest_id = ?1 AND gen = ?2 AND retained = 1",
+            params![dest_id, i64::try_from(generation)?],
+        )?;
+        tx.execute(
+            "UPDATE Destinations SET publication_fresh = 1
+             WHERE dest_id = ?1 AND acked_gen = ?2",
+            params![dest_id, i64::try_from(generation)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Require a fresh publication when credited evidence is unusable.
     /// Existing credit still describes what was confirmed at the destination.
     pub(crate) fn require_fresh_publication(&self, dest_id: i64) -> Result<()> {
@@ -1244,6 +1348,12 @@ impl SqliteCatalog {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE Destinations SET publication_fresh = 1 WHERE dest_id = ?1",
+            params![dest_id],
+        )?;
+        tx.execute(
+            "UPDATE PublicationHeads SET closure_valid = 0
+             WHERE dest_id = ?1 AND gen =
+               (SELECT acked_gen FROM Destinations WHERE dest_id = ?1)",
             params![dest_id],
         )?;
         tx.execute(
@@ -1301,6 +1411,11 @@ impl SqliteCatalog {
             .into());
         }
         tx.execute(
+            "UPDATE PublicationHeads SET retained = 1
+             WHERE gen = ?1 AND dest_id = ?2",
+            params![generation, dest_id],
+        )?;
+        tx.execute(
             "UPDATE Destinations SET floor_gen = ?1, floor_head = ?2
              WHERE dest_id = ?3 AND floor_gen < ?1",
             params![generation, head.as_slice(), dest_id],
@@ -1326,6 +1441,22 @@ impl SqliteCatalog {
              WHERE dest_id = ?2 AND acked_gen < ?1",
             params![generation, dest_id],
         )?;
+        let third: Option<i64> = tx
+            .query_row(
+                "SELECT gen FROM PublicationHeads
+             WHERE dest_id = ?1 AND retained = 1
+             ORDER BY gen DESC LIMIT 1 OFFSET 2",
+                params![dest_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(third) = third {
+            tx.execute(
+                "UPDATE PublicationHeads SET retained = 0
+                 WHERE gen = ?1 AND dest_id = ?2",
+                params![third, dest_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1405,6 +1536,11 @@ impl SqliteCatalog {
             params![dest_id, i64::try_from(generation)?],
         )?;
         if withdrawn != 0 {
+            tx.execute(
+                "UPDATE PublicationHeads SET closure_valid = 0
+                 WHERE dest_id = ?1 AND gen = ?2",
+                params![dest_id, i64::try_from(generation)?],
+            )?;
             cancel_dependent_heads(&tx, dest_id, independent)?;
             finish_publications(&tx)?;
         }
@@ -1480,7 +1616,16 @@ impl SqliteCatalog {
             .flatten();
         let mut stmt = conn.prepare(
             "SELECT dest_id FROM Destinations
-             WHERE acked_gen < prune_barrier_gen
+             WHERE (prune_barrier_gen > 0 AND NOT EXISTS (
+                 SELECT 1 FROM PublicationHeads older
+                 WHERE older.dest_id = Destinations.dest_id AND older.retained = 1
+                   AND older.closure_valid = 1 AND older.gen >= max(
+                     Destinations.prune_barrier_gen,
+                     coalesce((SELECT max(seal_gen) FROM HeldVersions
+                               WHERE dest_id = Destinations.dest_id), 0))
+                   AND EXISTS (SELECT 1 FROM PublicationHeads newer
+                       WHERE newer.dest_id = older.dest_id AND newer.retained = 1
+                         AND newer.closure_valid = 1 AND newer.gen > older.gen)))
                 OR (?1 IS NOT NULL AND (acked_gen < ?1 OR publication_fresh = 1))
              ORDER BY dest_id",
         )?;
@@ -2386,6 +2531,9 @@ const DESTINATION_SCHEMA: &str = "
     -- there. A cancelled head still identifies an exact publication made
     -- here. Paged heads carry a manifest and a digest for their local state.
     -- A reused map also records its exact credit and state digest.
+    -- Retained selects the latest two acknowledged heads with local state.
+    -- Closure validity can be withdrawn without losing exact head evidence.
+    -- Prune proof survives a stopped send and requires inherited piece reads.
     CREATE TABLE PublicationHeads (
         gen INTEGER NOT NULL,
         dest_id INTEGER NOT NULL,
@@ -2394,6 +2542,9 @@ const DESTINATION_SCHEMA: &str = "
         manifest_len INTEGER NOT NULL CHECK (manifest_len > 0),
         manifest_digest BLOB NOT NULL CHECK (length(manifest_digest) = 32),
         state_digest BLOB CHECK (length(state_digest) = 32),
+        retained INTEGER NOT NULL DEFAULT 0 CHECK (retained IN (0, 1)),
+        closure_valid INTEGER NOT NULL DEFAULT 1 CHECK (closure_valid IN (0, 1)),
+        prune_proof INTEGER NOT NULL DEFAULT 0 CHECK (prune_proof IN (0, 1)),
         base_gen INTEGER CHECK (base_gen > 0 AND base_gen < gen),
         base_state_digest BLOB CHECK (length(base_state_digest) = 32),
 
@@ -2435,6 +2586,9 @@ const DESTINATION_SCHEMA: &str = "
 
     CREATE INDEX idx_publicationheads_pending
         ON PublicationHeads(dest_id, gen) WHERE state = 'pending';
+
+    CREATE INDEX idx_publicationheads_retained
+        ON PublicationHeads(dest_id, gen) WHERE retained = 1;
 
 ";
 
@@ -3019,8 +3173,19 @@ fn record_paged_head(tx: &Transaction<'_>, generation: i64, at: &PagedPublicatio
     tx.execute(
         "INSERT INTO PublicationHeads
              (gen, dest_id, head_digest, state, manifest_len, manifest_digest,
-              state_digest, base_gen, base_state_digest)
-         VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8)",
+              state_digest, base_gen, base_state_digest, prune_proof)
+         VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8,
+                 EXISTS (SELECT 1 FROM Destinations d WHERE d.dest_id = ?2
+                   AND d.prune_barrier_gen > 0 AND NOT EXISTS (
+                     SELECT 1 FROM PublicationHeads older
+                     WHERE older.dest_id = d.dest_id AND older.retained = 1
+                       AND older.closure_valid = 1 AND older.gen >= max(
+                         d.prune_barrier_gen,
+                         coalesce((SELECT max(seal_gen) FROM HeldVersions
+                                   WHERE dest_id = d.dest_id), 0))
+                       AND EXISTS (SELECT 1 FROM PublicationHeads newer
+                         WHERE newer.dest_id = d.dest_id AND newer.retained = 1
+                           AND newer.closure_valid = 1 AND newer.gen > older.gen))))",
         params![
             generation,
             at.dest_id,
@@ -5072,6 +5237,143 @@ mod tests {
             .ok_or_else(|| anyhow!("no generation left"))?;
         assert_eq!(reservation.generation(), generation);
         Ok(reservation)
+    }
+
+    #[test]
+    fn two_retained_acknowledgments_cross_the_prune_barrier() -> Result<()> {
+        let (_dir, catalog, dest, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let version = u64::try_from(scan(&catalog, &[])?)?;
+        let baseline = paged(dest, 1);
+        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[1; 32], &[baseline])?;
+        catalog.acknowledge(1, dest, &baseline.head)?;
+        assert_eq!(catalog.owed_publication(&[dest])?, Vec::<i64>::new());
+        catalog.pool.get()?.execute(
+            "UPDATE Destinations SET prune_barrier_gen = 2 WHERE dest_id = ?1",
+            [dest],
+        )?;
+        let mut count = 0;
+        for generation in 2..=3_u64 {
+            assert!(!catalog.prune_barrier_met(dest)?);
+            let publication = paged(dest, u8::try_from(generation)?);
+            catalog.record_paged_publication(
+                reserve(&catalog, generation)?,
+                version,
+                &[2; 32],
+                &[publication],
+            )?;
+            assert!(catalog.pending_prune_proof(dest, generation)?);
+            catalog.acknowledge(generation, dest, &publication.head)?;
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        assert!(catalog.prune_barrier_met(dest)?);
+        assert_eq!(catalog.owed_publication(&[dest])?, Vec::<i64>::new());
+        let retained = catalog.retained_closures(dest)?;
+        assert_eq!(
+            retained
+                .iter()
+                .map(|at| at.publication.generation)
+                .collect::<Vec<_>>(),
+            [3, 2]
+        );
+        assert!(retained.iter().all(|at| at.valid));
+        assert_eq!(
+            catalog
+                .kept_paged_publications()?
+                .iter()
+                .filter(|at| at.0 == dest)
+                .count(),
+            2
+        );
+        assert_eq!(
+            catalog.destinations()?.first().map(|at| at.heads.floor),
+            Some(Some((3, paged(dest, 3).head)))
+        );
+        catalog.invalidate_retained(dest, 2)?;
+        assert!(!catalog.prune_barrier_met(dest)?);
+        assert_eq!(catalog.owed_publication(&[dest])?, [dest]);
+        assert_eq!(
+            catalog.destinations()?.first().map(|at| at.heads.floor),
+            Some(Some((3, paged(dest, 3).head)))
+        );
+        for generation in 4..=5_u64 {
+            let publication = paged(dest, u8::try_from(generation)?);
+            catalog.record_paged_publication(
+                reserve(&catalog, generation)?,
+                version,
+                &[3; 32],
+                &[publication],
+            )?;
+            catalog.acknowledge(generation, dest, &publication.head)?;
+        }
+        assert!(catalog.prune_barrier_met(dest)?);
+        assert_eq!(
+            catalog
+                .retained_closures(dest)?
+                .iter()
+                .map(|at| at.publication.generation)
+                .collect::<Vec<_>>(),
+            [5, 4]
+        );
+        catalog.withdraw_credit(dest, 5, &[])?;
+        assert!(!catalog.prune_barrier_met(dest)?);
+        assert_eq!(
+            catalog.destinations()?.first().map(|at| at.heads.floor),
+            Some(Some((5, paged(dest, 5).head)))
+        );
+        for generation in 6..=7_u64 {
+            let publication = paged(dest, u8::try_from(generation)?);
+            catalog.record_paged_publication(
+                reserve(&catalog, generation)?,
+                version,
+                &[4; 32],
+                &[publication],
+            )?;
+            catalog.acknowledge(generation, dest, &publication.head)?;
+        }
+        assert!(catalog.prune_barrier_met(dest)?);
+        assert_eq!(
+            catalog.destinations()?.first().map(|at| at.heads.floor),
+            Some(Some((7, paged(dest, 7).head)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_closure_queries_use_index_order() -> Result<()> {
+        let (_dir, catalog, _, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let conn = catalog.pool.get()?;
+        assert_indexed_queries(
+            &conn,
+            [
+                (
+                    "retained heads",
+                    "SELECT gen, head_digest FROM PublicationHeads
+              WHERE dest_id = ?1 AND retained = 1 ORDER BY gen DESC",
+                ),
+                (
+                    "older retained head",
+                    "SELECT gen FROM PublicationHeads
+              WHERE dest_id = ?1 AND retained = 1
+              ORDER BY gen DESC LIMIT 1 OFFSET 2",
+                ),
+                (
+                    "drop third witness",
+                    "UPDATE PublicationHeads SET retained = 0
+                 WHERE gen = ?1 AND dest_id = ?2",
+                ),
+                (
+                    "retain acknowledged witness",
+                    "UPDATE PublicationHeads SET retained = 1
+                 WHERE gen = ?1 AND dest_id = ?2",
+                ),
+                (
+                    "pending proof",
+                    "SELECT prune_proof FROM PublicationHeads
+              WHERE dest_id = ?1 AND gen = ?2 AND state = 'pending'",
+                ),
+            ],
+        )
     }
 
     #[test]

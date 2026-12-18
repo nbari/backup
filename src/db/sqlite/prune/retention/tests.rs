@@ -1,4 +1,5 @@
 use super::*;
+use crate::db::sqlite::PagedPublication;
 use anyhow::Context;
 use std::os::unix::ffi::OsStrExt;
 use tempfile::NamedTempFile;
@@ -384,7 +385,7 @@ fn retention_checks_generation_capacity_against_the_counter_and_the_floor() -> R
 
 #[test]
 fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Result<()> {
-    use crate::db::sqlite::{PagedPublication, ScanRecord};
+    use crate::db::sqlite::ScanRecord;
     use crate::utils::hash::BlobDigest;
 
     let (dir, catalog, a, b) = crate::db::sqlite::tests::catalog_with(&["/one", "/two"])?;
@@ -473,6 +474,8 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
         catalog.acknowledge(2, id, &[1; 32])?;
     }
     catalog.settle_publications()?;
+    assert_eq!(catalog.owed_publication(&[a, b])?, [a, b]);
+    acknowledge_generation(&catalog, 3, version, &publications, [a, b])?;
     db.execute("UPDATE Generations SET catalog_gen = ?1", [GENERATION_MAX])?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
     marked.commit()?;
@@ -481,6 +484,29 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
         integers(&db, "SELECT prune_barrier_gen FROM Destinations ORDER BY 1")?,
         [2, 2]
     );
+    Ok(())
+}
+
+fn acknowledge_generation(
+    catalog: &SqliteCatalog,
+    generation: u64,
+    version: i64,
+    publications: &[PagedPublication],
+    destinations: [i64; 2],
+) -> Result<()> {
+    let reservation = catalog
+        .reserve_paged_generation(generation - 1)?
+        .context("no generation")?;
+    catalog.record_paged_publication(
+        reservation,
+        u64::try_from(version)?,
+        &[4; 32],
+        publications,
+    )?;
+    for id in destinations {
+        catalog.acknowledge(generation, id, &[1; 32])?;
+    }
+    catalog.settle_publications()?;
     Ok(())
 }
 

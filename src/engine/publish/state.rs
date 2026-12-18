@@ -2,6 +2,8 @@
 //! belongs to one destination and generation, even when pieces are shared.
 
 use super::{PublicationDir, open_kept_file, remove_file, sync_directory};
+#[cfg(test)]
+use crate::storage::ObjectKey;
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, SqliteCatalog},
     engine::catalog_pages::state::{Closure, HEADER_LEN, State, checked_len},
@@ -149,6 +151,30 @@ pub(in crate::engine) async fn pending_state_evidence(
     )
     .await
     .without_closure()
+}
+
+/// Visit a closure's typed objects in dictionary order, without keeping a
+/// list of pieces in memory. The caller can page them into its own index.
+#[cfg(test)]
+#[allow(dead_code)] // Prune uses this when its object sweep is wired.
+pub(in crate::engine) async fn visit_closure_objects(
+    at: (&Path, &str),
+    scratch: &Scratch,
+    (dest, generation, anchor, manifest): (i64, u64, [u8; 32], BlobDigest),
+    mut visit: impl FnMut(ObjectKey) -> Result<()>,
+) -> Result<Evidence> {
+    let evidence = read_evidence(at, scratch, (dest, generation), anchor, manifest).await;
+    let closure = match evidence {
+        Evidence::Valid(closure) => closure,
+        Evidence::Lost => return Ok(Evidence::Lost),
+        Evidence::Unread(err) => return Ok(Evidence::Unread(err)),
+    };
+    visit(ObjectKey::Head(Generation::new(generation)?))?;
+    visit(ObjectKey::CatalogManifest(manifest))?;
+    for piece in closure.pieces() {
+        visit(ObjectKey::CatalogPiece(piece?.sealed))?;
+    }
+    Ok(Evidence::Valid(()))
 }
 
 /// Take off credit, preserving pending attempts whose checked state uses

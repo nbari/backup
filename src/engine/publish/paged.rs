@@ -90,6 +90,8 @@ struct Ready {
     generation: Generation,
     directory: PublicationDir,
     head: Vec<u8>,
+    inherited: Option<Box<PieceList>>,
+    prune_proof: bool,
 }
 
 fn head(attempt: PendingPagedPublication, destination: [u8; 16]) -> Result<Head> {
@@ -242,12 +244,14 @@ async fn ready(
                 Ok(None) => return Ok(Err(Failed::LostBytes)),
                 Err(err) => return Ok(Err(Failed::Uncertain(err))),
             };
+            let prune_proof = records.pending_prune_proof(at.dest_id, attempt.generation)?;
             Ok(read_attempt(
                 directory,
                 attempt,
                 credit,
                 &scratch,
                 (generation, bytes),
+                prune_proof,
             ))
         })
         .await
@@ -272,6 +276,7 @@ fn read_attempt(
     credit: Option<CreditedPublication>,
     scratch: &super::Scratch,
     (numbered, head): (Generation, Vec<u8>),
+    prune_proof: bool,
 ) -> Result<(Ready, PieceList), Failed> {
     let (at, generation) = (attempt.publication, attempt.generation);
     let inherited = credit
@@ -299,6 +304,16 @@ fn read_attempt(
     )
     .map_err(Failed::Uncertain)?
     .ok_or(Failed::LostBytes)?;
+    let inherited_pieces = (prune_proof && at.base.is_some())
+        .then(|| {
+            PieceList::intersection(
+                next.pieces(),
+                inherited.as_ref().into_iter().flat_map(State::pieces),
+                scratch,
+            )
+        })
+        .transpose()
+        .map_err(Failed::Uncertain)?;
     let pieces = PieceList::difference(
         next.pieces(),
         inherited.as_ref().into_iter().flat_map(State::pieces),
@@ -313,6 +328,8 @@ fn read_attempt(
             generation: numbered,
             directory,
             head,
+            inherited: inherited_pieces.map(Box::new),
+            prune_proof,
         },
         pieces,
     ))
@@ -502,6 +519,33 @@ async fn finish(
     }
     #[cfg(test)]
     testing::hit(testing::Event::Manifest(outlet.dest_id))?;
+    if ready.prune_proof
+        && let Some(inherited) = &ready.inherited
+    {
+        for piece in inherited.pieces() {
+            let piece = piece.map_err(Failed::Uncertain);
+            let piece = match piece {
+                Ok(piece) => piece.sealed,
+                Err(failure) => return Ok(Some(failure)),
+            };
+            let read = outlet
+                .store
+                .get_whole_into(
+                    &ObjectKey::CatalogPiece(piece),
+                    piece.len,
+                    publisher.scratch.bounded_spool(0),
+                )
+                .await;
+            match read {
+                Ok(bytes) => {
+                    if bytes.finish().digest() != piece {
+                        return Ok(Some(Failed::LostBytes));
+                    }
+                }
+                Err(err) => return Ok(Some(Failed::Uncertain(err))),
+            }
+        }
+    }
     if let Err(err) = outlet
         .store
         .create_spooled(&ObjectKey::Head(ready.generation), &Spooled::of(ready.head))

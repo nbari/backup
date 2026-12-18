@@ -5,6 +5,76 @@ use anyhow::{Result, ensure};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{path::Path, time::Duration};
 
+/// Advance each admitted marker until its older retained head covers the
+/// retirement and kept seal threshold. A healthy marker needs at most two
+/// publications after its baseline.
+#[cfg(test)]
+#[allow(dead_code)] // The live command still stops after preflight.
+pub(crate) async fn publish_barriers(
+    publisher: &crate::engine::publish::Publisher<'_>,
+    outlets: &[crate::engine::publish::Outlet<'_>],
+) -> Result<crate::engine::publish::Published> {
+    let mut total = crate::engine::publish::Published::default();
+    for _ in 0..3 {
+        let mut waiting = Vec::new();
+        for outlet in outlets {
+            let id = outlet.dest_id;
+            let retained = publisher
+                .recorder
+                .call(move |catalog| catalog.retained_closures(id))
+                .await?;
+            for witness in retained.into_iter().filter(|at| at.valid) {
+                match crate::engine::publish::credited_closure(
+                    (publisher.config_dir, publisher.name),
+                    publisher.scratch,
+                    witness.publication,
+                )
+                .await
+                {
+                    crate::engine::publish::Evidence::Valid(_) => {}
+                    crate::engine::publish::Evidence::Lost => {
+                        let generation = witness.publication.generation;
+                        publisher
+                            .recorder
+                            .call(move |catalog| catalog.invalidate_retained(id, generation))
+                            .await?;
+                    }
+                    crate::engine::publish::Evidence::Unread(err) => return Err(err),
+                }
+            }
+            if !publisher
+                .recorder
+                .call(move |catalog| catalog.prune_barrier_met(id))
+                .await?
+            {
+                waiting.push(id);
+            }
+        }
+        if waiting.is_empty() {
+            break;
+        }
+        let selected: Vec<_> = outlets
+            .iter()
+            .filter(|outlet| waiting.contains(&outlet.dest_id))
+            .map(|outlet| crate::engine::publish::Outlet {
+                dest_id: outlet.dest_id,
+                name: outlet.name,
+                store: outlet.store,
+                ident: outlet.ident,
+                seen: outlet.seen,
+            })
+            .collect();
+        let result = crate::engine::publish::publish(publisher, &selected).await?;
+        if result.reached.is_empty() {
+            total.troubles.extend(result.troubles);
+            break;
+        }
+        total.reached.extend(result.reached);
+        total.troubles.extend(result.troubles);
+    }
+    Ok(total)
+}
+
 #[allow(dead_code)] // Prune still refuses after preflight; later work wires dispatch.
 pub(crate) mod delete;
 pub(crate) mod preflight;
