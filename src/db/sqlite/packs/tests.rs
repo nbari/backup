@@ -639,6 +639,26 @@ fn an_unenrolled_s3_destination_cannot_hold_a_pack_write() -> Result<()> {
 }
 
 #[test]
+fn reserved_pack_name_refuses_only_its_destination() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    let proposal = Proposal::new(1, 1);
+    catalog.propose_pack(&proposal.map(), &[a])?;
+    let attempt = catalog.intend_pack_write(proposal.hash, a)?;
+    catalog.record_pack_copy(proposal.hash, a, attempt)?;
+    catalog.pool.get()?.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = 1 WHERE dest_id = ?1",
+        [a],
+    )?;
+    let error = catalog
+        .intend_pack_write(proposal.hash, a)
+        .err()
+        .context("refusal")?;
+    assert!(error.is::<super::super::Refused>());
+    assert!(catalog.intend_pack_write(proposal.hash, b).is_ok());
+    Ok(())
+}
+
+#[test]
 fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
     use crate::db::sqlite::{
         ManifestChunk,

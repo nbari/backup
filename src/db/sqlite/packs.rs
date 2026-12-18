@@ -373,10 +373,12 @@ impl SqliteCatalog {
             params![pack_id, dest_id],
             |row| row.get(0),
         )?;
-        ensure!(
-            !reserved,
-            "Cannot write pack {hash}: its old name is reserved there"
-        );
+        if reserved {
+            return Err(Refused(format!(
+                "Cannot write pack {hash}: its old name is reserved there"
+            ))
+            .into());
+        }
         let attempt = match intent_at(&tx, pack_id, dest_id)? {
             Some((attempt, false)) => attempt,
             Some((_, true)) => {

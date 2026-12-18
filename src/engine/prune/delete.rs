@@ -46,7 +46,7 @@ pub(crate) async fn resume(
             };
             cursor = Some(cursor_of(last));
             let keys: Vec<_> = page.iter().map(|intent| intent.key.clone()).collect();
-            let outcomes = match pinned.delete_batch_confirmed(&keys).await {
+            let outcomes = match pinned.delete_batch_reasons(&keys).await {
                 Ok(outcomes) => outcomes,
                 Err(error) => {
                     catalog.note_delete_page(&page, &format!("{error:#}"))?;
@@ -58,7 +58,7 @@ pub(crate) async fn resume(
                     .note_delete_page(&page, "store returned the wrong number of delete results")?;
                 anyhow::bail!("store returned the wrong number of delete results");
             }
-            denied |= outcomes.iter().any(|answer| !answer);
+            denied |= outcomes.iter().any(Option::is_some);
             catalog.mark_delete_page(&page, &outcomes)?;
         }
         if let Err(error) = fence(catalog, dest, &pinned, key).await {

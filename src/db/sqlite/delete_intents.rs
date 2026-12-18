@@ -322,22 +322,36 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    pub(crate) fn mark_delete_page(&self, page: &[DeleteIntent], outcomes: &[bool]) -> Result<()> {
+    pub(crate) fn mark_delete_page(
+        &self,
+        page: &[DeleteIntent],
+        outcomes: &[Option<String>],
+    ) -> Result<()> {
         ensure!(
             page.len() == outcomes.len() && page.len() <= 1000,
             "invalid delete results"
         );
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (intent, confirmed) in page.iter().zip(outcomes) {
+        for (intent, reason) in page.iter().zip(outcomes) {
             let (kind, hash, len, generation) = fields(&intent.key)?;
             let changed = tx.execute(
-                "UPDATE DeleteIntents SET confirmed = ?3, reason = CASE WHEN ?3 THEN NULL ELSE 'the delete was denied or unacknowledged' END
+                "UPDATE DeleteIntents SET confirmed = ?3, reason = ?10
                  WHERE intent_id = ?1 AND receipt = ?2 AND ident = ?4 AND kind = ?5 AND hash = ?6
                    AND object_len = ?7 AND generation = ?8 AND attempt = ?9
                    AND state = 'pending' AND active = 1",
-                params![intent.id, intent.receipt.as_slice(), confirmed, intent.ident.as_slice(),
-                    kind, hash.as_slice(), len, generation, intent.attempt],
+                params![
+                    intent.id,
+                    intent.receipt.as_slice(),
+                    reason.is_none(),
+                    intent.ident.as_slice(),
+                    kind,
+                    hash.as_slice(),
+                    len,
+                    generation,
+                    intent.attempt,
+                    reason
+                ],
             )?;
             ensure!(changed == 1, "delete intent changed during dispatch");
         }
@@ -708,13 +722,18 @@ mod tests {
 
     #[test]
     fn an_edit_keeps_evidence_needed_by_another_pending_delete() -> Result<()> {
-        let (_dir, catalog, ident, _) = fixture()?;
+        let (_dir, catalog, ident, hash) = fixture()?;
         catalog.pool.get()?.execute(
             "INSERT INTO Destinations (dest_id, kind, target, ident)
              VALUES (2, 'filesystem', '/other', ?1)",
             [[8; 16].as_slice()],
         )?;
-        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 1, 0)?;
+        catalog.pool.get()?.execute(
+            "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
+             VALUES (1, 2, 'uploaded', 1)",
+            [],
+        )?;
+        catalog.record_delete_intents(1, ident, &[ObjectKey::Pack(hash, 100)], 1, 2)?;
         assert!(
             catalog
                 .set_destinations(&["/disk".into()], &super::super::Idents::new())
@@ -728,6 +747,19 @@ mod tests {
                 .len(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn edit_can_remove_unrelated_disk_during_pending_head_delete() -> Result<()> {
+        let (_dir, catalog, ident, _) = fixture()?;
+        catalog.pool.get()?.execute(
+            "INSERT INTO Destinations (dest_id, kind, target, ident) VALUES (2, 'filesystem', '/other', ?1)",
+            [[8; 16].as_slice()],
+        )?;
+        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 1, 0)?;
+        catalog.set_destinations(&["/disk".into()], &super::super::Idents::new())?;
+        assert_eq!(catalog.destinations()?.len(), 1);
         Ok(())
     }
 
@@ -778,7 +810,7 @@ mod tests {
                 ),
                 (
                     "edit pending fence",
-                    "SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE active = 1 AND state = 'pending' AND ident != ?1)",
+                    "SELECT EXISTS(SELECT 1 FROM DeleteIntents di JOIN Packs p ON p.hash = di.hash AND p.len = di.object_len JOIN PackCopies pc ON pc.pack_id = p.pack_id AND pc.dest_id = ?2 WHERE di.active = 1 AND di.state = 'pending' AND di.kind = 'pack' AND di.ident != ?1 AND pc.state IN ('uploaded', 'verified'))",
                     false,
                 ),
                 (
@@ -822,7 +854,7 @@ mod tests {
                 ),
                 (
                     "mark result",
-                    "UPDATE DeleteIntents SET confirmed = ?3, reason = CASE WHEN ?3 THEN NULL ELSE 'the delete was denied or unacknowledged' END
+                    "UPDATE DeleteIntents SET confirmed = ?3, reason = ?10
                      WHERE intent_id = ?1 AND receipt = ?2 AND ident = ?4 AND kind = ?5 AND hash = ?6
                        AND object_len = ?7 AND generation = ?8 AND attempt = ?9
                        AND state = 'pending' AND active = 1",

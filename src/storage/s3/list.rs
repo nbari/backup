@@ -106,7 +106,7 @@ impl S3Store {
             let page = self
                 .retrying(Op::List, object, || async {
                     let (_, xml) = self.xml_response(&request, None, false).await?;
-                    object_page(xml)
+                    object_page(xml, matches!(cursor, Cursor::Names { .. }))
                 })
                 .await?;
             let asked = Asked {
@@ -169,7 +169,7 @@ impl S3Store {
     }
 }
 
-fn object_page(mut xml: Vec<u8>) -> Result<ListBucketResult, Kind> {
+fn object_page(mut xml: Vec<u8>, strict_time: bool) -> Result<ListBucketResult, Kind> {
     check_listing(&mut xml, "ListBucketResult", |parent, name| {
         use Field::{Container, Cursor, Empty, Metadata, Scalar, Truncated};
         match (parent, name) {
@@ -189,7 +189,8 @@ fn object_page(mut xml: Vec<u8>) -> Result<ListBucketResult, Kind> {
     let page: ListBucketResult =
         quick_xml::de::from_reader(xml.as_slice()).map_err(|_| INVALID_LISTING)?;
     if page.contents.iter().any(|entry| {
-        !super::is_etag(&entry.e_tag) || entry.last_modified.parse::<jiff::Timestamp>().is_err()
+        !super::is_etag(&entry.e_tag)
+            || (strict_time && entry.last_modified.parse::<jiff::Timestamp>().is_err())
     }) {
         return Err(INVALID_LISTING);
     }
@@ -275,7 +276,24 @@ mod tests {
              </ListBucketResult>"
             )
             .into_bytes(),
+            true,
         )
+    }
+
+    #[test]
+    fn routine_page_accepts_unusual_modification_time() -> Result<()> {
+        let xml = "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>p/a</Key><Size>1</Size><ETag>\"tag\"</ETag><LastModified>unusual</LastModified></Contents>";
+        let bytes = format!(
+            "<ListBucketResult><Name>b</Name><Prefix>p/</Prefix><MaxKeys>2</MaxKeys>{xml}</ListBucketResult>"
+        );
+        assert_eq!(
+            object_page(bytes.into_bytes(), false)
+                .map_err(|kind| anyhow::anyhow!("{kind}"))?
+                .contents
+                .len(),
+            1
+        );
+        Ok(())
     }
 
     fn contents(keys: &[&str]) -> String {
@@ -316,7 +334,7 @@ mod tests {
 
     #[test]
     fn s3_xml_routine_pages_refuse_unrequested_fields() {
-        assert!(object_page(b"<ListVersionsResult/>".to_vec()).is_err());
+        assert!(object_page(b"<ListVersionsResult/>".to_vec(), false).is_err());
         for field in [
             "<Marker>some/key</Marker>",
             "<Delimiter>/</Delimiter>",
@@ -428,7 +446,7 @@ mod tests {
             max_keys: 1000,
             ..FIRST
         };
-        let aws = object_page(aws.to_vec()).map_err(|kind| anyhow::anyhow!("{kind}"))?;
+        let aws = object_page(aws.to_vec(), false).map_err(|kind| anyhow::anyhow!("{kind}"))?;
         assert_eq!(check(&asked, &aws, None), Ok(None));
 
         // RustFS 1.0.0 puts ETag first. Add empty echoes and an object metadata extension.
@@ -444,7 +462,8 @@ mod tests {
             prefix: "shape/",
             ..FIRST
         };
-        let rustfs = object_page(rustfs.to_vec()).map_err(|kind| anyhow::anyhow!("{kind}"))?;
+        let rustfs =
+            object_page(rustfs.to_vec(), false).map_err(|kind| anyhow::anyhow!("{kind}"))?;
         assert_eq!(check(&asked, &rustfs, None), Ok(None));
         Ok(())
     }

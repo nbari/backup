@@ -509,6 +509,21 @@ pub trait BlobStore: Send + Sync {
         }
     }
 
+    /// Return a reason for each object whose absence was not confirmed.
+    fn delete_batch_reasons(
+        &self,
+        keys: &[ObjectKey],
+    ) -> impl Future<Output = Result<Vec<Option<String>>>> + Send {
+        async move {
+            Ok(self
+                .delete_batch_confirmed(keys)
+                .await?
+                .into_iter()
+                .map(|confirmed| (!confirmed).then(|| "delete denied or unacknowledged".into()))
+                .collect())
+        }
+    }
+
     /// The named digests and observed sizes in one catalog object directory.
     ///
     /// # Errors
@@ -1372,6 +1387,13 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.delete_batch_confirmed(keys).await,
             Self::S3(store) => Box::pin(store.delete_batch_confirmed(keys)).await,
+        }
+    }
+
+    async fn delete_batch_reasons(&self, keys: &[ObjectKey]) -> Result<Vec<Option<String>>> {
+        match self {
+            Self::Local(store) => store.delete_batch_reasons(keys).await,
+            Self::S3(store) => Box::pin(store.delete_batch_reasons(keys)).await,
         }
     }
 

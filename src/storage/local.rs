@@ -952,6 +952,18 @@ impl BlobStore for LocalStore {
         .map_err(Into::into)
     }
 
+    async fn delete_batch_reasons(&self, keys: &[ObjectKey]) -> Result<Vec<Option<String>>> {
+        let (store, keys, hold) = (self.unheld(), keys.to_vec(), self.hold.clone());
+        tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            keys.iter()
+                .map(|key| store.unlink_object(key).err().map(|err| format!("{err:#}")))
+                .collect()
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     /// Whatever has the name of the object is removed, so that nothing is there
     /// afterwards: a link (and not what it leads to), a pipe. A directory is
     /// left where it is, and is an error: it is in the way of the object, and
@@ -1040,10 +1052,15 @@ impl LocalStore {
                 }
                 Err(Errno::NOENT) => {
                     sync_directory_fd(&directory, &path, Durability::Strict)?;
-                    bail!(
-                        "object parent is absent at {}",
+                    let root = self
+                        .open_root_to_read()?
+                        .context("destination root moved during deletion")?;
+                    anyhow::ensure!(
+                        self.find_directory(root, &components)?.is_none(),
+                        "object parent moved during deletion at {}",
                         escaped_path(&path.join(component))
                     );
+                    return Ok(());
                 }
                 Err(err) => bail!("cannot open {}: {err}", escaped_path(&path.join(component))),
             }
@@ -2247,6 +2264,34 @@ mod tests {
                 .exists()
         );
         assert!(obstructed.is_dir());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archival_delete_keeps_each_failure_reason() -> Result<()> {
+        let (_root, store) = store()?;
+        let key = ObjectKey::Head(Generation::new(42)?);
+        store
+            .create_spooled(&key, &Spooled::of(b"head".to_vec()))
+            .await?;
+        let object = store.object_path(&key);
+        std::fs::remove_file(&object)?;
+        std::fs::create_dir(&object)?;
+        let results = store.delete_batch_reasons(&[key]).await?;
+        assert!(results.first().is_some_and(|reason| {
+            reason
+                .as_deref()
+                .is_some_and(|text| text.contains("not a regular object"))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn absent_parent_confirms_absence_after_sync() -> Result<()> {
+        let (_root, store) = store()?;
+        let key = ObjectKey::CatalogPiece(crate::utils::hash::BlobDigest::of(b"absent"));
+        assert!(store.open_root_to_read()?.is_some());
+        store.unlink_object(&key)?;
         Ok(())
     }
 

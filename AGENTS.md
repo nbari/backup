@@ -204,6 +204,12 @@ A complete, well-formed provider listing that falsely reports absence cannot
 be detected by the deletion check. A writer that can rename within a disk
 destination can replace an object between inspection and unlink; deletion
 never follows a link or removes a directory.
+Disk deletion records the reason for each unconfirmed object on its journal
+row. A missing object parent confirms absence only after its nearest existing
+ancestor is synced and the path is checked again from the pinned namespace.
+An edit preserves another marker's pending pack deletion when the removed
+destination holds a counted copy of that pack. Pending head or catalog object
+deletes do not fence an unrelated destination edit.
 
 Before sealing a missing chunk from source, run looks for a counted copy in
 the catalog. Backfill tries counted locations in destination order, then

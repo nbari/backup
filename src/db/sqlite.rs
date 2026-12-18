@@ -3479,9 +3479,15 @@ fn set_destinations_in(
     for destination in configured_destinations(tx)? {
         if !destinations.contains(&&destination.target) {
             let other_pending: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM DeleteIntents
-                 WHERE active = 1 AND state = 'pending' AND ident != ?1)",
-                params![destination.ident.map(|ident| ident.to_vec())],
+                "SELECT EXISTS(SELECT 1 FROM DeleteIntents di
+                 JOIN Packs p ON p.hash = di.hash AND p.len = di.object_len
+                 JOIN PackCopies pc ON pc.pack_id = p.pack_id AND pc.dest_id = ?2
+                 WHERE di.active = 1 AND di.state = 'pending' AND di.kind = 'pack'
+                   AND di.ident != ?1 AND pc.state IN ('uploaded', 'verified'))",
+                params![
+                    destination.ident.map(|ident| ident.to_vec()),
+                    destination.id
+                ],
                 |row| row.get(0),
             )?;
             anyhow::ensure!(
