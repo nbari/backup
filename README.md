@@ -385,6 +385,9 @@ pack would leave it short, prune copies the needed chunks into new packs
 and confirms the replacements. It publishes a current catalog if needed,
 then removes expired versions from the history and marks the selected pack
 copies for retirement.
+Prune examines at most 64 candidate heads at or above the recorded floor
+and requires manual removal if all 64 are conclusively invalid and more
+candidates remain.
 
 Prune publishes catalogs that cover the kept versions and their surviving
 copies. At each destination it checks both retained catalogs before removing

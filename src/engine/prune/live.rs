@@ -2,7 +2,7 @@
 
 use super::{Retention, Selection, heads, mark, packs, preflight, repack, sweep};
 use crate::{
-    db::sqlite::{RepackLimits, SqliteCatalog},
+    db::sqlite::{PlannedPrune, RepackLimits, SqliteCatalog},
     engine::{
         lock::CatalogLock,
         publish::{self, Evidence, Outlet, Published, Publisher, Troubles},
@@ -108,13 +108,16 @@ pub(crate) async fn run(
     let outlets = admitted.outlets()?;
     let mut prune = Prune::new(&publisher, &outlets, &catalog);
     // What was removed before a later step failed is still told.
-    let done = prune
-        .execute(request, now, &mut emit, prepared_mark.as_ref())
-        .await;
+    let done = prune.execute(request, now, &mut emit, prepared_mark).await;
     emit(Event::Summary(&prune.summary))?;
     done?;
     anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
     Ok(())
+}
+
+struct PreparedMark {
+    file: tempfile::NamedTempFile,
+    plan: PlannedPrune,
 }
 
 async fn already_clean(
@@ -122,7 +125,7 @@ async fn already_clean(
     admitted: &preflight::Admitted,
     publisher: &Publisher<'_>,
     now: Timestamp,
-    prepared_mark: &mut Option<tempfile::NamedTempFile>,
+    prepared_mark: &mut Option<PreparedMark>,
 ) -> Result<Option<Summary>> {
     if admitted.raised_tip() || preflight::staging(request.config, request.name).try_exists()? {
         return Ok(None);
@@ -164,13 +167,16 @@ async fn already_clean(
         super::fault::check(super::fault::Point::Preview)?;
         let mut selection = Selection::new(request.policy, now);
         let file = tempfile::NamedTempFile::new_in(publisher.scratch.directory())?;
-        if admitted
-            .catalog
-            .plan_prune(file.path(), &request.limits, |time, latest| {
-                selection.keep(time, latest)
-            })?
+        if let Some(plan) =
+            admitted
+                .catalog
+                .plan_prune(file.path(), &request.limits, |time, latest| {
+                    selection.keep(time, latest)
+                })?
         {
-            *prepared_mark = Some(file);
+            #[cfg(test)]
+            super::fault::check(super::fault::Point::AfterPlan)?;
+            *prepared_mark = Some(PreparedMark { file, plan });
             return Ok(None);
         }
     }
@@ -214,7 +220,7 @@ impl<'a> Prune<'a> {
         request: &Request<'_>,
         now: Timestamp,
         emit: &mut impl FnMut(Event<'_>) -> Result<()>,
-        prepared_mark: Option<&tempfile::NamedTempFile>,
+        prepared_mark: Option<PreparedMark>,
     ) -> Result<()> {
         emit(Event::Phase("Settling stopped writes and publications"))?;
         let stopped = repack::settle(self.publisher, self.outlets).await?;
@@ -241,6 +247,9 @@ impl<'a> Prune<'a> {
                 emit(Event::Phase("Checking and applying the retention policy"))?;
                 if let Err(error) = self.retire(request, now, prepared_mark).await {
                     self.summary.retention_pending = Some(format!("{error:#}"));
+                } else {
+                    #[cfg(test)]
+                    super::fault::check(super::fault::Point::AfterMark)?;
                 }
             } else {
                 self.summary.retention_pending = Some(
@@ -265,13 +274,17 @@ impl<'a> Prune<'a> {
         &mut self,
         request: &Request<'_>,
         now: Timestamp,
-        prepared_mark: Option<&tempfile::NamedTempFile>,
+        prepared_mark: Option<PreparedMark>,
     ) -> Result<()> {
         let file = tempfile::NamedTempFile::new_in(self.publisher.scratch.directory())?;
         self.summary.versions = repack::retire(
             || {
-                if let Some(mark) = prepared_mark {
-                    return self.catalog.resume_retention_mark(mark.path());
+                if let Some(prepared) = &prepared_mark
+                    && let Some(mark) = self
+                        .catalog
+                        .resume_retention_mark(prepared.file.path(), &prepared.plan)?
+                {
+                    return Ok(mark);
                 }
                 mark(self.catalog, file.path(), request.policy, now)?
                     .ok_or_else(|| anyhow::anyhow!("retention policy is empty"))

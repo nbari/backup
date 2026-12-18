@@ -443,49 +443,60 @@ async fn take_tip(
     Ok(tip)
 }
 
-// Prune can leave a conclusively invalid head in place. Every name above
-// the floor must still be examined before using a lower head as the tip.
+// Prune passes objects in the place of heads that are conclusively no heads
+// of this backup. One extra name tells whether the read limit hid a tip.
 async fn prune_tip(
     store: &Store,
     key: &CatalogKey,
     ident: [u8; 16],
-    mut generation: Generation,
+    generation: Generation,
     floor: u64,
 ) -> Result<Option<Tip>> {
+    const LIMIT: usize = 64;
+    // The usual case costs one read and no second listing.
     if let Some(tip) = checked_tip(store, key, ident, generation).await? {
         return Ok(Some(tip));
     }
-    loop {
-        let page = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
-        let names = page.clone();
-        store
-            .head_names(move |name| {
-                if let Some(name) = name.filter(|name| name.get() >= floor && *name < generation) {
-                    let mut page = names
-                        .lock()
-                        .map_err(|_| anyhow!("head names unavailable"))?;
-                    page.insert(name);
-                    if page.len() > 64 {
-                        page.pop_first();
-                    }
+    #[cfg(test)]
+    super::prune::fault::check(super::prune::fault::Point::BeforeHeadNames)?;
+    let page = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let names = page.clone();
+    store
+        .head_names(move |name| {
+            let name = name.context("a head name could not be examined")?;
+            if name.get() >= floor {
+                let mut page = names
+                    .lock()
+                    .map_err(|_| anyhow!("head names unavailable"))?;
+                page.insert(name);
+                if page.len() > LIMIT + 1 {
+                    page.pop_first();
                 }
-                Ok(())
-            })
-            .await?;
-        let page = std::sync::Arc::into_inner(page)
-            .context("head names still held")?
-            .into_inner()
-            .map_err(|_| anyhow!("head names unavailable"))?;
-        if page.is_empty() {
-            return Ok(None);
-        }
-        for name in page.into_iter().rev() {
-            generation = name;
-            if let Some(tip) = checked_tip(store, key, ident, name).await? {
-                return Ok(Some(tip));
             }
+            Ok(())
+        })
+        .await?;
+    let page = std::sync::Arc::into_inner(page)
+        .context("head names still held")?
+        .into_inner()
+        .map_err(|_| anyhow!("head names unavailable"))?;
+    anyhow::ensure!(
+        page.last() == Some(&generation),
+        "the highest head changed during listing"
+    );
+    let more = page.len() > LIMIT;
+    // The highest name was read above and counts toward the limit.
+    for name in page.into_iter().rev().take(LIMIT).skip(1) {
+        if let Some(tip) = checked_tip(store, key, ident, name).await? {
+            return Ok(Some(tip));
         }
     }
+    anyhow::ensure!(
+        !more,
+        "more than 64 objects in the place of heads above the floor are no heads of this backup \
+         and must be removed by hand"
+    );
+    Ok(None)
 }
 
 async fn checked_tip(
@@ -508,7 +519,12 @@ async fn checked_tip(
         blob.read_at(&mut bytes, 0)? == HEAD_LEN,
         "head {generation} is unreadable"
     );
-    if let Ok(head) = Head::decode(key, &bytes, generation, ident) {
+    if let Ok(authenticated) = Head::authenticate(key, &bytes) {
+        let head = authenticated.bind(generation, ident)?;
+        anyhow::ensure!(
+            generation.get() <= GENERATION_MAX.unsigned_abs(),
+            "head {generation} is past every generation this backup publishes"
+        );
         return Ok(Some(Tip {
             generation,
             image_commitment: head.image_commitment,

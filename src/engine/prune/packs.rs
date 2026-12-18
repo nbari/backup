@@ -173,8 +173,8 @@ impl Cleanup<'_> {
                     .recorder
                     .call(move |db| db.advance_prune_barrier(id, generation))
                     .await?;
+                report.deferred = self.work.deferred(self.outlet.ident, total)?;
                 report.intents_given_up = self.recheck_pending(0, Some(reason))?;
-                report.deferred = total.max(pending);
                 report.deferred_reason = Some(reason.into());
                 report.publication_asked_for = Some(generation);
             }
@@ -283,7 +283,10 @@ impl Cleanup<'_> {
                         .await
                         .unwrap_or_else(BlobCopy::Unread);
                 match found {
-                    BlobCopy::Blob(()) => {}
+                    BlobCopy::Blob(()) => {
+                        #[cfg(test)]
+                        super::fault::check(super::fault::Point::SurvivorRead(self.dest.id))?;
+                    }
                     BlobCopy::Gone | BlobCopy::Damaged => {
                         let (hash, id) = (pack.hash, self.dest.id);
                         self.publisher

@@ -476,6 +476,9 @@ configured destination, authenticates its marker and fences its tip. It uses
 the catalog key from the cache or derives it in memory. S3 requires a private
 `--s3-admin-config` with a different key at the same place and both AWS
 credential override variables unset, even if their value would be empty.
+Prune examines at most 64 candidate heads at or above the recorded floor
+and requires manual removal if all 64 are conclusively invalid and more
+candidates remain.
 Before changing the catalog, prune proves deletion with a journaled canary at
 every destination, including the S3 Object Lock and version checks, and
 rechecks the markers and tips. A read-only check can finish a prune that has

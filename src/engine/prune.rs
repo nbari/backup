@@ -7,7 +7,7 @@ use std::{path::Path, time::Duration};
 
 mod delete;
 #[cfg(test)]
-mod fault;
+pub(super) mod fault;
 mod heads;
 mod live;
 mod packs;

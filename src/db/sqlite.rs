@@ -42,7 +42,7 @@ pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::PruneRecord;
-pub(crate) use prune::{PackRetirements, RepackLimits, RetentionMark};
+pub(crate) use prune::{PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any
@@ -704,7 +704,7 @@ impl SqliteCatalog {
     pub(crate) fn catalog_generation(&self) -> Result<u64> {
         let conn = self.pool.get()?;
         Ok(u64::try_from(conn.query_row(
-            "SELECT catalog_gen FROM Generations",
+            CATALOG_GENERATION,
             [],
             |row| row.get::<_, i64>(0),
         )?)?)
@@ -1379,8 +1379,7 @@ impl SqliteCatalog {
     /// require a newer retained pair.
     pub(crate) fn advance_prune_barrier(&self, dest_id: i64, generation: u64) -> Result<()> {
         let conn = self.pool.get()?;
-        let current: i64 =
-            conn.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
+        let current: i64 = conn.query_row(CATALOG_GENERATION, [], |row| row.get(0))?;
         if generation > u64::try_from(current)? + 1 {
             let source = prune_barrier_source(&conn, dest_id, i64::try_from(generation)?)?;
             return Err(anyhow!(
@@ -1784,8 +1783,7 @@ impl SqliteCatalog {
     ) -> Result<Option<PublicationReservation>> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let allocated: i64 =
-            tx.query_row("SELECT catalog_gen FROM Generations", [], |row| row.get(0))?;
+        let allocated: i64 = tx.query_row(CATALOG_GENERATION, [], |row| row.get(0))?;
         let generation = u64::try_from(allocated)?.max(seen).saturating_add(1);
         if generation > GENERATION_MAX.unsigned_abs() {
             return Ok(None);
@@ -4855,6 +4853,8 @@ impl<'a> IndexedQuery<'a> for (&'a str, &'a str, bool) {
     }
 }
 
+const CATALOG_GENERATION: &str = "SELECT catalog_gen FROM Generations";
+
 const PRUNE_SEAL_SOURCE: &str = "SELECT version_id FROM HeldVersions
     WHERE dest_id = ?1 AND seal_gen = ?2 ORDER BY version_id LIMIT 1";
 const PRUNE_COPY_SOURCE: &str = "SELECT p.hash
@@ -4959,6 +4959,7 @@ mod tests {
                 ("retiring page", ADOPT_RETIRING_PAGE),
                 ("orphan map", ADOPT_ORPHAN_MAP),
                 ("retiring delete", ADOPT_DELETE_RETIRING),
+                ("catalog generation", CATALOG_GENERATION),
                 ("bad seal source", PRUNE_SEAL_SOURCE),
                 ("bad copy source", PRUNE_COPY_SOURCE),
             ],

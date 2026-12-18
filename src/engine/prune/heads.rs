@@ -208,20 +208,20 @@ pub(super) async fn remove_old_heads(
             dest_id: outlet.dest_id,
             ..HeadCleanupReport::default()
         };
-        let result = match retained(publisher, outlet.dest_id).await {
-            Ok(pair) => {
-                report.kept_witnesses = pair.iter().filter(|at| at.valid).count() as u64;
-                if let Some((_, reason)) = blocked.iter().find(|(id, _)| *id == outlet.dest_id) {
-                    report.reason = Some(reason.clone());
-                    Ok(())
-                } else {
-                    clean_at(publisher, outlet, &pair, &mut report).await
-                }
+        let pair = retained(publisher, outlet.dest_id).await;
+        if let Ok(pair) = &pair {
+            report.kept_witnesses = pair.iter().filter(|at| at.valid).count() as u64;
+        }
+        if let Some((_, reason)) = blocked.iter().find(|(id, _)| *id == outlet.dest_id) {
+            report.reason = Some(reason.clone());
+        } else {
+            let result = match pair {
+                Ok(pair) => clean_at(publisher, outlet, &pair, &mut report).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                report.reason = Some(format!("{error:#}"));
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            report.reason = Some(format!("{error:#}"));
         }
         reports.push(report);
     }

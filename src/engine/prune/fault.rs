@@ -3,8 +3,12 @@
 use anyhow::Result;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Point {
+pub(in crate::engine) enum Point {
     Preview,
+    AfterPlan,
+    BeforeHeadNames,
+    AfterMark,
+    SurvivorRead(i64),
     BeforeMark,
     BarrierAcknowledged,
     AfterHeads,
@@ -14,9 +18,9 @@ pub(super) enum Point {
 }
 
 tokio::task_local! {
-    pub(super) static HOOK: Box<dyn Fn(Point) -> Result<()> + Send + Sync>;
+    pub(in crate::engine) static HOOK: Box<dyn Fn(Point) -> Result<()> + Send + Sync>;
 }
 
-pub(super) fn check(point: Point) -> Result<()> {
+pub(in crate::engine) fn check(point: Point) -> Result<()> {
     HOOK.try_with(|hook| hook(point)).unwrap_or(Ok(()))
 }

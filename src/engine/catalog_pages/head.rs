@@ -29,6 +29,8 @@ pub(crate) struct Head {
     pub(crate) image_commitment: [u8; 32],
 }
 
+pub(crate) struct AuthenticatedHead<'a>(&'a [u8]);
+
 impl Head {
     pub(crate) fn commit_image(
         key: &CatalogKey,
@@ -65,9 +67,31 @@ impl Head {
         named: Generation,
         destination: [u8; 16],
     ) -> Result<Self> {
+        Self::authenticate(key, bytes)?.bind(named, destination)
+    }
+
+    pub(crate) fn authenticate<'a>(
+        key: &CatalogKey,
+        bytes: &'a [u8],
+    ) -> Result<AuthenticatedHead<'a>> {
         ensure!(bytes.len() == HEAD_LEN, "invalid paged head length");
-        let (mut body, mut tag) = bytes.split_at(BODY_LEN);
+        let (body, mut tag) = bytes.split_at(BODY_LEN);
         tag_fields(key, HEAD_DOMAIN, &[body]).verify(&Tag::from_bytes(array(&mut tag)?))?;
+        Ok(AuthenticatedHead(body))
+    }
+
+    fn check(self) -> Result<()> {
+        ensure!(
+            (1..=i64::MAX.unsigned_abs()).contains(&self.version),
+            "invalid version in paged head"
+        );
+        check_sealed_len(self.manifest.len)
+    }
+}
+
+impl AuthenticatedHead<'_> {
+    pub(crate) fn bind(self, named: Generation, destination: [u8; 16]) -> Result<Head> {
+        let mut body = self.0;
         ensure!(
             array::<8>(&mut body)? == MAGIC && array::<1>(&mut body)? == [FORMAT],
             "unexpected paged head format"
@@ -76,7 +100,7 @@ impl Head {
             u64::from_be_bytes(array(&mut body)?) == named.get(),
             "paged head names another generation"
         );
-        let head = Self {
+        let head = Head {
             generation: named,
             version: u64::from_be_bytes(array(&mut body)?),
             destination: array(&mut body)?,
@@ -92,14 +116,6 @@ impl Head {
         );
         head.check()?;
         Ok(head)
-    }
-
-    fn check(self) -> Result<()> {
-        ensure!(
-            (1..=i64::MAX.unsigned_abs()).contains(&self.version),
-            "invalid version in paged head"
-        );
-        check_sealed_len(self.manifest.len)
     }
 }
 

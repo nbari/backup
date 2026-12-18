@@ -309,13 +309,20 @@ impl Mixed {
 }
 
 fn state(catalog: &SqliteCatalog, hash: PackHash) -> Result<(String, bool, i64)> {
-    Ok(Connection::open(catalog.db_path())?.query_row(
+    let conn = Connection::open(catalog.db_path())?;
+    let mut stmt = conn.prepare(
         "SELECT pc.state, p.orphaned, (SELECT count(*) FROM PackEntries WHERE pack_id = p.pack_id)
          FROM Packs AS p JOIN PackCopies AS pc USING (pack_id)
-         WHERE p.hash = ?1 ORDER BY pc.dest_id LIMIT 1",
-        [hash.as_bytes().as_slice()],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?)
+         WHERE p.hash = ?1 ORDER BY pc.dest_id",
+    )?;
+    let mut rows = stmt.query_map([hash.as_bytes().as_slice()], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })?;
+    let first = rows.next().context("pack copy state")??;
+    for row in rows {
+        assert_eq!(row?, first, "copy states for {hash}");
+    }
+    Ok(first)
 }
 
 /// The last copy of the pack was deleted on purpose: its map went with it,
@@ -368,7 +375,7 @@ fn dest(catalog: &SqliteCatalog) -> Result<Destination> {
 
 fn barrier(catalog: &SqliteCatalog) -> Result<i64> {
     Ok(Connection::open(catalog.db_path())?.query_row(
-        "SELECT prune_barrier_gen FROM Destinations ORDER BY dest_id LIMIT 1",
+        "SELECT coalesce(max(prune_barrier_gen), 0) FROM Destinations",
         [],
         |r| r.get(0),
     )?)
@@ -1086,46 +1093,7 @@ async fn live_prune_reconciles_and_removes_a_stopped_first_pack_put() -> Result<
 
 #[tokio::test]
 async fn live_prune_rechecks_after_a_run_reuses_a_retiring_chunk() -> Result<()> {
-    let mixed = Mixed::new(&[false]).await?;
-    let catalog = mixed.backup.catalog()?;
-    let id = dest(&catalog)?.id;
-    {
-        let pass = Pass::new(&mixed.backup).await?;
-        pass.clean_catalog(true).await?;
-    }
-    let original = mixed.backup.path(mixed.original)?;
-    let lost = mixed.backup.path(mixed.survivor)?;
-    fs::remove_file(lost)?;
-    catalog.record_pack_lost(mixed.survivor, id)?;
-    fs::write(mixed.backup.src.join("new-name"), KEPT)?;
-    assert_eq!(mixed.backup.run().await?, 4);
-    assert!(original.exists());
-    let report = mixed.backup.repair().await?;
-    assert_eq!(report.missing, 0);
-    assert!(original.exists());
-    assert_eq!(catalog.without_latest_catalog(&[id])?, [] as [i64; 0]);
-    live(&mixed.backup, 0, RepackLimits::default()).await?;
-    assert!(!original.exists());
-    let into = mixed.backup.root.path().join("after-reuse");
-    fs::create_dir(&into)?;
-    let selection =
-        select(&mixed.backup.cfg, "t", None, Some(4))?.context("version after reuse")?;
-    let report = restore(
-        selection,
-        &mixed.backup.mnemonic,
-        &RestoreOptions {
-            into: into.clone(),
-            overwrite: false,
-            wider_modes: false,
-            temp_dir: None,
-        },
-    )
-    .await?;
-    assert!(report.is_complete(), "{report:?}");
-    let src = into.join(mixed.backup.src.strip_prefix("/")?);
-    assert_eq!(fs::read(src.join("kept"))?, KEPT);
-    assert_eq!(fs::read(src.join("new-name"))?, KEPT);
-    Ok(())
+    live_faults::assert_revived_chunk(false).await
 }
 
 #[tokio::test]
@@ -1184,6 +1152,14 @@ async fn deferred_prepared_cleanup_counts_stopped_intents_without_retiring_rows(
     .context("stopped pack intents")?;
     prepared.defer("waiting for peer evidence", &mut report)?;
     assert_eq!(report.deferred, 2, "{report:?}");
+    Connection::open(pass.catalog.db_path())?.execute(
+        "UPDATE HeldVersions SET seal_gen = (SELECT catalog_gen + 1 FROM Generations)",
+        [],
+    )?;
+    let report = pass.packs(&heads).await?;
+    assert!(report.publication_asked_for.is_some(), "{report:?}");
+    assert_eq!(report.deferred, 2, "{report:?}");
+    assert_eq!(report.intents_given_up, 1, "{report:?}");
     assert!(backup.path(original)?.is_file());
     Ok(())
 }

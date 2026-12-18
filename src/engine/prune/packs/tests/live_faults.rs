@@ -184,13 +184,75 @@ fn archive_requests(backup: &Backup, index: usize) -> Result<Arc<AtomicUsize>> {
     Ok(count)
 }
 
+fn survivor_gets(backup: &Backup, index: usize, pack: PackHash) -> Result<Arc<AtomicUsize>> {
+    let name = backup.remote_pack(index, pack)?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        if req.method == "GET" && req.key == name {
+            reads.fetch_add(1, Relaxed);
+        }
+        None
+    });
+    Ok(count)
+}
+
+type PruneHook = Box<dyn Fn(Point) -> Result<()> + Send + Sync>;
+
+fn disk_survivor_reads(backup: &Backup) -> Result<(Arc<AtomicUsize>, PruneHook)> {
+    let id = dest(&backup.catalog()?)?.id;
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    Ok((
+        count,
+        Box::new(move |at| {
+            if at == Point::SurvivorRead(id) {
+                reads.fetch_add(1, Relaxed);
+            }
+            Ok(())
+        }),
+    ))
+}
+
+fn assert_barriers_pending(backup: &Backup) -> Result<()> {
+    let ready: i64 =
+        backup
+            .db()?
+            .query_row("SELECT min(prune_barrier_gen) FROM Destinations", [], |r| {
+                r.get(0)
+            })?;
+    assert!(ready > 0);
+    Ok(())
+}
+
+fn deny_pack_delete(backup: &Backup, pack: PackHash) -> Result<Arc<AtomicBool>> {
+    let name = backup.remote_pack(1, pack)?;
+    let deny = Arc::new(AtomicBool::new(true));
+    let blocked = deny.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        (blocked.load(Relaxed)
+            && req.query.contains_key("delete")
+            && String::from_utf8_lossy(&req.body).contains(&name))
+        .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    Ok(deny)
+}
+
 async fn assert_resumes_at(point: Point) -> Result<()> {
     for last in [0, 3] {
         let backup = Backup::new(&[false, true])?;
         let original = backup.history_with_mixed_pack().await?;
         let admin = backup.admin()?;
         let archive = archive_requests(&backup, 1)?;
+        // The disk has already settled at this stop. Leave the peer's delete
+        // pending so the retry must still prove the peer's survivors.
+        let deny = (point == Point::BeforeBarrierClear)
+            .then(|| deny_pack_delete(&backup, original))
+            .transpose()?;
         backup.stopped(Some(&admin), 2, point).await?;
+        if let Some(deny) = deny {
+            deny.store(false, Relaxed);
+        }
         backup.each_alone().await?;
         let catalog = backup.catalog()?;
         let has_old_version = select(&backup.cfg, "t", None, Some(1)).is_ok();
@@ -202,7 +264,15 @@ async fn assert_resumes_at(point: Point) -> Result<()> {
             );
             assert_eq!(barrier(&catalog)?, 0);
         } else {
-            assert!(barrier(&catalog)? > 0, "{point:?}");
+            assert_barriers_pending(&backup)?;
+        }
+        if point == Point::AfterMark {
+            let earliest: i64 = backup.db()?.query_row(
+                "SELECT min(retired_gen) FROM PackCopies WHERE state = 'retiring'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(u64::try_from(earliest)?, catalog.catalog_generation()? + 1);
         }
         let report = verify::verify(&backup.cfg, "t", None, None).await?;
         assert_eq!(
@@ -246,18 +316,7 @@ async fn assert_resumes_at(point: Point) -> Result<()> {
             retained,
             "{point:?}"
         );
-        let (result, summary) = backup.prune(Some(&admin), last).await;
-        if point == Point::BeforeMark || last == 0 {
-            result?;
-            if point == Point::BeforeMark && last == 0 {
-                assert!(backup.path(original)?.exists());
-                backup.prune(Some(&admin), 3).await.0?;
-            }
-        } else {
-            assert!(result.is_err());
-            assert_eq!(summary.context("deferred rule")?.versions, 0);
-            backup.prune(Some(&admin), last).await.0?;
-        }
+        retry_after_stop(&backup, &admin, original, last, point).await?;
         backup.each_alone().await?;
         assert!(!backup.path(original)?.exists(), "{point:?}");
         assert!(
@@ -270,6 +329,72 @@ async fn assert_resumes_at(point: Point) -> Result<()> {
         assert_eq!(barrier(&catalog)?, 0, "{point:?}");
     }
     Ok(())
+}
+
+async fn retry_after_stop(
+    backup: &Backup,
+    admin: &Path,
+    original: PackHash,
+    last: u64,
+    point: Point,
+) -> Result<()> {
+    let remote_reads = survivor_gets(backup, 1, counted_survivor_at(backup, original, 1, KEPT)?)?;
+    let (disk_reads, watch_disk) = disk_survivor_reads(backup)?;
+    HOOK.scope(watch_disk, async {
+        let (result, summary) = backup.prune(Some(admin), last).await;
+        if point == Point::BeforeMark || last == 0 {
+            result?;
+            if point == Point::BeforeMark && last == 0 {
+                assert!(backup.path(original)?.exists());
+                backup.prune(Some(admin), 3).await.0?;
+            }
+        } else {
+            assert!(result.is_err());
+            assert_eq!(summary.context("deferred rule")?.versions, 0);
+            backup.prune(Some(admin), last).await.0?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?;
+    assert!(
+        remote_reads.load(Relaxed) > 0,
+        "{point:?}: retry did not read the S3 survivor"
+    );
+    if point != Point::BeforeBarrierClear {
+        assert!(
+            disk_reads.load(Relaxed) > 0,
+            "{point:?}: retry did not read the disk survivor"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_resumes_after_committing_the_mark() -> Result<()> {
+    assert_resumes_at(Point::AfterMark).await
+}
+
+#[tokio::test]
+async fn live_prune_reproves_a_journaled_delete_after_survivor_damage() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    backup.stopped(None, 2, Point::BeforePackRequest).await?;
+    damage(&backup, false, counted_survivor(&backup, original)?, false)?;
+    let (result, summary) = backup.prune(None, 0).await;
+    assert!(
+        backup.path(original)?.is_file(),
+        "retry deleted the fallback after survivor damage"
+    );
+    assert!(result.is_err());
+    assert!(
+        summary
+            .context("summary")?
+            .destinations
+            .iter()
+            .flat_map(|at| &at.reasons)
+            .any(|reason| reason.contains("counted survivor pack") && reason.contains("was lost"))
+    );
+    backup.assert_kept(&backup.cfg).await
 }
 
 #[tokio::test]
@@ -297,6 +422,31 @@ async fn live_prune_resumes_after_settlement_before_clearing_barriers() -> Resul
     assert_resumes_at(Point::BeforeBarrierClear).await
 }
 
+const MARK_TABLES: &[&str] = &[
+    "Versions",
+    "Entries",
+    "HeldVersions",
+    "VersionSeals",
+    "MountPoints",
+    "UnreadRoots",
+    "ContentChunks",
+    "Chunks",
+    "PackCopies",
+];
+
+fn mark_rows(conn: &Connection) -> Result<Vec<Vec<Vec<rusqlite::types::Value>>>> {
+    MARK_TABLES
+        .iter()
+        .map(|table| {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+            let width = stmt.column_count();
+            let rows =
+                stmt.query_map([], |row| (0..width).map(|column| row.get(column)).collect())?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn live_prune_rolls_back_failed_mark_after_writing_replacements() -> Result<()> {
     let backup = Backup::new(&[false, true])?;
@@ -307,7 +457,31 @@ async fn live_prune_rolls_back_failed_mark_after_writing_replacements() -> Resul
         "CREATE TRIGGER fail_mark BEFORE UPDATE OF pruned ON Versions
          WHEN NEW.pruned = 1 BEGIN SELECT RAISE(ABORT, 'mark interrupted'); END;",
     )?;
-    let (result, summary) = backup.prune(Some(&admin), 2).await;
+    let before = Arc::new(std::sync::Mutex::new(None));
+    let snapshot = before.clone();
+    let db = backup.catalog()?.db_path().to_path_buf();
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |at| {
+                if at == Point::BeforeMark {
+                    *snapshot
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("snapshot lock"))? =
+                        Some(mark_rows(&Connection::open(&db)?)?);
+                }
+                Ok(())
+            }),
+            backup.prune(Some(&admin), 2),
+        )
+        .await;
+    let before = before
+        .lock()
+        .map_err(|_| anyhow::anyhow!("snapshot lock"))?
+        .take()
+        .context("pre-mark snapshot")?;
+    for ((table, before), after) in MARK_TABLES.iter().zip(before).zip(mark_rows(&conn)?) {
+        assert_eq!(before, after, "{table} changed across the failed mark");
+    }
     assert_eq!(
         exit::status(&result.err().context("mark transaction must fail")?),
         1
@@ -318,7 +492,9 @@ async fn live_prune_rolls_back_failed_mark_after_writing_replacements() -> Resul
             .retention_pending
             .is_some_and(|reason| reason.contains("mark interrupted"))
     );
-    assert!(select(&backup.cfg, "t", None, Some(1)).is_ok());
+    backup
+        .assert_version(&backup.cfg, 1, &[("kept", KEPT), ("dead", DEAD)])
+        .await?;
     assert_eq!(barrier(&backup.catalog()?)?, 0);
     assert_eq!(state(&backup.catalog()?, original)?.0, "uploaded");
     backup.each_alone().await?;
@@ -521,15 +697,34 @@ fn newest_pair(backup: &Backup) -> Result<Vec<u64>> {
 }
 
 fn counted_survivor(backup: &Backup, original: PackHash) -> Result<PackHash> {
-    let chunk = blake3::keyed_hash(&backup.keys()?.naming_key, KEPT);
+    counted_survivor_at(backup, original, 0, KEPT)
+}
+
+fn counted_survivor_at(
+    backup: &Backup,
+    original: PackHash,
+    index: usize,
+    bytes: &[u8],
+) -> Result<PackHash> {
+    let id = backup
+        .catalog()?
+        .destinations()?
+        .get(index)
+        .context("survivor destination")?
+        .id;
+    let chunk = blake3::keyed_hash(&backup.keys()?.naming_key, bytes);
     let hash: [u8; 32] = backup.db()?.query_row(
         "SELECT p.hash FROM Chunks c JOIN Encodings e USING (chunk_id)
          JOIN PackEntries pe USING (enc_id) JOIN Packs p USING (pack_id)
          JOIN PackCopies pc USING (pack_id)
          WHERE c.hash = ?1 AND p.hash != ?2 AND pc.state IN ('uploaded', 'verified')
-           AND pc.dest_id = (SELECT min(dest_id) FROM Destinations)
+           AND pc.dest_id = ?3
          ORDER BY p.pack_id DESC LIMIT 1",
-        params![chunk.as_bytes().as_slice(), original.as_bytes().as_slice()],
+        params![
+            chunk.as_bytes().as_slice(),
+            original.as_bytes().as_slice(),
+            id
+        ],
         |r| r.get(0),
     )?;
     Ok(PackHash::from_bytes(hash))
@@ -734,6 +929,12 @@ async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() ->
         if remote {
             let below = backup.remote_object(0, "heads/1")?;
             let upper = backup.remote_object(0, &format!("heads/{above}"))?;
+            let short = backup.remote_object(0, &format!("heads/{}", above + 1))?;
+            mock::shared()
+                .0
+                .state()
+                .objects
+                .insert(short.clone(), b"short".to_vec());
             mock::shared()
                 .0
                 .state()
@@ -747,7 +948,7 @@ async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() ->
             let denied = Arc::new(AtomicUsize::new(1));
             let gate = denied.clone();
             let low = below.clone();
-            let high = upper.clone();
+            let high = short;
             mock::shared().0.add_hook(move |req, _| {
                 let name = match gate.load(Relaxed) {
                     1 => &high,
@@ -771,7 +972,7 @@ async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() ->
                     .first()
                     .context("S3")?
                     .foreign_heads,
-                2
+                3
             );
             assert!(mock::shared().0.state().objects.contains_key(&below));
             assert!(mock::shared().0.state().objects.contains_key(&upper));
@@ -786,6 +987,7 @@ async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() ->
             fs::remove_dir(&upper)?;
             fake.fill(9);
             fs::write(&upper, fake)?;
+            fs::write(heads.join((above + 1).to_string()), b"short")?;
             let (_, summary) = backup.prune(None, 0).await;
             assert_eq!(
                 summary
@@ -794,7 +996,7 @@ async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() ->
                     .first()
                     .context("disk")?
                     .foreign_heads,
-                2
+                3
             );
             assert_eq!(fs::read(below)?, b"foreign");
             assert_eq!(fs::read(upper)?, fake);
@@ -806,34 +1008,68 @@ async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() ->
 
 #[tokio::test]
 async fn live_prune_reseals_a_retiring_only_chunk_with_a_destination_offline() -> Result<()> {
+    assert_revived_chunk(true).await
+}
+
+pub(super) async fn assert_revived_chunk(offline: bool) -> Result<()> {
     let backup = Backup::new(&[false, true])?;
     let original = backup.history_with_mixed_pack().await?;
     let admin = backup.admin()?;
     backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
-    let disk = dest(&backup.catalog()?)?.id;
-    let lost = counted_survivor(&backup, original)?;
-    damage(&backup, false, lost, true)?;
-    backup.catalog()?.record_pack_lost(lost, disk)?;
-    let offline = backup.root.path().join("offline");
-    fs::rename(backup.disk()?, &offline)?;
-    fs::write(backup.src.join("reuses-retiring"), KEPT)?;
+    let catalog = backup.catalog()?;
+    let disk = dest(&catalog)?.id;
+    let parked = backup.root.path().join("offline");
+    if offline {
+        fs::rename(backup.disk()?, &parked)?;
+    }
+    fs::write(backup.src.join("revived"), DEAD)?;
     assert_eq!(backup.run().await?, 4);
-    assert_eq!(backup.catalog()?.without_latest_catalog(&[disk])?, [disk]);
-    fs::rename(offline, backup.disk()?)?;
-    assert!(backup.path(original)?.is_file());
-    backup.repair().await?;
     assert_eq!(
-        backup.catalog()?.without_latest_catalog(&[disk])?,
-        [] as [i64; 0]
+        catalog.without_latest_catalog(&[disk])?,
+        if offline { vec![disk] } else { vec![] }
     );
-    backup.prune(Some(&admin), 0).await.0?;
-    assert!(!backup.path(original)?.exists());
-    for destination in backup.catalog()?.destinations()? {
-        let id = usize::from(destination.kind == crate::storage::DestinationKind::S3);
-        let cfg = backup.recover_at(id, None).await?;
-        keep_destination(&cfg.join("t.db"), &destination.target)?;
+    if offline {
+        fs::rename(parked, backup.disk()?)?;
+    }
+    assert!(backup.path(original)?.is_file());
+    let remote_reads = survivor_gets(&backup, 1, counted_survivor_at(&backup, original, 1, DEAD)?)?;
+    let (disk_reads, watch_disk) = disk_survivor_reads(&backup)?;
+    let (result, summary) = HOOK.scope(watch_disk, backup.prune(Some(&admin), 0)).await;
+    if offline {
+        assert!(
+            backup.path(original)?.is_file(),
+            "prune lost the revived chunk's disk fallback"
+        );
+        assert!(result.is_err());
+        assert!(
+            summary
+                .context("summary")?
+                .destinations
+                .first()
+                .context("disk")?
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("live chunks without a counted survivor"))
+        );
+    } else {
+        result?;
+        assert!(!backup.path(original)?.exists());
+        assert!(
+            disk_reads.load(Relaxed) > 0,
+            "prune did not read the disk survivor"
+        );
+    }
+    assert!(
+        remote_reads.load(Relaxed) > 0,
+        "prune did not read the revived chunk’s S3 survivor"
+    );
+    for destination in catalog.destinations()? {
+        let cfg = tempfile::tempdir_in(backup.root.path())?;
+        let db = cfg.path().join("t.db");
+        catalog.paged_snapshot_into(&db)?;
+        keep_destination(&db, &destination.target)?;
         backup
-            .assert_version(&cfg, 4, &[("reuses-retiring", KEPT)])
+            .assert_version(cfg.path(), 4, &[("revived", DEAD)])
             .await?;
     }
     Ok(())
@@ -1003,12 +1239,16 @@ async fn live_prune_lost_disk_edit_archives_intents_without_replaying_them() -> 
     edit_disk(&backup, false)?;
     assert!(backup.path(original)?.exists());
     assert_eq!(archive.load(Relaxed), 0);
-    let active: bool = conn.query_row(
-        "SELECT active FROM DeleteIntents WHERE intent_id = ?1",
-        [journal.0],
-        |r| r.get(0),
-    )?;
-    assert!(!active);
+    for _ in 0..2 {
+        backup.prune(Some(&admin), 0).await.0?;
+        assert!(backup.path(original)?.is_file());
+        let active: bool = conn.query_row(
+            "SELECT active FROM DeleteIntents WHERE intent_id = ?1",
+            [journal.0],
+            |r| r.get(0),
+        )?;
+        assert!(!active);
+    }
     Ok(())
 }
 
@@ -1239,5 +1479,278 @@ async fn live_prune_rechecks_closure_presence_after_reading_pack_survivors() -> 
     );
     assert!(pack_exists(&backup, true, original)?);
     assert!(catalog.retained_closures(id)?.iter().all(|at| !at.valid));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_refuses_authenticated_misbound_heads() -> Result<()> {
+    use crate::{engine::catalog_pages::head::Head, storage::Generation};
+    for remote in [false, true] {
+        let backup = Backup::new(&[remote, false])?;
+        let original = backup.history_with_mixed_pack().await?;
+        let admin = remote.then(|| backup.admin()).transpose()?;
+        let catalog = backup.catalog()?;
+        let destinations = catalog.destinations()?;
+        let first = destinations.first().context("first destination")?;
+        let second = destinations.get(1).context("second destination")?;
+        let own = catalog
+            .retained_closures(first.id)?
+            .first()
+            .context("own head")?
+            .publication;
+        let high = Generation::new(own.generation + 50)?;
+        let keys = backup.keys()?;
+        let relative = format!("heads/{}", own.generation);
+        let bytes = if remote {
+            mock::shared()
+                .0
+                .state()
+                .objects
+                .get(&backup.remote_object(0, &relative)?)
+                .context("retained head")?
+                .clone()
+        } else {
+            fs::read(namespace_dir(backup.disk()?)?.join(relative))?
+        };
+        let head = Head::decode(
+            &keys.catalog_key,
+            &bytes,
+            Generation::new(own.generation)?,
+            first.ident.context("first marker")?,
+        )?;
+        let foreign = Head {
+            generation: high,
+            destination: second.ident.context("second marker")?,
+            ..head
+        }
+        .encode(&keys.catalog_key)?;
+        for (bytes, reason) in [
+            (foreign, "at another destination"),
+            (bytes, "names another generation"),
+        ] {
+            place_head(&backup, remote, high.get(), &bytes)?;
+            let (result, _) = backup.prune(admin.as_deref(), 2).await;
+            let error = result.err().context("prune admitted a misbound head")?;
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert!(pack_exists(&backup, remote, original)?);
+        }
+    }
+    Ok(())
+}
+
+fn place_head(backup: &Backup, remote: bool, generation: u64, bytes: &[u8]) -> Result<()> {
+    if remote {
+        let name = backup.remote_object(0, &format!("heads/{generation}"))?;
+        mock::shared()
+            .0
+            .state()
+            .objects
+            .insert(name, bytes.to_vec());
+    } else {
+        let heads = namespace_dir(backup.disk()?)?.join("heads");
+        fs::write(heads.join(generation.to_string()), bytes)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_refuses_a_head_name_that_changes_after_highest() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let high = newest_pair(&backup)?.into_iter().max().context("tip")? + 2;
+    place_head(&backup, false, high, b"foreign")?;
+    let changed = namespace_dir(backup.disk()?)?
+        .join("heads")
+        .join((high - 1).to_string());
+    let (result, _) = HOOK
+        .scope(
+            Box::new(move |at| {
+                if at == Point::BeforeHeadNames && !changed.exists() {
+                    fs::create_dir(&changed)?;
+                }
+                Ok(())
+            }),
+            backup.prune(None, 2),
+        )
+        .await;
+    let error = result.err().context("prune admitted the changed listing")?;
+    assert!(
+        format!("{error:#}").contains("head name could not be examined"),
+        "{error:#}"
+    );
+    assert!(backup.path(original)?.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_bounds_the_number_of_invalid_heads_it_can_pass() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let tip = newest_pair(&backup)?.into_iter().max().context("tip")?;
+    for generation in tip + 50..tip + 114 {
+        place_head(&backup, false, generation, b"foreign")?;
+    }
+    let (result, _) = backup.prune(None, 2).await;
+    let error = result
+        .err()
+        .context("prune passed too many invalid heads")?;
+    assert!(
+        format!("{error:#}").contains("more than 64 objects"),
+        "{error:#}"
+    );
+    assert!(backup.path(original)?.exists());
+    drop(error);
+    fs::remove_file(
+        namespace_dir(backup.disk()?)?
+            .join("heads")
+            .join((tip + 113).to_string()),
+    )?;
+    let (result, summary) = backup.prune(None, 2).await;
+    assert_eq!(
+        summary
+            .with_context(|| format!("prune did not admit 63 foreign heads: {result:?}"))?
+            .versions,
+        1
+    );
+    assert!(!backup.path(original)?.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_rebuilds_a_prepared_mark_after_a_catalog_commit() -> Result<()> {
+    for after_plan in [false, true] {
+        let backup = Backup::new(&[false])?;
+        let original = backup.history_with_mixed_pack().await?;
+        live(&backup, 2, RepackLimits::default()).await?;
+        assert!(backup.path(original)?.is_file());
+        let db = backup.catalog()?.db_path().to_path_buf();
+        let commit = move || -> Result<()> {
+            Connection::open(&db)?.execute(
+                "INSERT INTO Versions (version_id, completed_at, needs_gen)
+                 SELECT 4, completed_at + 1, needs_gen FROM Versions WHERE version_id = 3",
+                [],
+            )?;
+            Ok(())
+        };
+        let (result, summary) = if after_plan {
+            HOOK.scope(
+                Box::new(move |at| {
+                    if at == Point::AfterPlan {
+                        commit()?;
+                    }
+                    Ok(())
+                }),
+                backup.prune(None, 2),
+            )
+            .await
+        } else {
+            commit()?;
+            backup.prune(None, 2).await
+        };
+        result?;
+        assert_eq!(summary.context("retention summary")?.versions, 1);
+        assert!(!backup.path(original)?.exists());
+        assert!(select(&backup.cfg, "t", None, Some(2)).is_err());
+        backup
+            .assert_version(&backup.cfg, 4, &[("kept", KEPT), ("changed", b"three")])
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_checks_retained_presence_at_a_peer_without_pack_work() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    backup.seed(&[KEPT]).await?;
+    let admin = backup.admin()?;
+    let catalog = backup.catalog()?;
+    let remote = catalog.destinations()?.get(1).context("S3")?.clone();
+    let remote_pack = backup.remote_pack(1, original)?;
+    mock::shared()
+        .0
+        .state()
+        .objects
+        .remove(&remote_pack)
+        .context("original S3 copy")?;
+    catalog.record_pack_lost(original, remote.id)?;
+    backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
+    let ident = remote.ident.context("marker")?;
+    catalog.clear_pack_barrier(remote.id, ident)?;
+    assert!(!catalog.pack_cleanup_pending(remote.id, ident)?);
+    let retiring: i64 = backup.db()?.query_row(
+        "SELECT count(*) FROM PackCopies WHERE dest_id = ?1 AND state = 'retiring'",
+        [remote.id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(retiring, 0);
+    let witness = catalog
+        .retained_closures(remote.id)?
+        .last()
+        .context("older witness")?
+        .publication;
+    let hash = hex::encode(witness.manifest.hash);
+    let shard = hash.get(..2).context("shard")?;
+    let manifest = backup.remote_object(1, &format!("catalog-manifests/{shard}/{hash}"))?;
+    let disk = dest(&catalog)?.id;
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |at| {
+                if at == Point::SurvivorRead(disk) {
+                    mock::shared()
+                        .0
+                        .state()
+                        .objects
+                        .remove(&manifest)
+                        .context("retained S3 manifest")?;
+                }
+                Ok(())
+            }),
+            backup.prune(Some(&admin), 0),
+        )
+        .await;
+    assert!(
+        backup.path(original)?.is_file(),
+        "disk pack was deleted after its peer lost a closure"
+    );
+    assert!(result.is_err());
+    assert!(
+        summary
+            .context("summary")?
+            .destinations
+            .get(1)
+            .context("S3 summary")?
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("retained closure object is lost"))
+    );
+    assert!(
+        catalog
+            .retained_closures(remote.id)?
+            .iter()
+            .all(|at| !at.valid)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_head_report_keeps_the_blocked_reason_if_retained_evidence_fails() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    backup.history_with_mixed_pack().await?;
+    let pass = Pass::new(&backup).await?;
+    let outlets = pass.outlets()?;
+    let id = pass.first()?.id;
+    backup.db()?.execute_batch("DROP TABLE PublicationHeads")?;
+    assert!(pass.catalog.retained_closures(id).is_err());
+    let reports = crate::engine::prune::heads::remove_old_heads(
+        &pass.publisher()?,
+        &outlets,
+        &[(id, "publication stopped".into())],
+    )
+    .await;
+    assert_eq!(
+        reports.first().context("head report")?.reason.as_deref(),
+        Some("publication stopped")
+    );
     Ok(())
 }

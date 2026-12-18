@@ -9,6 +9,23 @@ mod retire_packs;
 pub(crate) use retention::{RepackLimits, RetentionMark};
 pub(crate) use retire_packs::PackRetirements;
 
+pub(crate) struct PlannedPrune {
+    conn: Connection,
+    data_version: i64,
+}
+
+impl PlannedPrune {
+    pub(crate) fn unchanged(&self) -> Result<bool> {
+        Ok(plan_data_version(&self.conn)? == self.data_version)
+    }
+}
+
+const PLAN_DATA_VERSION: &str = "PRAGMA catalog.data_version";
+
+fn plan_data_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(PLAN_DATA_VERSION, [], |row| row.get(0))?)
+}
+
 const LATEST_COMPLETED: &str =
     "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL";
 
@@ -138,9 +155,13 @@ impl SqliteCatalog {
         file: &std::path::Path,
         limits: &RepackLimits,
         mut keep: impl FnMut(i64, bool) -> Result<bool>,
-    ) -> Result<bool> {
+    ) -> Result<Option<PlannedPrune>> {
         let mut conn = Connection::open_in_memory()?;
-        self.attach_work(&conn)?;
+        conn.execute(
+            "ATTACH DATABASE ?1 AS catalog",
+            [super::catalog_uri(&self.db_path, "?mode=ro")],
+        )?;
+        let data_version = plan_data_version(&conn)?;
         retention::prepare_mark(&conn, file)?;
         let tx = conn.transaction()?;
         retention::fill_mark(&tx, &mut keep)?;
@@ -148,7 +169,7 @@ impl SqliteCatalog {
         let work = tx.query_row(MARK_WORK, [], |r| r.get::<_, bool>(0))?
             || tx.query_row(UNREFERENCED, [], |r| r.get::<_, bool>(0))?;
         tx.commit()?;
-        Ok(work)
+        Ok(work.then_some(PlannedPrune { conn, data_version }))
     }
 
     /// The mark goes in a file of the caller's private scratch directory,
@@ -399,6 +420,7 @@ mod tests {
                 EXPIRED,
                 UNREFERENCED,
                 MARK_WORK,
+                PLAN_DATA_VERSION,
                 POLICY_PACKS,
                 SETTLEMENT_PACKS,
                 PACK_WRITES,

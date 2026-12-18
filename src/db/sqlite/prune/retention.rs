@@ -86,14 +86,21 @@ impl SqliteCatalog {
         Ok(mark)
     }
 
-    /// The live fast path holds the writer lock throughout. It leaves this
-    /// plan on disk only when there are no writes or retirements to reconcile.
-    pub(crate) fn resume_retention_mark(&self, scratch: &Path) -> Result<RetentionMark> {
+    pub(crate) fn resume_retention_mark(
+        &self,
+        scratch: &Path,
+        plan: &super::PlannedPrune,
+    ) -> Result<Option<RetentionMark>> {
         let mut mark = self.open_retention_mark(scratch)?;
+        // Check the same reader that planned the mark. The writable mark's
+        // own change counter covers commits from here through application.
+        if !plan.unchanged()? {
+            return Ok(None);
+        }
         attach_mark(&mark.conn, &mark.scratch)?;
         check_ready(&mark.conn)?;
         mark.planned = true;
-        Ok(mark)
+        Ok(Some(mark))
     }
 
     fn open_retention_mark(&self, scratch: &Path) -> Result<RetentionMark> {
