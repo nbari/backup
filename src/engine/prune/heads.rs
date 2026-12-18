@@ -8,7 +8,8 @@ use crate::{
         publish::{self, Evidence, Outlet, Publisher},
     },
     storage::{
-        BlobCopy, BlobStore, Generation, ObjectFamily, ObjectKey, check_object, read_object,
+        BlobCopy, BlobStore, Generation, ObjectFamily, ObjectKey, OtherLength, check_object,
+        read_object,
     },
     utils::hash::BlobDigest,
 };
@@ -174,16 +175,18 @@ pub(crate) async fn remove_old_heads(
                 report.reason = Some(reason);
                 break;
             }
-            if let Some(reason) = resume_pending_heads(publisher, outlet, &mut report).await? {
-                report.reason = Some(reason);
-                break;
-            }
-            index_heads(outlet, &index).await?;
             let older = pair
                 .get(1)
                 .context("older retained head")?
                 .publication
                 .generation;
+            if let Some(reason) =
+                resume_pending_heads(publisher, outlet, older, &mut report).await?
+            {
+                report.reason = Some(reason);
+                break;
+            }
+            index_heads(outlet, &index).await?;
             let newer = pair
                 .first()
                 .context("newer retained head")?
@@ -434,38 +437,44 @@ async fn authenticate_head(
     let ObjectKey::Head(generation) = key else {
         return Ok(HeadLook::Invalid);
     };
-    let read = outlet
-        .store
-        .get_complete_into(key, publisher.scratch.bounded_spool(HEAD_LEN))
-        .await;
-    let Ok((spool, tag)) = read else {
-        return Ok(match outlet.store.head(key).await {
-            Ok(None) => HeadLook::Gone,
-            Ok(Some(_)) | Err(_) => HeadLook::Uncertain,
-        });
+    // Only as much as a head is long is read: an object of another length
+    // at the name is not a head, whatever else it is.
+    let read = Box::pin(outlet.store.get_whole_tagged_into(
+        key,
+        HEAD_LEN as u64,
+        publisher.scratch.bounded_spool(HEAD_LEN),
+    ))
+    .await;
+    let (spool, tag) = match read {
+        Ok(read) => read,
+        Err(err) if err.is::<OtherLength>() => return Ok(HeadLook::Invalid),
+        Err(_) => {
+            return Ok(match outlet.store.head(key).await {
+                Ok(None) => HeadLook::Gone,
+                Ok(Some(_)) | Err(_) => HeadLook::Uncertain,
+            });
+        }
     };
     let blob = spool.finish();
-    let digest = blob.digest();
-    if !outlet
-        .store
-        .confirms_other(key, digest.len, tag)
-        .await
-        .unwrap_or(false)
-    {
-        return Ok(HeadLook::Uncertain);
-    }
-    if digest.len != HEAD_LEN as u64 {
-        return Ok(HeadLook::Invalid);
-    }
     let mut bytes = [0; HEAD_LEN];
     if blob.read_at(&mut bytes, 0)? != HEAD_LEN {
         return Ok(HeadLook::Uncertain);
     }
+    if Head::decode(publisher.key, &bytes, *generation, outlet.ident).is_ok() {
+        return Ok(HeadLook::Authentic);
+    }
+    // Other bytes than a head of this backup count once the store confirms
+    // they are the object at the name.
     Ok(
-        if Head::decode(publisher.key, &bytes, *generation, outlet.ident).is_ok() {
-            HeadLook::Authentic
-        } else {
+        if outlet
+            .store
+            .confirms_other(key, HEAD_LEN as u64, tag)
+            .await
+            .unwrap_or(false)
+        {
             HeadLook::Invalid
+        } else {
+            HeadLook::Uncertain
         },
     )
 }
@@ -510,7 +519,7 @@ async fn journal_heads(
             .recorder
             .call(move |db| db.record_archival_deletes(id, ident, &page, barrier))
             .await?;
-        let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key).await;
+        let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key, older).await;
         let pending = catalog.pending_head_deletes(ident)?;
         report.removed += count.saturating_sub(pending);
         report.deferred += pending;
@@ -525,6 +534,7 @@ async fn journal_heads(
 async fn resume_pending_heads(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
+    older: u64,
     report: &mut HeadCleanupReport,
 ) -> Result<Option<String>> {
     let id = outlet.dest_id;
@@ -551,7 +561,7 @@ async fn resume_pending_heads(
             .join(format!("{}.db", publisher.name))
             .as_path(),
     )?;
-    let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key).await;
+    let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key, older).await;
     let pending = catalog.pending_head_deletes(ident)?;
     report.removed += count.saturating_sub(pending);
     report.deferred += pending;

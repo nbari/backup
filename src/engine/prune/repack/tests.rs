@@ -622,6 +622,37 @@ async fn unauthentic_old_head_stays_while_authenticated_ones_go() -> Result<()> 
 }
 
 #[tokio::test]
+async fn an_object_of_another_length_at_a_head_name_is_not_read() -> Result<()> {
+    use crate::engine::catalog_pages::head::HEAD_LEN;
+    // Far more than a cleanup could read or spool: it has to tell by the
+    // length alone. Bytes as long as a head that are no head are read.
+    for len in [1 << 40, HEAD_LEN as u64] {
+        let backup = Backup::new()?;
+        backup.seed(&[KEPT, DEAD], 2).await?;
+        backup.history().await?;
+        backup
+            .retire(&RepackLimits::default(), |_| {
+                anyhow::bail!("Unexpected pack write")
+            })
+            .await?;
+        assert_eq!(backup.publish_pending(&[0]).await?, 2);
+        let namespace = Namespace::of(&backup.catalog()?.public_key()?);
+        let foreign = backup.dest[0].join(namespace.as_str()).join("heads/1");
+        fs::remove_file(&foreign)?;
+        fs::File::create(&foreign)?.set_len(len)?;
+        let started = std::time::Instant::now();
+        let report = backup.clean_heads(0).await?;
+        // Reading a terabyte takes many times as long as this.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        assert!(report.reason.is_none(), "{report:?}");
+        assert!(report.removed > 0, "{report:?}");
+        assert_eq!(report.kept_invalid, 1);
+        assert_eq!(fs::metadata(&foreign)?.len(), len);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn authenticated_sibling_below_witness_is_removed() -> Result<()> {
     use crate::engine::catalog_pages::head::Head;
     let backup = Backup::new()?;
@@ -700,6 +731,62 @@ async fn stopped_head_intent_resumes_after_witness_proof() -> Result<()> {
             .delete_intents_page(ident, "settled", true, 0, 10)?
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.seed(&[KEPT, DEAD], 2).await?;
+    backup.history().await?;
+    backup
+        .retire(&RepackLimits::default(), |_| {
+            anyhow::bail!("Unexpected pack write")
+        })
+        .await?;
+    assert_eq!(backup.publish_pending(&[0]).await?, 2);
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let ident = dest.ident.context("marker")?;
+    let pair = catalog.retained_closures(dest.id)?;
+    let older = pair.get(1).context("older witness")?.publication.generation;
+    let heads = || -> Result<Vec<u64>> {
+        let directory = crate::engine::testing::namespace_dir(&backup.dest[0])?.join("heads");
+        let mut found = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let name = entry?.file_name();
+            found.push(name.to_str().context("head name")?.parse()?);
+        }
+        found.sort_unstable();
+        Ok(found)
+    };
+    let before = heads()?;
+    assert!(before.contains(&older) && before.contains(&1), "{before:?}");
+    // Whatever wrote them, a delete of the older retained head and one of a
+    // head below it wait in the journal.
+    let keys = [
+        crate::storage::ObjectKey::Head(crate::storage::Generation::new(1)?),
+        crate::storage::ObjectKey::Head(crate::storage::Generation::new(older)?),
+    ];
+    catalog.record_archival_deletes(dest.id, ident, &keys, 0)?;
+    let report = backup.clean_heads(0).await?;
+    let reason = report.reason.as_deref().context("the cleanup went on")?;
+    assert!(reason.contains("not below"), "{reason}");
+    assert_eq!(report.removed, 0);
+    // Nothing was sent, the head below it included, and both stay journaled.
+    assert_eq!(heads()?, before);
+    let pending = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|intent| {
+        intent
+            .reason
+            .as_deref()
+            .is_some_and(|text| text.contains("not below"))
+    }));
     Ok(())
 }
 

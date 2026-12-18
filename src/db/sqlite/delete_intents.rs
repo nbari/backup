@@ -132,6 +132,18 @@ impl SqliteCatalog {
         u64::try_from(count).map_err(Into::into)
     }
 
+    /// The highest generation a pending delete of a head names at the marker.
+    #[cfg(test)]
+    pub(crate) fn highest_pending_head_delete(&self, ident: [u8; 16]) -> Result<Option<u64>> {
+        let highest: Option<i64> = self.pool.get()?.query_row(
+            "SELECT max(generation) FROM DeleteIntents
+             WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'",
+            [ident.as_slice()],
+            |row| row.get(0),
+        )?;
+        highest.map(u64::try_from).transpose().map_err(Into::into)
+    }
+
     /// Commit a bounded batch before touching any object. The caller holds the catalog lock.
     pub(crate) fn record_delete_intents(
         &self,
@@ -917,6 +929,12 @@ mod tests {
                     "UPDATE DeleteIntents SET active = 0, reason = 'superseded by a new attempt'
                      WHERE ident = ?1 AND kind = ?2 AND name = ?3 AND active = 1 AND state = 'pending'",
                     true,
+                ),
+                (
+                    "highest pending head",
+                    "SELECT max(generation) FROM DeleteIntents
+                     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'",
+                    false,
                 ),
                 (
                     "pending head count",

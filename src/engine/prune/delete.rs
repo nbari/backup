@@ -18,13 +18,31 @@ pub(crate) async fn resume(
     resume_for(catalog, dest, store, key, false).await
 }
 
+/// Dispatch the journaled deletes of heads, and of nothing else: every one
+/// of a generation below `older`, the older of the two retained catalogs
+/// that the caller proved at the destination in this invocation. One that
+/// is not is never sent, by this call or with it: nothing is dispatched.
 #[cfg(test)]
 pub(crate) async fn resume_heads(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
     key: &CatalogKey,
+    older: u64,
 ) -> Result<()> {
+    let ident = dest
+        .ident
+        .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
+    if let Some(highest) = catalog.highest_pending_head_delete(ident)?
+        && highest >= older
+    {
+        let reason = format!(
+            "a journaled delete names the head of generation {highest}, which is not below \
+             the older retained catalog (generation {older})"
+        );
+        note_all(catalog, ident, &reason, true)?;
+        anyhow::bail!("{}: {reason}", dest.label());
+    }
     resume_for(catalog, dest, store, key, true).await
 }
 
