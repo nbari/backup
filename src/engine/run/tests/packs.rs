@@ -1187,12 +1187,12 @@ async fn backfill_earlier_tail_from_a_different_pack(first_disk_away: bool) -> R
 
 #[tokio::test]
 async fn backfill_finds_an_earlier_versions_tail_in_a_lower_numbered_pack() -> Result<()> {
-    backfill_earlier_tail_from_a_different_pack(true).await
+    Box::pin(backfill_earlier_tail_from_a_different_pack(true)).await
 }
 
 #[tokio::test]
 async fn backfill_finds_an_earlier_versions_tail_in_a_higher_numbered_pack() -> Result<()> {
-    backfill_earlier_tail_from_a_different_pack(false).await
+    Box::pin(backfill_earlier_tail_from_a_different_pack(false)).await
 }
 
 async fn first_pack_path(backup: &PackBackup) -> Result<PathBuf> {

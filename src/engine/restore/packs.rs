@@ -69,6 +69,13 @@ impl PackKeys {
         }
     }
 
+    pub fn clear(&self) {
+        self.recent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     fn with_key<T>(
         &self,
         catalog: &SqliteCatalog,
@@ -303,7 +310,8 @@ impl<'a, 'b> Reads<'a, 'b> {
         } else {
             Ok(self.plan.source_bound(source.id)?
                 && !self.plan.holder(pack.id, source.id)?
-                && !self.plan.retiring_holder(pack.id, source.id)?)
+                && !self.plan.retiring_holder(pack.id, source.id)?
+                && self.plan.off_record_untried(pack.hash, source.id)?)
         }
     }
 
@@ -380,6 +388,9 @@ impl<'a, 'b> Reads<'a, 'b> {
         for source in sources {
             if !self.plan.needs_pack(pack.id)? {
                 break;
+            }
+            if priority == 2 {
+                self.plan.record_off_record(pack.hash, source.id)?;
             }
             let read = self
                 .read_source(

@@ -25,8 +25,23 @@ pub(super) const LOCATIONS: &[&str] = &[
     RANK_HOLDERS,
     RANK_RETIRING,
 ];
+pub(super) const CLEAR_LOCATIONS: &[&str] = &[
+    CLEAR_LOCATION_ROWS,
+    CLEAR_PACK_ROWS,
+    CLEAR_HOLDER_ROWS,
+    CLEAR_RETIRING_ROWS,
+    CLEAR_FILE_PACK_ROWS,
+];
 
 queries! {
+    CLEAR_LOCATION_ROWS = "DELETE FROM RestoreLocations";
+    CLEAR_PACK_ROWS = "DELETE FROM RestorePacks";
+    CLEAR_HOLDER_ROWS = "DELETE FROM RestoreHolders";
+    CLEAR_RETIRING_ROWS = "DELETE FROM RestoreRetiring";
+    CLEAR_FILE_PACK_ROWS = "DELETE FROM RestoreFilePacks";
+    CLEAR_BINDINGS = "DELETE FROM RestoreBindings";
+    ADD_BINDING = "INSERT INTO RestoreBindings(catalog, source) VALUES (?1, ?2)";
+    SOURCE_BOUND = "SELECT EXISTS (SELECT 1 FROM RestoreBindings WHERE source = ?1)";
     FILE_SIZES = "UPDATE RestoreFiles AS f
         SET (size, remaining) = (SELECT size, chunks FROM Contents WHERE hash = f.hash)";
 
@@ -66,31 +81,50 @@ queries! {
     REFRESH_LOCATIONS = "INSERT INTO RestoreLocations
         SELECT pe.pack_id, pe.offset, e.enc_id, e.chunk_id, e.enc_len, e.enc_hash, e.key_id, e.seq
         FROM RestoreChunks c CROSS JOIN Encodings e ON e.chunk_id = c.chunk
-        CROSS JOIN PackEntries pe USING (enc_id) WHERE NOT c.done";
+        CROSS JOIN PackEntries pe USING (enc_id) WHERE EXISTS (
+            SELECT 1 FROM RestoreWork w INDEXED BY restore_by_chunk
+            CROSS JOIN RestoreFiles f ON f.id = w.file WHERE w.chunk = c.chunk
+              AND (f.remaining > 0 OR f.remaining = -2 OR f.parked IS NOT NULL)
+        )";
 
     REBASE_LOCATIONS = "INSERT INTO RestoreLocations
         SELECT pe.pack_id, pe.offset, e.enc_id, c.chunk, e.enc_len, e.enc_hash, e.key_id, e.seq
         FROM RestoreChunks c CROSS JOIN Chunks actual ON actual.hash = c.hash
         CROSS JOIN Encodings e ON e.chunk_id = actual.chunk_id
-        CROSS JOIN PackEntries pe USING (enc_id) WHERE NOT c.done";
+        CROSS JOIN PackEntries pe USING (enc_id) WHERE EXISTS (
+            SELECT 1 FROM RestoreWork w INDEXED BY restore_by_chunk
+            CROSS JOIN RestoreFiles f ON f.id = w.file WHERE w.chunk = c.chunk
+              AND (f.remaining > 0 OR f.remaining = -2 OR f.parked IS NOT NULL)
+        )";
 
-    COPY_PACKS = "INSERT INTO RestorePacks(id, hash, len, priority, weight)
-        SELECT p.pack_id, p.hash, p.len, 9223372036854775807, 0
+    COPY_PACKS = "INSERT INTO RestorePacks(id, hash, len, priority, weight, queued)
+        SELECT p.pack_id, p.hash, p.len, 9223372036854775807, 0,
+        EXISTS (SELECT 1 FROM RestoreBindings b WHERE NOT EXISTS (
+            SELECT 1 FROM PackCopies pc WHERE pc.pack_id = p.pack_id
+                AND pc.dest_id = b.catalog
+        ) AND NOT EXISTS (SELECT 1 FROM RestoreTried t WHERE t.hash = p.hash
+            AND t.dest = b.source AND t.tier = 2))
         FROM RestoreLocations loc CROSS JOIN Packs p ON p.pack_id = loc.pack GROUP BY loc.pack";
 
     ADD_READER = "INSERT INTO RestoreReaders(dest) VALUES (?1)";
 
     READER_DOWN = "UPDATE RestoreReaders SET down = 1 WHERE dest = ?1";
 
-    COPY_HOLDERS = "INSERT INTO RestoreHolders(pack, dest)
-        SELECT pc.pack_id, b.source FROM RestorePacks p
+    COPY_HOLDERS = "INSERT INTO RestoreHolders(pack, dest, state, generation, queued)
+        SELECT pc.pack_id, b.source, pc.state, pc.recorded_gen,
+        NOT EXISTS (SELECT 1 FROM RestoreTried t WHERE t.hash = p.hash
+            AND t.dest = b.source AND t.tier = 0 AND t.state = pc.state
+            AND t.generation = pc.recorded_gen) FROM RestorePacks p
         CROSS JOIN PackCopies pc ON pc.pack_id = p.id
         CROSS JOIN RestoreBindings b ON b.catalog = pc.dest_id
         CROSS JOIN RestoreReaders r ON r.dest = b.source
         WHERE pc.state IN ('uploaded', 'verified')";
 
-    COPY_RETIRING = "INSERT INTO RestoreRetiring(pack, dest)
-        SELECT pc.pack_id, b.source FROM RestorePacks p
+    COPY_RETIRING = "INSERT INTO RestoreRetiring(pack, dest, state, generation, queued)
+        SELECT pc.pack_id, b.source, pc.state, pc.recorded_gen,
+        NOT EXISTS (SELECT 1 FROM RestoreTried t WHERE t.hash = p.hash
+            AND t.dest = b.source AND t.tier = 1 AND t.state = pc.state
+            AND t.generation = pc.recorded_gen) FROM RestorePacks p
         CROSS JOIN PackCopies pc ON pc.pack_id = p.id
         CROSS JOIN RestoreBindings b ON b.catalog = pc.dest_id
         CROSS JOIN RestoreReaders r ON r.dest = b.source
@@ -138,19 +172,21 @@ queries! {
             SELECT priority, weight FROM RestorePacks p WHERE p.id = h.pack
         )";
 
-    NEXT_COUNTED = "SELECT p.id, p.hash, p.len, r.dest, 0
+    NEXT_COUNTED = "SELECT p.id, p.hash, p.len, r.dest, 0, h.state, h.generation
         FROM RestoreReaders r CROSS JOIN RestorePacks p ON p.id = (
             SELECT h.pack FROM RestoreHolders h WHERE h.queued AND h.dest = r.dest
             ORDER BY h.priority, h.weight DESC, h.pack LIMIT 1
-        ) ORDER BY r.down, r.dest LIMIT 1";
+        ) CROSS JOIN RestoreHolders h ON h.pack = p.id AND h.dest = r.dest
+        ORDER BY r.down, r.dest LIMIT 1";
 
-    NEXT_RETIRING = "SELECT p.id, p.hash, p.len, r.dest, 1
+    NEXT_RETIRING = "SELECT p.id, p.hash, p.len, r.dest, 1, h.state, h.generation
         FROM RestoreReaders r CROSS JOIN RestorePacks p ON p.id = (
             SELECT h.pack FROM RestoreRetiring h WHERE h.queued AND h.dest = r.dest
             ORDER BY h.priority, h.weight DESC, h.pack LIMIT 1
-        ) ORDER BY r.down, r.dest LIMIT 1";
+        ) CROSS JOIN RestoreRetiring h ON h.pack = p.id AND h.dest = r.dest
+        ORDER BY r.down, r.dest LIMIT 1";
 
-    NEXT_UNRECORDED = "SELECT id, hash, len, NULL, 0 FROM RestorePacks
+    NEXT_UNRECORDED = "SELECT id, hash, len, NULL, 0, NULL, NULL FROM RestorePacks
         WHERE queued ORDER BY priority, weight DESC, id LIMIT 1";
 
     DEQUEUE_HOLDER = "UPDATE RestoreHolders SET queued = 0 WHERE pack = ?1 AND dest = ?2";
@@ -158,6 +194,16 @@ queries! {
     DEQUEUE_RETIRING = "UPDATE RestoreRetiring SET queued = 0 WHERE pack = ?1 AND dest = ?2";
 
     DEQUEUE_PACK = "UPDATE RestorePacks SET queued = 0 WHERE id = ?1";
+
+    RECORD_TRIED = "INSERT OR IGNORE INTO RestoreTried(hash, dest, tier, state, generation)
+        VALUES (?1, ?2, ?3, ?4, ?5)";
+
+    OFF_RECORD_UNTRIED = "SELECT NOT EXISTS (SELECT 1 FROM RestoreTried
+        WHERE hash = ?1 AND dest = ?2 AND tier = 2)";
+
+    UNTRIED = "SELECT EXISTS (SELECT 1 FROM RestoreHolders WHERE queued
+        UNION ALL SELECT 1 FROM RestoreRetiring WHERE queued
+        UNION ALL SELECT 1 FROM RestorePacks WHERE queued LIMIT 1)";
 
     QUEUE_HOLDERS = "UPDATE RestoreHolders SET queued = ?2 WHERE pack = ?1";
 

@@ -145,7 +145,8 @@ async fn small_worker_packs_merge_and_keep_their_keys_through_salvage() -> Resul
         ),
         (2, 2, 0, 0)
     );
-    assert_eq!(counted_keys(&raw, *merged)?, 0);
+    // An existing orphan keeps its map after an existence-only check.
+    assert_eq!(counted_keys(&raw, *merged)?, 3);
     assert_eq!(count(&raw, "Keys")?, 4);
     assert_eq!(count(&raw, "Encodings")?, 4);
     backup.catalog()?.check()?;

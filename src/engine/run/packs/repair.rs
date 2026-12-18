@@ -158,7 +158,7 @@ impl PackRun {
             let mut after = 0;
             loop {
                 let active = self.active();
-                if active.is_empty() || !self.has_missing().await? {
+                if active.is_empty() {
                     return self.flush_backfills().await;
                 }
                 let earlier = self.admitted.get(..index).unwrap_or_default().to_vec();
@@ -173,43 +173,53 @@ impl PackRun {
                 }
                 for pack in page {
                     after = pack.id;
-                    let Some(target) = self.targets.iter().find(|target| target.id == reader)
-                    else {
-                        continue;
-                    };
-                    if self
-                        .writer
-                        .lock()
-                        .await
-                        .unreadable_holders
-                        .contains(&reader)
-                    {
-                        continue;
-                    }
-                    if let PackEvidence::Intact(spool) = self.probe_pack(&pack, target).await? {
-                        let active = self.active();
-                        let plan = self
-                            .recorder
-                            .call({
-                                let admitted = self.admitted.clone();
-                                let id = pack.id;
-                                move |catalog| catalog.plan_pack_copy(id, &active, &admitted)
-                            })
-                            .await?;
-                        let mut batches = self.backfills.lock().await;
-                        for mut selection in self
-                            .selections(&batches, &pack, plan.lacking, Supply::Repair(Some(reader)))
-                            .await?
-                        {
-                            selection.whole = false;
-                            self.supply_selection(&mut batches, &spool, selection)
-                                .await?;
-                        }
-                    }
+                    self.copy_retiring_pack(&pack).await?;
                 }
             }
         }
         self.flush_backfills().await
+    }
+
+    async fn copy_retiring_pack(&self, pack: &PackSource) -> Result<()> {
+        let active = self.active();
+        let admitted = self.admitted.clone();
+        let id = pack.id;
+        let plan = self
+            .recorder
+            .call(move |catalog| catalog.plan_pack_copy(id, &active, &admitted))
+            .await?;
+        let mut batches = self.backfills.lock().await;
+        let mut selections = self
+            .selections(&batches, pack, plan.lacking, Supply::Repair(None))
+            .await?;
+        if selections.is_empty() {
+            return Ok(());
+        }
+        // The verified whole spool supplies only the selected live entries
+        // through fresh salted batches. No retiring row changes on failure.
+        for reader in plan.retiring {
+            let Some(target) = self.targets.iter().find(|target| target.id == reader) else {
+                continue;
+            };
+            if self
+                .writer
+                .lock()
+                .await
+                .unreadable_holders
+                .contains(&reader)
+            {
+                continue;
+            }
+            if let PackEvidence::Intact(spool) = self.probe_pack(pack, target).await? {
+                for mut selection in selections.drain(..) {
+                    selection.whole = false;
+                    self.supply_selection(&mut batches, &spool, selection)
+                        .await?;
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn collect_contents(&self, latest: bool) -> Result<()> {
@@ -352,7 +362,10 @@ impl PackRun {
             .recorder
             .call(move |catalog| catalog.plan_pack_copy(id, &active, &admitted))
             .await?;
-        if reclaim_orphan.is_none() && plan.lacking.is_empty() {
+        if plan.lacking.is_empty() {
+            if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
+                *reclaim = *reclaim && self.orphan_absent(pack).await;
+            }
             return Ok(());
         }
         let mut lacking = plan.lacking;
@@ -440,6 +453,22 @@ impl PackRun {
                 .await?;
         }
         Ok(())
+    }
+
+    // With no live debt, existence alone decides whether the old map stays.
+    async fn orphan_absent(&self, pack: &PackSource) -> bool {
+        for target in self.targets.iter() {
+            if !matches!(
+                target
+                    .store
+                    .head(&ObjectKey::Pack(pack.hash, pack.len))
+                    .await,
+                Ok(None)
+            ) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn note_checked(&self, pack: &PackSource, target: &Target) -> Result<()> {

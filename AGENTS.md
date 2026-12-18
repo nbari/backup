@@ -209,10 +209,14 @@ Repair records late losses in scratch and revisits packs that could cover
 the affected destination. An uncertain read excludes that holder from
 new holdings for the repair. A planned write can confirm identical bytes
 already at its intended name.
-After counted reads and late-loss revisits, repair reads retiring copies only
-for live chunks an active destination still lacks. It batches those chunks
-under fresh salts. A failed retiring read changes no copy record. An intact
-orphan with no such debt is left off record.
+After counted reads and late-loss revisits, repair visits each retiring pack
+once for live chunks an active destination still lacks and has not already
+batched. It tries retiring holders in destination order until a whole pack
+verifies, then batches only the needed chunks under fresh salts. A failed
+retiring read changes no copy record. A counted whole transfer batches needed
+live chunks under fresh salts at a destination with a retiring row for that
+pack. An intact orphan with no such debt is left off record; repair uses only
+an existence check for that decision.
 A conflicting object stays in place and on record, and the same
 encodings are proposed again under a fresh pack name. Only `verify --repair`
 searches for pack objects with neither a counted copy nor a write intent,
@@ -333,9 +337,11 @@ attempts. A sibling of the recovered generation can be admitted by that image
 commitment. `Found::unchanged` rechecks bindings before installation.
 Recovery writes nothing at the destination.
 Recovery checks that the selected authenticated head still exists before
-installing the image. A default recovery relists when a head disappears and
-allows at most three advances; an explicit generation is refused if its head
-is gone. Every failed attempt removes its staged catalog.
+installing the image. A default recovery follows higher authenticated heads
+and refuses an absent or lower final listing; an explicit generation is refused
+if its head is gone. A read error is reported as an unconfirmed head. It allows
+at most three advances. A staging guard removes the catalog when recovery is
+cancelled; ordinary failed attempts report removal errors.
 A detached destination is taken back, with
 its records, by `edit --to` of the disk with its marker
 (`SqliteCatalog::set_destinations`). A disk on record at a path that may name
@@ -359,9 +365,17 @@ identities. There can be one parked staged file per distinct content still in
 progress, up to the number of distinct contents selected. An interrupted
 restore can leave these private staging directories behind.
 When an unfinished restore sees a newer catalog, it keeps its open sources by
-marker identity and kind, and tries only newly recorded copy rows. Local and
-authenticated replans share a limit of three. A lost staged seed deliberately
-replays its counted and retiring readers.
+marker identity and kind, and tries only newly recorded copy rows. It trusts
+the marker identities in the catalog it opens without reading markers again.
+A destination renamed or replaced during a lock-free restore can make a file
+fail authentication, but cannot yield wrong content. Local and authenticated
+replans share a limit of three. It considers open sources' newest heads first
+and keeps trying an image that adds no work within that limit. A lost staged
+seed deliberately replays its counted and retiring readers. Holder attempts,
+off-record attempts and their copy fingerprints live in scratch; the catalog
+snapshot is released before destination reads. A replan keeps locations for
+completed chunks of unfinished files so a lost seed can replay them. Rebasing
+clears the numeric pack key cache before keys from the new image are used.
 The staged file is published after a sequential read matches its keyed hash
 to the content id. Other files of that content are copied from it and checked
 again. Entries are written only through `restore::output` (`Output::stage`, `Staged::publish`,

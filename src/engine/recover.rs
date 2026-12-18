@@ -16,8 +16,7 @@
 //! where it is now, its head is its floor, and it has no credit, so that the
 //! next run or repair publishes there again before a version is sealed there.
 //! Then it is put in place as the catalog of the backup, and the key cache is
-//! written, as `new` does: a recovery that stops before leaves only its
-//! staging directory, which the next `new` or `recover` of the name removes.
+//! written, as `new` does. A stopped recovery removes its staging directory.
 //!
 //! The destination is a disk at the path it is mounted at now, or an S3
 //! destination by its target (its canonical spelling is where it is on
@@ -162,7 +161,7 @@ impl Recovery {
 
         let mut found = Found::at(kind, from, generation, &keys).await?;
         let (staging, staged) = loop {
-            let staging = Staging::make(&self.config_dir, &self.name)?;
+            let staging = RecoveryStaging(Staging::make(&self.config_dir, &self.name)?);
             let staged = async {
                 let on_record = found
                     .open_into(&staging, &keys, &self.config_dir)
@@ -176,25 +175,7 @@ impl Recovery {
             .await;
             match staged {
                 Ok(staged) => {
-                    let checked = async {
-                        if !found.head_still_there(&keys).await? {
-                            anyhow::ensure!(
-                                generation.is_none(),
-                                "the selected head was retired during recovery"
-                            );
-                            anyhow::ensure!(
-                                found.advance(&keys).await?,
-                                "the selected head was retired during recovery"
-                            );
-                            return Ok(true);
-                        }
-                        if generation.is_none() {
-                            found.advance(&keys).await
-                        } else {
-                            Ok(false)
-                        }
-                    }
-                    .await;
+                    let checked = found.final_check(&keys, generation.is_some()).await;
                     match checked {
                         Ok(true) => {
                             staging.remove()?;
@@ -241,6 +222,25 @@ impl Recovery {
             unread: staged.unread,
             destinations: staged.destinations,
         })
+    }
+}
+
+// Own the staged catalog across awaits, including cancellation of recovery.
+struct RecoveryStaging(Staging);
+
+impl std::ops::Deref for RecoveryStaging {
+    type Target = Staging;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for RecoveryStaging {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.remove() {
+            tracing::warn!(error = %err, "cannot remove staged recovery catalog");
+        }
     }
 }
 
@@ -517,6 +517,29 @@ struct Found {
 }
 
 impl Found {
+    async fn final_check(&mut self, keys: &BackupKeys, explicit: bool) -> Result<bool> {
+        if !self.head_still_there(keys).await? {
+            return self.follow_retired(keys, explicit).await;
+        }
+        if !explicit && self.advance(keys).await? {
+            return Ok(true);
+        }
+        // Check the selected digest after the final listing, just before install.
+        if !self.head_still_there(keys).await? {
+            return self.follow_retired(keys, explicit).await;
+        }
+        Ok(false)
+    }
+
+    async fn follow_retired(&mut self, keys: &BackupKeys, explicit: bool) -> Result<bool> {
+        anyhow::ensure!(!explicit, "the selected head was retired during recovery");
+        anyhow::ensure!(
+            self.advance(keys).await?,
+            "the selected head was retired during recovery"
+        );
+        Ok(true)
+    }
+
     /// Read and check, at the destination `from` of the backup that `keys`
     /// are of, the marker, the head of `generation` (the latest without
     /// one).
@@ -596,13 +619,11 @@ impl Found {
 
     async fn advance(&mut self, keys: &BackupKeys) -> Result<bool> {
         loop {
-            let Some(newest) = self
-                .store
-                .highest()
-                .await?
-                .filter(|head| *head > self.head.generation)
-            else {
-                return Ok(false);
+            let newest = match self.store.highest().await? {
+                Some(newest) if newest > self.head.generation => newest,
+                Some(newest) if newest == self.head.generation => return Ok(false),
+                Some(_) => anyhow::bail!("the selected head is above the listed highest head"),
+                None => anyhow::bail!("the selected head is absent from the head listing"),
             };
             anyhow::ensure!(
                 self.advances < MAX_READER_ADVANCES,
@@ -629,7 +650,17 @@ impl Found {
     async fn head_still_there(&self, keys: &BackupKeys) -> Result<bool> {
         match read_head(&self.store, keys, self.ident, self.head.generation).await {
             Ok((_, digest)) => Ok(digest == self.head_digest),
-            Err(_) => Ok(false),
+            Err(err) => match self
+                .store
+                .head(&ObjectKey::Head(self.head.generation))
+                .await
+            {
+                Ok(None) => Ok(false),
+                Ok(Some(_)) => Err(err.context("the selected head could not be confirmed")),
+                Err(check) => Err(err.context(format!(
+                    "the selected head could not be confirmed: {check:#}"
+                ))),
+            },
         }
     }
 

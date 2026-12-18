@@ -1593,6 +1593,103 @@ async fn unfinished_restore_plan_finds_a_new_counted_holder() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_dequeued_holder_does_not_pin_the_catalog_wal() -> Result<()> {
+    let fx = backup(1)?;
+    fx.put("file", b"checkpoint while destination I/O waits")?;
+    fx.run().await?;
+    let path = fx.cfg.join("t.db");
+    let writer = Connection::open(&path)?;
+    writer.pragma_update(None, "wal_autocheckpoint", 0)?;
+    let catalog = fx.catalog()?;
+    let scratch = fx.out("wal-plan");
+    fs::create_dir(&scratch)?;
+    let plan = crate::engine::restore::plan::Plan::new(&catalog, &scratch)?;
+    plan.add(1, catalog.restore_entries(1)?.remove(0).hash)?;
+    plan.build([1])?;
+    let pack = plan.peek_pack()?.context("counted pack")?;
+    plan.take_pack(&pack)?;
+    for _ in 0..100 {
+        writer.execute(
+            "UPDATE Destinations SET pack_hold_dirty = 1 - pack_hold_dirty",
+            [],
+        )?;
+    }
+    let (_, frames, checkpointed): (i64, i64, i64) =
+        writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    assert!(frames >= 100, "only {frames} frames were written");
+    assert_eq!(checkpointed, frames);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_intent_only_pack_counts_as_restore_progress() -> Result<()> {
+    let fx = backup(1)?;
+    let bytes = b"a fresh pack with only a write intent";
+    fx.put("file", bytes)?;
+    fx.run().await?;
+    let catalog = fx.catalog()?;
+    let scratch = fx.out("intent-only-plan");
+    fs::create_dir(&scratch)?;
+    let plan = crate::engine::restore::plan::Plan::new(&catalog, &scratch)?;
+    plan.add(1, catalog.restore_entries(1)?.remove(0).hash)?;
+    plan.build([1])?;
+    let first = plan.peek_pack()?.context("original holder")?;
+    plan.take_pack(&first)?;
+    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
+    builder.push(bytes, &fx.naming_key)?;
+    let (_, proposal) = builder.finish(&catalog.public_key()?)?;
+    catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
+    assert_eq!(plan.refresh(1)?, Some(true));
+    let found = plan.peek_pack()?.context("new off-record pack")?;
+    assert!(found.holder.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unchanged_off_record_failure_is_tried_only_once() -> Result<()> {
+    use crate::engine::restore::packs::{Event, WATCH};
+    let fx = backup(1)?;
+    let bytes = b"missing original and missing intent-only pack";
+    fx.put("file", bytes)?;
+    fx.run().await?;
+    let original = encoding(&fx, bytes, 0)?;
+    fs::remove_file(pack_path(&fx, 0, &original)?)?;
+    let catalog = fx.catalog()?;
+    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
+    builder.push(bytes, &fx.naming_key)?;
+    let (_, proposal) = builder.finish(&catalog.public_key()?)?;
+    let intent = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
+    let hash = intent.first().context("intent")?.hash;
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let db_path = fx.cfg.join("t.db");
+    let old_hash = original.pack;
+    let out = fx.out("off-record-failure");
+    let report = WATCH
+        .scope(
+            Arc::new(move |event, attempted| {
+                if matches!(event, Event::Attempt(_)) && attempted == hash {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(db) = Connection::open(&db_path) {
+                        let _ = db.execute(
+                            "UPDATE PackCopies SET recorded_gen = recorded_gen + 1
+                             WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+                            [old_hash.as_bytes().as_slice()],
+                        );
+                    }
+                }
+            }),
+            fx.restore_all(&out),
+        )
+        .await?;
+    assert!(!report.is_complete());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_rebased_copy_without_an_open_source_is_not_a_location() -> Result<()> {
     let fx = backup(1)?;
     fx.put("file", b"no matching marker")?;
@@ -1648,6 +1745,38 @@ async fn a_rebased_chunk_is_found_by_hash_when_its_row_id_changes() -> Result<()
     let newer = crate::db::sqlite::SqliteCatalog::open_to_read(&sibling)?;
     assert!(plan.rebase(&newer, 1)?);
     assert_eq!(plan.peek_pack()?.context("rebased copy")?.holder, Some(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rebase_keeps_done_chunk_locations_for_a_lost_seed() -> Result<()> {
+    let fx = backup(1)?;
+    fx.put("file", b"completed chunk needed again after a lost seed")?;
+    fx.run().await?;
+    let original = fx.cfg.join("t.db");
+    let db = Connection::open(&original)?;
+    let chunk: i64 = db.query_row("SELECT chunk_id FROM Chunks LIMIT 1", [], |row| row.get(0))?;
+    let catalog = fx.catalog()?;
+    let scratch = fx.out("done-chunk-rebase");
+    fs::create_dir(&scratch)?;
+    let plan = crate::engine::restore::plan::Plan::new(&catalog, &scratch)?;
+    plan.add(1, catalog.restore_entries(1)?.remove(0).hash)?;
+    plan.build([1])?;
+    let first = plan.peek_pack()?.context("first pack")?;
+    plan.complete(chunk)?;
+    let sibling = fx.out("done-chunk-sibling.db");
+    db.execute(
+        "VACUUM INTO ?1",
+        [sibling.to_str().context("sibling path")?],
+    )?;
+    let newer = crate::db::sqlite::SqliteCatalog::open_to_read(&sibling)?;
+    plan.rebase(&newer, 1)?;
+    plan.lost_seed(1, 0)?;
+    assert!(plan.retry_lost_seeds()?);
+    assert!(
+        plan.needs_pack(first.id)?,
+        "the done chunk cannot be replayed"
+    );
     Ok(())
 }
 
@@ -1786,6 +1915,203 @@ async fn recovered_restore_replans_from_a_newer_authenticated_catalog() -> Resul
         crate::engine::scratch::existing_scratch(&cfg, |_| {}),
         Vec::<PathBuf>::new()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
+    let fx = backup(2)?;
+    let content = b"newest head contains the replacement";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let original = encoding(&fx, content, 0)?;
+    let first = fx.dests.first().context("first disk")?;
+    let second = fx.dests.get(1).context("second disk")?;
+    let hidden_b = fx.out("hidden-b");
+    fs::rename(second, &hidden_b)?;
+    fx.put("unrelated", b"only disk a saw this head")?;
+    fx.run().await?;
+    fs::rename(&hidden_b, second)?;
+
+    let catalog = fx.catalog()?;
+    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
+    builder.push(content, &fx.naming_key)?;
+    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let second_id = *fx.destination_ids()?.get(1).context("second id")?;
+    let intents = catalog.propose_pack(&proposal, &[second_id])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&LocalStore::new(namespace_dir(second)?), &pack).await?;
+    catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    let hidden_a = fx.out("hidden-a");
+    fs::rename(first, &hidden_a)?;
+    fx.run().await?;
+    fs::rename(&hidden_a, first)?;
+    fs::remove_file(pack_path(&fx, 0, &original)?)?;
+    fs::remove_file(pack_path(&fx, 1, &original)?)?;
+
+    let cfg = fx.out("recovered-before-two-heads");
+    fs::create_dir(&cfg)?;
+    Recovery::begin(&cfg, "t")?
+        .recover(&escaped_path(first), Some(1), || {
+            Ok(Zeroizing::new(fx.mnemonic.to_string()))
+        })
+        .await?;
+    let selection = select(&cfg, "t", None, Some(1))?.context("old version")?;
+    let out = fx.out("newest-head-output");
+    let report = restore(
+        selection,
+        &fx.mnemonic,
+        &RestoreOptions {
+            temp_dir: None,
+            into: out.clone(),
+            overwrite: false,
+            wider_modes: false,
+        },
+    )
+    .await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
+    let fx = backup(4)?;
+    let content = b"the last of four heads has the intact pack";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let original = encoding(&fx, content, 0)?;
+    let ids = fx.destination_ids()?;
+    let mut replacements = Vec::new();
+    for stage in 0..4 {
+        let mut hidden = Vec::new();
+        for (index, dest) in fx.dests.iter().enumerate() {
+            if index != stage {
+                let away = fx.out(&format!("hidden-{stage}-{index}"));
+                fs::rename(dest, &away)?;
+                hidden.push((away, dest));
+            }
+        }
+        let catalog = fx.catalog()?;
+        let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
+        builder.push(content, &fx.naming_key)?;
+        let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+        let id = *ids.get(stage).context("destination id")?;
+        let intents = catalog.propose_pack(&proposal, &[id])?;
+        let intent = intents.first().context("replacement intent")?;
+        let dest = fx.dests.get(stage).context("destination")?;
+        store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
+        catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+        fx.run().await?;
+        replacements.push(intent.hash);
+        for (away, dest) in hidden {
+            fs::rename(away, dest)?;
+        }
+    }
+    for (index, dest) in fx.dests.iter().enumerate() {
+        fs::remove_file(pack_path(&fx, index, &original)?)?;
+        if index < 3 {
+            let hash = *replacements.get(index).context("replacement hash")?;
+            fs::remove_file(crate::engine::testing::pack_path(dest, hash)?)?;
+        }
+    }
+    let cfg = fx.out("recovered-before-four-heads");
+    fs::create_dir(&cfg)?;
+    Recovery::begin(&cfg, "t")?
+        .recover(
+            &escaped_path(fx.dests.first().context("first disk")?),
+            Some(1),
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+        )
+        .await?;
+    let selection = select(&cfg, "t", None, Some(1))?.context("old version")?;
+    let out = fx.out("four-head-output");
+    let report = restore(
+        selection,
+        &fx.mnemonic,
+        &RestoreOptions {
+            temp_dir: None,
+            into: out.clone(),
+            overwrite: false,
+            wider_modes: false,
+        },
+    )
+    .await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_catalog_does_not_reuse_a_cached_numeric_pack_key() -> Result<()> {
+    let fx = backup(1)?;
+    let first_bytes = b"first file keeps its original pack";
+    let second_bytes = b"second file needs a later pack";
+    fx.put("a", first_bytes)?;
+    fx.run().await?;
+    fx.put("b", second_bytes)?;
+    fx.run().await?;
+    let first = encoding(&fx, first_bytes, 0)?;
+    let old_second = encoding(&fx, second_bytes, 0)?;
+    let dest = fx.dests.first().context("destination")?;
+    let cfg = fx.out("catalog-before-key-reuse");
+    fs::create_dir(&cfg)?;
+    Recovery::begin(&cfg, "t")?
+        .recover(&escaped_path(dest), Some(2), || {
+            Ok(Zeroizing::new(fx.mnemonic.to_string()))
+        })
+        .await?;
+
+    let catalog = fx.catalog()?;
+    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
+    builder.push(second_bytes, &fx.naming_key)?;
+    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
+    catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    let mut db = Connection::open(fx.cfg.join("t.db"))?;
+    let new_key: i64 = db.query_row(
+        "SELECT e.key_id FROM Packs p JOIN PackEntries pe USING (pack_id)
+         JOIN Encodings e USING (enc_id) WHERE p.hash = ?1 LIMIT 1",
+        [intent.hash.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    let spare: i64 = db.query_row("SELECT max(key_id) + 1 FROM Keys", [], |row| row.get(0))?;
+    db.pragma_update(None, "foreign_keys", "OFF")?;
+    let tx = db.transaction()?;
+    for (from, to) in [(first.key_id, spare), (new_key, first.key_id)] {
+        tx.execute("UPDATE Keys SET key_id = ?2 WHERE key_id = ?1", [from, to])?;
+        tx.execute(
+            "UPDATE KeyWraps SET key_id = ?2 WHERE key_id = ?1",
+            [from, to],
+        )?;
+        tx.execute(
+            "UPDATE Encodings SET key_id = ?2 WHERE key_id = ?1",
+            [from, to],
+        )?;
+    }
+    tx.commit()?;
+    catalog.check()?;
+    fx.run().await?;
+    fs::remove_file(pack_path(&fx, 0, &old_second)?)?;
+
+    let selection = select(&cfg, "t", None, Some(2))?.context("older version")?;
+    let out = fx.out("reused-key-output");
+    let report = restore(
+        selection,
+        &fx.mnemonic,
+        &RestoreOptions {
+            temp_dir: None,
+            into: out.clone(),
+            overwrite: false,
+            wider_modes: false,
+        },
+    )
+    .await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(fs::read(fx.restored(&out, "a"))?, first_bytes);
+    assert_eq!(fs::read(fx.restored(&out, "b"))?, second_bytes);
     Ok(())
 }
 

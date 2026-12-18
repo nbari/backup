@@ -744,6 +744,26 @@ impl SqliteCatalog {
         }
         Ok(plan)
     }
+
+    pub(crate) fn retiring_pack_targets(
+        &self,
+        hash: PackHash,
+        targets: &[i64],
+    ) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "SELECT d.value FROM json_each(?2) AS d WHERE EXISTS (
+                SELECT 1 FROM Packs AS p CROSS JOIN PackCopies AS pc
+                ON pc.pack_id = p.pack_id AND pc.dest_id = d.value
+                WHERE p.hash = ?1 AND pc.state = 'retiring'
+            )",
+        )?;
+        let rows = query.query_map(
+            params![hash.as_bytes().as_slice(), destination_ids(targets)],
+            |row| row.get(0),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 pub(super) fn pack_entries(
@@ -1084,7 +1104,7 @@ mod tests {
     /// lost copy's intact encodings were salvaged at the destination that
     /// lost it: a lost pack of `entries` single-chunk encodings, held at
     /// destination 2, and a salvage pack holding all but its last at 1.
-    fn late_loss_steps(entries: u8, retiring: bool) -> Result<i32> {
+    fn late_loss_steps(entries: u16, retiring: bool) -> Result<i32> {
         use crate::{
             db::sqlite::{
                 ManifestChunk,
@@ -1096,7 +1116,7 @@ mod tests {
         let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
         let targets = ["/a".to_string(), "/b".to_string()];
         catalog.save_destinations(&targets, &idents_of(&targets))?;
-        let chunk = |byte: u8| ChunkHash::from_bytes([byte; 32]);
+        let chunk = |byte: u16| ChunkHash::of(&byte.to_be_bytes(), &[0; 32]);
         catalog.record_content(
             &id("file"),
             u64::from(entries),
@@ -1185,6 +1205,26 @@ mod tests {
             large < small * 3,
             "{small} steps for 100 entries, {large} for 200"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_selection_has_linear_vm_steps_without_global_debt_restarts() -> Result<()> {
+        let source = include_str!("../../engine/run/packs/repair.rs");
+        let pass = source
+            .split("async fn copy_retiring(&self)")
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("missing retiring pass"))?
+            .split("async fn collect_contents")
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing pass end"))?;
+        assert!(
+            !pass.contains("has_missing()"),
+            "the pass restarts global debt"
+        );
+        let small = late_loss_steps(1024, true)?;
+        let large = late_loss_steps(2048, true)?;
+        assert!(large < small * 3, "{small} then {large} VM steps");
         Ok(())
     }
 

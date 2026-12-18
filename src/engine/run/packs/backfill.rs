@@ -456,7 +456,21 @@ impl PackRun {
         selection: Selection,
     ) -> Result<()> {
         if selection.whole && self.repair {
-            self.write_backfill(spool, selection.targets).await
+            let hash = PackHash::from_bytes(spool.digest().hash);
+            let targets = selection.targets.clone();
+            let retiring = self
+                .recorder
+                .call(move |catalog| catalog.retiring_pack_targets(hash, &targets))
+                .await?;
+            let ordinary = selection
+                .targets
+                .iter()
+                .copied()
+                .filter(|target| !retiring.contains(target))
+                .collect::<Vec<_>>();
+            self.batch_selection(batches, spool, &retiring, &selection.entries)
+                .await?;
+            self.write_backfill(spool, ordinary).await
         } else if selection.whole {
             self.resalt_backfill(spool, &selection.targets).await
         } else {

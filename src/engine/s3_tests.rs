@@ -378,8 +378,9 @@ fn check_head_read(prefix: &str, before: usize, generation: u64) {
         .filter(|request| request.contains(prefix) && request.contains("/heads/"))
         .collect();
     assert!(
-        matches!(reads.as_slice(), [first, final_check]
+        matches!(reads.as_slice(), [first, checked, final_check]
             if first.starts_with("GET ") && first.ends_with(&key)
+            && checked.starts_with("GET ") && checked.ends_with(&key)
             && final_check.starts_with("GET ") && final_check.ends_with(&key)),
         "{reads:?}"
     );
@@ -466,6 +467,173 @@ async fn an_explicit_head_retired_during_recovery_is_not_installed() -> Result<(
 #[tokio::test]
 async fn a_default_head_retired_during_recovery_is_not_installed() -> Result<()> {
     retired_head_during_recovery(false).await
+}
+
+async fn final_head_check_failure(forbidden: bool) -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use std::os::unix::ffi::OsStrExt;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let other = tmp.path().join("other");
+    for path in [&cfg, &src, &other] {
+        std::fs::create_dir_all(path)?;
+    }
+    std::fs::write(src.join("a"), b"catalog for a final empty listing")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg,
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key,
+        catalog_key: keys.catalog_key,
+        lock: CatalogLock::try_acquire(tmp.path().join("cfg").as_path(), "t")?,
+    })
+    .await?;
+    let head = names_under(&prefix)
+        .into_iter()
+        .find(|name| name.ends_with("/heads/1"))
+        .ok_or_else(|| anyhow!("missing head"))?;
+    let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = gets.clone();
+    mock::shared().0.add_hook(move |request, state| {
+        if request.method == "GET"
+            && request.key == head
+            && seen.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            if forbidden {
+                return Some(mock::Reply::error(403, "AccessDenied").into());
+            }
+            let reply = state.answer(request);
+            state.objects.remove(&head);
+            return Some(reply.into());
+        }
+        None
+    });
+    let result = Recovery::begin(&other, "t")?
+        .recover(&target, None, move || Ok(Zeroizing::new(phrase)))
+        .await;
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+    let error = result
+        .err()
+        .ok_or_else(|| anyhow!("recovery installed the head"))?;
+    if forbidden {
+        assert!(format!("{error:#}").contains("could not be confirmed"));
+        assert!(format!("{error:#}").contains("access denied"), "{error:#}");
+    }
+    assert!(!other.join("t.db").exists());
+    assert!(!std::fs::read_dir(&other)?.any(|entry| {
+        entry.is_ok_and(|entry| entry.file_name().as_bytes().starts_with(b".new-"))
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_final_empty_listing_refuses_the_selected_head() -> Result<()> {
+    final_head_check_failure(false).await
+}
+
+#[tokio::test]
+async fn a_final_head_read_error_keeps_its_cause() -> Result<()> {
+    final_head_check_failure(true).await
+}
+
+#[tokio::test]
+async fn cancelling_recovery_removes_its_staged_catalog() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use std::os::unix::ffi::OsStrExt;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let other = tmp.path().join("other");
+    for path in [&cfg, &src, &other] {
+        std::fs::create_dir_all(path)?;
+    }
+    std::fs::write(src.join("a"), b"catalog for a cancelled recovery")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key,
+        catalog_key: keys.catalog_key,
+        lock: CatalogLock::try_acquire(&cfg, "t")?,
+    })
+    .await?;
+    let head = names_under(&prefix)
+        .into_iter()
+        .find(|name| name.ends_with("/heads/1"))
+        .ok_or_else(|| anyhow!("missing head"))?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let signal = Arc::new(std::sync::Mutex::new(Some(sender)));
+    let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let used = gets.clone();
+    mock::shared().0.add_hook(move |request, state| {
+        if request.method == "GET"
+            && request.key == head
+            && used.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            if let Some(sender) = signal.lock().ok()?.take() {
+                let _ = sender.send(());
+            }
+            return Some(state.answer(request).into());
+        }
+        None
+    });
+    {
+        let recovering = Recovery::begin(&other, "t")?
+            .recover(&target, None, move || Ok(Zeroizing::new(phrase)));
+        tokio::pin!(recovering);
+        tokio::select! {
+            biased;
+            signaled = receiver => { signaled?; }
+            finished = &mut recovering => {
+                anyhow::bail!("recovery finished before cancellation: {finished:?}");
+            }
+        }
+    }
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+    assert!(!other.join("t.db").exists());
+    assert!(!std::fs::read_dir(&other)?.any(|entry| {
+        entry.is_ok_and(|entry| entry.file_name().as_bytes().starts_with(b".new-"))
+    }));
+    Ok(())
 }
 
 #[tokio::test]

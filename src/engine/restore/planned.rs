@@ -12,7 +12,7 @@ use crate::{
         recover::{MAX_READER_ADVANCES, stage_reader_image},
         scratch::ScratchDirectory,
     },
-    storage::spool::Scratch,
+    storage::{BlobStore, spool::Scratch},
     utils::crypto::backup_keys,
 };
 use anyhow::{Context as _, Result};
@@ -180,21 +180,16 @@ impl Execution<'_, '_> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .destinations()?;
                 plan.bindings(&self.source_bindings(&current))?;
-                if let Some(added) = plan.refresh(report.version)? {
+                if let Some(true) = plan.refresh(report.version)? {
                     self.replans += 1;
-                    if added {
-                        continue;
-                    }
+                    continue;
                 }
             }
             if plan.pending()?.is_some()
                 && self.replans < MAX_READER_ADVANCES
-                && let Some(added) = self.stage_newer(reads, report.version).await?
+                && let Some(true) = self.stage_newer(reads, report.version).await?
             {
-                self.replans += 1;
-                if added {
-                    continue;
-                }
+                continue;
             }
             break;
         }
@@ -212,21 +207,44 @@ impl Execution<'_, '_> {
         version: i64,
     ) -> Result<Option<bool>> {
         let keys = backup_keys(self.context.mnemonic)?;
+        let mut candidates = Vec::new();
         for source in self.context.sources {
+            match source.store.highest().await {
+                Ok(Some(head)) if head.get() > self.reader_generation => {
+                    candidates.push((head, source));
+                }
+                Ok(_) => {}
+                Err(err) => tracing::debug!(destination = %source.name, error = %err,
+                    "cannot list newer restore catalog"),
+            }
+        }
+        candidates.sort_by_key(|(head, _)| std::cmp::Reverse(*head));
+        let baseline = self.reader_generation;
+        let mut staged_any = false;
+        for (_, source) in candidates {
+            if self.replans >= MAX_READER_ADVANCES {
+                break;
+            }
             let found = stage_reader_image(
                 &source.store,
                 &keys,
                 self.context.temp_dir,
                 version,
-                self.reader_generation,
+                baseline,
             )
             .await;
             match found {
                 Ok(Some(image)) => {
+                    self.replans += 1;
+                    staged_any = true;
                     let current = image.catalog.destinations()?;
                     let pairs = self.source_bindings(&current);
+                    if pairs.is_empty() {
+                        continue;
+                    }
                     reads.stop().await;
                     self.plan.bindings(&pairs)?;
+                    self.context.keys.clear();
                     let added = self.plan.rebase(&image.catalog, version)?;
                     *self
                         .context
@@ -235,7 +253,9 @@ impl Execution<'_, '_> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = image.catalog.clone();
                     self.reader_generation = image.generation;
                     self.newer_image = Some(image);
-                    return Ok(Some(added));
+                    if added {
+                        return Ok(Some(true));
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -243,7 +263,7 @@ impl Execution<'_, '_> {
                 }
             }
         }
-        Ok(None)
+        Ok(staged_any.then_some(false))
     }
 
     fn source_bindings(&self, current: &[Destination]) -> Vec<(i64, i64)> {

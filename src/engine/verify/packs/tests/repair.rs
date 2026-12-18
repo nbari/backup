@@ -2399,6 +2399,7 @@ async fn repair_uses_retiring_copy_after_counted_copy_is_lost() -> Result<()> {
 #[tokio::test]
 async fn an_orphaned_retiring_map_without_debt_stays_off_record() -> Result<()> {
     use crate::storage::BlobStore;
+    use std::os::unix::fs::PermissionsExt;
     let fx = Backup::with_destinations(1, None)?;
     fx.run().await?;
     let old = fx.pack().await?.0;
@@ -2417,13 +2418,21 @@ async fn an_orphaned_retiring_map_without_debt_stays_off_record() -> Result<()> 
         "DELETE FROM PackCopies WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
         [old.as_bytes().as_slice()],
     )?;
+    let old_path = fx.pack_path(0, old)?;
+    let mut permissions = fs::metadata(&old_path)?.permissions();
+    permissions.set_mode(0o000);
+    fs::set_permissions(&old_path, permissions)?;
     let objects = fx.store(0)?.list_packs().await?;
     for _ in 0..2 {
         let report = fx.repair(Depth::Bytes).await?;
+        assert_eq!(report.troubles.len(), 0, "orphan bytes were read");
         assert_eq!(report.repaired_by_copy, 0);
         assert_eq!(fx.copies(dest)?, [intent.hash]);
         assert_eq!(fx.store(0)?.list_packs().await?, objects);
     }
+    let mut permissions = fs::metadata(&old_path)?.permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&old_path, permissions)?;
     Ok(())
 }
 
@@ -2515,6 +2524,114 @@ async fn a_local_retiring_copy_supplies_its_own_debt() -> Result<()> {
             .len(),
         1
     );
+    fx.assert_restore(1, CONTENT).await
+}
+
+async fn second_retiring_holder_after_first_fails(damaged: bool) -> Result<()> {
+    let fx = Backup::with_destinations(2, None)?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    let ids = fx.ids()?;
+    let (replacement, intents) = fx.propose(&ids)?;
+    for (index, intent) in intents.iter().enumerate() {
+        store_pack(&fx.store(index)?, &replacement).await?;
+        fx.catalog()?
+            .record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+        fs::remove_file(fx.pack_path(index, intent.hash)?)?;
+    }
+    rusqlite::Connection::open(fx.root().join("t.db"))?.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+         WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+        [old.as_bytes().as_slice()],
+    )?;
+    let first = fx.pack_path(0, old)?;
+    if damaged {
+        let len = usize::try_from(fs::metadata(&first)?.len())?;
+        fs::write(first, vec![0; len])?;
+    } else {
+        fs::remove_file(first)?;
+    }
+    fs::remove_file(fx.source.join("a"))?;
+    let report = fx.repair(Depth::Bytes).await?;
+    assert_eq!(report.missing, 0);
+    fx.assert_restore(1, CONTENT).await
+}
+
+#[tokio::test]
+async fn a_gone_first_retiring_holder_does_not_hide_the_second() -> Result<()> {
+    second_retiring_holder_after_first_fails(false).await
+}
+
+#[tokio::test]
+async fn a_damaged_first_retiring_holder_does_not_hide_the_second() -> Result<()> {
+    second_retiring_holder_after_first_fails(true).await
+}
+
+#[tokio::test]
+async fn overlapping_retiring_packs_stop_after_one_batch_covers_the_debt() -> Result<()> {
+    let (fx, prefix) = remote_backup()?;
+    fx.run().await?;
+    let (id, store) = remote_destination(&fx)?;
+    let mut packs = Vec::new();
+    for _ in 0..8 {
+        let (spool, intents) = fx.propose(&[id])?;
+        let intent = intents.first().context("replacement intent")?;
+        store_pack(&store, &spool).await?;
+        fx.catalog()?
+            .record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+        packs.push(intent.hash);
+    }
+    let db = rusqlite::Connection::open(fx.root().join("t.db"))?;
+    db.execute(
+        "DELETE FROM PackCopies WHERE pack_id = (SELECT min(pack_id) FROM Packs)",
+        [],
+    )?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen",
+        [],
+    )?;
+    fs::remove_file(fx.source.join("a"))?;
+    let before = mock::shared().0.state().log.len();
+    let report = fx.repair(Depth::Bytes).await?;
+    assert_eq!(report.missing, 0);
+    let reads = mock::shared()
+        .0
+        .state()
+        .log
+        .iter()
+        .skip(before)
+        .filter(|line| {
+            line.starts_with(&format!("GET {prefix}/"))
+                && packs.iter().any(|hash| line.contains(&hash.to_hex()))
+        })
+        .count();
+    assert_eq!(reads, 1, "only the first retiring pack was needed");
+    fx.assert_restore(1, CONTENT).await
+}
+
+#[tokio::test]
+async fn a_counted_whole_copy_supplies_a_target_with_a_retiring_row() -> Result<()> {
+    let fx = Backup::with_destinations(3, None)?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    let ids = fx.ids()?;
+    let first = *ids.first().context("first destination")?;
+    let (replacement, intents) = fx.propose(&[first])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&fx.store(0)?, &replacement).await?;
+    fx.catalog()?
+        .record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    rusqlite::Connection::open(fx.root().join("t.db"))?.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+         WHERE dest_id = ?1 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+        rusqlite::params![first, old.as_bytes().as_slice()],
+    )?;
+    fs::remove_file(fx.pack_path(0, intent.hash)?)?;
+    fs::remove_file(fx.pack_path(1, old)?)?;
+    fs::remove_file(fx.source.join("a"))?;
+    let report = fx.repair(Depth::Bytes).await?;
+    assert_eq!(report.missing, 0);
+    assert!(!fx.copies(first)?.contains(&old));
     fx.assert_restore(1, CONTENT).await
 }
 
