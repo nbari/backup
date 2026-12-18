@@ -32,7 +32,7 @@ pub(crate) struct Migration {
 }
 
 // Entry i writes OLDEST_FORMAT + i + 1. A shipped entry and its schema stay fixed.
-const OLDEST_RELEASE: &str = "the first release for real backups";
+const OLDEST_RELEASE: &str = "0.5.0";
 const MIGRATIONS: [Migration; 0] = [];
 const _: () = assert!(MIGRATIONS.len() as u64 == (CATALOG_FORMAT - OLDEST_FORMAT).cast_unsigned());
 // Keep the rebuild entry points checked in builds before the first step ships.
