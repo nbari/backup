@@ -47,6 +47,13 @@ impl Index {
             .prefix(".backup-head-proof-")
             .tempdir_in(publisher.scratch.directory())?;
         let db = Connection::open(directory.path().join("heads.sqlite"))?;
+        // The index is of this cleanup only and is thrown away with it:
+        // nothing in it is worth a sync for each row.
+        db.execute_batch(
+            "PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA cache_size = -2048;",
+        )?;
         db.execute_batch(INDEX_SCHEMA)?;
         Ok(Self {
             _directory: directory,
