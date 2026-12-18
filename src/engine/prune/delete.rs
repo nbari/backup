@@ -244,6 +244,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_is_of_one_family_and_lists_only_between_its_own_names() -> Result<()> {
+        let root = TempRoot::new()?;
+        let cfg = root.path().join("cfg");
+        let src = root.path().join("src");
+        std::fs::create_dir(&cfg)?;
+        std::fs::create_dir(&src)?;
+        let prefix = format!("delete-family-{:016x}", rand::random::<u64>());
+        created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![format!("s3://mock/bucket/{prefix}")],
+        })?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("destination")?;
+        let ident = dest.ident.context("marker")?;
+        // Five heads and five manifests wait; five thousand pieces, which
+        // sort between them at the destination, are none of the deletes'.
+        let mut keys = Vec::new();
+        for slot in 1..=5_u8 {
+            keys.push(ObjectKey::Head(crate::storage::Generation::new(
+                u64::from(slot),
+            )?));
+            let mut hash = [0; 32];
+            *hash.first_mut().context("hash")? = slot;
+            keys.push(ObjectKey::CatalogManifest(BlobDigest { hash, len: 1 }));
+        }
+        catalog.record_delete_intents(dest.id, ident, &keys, 1, 0)?;
+        {
+            let mut state = mock::shared().0.state();
+            let marker = state
+                .objects
+                .keys()
+                .find(|key| key.starts_with(&prefix) && key.ends_with("/destination"))
+                .cloned()
+                .context("the marker")?;
+            let base = marker
+                .strip_suffix("destination")
+                .context("the marker's directory")?;
+            for piece in 0..5000_u32 {
+                let mut hash = [0; 32];
+                hash.get_mut(..4)
+                    .context("hash prefix")?
+                    .copy_from_slice(&piece.to_be_bytes());
+                let hex = hex::encode(hash);
+                let shard = hex.get(..2).context("shard")?;
+                state
+                    .objects
+                    .insert(format!("{base}catalog-pieces/{shard}/{hex}"), vec![0]);
+            }
+        }
+        let namespace = Namespace::of(&catalog.public_key()?);
+        let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let windows = Arc::new(AtomicUsize::new(0));
+        let (sent, listed) = (deletes.clone(), windows.clone());
+        let ours = prefix.clone();
+        mock::shared().0.add_hook(move |request, _| {
+            if request.query.contains_key("delete")
+                && request
+                    .body
+                    .windows(ours.len())
+                    .any(|part| part == ours.as_bytes())
+            {
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+            if request.query.contains_key("start-after")
+                && request
+                    .query
+                    .get("prefix")
+                    .is_some_and(|value| value.contains(&ours))
+            {
+                listed.fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        });
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        resume(&catalog, &dest, &store, &keys.catalog_key).await?;
+        assert!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 1)?
+                .is_empty()
+        );
+        // One request and one window for each family, whatever lies between.
+        assert_eq!(deletes.load(Ordering::Relaxed), 2);
+        assert_eq!(windows.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            mock::shared()
+                .0
+                .state()
+                .objects
+                .keys()
+                .filter(|key| key.starts_with(&prefix) && key.contains("/catalog-pieces/"))
+                .count(),
+            5000
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_failed_post_is_not_retried_after_the_marker_changes() -> Result<()> {
         let root = TempRoot::new()?;
         let cfg = root.path().join("cfg");

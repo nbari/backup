@@ -238,35 +238,50 @@ impl SqliteCatalog {
                 row.get::<_, bool>(10)?,
             ))
         })?;
-        rows.map(|row| {
-            let (
-                id,
-                kind,
-                hash,
-                len,
-                generation,
-                attempt,
-                barrier,
-                reason,
-                receipt,
-                name,
-                confirmed,
-            ) = row?;
-            Ok(DeleteIntent {
-                id,
-                ident,
-                receipt: receipt
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid delete receipt"))?,
-                name,
-                key: key(&kind, hash, len, generation)?,
-                attempt,
-                barrier,
-                reason,
-                confirmed,
+        let mut page = rows
+            .map(|row| {
+                let (
+                    id,
+                    kind,
+                    hash,
+                    len,
+                    generation,
+                    attempt,
+                    barrier,
+                    reason,
+                    receipt,
+                    name,
+                    confirmed,
+                ) = row?;
+                Ok(DeleteIntent {
+                    id,
+                    ident,
+                    receipt: receipt
+                        .try_into()
+                        .map_err(|_| anyhow!("invalid delete receipt"))?,
+                    name,
+                    key: key(&kind, hash, len, generation)?,
+                    attempt,
+                    barrier,
+                    reason,
+                    confirmed,
+                })
             })
-        })
-        .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // A page is of one object family, so what it names is one contiguous
+        // run at the destination: the cursor orders by family first, and the
+        // rows of the next family wait for the next page.
+        if let Some(family) = page
+            .first()
+            .map(|intent| std::mem::discriminant(&intent.key))
+        {
+            let end = page
+                .iter()
+                .position(|intent| std::mem::discriminant(&intent.key) != family)
+                .unwrap_or(page.len());
+            page.truncate(end);
+        }
+        Ok(page)
     }
 
     /// Record a refusal or uncertainty without changing a pending intent.
