@@ -201,8 +201,8 @@ destination order, then by pack ID. Both take a pack whole when the target
 needs more than half its bytes. For a whole selection, both try counted
 holders in destination order until a whole read succeeds, then read ranges
 for the chunks still owed. Backfill starts with the holder that selected
-the pack. It gives a verified whole pack a fresh salt, and repair writes
-the verified pack by name.
+the pack. It gives a verified whole pack a fresh salt. Repair can write a
+counted whole pack by name where no retiring row blocks it.
 For partial selections, both read the needed encodings in merged ranges,
 check each encoding digest, and batch verified encodings under a fresh salt.
 Repair records late losses in scratch and revisits packs that could cover
@@ -219,6 +219,11 @@ pass as in the others. A counted whole transfer batches needed
 live chunks under fresh salts at a destination with a retiring row for that
 pack. An intact orphan with no such debt is left off record; repair uses only
 an existence check for that decision.
+A found pack without a counted copy at its destination, including an orphaned
+map pinned by an intent or conflict, supplies only live missing chunks in
+fresh-salted packs. Repair leaves its old object and map as fallback and
+finishes checked replacements before probing another object. Only exact
+write-intent reconciliation counts a found pack by its old name.
 A conflicting object stays in place and on record, and the same
 encodings are proposed again under a fresh pack name. Only `verify --repair`
 searches for pack objects with neither a counted copy nor a write intent,

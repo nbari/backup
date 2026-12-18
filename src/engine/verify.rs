@@ -1694,8 +1694,8 @@ mod tests {
         Ok((fx, id, good))
     }
 
-    /// The only good copy is unrecorded. Repair confirms it in place
-    /// and repacks its encoding at the destination where the name is taken.
+    /// The only good copy is unrecorded. Repair reads it and writes fresh
+    /// packs at both destinations, leaving the old object as fallback.
     #[tokio::test]
     async fn a_good_copy_without_a_record_is_the_one_to_work_from() -> Result<()> {
         let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
@@ -1703,21 +1703,19 @@ mod tests {
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
 
         assert_eq!(report.missing, 0);
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!(report.from_unrecorded, 2);
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (2, 0));
         assert_eq!(fx.store(1)?.get(&id)?, good);
         assert_ne!(fx.store(0)?.get(&id)?, good);
-        let uploaded = true;
-        assert_eq!(fx.copies(&id)?, vec![false, uploaded]);
+        assert_eq!(fx.copies(&id)?, vec![false, false]);
         assert_eq!(fx.held()?, vec![true, true]);
 
         fx.store(0)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 0));
-        assert_eq!(fx.copies(&id)?, vec![false, uploaded]);
+        assert_eq!(fx.copies(&id)?, vec![false, false]);
         assert_eq!(fx.held()?, vec![true, true]);
         assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
 
@@ -1744,32 +1742,17 @@ mod tests {
         Ok(())
     }
 
-    /// A copy without a record counts once it is put on disk again where it
-    /// is, not when it is found: its bytes are those on record, and the file
-    /// and its directory are synced before it counts. That writes nothing, so
-    /// a directory that cannot be written is no hindrance. The destination
-    /// that lacks the blob is repaired from it, under the key on record.
+    /// A found copy remains off record. Fresh packs supply both destinations.
     #[tokio::test]
-    async fn a_copy_without_a_record_counts_once_it_is_put_on_disk_again() -> Result<()> {
+    async fn a_copy_without_a_record_supplies_fresh_packs() -> Result<()> {
         let (fx, id, good) = only_an_unrecorded_copy_is_good().await?;
         fx.store(0)?.remove(&id)?;
-        let unrecorded = pack_file(&fx, 1, &id)?;
-        let shard = unrecorded
-            .parent()
-            .ok_or_else(|| anyhow!("a pack without a directory"))?;
-        if !deny_writes(shard)? {
-            return Ok(());
-        }
-
-        let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
-        allow_writes(shard)?;
-        let report = repaired?;
+        let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.troubles, Vec::<String>::new());
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (2, 2));
-        assert_eq!(fx.store(0)?.get(&id)?, good);
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         assert_eq!(fx.store(1)?.get(&id)?, good);
-        let uploaded = true;
-        assert_eq!(fx.copies(&id)?, vec![uploaded, uploaded]);
+        assert_eq!(fx.copies(&id)?, vec![false, false]);
         assert_eq!(fx.held()?, vec![true, true]);
 
         Ok(())
@@ -1804,7 +1787,7 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (2, 2));
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!(fx.held()?, vec![true, true]);
 
         // With the source, and nothing at the first: sealed again where it can
@@ -1971,7 +1954,8 @@ mod tests {
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!((report.from_unrecorded, report.repaired_by_reseal), (2, 0));
         assert_eq!(fx.store(0)?.get(&id)?, pack);
-        assert_eq!(fx.store(1)?.get(&id)?, pack);
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
+        assert_eq!(fx.copies(&id)?, vec![false, false]);
         assert_eq!(fx.held()?, vec![true, true]);
         Ok(())
     }

@@ -592,6 +592,10 @@ impl PackRun {
 
     pub(super) async fn flush_backfills(&self) -> Result<()> {
         let mut batches = self.backfills.lock().await;
+        self.flush_selected(&mut batches).await
+    }
+
+    pub(super) async fn flush_selected(&self, batches: &mut Batches) -> Result<()> {
         for (dest, builder) in batches.builders.drain() {
             if let Some((spool, proposal)) = builder.finish() {
                 self.write_repack(&[dest], spool, proposal).await?;

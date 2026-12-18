@@ -371,8 +371,7 @@ impl PackRun {
             }
             return Ok(());
         }
-        let mut lacking = plan.lacking;
-        let (mut checked, mut confirmed) = (None, Vec::new());
+        let lacking = plan.lacking;
         let targets = self.targets.iter().enumerate();
         for (index, target) in targets
             .clone()
@@ -383,9 +382,6 @@ impl PackRun {
                 continue;
             }
             let owed = lacking.contains(&target.id);
-            if checked.is_some() && !owed {
-                break;
-            }
             let decided = self
                 .work
                 .if_open(|work| work.salvaged(pack.hash, target.id))?
@@ -412,12 +408,12 @@ impl PackRun {
                     if let Some(absent) = reclaim_orphan.as_deref_mut() {
                         *absent = false;
                     }
-                    if owed {
-                        // Debt-only fresh-salted orphan adoption follows in commit 6.
-                        self.write_backfill(&spool, vec![target.id]).await?;
-                        confirmed.push(target.id);
-                    }
-                    checked.get_or_insert(spool);
+                    // An off-record object is only a reader. Finish its checked
+                    // replacements before another object's probe can fail.
+                    self.supply_unrecorded(batches, spool, pack, lacking)
+                        .await?;
+                    self.flush_selected(batches).await?;
+                    return Ok(());
                 }
                 PackEvidence::Damaged(bytes) => {
                     let complete = (owed || reclaim_orphan.is_some())
@@ -447,13 +443,6 @@ impl PackRun {
                         .insert(target.id);
                 }
             }
-        }
-        if let Some(spool) = checked {
-            // Recompute the selection after counting the copies already in place.
-            let active = self.active();
-            lacking.retain(|id| active.contains(id) && !confirmed.contains(id));
-            self.supply_unrecorded(batches, spool, pack, lacking)
-                .await?;
         }
         Ok(())
     }
@@ -487,10 +476,11 @@ impl PackRun {
         pack: &PackSource,
         targets: Vec<i64>,
     ) -> Result<()> {
-        for selection in self
+        for mut selection in self
             .selections(batches, pack, targets, Supply::Repair(None))
             .await?
         {
+            selection.whole = false;
             self.supply_selection(batches, &spool, selection).await?;
         }
         Ok(())
