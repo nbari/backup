@@ -384,7 +384,7 @@ async fn newer_head(
         .map(|_| newest.get())
 }
 
-async fn read_head(
+pub(in crate::engine) async fn read_head(
     store: &Store,
     keys: &BackupKeys,
     ident: [u8; 16],
@@ -411,12 +411,37 @@ pub(in crate::engine) const MAX_READER_ADVANCES: u8 = 3;
 pub(in crate::engine) struct ReaderImage {
     pub(in crate::engine) directory: ScratchDirectory,
     pub(in crate::engine) catalog: SqliteCatalog,
-    pub(in crate::engine) generation: u64,
 }
 
 impl Drop for ReaderImage {
     fn drop(&mut self) {
         if let Err(err) = self.directory.close() {
+            tracing::warn!(error = %err, "cannot remove reader catalog scratch");
+        }
+    }
+}
+
+struct ReaderStaging(Option<ScratchDirectory>);
+
+impl ReaderStaging {
+    fn directory(&mut self) -> Result<&mut ScratchDirectory> {
+        self.0
+            .as_mut()
+            .context("reader staging was already handed off")
+    }
+
+    fn take(&mut self) -> Result<ScratchDirectory> {
+        self.0
+            .take()
+            .context("reader staging was already handed off")
+    }
+}
+
+impl Drop for ReaderStaging {
+    fn drop(&mut self) {
+        if let Some(directory) = &self.0
+            && let Err(err) = directory.close()
+        {
             tracing::warn!(error = %err, "cannot remove reader catalog scratch");
         }
     }
@@ -428,27 +453,26 @@ pub(in crate::engine) async fn stage_reader_image(
     keys: &BackupKeys,
     temp_dir: &Path,
     version: i64,
-    newer_than: u64,
-) -> Result<Option<ReaderImage>> {
-    let Some(generation) = store
-        .highest()
-        .await?
-        .filter(|head| head.get() > newer_than)
-    else {
-        return Ok(None);
-    };
-    let marker = store
-        .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
-        .await?;
-    let ident = read_marker(&keys.catalog_key, &marker)?;
-    let (head, _) = read_head(store, keys, ident, generation).await?;
-    let (mut directory, scratch) = crate::engine::scratch::scratch(temp_dir)?;
-    directory.create_database_file(READER_IMAGE_FILE)?;
+    head: Head,
+) -> Result<ReaderImage> {
+    let (directory, scratch) = crate::engine::scratch::scratch(temp_dir)?;
+    let mut staging = ReaderStaging(Some(directory));
+    staging
+        .directory()?
+        .create_database_file(READER_IMAGE_FILE)?;
     let prepared = async {
-        let file = assemble(store, head, keys, &scratch, directory.database_file()?).await?;
+        let file = assemble(
+            store,
+            head,
+            keys,
+            &scratch,
+            staging.directory()?.database_file()?,
+        )
+        .await?;
         file.sync_all()?;
         drop(file);
-        let catalog = SqliteCatalog::open_to_read(&directory.path().join(READER_IMAGE_FILE))?;
+        let catalog =
+            SqliteCatalog::open_to_read(&staging.directory()?.path().join(READER_IMAGE_FILE))?;
         anyhow::ensure!(
             catalog.public_key()?.as_bytes() == keys.public_key.as_bytes()
                 && catalog.latest_version()? == Some(i64::try_from(head.version)?)
@@ -462,17 +486,19 @@ pub(in crate::engine) async fn stage_reader_image(
     let catalog = match prepared {
         Ok(catalog) => catalog,
         Err(err) => {
-            return match directory.close() {
-                Ok(()) => Err(err),
+            return match staging.directory()?.close() {
+                Ok(()) => {
+                    staging.take()?;
+                    Err(err)
+                }
                 Err(close) => Err(err.context(format!("and staging was not removed: {close:#}"))),
             };
         }
     };
-    Ok(Some(ReaderImage {
-        directory,
+    Ok(ReaderImage {
+        directory: staging.take()?,
         catalog,
-        generation: generation.get(),
-    }))
+    })
 }
 
 /// A recovered catalog in its staging directory, adopted.
@@ -1639,10 +1665,13 @@ mod tests {
         )?)?;
         let namespace = namespace_dir(fx.dest(0)?)?;
         let store = Store::Local(crate::storage::local::LocalStore::new(namespace));
-        let image = stage_reader_image(&store, &keys, &fx.cfg, 1, 1)
-            .await?
-            .ok_or_else(|| anyhow!("no newer image"))?;
-        assert_eq!(image.generation, 2);
+        let marker = store
+            .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+            .await?;
+        let ident = read_marker(&keys.catalog_key, &marker)?;
+        let (head, _) = read_head(&store, &keys, ident, Generation::new(2)?).await?;
+        let image = stage_reader_image(&store, &keys, &fx.cfg, 1, head).await?;
+        assert_eq!(image.catalog.catalog_generation()?, 2);
         assert_eq!(image.catalog.latest_version()?, Some(2));
         assert!(
             image
@@ -1650,6 +1679,44 @@ mod tests {
                 .path()
                 .join("reader-catalog.sqlite")
                 .is_file()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_reader_piece_fetch_removes_its_partial_catalog() -> Result<()> {
+        use crate::engine::catalog_pages::recovery::{PiecePause, READER_PIECE_PAUSE};
+        let fx = fixture().await?;
+        fs::write(fx.src.join("a.txt"), b"new version")?;
+        run_in(&fx.cfg).await?;
+        let keys = backup_keys(&Mnemonic::parse_in_normalized(
+            Language::English,
+            &fx.phrase,
+        )?)?;
+        let namespace = namespace_dir(fx.dest(0)?)?;
+        let store = Store::Local(crate::storage::local::LocalStore::new(namespace));
+        let marker = store
+            .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+            .await?;
+        let ident = read_marker(&keys.catalog_key, &marker)?;
+        let (head, _) = read_head(&store, &keys, ident, Generation::new(2)?).await?;
+        let pause = std::sync::Arc::new(PiecePause {
+            started: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        let mut stage = Box::pin(READER_PIECE_PAUSE.scope(
+            pause.clone(),
+            stage_reader_image(&store, &keys, &fx.cfg, 1, head),
+        ));
+        tokio::select! {
+            biased;
+            () = pause.started.notified() => {},
+            _ = &mut stage => anyhow::bail!("reader staging finished early"),
+        }
+        drop(stage);
+        assert_eq!(
+            crate::engine::scratch::existing_scratch(&fx.cfg, |_| {}),
+            Vec::<PathBuf>::new()
         );
         Ok(())
     }

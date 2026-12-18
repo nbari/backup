@@ -714,7 +714,11 @@ fn accept(
     match result {
         Ok(bytes) => {
             consume(encoding.chunk, &bytes, priority != 0)?;
-            plan.complete(encoding.chunk)
+            plan.complete(encoding.chunk)?;
+            if priority == 2 {
+                plan.record_off_record_success(pack.hash, source.id)?;
+            }
+            Ok(())
         }
         Err(err) => plan.chunk_error(
             encoding.chunk,

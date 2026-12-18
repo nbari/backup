@@ -9,7 +9,7 @@ use super::{
 use crate::{
     db::sqlite::{Destination, RestoreEntry},
     engine::{
-        recover::{MAX_READER_ADVANCES, stage_reader_image},
+        recover::{MAX_READER_ADVANCES, read_head, stage_reader_image},
         scratch::ScratchDirectory,
     },
     storage::{BlobStore, spool::Scratch},
@@ -26,6 +26,16 @@ use std::{
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static STAGE_WATCH: Arc<std::sync::Mutex<Vec<(u64, u8)>>>;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static OUTPUT_FAILURE_ON_BUILD: ();
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static LIST_WATCH: Arc<std::sync::atomic::AtomicUsize>;
 }
 
 /// Each open stage holds its file and the directories needed to publish it.
@@ -79,6 +89,10 @@ pub(super) async fn restore_files(
         index += names.len();
     }
     plan.build(context.sources.iter().map(|source| source.id))?;
+    #[cfg(test)]
+    if OUTPUT_FAILURE_ON_BUILD.try_with(|()| ()).is_ok() {
+        plan.file_error(0, "cannot write it: test output failure")?;
+    }
     let mut execution = Execution {
         context,
         files: &files,
@@ -88,6 +102,7 @@ pub(super) async fn restore_files(
         reader_generation,
         source_destinations,
         replans: 0,
+        staged_images: HashSet::new(),
     };
     execution.run(directory, scratch, report).await
 }
@@ -112,6 +127,7 @@ struct Execution<'a, 'b> {
     reader_generation: u64,
     source_destinations: Vec<Destination>,
     replans: u8,
+    staged_images: HashSet<(u64, [u8; 32])>,
 }
 
 #[derive(Default)]
@@ -177,7 +193,8 @@ impl Execution<'_, '_> {
             if plan.retry_lost_seeds()? {
                 continue;
             }
-            if plan.pending()?.is_some() && self.replans < MAX_READER_ADVANCES {
+            let needs_content = plan.pending()?.is_some() && plan.has_pending_content()?;
+            if needs_content && self.replans < MAX_READER_ADVANCES {
                 let current = self
                     .context
                     .catalog
@@ -190,7 +207,7 @@ impl Execution<'_, '_> {
                     continue;
                 }
             }
-            if plan.pending()?.is_some()
+            if needs_content
                 && self.replans < MAX_READER_ADVANCES
                 && let Some(true) = self.stage_newer(reads, report.version).await?
             {
@@ -214,44 +231,52 @@ impl Execution<'_, '_> {
         let keys = backup_keys(self.context.mnemonic)?;
         let mut candidates = Vec::new();
         for source in self.context.sources {
+            #[cfg(test)]
+            let _ = LIST_WATCH
+                .try_with(|watch| watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             match source.store.highest().await {
                 Ok(Some(head)) if head.get() > self.reader_generation => {
-                    candidates.push((head, source));
+                    let ident = self
+                        .source_destinations
+                        .iter()
+                        .find(|dest| dest.id == source.id)
+                        .and_then(|dest| dest.ident);
+                    if let Some(ident) = ident {
+                        match read_head(&source.store, &keys, ident, head).await {
+                            Ok((head, _)) => candidates.push((head, source)),
+                            Err(err) => tracing::debug!(destination = %source.name, error = %err,
+                                "cannot authenticate newer restore catalog"),
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => tracing::debug!(destination = %source.name, error = %err,
                     "cannot list newer restore catalog"),
             }
         }
-        candidates.sort_by_key(|(head, _)| std::cmp::Reverse(*head));
-        let baseline = self.reader_generation;
+        candidates.sort_by_key(|(head, _)| std::cmp::Reverse(head.generation));
         let mut staged_any = false;
-        let mut staged = HashSet::new();
         for (head, source) in candidates {
             if self.replans >= MAX_READER_ADVANCES {
                 break;
             }
-            if staged.contains(&head.get()) {
+            let identity = (head.generation.get(), head.image_commitment);
+            if self.staged_images.contains(&identity) {
                 continue;
             }
-            let found = stage_reader_image(
-                &source.store,
-                &keys,
-                self.context.temp_dir,
-                version,
-                baseline,
-            )
-            .await;
+            let found =
+                stage_reader_image(&source.store, &keys, self.context.temp_dir, version, head)
+                    .await;
             match found {
-                Ok(Some(image)) => {
-                    staged.insert(image.generation);
+                Ok(image) => {
+                    self.staged_images.insert(identity);
                     self.replans += 1;
                     #[cfg(test)]
                     let _ = STAGE_WATCH.try_with(|watch| {
                         watch
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push((image.generation, self.replans));
+                            .push((identity.0, self.replans));
                     });
                     staged_any = true;
                     let current = image.catalog.destinations()?;
@@ -268,13 +293,11 @@ impl Execution<'_, '_> {
                         .catalog
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = image.catalog.clone();
-                    self.reader_generation = image.generation;
                     self.newer_image = Some(image);
                     if added {
                         return Ok(Some(true));
                     }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     tracing::debug!(destination = %source.name, error = %err, "cannot stage newer restore catalog");
                 }

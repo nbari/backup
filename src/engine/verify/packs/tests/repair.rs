@@ -2680,6 +2680,112 @@ async fn counted_peers_supply_two_retiring_only_debtors() -> Result<()> {
 }
 
 #[tokio::test]
+async fn off_record_pack_supplies_a_retiring_only_debtor() -> Result<()> {
+    let prefix = format!("retiring-off-record-{:016x}", rand::random::<u64>());
+    let target = format!("s3://mock/bucket/{prefix}");
+    let fx = Backup::with_destinations(1, Some(&target))?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    let ids = fx.ids()?;
+    let local = *ids.first().context("local destination")?;
+    let (remote, _) = remote_destination(&fx)?;
+    let (replacement, intents) = fx.propose(&[local])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&fx.store(0)?, &replacement).await?;
+    fx.catalog()?
+        .record_pack_copy(intent.hash, local, intent.attempt)?;
+    let db = fx.raw()?;
+    db.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+         WHERE dest_id = ?1 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+        rusqlite::params![local, old.as_bytes().as_slice()],
+    )?;
+    db.execute(
+        "DELETE FROM PackCopies WHERE dest_id = ?1 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+        rusqlite::params![remote, old.as_bytes().as_slice()],
+    )?;
+    db.execute(
+        "DELETE FROM PackCopies WHERE dest_id = ?1 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+        rusqlite::params![local, intent.hash.as_bytes().as_slice()],
+    )?;
+    fs::remove_file(fx.pack_path(0, old)?)?;
+    fs::remove_file(fx.pack_path(0, intent.hash)?)?;
+    fs::remove_file(fx.source.join("a"))?;
+    assert_eq!(
+        fx.catalog()?
+            .repair_packs_page(0, &[local], None, None)?
+            .into_iter()
+            .map(|pack| pack.hash)
+            .collect::<Vec<_>>(),
+        vec![old]
+    );
+    let report = fx.repair(Depth::Bytes).await?;
+    assert_eq!(report.missing, 0);
+    assert!(fx.seals(1)?.first().context("local seal")?.1);
+    fx.assert_restore(1, CONTENT).await
+}
+
+#[tokio::test]
+async fn unrelated_remote_read_error_keeps_retiring_reader_available() -> Result<()> {
+    let (fx, prefix) = remote_backup()?;
+    fx.run().await?;
+    let old = fx.pack().await?.0;
+    fs::write(fx.source.join("b"), b"another counted pack")?;
+    fx.run().await?;
+    let (remote, store) = remote_destination(&fx)?;
+    let other = fx
+        .copies(remote)?
+        .into_iter()
+        .find(|hash| *hash != old)
+        .context("other pack")?;
+    let (replacement, intents) = fx.propose(&[remote])?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&store, &replacement).await?;
+    fx.catalog()?
+        .record_pack_copy(intent.hash, remote, intent.attempt)?;
+    fx.raw()?.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen
+         WHERE dest_id = ?1 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
+        rusqlite::params![remote, old.as_bytes().as_slice()],
+    )?;
+    for disk in 0..2 {
+        fs::remove_file(fx.pack_path(disk, old)?)?;
+    }
+    fs::remove_file(fx.source.join("a"))?;
+    mock::shared()
+        .0
+        .state()
+        .objects
+        .retain(|key, _| !key.ends_with(&intent.hash.to_hex()));
+    let name = other.to_hex();
+    mock::shared().0.add_hook(move |request, _| {
+        (request.method == "GET"
+            && request.key.starts_with(&prefix)
+            && request.key.ends_with(&name))
+        .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let report = fx.repair(Depth::Bytes).await?;
+    assert!(
+        report
+            .troubles
+            .iter()
+            .any(|why| why.contains("access denied")),
+        "{:?}",
+        report.troubles
+    );
+    for disk in 0..2 {
+        let id = *fx.ids()?.get(disk).context("local id")?;
+        assert!(
+            fx.copies(id)?
+                .iter()
+                .any(|hash| *hash != old && *hash != other)
+        );
+    }
+    assert_eq!(report.missing, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn counted_alternative_finishes_before_a_retiring_reader_is_tried() -> Result<()> {
     let (fx, prefix) = remote_backup()?;
     fx.run().await?;

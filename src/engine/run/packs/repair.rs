@@ -201,15 +201,6 @@ impl PackRun {
             let Some(target) = self.targets.iter().find(|target| target.id == reader) else {
                 continue;
             };
-            if self
-                .writer
-                .lock()
-                .await
-                .unreadable_holders
-                .contains(&reader)
-            {
-                continue;
-            }
             if let PackEvidence::Intact(spool) = self.probe_pack(pack, target).await? {
                 for mut selection in selections.drain(..) {
                     selection.whole = false;

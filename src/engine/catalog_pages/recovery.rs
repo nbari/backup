@@ -24,6 +24,17 @@ const SCHEMA: &str = "
         PRIMARY KEY (piece, page)
     ) WITHOUT ROWID;";
 
+#[cfg(test)]
+pub(in crate::engine) struct PiecePause {
+    pub started: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::engine) static READER_PIECE_PAUSE: std::sync::Arc<PiecePause>;
+}
+
 pub(crate) async fn assemble(
     store: &impl BlobStore,
     head: Head,
@@ -82,6 +93,13 @@ async fn fetch(
     digest: BlobDigest,
     scratch: &Scratch,
 ) -> Result<Spooled> {
+    #[cfg(test)]
+    if matches!(key, ObjectKey::CatalogPiece(_))
+        && let Ok(pause) = READER_PIECE_PAUSE.try_with(Clone::clone)
+    {
+        pause.started.notify_one();
+        pause.resume.notified().await;
+    }
     match read_object(store, &key, digest, scratch).await? {
         BlobCopy::Blob(blob) => Ok(blob),
         BlobCopy::Gone => Err(anyhow!("{key} is gone")),

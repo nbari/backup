@@ -1400,7 +1400,7 @@ async fn a_refused_counted_source_is_tried_once_per_pack_before_off_record_reads
     Ok(())
 }
 
-async fn lost_parked_seed_replay(retiring: bool) -> Result<()> {
+async fn lost_parked_seed_replay(retiring: bool, off_record: bool) -> Result<()> {
     use crate::engine::restore::{
         packs::{Event, WATCH},
         planned::STAGED_FILE_BUDGET,
@@ -1422,6 +1422,12 @@ async fn lost_parked_seed_replay(retiring: bool) -> Result<()> {
         put_manifest(&fx, &format!("filler-{index}/file"), &[head, tail])?;
     }
     record_pack_layout(&fx)?;
+    if off_record {
+        Connection::open(fx.cfg.join("t.db"))?.execute(
+            "DELETE FROM PackCopies WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+            [second.hash.as_bytes().as_slice()],
+        )?;
+    }
     if retiring {
         Connection::open(fx.cfg.join("t.db"))?.execute(
             "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen",
@@ -1476,12 +1482,47 @@ async fn lost_parked_seed_replay(retiring: bool) -> Result<()> {
 
 #[tokio::test]
 async fn a_lost_parked_seed_replays_its_chunks_into_an_independent_name() -> Result<()> {
-    lost_parked_seed_replay(false).await
+    lost_parked_seed_replay(false, false).await
 }
 
 #[tokio::test]
 async fn a_lost_seed_replays_a_retiring_only_pack() -> Result<()> {
-    lost_parked_seed_replay(true).await
+    lost_parked_seed_replay(true, false).await
+}
+
+#[tokio::test]
+async fn a_lost_seed_replays_an_off_record_pack() -> Result<()> {
+    lost_parked_seed_replay(false, true).await
+}
+
+#[tokio::test]
+async fn output_failure_alone_makes_no_newer_catalog_request() -> Result<()> {
+    use super::super::planned::{LIST_WATCH, OUTPUT_FAILURE_ON_BUILD, STAGE_WATCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fx = backup(1)?;
+    fx.put("file", b"healthy stored bytes")?;
+    fx.run().await?;
+    let listed = Arc::new(AtomicUsize::new(0));
+    let staged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let out = fx.out("output-failure-alone");
+    let report = OUTPUT_FAILURE_ON_BUILD
+        .scope(
+            (),
+            LIST_WATCH.scope(
+                listed.clone(),
+                STAGE_WATCH.scope(staged.clone(), fx.restore_all(&out)),
+            ),
+        )
+        .await?;
+    assert_eq!(report.restored, 0);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(listed.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        staged.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        0
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2004,6 +2045,190 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
     assert!(report.is_complete(), "{report:?}");
     assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
     Ok(())
+}
+
+async fn run_recovered_writer(fx: &Fixture, cfg: &Path) -> Result<()> {
+    let keys = crate::engine::wkey::cached_keys(cfg, "t")?;
+    crate::engine::run::run(crate::engine::run::RunBackupRequest {
+        name: "t".into(),
+        config_dir: cfg.to_path_buf(),
+        ignore_rules: crate::engine::walk::IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: fx.naming_key.clone(),
+        catalog_key: keys.catalog_key,
+        lock: crate::engine::lock::CatalogLock::try_acquire(cfg, "t")?,
+    })
+    .await?;
+    Ok(())
+}
+
+async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: bool) -> Result<()> {
+    let fx = backup(if budget_chain { 3 } else { 2 })?;
+    let content = b"one of two generation-two images has this pack";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let original = encoding(&fx, content, 0)?;
+    let first = fx.dests.first().context("first disk")?;
+    let second = fx.dests.get(1).context("second disk")?;
+    let writer_a = fx.out("writer-a");
+    let writer_b = fx.out("writer-b");
+    let writer_c = fx.out("writer-c");
+    let reader = fx.out("reader");
+    for (cfg, dest) in [(&writer_a, first), (&writer_b, second), (&reader, first)] {
+        fs::create_dir(cfg)?;
+        Recovery::begin(cfg, "t")?
+            .recover(&escaped_path(dest), Some(1), || {
+                Ok(Zeroizing::new(fx.mnemonic.to_string()))
+            })
+            .await?;
+    }
+    if budget_chain {
+        let third = fx.dests.get(2).context("third disk")?;
+        fs::create_dir(&writer_c)?;
+        Recovery::begin(&writer_c, "t")?
+            .recover(&escaped_path(third), Some(1), || {
+                Ok(Zeroizing::new(fx.mnemonic.to_string()))
+            })
+            .await?;
+    }
+    let hidden_c = if budget_chain {
+        let third = fx.dests.get(2).context("third disk")?;
+        let hidden = fx.out("other-writers-hidden-c");
+        fs::rename(third, &hidden)?;
+        Some(hidden)
+    } else {
+        None
+    };
+    let hidden_b = fx.out("writer-a-hidden-b");
+    fs::rename(second, &hidden_b)?;
+    fx.put("unrelated", b"make a second version")?;
+    let missing = if higher_missing_tip {
+        let catalog = SqliteCatalog::open(&writer_a.join("t.db"))?;
+        let mut builder = PackBuilder::new(&Scratch::new(&writer_a))?;
+        builder.push(content, &fx.naming_key)?;
+        let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+        let id = *fx
+            .destination_ids()?
+            .first()
+            .context("first destination id")?;
+        let intent = catalog.propose_pack(&proposal, &[id])?.remove(0);
+        store_pack(&LocalStore::new(namespace_dir(first)?), &pack).await?;
+        catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+        Some(intent.hash)
+    } else {
+        None
+    };
+    run_recovered_writer(&fx, &writer_a).await?;
+    if higher_missing_tip {
+        fx.put("more-unrelated", b"make a third version")?;
+        run_recovered_writer(&fx, &writer_a).await?;
+    }
+    fs::rename(&hidden_b, second)?;
+    let hidden_a = fx.out("writer-b-hidden-a");
+    fs::rename(first, &hidden_a)?;
+    let catalog = SqliteCatalog::open(&writer_b.join("t.db"))?;
+    let mut builder = PackBuilder::new(&Scratch::new(&writer_b))?;
+    builder.push(content, &fx.naming_key)?;
+    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let id = *fx
+        .destination_ids()?
+        .get(1)
+        .context("second destination id")?;
+    let intent = catalog.propose_pack(&proposal, &[id])?.remove(0);
+    store_pack(&LocalStore::new(namespace_dir(second)?), &pack).await?;
+    catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    run_recovered_writer(&fx, &writer_b).await?;
+    fs::rename(&hidden_a, first)?;
+    if budget_chain {
+        fs::rename(
+            hidden_c.as_ref().context("hidden third disk")?,
+            fx.dests.get(2).context("third disk")?,
+        )?;
+        run_third_writer(&fx, &writer_c, first, second).await?;
+    }
+    fs::remove_file(pack_path(&fx, 0, &original)?)?;
+    fs::remove_file(pack_path(&fx, 1, &original)?)?;
+    if budget_chain {
+        fs::remove_file(pack_path(&fx, 2, &original)?)?;
+    }
+    if let Some(missing) = missing {
+        fs::remove_file(crate::engine::testing::pack_path(first, missing)?)?;
+    }
+    restore_split_reader(&fx, &reader, content, higher_missing_tip, budget_chain).await
+}
+
+async fn run_third_writer(fx: &Fixture, writer: &Path, first: &Path, second: &Path) -> Result<()> {
+    let hidden_a = fx.out("writer-c-hidden-a");
+    let hidden_b = fx.out("writer-c-hidden-b");
+    fs::rename(first, &hidden_a)?;
+    fs::rename(second, &hidden_b)?;
+    for generation in 2..=4 {
+        fx.put(&format!("writer-c-{generation}"), b"unrelated bytes")?;
+        run_recovered_writer(fx, writer).await?;
+    }
+    fs::rename(&hidden_a, first)?;
+    fs::rename(&hidden_b, second)?;
+    Ok(())
+}
+
+async fn restore_split_reader(
+    fx: &Fixture,
+    reader: &Path,
+    content: &[u8],
+    higher_missing_tip: bool,
+    budget_chain: bool,
+) -> Result<()> {
+    let selection = select(reader, "t", None, Some(1))?.context("old version")?;
+    let out = fx.out("same-generation-output");
+    let watch = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let report = super::super::planned::STAGE_WATCH
+        .scope(watch.clone(), async {
+            restore(
+                selection,
+                &fx.mnemonic,
+                &RestoreOptions {
+                    temp_dir: None,
+                    into: out.clone(),
+                    overwrite: false,
+                    wider_modes: false,
+                },
+            )
+            .await
+        })
+        .await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(
+        *watch.lock().unwrap_or_else(PoisonError::into_inner),
+        if budget_chain {
+            vec![(4, 1), (3, 2), (2, 3)]
+        } else if higher_missing_tip {
+            vec![(3, 1), (2, 2)]
+        } else {
+            vec![(2, 1), (2, 2)]
+        }
+    );
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_generation_writers_offer_distinct_reader_images() -> Result<()> {
+    Box::pin(restore_split_writer_images(false, false)).await
+}
+
+#[tokio::test]
+async fn a_missing_higher_tip_does_not_hide_an_intact_lower_tip() -> Result<()> {
+    Box::pin(restore_split_writer_images(true, false)).await
+}
+
+#[tokio::test]
+async fn three_distinct_reader_images_use_three_charges() -> Result<()> {
+    Box::pin(restore_split_writer_images(true, true)).await
 }
 
 #[tokio::test]

@@ -201,6 +201,17 @@ queries! {
     OFF_RECORD_UNTRIED = "SELECT NOT EXISTS (SELECT 1 FROM RestoreTried
         WHERE hash = ?1 AND dest = ?2 AND tier = 2)";
 
+    OFF_RECORD_SUCCESS = "INSERT OR IGNORE INTO RestoreTried(hash, dest, tier, state, generation)
+        VALUES (?1, ?2, 2, 'off-record-done', 0)";
+
+    REPLAYABLE_OFF_RECORD = "SELECT dest FROM RestoreTried
+        WHERE hash = ?1 AND tier = 2 AND state = 'off-record-done' ORDER BY dest";
+
+    REPLAY_PACK_HASH = "SELECT hash FROM RestorePacks WHERE id = ?1";
+
+    REPLAY_OFF_RECORD = "DELETE FROM RestoreTried WHERE
+        hash = ?1 AND dest = ?2 AND tier = 2 AND state = ?3 AND generation = 0";
+
     UNTRIED = "SELECT EXISTS (
         SELECT 1 FROM RestoreHolders h
         CROSS JOIN RestoreLocations l ON l.pack = h.pack
@@ -339,6 +350,9 @@ queries! {
 
     PENDING = "SELECT id, coalesce(size, 0), path_index, parked, unrecorded, error
         FROM RestoreFiles ORDER BY id LIMIT 1";
+
+    HAS_PENDING_CONTENT = "SELECT EXISTS (SELECT 1 FROM RestoreFiles INDEXED BY restore_replan
+        WHERE remaining > 0 OR remaining = -2 LIMIT 1)";
 
     PARKED = "SELECT id, size, path_index, parked, unrecorded, error FROM RestoreFiles
         WHERE id > ?1 AND parked IS NOT NULL ORDER BY id LIMIT 1";

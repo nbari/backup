@@ -97,27 +97,6 @@ const CHUNK_SUPPLY: &str = concat!(
      SELECT dest_id, pack_id, reader, hash, len FROM lacking LEFT JOIN source ON 1"
 );
 
-macro_rules! owed_pack {
-    () => {
-        concat!(
-            "EXISTS (
-                SELECT 1 FROM json_each(?2) AS d
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id AND dest_id = d.value
-                ) AND EXISTS (
-                    SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
-                    WHERE pe.pack_id = p.pack_id AND EXISTS (
-                        SELECT 1 FROM ContentChunks AS c
-                        CROSS JOIN Entries AS f ON f.content_id = c.content_id
-                        WHERE c.chunk_id = e.chunk_id
-                    ) AND ",
-            missing!("e.chunk_id", "d.value"),
-            ")
-            )"
-        )
-    };
-}
-
 macro_rules! owed_counted_pack {
     () => {
         concat!(
@@ -196,7 +175,7 @@ const UNRECORDED_PACKS: &str = concat!(
         SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id
         UNION ALL SELECT 1 FROM WriteIntents WHERE pack_id = p.pack_id
     ) AND ",
-    owed_pack!(),
+    owed_counted_pack!(),
     " ORDER BY p.pack_id LIMIT ?3"
 );
 

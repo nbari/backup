@@ -32,6 +32,7 @@ CREATE TABLE RestoreFiles (
 );
 CREATE INDEX restore_ready ON RestoreFiles(id) WHERE remaining = 0;
 CREATE INDEX restore_retry ON RestoreFiles(id) WHERE remaining = -2;
+CREATE INDEX restore_replan ON RestoreFiles(id) WHERE remaining > 0 OR remaining = -2;
 CREATE INDEX restore_parked ON RestoreFiles(id) WHERE parked IS NOT NULL;
 CREATE TABLE RestoreWork (
     file INTEGER, seq INTEGER, offset INTEGER, chunk INTEGER, written INTEGER, PRIMARY KEY(file, seq)
@@ -363,6 +364,13 @@ impl Plan {
         Ok(())
     }
 
+    pub fn record_off_record_success(&self, hash: PackHash, dest: i64) -> Result<()> {
+        self.conn()
+            .prepare_cached(sql::OFF_RECORD_SUCCESS)?
+            .execute(params![hash.as_bytes().as_slice(), dest])?;
+        Ok(())
+    }
+
     pub fn bytes_needed(&self, pack: i64) -> Result<u64> {
         Ok(self
             .conn()
@@ -498,6 +506,7 @@ impl Plan {
             let mut holders = conn.prepare_cached(sql::QUEUE_HOLDERS)?;
             let mut retiring = conn.prepare_cached(sql::QUEUE_RETIRING)?;
             for_id(&conn, sql::RETRY_PACKS, |id| {
+                replay_off_record(&conn, id)?;
                 queue.execute([id])?;
                 holders.execute(params![id, true])?;
                 retiring.execute(params![id, true])?;
@@ -621,6 +630,13 @@ impl Plan {
         self.state(sql::PENDING, [])
     }
 
+    pub fn has_pending_content(&self) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached(sql::HAS_PENDING_CONTENT)?
+            .query_row([], |row| row.get(0))?)
+    }
+
     pub fn parked(&self, after: i64) -> Result<Option<FileState>> {
         self.state(sql::PARKED, [after])
     }
@@ -680,6 +696,23 @@ impl Plan {
             reason.as_deref().unwrap_or("no encoding is available")
         ))
     }
+}
+
+fn replay_off_record(conn: &Connection, pack: i64) -> Result<()> {
+    let hash: Vec<u8> = conn
+        .prepare_cached(sql::REPLAY_PACK_HASH)?
+        .query_row([pack], |row| row.get(0))?;
+    let destinations = conn
+        .prepare_cached(sql::REPLAYABLE_OFF_RECORD)?
+        .query_map([&hash], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut delete = conn.prepare_cached(sql::REPLAY_OFF_RECORD)?;
+    for dest in destinations {
+        for state in ["off-record", "off-record-done"] {
+            delete.execute(params![hash, dest, state])?;
+        }
+    }
+    Ok(())
 }
 
 // Read a bounded page before changing any rows the query visits.
@@ -745,6 +778,21 @@ fn unsigned<T: TryFrom<i64>>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_error_alone_does_not_need_a_replan() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&directory.path().join("backup.db"))?;
+        let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
+        let plan = Plan::new(&catalog, scratch.path())?;
+        plan.conn().execute(
+            "INSERT INTO RestoreFiles(id, hash, remaining, error) VALUES (1, zeroblob(32), -1, 'output failed')",
+            [],
+        )?;
+        assert!(plan.pending()?.is_some());
+        assert!(!plan.has_pending_content()?);
+        Ok(())
+    }
 
     #[test]
     fn every_plan_query_uses_persistent_indexes_for_ordering_and_deduplication() -> Result<()> {
