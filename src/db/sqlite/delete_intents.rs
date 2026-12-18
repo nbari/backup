@@ -13,42 +13,49 @@ CREATE TABLE DeleteIntents (
     intent_id INTEGER PRIMARY KEY,
     ident BLOB NOT NULL CHECK (length(ident) = 16),
     kind TEXT NOT NULL CHECK (kind IN ('pack', 'head', 'manifest', 'piece')),
+    name TEXT NOT NULL,
+    receipt BLOB NOT NULL UNIQUE CHECK (length(receipt) = 16),
     hash BLOB NOT NULL CHECK (length(hash) = 32),
     object_len INTEGER NOT NULL CHECK (object_len >= 0),
     generation INTEGER NOT NULL CHECK (generation >= 0),
     attempt INTEGER NOT NULL CHECK (attempt >= 1),
     barrier_gen INTEGER NOT NULL CHECK (barrier_gen >= 0),
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'settled')),
+    confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     reason TEXT,
-    UNIQUE (ident, kind, hash, object_len, generation, attempt),
+    UNIQUE (ident, kind, name, attempt),
     CHECK ((kind = 'head') = (generation > 0)),
-    CHECK (kind = 'pack' OR object_len = 0)
+    CHECK (kind != 'head' OR object_len = 0)
 ) STRICT;
 CREATE INDEX idx_delete_intents_page ON DeleteIntents(ident, active, state, intent_id);
+CREATE INDEX idx_delete_intents_name ON DeleteIntents(ident, active, state, kind, name, intent_id);
+CREATE INDEX idx_delete_intents_archive ON DeleteIntents(ident, active, intent_id);
 CREATE INDEX idx_delete_intents_active ON DeleteIntents(active, state, ident);
-CREATE TRIGGER archive_delete_intents BEFORE DELETE ON Destinations
-WHEN OLD.ident IS NOT NULL BEGIN
-    UPDATE DeleteIntents SET active = 0 WHERE ident = OLD.ident AND active = 1;
-END;
 ";
 
 /// One journal row. Its identity is stable across a stopped dispatch.
 #[derive(Clone, Debug)]
 pub(crate) struct DeleteIntent {
     pub id: i64,
+    pub ident: [u8; 16],
+    pub receipt: [u8; 16],
+    pub name: String,
     pub key: ObjectKey,
     pub attempt: i64,
     pub barrier: i64,
     pub reason: Option<String>,
+    pub confirmed: bool,
 }
 
 fn fields(key: &ObjectKey) -> Result<(&'static str, [u8; 32], i64, i64)> {
     Ok(match key {
         ObjectKey::Pack(hash, len) => ("pack", *hash.as_bytes(), i64::try_from(*len)?, 0),
         ObjectKey::Head(generation) => ("head", [0; 32], 0, i64::try_from(generation.get())?),
-        ObjectKey::CatalogManifest(digest) => ("manifest", digest.hash, 0, 0),
-        ObjectKey::CatalogPiece(digest) => ("piece", digest.hash, 0, 0),
+        ObjectKey::CatalogManifest(digest) => {
+            ("manifest", digest.hash, i64::try_from(digest.len)?, 0)
+        }
+        ObjectKey::CatalogPiece(digest) => ("piece", digest.hash, i64::try_from(digest.len)?, 0),
         _ => return Err(anyhow!("this object cannot be archived")),
     })
 }
@@ -60,10 +67,29 @@ fn key(kind: &str, hash: Vec<u8>, len: i64, generation: i64) -> Result<ObjectKey
     Ok(match kind {
         "pack" => ObjectKey::Pack(PackHash::from_bytes(hash), u64::try_from(len)?),
         "head" => ObjectKey::Head(Generation::new(u64::try_from(generation)?)?),
-        "manifest" => ObjectKey::CatalogManifest(BlobDigest { hash, len: 0 }),
-        "piece" => ObjectKey::CatalogPiece(BlobDigest { hash, len: 0 }),
+        "manifest" => ObjectKey::CatalogManifest(BlobDigest {
+            hash,
+            len: u64::try_from(len)?,
+        }),
+        "piece" => ObjectKey::CatalogPiece(BlobDigest {
+            hash,
+            len: u64::try_from(len)?,
+        }),
         _ => return Err(anyhow!("invalid delete kind")),
     })
+}
+
+fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
+    if kind == "head" {
+        return format!("heads/{generation}");
+    }
+    let dir = match kind {
+        "pack" => "packs",
+        "manifest" => "catalog-manifests",
+        _ => "catalog-pieces",
+    };
+    let hex = hex::encode(hash);
+    format!("{dir}/{}/{hex}", hex.get(..2).unwrap_or_default())
 }
 
 impl SqliteCatalog {
@@ -96,16 +122,17 @@ impl SqliteCatalog {
             if kind == "pack" {
                 let retiring: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM PackCopies pc JOIN Packs p ON p.pack_id = pc.pack_id
-                     WHERE pc.dest_id = ?1 AND p.hash = ?2 AND pc.state = 'retiring'
+                     WHERE pc.dest_id = ?1 AND p.hash = ?2 AND p.len = ?4 AND pc.state = 'retiring'
                        AND pc.retired_gen <= ?3)",
-                    params![dest, hash.as_slice(), barrier], |row| row.get(0)
+                    params![dest, hash.as_slice(), barrier, len], |row| row.get(0)
                 )?;
                 ensure!(retiring, "pack is not retired behind the barrier");
             }
             tx.execute(
-                "INSERT INTO DeleteIntents (ident, kind, hash, object_len, generation, attempt, barrier_gen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![ident.as_slice(), kind, hash.as_slice(), len, generation, attempt, barrier],
+                "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![ident.as_slice(), kind, physical_name(kind, &hash, generation),
+                    rand::random::<[u8; 16]>().as_slice(), hash.as_slice(), len, generation, attempt, barrier],
             )?;
         }
         tx.commit()?;
@@ -127,7 +154,7 @@ impl SqliteCatalog {
         );
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(
-            "SELECT intent_id, kind, hash, object_len, generation, attempt, barrier_gen, reason
+            "SELECT intent_id, kind, hash, object_len, generation, attempt, barrier_gen, reason, receipt, name, confirmed
              FROM DeleteIntents WHERE ident = ?1 AND active = ?2 AND state = ?3 AND intent_id > ?4
              ORDER BY intent_id LIMIT ?5",
         )?;
@@ -143,13 +170,34 @@ impl SqliteCatalog {
                     row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, bool>(10)?,
                 ))
             },
         )?;
         rows.map(|row| {
-            let (id, kind, hash, len, generation, attempt, barrier, reason) = row?;
+            let (
+                id,
+                kind,
+                hash,
+                len,
+                generation,
+                attempt,
+                barrier,
+                reason,
+                receipt,
+                name,
+                confirmed,
+            ) = row?;
             Ok(DeleteIntent {
                 id,
+                ident,
+                receipt: receipt
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid delete receipt"))?,
+                name,
+                confirmed,
                 key: key(&kind, hash, len, generation)?,
                 attempt,
                 barrier,
@@ -159,42 +207,194 @@ impl SqliteCatalog {
         .collect()
     }
 
-    /// Record a refusal or uncertainty without changing a pending intent.
-    pub(crate) fn note_delete_failure(&self, id: i64, reason: &str) -> Result<()> {
-        self.pool.get()?.execute(
-            "UPDATE DeleteIntents SET reason = ?2 WHERE intent_id = ?1 AND state = 'pending' AND active = 1",
-            params![id, reason],
+    /// Page active work in physical object-name order.
+    pub(crate) fn delete_intents_name_page(
+        &self,
+        ident: [u8; 16],
+        after: Option<(&str, &str, i64)>,
+        limit: i64,
+    ) -> Result<Vec<DeleteIntent>> {
+        ensure!((1..=1000).contains(&limit), "invalid journal page");
+        let (kind, name, id) = after.unwrap_or(("", "", 0));
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "SELECT intent_id, kind, hash, object_len, generation, attempt, barrier_gen, reason, receipt, name, confirmed
+             FROM DeleteIntents WHERE ident = ?1 AND active = 1 AND state = 'pending'
+             AND (kind, name, intent_id) > (?2, ?3, ?4)
+             ORDER BY kind, name, intent_id LIMIT ?5"
         )?;
-        Ok(())
+        let rows = query.query_map(params![ident.as_slice(), kind, name, id, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, bool>(10)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (
+                id,
+                kind,
+                hash,
+                len,
+                generation,
+                attempt,
+                barrier,
+                reason,
+                receipt,
+                name,
+                confirmed,
+            ) = row?;
+            Ok(DeleteIntent {
+                id,
+                ident,
+                receipt: receipt
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid delete receipt"))?,
+                name,
+                key: key(&kind, hash, len, generation)?,
+                attempt,
+                barrier,
+                reason,
+                confirmed,
+            })
+        })
+        .collect()
+    }
+
+    /// Record a refusal or uncertainty without changing a pending intent.
+    pub(crate) fn note_delete_failure(&self, intent: &DeleteIntent, reason: &str) -> Result<()> {
+        self.note_delete_page(std::slice::from_ref(intent), reason)
     }
 
     /// Settle only after the store has proved absence, while the marker is active.
-    pub(crate) fn settle_delete_intent(&self, dest: i64, ident: [u8; 16], id: i64) -> Result<()> {
+    pub(crate) fn settle_delete_intent(&self, dest: i64, intent: &DeleteIntent) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, Vec<u8>)> = tx.query_row(
-            "SELECT kind, hash FROM DeleteIntents WHERE intent_id = ?1 AND ident = ?2
-             AND state = 'pending' AND active = 1
-             AND EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?3 AND ident = ?2 AND kind != 'detached')",
-            params![id, ident.as_slice(), dest], |row| Ok((row.get(0)?, row.get(1)?))
-        ).optional()?;
-        let Some((kind, hash)) = row else {
-            return Err(anyhow!("delete intent is no longer active"));
-        };
-        if kind == "pack" {
-            tx.execute(
-                "UPDATE PackCopies SET state = 'deleted' WHERE dest_id = ?1 AND state = 'retiring'
-                 AND pack_id = (SELECT pack_id FROM Packs WHERE hash = ?2)",
-                params![dest, hash],
-            )?;
-        }
-        tx.execute(
-            "UPDATE DeleteIntents SET state = 'settled', reason = NULL WHERE intent_id = ?1",
-            [id],
-        )?;
+        settle_in(&tx, dest, intent)?;
         tx.commit()?;
         Ok(())
     }
+
+    /// Commit one page of confirmed results in one synced transaction.
+    pub(crate) fn settle_delete_page(
+        &self,
+        dest: i64,
+        page: &[DeleteIntent],
+        outcomes: &[bool],
+    ) -> Result<()> {
+        ensure!(
+            page.len() == outcomes.len() && page.len() <= 1000,
+            "invalid delete results"
+        );
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (intent, confirmed) in page.iter().zip(outcomes) {
+            if *confirmed {
+                settle_in(&tx, dest, intent)?;
+            } else {
+                note_in(&tx, intent, "the delete was denied or unacknowledged")?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_delete_page(&self, page: &[DeleteIntent], outcomes: &[bool]) -> Result<()> {
+        ensure!(
+            page.len() == outcomes.len() && page.len() <= 1000,
+            "invalid delete results"
+        );
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (intent, confirmed) in page.iter().zip(outcomes) {
+            let (kind, hash, len, generation) = fields(&intent.key)?;
+            let changed = tx.execute(
+                "UPDATE DeleteIntents SET confirmed = ?3, reason = CASE WHEN ?3 THEN NULL ELSE 'the delete was denied or unacknowledged' END
+                 WHERE intent_id = ?1 AND receipt = ?2 AND ident = ?4 AND kind = ?5 AND hash = ?6
+                   AND object_len = ?7 AND generation = ?8 AND attempt = ?9
+                   AND state = 'pending' AND active = 1",
+                params![intent.id, intent.receipt.as_slice(), confirmed, intent.ident.as_slice(),
+                    kind, hash.as_slice(), len, generation, intent.attempt],
+            )?;
+            ensure!(changed == 1, "delete intent changed during dispatch");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn note_delete_page(&self, page: &[DeleteIntent], reason: &str) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for intent in page {
+            note_in(&tx, intent, reason)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn note_in(tx: &Transaction<'_>, intent: &DeleteIntent, reason: &str) -> Result<()> {
+    let (kind, hash, len, generation) = fields(&intent.key)?;
+    let changed = tx.execute(
+        "UPDATE DeleteIntents SET reason = ?9 WHERE intent_id = ?1 AND ident = ?2
+         AND receipt = ?3 AND kind = ?4 AND hash = ?5 AND object_len = ?6
+         AND generation = ?7 AND attempt = ?8 AND state = 'pending' AND active = 1",
+        params![
+            intent.id,
+            intent.ident.as_slice(),
+            intent.receipt.as_slice(),
+            kind,
+            hash.as_slice(),
+            len,
+            generation,
+            intent.attempt,
+            reason
+        ],
+    )?;
+    ensure!(
+        changed == 1,
+        "delete intent changed before failure was noted"
+    );
+    Ok(())
+}
+
+fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<()> {
+    let (kind, hash, len, generation) = fields(&intent.key)?;
+    let active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE intent_id = ?1 AND ident = ?2
+         AND receipt = ?3 AND kind = ?4 AND hash = ?5 AND object_len = ?6
+         AND generation = ?7 AND attempt = ?8 AND state = 'pending' AND active = 1)
+         AND EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?9 AND ident = ?2 AND kind != 'detached')",
+        params![intent.id, intent.ident.as_slice(), intent.receipt.as_slice(), kind,
+            hash.as_slice(), len, generation, intent.attempt, dest], |row| row.get(0)
+    )?;
+    ensure!(active, "delete intent is no longer active");
+    if kind == "pack" {
+        let pack_id: Option<i64> = tx
+            .query_row(
+                "SELECT pack_id FROM Packs WHERE hash = ?1 AND len = ?2",
+                params![hash.as_slice(), len],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(pack_id) = pack_id {
+            tx.execute("UPDATE PackCopies SET state = 'deleted' WHERE dest_id = ?1 AND pack_id = ?2 AND state = 'retiring'", params![dest, pack_id])?;
+            super::packs::retain_lost_map(tx, pack_id)?;
+        }
+    }
+    tx.execute(
+        "UPDATE DeleteIntents SET state = 'settled', reason = NULL WHERE intent_id = ?1",
+        [intent.id],
+    )?;
+    Ok(())
 }
 
 pub(super) fn discard_recovered(tx: &Transaction<'_>) -> Result<()> {
@@ -215,9 +415,167 @@ pub(super) fn discard_recovered(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn archive_destination(tx: &Transaction<'_>, dest: i64) -> Result<()> {
+    let ident: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT ident FROM Destinations WHERE dest_id = ?1",
+            [dest],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(ident) = ident else {
+        return Ok(());
+    };
+    let mut after = 0;
+    loop {
+        let page = tx.prepare_cached(
+            "SELECT intent_id FROM DeleteIntents WHERE ident = ?1 AND active = 1 AND intent_id > ?2
+             ORDER BY intent_id LIMIT 64"
+        )?.query_map(params![ident.as_slice(), after], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if page.is_empty() {
+            break;
+        }
+        for id in page {
+            tx.execute(
+                "UPDATE DeleteIntents SET active = 0 WHERE intent_id = ?1",
+                [id],
+            )?;
+            after = id;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_length_and_catalog_key_length_are_preserved() -> Result<()> {
+        let (_dir, catalog, ident, hash) = fixture()?;
+        assert!(
+            catalog
+                .record_delete_intents(1, ident, &[ObjectKey::Pack(hash, 101)], 1, 2)
+                .is_err()
+        );
+        assert!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .is_empty()
+        );
+        let piece = ObjectKey::CatalogPiece(BlobDigest {
+            hash: [3; 32],
+            len: 17,
+        });
+        catalog.record_delete_intents(1, ident, std::slice::from_ref(&piece), 1, 2)?;
+        assert!(
+            matches!(catalog.delete_intents_page(ident, "pending", true, 0, 10)?.as_slice(), [row] if row.key == piece)
+        );
+        let other_length = ObjectKey::CatalogPiece(BlobDigest {
+            hash: [3; 32],
+            len: 18,
+        });
+        assert!(
+            catalog
+                .record_delete_intents(1, ident, &[other_length], 1, 2)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_pages_follow_physical_names_across_insertion_batches() -> Result<()> {
+        let (_dir, catalog, ident, _) = fixture()?;
+        for number in (1..=24).rev() {
+            let mut hash = [0; 32];
+            hash[0] = number;
+            catalog.record_delete_intents(
+                1,
+                ident,
+                &[ObjectKey::CatalogPiece(BlobDigest { hash, len: 10 })],
+                1,
+                2,
+            )?;
+        }
+        let mut after: Option<(String, String, i64)> = None;
+        let mut names = Vec::new();
+        loop {
+            let page = catalog.delete_intents_name_page(
+                ident,
+                after
+                    .as_ref()
+                    .map(|(kind, name, id)| (kind.as_str(), name.as_str(), *id)),
+                5,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(("piece".into(), last.name.clone(), last.id));
+            names.extend(page.into_iter().map(|intent| intent.name));
+        }
+        assert_eq!(names.len(), 24);
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_copy_does_not_pin_its_map() -> Result<()> {
+        let (_dir, catalog, ident, hash) = fixture()?;
+        catalog.pool.get()?.execute(
+            "INSERT INTO Destinations (dest_id, kind, target, ident) VALUES (2, 'filesystem', '/other', ?1)",
+            [[8; 16].as_slice()],
+        )?;
+        catalog.pool.get()?.execute(
+            "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen) VALUES (1, 2, 'verified', 1)",
+            [],
+        )?;
+        catalog.record_delete_intents(1, ident, &[ObjectKey::Pack(hash, 100)], 1, 2)?;
+        let row = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
+        catalog.settle_delete_intent(1, row.first().ok_or_else(|| anyhow!("intent"))?)?;
+        catalog.record_pack_lost(hash, 2)?;
+        catalog.reclaim_orphan_pack(1)?;
+        let count: i64 =
+            catalog
+                .pool
+                .get()?
+                .query_row("SELECT count(*) FROM Packs", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovered_receipt_cannot_settle_a_new_row() -> Result<()> {
+        let (_dir, catalog, ident, _) = fixture()?;
+        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 1, 2)?;
+        let old = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
+        let old = old.first().ok_or_else(|| anyhow!("old intent"))?;
+        {
+            let mut conn = catalog.pool.get()?;
+            let tx = conn.transaction()?;
+            discard_recovered(&tx)?;
+            tx.commit()?;
+        }
+        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(2)?)], 2, 2)?;
+        assert!(catalog.settle_delete_intent(1, old).is_err());
+        assert!(catalog.note_delete_failure(old, "stale").is_err());
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .len(),
+            1
+        );
+        assert!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .first()
+                .is_some_and(|intent| intent.reason.is_none())
+        );
+        Ok(())
+    }
 
     fn fixture() -> Result<(tempfile::TempDir, SqliteCatalog, [u8; 16], PackHash)> {
         let dir = tempfile::tempdir()?;
@@ -250,14 +608,13 @@ mod tests {
         catalog.record_delete_intents(1, ident, &keys, 1, 2)?;
         let first = catalog.delete_intents_page(ident, "pending", true, 0, 1)?;
         assert_eq!(first.len(), 1);
-        let id = first.first().ok_or_else(|| anyhow!("missing intent"))?.id;
-        catalog.note_delete_failure(id, "denied")?;
+        catalog.note_delete_failure(first.first().ok_or_else(|| anyhow!("intent"))?, "denied")?;
         let first = catalog.delete_intents_page(ident, "pending", true, 0, 1)?;
         assert_eq!(
             first.first().and_then(|row| row.reason.as_deref()),
             Some("denied")
         );
-        catalog.settle_delete_intent(1, ident, id)?;
+        catalog.settle_delete_intent(1, first.first().ok_or_else(|| anyhow!("intent"))?)?;
         assert_eq!(
             catalog
                 .delete_intents_page(ident, "pending", true, 0, 2)?
@@ -302,7 +659,11 @@ mod tests {
                 .delete_intents_page(ident, "pending", true, 0, 1000)?
                 .is_empty()
         );
-        assert!(catalog.settle_delete_intent(1, ident, 1).is_err());
+        assert!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .is_empty()
+        );
         let state: String = catalog.pool.get()?.query_row(
             "SELECT state FROM PackCopies WHERE pack_id = 1 AND dest_id = 1",
             [],
@@ -310,10 +671,12 @@ mod tests {
         )?;
         assert_eq!(state, "retiring");
         catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 2, 2)?;
-        catalog
-            .pool
-            .get()?
-            .execute("DELETE FROM Destinations WHERE dest_id = 1", [])?;
+        {
+            let mut conn = catalog.pool.get()?;
+            let tx = conn.transaction()?;
+            super::super::packs::delete_destination(&tx, 1)?;
+            tx.commit()?;
+        }
         assert!(
             catalog
                 .delete_intents_page(ident, "pending", true, 0, 1000)?
@@ -362,14 +725,120 @@ mod tests {
             [
                 (
                     "journal page",
-                    "SELECT intent_id, kind, hash FROM DeleteIntents
+                    "SELECT intent_id, kind, hash, object_len, generation, attempt, barrier_gen, reason, receipt, name, confirmed
+                     FROM DeleteIntents
                      WHERE ident = ?1 AND active = ?2 AND state = ?3 AND intent_id > ?4
                      ORDER BY intent_id LIMIT ?5",
+                    false,
+                ),
+                (
+                    "name page",
+                    "SELECT intent_id, kind, hash, object_len, generation, attempt, barrier_gen, reason, receipt, name, confirmed
+                     FROM DeleteIntents WHERE ident = ?1
+                     AND active = 1 AND state = 'pending' AND (kind, name, intent_id) > (?2, ?3, ?4)
+                     ORDER BY kind, name, intent_id LIMIT ?5",
+                    false,
                 ),
                 (
                     "recovery page",
                     "SELECT intent_id FROM DeleteIntents WHERE intent_id > ?1
                      ORDER BY intent_id LIMIT 64",
+                    false,
+                ),
+                (
+                    "archive page",
+                    "SELECT intent_id FROM DeleteIntents WHERE ident = ?1 AND active = 1 AND intent_id > ?2
+                     ORDER BY intent_id LIMIT 64",
+                    false,
+                ),
+                (
+                    "destination marker",
+                    "SELECT ident FROM Destinations WHERE dest_id = ?1",
+                    false,
+                ),
+                (
+                    "enrollment",
+                    "SELECT EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?1 AND ident = ?2 AND kind != 'detached')",
+                    false,
+                ),
+                (
+                    "edit pending fence",
+                    "SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE active = 1 AND state = 'pending' AND ident != ?1)",
+                    false,
+                ),
+                (
+                    "retiring pack",
+                    "SELECT EXISTS(SELECT 1 FROM PackCopies pc JOIN Packs p ON p.pack_id = pc.pack_id
+                     WHERE pc.dest_id = ?1 AND p.hash = ?2 AND p.len = ?4 AND pc.state = 'retiring'
+                     AND pc.retired_gen <= ?3)",
+                    false,
+                ),
+                (
+                    "settle receipt",
+                    "SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE intent_id = ?1 AND ident = ?2
+                     AND receipt = ?3 AND kind = ?4 AND hash = ?5 AND object_len = ?6
+                     AND generation = ?7 AND attempt = ?8 AND state = 'pending' AND active = 1)
+                     AND EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?9 AND ident = ?2 AND kind != 'detached')",
+                    false,
+                ),
+                (
+                    "pack identity",
+                    "SELECT pack_id FROM Packs WHERE hash = ?1 AND len = ?2",
+                    false,
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn journal_single_row_writes_use_indexes() -> Result<()> {
+        let (_dir, catalog, _, _) = fixture()?;
+        let conn = catalog.pool.get()?;
+        super::super::assert_indexed_queries(
+            &conn,
+            [
+                // Each write is limited to one row by VALUES or a primary-key seek.
+                // SQLite may allocate a fixed-size uniqueness or FK workspace for it.
+                (
+                    "insert intent",
+                    "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    true,
+                ),
+                (
+                    "mark result",
+                    "UPDATE DeleteIntents SET confirmed = ?3, reason = CASE WHEN ?3 THEN NULL ELSE 'the delete was denied or unacknowledged' END
+                     WHERE intent_id = ?1 AND receipt = ?2 AND ident = ?4 AND kind = ?5 AND hash = ?6
+                       AND object_len = ?7 AND generation = ?8 AND attempt = ?9
+                       AND state = 'pending' AND active = 1",
+                    true,
+                ),
+                (
+                    "note failure",
+                    "UPDATE DeleteIntents SET reason = ?9 WHERE intent_id = ?1 AND ident = ?2
+                     AND receipt = ?3 AND kind = ?4 AND hash = ?5 AND object_len = ?6
+                     AND generation = ?7 AND attempt = ?8 AND state = 'pending' AND active = 1",
+                    true,
+                ),
+                (
+                    "settle intent",
+                    "UPDATE DeleteIntents SET state = 'settled', reason = NULL WHERE intent_id = ?1",
+                    true,
+                ),
+                (
+                    "archive intent",
+                    "UPDATE DeleteIntents SET active = 0 WHERE intent_id = ?1",
+                    true,
+                ),
+                (
+                    "discard intent",
+                    "DELETE FROM DeleteIntents WHERE intent_id = ?1",
+                    true,
+                ),
+                (
+                    "settle pack copy",
+                    "UPDATE PackCopies SET state = 'deleted' WHERE dest_id = ?1 AND pack_id = ?2 AND state = 'retiring'",
+                    true,
                 ),
             ],
         )

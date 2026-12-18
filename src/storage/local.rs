@@ -940,6 +940,18 @@ impl BlobStore for LocalStore {
         Ok(())
     }
 
+    async fn delete_batch_confirmed(&self, keys: &[ObjectKey]) -> Result<Vec<bool>> {
+        let (store, keys, hold) = (self.unheld(), keys.to_vec(), self.hold.clone());
+        tokio::task::spawn_blocking(move || {
+            let _hold = hold;
+            keys.iter()
+                .map(|key| store.unlink_object(key).is_ok())
+                .collect()
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     /// Whatever has the name of the object is removed, so that nothing is there
     /// afterwards: a link (and not what it leads to), a pipe. A directory is
     /// left where it is, and is an error: it is in the way of the object, and
@@ -1007,6 +1019,14 @@ impl LocalStore {
     }
 
     fn unlink_object(&self, key: &ObjectKey) -> Result<()> {
+        self.unlink_object_with(key, || Ok(()))
+    }
+
+    fn unlink_object_with(
+        &self,
+        key: &ObjectKey,
+        after_open: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let (components, name) = Self::components(key);
         let Some(mut directory) = self.open_root_to_read()? else {
             return Ok(());
@@ -1020,11 +1040,15 @@ impl LocalStore {
                 }
                 Err(Errno::NOENT) => {
                     sync_directory_fd(&directory, &path, Durability::Strict)?;
-                    return Ok(());
+                    bail!(
+                        "object parent is absent at {}",
+                        escaped_path(&path.join(component))
+                    );
                 }
                 Err(err) => bail!("cannot open {}: {err}", escaped_path(&path.join(component))),
             }
         }
+        after_open()?;
         let object = path.join(&name);
         let look = || rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW);
         match look() {
@@ -1039,8 +1063,23 @@ impl LocalStore {
             Err(err) => bail!("cannot look at {}: {err}", escaped_path(&object)),
         }
         sync_directory_fd(&directory, &path, Durability::Strict)?;
+        let root = self
+            .open_root_to_read()?
+            .context("destination root moved during deletion")?;
+        let current = self
+            .find_directory(root, &components)?
+            .context("object parent moved during deletion")?;
+        let old_stat = rustix::fs::fstat(&directory)?;
+        let new_stat = rustix::fs::fstat(&current)?;
         anyhow::ensure!(
-            matches!(look(), Err(Errno::NOENT)),
+            (old_stat.st_dev, old_stat.st_ino) == (new_stat.st_dev, new_stat.st_ino),
+            "object parent moved during deletion"
+        );
+        anyhow::ensure!(
+            matches!(
+                rustix::fs::statat(&current, name.as_str(), AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            ),
             "cannot confirm absence of {}",
             escaped_path(&object)
         );
@@ -2162,6 +2201,52 @@ mod tests {
         std::fs::remove_file(&head)?;
         store.delete_batch(&[key]).await?;
         assert!(root.path().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replaced_parent_does_not_confirm_archival_absence() -> Result<()> {
+        let (_root, store) = store()?;
+        let key = ObjectKey::CatalogPiece(crate::utils::hash::BlobDigest::of(b"piece"));
+        store
+            .create_spooled(&key, &Spooled::of(b"piece".to_vec()))
+            .await?;
+        let object = store.object_path(&key);
+        let shard = object.parent().context("shard")?;
+        let away = shard.with_extension("away");
+        let result = store.unlink_object_with(&key, || {
+            std::fs::rename(shard, &away)?;
+            std::fs::create_dir(shard)?;
+            std::fs::hard_link(away.join(object.file_name().context("name")?), &object)?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&object)?, b"piece");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_obstructed_delete_does_not_hold_back_its_neighbor() -> Result<()> {
+        let (_root, store) = store()?;
+        let keys = [
+            ObjectKey::Head(Generation::new(40)?),
+            ObjectKey::Head(Generation::new(41)?),
+        ];
+        for key in &keys {
+            store
+                .create_spooled(key, &Spooled::of(b"head".to_vec()))
+                .await?;
+        }
+        let obstructed = store.object_path(keys.get(1).context("second key")?);
+        std::fs::remove_file(&obstructed)?;
+        std::fs::create_dir(&obstructed)?;
+        assert_eq!(store.delete_batch_confirmed(&keys).await?, [true, false]);
+        assert!(
+            !store
+                .object_path(keys.first().context("first key")?)
+                .exists()
+        );
+        assert!(obstructed.is_dir());
         Ok(())
     }
 

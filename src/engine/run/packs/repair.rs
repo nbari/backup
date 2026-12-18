@@ -387,6 +387,9 @@ impl PackRun {
                 .if_open(|work| work.salvaged(pack.hash, target.id))?
                 .flatten();
             if decided == Some(true) {
+                if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
+                    *reclaim = false;
+                }
                 continue;
             }
             if decided == Some(false)
@@ -416,10 +419,11 @@ impl PackRun {
                     return Ok(());
                 }
                 PackEvidence::Damaged(bytes) => {
-                    let complete = (owed || reclaim_orphan.is_some())
+                    let _complete = (owed || reclaim_orphan.is_some())
                         && self.active().contains(&target.id)
                         && self.salvage_holder(pack, target, false, bytes).await?;
-                    if !complete && let Some(reclaim) = reclaim_orphan.as_deref_mut() {
+                    // The old object remains for the delete journal even after salvage.
+                    if let Some(reclaim) = reclaim_orphan.as_deref_mut() {
                         *reclaim = false;
                     }
                 }

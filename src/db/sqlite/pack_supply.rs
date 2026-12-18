@@ -172,7 +172,7 @@ const REPAIR_ALTERNATIVE: &str = concat!(
 
 const UNRECORDED_PACKS: &str = concat!(
     "SELECT p.pack_id, p.hash, p.len FROM Packs AS p WHERE p.pack_id > ?1 AND EXISTS (
-        SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id
+        SELECT 1 FROM PackCopies WHERE pack_id = p.pack_id AND state != 'deleted'
         UNION ALL SELECT 1 FROM WriteIntents WHERE pack_id = p.pack_id
     ) AND ",
     owed_counted_pack!(),
@@ -560,7 +560,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(
             "SELECT pack_id, hash, len FROM Packs WHERE orphaned = 1 AND pack_id > ?1
-             AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = Packs.pack_id)
+             AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = Packs.pack_id AND state != 'deleted')
              AND NOT EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = Packs.pack_id)
              ORDER BY pack_id LIMIT ?2",
         )?;
@@ -724,7 +724,7 @@ impl SqliteCatalog {
         Ok(plan)
     }
 
-    pub(crate) fn retiring_pack_targets(
+    pub(crate) fn old_name_pack_targets(
         &self,
         hash: PackHash,
         targets: &[i64],
@@ -734,7 +734,7 @@ impl SqliteCatalog {
             "SELECT d.value FROM json_each(?2) AS d WHERE EXISTS (
                 SELECT 1 FROM Packs AS p CROSS JOIN PackCopies AS pc
                 ON pc.pack_id = p.pack_id AND pc.dest_id = d.value
-                WHERE p.hash = ?1 AND pc.state = 'retiring'
+                WHERE p.hash = ?1 AND pc.state IN ('retiring', 'deleted')
             )",
         )?;
         let rows = query.query_map(

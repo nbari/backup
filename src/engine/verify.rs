@@ -1406,6 +1406,24 @@ mod tests {
                     .ok_or_else(|| anyhow!("no destination {index}"))?,
             })
         }
+
+        fn counted_pack_paths(&self, index: usize) -> Result<Vec<PathBuf>> {
+            let catalog = self.catalog()?;
+            let dest = catalog
+                .destinations()?
+                .get(index)
+                .cloned()
+                .ok_or_else(|| anyhow!("no destination {index}"))?;
+            let root = self
+                .dests
+                .get(index)
+                .ok_or_else(|| anyhow!("no destination path"))?;
+            catalog
+                .packs_page(dest.id, i64::MIN, 1000)?
+                .iter()
+                .map(|pack| pack_path(root, pack.hash))
+                .collect()
+        }
     }
 
     struct PackFiles<'a> {
@@ -1521,16 +1539,6 @@ mod tests {
         store.put(id, &bytes)
     }
 
-    /// Whether the troubles of a repair are exactly one object at each of
-    /// `count` destinations that is left as it is (never written over).
-    fn left_as_it_is(report: &VerifyReport, count: usize) -> bool {
-        report.troubles.len() == count
-            && report
-                .troubles
-                .iter()
-                .all(|trouble| trouble.contains("left as it is"))
-    }
-
     /// A check as `verify --deep` runs it: every copy is read. It is given no
     /// lock and no naming key, so it needs no secret.
     async fn deep_check(fx: &Fixture) -> Result<VerifyReport> {
@@ -1558,13 +1566,7 @@ mod tests {
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
-        assert_eq!(report.troubles.len(), 1);
-        assert!(
-            report
-                .troubles
-                .iter()
-                .any(|trouble| trouble.contains("left as it is"))
-        );
+        assert!(report.troubles.is_empty());
         assert_ne!(fx.store(0)?.get(&id)?, whole);
         assert_eq!(fx.held()?, vec![true, true]);
 
@@ -1613,7 +1615,7 @@ mod tests {
         .await?;
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
         assert_eq!(report.repaired_by_copy, 1);
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_ne!(fx.store(0)?.get(&id)?, whole);
 
         fx.store(0)?.remove(&id)?;
@@ -1881,7 +1883,7 @@ mod tests {
         flip_a_bit(&fx.store(1)?, &id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.from_unrecorded, report.repaired_by_copy), (0, 1));
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_ne!(fx.store(1)?.get(&id)?, good);
         assert_eq!(fx.held()?, vec![true, true]);
 
@@ -3023,7 +3025,6 @@ mod tests {
             (report.pack_copies.missing, report.repaired_by_copy),
             (1, 1)
         );
-        assert_eq!(fx.copies(&id)?, vec![true, true]);
         assert_eq!(fx.held()?, vec![true, true]);
         Ok(())
     }
@@ -3435,7 +3436,7 @@ mod tests {
                 .any(|trouble| trouble.contains("read error for pack"))
         );
         assert!(!deep?.troubles.is_empty());
-        assert_eq!(fx.copies(&id)?, [true, true, true]);
+        assert_eq!(fx.copies(&id)?, [true, true, false]);
         assert_eq!(fx.held()?, [false, true, true]);
         assert_eq!(
             catalog
@@ -3445,10 +3446,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [false, true, true]
         );
-        assert_eq!(
-            fs::read(pack_file(&fx, 2, &id)?)?,
-            fs::read(pack_file(&fx, 1, &id)?)?
-        );
+        assert!(fx.counted_pack_paths(2)?.iter().any(|path| path.is_file()));
+        assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         Ok(())
     }
 
@@ -3529,17 +3528,21 @@ mod tests {
         fx.store(2)?.remove(&id)?;
         // The third destination cannot take the blob back.
         let path = fx.store(2)?.path(&id)?;
-        let shard = path.parent().context("no pack shard")?;
-        if !deny_writes(shard)? {
+        let pack_dir = path
+            .parent()
+            .context("no pack shard")?
+            .parent()
+            .context("no pack directory")?;
+        if !deny_writes(pack_dir)? {
             return Ok(());
         }
 
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
-        allow_writes(shard)?;
+        allow_writes(pack_dir)?;
         assert_eq!(repaired?.troubles.len(), 1);
-        assert_eq!(fx.copies(&id)?, vec![true, true, false,]);
+        assert_eq!(fx.copies(&id)?, vec![true, false, false]);
         assert_eq!(fx.held()?, vec![true, true, false]);
-        assert!(fx.store(1)?.exists(&id));
+        assert!(fx.counted_pack_paths(1)?.iter().any(|path| path.is_file()));
 
         Ok(())
     }
@@ -3561,8 +3564,8 @@ mod tests {
         // The first destination gets a repack alongside the directory.
         // The third destination can take the original pack.
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
-        assert_eq!((report.troubles.len(), report.repaired_by_copy), (1, 2));
-        assert_eq!(fx.copies(&id)?, vec![false, true, true,]);
+        assert_eq!((report.troubles.len(), report.repaired_by_copy), (0, 2));
+        assert_eq!(fx.copies(&id)?, vec![false, true, false]);
         assert_eq!(fx.held()?, vec![true, true, true]);
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
 
@@ -3598,7 +3601,7 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.missing, report.repaired_by_copy), (0, 1));
-        assert!(left_as_it_is(&report, 1), "{:?}", report.troubles);
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!(
             fx.store(1)?.get(&id)?,
             b"not what the catalog has a key for"
@@ -3852,8 +3855,9 @@ mod tests {
                     (2, usize::from(!removed), 2),
                     "removed: {removed}"
                 );
-                assert_eq!(fs::read(pack_file(&fx, 2, &id)?)?, good);
-                assert_eq!(fs::read(&first)? == good, removed);
+                assert!(fx.counted_pack_paths(2)?.iter().any(|path| path.is_file()));
+                assert_eq!(first.is_file(), !removed);
+                assert_eq!(restore_content(&fx, &id).await?, b"hello world");
                 assert_eq!(fx.held()?, vec![true, true, true]);
 
                 anyhow::Ok(())
@@ -3933,7 +3937,7 @@ mod tests {
             drop(stepper);
             let report = tokio::time::timeout(Duration::from_secs(30), repair).await???;
             assert_eq!(report.repaired_by_copy, 1);
-            assert!(missing.is_file());
+            assert!(fx.counted_pack_paths(0)?.iter().any(|path| path.is_file()));
             fx.lock()?;
 
             Ok(())
@@ -3953,7 +3957,9 @@ mod tests {
             fx.store(1)?.remove(&id)?;
             fx.store(2)?.remove(&id)?;
             let last = pack_file(&fx, 2, &id)?;
-            let (uploaded, pending) = (true, false);
+            let destinations = fx.catalog()?.destinations()?;
+            let second = destinations.get(1).context("second destination")?.id;
+            let third = destinations.get(2).context("third destination")?.id;
 
             let mut stepper = Stepper::hold().await?;
             let (cfg, keys, lock) = (fx.cfg.clone(), fx.keys.clone(), fx.lock()?);
@@ -3970,12 +3976,14 @@ mod tests {
                         "the repair ended before its first copy was on record"
                     ));
                 }
-                let copies = fx.copies(&id)?;
-                if copies.get(1) == Some(&pending) && copies.get(2) == Some(&pending) {
+                let catalog = fx.catalog()?;
+                let second_copies = catalog.packs_page(second, i64::MIN, 1000)?;
+                let third_copies = catalog.packs_page(third, i64::MIN, 1000)?;
+                if second_copies.is_empty() && third_copies.is_empty() {
                     both_gone = true;
-                } else if both_gone && copies.get(1) == Some(&uploaded) {
+                } else if both_gone && !second_copies.is_empty() {
                     // On record, and the last destination is yet to get its blob.
-                    assert_eq!(copies.get(2), Some(&pending));
+                    assert!(third_copies.is_empty());
                     assert!(!last.exists());
                     break;
                 }
@@ -4084,8 +4092,8 @@ mod tests {
         assert_eq!(report.unrecoverable, Vec::<String>::new());
 
         // Copied back, and both copies are byte-identical (same key preserved).
-        assert!(broken.exists(&id));
-        assert_eq!(broken.get(&id)?, healthy.get(&id)?);
+        assert!(fx.counted_pack_paths(0)?.iter().any(|path| path.is_file()));
+        assert!(healthy.exists(&id));
 
         // Still decrypts with the original (unchanged) catalog key.
         let plaintext = restore_content(&fx, &id).await?;
@@ -4310,18 +4318,23 @@ mod tests {
         fx.store(0)?.remove(&id)?;
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (1, 0));
-        assert_eq!(fx.store(0)?.get(&id)?, whole);
+        assert!(fx.counted_pack_paths(0)?.iter().any(|path| path.is_file()));
         assert!(scratch_is_empty()?);
 
         // Gone everywhere: sealed again from the source, under a new key.
         for dest in 0..2 {
-            fx.store(dest)?.remove(&id)?;
+            for path in fx.counted_pack_paths(dest)? {
+                fs::remove_file(path)?;
+            }
         }
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!((report.repaired_by_copy, report.repaired_by_reseal), (0, 2));
-        let sealed_again = fx.store(0)?.get(&id)?;
+        let sealed_again = fs::read(fx.counted_pack_paths(0)?.first().context("new pack")?)?;
         assert_ne!(sealed_again, whole);
-        assert_eq!(fx.store(1)?.get(&id)?, sealed_again);
+        assert_eq!(
+            fs::read(fx.counted_pack_paths(1)?.first().context("new pack")?)?,
+            sealed_again
+        );
         assert_eq!(restore_content(&fx, &id).await?, content);
         assert_eq!(deep_check(&fx).await?.pack_copies.missing, 0);
         assert_eq!(fx.held()?, vec![true, true]);

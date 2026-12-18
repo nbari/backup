@@ -458,19 +458,19 @@ impl PackRun {
         if selection.whole && self.repair {
             let hash = PackHash::from_bytes(spool.digest().hash);
             let targets = selection.targets.clone();
-            let retiring = self
+            let old_name = self
                 .recorder
-                .call(move |catalog| catalog.retiring_pack_targets(hash, &targets))
+                .call(move |catalog| catalog.old_name_pack_targets(hash, &targets))
                 .await?;
             let ordinary = selection
                 .targets
                 .iter()
                 .copied()
-                .filter(|target| !retiring.contains(target))
+                .filter(|target| !old_name.contains(target))
                 .collect::<Vec<_>>();
-            self.batch_selection(batches, spool, &retiring, &selection.entries)
+            self.batch_selection(batches, spool, &old_name, &selection.entries)
                 .await?;
-            self.write_backfill(spool, ordinary).await
+            self.resalt_backfill(spool, &ordinary).await
         } else if selection.whole {
             self.resalt_backfill(spool, &selection.targets).await
         } else {
@@ -622,13 +622,6 @@ impl PackRun {
             self.write_copies(&mut writes, &spool, &to).await?;
         }
         Ok(())
-    }
-
-    pub(super) async fn write_backfill(&self, spool: &Spooled, mut to: Vec<i64>) -> Result<()> {
-        let mut writes = self.writer.lock().await;
-        let active = self.active();
-        to.retain(|dest| active.contains(dest));
-        self.write_copies(&mut writes, spool, &to).await
     }
 
     async fn holder_failed(

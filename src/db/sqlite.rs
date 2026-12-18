@@ -89,7 +89,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 36 allowed whole-file publication alongside paged publication.
 /// Format 39 records pruned versions, retiring copies and publication barriers.
 /// Format 40 preserves entry IDs across retention. Format 41 journals deletes.
-pub(crate) const CATALOG_FORMAT: i64 = 41;
+/// Format 42 records physical delete names and non-reusable receipts.
+pub(crate) const CATALOG_FORMAT: i64 = 42;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -3196,7 +3197,7 @@ fn unmoved_disk(tx: &Connection, destinations: &[&String], adding: bool) -> Resu
         }
         let records: bool = tx.query_row(
             "SELECT floor_gen > 0 OR acked_gen > 0
-                 OR EXISTS (SELECT 1 FROM PackCopies WHERE dest_id = ?1)
+                 OR EXISTS (SELECT 1 FROM PackCopies WHERE dest_id = ?1 AND state != 'deleted')
                  OR EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1)
                  OR EXISTS (SELECT 1 FROM HeldVersions WHERE dest_id = ?1)
                  OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1)
@@ -4566,14 +4567,34 @@ fn record_unread<'a>(
 }
 
 #[cfg(test)]
-pub(crate) fn assert_indexed_queries<'a>(
+pub(crate) trait IndexedQuery<'a> {
+    fn parts(self) -> (&'a str, &'a str, bool);
+}
+
+#[cfg(test)]
+impl<'a> IndexedQuery<'a> for (&'a str, &'a str) {
+    fn parts(self) -> (&'a str, &'a str, bool) {
+        (self.0, self.1, false)
+    }
+}
+
+#[cfg(test)]
+impl<'a> IndexedQuery<'a> for (&'a str, &'a str, bool) {
+    fn parts(self) -> (&'a str, &'a str, bool) {
+        self
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_indexed_queries<'a, Q: IndexedQuery<'a>>(
     conn: &Connection,
-    queries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    queries: impl IntoIterator<Item = Q>,
 ) -> Result<()> {
     use anyhow::Context as _;
 
     let mut failures = Vec::new();
-    for (name, query) in queries {
+    for item in queries {
+        let (name, query, fixed) = item.parts();
         let mut explained = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
             .with_context(|| format!("cannot explain {name}"))?;
@@ -4589,10 +4610,9 @@ pub(crate) fn assert_indexed_queries<'a>(
         let mut rows = explained.raw_query();
         while let Some(row) = rows.next()? {
             let op: String = row.get(1)?;
-            if matches!(
-                op.as_str(),
-                "OpenEphemeral" | "SorterOpen" | "OpenAutoindex"
-            ) {
+            if matches!(op.as_str(), "SorterOpen" | "OpenAutoindex")
+                || (op == "OpenEphemeral" && !fixed)
+            {
                 failures.push(format!("{name}: {op}"));
             }
         }

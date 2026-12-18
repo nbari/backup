@@ -29,7 +29,13 @@ impl S3Store {
         names.dedup();
         let mut confirmed = vec![false; names.len()];
         let mut offset = 0;
-        for names in names.chunks(DeleteObjects::MAX_OBJECTS) {
+        // Small sparse pages keep each confirmation window around its own key.
+        let width = if names.len() <= 4 {
+            1
+        } else {
+            DeleteObjects::MAX_OBJECTS
+        };
+        for names in names.chunks(width) {
             let page = self.remove_page(names).await?;
             for found in page {
                 if let Some(slot) = confirmed.get_mut(offset) {
@@ -62,12 +68,14 @@ impl S3Store {
             write!(payload, "<Object><Key>{name}</Key></Object>")?;
         }
         payload.push_str("<Quiet>false</Quiet></Delete>");
-        let (result, versioned) = self
-            .retrying(Op::Delete, &what, || async {
-                let (_, xml) = self.xml_response(&request, Some(&payload), false).await?;
-                delete_result(&xml)
-            })
-            .await?;
+        // A timed-out POST may have reached the provider. The caller fences
+        // the marker and tip again before it can send another batch.
+        let (result, versioned) = async {
+            let (_, xml) = self.xml_response(&request, Some(&payload), false).await?;
+            delete_result(&xml)
+        }
+        .await
+        .map_err(|kind| self.error(Op::Delete, what, kind))?;
         let invalid = |why| self.error(Op::Delete, what, Kind::Protocol(why));
         let first = names
             .first()
@@ -485,26 +493,27 @@ mod tests {
             store.put(key, b"head").await?;
         }
         let [first, middle, last] = keys.each_ref().map(|key| store.name(key));
-        let response = format!(
-            "<DeleteResult><Deleted><Key>{first}</Key></Deleted>\
-             <Error><Key>{middle}</Key><Code>AccessDenied</Code></Error>\
-             <Deleted><Key>{last}</Key></Deleted></DeleteResult>"
-        );
-        let removed = [first, last];
+        let denied = middle.clone();
+        let denied_in_hook = denied.clone();
+        let names = [first, middle, last];
         mock.hook(move |request, state| {
             if !request.query.contains_key("delete") {
                 return None;
             }
-            for name in &removed {
+            let name = names.iter().find(|name| request.body.windows(name.len()).any(|part| part == name.as_bytes()))?;
+            let response = if *name == denied_in_hook {
+                format!("<DeleteResult><Error><Key>{name}</Key><Code>AccessDenied</Code></Error></DeleteResult>")
+            } else {
                 state.objects.remove(name);
-            }
-            Some(Reply::new(200).body(response.clone()).into())
+                format!("<DeleteResult><Deleted><Key>{name}</Key></Deleted></DeleteResult>")
+            };
+            Some(Reply::new(200).body(response).into())
         });
         assert_eq!(
             store.delete_batch_confirmed(&keys).await?,
             [true, false, true]
         );
-        assert!(mock.state().objects.contains_key(&middle));
+        assert!(mock.state().objects.contains_key(&denied));
         Ok(())
     }
 
@@ -584,6 +593,112 @@ mod tests {
             );
             assert_eq!(store.get(&key, None).await?, b"live");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_malformed_time_past_the_window_does_not_confirm_absence() -> Result<()> {
+        let (mock, store) = store().await?;
+        let key = ObjectKey::Head(Generation::new(10)?);
+        store.put(&key, b"live").await?;
+        let name = store.name(&key);
+        let later = store.name(&ObjectKey::Head(Generation::new(11)?));
+        mock.hook(move |request, _| {
+            if request.query.contains_key("delete") {
+                return Some(Reply::new(200).body(format!(
+                    "<DeleteResult><Deleted><Key>{name}</Key></Deleted></DeleteResult>"
+                )).into());
+            }
+            let start = request.query.get("start-after")?;
+            let prefix = request.query.get("prefix")?;
+            Some(Reply::new(200).body(format!(
+                "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><MaxKeys>1000</MaxKeys>\
+                 <KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><StartAfter>{start}</StartAfter>\
+                 <Contents><Key>{later}</Key><LastModified>bad</LastModified><ETag>\"etag\"</ETag><Size>1</Size></Contents>\
+                 </ListBucketResult>"
+            )).into())
+        });
+        assert!(
+            store
+                .delete_batch_confirmed(std::slice::from_ref(&key))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.get(&key, None).await?, b"live");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_archival_post_is_sent_once() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let (mock, store) = store().await?;
+        let key = ObjectKey::Head(Generation::new(19)?);
+        store.put(&key, b"live").await?;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let seen = sent.clone();
+        mock.hook(move |request, _| {
+            request.query.contains_key("delete").then(|| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                Reply::error(503, "ServiceUnavailable").into()
+            })
+        });
+        assert!(
+            store
+                .delete_batch_confirmed(std::slice::from_ref(&key))
+                .await
+                .is_err()
+        );
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert_eq!(store.get(&key, None).await?, b"live");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_sparse_deletes_do_not_list_every_live_piece_between_them() -> Result<()> {
+        use crate::utils::hash::BlobDigest;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let (mock, store) = store().await?;
+        let make = |number: u32| -> Result<ObjectKey> {
+            let mut hash = [0; 32];
+            hash.get_mut(..4)
+                .ok_or_else(|| anyhow::anyhow!("hash prefix"))?
+                .copy_from_slice(&number.to_be_bytes());
+            Ok(ObjectKey::CatalogPiece(BlobDigest { hash, len: 1 }))
+        };
+        {
+            let mut state = mock.state();
+            for number in 0..2100 {
+                state
+                    .objects
+                    .insert(store.name(&make(number)?), b"live".to_vec());
+            }
+        }
+        let first = make(0)?;
+        let last = make(2099)?;
+        let listed = Arc::new(AtomicUsize::new(0));
+        let count = listed.clone();
+        let prefix = store.root().as_str().to_owned();
+        mock.add_hook(move |request, _| {
+            if request
+                .query
+                .get("start-after")
+                .is_some_and(|start| start.starts_with(&prefix) && start.contains("catalog-pieces"))
+            {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        });
+        assert_eq!(
+            store.delete_batch_confirmed(&[first, last]).await?,
+            [true, true]
+        );
+        assert_eq!(listed.load(Ordering::Relaxed), 2);
         Ok(())
     }
 

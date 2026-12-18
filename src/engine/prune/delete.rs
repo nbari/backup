@@ -8,8 +8,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
-/// Dispatch one page at a time. A failure preserves every intent whose
-/// absence the store has not proved.
+/// Dispatch name-ordered pages, then settle checked results after a fresh fence.
 pub(crate) async fn resume(
     catalog: &SqliteCatalog,
     dest: &Destination,
@@ -20,46 +19,120 @@ pub(crate) async fn resume(
         .ident
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
     let held = store.pinned().await?;
-    let mut after = 0;
+    let mut cursor: Option<(String, String, i64)> = None;
+    let mut denied = false;
     loop {
-        let page = catalog.delete_intents_page(ident, "pending", true, after, 1000)?;
-        if page.is_empty() {
-            return Ok(());
+        let first = name_page(catalog, ident, cursor.as_ref())?;
+        if first.is_empty() {
+            break;
         }
-        let pinned = fence(catalog, dest, &held, key).await?;
-        let keys: Vec<_> = page.iter().map(|intent| intent.key.clone()).collect();
-        let outcomes = match pinned.delete_batch_confirmed(&keys).await {
-            Ok(outcomes) => outcomes,
+        let pinned = match fence(catalog, dest, &held, key).await {
+            Ok(pinned) => pinned,
             Err(error) => {
-                let reason = format!("{error:#}");
-                for intent in &page {
-                    catalog.note_delete_failure(intent.id, &reason)?;
-                }
+                note_all(catalog, ident, &format!("{error:#}"))?;
                 return Err(error);
             }
         };
-        ensure!(
-            outcomes.len() == page.len(),
-            "store returned the wrong number of delete results"
-        );
-        fence(catalog, dest, &pinned, key).await?;
-        let mut denied = false;
-        for (intent, confirmed) in page.into_iter().zip(outcomes) {
-            if confirmed {
-                catalog.settle_delete_intent(dest.id, ident, intent.id)?;
-            } else {
+        let start = cursor.clone();
+        let mut next = Some(first);
+        // At most ten thousand keys are covered by one dispatch fence.
+        for _ in 0..10 {
+            let page = match next.take() {
+                Some(page) => page,
+                None => name_page(catalog, ident, cursor.as_ref())?,
+            };
+            let Some(last) = page.last() else {
+                break;
+            };
+            cursor = Some(cursor_of(last));
+            let keys: Vec<_> = page.iter().map(|intent| intent.key.clone()).collect();
+            let outcomes = match pinned.delete_batch_confirmed(&keys).await {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    catalog.note_delete_page(&page, &format!("{error:#}"))?;
+                    return Err(error);
+                }
+            };
+            if outcomes.len() != page.len() {
                 catalog
-                    .note_delete_failure(intent.id, "the delete was denied or unacknowledged")?;
-                denied = true;
+                    .note_delete_page(&page, "store returned the wrong number of delete results")?;
+                anyhow::bail!("store returned the wrong number of delete results");
             }
-            after = intent.id;
+            denied |= outcomes.iter().any(|answer| !answer);
+            catalog.mark_delete_page(&page, &outcomes)?;
         }
-        ensure!(
-            !denied,
-            "{}: one or more deletes remain pending",
-            dest.label()
-        );
+        if let Err(error) = fence(catalog, dest, &pinned, key).await {
+            note_all(catalog, ident, &format!("{error:#}"))?;
+            return Err(error);
+        }
+        let end = cursor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("empty delete phase"))?;
+        let mut settling = start;
+        loop {
+            let page = name_page(catalog, ident, settling.as_ref())?;
+            let page: Vec<_> = page
+                .into_iter()
+                .take_while(|row| cursor_of(row) <= *end)
+                .collect();
+            let Some(last) = page.last() else {
+                break;
+            };
+            settling = Some(cursor_of(last));
+            let outcomes: Vec<_> = page.iter().map(|intent| intent.confirmed).collect();
+            catalog.settle_delete_page(dest.id, &page, &outcomes)?;
+        }
     }
+    ensure!(
+        !denied,
+        "{}: one or more deletes remain pending",
+        dest.label()
+    );
+    Ok(())
+}
+
+fn name_page(
+    catalog: &SqliteCatalog,
+    ident: [u8; 16],
+    cursor: Option<&(String, String, i64)>,
+) -> Result<Vec<crate::db::sqlite::DeleteIntent>> {
+    catalog.delete_intents_name_page(
+        ident,
+        cursor.map(|(kind, name, id)| (kind.as_str(), name.as_str(), *id)),
+        1000,
+    )
+}
+
+fn cursor_of(intent: &crate::db::sqlite::DeleteIntent) -> (String, String, i64) {
+    (
+        kind_of(&intent.key).to_owned(),
+        intent.name.clone(),
+        intent.id,
+    )
+}
+
+fn kind_of(key: &crate::storage::ObjectKey) -> &'static str {
+    use crate::storage::ObjectKey;
+    match key {
+        ObjectKey::Pack(..) => "pack",
+        ObjectKey::Head(..) => "head",
+        ObjectKey::CatalogManifest(..) => "manifest",
+        ObjectKey::CatalogPiece(..) => "piece",
+        _ => "",
+    }
+}
+
+fn note_all(catalog: &SqliteCatalog, ident: [u8; 16], reason: &str) -> Result<()> {
+    let mut cursor: Option<(String, String, i64)> = None;
+    loop {
+        let page = name_page(catalog, ident, cursor.as_ref())?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        cursor = Some(cursor_of(last));
+        catalog.note_delete_page(&page, reason)?;
+    }
+    Ok(())
 }
 
 async fn fence(
@@ -88,10 +161,186 @@ mod tests {
             testing::TempRoot,
             wkey,
         },
-        storage::{Namespace, ObjectKey, spool::Spooled},
+        storage::{
+            Namespace, ObjectKey,
+            s3::mock::{self, Reply},
+            spool::Spooled,
+        },
         utils::hash::BlobDigest,
     };
     use anyhow::Context;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn interleaved_journal_batches_use_contiguous_confirmation_windows() -> Result<()> {
+        let root = TempRoot::new()?;
+        let cfg = root.path().join("cfg");
+        let src = root.path().join("src");
+        std::fs::create_dir(&cfg)?;
+        std::fs::create_dir(&src)?;
+        let prefix = format!("delete-cost-{:016x}", rand::random::<u64>());
+        created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![format!("s3://mock/bucket/{prefix}")],
+        })?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("destination")?;
+        let ident = dest.ident.context("marker")?;
+        for group in 0..6_u32 {
+            let keys = (0..1000_u32)
+                .map(|slot| -> Result<ObjectKey> {
+                    let mut hash = [0; 32];
+                    hash.get_mut(..4)
+                        .context("hash prefix")?
+                        .copy_from_slice(&(slot * 6 + group).to_be_bytes());
+                    Ok(ObjectKey::CatalogPiece(BlobDigest { hash, len: 1 }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            catalog.record_delete_intents(dest.id, ident, &keys, 1, 0)?;
+        }
+        let namespace = Namespace::of(&catalog.public_key()?);
+        let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let lists = Arc::new(AtomicUsize::new(0));
+        let (sent, listed) = (deletes.clone(), lists.clone());
+        mock::shared().0.add_hook(move |request, _| {
+            if request.query.contains_key("delete")
+                && request
+                    .body
+                    .windows(prefix.len())
+                    .any(|part| part == prefix.as_bytes())
+            {
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+            if request
+                .query
+                .get("prefix")
+                .is_some_and(|value| value.contains(&prefix) && value.contains("catalog-pieces"))
+            {
+                listed.fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        });
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        resume(&catalog, &dest, &store, &keys.catalog_key).await?;
+        assert_eq!(deletes.load(Ordering::Relaxed), 6);
+        assert!(lists.load(Ordering::Relaxed) <= 7);
+        assert!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 1)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_is_not_retried_after_the_marker_changes() -> Result<()> {
+        let root = TempRoot::new()?;
+        let cfg = root.path().join("cfg");
+        let src = root.path().join("src");
+        std::fs::create_dir(&cfg)?;
+        std::fs::create_dir(&src)?;
+        let one = format!("retry-one-{:016x}", rand::random::<u64>());
+        let two = format!("retry-two-{:016x}", rand::random::<u64>());
+        created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![
+                format!("s3://mock/bucket/{one}"),
+                format!("s3://mock/bucket/{two}"),
+            ],
+        })?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .find(|dest| dest.target.contains(&one))
+            .context("first destination")?;
+        let ident = dest.ident.context("marker")?;
+        let namespace = Namespace::of(&catalog.public_key()?);
+        let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
+        let piece = ObjectKey::CatalogPiece(BlobDigest::of(b"piece"));
+        store
+            .create_spooled(&piece, &Spooled::of(b"piece".to_vec()))
+            .await?;
+        catalog.record_delete_intents(dest.id, ident, std::slice::from_ref(&piece), 1, 0)?;
+        let mock = mock::shared().0.clone();
+        let (marker_name, foreign, piece_name) = {
+            let state = mock.state();
+            let marker_name = state
+                .objects
+                .keys()
+                .find(|name| name.starts_with(&one) && name.ends_with("/destination"))
+                .context("first marker name")?
+                .clone();
+            let foreign = state
+                .objects
+                .iter()
+                .find(|(name, _)| name.starts_with(&two) && name.ends_with("/destination"))
+                .context("second marker")?
+                .1
+                .clone();
+            let piece_name = state
+                .objects
+                .keys()
+                .find(|name| name.starts_with(&one) && name.contains("catalog-pieces"))
+                .context("piece name")?
+                .clone();
+            (marker_name, foreign, piece_name)
+        };
+        let posts = Arc::new(AtomicUsize::new(0));
+        let seen = posts.clone();
+        mock.add_hook(move |request, state| {
+            if !request.query.contains_key("delete")
+                || !request
+                    .body
+                    .windows(one.len())
+                    .any(|bytes| bytes == one.as_bytes())
+            {
+                return None;
+            }
+            let number = seen.fetch_add(1, Ordering::Relaxed);
+            if number == 0 {
+                state.objects.insert(marker_name.clone(), foreign.clone());
+                return Some(Reply::error(503, "ServiceUnavailable").into());
+            }
+            state.objects.remove(&piece_name);
+            Some(Reply::new(200).body("<DeleteResult/>").into())
+        });
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        assert!(
+            resume(&catalog, &dest, &store, &keys.catalog_key)
+                .await
+                .is_err()
+        );
+        assert_eq!(posts.load(Ordering::Relaxed), 1);
+        assert!(store.head(&piece).await?.is_some());
+        assert!(
+            resume(&catalog, &dest, &store, &keys.catalog_key)
+                .await
+                .is_err()
+        );
+        assert_eq!(posts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)?
+                .len(),
+            1
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_stopped_delete_resumes_from_each_durable_boundary() -> Result<()> {

@@ -188,11 +188,9 @@ fn object_page(mut xml: Vec<u8>) -> Result<ListBucketResult, Kind> {
     })?;
     let page: ListBucketResult =
         quick_xml::de::from_reader(xml.as_slice()).map_err(|_| INVALID_LISTING)?;
-    if page
-        .contents
-        .iter()
-        .any(|entry| !super::is_etag(&entry.e_tag) || entry.last_modified.trim().is_empty())
-    {
+    if page.contents.iter().any(|entry| {
+        !super::is_etag(&entry.e_tag) || entry.last_modified.parse::<jiff::Timestamp>().is_err()
+    }) {
         return Err(INVALID_LISTING);
     }
     Ok(page)

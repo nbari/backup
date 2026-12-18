@@ -200,6 +200,10 @@ denial and uncertain proof; only confirmed absence settles a row. A settled
 pack copy is `deleted` until its map is removed. A removed destination's
 intents become inactive, and recovery drops them in pages with the retiring
 rows. Run and repair do not dispatch archival deletes.
+A complete, well-formed provider listing that falsely reports absence cannot
+be detected by the deletion check. A writer that can rename within a disk
+destination can replace an object between inspection and unlink; deletion
+never follows a link or removes a directory.
 
 Before sealing a missing chunk from source, run looks for a counted copy in
 the catalog. Backfill tries counted locations in destination order, then
@@ -209,8 +213,9 @@ destination order, then by pack ID. Both take a pack whole when the target
 needs more than half its bytes. For a whole selection, both try counted
 holders in destination order until a whole read succeeds, then read ranges
 for the chunks still owed. Backfill starts with the holder that selected
-the pack. It gives a verified whole pack a fresh salt. Repair can write a
-counted whole pack by name where no retiring row blocks it.
+the pack. It gives a verified whole pack a fresh salt. Repair gives every
+counted whole transfer a fresh salt. Only exact write-intent reconciliation
+may confirm a pack at its old name.
 For partial selections, both read the needed encodings in merged ranges,
 check each encoding digest, and batch verified encodings under a fresh salt.
 Repair records late losses in scratch and revisits packs that could cover

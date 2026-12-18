@@ -101,7 +101,7 @@ queries! {
         SELECT p.pack_id, p.hash, p.len, 9223372036854775807, 0,
         EXISTS (SELECT 1 FROM RestoreBindings b WHERE NOT EXISTS (
             SELECT 1 FROM PackCopies pc WHERE pc.pack_id = p.pack_id
-                AND pc.dest_id = b.catalog
+                AND pc.dest_id = b.catalog AND pc.state != 'deleted'
         ) AND NOT EXISTS (SELECT 1 FROM RestoreTried t WHERE t.hash = p.hash
             AND t.dest = b.source AND t.tier = 2))
         FROM RestoreLocations loc CROSS JOIN Packs p ON p.pack_id = loc.pack GROUP BY loc.pack";

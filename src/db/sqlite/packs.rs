@@ -356,7 +356,8 @@ impl SqliteCatalog {
         holds_records(&tx, dest_id)?;
         let (pack_id, _) = pack_at(&tx, hash)?;
         let counted: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2)",
+            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2
+             AND state IN ('uploaded', 'verified'))",
             params![pack_id, dest_id],
             |row| row.get(0),
         )?;
@@ -366,6 +367,16 @@ impl SqliteCatalog {
             ))
             .into());
         }
+        let reserved: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2
+             AND state IN ('retiring', 'deleted'))",
+            params![pack_id, dest_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !reserved,
+            "Cannot write pack {hash}: its old name is reserved there"
+        );
         let attempt = match intent_at(&tx, pack_id, dest_id)? {
             Some((attempt, false)) => attempt,
             Some((_, true)) => {
@@ -459,7 +470,7 @@ impl SqliteCatalog {
         let released = tx
             .prepare_cached(
                 "UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1
-             AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
              AND NOT EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)",
             )?
             .execute([pack_id])?;
@@ -769,10 +780,10 @@ fn delete_intent(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<()> {
     Ok(())
 }
 
-fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
+pub(super) fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
     conn.prepare_cached(
         "UPDATE Packs SET orphaned = 1 WHERE pack_id = ?1 AND orphaned = 0
-         AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)",
+         AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')",
     )?
     .execute([pack_id])?;
     Ok(())
@@ -782,7 +793,7 @@ fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
 fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
     let needed: bool = tx
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)
+            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
              OR EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)
              OR EXISTS (SELECT 1 FROM Packs WHERE pack_id = ?1 AND orphaned = 1)",
         )?
@@ -794,6 +805,8 @@ fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
         .prepare_cached("DELETE FROM PackEntries WHERE pack_id = ?1 RETURNING enc_id")?
         .query_map([pack_id], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.prepare_cached("DELETE FROM PackCopies WHERE pack_id = ?1 AND state = 'deleted'")?
+        .execute([pack_id])?;
     tx.prepare_cached("DELETE FROM Packs WHERE pack_id = ?1")?
         .execute([pack_id])?;
     let mut delete_encoding = tx.prepare_cached(
@@ -858,6 +871,7 @@ pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<(
         }
         after = last;
     }
+    super::delete_intents::archive_destination(tx, dest_id)?;
     tx.execute("DELETE FROM Destinations WHERE dest_id = ?1", [dest_id])?;
     Ok(())
 }
