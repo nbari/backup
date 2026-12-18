@@ -222,10 +222,13 @@ mod tests {
             {
                 sent.fetch_add(1, Ordering::Relaxed);
             }
-            if request
-                .query
-                .get("prefix")
-                .is_some_and(|value| value.contains(&prefix) && value.contains("catalog-pieces"))
+            // A confirmation window lists under the namespace from the name
+            // before its first key.
+            if request.query.contains_key("start-after")
+                && request
+                    .query
+                    .get("prefix")
+                    .is_some_and(|value| value.contains(&prefix))
             {
                 listed.fetch_add(1, Ordering::Relaxed);
             }
@@ -234,7 +237,7 @@ mod tests {
         let keys = wkey::cached_keys(&cfg, "t")?;
         resume(&catalog, &dest, &store, &keys.catalog_key).await?;
         assert_eq!(deletes.load(Ordering::Relaxed), 6);
-        assert!(lists.load(Ordering::Relaxed) <= 7);
+        assert_eq!(lists.load(Ordering::Relaxed), 6);
         assert!(
             catalog
                 .delete_intents_page(ident, "pending", true, 0, 1)?
