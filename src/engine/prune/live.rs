@@ -106,8 +106,10 @@ pub(crate) async fn run(
     };
     let outlets = admitted.outlets()?;
     let mut prune = Prune::new(&publisher, &outlets, &catalog);
-    prune.execute(request, now, &mut emit).await?;
+    // What was removed before a later step failed is still told.
+    let done = prune.execute(request, now, &mut emit).await;
     emit(Event::Summary(&prune.summary))?;
+    done?;
     anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
     Ok(())
 }
@@ -124,6 +126,7 @@ async fn already_clean(
     let mut work = false;
     preview_with_limits(
         &admitted.catalog,
+        publisher.scratch.directory(),
         request.policy,
         &request.limits,
         now,
@@ -229,8 +232,14 @@ impl<'a> Prune<'a> {
                 self.summary.retention_pending = Some(format!("{error:#}"));
             }
         } else if active {
-            self.summary.retention_pending =
-                Some("earlier work must settle before applying the policy".into());
+            self.summary.retention_pending = Some(
+                if stopped.is_empty() {
+                    "earlier work must settle before applying the policy"
+                } else {
+                    "a destination with stopped work must settle before applying the policy"
+                }
+                .into(),
+            );
         }
         if !old_work || (apply_policy && self.has_pack_work()?) {
             emit(Event::Phase(

@@ -5,7 +5,10 @@ use crate::{
     },
     db::sqlite::PruneRecord,
     engine::{
-        prune::{self, Event, RepackLimits, Request, Retention, open_catalog, preview_with_limits},
+        prune::{
+            self, Event, RepackLimits, Request, Retention, open_catalog, preview_scratch,
+            preview_with_limits,
+        },
         publish::preview_closure,
     },
     storage::{ObjectKey, spool::Scratch},
@@ -135,17 +138,25 @@ fn print_preview(
     output: &mut impl Write,
 ) -> Result<()> {
     let catalog = open_catalog(&globals.home, name)?;
-    let scratch = Scratch::ready(std::env::temp_dir())?;
+    let directory = preview_scratch(&globals.home)?;
+    let scratch = Scratch::ready(directory.path())?;
     let mut any_expired = false;
     writeln!(output, "Prune dry run for \"{name}\"")?;
     writeln!(
         output,
         "Policy candidates after settlement, based on the catalog (reconciled writes may change these estimates)."
     )?;
-    preview_with_limits(&catalog, policy, limits, Timestamp::now(), |record| {
-        any_expired |= matches!(record, PruneRecord::Version { .. });
-        preview_record(record, (&globals.home, name), &scratch, output)
-    })?;
+    preview_with_limits(
+        &catalog,
+        directory.path(),
+        policy,
+        limits,
+        Timestamp::now(),
+        |record| {
+            any_expired |= matches!(record, PruneRecord::Version { .. });
+            preview_record(record, (&globals.home, name), &scratch, output)
+        },
+    )?;
     if !any_expired {
         writeln!(output, "No versions would be removed.")?;
     }

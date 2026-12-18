@@ -102,13 +102,16 @@ impl SqliteCatalog {
             .query_row(NO_HISTORY_OR_HEADS, [], |r| r.get(0))?)
     }
 
+    /// The mark goes in a file of the caller's private scratch directory,
+    /// never in the system's temporary directory: it grows with the catalog.
     pub(crate) fn preview_prune(
         &self,
+        scratch: &std::path::Path,
         limits: Option<&RepackLimits>,
         mut keep: impl FnMut(i64, bool) -> Result<bool>,
         mut visit: impl FnMut(PruneRecord) -> Result<()>,
     ) -> Result<()> {
-        let file = tempfile::NamedTempFile::new()?;
+        let file = tempfile::NamedTempFile::new_in(scratch)?;
         let mut db = Connection::open_in_memory()?;
         self.attach_work(&db)?;
         retention::prepare_mark(&db, file.path())?;
@@ -355,6 +358,35 @@ mod tests {
     }
 
     #[test]
+    fn prune_preview_keeps_its_mark_in_the_scratch_it_is_given() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let path = tmp.path().join("t.db");
+        SqliteCatalog::initialize(&path)?;
+        Connection::open(&path)?.execute(
+            "INSERT INTO Destinations (dest_id, kind, target, ident)
+             VALUES (1, 'filesystem', '/one', zeroblob(16))",
+            [],
+        )?;
+        let entries = || Ok::<_, anyhow::Error>(std::fs::read_dir(scratch.path())?.count());
+        let mut during = 0;
+        SqliteCatalog::open_to_read(&path)?.preview_prune(
+            scratch.path(),
+            Some(&RepackLimits::default()),
+            |_, _| Ok(true),
+            |_| {
+                during = entries()?;
+                Ok(())
+            },
+        )?;
+        // The mark is a file of the caller's directory while the preview
+        // reads, and is gone with it.
+        assert_eq!(during, 1);
+        assert_eq!(entries()?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn prune_preview_uses_one_snapshot_across_a_concurrent_commit() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("t.db");
@@ -376,6 +408,7 @@ mod tests {
         let reader = SqliteCatalog::open_to_read(&path)?;
         let mut destinations = Vec::new();
         reader.preview_prune(
+            tmp.path(),
             Some(&RepackLimits::default()),
             |_, _| Ok(false),
             |row| {

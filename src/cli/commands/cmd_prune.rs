@@ -4,7 +4,7 @@ use std::{path::PathBuf, time::Duration};
 
 pub fn command() -> Command {
     let mut command = Command::new("prune")
-        .about("Preview which backup versions would expire")
+        .about("Remove expired versions and reclaim their space (preview with --dry-run)")
         .arg(
             Arg::new("name")
                 .help("Name of the backup")

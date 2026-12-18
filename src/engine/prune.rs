@@ -72,6 +72,29 @@ pub(crate) fn open_catalog(config: &Path, name: &str) -> Result<SqliteCatalog> {
     SqliteCatalog::open_to_read(&path)
 }
 
+/// A private directory for the scratch of a dry run: in the configuration
+/// directory, where a later command reports what a killed one left, or in the
+/// system's temporary directory when that one cannot be written.
+pub(crate) fn preview_scratch(config: &Path) -> Result<tempfile::TempDir> {
+    let make = |base: &Path| {
+        tempfile::Builder::new()
+            .prefix(crate::engine::scratch::SCRATCH_PREFIX)
+            .tempdir_in(base)
+    };
+    match make(config) {
+        Ok(directory) => Ok(directory),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Ok(make(&std::env::temp_dir())?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[cfg(test)]
 fn preview(
     catalog: &SqliteCatalog,
@@ -79,11 +102,20 @@ fn preview(
     now: Timestamp,
     emit: impl FnMut(PruneRecord) -> Result<()>,
 ) -> Result<()> {
-    preview_with_limits(catalog, policy, &RepackLimits::default(), now, emit)
+    let scratch = tempfile::tempdir()?;
+    preview_with_limits(
+        catalog,
+        scratch.path(),
+        policy,
+        &RepackLimits::default(),
+        now,
+        emit,
+    )
 }
 
 pub(crate) fn preview_with_limits(
     catalog: &SqliteCatalog,
+    scratch: &Path,
     policy: &Retention,
     limits: &RepackLimits,
     now: Timestamp,
@@ -91,6 +123,7 @@ pub(crate) fn preview_with_limits(
 ) -> Result<()> {
     let mut selection = Selection::new(policy, now);
     catalog.preview_prune(
+        scratch,
         selection.active().then_some(limits),
         |time, latest| selection.keep(time, latest),
         emit,
@@ -220,6 +253,30 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dry_run_keeps_its_scratch_in_the_configuration_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let config = tempfile::tempdir()?;
+        let scratch = preview_scratch(config.path())?;
+        assert_eq!(scratch.path().parent(), Some(config.path()));
+        let name = scratch.path().file_name().and_then(|name| name.to_str());
+        assert!(name.is_some_and(|name| name.starts_with(".backup-scratch-")));
+        let place = scratch.path().to_path_buf();
+        drop(scratch);
+        assert!(!place.try_exists()?);
+
+        // A configuration directory that cannot be written still gets a
+        // preview: the scratch then goes to the system's directory.
+        std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o500))?;
+        let elsewhere = preview_scratch(config.path())?;
+        let fell_back = elsewhere.path().parent() != Some(config.path());
+        drop(elsewhere);
+        std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700))?;
+        // Root writes anywhere, and then the directory itself is used.
+        assert!(fell_back || rustix::process::geteuid().is_root());
+        Ok(())
+    }
     use rusqlite::Connection;
 
     fn kept(policy: &Retention) -> Result<Vec<i64>> {

@@ -497,7 +497,11 @@ proof even without a policy. A failure at one destination does not stop
 another destination from cleaning up its catalog. A failed proof of credit
 or surviving data keeps the pack deletes that depend on it pending.
 
-`prune --dry-run` uses one read-only catalog snapshot and private scratch.
+`prune --dry-run` uses one read-only catalog snapshot and private scratch
+(a `.backup-scratch-*` directory in the configuration directory, or in the
+system's temporary directory when that one cannot be written; the mark of a
+preview is a file there, as is the one a live prune makes before it decides
+that nothing is to do).
 It streams expired versions, pack candidates and repack input costs, recorded
 work and the pins in available local closure evidence. It opens no destination
 and takes no writer lock. Live prune reports expired versions, deleted packs
