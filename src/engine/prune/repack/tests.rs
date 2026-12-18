@@ -192,6 +192,7 @@ impl Backup {
             &outlets,
             true,
             before_write,
+            &mut OrphanSummary::default(),
         )
         .await
         .map(|_| ())

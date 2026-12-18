@@ -384,7 +384,9 @@ each destination has enough data for the versions to keep. If retiring a
 pack would leave it short, prune copies the needed chunks into new packs
 and confirms the replacements. It publishes a current catalog if needed,
 then removes expired versions from the history and marks the selected pack
-copies for retirement.
+copies for retirement. A prune with a retention rule also reclaims packs
+left behind by recovery once it identifies their copies and proves that
+counted copies cover the kept data.
 Prune examines at most 64 candidate heads at or above the recorded floor
 and requires manual removal if all 64 are conclusively invalid and more
 candidates remain.
@@ -441,8 +443,9 @@ even if that version falls outside the window.
 of versions that would expire, pack keys and byte counts by destination,
 repack input costs, packs pinned by the repack limits, pending writes,
 publications, retirements and deletes. It also shows recorded catalog
-credit, publication barriers, any unreferenced metadata the policy would
-clear, and the objects pinned by available local catalog evidence. The
+credit, publication barriers, unreferenced metadata the policy would
+clear, the number of known orphan packs to look for, and the objects
+pinned by available local catalog evidence. The
 policy estimate is for the work after settlement. Reconciling a stopped
 write can change the estimate. The preview takes no
 writer lock and opens no destination.

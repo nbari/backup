@@ -6,7 +6,7 @@ use rusqlite::{Connection, Transaction, params};
 
 mod retention;
 mod retire_packs;
-pub(crate) use retention::{RepackLimits, RetentionMark};
+pub(crate) use retention::{OrphanSummary, RepackLimits, RetentionMark};
 pub(crate) use retire_packs::PackRetirements;
 
 pub(crate) struct PlannedPrune {
@@ -79,6 +79,7 @@ pub(crate) enum PruneRecord {
         barrier: i64,
     },
     Unreferenced,
+    OrphanCandidates(u64),
     Pack {
         label: String,
         hash: PackHash,
@@ -189,6 +190,11 @@ impl SqliteCatalog {
         if let Some(limits) = limits {
             retention::fill_mark(&tx, &mut keep)?;
             retention::plan_repack(&tx, limits)?;
+            let orphans: i64 =
+                tx.query_row(retention::orphans::CANDIDATE_COUNT, [], |r| r.get(0))?;
+            if orphans > 0 {
+                visit(PruneRecord::OrphanCandidates(u64::try_from(orphans)?))?;
+            }
             if tx.query_row(UNREFERENCED, [], |r| r.get::<_, bool>(0))? {
                 visit(PruneRecord::Unreferenced)?;
             }
@@ -248,7 +254,8 @@ fn visit_destinations(
 }
 
 const MARK_WORK: &str = "SELECT EXISTS (SELECT 1 FROM mark.Expired)
-    OR EXISTS (SELECT 1 FROM mark.Retire)";
+    OR EXISTS (SELECT 1 FROM mark.Retire)
+    OR EXISTS (SELECT 1 FROM mark.Orphans)";
 const UNREFERENCED: &str = "SELECT EXISTS (
     SELECT 1 FROM Contents AS c
     WHERE NOT EXISTS (SELECT 1 FROM mark.LiveContents AS live WHERE live.content_id = c.content_id)

@@ -11,6 +11,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
+pub(super) mod orphans;
+pub(crate) use orphans::OrphanSummary;
 mod proof;
 mod repack;
 pub(crate) use repack::RepackLimits;
@@ -132,6 +134,7 @@ pub(super) fn prepare_mark(conn: &Connection, scratch: &Path) -> Result<()> {
     attach_mark(conn, scratch)?;
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(proof::SCHEMA)?;
+    conn.execute_batch(orphans::SCHEMA)?;
     Ok(())
 }
 
@@ -166,7 +169,7 @@ pub(super) fn fill_mark(
         Ok(())
     })?;
     tx.execute_batch(MARK)?;
-    Ok(())
+    orphans::candidates(tx)
 }
 
 fn check_ready(conn: &Connection) -> Result<()> {
@@ -286,8 +289,10 @@ impl RetentionMark {
             tx.query_row("SELECT EXISTS (SELECT 1 FROM mark.Retire)", [], |row| {
                 row.get(0)
             })?;
-        if changed || retiring {
-            apply_barrier(&tx, latest, retiring)?;
+        let orphan_retirements: bool =
+            tx.query_row(orphans::HAS_RETIREMENTS, [], |row| row.get(0))?;
+        if changed || retiring || orphan_retirements {
+            apply_barrier(&tx, latest, retiring, orphan_retirements)?;
         }
         tx.commit()?;
         Ok(())
@@ -312,7 +317,12 @@ fn check_snapshot(conn: &Connection, expected: i64) -> Result<Option<i64>> {
     Ok(latest)
 }
 
-fn apply_barrier(tx: &Transaction<'_>, latest: Option<i64>, retiring: bool) -> Result<()> {
+fn apply_barrier(
+    tx: &Transaction<'_>,
+    latest: Option<i64>,
+    retiring: bool,
+    orphan_retirements: bool,
+) -> Result<()> {
     // A stopped first run with no head has no old closure to supersede.
     let needs_barrier = latest.is_some()
         || tx.query_row(
@@ -321,7 +331,7 @@ fn apply_barrier(tx: &Transaction<'_>, latest: Option<i64>, retiring: bool) -> R
             [],
             |row| row.get::<_, bool>(0),
         )?;
-    if needs_barrier || retiring {
+    if needs_barrier || retiring || orphan_retirements {
         let (catalog, floor): (i64, i64) = tx.query_row(
             "SELECT catalog_gen, (SELECT coalesce(max(floor_gen), 0) FROM Destinations)
              FROM Generations",
@@ -335,6 +345,9 @@ fn apply_barrier(tx: &Transaction<'_>, latest: Option<i64>, retiring: bool) -> R
         let generation = catalog + 1;
         if retiring {
             retire(tx, generation)?;
+        }
+        if orphan_retirements {
+            orphans::retire(tx, generation)?;
         }
         if needs_barrier {
             tx.execute(

@@ -1115,7 +1115,6 @@ async fn live_prune_recovery_from_retiring_image_repairs_twice_without_creating_
 }
 
 #[tokio::test]
-#[ignore = "recovery erases the marker-specific retirement evidence; a new policy does not yet inventory orphan maps for fresh retirement"]
 async fn live_prune_reclaims_a_recovered_orphan_only_under_a_new_policy() -> Result<()> {
     let (mut backup, original, cfg, admin) = recovered_without_debt().await?;
     backup.cfg = cfg;
@@ -1754,3 +1753,5 @@ async fn prune_head_report_keeps_the_blocked_reason_if_retained_evidence_fails()
     );
     Ok(())
 }
+
+mod orphans;

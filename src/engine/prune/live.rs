@@ -2,7 +2,7 @@
 
 use super::{Retention, Selection, heads, mark, packs, preflight, repack, sweep};
 use crate::{
-    db::sqlite::{PlannedPrune, RepackLimits, SqliteCatalog},
+    db::sqlite::{OrphanSummary, PlannedPrune, RepackLimits, SqliteCatalog},
     engine::{
         lock::CatalogLock,
         publish::{self, Evidence, Outlet, Published, Publisher, Troubles},
@@ -33,6 +33,7 @@ pub(crate) enum Event<'a> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Summary {
     pub versions: u64,
+    pub orphans: OrphanSummary,
     pub destinations: Vec<DestinationSummary>,
     pub retention_pending: Option<String>,
 }
@@ -294,6 +295,7 @@ impl<'a> Prune<'a> {
             self.outlets,
             request.deep,
             |_| Ok(()),
+            &mut self.summary.orphans,
         )
         .await?;
         Ok(())

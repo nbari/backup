@@ -42,7 +42,7 @@ pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::PruneRecord;
-pub(crate) use prune::{PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
+pub(crate) use prune::{OrphanSummary, PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
 /// The catalog format, kept in `PRAGMA user_version`. A catalog with any

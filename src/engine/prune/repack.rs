@@ -2,7 +2,8 @@
 
 use crate::{
     db::sqlite::{
-        CreditedPublication, Destination, PackToCheck, RepackLimits, RetentionMark, SqliteCatalog,
+        CreditedPublication, Destination, OrphanSummary, PackToCheck, RepackLimits, RetentionMark,
+        SqliteCatalog,
     },
     engine::{
         destination::{Tip, pin_for_prune},
@@ -26,6 +27,7 @@ pub(super) async fn retire(
     outlets: &[Outlet<'_>],
     deep: bool,
     before_write: impl Fn(PackHash) -> Result<()>,
+    orphans: &mut OrphanSummary,
 ) -> Result<u64> {
     let mut mark = build_mark()?;
     mark.select_repack(limits)?;
@@ -35,6 +37,7 @@ pub(super) async fn retire(
             .with_context(|| format!("Checking packs at {}", outlet.name))?;
     }
     mark.check_current()?;
+    *orphans = mark.check_orphan_survivors()?;
     let replacing = Replacing {
         publisher,
         outlets,
@@ -93,6 +96,7 @@ async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, deep: bool) -> 
         .lock()
         .map_err(|_| anyhow::anyhow!("Pack inventory stopped"))?
         .execute_batch("COMMIT")?;
+    mark.identify_orphan_objects(outlet.dest_id)?;
     let mut after = i64::MIN;
     loop {
         let page = mark.witness_page(outlet.dest_id, after)?;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    db::sqlite::RepackLimits,
+    db::sqlite::{OrphanSummary, RepackLimits},
     engine::{
         create::{CreateBackupRequest, created},
         destination::{Admitted, admit},
@@ -178,6 +178,7 @@ impl Backup {
             &pass.outlets()?,
             false,
             |_| Ok(()),
+            &mut OrphanSummary::default(),
         )
         .await
         .map(|_| ())

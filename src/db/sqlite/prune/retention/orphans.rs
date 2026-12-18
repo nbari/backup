@@ -1,0 +1,185 @@
+//! Identify uncounted packs left by recovery and retire their known copies.
+
+use super::RetentionMark;
+use crate::db::sqlite::check::pages;
+use anyhow::Result;
+use rusqlite::{Connection, Transaction, params};
+
+pub(super) const SCHEMA: &str = "
+    CREATE TABLE mark.OrphanDeletePins (hash BLOB PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE mark.Orphans (pack_id INTEGER PRIMARY KEY);
+    CREATE TABLE mark.OrphanObjects (
+        pack_id INTEGER, dest_id INTEGER, PRIMARY KEY (pack_id, dest_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE mark.OrphansWithoutSurvivors (pack_id INTEGER PRIMARY KEY);";
+
+const HAS_ORPHANS: &str = "SELECT EXISTS (SELECT 1 FROM Packs WHERE orphaned = 1)";
+
+const PIN_DELETES: &str = "INSERT OR IGNORE INTO mark.OrphanDeletePins
+    SELECT hash FROM DeleteIntents WHERE active = 1 AND kind = 'pack'";
+
+const CANDIDATES: &str = "INSERT INTO mark.Orphans
+    SELECT p.pack_id FROM Packs AS p WHERE p.orphaned = 1
+      AND NOT EXISTS (SELECT 1 FROM PackCopies AS pc
+          WHERE pc.pack_id = p.pack_id AND pc.state != 'deleted')
+      AND NOT EXISTS (SELECT 1 FROM WriteIntents AS w WHERE w.pack_id = p.pack_id)
+      AND NOT EXISTS (SELECT 1 FROM mark.OrphanDeletePins AS pin WHERE pin.hash = p.hash)";
+
+pub(in crate::db::sqlite::prune) const CANDIDATE_COUNT: &str = "SELECT count(*) FROM mark.Orphans";
+
+const FIND_OBJECTS: &str = "INSERT INTO mark.OrphanObjects
+    SELECT o.pack_id, ?3 FROM mark.Orphans AS o
+    CROSS JOIN Packs AS p USING (pack_id)
+    CROSS JOIN mark.Inventory AS i ON i.hash = p.hash AND i.len = p.len
+    WHERE o.pack_id BETWEEN ?1 AND ?2";
+
+const FIND_MISSING_SURVIVORS: &str = "INSERT OR IGNORE INTO mark.OrphansWithoutSurvivors
+    SELECT o.pack_id FROM mark.OrphanObjects AS o
+    WHERE o.pack_id BETWEEN ?1 AND ?2 AND EXISTS (
+        SELECT 1 FROM PackEntries AS pe
+        CROSS JOIN Encodings AS e USING (enc_id)
+        CROSS JOIN mark.LiveChunks AS live USING (chunk_id)
+        WHERE pe.pack_id = o.pack_id AND NOT EXISTS (
+            SELECT 1 FROM Encodings AS other
+            CROSS JOIN PackEntries AS mapped USING (enc_id)
+            CROSS JOIN PackCopies AS pc USING (pack_id)
+            WHERE other.chunk_id = live.chunk_id AND pc.dest_id = o.dest_id
+              AND pc.state IN ('uploaded', 'verified')
+        )
+    )";
+
+const LEFT_ORPHANS: &str = "SELECT
+    (SELECT count(*) FROM mark.OrphansWithoutSurvivors),
+    (SELECT count(*) FROM mark.Orphans AS o WHERE NOT EXISTS (
+        SELECT 1 FROM mark.OrphanObjects AS found WHERE found.pack_id = o.pack_id
+    ))";
+
+pub(super) const HAS_RETIREMENTS: &str = "SELECT EXISTS (
+    SELECT 1 FROM mark.OrphanObjects AS o WHERE NOT EXISTS (
+        SELECT 1 FROM mark.OrphansWithoutSurvivors AS missing WHERE missing.pack_id = o.pack_id
+    )
+)";
+
+const RETIRING_OBJECTS: &str = "SELECT o.pack_id, o.dest_id FROM mark.OrphanObjects AS o
+    WHERE o.pack_id BETWEEN ?1 AND ?2 AND NOT EXISTS (
+        SELECT 1 FROM mark.OrphansWithoutSurvivors AS missing WHERE missing.pack_id = o.pack_id
+    )
+    ORDER BY o.pack_id, o.dest_id";
+
+const RETIRE: &str = "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, retired_gen)
+    VALUES (?1, ?2, 'retiring', ?3, ?3)
+    ON CONFLICT (pack_id, dest_id) DO UPDATE SET state = excluded.state,
+        recorded_gen = excluded.recorded_gen, retired_gen = excluded.retired_gen,
+        uploaded_at = NULL, verified_at = NULL
+    WHERE PackCopies.state = 'deleted'";
+
+const CLEAR_ORPHAN: &str = "UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1";
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OrphanSummary {
+    pub(crate) without_survivors: u64,
+    pub(crate) unidentified: u64,
+}
+
+pub(super) fn candidates(tx: &Transaction<'_>) -> Result<()> {
+    if tx.query_row(HAS_ORPHANS, [], |row| row.get::<_, bool>(0))? {
+        tx.execute(PIN_DELETES, [])?;
+        tx.execute(CANDIDATES, [])?;
+    }
+    Ok(())
+}
+
+impl RetentionMark {
+    pub(crate) fn identify_orphan_objects(&self, dest: i64) -> Result<()> {
+        // A retiring row grants no holding or seal. The complete inventory
+        // identifies the name to delete, and the deletion gate reads the
+        // counted survivors of every affected live chunk.
+        orphan_pages(&self.conn, |first, last| {
+            self.conn
+                .prepare_cached(FIND_OBJECTS)?
+                .execute(params![first, last, dest])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn check_orphan_survivors(&self) -> Result<OrphanSummary> {
+        // Keep the whole orphan map available to repair if any identified
+        // copy is still needed. Settling its last retirement removes the map.
+        orphan_pages(&self.conn, |first, last| {
+            self.conn
+                .prepare_cached(FIND_MISSING_SURVIVORS)?
+                .execute(params![first, last])?;
+            Ok(())
+        })?;
+        let (without_survivors, unidentified): (i64, i64) =
+            self.conn
+                .query_row(LEFT_ORPHANS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(OrphanSummary {
+            without_survivors: u64::try_from(without_survivors)?,
+            unidentified: u64::try_from(unidentified)?,
+        })
+    }
+}
+
+pub(super) fn retire(tx: &Transaction<'_>, generation: i64) -> Result<()> {
+    let mut objects = tx.prepare_cached(RETIRING_OBJECTS)?;
+    let mut insert = tx.prepare_cached(RETIRE)?;
+    let mut clear = tx.prepare_cached(CLEAR_ORPHAN)?;
+    orphan_pages(tx, |first, last| {
+        let mut rows = objects.query(params![first, last])?;
+        let mut previous = None;
+        while let Some(row) = rows.next()? {
+            let pack = row.get::<_, i64>(0)?;
+            let dest = row.get::<_, i64>(1)?;
+            let changed = insert.execute(params![pack, dest, generation])?;
+            anyhow::ensure!(
+                changed == 1,
+                "Orphan pack {pack} already has a copy at destination {dest}"
+            );
+            if previous != Some(pack) {
+                clear.execute([pack])?;
+                previous = Some(pack);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn orphan_pages(conn: &Connection, visit: impl FnMut(i64, i64) -> Result<()>) -> Result<()> {
+    pages(conn, "mark.Orphans", "pack_id", visit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::sqlite::{RepackLimits, SqliteCatalog, assert_indexed_queries};
+
+    #[test]
+    fn prune_orphan_mark_uses_indexed_scratch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+        let file = tempfile::NamedTempFile::new_in(temp.path())?;
+        let conn = Connection::open(catalog.db_path())?;
+        super::super::prepare_mark(&conn, file.path())?;
+        super::super::plan_repack(&conn, &RepackLimits::default())?;
+        assert_indexed_queries(
+            &conn,
+            [
+                HAS_ORPHANS,
+                PIN_DELETES,
+                CANDIDATES,
+                CANDIDATE_COUNT,
+                FIND_OBJECTS,
+                FIND_MISSING_SURVIVORS,
+                LEFT_ORPHANS,
+                HAS_RETIREMENTS,
+                RETIRING_OBJECTS,
+                CLEAR_ORPHAN,
+            ]
+            .map(|sql| (sql, sql)),
+        )?;
+        // PackCopies' state CHECK builds a lookup of four string literals.
+        // The statement itself writes exactly one row by its primary key.
+        assert_indexed_queries(&conn, [("retire one orphan copy", RETIRE, true)])
+    }
+}

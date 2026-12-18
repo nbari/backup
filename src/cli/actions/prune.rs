@@ -77,6 +77,20 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
             if let Some(reason) = &summary.retention_pending {
                 writeln!(output, "Retention pending ({reason})")?;
             }
+            if summary.orphans.without_survivors > 0 {
+                writeln!(
+                    output,
+                    "Kept {} orphaned pack(s) because live chunks lack counted survivors. Run verify --repair.",
+                    summary.orphans.without_survivors
+                )?;
+            }
+            if summary.orphans.unidentified > 0 {
+                writeln!(
+                    output,
+                    "Kept {} orphaned pack map(s) because no destination listed the object at its recorded length.",
+                    summary.orphans.unidentified
+                )?;
+            }
             for at in &summary.destinations {
                 writeln!(
                     output,
@@ -202,6 +216,9 @@ fn preview_record(
                     "  Retention requires publication through generation {barrier}"
                 )?;
             }
+        }
+        PruneRecord::OrphanCandidates(count) => {
+            writeln!(output, "Would look for {count} orphaned pack(s).")?;
         }
         PruneRecord::Unreferenced => writeln!(
             output,

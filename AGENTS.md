@@ -254,9 +254,10 @@ fresh-salted packs. Repair leaves its old object and map as fallback and
 finishes checked replacements before probing another object. Only exact
 write-intent reconciliation counts a found pack by its old name.
 A conflicting object stays in place and on record, and the same
-encodings are proposed again under a fresh pack name. Only `verify --repair`
-searches for pack objects with neither a counted copy nor a write intent,
-such as packs left on a destination that was removed and added again.
+encodings are proposed again under a fresh pack name. `verify --repair` searches for pack objects with neither a counted copy nor
+a write intent, such as packs left on a destination that was removed and
+added again. Prune inventories objects for known orphan maps when it applies
+a retention rule.
 Verification pages through pack copies and owed chunks. The size check reads
 a mismatched object before treating the length as damage.
 `--deep` hashes the whole pack. A sink error or an uncertain read preserves
@@ -490,8 +491,13 @@ earlier retirements and delete intents. With a positive rule it marks the
 union of kept versions using one time, always keeps the latest completed
 ID, checks counted coverage, repacks selected mixed copies and confirms their
 baseline before committing retention. The expired IDs remain as pruned rows
-to preserve interval endpoints. Each destination keeps enough counted data
-to restore the kept versions. Prune publishes retirement barriers, removes
+to preserve interval endpoints. With a rule, prune also retires known orphan
+objects listed at their recorded length, excluding packs pinned by a write
+or active delete intent or by a live chunk without counted coverage.
+The same transaction clears the orphan flag for those retirements. Repair
+handles orphan maps whose objects were absent or could not be identified.
+Each destination keeps enough counted data to restore the kept versions.
+Prune publishes retirement barriers, removes
 older heads, sweeps unreachable catalog objects, and proves retiring packs
 can go. Each pass uses the same marker-pinned stores. If the survivor proof
 requires newer retained catalogs, prune can repeat those stages within two
@@ -506,7 +512,8 @@ system's temporary directory when that one cannot be written; the mark of a
 preview is a file there, as is the one a live prune makes before it decides
 that nothing is to do).
 It streams expired versions, pack candidates and repack input costs, recorded
-work and the pins in available local closure evidence. It opens no destination
+work, the number of known orphan packs to look for, and the pins in available
+local closure evidence. It opens no destination
 and takes no writer lock. Live prune reports expired versions, deleted packs
 and bytes, heads removed, catalog objects swept, and why work remains. Age
 alone is a successful deferral. Unsettled work that needs attention returns
