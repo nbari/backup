@@ -9,7 +9,9 @@ use super::{Outlet, PublicationDir, Publisher, Troubles, open_kept_file, state, 
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, Refused, SqliteCatalog},
     engine::catalog_pages::{Piece, head::Head, send_list::PieceList, state::State},
-    storage::{AlreadyThere, BlobStore, Generation, ObjectKey, spool::Spooled},
+    storage::{
+        AlreadyThere, BlobCopy, BlobStore, Generation, ObjectKey, check_object, spool::Spooled,
+    },
     utils::{format::escaped_path, hash::BlobDigest},
 };
 use anyhow::{Result, anyhow};
@@ -57,6 +59,9 @@ pub(super) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) ->
 enum Failed {
     LostState,
     LostBytes,
+    /// A piece of the credited catalog that the attempt inherits is missing
+    /// or damaged at the destination.
+    LostPiece,
     Conflict(anyhow::Error),
     Refused(anyhow::Error),
     Uncertain(anyhow::Error),
@@ -76,6 +81,9 @@ impl Failed {
             Self::LostState | Self::LostBytes if resuming => return None,
             Self::LostState => "its publication state is missing or invalid".to_owned(),
             Self::LostBytes => "its kept publication bytes are missing or invalid".to_owned(),
+            Self::LostPiece => "a piece of the catalog published there before is missing or \
+                                damaged; the next publication sends the whole catalog"
+                .to_owned(),
             Self::Conflict(err) => format!("another object has its name there: {err:#}"),
             Self::Refused(err) | Self::Uncertain(err) => format!("{err:#}"),
         };
@@ -190,6 +198,15 @@ async fn record_failure(
             publisher
                 .recorder
                 .call(move |records| records.require_fresh_publication(dest))
+                .await?;
+        }
+        // What the destination has of the credited catalog is no base for
+        // another one: the attempt is given up, the closures retained there
+        // are not valid, and the next publication inherits nothing.
+        Failed::LostPiece => {
+            publisher
+                .recorder
+                .call(move |records| records.distrust_closures(dest))
                 .await?;
         }
         Failed::LostBytes | Failed::Conflict(_) | Failed::Refused(_) => {
@@ -528,21 +545,12 @@ async fn finish(
                 Ok(piece) => piece.sealed,
                 Err(failure) => return Ok(Some(failure)),
             };
-            let read = outlet
-                .store
-                .get_whole_into(
-                    &ObjectKey::CatalogPiece(piece),
-                    piece.len,
-                    publisher.scratch.bounded_spool(0),
-                )
-                .await;
-            match read {
-                Ok(bytes) => {
-                    if bytes.finish().digest() != piece {
-                        return Ok(Some(Failed::LostBytes));
-                    }
-                }
-                Err(err) => return Ok(Some(Failed::Uncertain(err))),
+            // The object is hashed as it is read, and kept nowhere.
+            let found = check_object(outlet.store, &ObjectKey::CatalogPiece(piece), piece).await;
+            match found {
+                Ok(BlobCopy::Blob(())) => {}
+                Ok(BlobCopy::Damaged | BlobCopy::Gone) => return Ok(Some(Failed::LostPiece)),
+                Ok(BlobCopy::Unread(err)) | Err(err) => return Ok(Some(Failed::Uncertain(err))),
             }
         }
     }

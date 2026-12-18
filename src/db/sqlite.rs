@@ -1304,17 +1304,7 @@ impl SqliteCatalog {
     pub(crate) fn prune_barrier_met(&self, dest_id: i64) -> Result<bool> {
         let conn = self.pool.get()?;
         conn.query_row(
-            "SELECT prune_barrier_gen = 0 OR EXISTS (
-               SELECT 1 FROM PublicationHeads older
-               WHERE older.dest_id = d.dest_id AND older.retained = 1
-                 AND older.closure_valid = 1 AND older.gen >= max(
-                   d.prune_barrier_gen,
-                   coalesce((SELECT max(seal_gen) FROM HeldVersions
-                             WHERE dest_id = d.dest_id), 0))
-                 AND EXISTS (SELECT 1 FROM PublicationHeads newer
-                   WHERE newer.dest_id = d.dest_id AND newer.retained = 1
-                     AND newer.closure_valid = 1 AND newer.gen > older.gen))
-             FROM Destinations d WHERE d.dest_id = ?1",
+            &format!("SELECT NOT {BARRIER_PENDING} FROM Destinations AS d WHERE d.dest_id = ?1"),
             [dest_id],
             |row| row.get(0),
         )
@@ -1354,6 +1344,33 @@ impl SqliteCatalog {
             "UPDATE PublicationHeads SET closure_valid = 0
              WHERE dest_id = ?1 AND gen =
                (SELECT acked_gen FROM Destinations WHERE dest_id = ?1)",
+            params![dest_id],
+        )?;
+        tx.execute(
+            "UPDATE PublicationHeads SET state = 'cancelled'
+             WHERE dest_id = ?1 AND state = 'pending' AND base_gen IS NOT NULL",
+            params![dest_id],
+        )?;
+        finish_publications(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A piece of the credited catalog was found missing or damaged at the
+    /// destination: no closure retained there is valid any more (an older
+    /// one may map the same piece), the attempts that inherit from it are
+    /// given up, and the next publication is a fresh one. Credit, floors and
+    /// head evidence stay as they were; `verify --repair` withdraws credit.
+    pub(crate) fn distrust_closures(&self, dest_id: i64) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE Destinations SET publication_fresh = 1 WHERE dest_id = ?1",
+            params![dest_id],
+        )?;
+        tx.execute(
+            "UPDATE PublicationHeads SET closure_valid = 0
+             WHERE dest_id = ?1 AND retained = 1",
             params![dest_id],
         )?;
         tx.execute(
@@ -1563,7 +1580,9 @@ impl SqliteCatalog {
             .collect())
     }
 
-    /// Read the pending retention barrier and latest seal together.
+    /// Read whether credit is below the retention barrier (the catalog that
+    /// records the retention is not published there yet, which is less than
+    /// [`Self::prune_barrier_met`] asks) and the latest seal together.
     pub(crate) fn publication_gaps(&self, dest_ids: &[i64]) -> Result<Vec<(i64, bool, bool)>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare_cached(
@@ -1614,21 +1633,12 @@ impl SqliteCatalog {
             )
             .optional()?
             .flatten();
-        let mut stmt = conn.prepare(
-            "SELECT dest_id FROM Destinations
-             WHERE (prune_barrier_gen > 0 AND NOT EXISTS (
-                 SELECT 1 FROM PublicationHeads older
-                 WHERE older.dest_id = Destinations.dest_id AND older.retained = 1
-                   AND older.closure_valid = 1 AND older.gen >= max(
-                     Destinations.prune_barrier_gen,
-                     coalesce((SELECT max(seal_gen) FROM HeldVersions
-                               WHERE dest_id = Destinations.dest_id), 0))
-                   AND EXISTS (SELECT 1 FROM PublicationHeads newer
-                       WHERE newer.dest_id = older.dest_id AND newer.retained = 1
-                         AND newer.closure_valid = 1 AND newer.gen > older.gen)))
-                OR (?1 IS NOT NULL AND (acked_gen < ?1 OR publication_fresh = 1))
-             ORDER BY dest_id",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT d.dest_id FROM Destinations AS d
+             WHERE {BARRIER_PENDING}
+                OR (?1 IS NOT NULL AND (d.acked_gen < ?1 OR d.publication_fresh = 1))
+             ORDER BY d.dest_id"
+        ))?;
         let rows = stmt.query_map(params![owed], |row| row.get(0))?;
         let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ids.into_iter().filter(|id| dest_ids.contains(id)).collect())
@@ -4750,6 +4760,20 @@ impl<'a> IndexedQuery<'a> for (&'a str, &'a str, bool) {
     }
 }
 
+/// Whether the retention barrier of the `Destinations` row `d` is pending:
+/// it is until the older of two valid closures retained there covers the
+/// barrier and the highest seal threshold the destination keeps.
+const BARRIER_PENDING: &str = "(d.prune_barrier_gen > 0 AND NOT EXISTS (
+     SELECT 1 FROM PublicationHeads AS older
+     WHERE older.dest_id = d.dest_id AND older.retained = 1
+       AND older.closure_valid = 1 AND older.gen >= max(
+         d.prune_barrier_gen,
+         coalesce((SELECT max(seal_gen) FROM HeldVersions
+                   WHERE dest_id = d.dest_id), 0))
+       AND EXISTS (SELECT 1 FROM PublicationHeads AS newer
+           WHERE newer.dest_id = older.dest_id AND newer.retained = 1
+             AND newer.closure_valid = 1 AND newer.gen > older.gen)))";
+
 #[cfg(test)]
 pub(crate) fn assert_indexed_queries<'a, Q: IndexedQuery<'a>>(
     conn: &Connection,
@@ -5356,6 +5380,11 @@ mod tests {
                     "SELECT gen FROM PublicationHeads
               WHERE dest_id = ?1 AND retained = 1
               ORDER BY gen DESC LIMIT 1 OFFSET 2",
+                ),
+                (
+                    "distrust retained closures",
+                    "UPDATE PublicationHeads SET closure_valid = 0
+             WHERE dest_id = ?1 AND retained = 1",
                 ),
                 (
                     "drop third witness",

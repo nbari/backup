@@ -463,8 +463,10 @@ both `prune_barrier_gen` and its highest kept `seal_gen`. Such an attempt record
 `prune_proof`; before its head is sent, the publisher reads and hashes every
 piece inherited from its credited baseline. Resume uses the recorded flag.
 The sweep keeps both retained state files and pending state, manifest and
-piece files. A failed proof cancels that attempt and a later publication uses
-a fresh generation. Floors and exact head evidence remain on record.
+piece files. A piece found missing or damaged there (`check_object`) gives that attempt
+up, leaves no closure retained at the marker valid, and makes the next
+publication a fresh one that inherits nothing; credit stays until
+`verify --repair` withdraws it. An uncertain read leaves the attempt pending. Floors and exact head evidence remain on record.
 
 `verify` checks the credited head, manifest and mapped pieces
 (`check_credited`), by size with a read to confirm a mismatch, or by digest

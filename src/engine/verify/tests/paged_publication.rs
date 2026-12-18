@@ -15,7 +15,7 @@ use std::{
     os::unix::fs::FileExt as _,
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -405,55 +405,111 @@ async fn inherited_piece_at(fx: &Fixture) -> Result<(PathBuf, u64, i64)> {
     ))
 }
 
+/// Make the piece at `path` another object than the one on record.
+fn lose_piece(path: &Path, how: &str) -> Result<()> {
+    match how {
+        "removed" => fs::remove_file(path)?,
+        "short" => fs::OpenOptions::new().write(true).open(path)?.set_len(3)?,
+        _ => fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .write_all_at(b"bad", 0)?,
+    }
+    Ok(())
+}
+
 #[tokio::test]
-async fn prune_publication_checks_inherited_piece_before_head_on_send_and_resume() -> Result<()> {
-    for stopped in [false, true] {
-        let fx = setup(1).await?;
-        pad(&fx)?;
-        run_again(&fx).await?;
-        let (piece, baseline, dest) = inherited_piece_at(&fx).await?;
-        let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
-        db.execute(
-            "UPDATE Destinations SET prune_barrier_gen = ?1 WHERE dest_id = ?2",
-            rusqlite::params![i64::try_from(baseline + 1)?, dest],
-        )?;
-        if stopped {
-            let pending = stop_after_keep(&fx).await?;
-            assert!(pending.iter().any(|at| {
-                at.publication.base.is_some()
-                    && fx.catalog().is_ok_and(|catalog| {
-                        catalog
-                            .pending_prune_proof(dest, at.generation)
-                            .is_ok_and(|needed| needed)
-                    })
-            }));
-            let file = fs::OpenOptions::new().write(true).open(&piece)?;
-            file.write_all_at(b"bad", 0)?;
-            let _ = run_again(&fx).await;
-        } else {
-            let damaged = piece.clone();
-            let _ = with_hook(
-                move |event| {
-                    if event == Event::Manifest(dest) {
-                        let file = fs::OpenOptions::new().write(true).open(&damaged)?;
-                        file.write_all_at(b"bad", 0)?;
-                    }
-                    Ok(())
-                },
-                run_again(&fx),
-            )
-            .await;
+async fn a_prune_publication_proves_its_inherited_pieces_or_starts_afresh() -> Result<()> {
+    for how in ["same length", "short", "removed"] {
+        for stopped in [false, true] {
+            let fx = setup(1).await?;
+            pad(&fx)?;
+            run_again(&fx).await?;
+            let (piece, baseline, dest) = inherited_piece_at(&fx).await?;
+            let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+            db.execute(
+                "UPDATE Destinations SET prune_barrier_gen = ?1 WHERE dest_id = ?2",
+                rusqlite::params![i64::try_from(baseline + 1)?, dest],
+            )?;
+            // The head of the attempt that inherits the piece is never sent.
+            let unproved = Arc::new(AtomicU64::new(0));
+            if stopped {
+                let pending = stop_after_keep(&fx).await?;
+                let at = pending
+                    .iter()
+                    .find(|at| at.publication.base.is_some())
+                    .context("no attempt inherits")?;
+                assert!(fx.catalog()?.pending_prune_proof(dest, at.generation)?);
+                unproved.store(at.generation, Ordering::Relaxed);
+                lose_piece(&piece, how)?;
+                let _ = run_again(&fx).await;
+            } else {
+                let (damaged, seen) = (piece.clone(), unproved.clone());
+                let cfg = fx.cfg.clone();
+                let _ = with_hook(
+                    move |event| {
+                        if event == Event::Manifest(dest) && seen.load(Ordering::Relaxed) == 0 {
+                            let pending = SqliteCatalog::open_to_read(&cfg.join("t.db"))?
+                                .pending_paged_publications()?;
+                            let at = pending.first().context("no pending attempt")?;
+                            seen.store(at.generation, Ordering::Relaxed);
+                            lose_piece(&damaged, how)?;
+                        }
+                        Ok(())
+                    },
+                    run_again(&fx),
+                )
+                .await;
+            }
+            let unproved = unproved.load(Ordering::Relaxed);
+            assert!(unproved > baseline, "{how}, stopped {stopped}");
+            let catalog = fx.catalog()?;
+            // The attempt is given up, not left to be resumed for ever, and
+            // what was credited there before is no valid closure any more.
+            assert!(
+                catalog
+                    .pending_paged_publications()?
+                    .iter()
+                    .all(|at| at.generation != unproved),
+                "{how}, stopped {stopped}"
+            );
+            let heads = generations_at(&fx, 0, "heads")?;
+            assert!(!heads.contains(&unproved), "{how}: {heads:?}");
+            assert!(heads.contains(&1) && heads.contains(&baseline), "{heads:?}");
+            assert!(
+                catalog
+                    .retained_closures(dest)?
+                    .iter()
+                    .all(|closure| closure.publication.generation > unproved || !closure.valid),
+                "{how}, stopped {stopped}"
+            );
+            assert!(!catalog.prune_barrier_met(dest)?);
+            // The piece stays as it is: the catalogs that follow inherit
+            // nothing from it, and two of them are the valid pair above the
+            // barrier (each run here makes a version, which a prune does not).
+            run_again(&fx).await?;
+            run_again(&fx).await?;
+            let catalog = fx.catalog()?;
+            assert_eq!(catalog.pending_paged_publications()?.len(), 0);
+            let retained = catalog.retained_closures(dest)?;
+            assert_eq!(retained.len(), 2);
+            assert!(
+                retained
+                    .iter()
+                    .all(|closure| closure.valid && closure.publication.generation > unproved),
+                "{how}, stopped {stopped}"
+            );
+            assert_eq!(
+                catalog
+                    .credited_publications()?
+                    .first()
+                    .map(|at| at.generation),
+                retained.first().map(|at| at.publication.generation)
+            );
+            let heads = generations_at(&fx, 0, "heads")?;
+            assert!(heads.contains(&1) && heads.contains(&baseline), "{heads:?}");
+            assert!(!heads.contains(&unproved), "{how}: {heads:?}");
         }
-        let catalog = fx.catalog()?;
-        assert_eq!(
-            catalog
-                .credited_publications()?
-                .first()
-                .map(|at| at.generation),
-            Some(baseline)
-        );
-        assert_eq!(generations_at(&fx, 0, "heads")?, [1, baseline]);
-        assert!(!catalog.prune_barrier_met(dest)?);
     }
     Ok(())
 }
