@@ -935,8 +935,13 @@ impl BlobStore for LocalStore {
                 return Ok(());
             };
             let path = store.root.join("heads");
-            let Some(heads) = directory_in(&root, "heads", &path)? else {
-                return Ok(());
+            let heads = match open_directory_below(&root, "heads") {
+                Ok(heads) => heads,
+                Err(Errno::NOENT) => return Ok(()),
+                // A link or a file in the place of the directory: what is
+                // behind it is not looked at, and it is no head of a backup.
+                Err(err) if not_a_directory(err) => return visit(None),
+                Err(err) => return Err(anyhow!("cannot open {}: {err}", escaped_path(&path))),
             };
             let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(&path));
             for entry in rustix::fs::Dir::read_from(&heads).map_err(unreadable)? {
@@ -3080,6 +3085,20 @@ mod tests {
         std::fs::write(elsewhere.join("heads").join("4"), [4])?;
         symlink(elsewhere.join("heads"), root.join("heads"))?;
         assert!(store.highest().await.is_err());
+        // Its names are one name that is no head: nothing behind the link
+        // is looked at, and a sweep that asks for the heads is held back.
+        let typed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let untyped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (some, none) = (typed.clone(), untyped.clone());
+        store
+            .head_names(move |generation| {
+                let count = if generation.is_some() { &some } else { &none };
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(typed.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(untyped.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         // A namespace that is a link is not one, pinned or not.
         let linked = dir.path().join("linked");

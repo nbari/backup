@@ -245,6 +245,31 @@ async fn absent_object_needs_a_strict_timestamped_listing() -> Result<()> {
     Ok(())
 }
 
+/// A name that is the beginning of many others (the head of generation 1
+/// among those of 10 and above) is proved absent by the one page that ends
+/// at it, not by a listing of all of them.
+#[tokio::test]
+async fn an_absent_name_is_proved_by_the_page_that_ends_at_it() -> Result<()> {
+    let (mock, store) = store().await?;
+    for generation in 10..=15 {
+        store
+            .put(&ObjectKey::Head(contract::generation(generation)?), b"h")
+            .await?;
+    }
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = lists.clone();
+    mock.hook(move |request, _| {
+        if request.query.contains_key("list-type") {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    });
+    let absent = ObjectKey::Head(contract::generation(1)?);
+    assert!(store.head(&absent).await?.is_none());
+    assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_the_documented_success_counts() -> Result<()> {
     let (mock, store) = store().await?;

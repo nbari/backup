@@ -1057,6 +1057,12 @@ mod tests {
                     "SELECT pack_id FROM Packs WHERE hash = ?1 AND len = ?2",
                     false,
                 ),
+                (
+                    "pending sweep count",
+                    "SELECT count(*) FROM DeleteIntents WHERE ident = ?1 AND active = 1
+                     AND state = 'pending' AND kind = ?2",
+                    false,
+                ),
             ],
         )
     }
@@ -1105,6 +1111,14 @@ mod tests {
                 (
                     "archive intent",
                     "UPDATE DeleteIntents SET active = 0 WHERE intent_id = ?1",
+                    true,
+                ),
+                (
+                    "stop sweep intent",
+                    "UPDATE DeleteIntents SET active = 0, reason = ?10
+                     WHERE intent_id = ?1 AND ident = ?2 AND receipt = ?3 AND kind = ?4
+                       AND hash = ?5 AND object_len = ?6 AND generation = ?7 AND attempt = ?8
+                       AND state = 'pending' AND active = 1 AND name = ?9",
                     true,
                 ),
                 (

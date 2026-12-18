@@ -50,6 +50,13 @@ impl Index {
             .prefix(".backup-catalog-sweep-")
             .tempdir_in(publisher.scratch.directory())?;
         let db = Connection::open(directory.path().join("sweep.sqlite"))?;
+        // The index is of this sweep only and is thrown away with it:
+        // nothing in it is worth a sync for each object listed.
+        db.execute_batch(
+            "PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA cache_size = -2048;",
+        )?;
         db.execute_batch(SCHEMA)?;
         Ok(Self {
             _directory: directory,

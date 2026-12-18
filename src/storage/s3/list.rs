@@ -172,8 +172,13 @@ impl S3Store {
         }
     }
 
-    /// Prove absence in a window ending at the exact canary name.
-    pub(super) async fn canary_listed(&self, key: &ObjectKey, name: &str) -> Result<bool, S3Error> {
+    /// Whether a listing has the exact name, in a window that ends at it: one
+    /// page whose times are all read, and nothing of the names after it.
+    pub(super) async fn listed_exactly(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+    ) -> Result<bool, S3Error> {
         let mut found = false;
         self.walk_list(
             name,
