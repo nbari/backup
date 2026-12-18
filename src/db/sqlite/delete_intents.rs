@@ -616,6 +616,9 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
             .optional()?;
         if let Some(pack_id) = pack_id {
             tx.execute("UPDATE PackCopies SET state = 'deleted' WHERE dest_id = ?1 AND pack_id = ?2 AND state = 'retiring'", params![dest, pack_id])?;
+            // The deleted copy pins nothing: once no other copy and no write
+            // is left, the map goes with its unused encodings and wraps.
+            super::packs::drop_orphan_pack(tx, pack_id)?;
         }
     }
     tx.execute(
@@ -847,6 +850,14 @@ mod tests {
             ObjectKey::Pack(hash, 100),
             ObjectKey::Head(Generation::new(1)?),
         ];
+        // Another destination still has the pack, retiring too.
+        let other = [8; 16];
+        catalog.pool.get()?.execute_batch(
+            "INSERT INTO Destinations (dest_id, kind, target, ident)
+                 VALUES (2, 'filesystem', '/other', x'08080808080808080808080808080808');
+             INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, retired_gen)
+                 VALUES (1, 2, 'retiring', 1, 2);",
+        )?;
         catalog.record_delete_intents(1, ident, &keys, 1, 2)?;
         let first = catalog.delete_intents_page(ident, "pending", true, 0, 1)?;
         assert_eq!(first.len(), 1);
@@ -869,12 +880,23 @@ mod tests {
                 .len(),
             1
         );
+        // The copy is deleted on record while the other one keeps the map.
         let state: String = catalog.pool.get()?.query_row(
             "SELECT state FROM PackCopies WHERE pack_id = 1 AND dest_id = 1",
             [],
             |row| row.get(0),
         )?;
         assert_eq!(state, "deleted");
+        // The last copy goes: the map goes with it, and both copy rows.
+        catalog.record_delete_intents(2, other, &[ObjectKey::Pack(hash, 100)], 2, 2)?;
+        let last = catalog.delete_intents_page(other, "pending", true, 0, 1)?;
+        catalog.settle_delete_intent(2, last.first().ok_or_else(|| anyhow!("intent"))?)?;
+        let left: (i64, i64) = catalog.pool.get()?.query_row(
+            "SELECT (SELECT count(*) FROM Packs), (SELECT count(*) FROM PackCopies)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(left, (0, 0));
         Ok(())
     }
 

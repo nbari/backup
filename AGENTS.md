@@ -510,8 +510,9 @@ confirmed loss leaves the retiring bytes and map for repair, which refills
 holdings when it restores coverage. Uncertain reads leave the evidence and
 bytes in place. A stopped pack intent needs the same proof again, and one
 that fails the gate is given up with its reason. Pack dispatch sends the
-proved intents by name. A settled copy is deleted on record and no longer
-pins its map. The barrier clears after the last retiring copy and pending
+proved intents by name. A settled copy is deleted on record and pins
+nothing: once no other copy and no write of the pack is left, its map goes in
+that transaction with the encodings and wraps nothing else uses. The barrier clears after the last retiring copy and pending
 pack intent are settled. Live prune still stops after preflight, and run
 and repair do not send archival deletes.
 

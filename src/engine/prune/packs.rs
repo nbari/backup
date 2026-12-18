@@ -153,7 +153,12 @@ impl Cleanup<'_> {
                 "a retained acknowledgment is below the pack retirement generation".into(),
             ));
         }
-        if !self.catalog.has_pending_publication(id)? && (total != 0 || pending != 0) {
+        if self.catalog.has_pending_publication(id)? {
+            return Ok(Gate::Deferred(
+                "a publication is pending at this destination".into(),
+            ));
+        }
+        if total != 0 || pending != 0 {
             let (missing, seals) = self.work.seals(id)?;
             let (uncovered, coverage) = self.work.coverage(id)?;
             if uncovered > 0 {
@@ -161,11 +166,13 @@ impl Cleanup<'_> {
                     "kept versions have live chunks without a counted survivor".into(),
                 ));
             }
-            if missing > 0 || (seals > self.dest.heads.acked_gen && coverage <= older_gen) {
+            if missing > 0 {
                 return Ok(Gate::Kept(
                     "a kept version lacks a holding or valid seal".into(),
                 ));
             }
+            // Both retained catalogs have to seal every kept version and
+            // map a counted copy of every live chunk: the older one decides.
             let needed = seals.max(coverage);
             if needed > older_gen {
                 return Ok(Gate::Publish(u64::try_from(needed)?));
@@ -173,7 +180,6 @@ impl Cleanup<'_> {
         }
         if head.is_none_or(|at| at.witnesses != Some((older, newer.generation)))
             || !self.catalog.prune_barrier_met(id)?
-            || self.catalog.has_pending_publication(id)?
         {
             return Ok(Gate::Deferred(
                 "head cleanup and publication must finish for this retained pair".into(),

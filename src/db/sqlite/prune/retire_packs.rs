@@ -11,6 +11,7 @@ const SCHEMA: &str = "
         hash BLOB PRIMARY KEY, pack_id INTEGER NOT NULL, len INTEGER NOT NULL,
         gen INTEGER NOT NULL, pending INTEGER NOT NULL DEFAULT 0
     ) WITHOUT ROWID;
+    CREATE TABLE Kept (version_id INTEGER PRIMARY KEY);
     CREATE TABLE LiveContents (content_id INTEGER PRIMARY KEY);
     CREATE TABLE Live (chunk_id INTEGER PRIMARY KEY);
     CREATE TABLE Coverage (chunk_id INTEGER PRIMARY KEY, gen INTEGER);
@@ -27,12 +28,16 @@ const RETIRING: &str = "INSERT INTO Retiring (hash, pack_id, len, gen)
     FROM catalog.PackCopies AS pc CROSS JOIN catalog.Packs AS p USING (pack_id)
     WHERE pc.dest_id = ?1 AND pc.state = 'retiring'";
 
+// The kept versions, apart: an interval then finds its first kept version
+// with one seek, however many pruned versions lie between.
+const KEPT: &str = "INSERT INTO Kept
+    SELECT version_id FROM catalog.Versions WHERE completed_at IS NOT NULL";
+
 const CONTENTS: &str = "INSERT OR IGNORE INTO LiveContents
     SELECT e.content_id FROM catalog.Entries AS e
     WHERE e.kind = 'file' AND (
-        SELECT v.version_id FROM catalog.Versions AS v
-        WHERE v.version_id >= e.first_version AND v.completed_at IS NOT NULL
-        ORDER BY v.version_id LIMIT 1
+        SELECT k.version_id FROM Kept AS k
+        WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1
     ) <= coalesce(e.last_version, 9223372036854775807)";
 
 const LIVE: &str = "INSERT OR IGNORE INTO Live
@@ -153,6 +158,7 @@ impl PackRetirements {
     }
 
     pub(crate) fn coverage(&self, dest: i64) -> Result<(i64, i64)> {
+        self.0.execute(KEPT, [])?;
         self.0.execute(CONTENTS, [])?;
         self.0.execute(LIVE, [])?;
         self.0.execute(COVERAGE, [dest])?;
@@ -229,6 +235,7 @@ fn retirement_proof_uses_indexed_pages_and_joins() -> Result<()> {
         &work.0,
         [
             RETIRING,
+            KEPT,
             CONTENTS,
             LIVE,
             BARRIER,

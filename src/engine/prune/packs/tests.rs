@@ -317,6 +317,46 @@ fn state(catalog: &SqliteCatalog, hash: PackHash) -> Result<(String, bool, i64)>
     )?)
 }
 
+/// The last copy of the pack was deleted on purpose: its map went with it,
+/// with the copy row and the encodings no other pack holds.
+fn reclaimed(catalog: &SqliteCatalog, hash: PackHash) -> Result<()> {
+    let conn = Connection::open(catalog.db_path())?;
+    let count = |sql: &str, hash: Option<PackHash>| -> Result<i64> {
+        Ok(match hash {
+            Some(hash) => conn.query_row(sql, [hash.as_bytes().as_slice()], |r| r.get(0))?,
+            None => conn.query_row(sql, [], |r| r.get(0))?,
+        })
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM Packs WHERE hash = ?1", Some(hash))?,
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM PackCopies WHERE state = 'deleted'",
+            None
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM PackEntries AS pe
+             WHERE NOT EXISTS (SELECT 1 FROM Packs WHERE pack_id = pe.pack_id)",
+            None
+        )?,
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM Encodings AS e
+             WHERE NOT EXISTS (SELECT 1 FROM PackEntries WHERE enc_id = e.enc_id)",
+            None
+        )?,
+        0
+    );
+    Ok(())
+}
+
 fn dest(catalog: &SqliteCatalog) -> Result<Destination> {
     catalog
         .destinations()?
@@ -370,13 +410,20 @@ async fn pack_delete_refuses_missing_kept_holdings_or_seals() -> Result<()> {
     let pass = Pass::new(&mixed.backup).await?;
     let heads = pass.clean_catalog(true).await?;
     let conn = Connection::open(pass.catalog.db_path())?;
-    conn.execute("UPDATE HeldVersions SET seal_gen = seal_gen + 100", [])?;
+    // A seal that neither retained catalog covers asks for a publication,
+    // and nothing goes meanwhile.
+    let sealed: i64 = conn.query_row("SELECT max(seal_gen) + 1 FROM HeldVersions", [], |r| {
+        r.get(0)
+    })?;
+    conn.execute("UPDATE HeldVersions SET seal_gen = ?1", [sealed])?;
     let seal = pass.packs(&heads).await?;
-    assert!(
-        seal.kept_reason
-            .context("seal refusal")?
-            .contains("holding or valid seal")
+    assert_eq!(
+        seal.publication_asked_for,
+        Some(u64::try_from(sealed)?),
+        "{seal:?}"
     );
+    assert_eq!(seal.deleted, 0);
+    mixed.kept()?;
     conn.execute("DELETE FROM HeldVersions", [])?;
     let holding = pass.packs(&heads).await?;
     assert!(
@@ -464,11 +511,8 @@ async fn a_dead_pack_and_mixed_pack_delete_with_both_images_still_restorable() -
     let report = pass.packs(&heads).await?;
     assert_eq!(report.dest_id, pass.first()?.id);
     assert_eq!(report.deleted, 2, "{report:?}");
-    for (hash, entries) in [(original, 2), (dead, 1)] {
-        assert_eq!(
-            state(&pass.catalog, hash)?,
-            ("deleted".into(), false, entries)
-        );
+    for hash in [original, dead] {
+        reclaimed(&pass.catalog, hash)?;
         assert!(!backup.path(hash)?.exists());
     }
     assert_eq!(barrier(&pass.catalog)?, 0);
@@ -752,7 +796,7 @@ async fn shared_pack_survivor_is_read_once_and_uncertainty_sends_nothing() -> Re
     assert_eq!(report.dest_id, pass.first()?.id);
     assert_eq!(report.deleted, 2, "{report:?}");
     assert_eq!(reads.load(Relaxed), 1);
-    assert_eq!(state(&pass.catalog, original)?.0, "deleted");
+    reclaimed(&pass.catalog, original)?;
     assert!(
         pass.catalog
             .delete_intents_page(

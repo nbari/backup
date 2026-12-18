@@ -792,7 +792,8 @@ pub(super) fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
 }
 
 /// Copies, intents, and the need to check for surviving copies keep the map.
-fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
+/// A copy deleted on purpose does not, and its row goes with the map.
+pub(super) fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
     let needed: bool = tx
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
