@@ -2726,7 +2726,8 @@ async fn off_record_pack_supplies_a_retiring_only_debtor() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unrelated_remote_read_error_keeps_retiring_reader_available() -> Result<()> {
+async fn a_holder_with_an_uncertain_read_is_no_retiring_reader_until_the_next_repair() -> Result<()>
+{
     let (fx, prefix) = remote_backup()?;
     fx.run().await?;
     let old = fx.pack().await?.0;
@@ -2758,12 +2759,22 @@ async fn unrelated_remote_read_error_keeps_retiring_reader_available() -> Result
         .objects
         .retain(|key, _| !key.ends_with(&intent.hash.to_hex()));
     let name = other.to_hex();
+    let retiring = old.to_hex();
+    let denied = Arc::new(AtomicBool::new(true));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (deny, seen) = (denied.clone(), reads.clone());
     mock::shared().0.add_hook(move |request, _| {
-        (request.method == "GET"
-            && request.key.starts_with(&prefix)
-            && request.key.ends_with(&name))
-        .then(|| Reply::error(403, "AccessDenied").into())
+        if !request.key.starts_with(&prefix) {
+            return None;
+        }
+        if request.key.ends_with(&retiring) {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        (deny.load(Ordering::SeqCst) && request.method == "GET" && request.key.ends_with(&name))
+            .then(|| Reply::error(403, "AccessDenied").into())
     });
+    // While a read there is uncertain, the destination is no reader, of a
+    // retiring copy either: the error is reported and the debt stays.
     let report = fx.repair(Depth::Bytes).await?;
     assert!(
         report
@@ -2773,6 +2784,12 @@ async fn unrelated_remote_read_error_keeps_retiring_reader_available() -> Result
         "{:?}",
         report.troubles
     );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(report.missing, 2);
+    // The next repair, with the read answered, takes the retiring copy.
+    denied.store(false, Ordering::SeqCst);
+    let report = fx.repair(Depth::Bytes).await?;
+    assert!(reads.load(Ordering::SeqCst) > 0);
     for disk in 0..2 {
         let id = *fx.ids()?.get(disk).context("local id")?;
         assert!(

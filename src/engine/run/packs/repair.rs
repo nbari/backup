@@ -201,6 +201,18 @@ impl PackRun {
             let Some(target) = self.targets.iter().find(|target| target.id == reader) else {
                 continue;
             };
+            // A holder with an uncertain read, of its marker or of another
+            // object, is no reader for the rest of this repair, here as in
+            // every other pass: the next repair reads it.
+            if self
+                .writer
+                .lock()
+                .await
+                .unreadable_holders
+                .contains(&reader)
+            {
+                continue;
+            }
             if let PackEvidence::Intact(spool) = self.probe_pack(pack, target).await? {
                 for mut selection in selections.drain(..) {
                     selection.whole = false;

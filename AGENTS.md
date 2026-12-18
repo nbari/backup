@@ -213,7 +213,9 @@ After counted reads and late-loss revisits, repair visits each retiring pack
 once for live chunks an active destination still lacks and has not already
 batched. It tries retiring holders in destination order until a whole pack
 verifies, then batches only the needed chunks under fresh salts. A failed
-retiring read changes no copy record. A counted whole transfer batches needed
+retiring read changes no copy record, and a holder with an uncertain read (of
+its marker or of any object) is no reader for the rest of that repair, in this
+pass as in the others. A counted whole transfer batches needed
 live chunks under fresh salts at a destination with a retiring row for that
 pack. An intact orphan with no such debt is left off record; repair uses only
 an existence check for that decision.
