@@ -18,6 +18,9 @@ pub fn handle(globals: &GlobalArgs) -> Result<()> {
 
     while let Some(backup) = backup_iter.next() {
         println!("Backup: {}", backup.name);
+        if let Some(message) = &backup.migration {
+            println!("  {message}");
+        }
 
         if !backup.directories.is_empty() {
             print_tree("Directories", &backup.directories, 2);

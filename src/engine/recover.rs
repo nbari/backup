@@ -28,7 +28,9 @@
 //! backup of that name is. It writes nothing at the destination.
 
 use crate::{
-    db::sqlite::{Destination, Rebound, RecoveredFrom, SqliteCatalog},
+    db::sqlite::{
+        Destination, Rebound, RecoveredFrom, SqliteCatalog, migrate, recovery_public_key,
+    },
     engine::{
         catalog_pages::{
             head::{HEAD_LEN, Head},
@@ -339,21 +341,23 @@ fn lock_directory(config_dir: &Path) -> Result<std::fs::File> {
 /// be opened: whether it is of the backup cannot be told then.
 fn catalog_of(config_dir: &Path, keys: &BackupKeys) -> Result<Option<String>> {
     for entry in std::fs::read_dir(config_dir)? {
-        let path = entry?.path();
+        let entry = entry?;
+        if super::reserved_work_name(entry.file_name().as_encoded_bytes()).is_some() {
+            continue;
+        }
+        let path = entry.path();
         let (Some(name), Some("db")) = (
             path.file_stem().and_then(|stem| stem.to_str()),
             path.extension().and_then(|extension| extension.to_str()),
         ) else {
             continue;
         };
-        let key = SqliteCatalog::open_to_read(&path)
-            .and_then(|catalog| catalog.public_key())
-            .map_err(|err| {
-                anyhow!(
-                    "Cannot tell whether the backup \"{name}\" in this configuration directory \
+        let key = recovery_public_key(&path).map_err(|err| {
+            anyhow!(
+                "Cannot tell whether the backup \"{name}\" in this configuration directory \
                      is this one: {err:#}"
-                )
-            })?;
+            )
+        })?;
         if key.as_bytes() == keys.public_key.as_bytes() {
             return Ok(Some(name.to_string()));
         }
@@ -454,6 +458,7 @@ pub(in crate::engine) async fn stage_reader_image(
     temp_dir: &Path,
     version: i64,
     head: Head,
+    format: i64,
 ) -> Result<ReaderImage> {
     let (directory, scratch) = crate::engine::scratch::scratch(temp_dir)?;
     let mut staging = ReaderStaging(Some(directory));
@@ -471,8 +476,13 @@ pub(in crate::engine) async fn stage_reader_image(
         .await?;
         file.sync_all()?;
         drop(file);
-        let catalog =
-            SqliteCatalog::open_to_read(&staging.directory()?.path().join(READER_IMAGE_FILE))?;
+        let catalog = SqliteCatalog::open_private_image(
+            &staging.directory()?.path().join(READER_IMAGE_FILE),
+        )?;
+        anyhow::ensure!(
+            catalog.format()? == format,
+            "The newer catalog has another format"
+        );
         anyhow::ensure!(
             catalog.public_key()?.as_bytes() == keys.public_key.as_bytes()
                 && catalog.latest_version()? == Some(i64::try_from(head.version)?)
@@ -709,6 +719,7 @@ impl Found {
         file.sync_all()?;
         drop(file);
 
+        migrate::bring_forward_private(&path)?;
         let catalog = SqliteCatalog::open(&path)?;
         // The bytes are compared: a key is wrapped to the bytes on record.
         if catalog.public_key()?.as_bytes() != keys.public_key.as_bytes() {
@@ -1271,6 +1282,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_in_recovery_preserves_the_fetched_image_and_reads_an_older_peer()
+    -> Result<()> {
+        use crate::{
+            db::sqlite::{
+                CATALOG_FORMAT,
+                migrate::{Formats, Migration, test_formats},
+            },
+            engine::{catalog_pages::testing as pages, lock::reader_lock, testing::tree},
+        };
+        const SCHEMA: &str = include_str!("../../tests/fixtures/catalog/schema-45.sql");
+        let fx = fixture().await?;
+        let cfg = fx.other_host("migrated-recovery")?;
+        let peer = cfg.join("peer.db");
+        let other = SqliteCatalog::initialize(&peer)?;
+        let peer_key = x25519_dalek::PublicKey::from([42; 32]);
+        other.save_public_key(&peer_key)?;
+        drop(other);
+        SqliteCatalog::fold_into_file(&peer)?;
+        let _peer_lock = reader_lock(&peer, true)?;
+        rusqlite::Connection::open(&peer)?.pragma_update(
+            None,
+            "user_version",
+            CATALOG_FORMAT - 1,
+        )?;
+
+        let snapshot = fx.tmp.path().join("older-image");
+        pages::snapshot(&fx.cfg, &snapshot)?;
+        rusqlite::Connection::open(&snapshot)?.pragma_update(
+            None,
+            "user_version",
+            CATALOG_FORMAT - 1,
+        )?;
+        let from = fx.dest(0)?;
+        let store = crate::storage::local::LocalStore::new(namespace_dir(from)?);
+        let keys = pages::keys(&fx.phrase)?;
+        let marker = store
+            .get_whole(&ObjectKey::Marker, MARKER_LEN as u64)
+            .await?;
+        let ident = read_marker(&keys.catalog_key, &marker)?;
+        let (head, _) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
+        let before = tree(from)?;
+        let _formats = test_formats(Formats {
+            oldest: CATALOG_FORMAT - 1,
+            current: CATALOG_FORMAT,
+            schemas: &[SCHEMA, SCHEMA],
+            steps: &[Migration {
+                release: "test",
+                apply: |tx, _| {
+                    anyhow::ensure!(
+                        tx.execute("DELETE FROM StatCache", [])? > 0,
+                        "The image has no cache"
+                    );
+                    Ok(())
+                },
+            }],
+        });
+        assert_eq!(recovery_public_key(&peer)?, peer_key);
+        let recovered = fx.recover(&cfg, from, Some(2), &fx.phrase).await?;
+        assert_eq!((recovered.generation, recovered.version), (2, 1));
+        assert_eq!(tree(from)?, before);
+        assert!(!cfg.join("t.db.format-44").exists());
+        let local = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
+        assert_eq!(local.format()?, CATALOG_FORMAT);
+        let source = local
+            .destinations()?
+            .into_iter()
+            .find(|dest| dest.ident == Some(ident))
+            .context("rebound source")?;
+        assert_eq!(
+            local.head_evidence(source.id, 2)?.image_commitment,
+            Some(head.image_commitment)
+        );
+        let cached: i64 = rusqlite::Connection::open(local.db_path())?.query_row(
+            "SELECT count(*) FROM StatCache",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(cached, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_restore_replan_leaves_a_different_format_unused() -> Result<()> {
+        use crate::{
+            db::sqlite::CATALOG_FORMAT,
+            engine::{catalog_pages::testing as pages, scratch::existing_scratch},
+            storage::local::LocalStore,
+        };
+        let fx = fixture().await?;
+        let snapshot = fx.tmp.path().join("other-format");
+        pages::snapshot(&fx.cfg, &snapshot)?;
+        rusqlite::Connection::open(&snapshot)?.pragma_update(
+            None,
+            "user_version",
+            CATALOG_FORMAT - 1,
+        )?;
+        let store = Store::Local(LocalStore::new(namespace_dir(fx.dest(0)?)?));
+        let keys = pages::keys(&fx.phrase)?;
+        let marker = store
+            .get_whole(&ObjectKey::Marker, MARKER_LEN as u64)
+            .await?;
+        let ident = read_marker(&keys.catalog_key, &marker)?;
+        let (head, _) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
+        let Err(err) = stage_reader_image(&store, &keys, &fx.cfg, 1, head, CATALOG_FORMAT).await
+        else {
+            anyhow::bail!("The reader used another format");
+        };
+        assert!(format!("{err:#}").contains("format 44"), "{err:#}");
+        assert_eq!(existing_scratch(&fx.cfg, |_| {}), Vec::<PathBuf>::new());
+        assert_eq!(
+            SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.format()?,
+            CATALOG_FORMAT
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn publication_refuses_an_eight_kib_catalog() -> Result<()> {
         let fx = fixture().await?;
         let db = fx.cfg.join("t.db");
@@ -1670,7 +1798,15 @@ mod tests {
             .await?;
         let ident = read_marker(&keys.catalog_key, &marker)?;
         let (head, _) = read_head(&store, &keys, ident, Generation::new(2)?).await?;
-        let image = stage_reader_image(&store, &keys, &fx.cfg, 1, head).await?;
+        let image = stage_reader_image(
+            &store,
+            &keys,
+            &fx.cfg,
+            1,
+            head,
+            crate::db::sqlite::CATALOG_FORMAT,
+        )
+        .await?;
         assert_eq!(image.catalog.catalog_generation()?, 2);
         assert_eq!(image.catalog.latest_version()?, Some(2));
         assert!(
@@ -1706,7 +1842,14 @@ mod tests {
         });
         let mut stage = Box::pin(READER_PIECE_PAUSE.scope(
             pause.clone(),
-            stage_reader_image(&store, &keys, &fx.cfg, 1, head),
+            stage_reader_image(
+                &store,
+                &keys,
+                &fx.cfg,
+                1,
+                head,
+                crate::db::sqlite::CATALOG_FORMAT,
+            ),
         ));
         tokio::select! {
             biased;

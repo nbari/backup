@@ -1,4 +1,7 @@
-use crate::{db::sqlite::SqliteCatalog, utils::format::escaped_path};
+use crate::{
+    db::sqlite::{NeedsMigration, SqliteCatalog},
+    utils::format::escaped_path,
+};
 use anyhow::{Context, Result, anyhow};
 use std::{
     fs,
@@ -7,6 +10,7 @@ use std::{
 
 pub struct BackupDefinition {
     pub name: String,
+    pub migration: Option<String>,
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub destinations: Vec<String>,
@@ -21,17 +25,30 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
     let mut backups = Vec::new();
 
     for db_file in db_files {
-        // One catalog that cannot be opened must say which one it is.
-        let catalog = SqliteCatalog::open_to_read(&db_file)
-            .with_context(|| format!("Cannot open {}", escaped_path(&db_file)))?;
-        let name = db_file
-            .file_stem()
-            .ok_or_else(|| anyhow!("Invalid backup database file name"))?
-            .to_string_lossy()
-            .to_string();
-
+        let name = escaped_path(Path::new(
+            db_file
+                .file_stem()
+                .ok_or_else(|| anyhow!("Invalid backup database file name"))?,
+        ));
+        let catalog = match SqliteCatalog::open_to_read(&db_file) {
+            Ok(catalog) => catalog,
+            Err(err) if err.is::<NeedsMigration>() => {
+                backups.push(BackupDefinition {
+                    name,
+                    migration: Some(err.to_string()),
+                    directories: Vec::new(),
+                    files: Vec::new(),
+                    destinations: Vec::new(),
+                });
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("Cannot open {}", escaped_path(&db_file)));
+            }
+        };
         backups.push(BackupDefinition {
             name,
+            migration: None,
             directories: catalog.configured_directories()?,
             files: catalog.configured_files()?,
             // By their labels: a stored target is never printed.
@@ -57,7 +74,8 @@ fn get_db_files(dir: &Path) -> Result<Vec<PathBuf>> {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_file()
+        if super::reserved_work_name(entry.file_name().as_encoded_bytes()).is_none()
+            && path.is_file()
             && let Some(extension) = path.extension()
             && extension == "db"
         {

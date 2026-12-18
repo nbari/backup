@@ -60,9 +60,24 @@ A content id is a `utils::hash::ContentId` (32 bytes) end to end, and the
 catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 `src/db/sqlite.rs`. Use lowercase hex (`to_hex`) for textual output.
 
-A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`. There are
-no migrations yet; add them there once real backups have to be kept. A catalog
-in any other format is refused, and left as it was.
+A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`.
+Before the first release meant for real backups, bump `OLDEST_FORMAT` with it.
+The owner freezes `OLDEST_FORMAT` and sets `OLDEST_RELEASE` for that release.
+After the freeze, append one step per format to `MIGRATIONS` in
+`src/db/sqlite/migrate.rs`, name its first release and embed the new schema with
+`include_str!`. Keep shipped steps and schemas fixed. Keep the catalog mark,
+`Config(name, value)` and the base64 encoding of its 32-byte `public_key`
+fixed so recovery can identify other backups across releases.
+
+Generate the schema with the ignored `migration_write_catalog_fixture` test.
+While the oldest and current formats coincide it also builds the oldest
+catalog and its expected listing through the engine. It refuses a changed
+schema at an existing number. Add a test that brings a copy of the oldest
+fixture to the new step's source, applies the step, checks the new schema
+and reads the rows it moved. Use the runner's rebuild helpers for table
+changes. Copy rows inside the step's transaction, using a primary-key cursor
+when needed to bound memory. Derived state such as `StatCache` can be emptied
+and filled by the next run.
 
 ## Testing Guidelines
 
@@ -387,7 +402,8 @@ edit that adds a destination unless the path added has its marker
 (`unmoved_disk`), and an edit that gives one up never adds a destination on
 record (`no_move_onto_a_destination`).
 
-`restore` (`src/engine/restore`) reads: it takes no lock and records nothing. It
+`restore` (`src/engine/restore`) opens the catalog read-only and shares its
+reader lock. It
 resolves the version and the files before the mnemonic is asked for, and checks
 the mnemonic against the catalog's public key before fetching a pack range
 or creating output. The indexed plan groups chunks by pack in the scratch database and avoids SQLite temporary b-trees.
@@ -404,7 +420,7 @@ restore can leave these private staging directories behind.
 When an unfinished restore sees a newer catalog, it keeps its open sources by
 marker identity and kind, and tries only newly recorded copy rows. It trusts
 the marker identities in the catalog it opens without reading markers again.
-A destination renamed or replaced during a lock-free restore can make a file
+A destination renamed or replaced during a restore can make a file
 fail authentication, but cannot yield wrong content. Local and authenticated
 replans share a limit of three. It considers open sources' newest heads first
 and keeps trying an image that adds no work within that limit. A lost staged
@@ -580,9 +596,19 @@ admission. `without_latest_catalog` checks the latest version by the seal rule.
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `prune`, `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`
-take it themselves. Commands that only read take no lock and open the catalog with
-`SqliteCatalog::open_to_read` (read-only, no change of journal mode); a `verify`
-that finds a copy missing fails, like a repair that cannot supply an owed chunk. Work that can go on
+take it themselves. Under that lock, a writing command brings a supported
+older catalog forward before opening it. Migration takes the exclusive
+`{name}.read` lock and keeps a pre-migration SQLite copy as
+`{name}.db.format-{N}`. Both names are excluded from scans. Connections from
+`SqliteCatalog::open_to_read` share `{name}.read` with each other for their full
+lifetime, including pooled connections and scratch attachments. They leave
+the catalog's journal mode as it is. A reader that uses the immutable mode
+in an unwritable directory can continue when the lock file cannot be
+opened. Leave the reader and writer lock files in place. Private images use
+no reader lock. Recovery migrates a fetched image in staging and records the
+commitment it fetched. Restore uses replan images in its starting format.
+A `verify` that finds a copy missing fails, like a repair that cannot supply
+an owed chunk. Work that can go on
 without its caller (a spawned task, a `spawn_blocking` closure) owns a share of
 the lock for as long as it writes, and a run that fails waits for its tasks
 (`settle` in `src/engine/run.rs`). "Already running" is the typed error

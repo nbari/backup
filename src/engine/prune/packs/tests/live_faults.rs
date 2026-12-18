@@ -1817,3 +1817,5 @@ async fn prune_head_report_keeps_the_blocked_reason_if_retained_evidence_fails()
 }
 
 mod orphans;
+
+mod migration_fixture;

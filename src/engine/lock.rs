@@ -18,7 +18,8 @@
 //! the holder in the message a second process gets.
 //!
 //! Commands that only read the catalog (`show`, `view`, `verify` without
-//! `--repair`, an `edit` that changes nothing) do not take the lock.
+//! `--repair`, an `edit` that changes nothing) take a separate shared lock
+//! while their catalog connections are open.
 
 use crate::utils::format::escaped_path;
 use anyhow::{Context, Result, anyhow};
@@ -32,7 +33,7 @@ use std::{
 };
 
 /// How often a process that waits for the lock looks again.
-const WAIT_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const WAIT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The path of a backup's lock file.
 #[must_use]
@@ -72,7 +73,7 @@ impl fmt::Display for CatalogBusy {
         write!(
             f,
             "; nothing was changed. Try again when it has finished (`run` and \
-             `verify --repair` wait for it with --wait)."
+             `verify --repair` and `prune` wait for it with --wait)."
         )
     }
 }
@@ -228,6 +229,99 @@ impl CatalogLock {
             escaped_path(&self.path)
         ))
     }
+}
+
+/// The independent lock held by readers, and exclusively by a migration.
+pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<File> {
+    let path = db.with_extension("read");
+    let file = open_reader_lock(db, &path)?;
+    lock_reader_file(db, &path, file, exclusive)
+}
+
+/// When a catalog is already being read as immutable, its directory may
+/// prevent opening the lock file. An opened file must still be locked.
+pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<File>> {
+    let path = db.with_extension("read");
+    let Ok(file) = open_reader_lock(db, &path) else {
+        return Ok(None);
+    };
+    lock_reader_file(db, &path, file, false).map(Some)
+}
+
+fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Result<File> {
+    use rustix::fs::{FlockOperation, flock};
+    let operation = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    match flock(&file, operation) {
+        Ok(()) => Ok(file),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(CatalogBusy {
+            name: db
+                .file_stem()
+                .map_or_else(String::new, |name| escaped_path(Path::new(name))),
+            holder: None,
+        }
+        .into()),
+        Err(err) => Err(err).with_context(|| format!("Cannot lock {}", escaped_path(path))),
+    }
+}
+
+/// Open or establish the permanent file before the catalog is installed.
+pub(crate) fn prepare_reader_lock(db: &Path, staged: &Path) -> Result<()> {
+    open_reader_lock(staged, &db.with_extension("read"))?;
+    Ok(())
+}
+
+fn open_reader_lock(db: &Path, path: &Path) -> Result<File> {
+    let options = || {
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        );
+        options
+    };
+    let file = match options().open(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let metadata = rustix::fs::stat(db)?;
+            match create_reader_lock(path, &metadata) {
+                Ok(()) => options().open(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => options().open(path),
+                Err(err) => Err(err),
+            }
+        }
+        result => result,
+    }
+    .with_context(|| format!("Cannot open reader lock {}", escaped_path(path)))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Reader lock {} is not a file",
+        escaped_path(path)
+    );
+    Ok(file)
+}
+
+fn create_reader_lock(path: &Path, catalog: &rustix::fs::Stat) -> std::io::Result<()> {
+    use rustix::fs::{Gid, Mode, OFlags, Uid, fchmod, fchown, open};
+    let mode = Mode::from_raw_mode(catalog.st_mode);
+    let file = open(
+        path,
+        OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        mode,
+    )?;
+    if rustix::process::geteuid().is_root() {
+        fchown(
+            &file,
+            Some(Uid::from_raw(catalog.st_uid)),
+            Some(Gid::from_raw(catalog.st_gid)),
+        )?;
+    }
+    // The catalog's mode applies even under a more restrictive umask.
+    fchmod(&file, mode)?;
+    Ok(())
 }
 
 /// The process id written in the lock file, if it holds one.

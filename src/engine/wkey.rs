@@ -303,6 +303,23 @@ pub fn unlock(
     })
 }
 
+pub(crate) fn preview_keys(
+    config_dir: &Path,
+    name: &str,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<Keys> {
+    let path = config_dir.join(format!("{name}.db"));
+    let public_key = crate::db::sqlite::SqliteCatalog::open_to_read(&path)?.public_key()?;
+    if let Some(keys) = load_keys(config_dir, name, &public_key)? {
+        return Ok(keys.into());
+    }
+    let keys = derive_keys(name, &public_key, ask)?;
+    Ok(Keys {
+        naming_key: std::sync::Arc::new(keys.naming_key),
+        catalog_key: std::sync::Arc::new(keys.catalog_key),
+    })
+}
+
 /// Derive keys in memory, checking the mnemonic against the catalog.
 pub(crate) fn derive_keys(
     name: &str,

@@ -111,16 +111,24 @@ Three choices define it:
   is made only for display, by one function: invalid bytes and control
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
-- A catalog is marked as one by `PRAGMA application_id` ("bckp"), and its format
-  is a number in `PRAGMA user_version` (`CATALOG_FORMAT`, 18; 0.4.0 wrote 12,
-  and 0.4.1 12, or 13 once an S3 destination was enrolled). A database is opened
-  only if it carries both, and it is looked at through a read-only connection
-  before anything is written, so a refused database is left exactly as it
-  was. There are no migrations while no real backups exist; the ordered
-  migration list (#25) starts from the format of the first release meant for
-  them. 0.1.x knew neither mark
-  and called the versions table `BackupVersions`, so it fails when it opens a
-  current catalog instead of writing to it.
+- The SQLite application mark is `PRAGMA application_id` ("bckp") and
+  the format is `PRAGMA user_version`. `CATALOG_FORMAT` is the format this
+  build writes and `OLDEST_FORMAT` is the first it can migrate. Both are
+  45 until the owner freezes the oldest format with the first release
+  meant for real backups. Reads and ordinary opens require the current
+  format. Recovery identifies peer catalogs from the mark, format and
+  stable `Config.public_key` encoding in one snapshot.
+- The ordered migration list has one transaction per format increment
+  ([#25](https://github.com/nbari/backup/issues/25)). The writer holds both
+  locks while it checks the source schema and foreign keys, keeps a synced
+  single-file SQLite snapshot and applies the steps. Every step checks
+  foreign keys, the target schema and surviving `sqlite_sequence` values
+  before committing its new format. Checkpointing between steps limits
+  write-ahead log growth. The successor can resume at a committed step.
+  The private image assembled by recovery goes through the same steps
+  in place, with no local copy. The recorded commitment still names the
+  fetched image. Published artifacts and pending publication bytes
+  describe their original images. A migration does not owe a publication.
 
 ## 5. Design properties & tradeoffs
 
@@ -504,8 +512,8 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   published and the blob writes that may have left something at a
   destination. `VersionSeals` is a view: the one seal rule (below). Since
   format 12 `Generations.losses` counts the copies that counted and were
-  recorded lost, so that a check, which takes no lock, can tell whether a
-  repair recorded one while it went on.
+  recorded lost, so a check sharing the reader lock can tell whether a repair
+  recorded one while it went on.
 - `Paths` / `Versions` otherwise unchanged.
 
 ### 6.7 Snapshot / upload split (#19, #8)
@@ -883,8 +891,10 @@ destination and `<g>.catalog` in the local publication directory.
     unchanging file, unless a change waits in its write-ahead log or its
     rollback journal. (In a directory that can be written, a read-only
     connection still makes the `-shm` and `-wal` files if they are not there.)
-  - A restore takes no lock and records nothing, in the catalog or at a
-    destination.
+  - A restore holds the shared reader lock for its local catalog
+    connections, including the restore plan's attachment. It records
+    nothing in the catalog or at a destination. A replan uses only an
+    image of the format the restore started with.
   - Each distinct content is fetched once: from the destinations recorded to
     hold it, in configured order, then from the others as a read-only fallback
     (a copy without a record is the content if the key on record opens it and
@@ -991,8 +1001,11 @@ destination and `<g>.catalog` in the local publication directory.
   and a run that fails waits for its workers before it returns, so the lock is
   not free while something of a failed or abandoned run still writes to the
   catalog or puts a blob in place (the skipped-files log, a diagnostics file,
-  is outside this guarantee). Read-only commands (`show`, `view`, `restore`, a
-  `verify` without `--repair`, `prune --dry-run`) take no lock.
+  is outside this guarantee). Readers share `<name>.read` for the lifetime
+  of open catalog connections. An older supported format requires the
+  migration to take `<name>.read` exclusively after taking `<name>.lock`.
+  The migration releases the reader lock before the writing command opens
+  the catalog normally. Both lock files stay in place.
 
 ## 9. Future / deferred
 

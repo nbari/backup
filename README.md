@@ -636,8 +636,13 @@ overlapped the previous one from a run that failed. The lock is released when
 the process that holds it exits, however it ends, so a crashed or killed run
 never leaves a backup locked and there is nothing to clean up: leave the
 `.lock` file where it is. Different backups do not block each other, and
-commands that only read (`show`, `view`, `restore`, `verify` without
-`--repair`, `prune --dry-run`, `edit` without changes) do not take the lock.
+read-only commands such as `show`, `view`, `restore`, `verify` without
+`--repair`, `prune --dry-run` and `edit` without changes share a separate
+`.read` lock. They can run while another command backs up or checks the same
+catalog. A migration needs exclusive use of the reader lock. If a reader
+holds it, the migration exits with status 75, or waits with `--wait` on
+`run`, `verify --repair` or `prune`. Overlapping readers can prolong the wait.
+Leave both lock files in place.
 
 Runs show scan progress by default, including active hashing workers and the
 SQLite metadata write phase. Use `-q` or `--quiet` to suppress progress and
@@ -922,11 +927,39 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version requires format 45 and
-leaves older catalogs untouched. Recovery requires a paged publication.
-There are no migrations yet. To start a new backup with `backup new`, use a
-free name or a separate configuration directory. Objects written by an
-earlier release stay at the destination until removed.
+### Catalog upgrades
+
+This release opens format 45 and supports migrations starting at format 45.
+When a newer release changes the format, the first `backup run NAME`,
+`verify --repair`, live `prune` or `edit` with changes brings a supported
+older catalog forward before it works. A read-only command or dry run
+tells you to run a writing command first. A format below the supported
+range needs an intermediate release. A newer format needs a newer release.
+Recovery can bring a supported older published catalog forward in staging
+while leaving its original at the destination.
+
+Before the first step, backup saves the catalog, including committed
+write-ahead log changes, as `~/.backup/<name>.db.format-<old-format>`.
+It reports the starting and final formats, which release reads the copy
+and where the copy is, even with `-q`. Each step commits separately. If a
+step fails, the next attempt resumes at the last committed format.
+Allow disk space for the copy, the largest step's write-ahead log, and
+SQLite's temporary files. SQLite uses its own temporary directory for
+migration queries.
+
+To go back using the copy, finish or stop every command for the backup first.
+
+1. Remove `<name>.db-wal`, `<name>.db-shm` and `<name>.db-journal` if present.
+   Do this before putting the copy in place so SQLite cannot replay the
+   migrated catalog's journal into it.
+2. Move the migrated `<name>.db` aside. Put the saved copy at `<name>.db`.
+3. Run the release that wrote the copy's format.
+
+This procedure restores the old catalog cleanly while the migrated
+catalog has published nothing. Once it has published, the destination
+holds a head the older catalog does not know about and the older release
+refuses the destination. Continue with the newer release, using
+`backup recover` if the migrated catalog is gone.
 
 Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:

@@ -347,7 +347,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         .join(format!("{}-skipped_files.log", request.name));
     debug!("Skipped files log: {}", escaped_path(&skipped_files_log));
 
-    let catalog = open_catalog(&request.config_dir, &request.name)?;
+    let catalog = open_catalog(&request.config_dir, &request.name, request.dry_run)?;
     let (let_go, nothing_to_let_go) = let_go(&catalog, &request.accept_unmounted)?;
     request.accept_unmounted = let_go;
     // A walk holds a descriptor for each level of the directory it is in.
@@ -528,14 +528,18 @@ async fn tell_nothing_to_let_go(log: &Path, paths: &[PathBuf]) -> Result<()> {
 }
 
 /// The catalog of the backup `name`, which has to be there.
-fn open_catalog(config_dir: &Path, name: &str) -> Result<SqliteCatalog> {
+fn open_catalog(config_dir: &Path, name: &str, dry_run: bool) -> Result<SqliteCatalog> {
     let db_file = config_dir.join(format!("{name}.db"));
     if !db_file.exists() {
         return Err(anyhow!(
             "No backup named \"{name}\" found. Create a new backup first."
         ));
     }
-    SqliteCatalog::open(&db_file)
+    if dry_run {
+        SqliteCatalog::open_to_read(&db_file)
+    } else {
+        SqliteCatalog::open(&db_file)
+    }
 }
 
 /// Inputs to [`scan_sources`].

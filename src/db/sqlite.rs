@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
-use r2d2::Pool;
+use r2d2::{ManageConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -29,6 +29,7 @@ mod check;
 mod contents;
 mod delete_intents;
 mod holding;
+pub(crate) mod migrate;
 mod pack_supply;
 mod packs;
 mod prune;
@@ -45,9 +46,7 @@ pub(crate) use prune::PruneRecord;
 pub(crate) use prune::{OrphanSummary, PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 
-/// The catalog format, kept in `PRAGMA user_version`. A catalog with any
-/// other number is refused: there are no migrations yet, and a format this
-/// binary does not know must not be written to.
+/// The format this binary writes, kept in `PRAGMA user_version`.
 ///
 /// Every change to the schema gets a new number, however small: format 1 had the
 /// same columns in tables that were not `STRICT`, format 2 knew which content
@@ -89,6 +88,7 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 42 records physical delete names and non-reusable receipts.
 /// Format 44 adds a persistent archival delete attempt counter.
 pub(crate) const CATALOG_FORMAT: i64 = 45;
+pub(crate) const OLDEST_FORMAT: i64 = 45;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -614,7 +614,41 @@ pub struct ViewEntry {
 #[derive(Clone)]
 pub struct SqliteCatalog {
     db_path: PathBuf,
-    pool: Arc<Pool<SqliteConnectionManager>>,
+    pool: Arc<Pool<CatalogManager>>,
+    reading: Reading,
+    reader: Option<Arc<std::fs::File>>,
+}
+
+/// Closes the attachment before releasing its share of the reader lock.
+pub(crate) struct CatalogConnection {
+    conn: Connection,
+    reader: Option<Arc<std::fs::File>>,
+}
+
+impl CatalogConnection {
+    pub(crate) const fn new(conn: Connection) -> Self {
+        Self { conn, reader: None }
+    }
+
+    pub(crate) fn detach_catalog(&mut self) -> Result<()> {
+        self.conn.execute_batch("DETACH DATABASE catalog")?;
+        self.reader = None;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for CatalogConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for CatalogConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
 }
 
 impl SqliteCatalog {
@@ -638,12 +672,14 @@ impl SqliteCatalog {
         // and a database that is not a catalog in this format stays as it is.
         {
             let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
-            check_catalog_format(&conn)?;
+            check_catalog_format(&conn, db_path)?;
         }
         let pool = create_connection_pool(db_path)?;
         Ok(Self {
             db_path: db_path.clone(),
             pool,
+            reading: Reading::Shared,
+            reader: None,
         })
     }
 
@@ -670,35 +706,79 @@ impl SqliteCatalog {
     /// Returns an error if the catalog cannot be read, or if it is not in the
     /// format this version supports.
     pub fn open_to_read(db_path: &Path) -> Result<Self> {
-        let db_path = &catalog_file(db_path)?;
-        let reading = how_to_read(db_path)?;
-        let pool = create_reading_pool(db_path, reading)?;
+        use crate::engine::lock::{reader_lock, unchanging_reader_lock};
+
+        let path = catalog_file(db_path)?;
+        let (reading, probe) = how_to_read(&path)?;
+        // No lock file for a foreign database. Reopen after locking so even
+        // an immutable connection starts with the protected catalog.
+        check_catalog_mark(&probe)?;
+        drop(probe);
+        let canonical = std::fs::canonicalize(&path)?;
+        let reader = match reading {
+            Reading::Shared => Some(reader_lock(&canonical, false)?),
+            Reading::Unchanging => unchanging_reader_lock(&canonical)?,
+        }
+        .map(Arc::new);
+        let conn = match reading {
+            Reading::Shared => Connection::open_with_flags(&path, READ_ONLY)?,
+            Reading::Unchanging => {
+                unchanging_connection(&path, anyhow!("Catalog directory is unwritable"))?.1
+            }
+        };
+        check_catalog_format(&conn, &path)?;
+        drop(conn);
+        Self::reading_pool(path, reading, reader)
+    }
+
+    pub(crate) fn open_private_image(db_path: &Path) -> Result<Self> {
+        let path = catalog_file(db_path)?;
+        let conn = Connection::open_with_flags(unchanging(&path), READ_UNCHANGING)?;
+        check_catalog_format(&conn, &path)?;
+        drop(conn);
+        Self::reading_pool(path, Reading::Unchanging, None)
+    }
+
+    fn reading_pool(
+        path: PathBuf,
+        reading: Reading,
+        reader: Option<Arc<std::fs::File>>,
+    ) -> Result<Self> {
+        let pool = create_reading_pool(&path, reading, reader.clone())?;
         Ok(Self {
-            db_path: db_path.clone(),
+            db_path: path,
             pool,
+            reading,
+            reader,
         })
     }
 
     /// Open an existing scratch file as a work database and attach the catalog read-only.
-    pub(crate) fn open_work(&self, path: &Path) -> Result<Connection> {
-        let conn = Connection::open_with_flags(
+    pub(crate) fn open_work(&self, path: &Path) -> Result<CatalogConnection> {
+        let mut conn = CatalogConnection::new(Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        )?);
         conn.execute_batch("PRAGMA main.journal_mode = OFF; PRAGMA main.cache_size = -2048;")?;
-        self.attach_work(&conn)?;
+        self.attach_work(&mut conn)?;
         Ok(conn)
     }
 
-    pub(crate) fn attach_work(&self, conn: &Connection) -> Result<()> {
-        let uri = match how_to_read(&self.db_path)? {
+    pub(crate) fn attach_work(&self, conn: &mut CatalogConnection) -> Result<()> {
+        let uri = match self.reading {
             Reading::Shared => catalog_uri(&self.db_path, "?mode=ro"),
             Reading::Unchanging => unchanging(&self.db_path),
         };
         conn.execute("ATTACH DATABASE ?1 AS catalog", [uri])?;
+        conn.reader.clone_from(&self.reader);
         Ok(())
+    }
+
+    pub(crate) fn format(&self) -> Result<i64> {
+        let conn = self.pool.get()?;
+        format_number(&conn)
     }
 
     pub(crate) fn catalog_generation(&self) -> Result<u64> {
@@ -1093,7 +1173,7 @@ impl SqliteCatalog {
         // this format is not changed, its journal mode included.
         {
             let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
-            check_catalog_format(&conn)?;
+            check_catalog_format(&conn, db_path)?;
         }
         let beside = |suffix: &str| {
             let mut path = db_path.as_os_str().to_owned();
@@ -1768,7 +1848,7 @@ impl SqliteCatalog {
         );
         // What is sealed opens as a catalog: one that a recovery would refuse
         // is never published.
-        check_catalog_format(&snapshot)?;
+        check_catalog_format(&snapshot, path)?;
         check::catalog(&snapshot)?;
         snapshot
             .close()
@@ -2715,7 +2795,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     // checkpoints a write-ahead log, for one).
     if std::fs::metadata(db_path).is_ok_and(|metadata| metadata.len() > 0) {
         let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
-        return check_catalog_format(&conn);
+        return check_catalog_format(&conn, db_path);
     }
 
     let mut conn = Connection::open(db_path)?;
@@ -2726,7 +2806,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let objects: i64 = tx.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))?;
     if objects != 0 || format_number(&tx)? != 0 || application_id(&tx)? != 0 {
-        return check_catalog_format(&tx);
+        return check_catalog_format(&tx, db_path);
     }
 
     tx.execute_batch(METADATA_SCHEMA)?;
@@ -2855,30 +2935,90 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
-/// Refuse a database that is not a catalog in the format this version supports:
-/// it must carry the catalog mark and this format number.
-///
-/// # Errors
-/// Returns an error that says what the database is instead; it is not modified.
-fn check_catalog_format(conn: &Connection) -> Result<()> {
-    let format = format_number(conn)?;
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum CatalogFormat {
+    Current,
+    Supported(i64),
+    TooOld(i64),
+    Newer(i64),
+    Legacy,
+    Foreign,
+}
 
+fn classify(conn: &Connection, oldest: i64, current: i64) -> Result<CatalogFormat> {
+    if application_id(conn)? != APPLICATION_ID {
+        return unmarked_format(conn);
+    }
+    let format = format_number(conn)?;
+    Ok(match format {
+        n if n == current => CatalogFormat::Current,
+        n if n > current => CatalogFormat::Newer(n),
+        n if n >= oldest => CatalogFormat::Supported(n),
+        n => CatalogFormat::TooOld(n),
+    })
+}
+
+fn unmarked_format(conn: &Connection) -> Result<CatalogFormat> {
+    Ok(if has_table(conn, EARLIER_VERSIONS_TABLE)? {
+        CatalogFormat::Legacy
+    } else {
+        CatalogFormat::Foreign
+    })
+}
+
+fn check_catalog_mark(conn: &Connection) -> Result<()> {
     if application_id(conn)? == APPLICATION_ID {
-        if format == CATALOG_FORMAT {
-            return Ok(());
+        return Ok(());
+    }
+    unmarked_format(conn)?.require_current(Path::new(""), CATALOG_FORMAT)
+}
+
+#[derive(Debug)]
+pub(crate) struct NeedsMigration {
+    pub(crate) format: i64,
+    name: String,
+}
+
+impl std::fmt::Display for NeedsMigration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Catalog format {} needs migration. Run `backup run {}` or another command that writes to bring it forward.",
+            self.format, self.name
+        )
+    }
+}
+
+impl std::error::Error for NeedsMigration {}
+
+impl CatalogFormat {
+    fn require_current(self, path: &Path, current: i64) -> Result<()> {
+        match self {
+            Self::Current => Ok(()),
+            Self::Supported(format) => Err(NeedsMigration {
+                format,
+                name: path
+                    .file_stem()
+                    .map_or_else(|| "NAME".to_owned(), |name| escaped_path(Path::new(name))),
+            }
+            .into()),
+            Self::TooOld(format) => Err(anyhow!(
+                "Catalog format {format} is not supported by this version of backup. Use an intermediate release that can read format {format}."
+            )),
+            Self::Newer(format) => Err(anyhow!(
+                "Catalog format {format} is not supported by this version of backup, which uses format {current}. Use a newer release."
+            )),
+            Self::Legacy => Err(anyhow!(
+                "This backup was created by an earlier version of backup (0.1.x). Use the release that wrote it to read it."
+            )),
+            Self::Foreign => Err(anyhow!("Not a backup catalog")),
         }
-        return Err(anyhow!(
-            "Catalog format {format} is not supported by this version of backup, which \
-             uses format {CATALOG_FORMAT}"
-        ));
     }
-    if has_table(conn, EARLIER_VERSIONS_TABLE)? {
-        return Err(anyhow!(
-            "This backup was created by an earlier version of backup, whose catalog \
-             format is no longer supported. Create the backup again."
-        ));
-    }
-    Err(anyhow!("Not a backup catalog"))
+}
+
+fn check_catalog_format(conn: &Connection, path: &Path) -> Result<()> {
+    let formats = migrate::formats();
+    classify(conn, formats.oldest, formats.current)?.require_current(path, formats.current)
 }
 
 /// Read the backup public key from a `SQLite` database.
@@ -2887,9 +3027,37 @@ fn check_catalog_format(conn: &Connection) -> Result<()> {
 pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
     let db_path = &catalog_file(db_path)?;
     let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
-    check_catalog_format(&conn)?;
+    check_catalog_format(&conn, db_path)?;
 
     public_key_in(&conn)
+}
+
+// The catalog mark, Config's shape and this row's encoding are stable from
+// OLDEST_FORMAT on. Take the format and key from the same SQLite snapshot.
+const RECOVERY_PUBLIC_KEY: &str = "SELECT value FROM main.Config WHERE name = 'public_key'
+    AND (SELECT application_id FROM pragma_application_id) = ?1
+    AND (SELECT user_version FROM pragma_user_version) >= ?2";
+
+pub(crate) fn recovery_public_key(path: &Path) -> Result<PublicKey> {
+    let path = catalog_file(path)?;
+    let read = |conn: &Connection| -> Result<PublicKey> {
+        let key: String = conn.query_row(
+            RECOVERY_PUBLIC_KEY,
+            params![APPLICATION_ID, migrate::formats().oldest],
+            |row| row.get(0),
+        )?;
+        decode_public_key(&key)
+    };
+    let conn = Connection::open_with_flags(&path, READ_ONLY)?;
+    match read(&conn) {
+        Err(err)
+            if wants_to_write(&err) && directory_unwritable(&std::fs::canonicalize(&path)?) =>
+        {
+            drop(conn);
+            read(&unchanging_connection(&path, err)?.1)
+        }
+        result => result,
+    }
 }
 
 /// The public key that a catalog holds.
@@ -2898,6 +3066,10 @@ fn public_key_in(conn: &Connection) -> Result<PublicKey> {
 
     let key: String = stmt.query_row([], |row| row.get(0))?;
 
+    decode_public_key(&key)
+}
+
+fn decode_public_key(key: &str) -> Result<PublicKey> {
     let key = general_purpose::STANDARD.decode(key)?;
 
     if key.len() != 32 {
@@ -2921,7 +3093,32 @@ fn catalog_cache(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionManager>>> {
+struct CatalogManager {
+    sqlite: SqliteConnectionManager,
+    reader: Option<Arc<std::fs::File>>,
+}
+
+impl ManageConnection for CatalogManager {
+    type Connection = CatalogConnection;
+    type Error = rusqlite::Error;
+
+    fn connect(&self) -> rusqlite::Result<Self::Connection> {
+        Ok(CatalogConnection {
+            conn: self.sqlite.connect()?,
+            reader: self.reader.clone(),
+        })
+    }
+
+    fn is_valid(&self, conn: &mut Self::Connection) -> rusqlite::Result<()> {
+        self.sqlite.is_valid(conn)
+    }
+
+    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+        self.sqlite.has_broken(conn)
+    }
+}
+
+fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<CatalogManager>>> {
     // A commit is on disk when it returns (`synchronous = FULL`): what a command
     // does next relies on it. The pack map, wraps and write intent must survive
     // a power failure before a pack is sent. Its copy counts once the commit
@@ -2938,15 +3135,21 @@ fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<SqliteConnectionMan
         )
     });
 
-    pool_of(manager, Arc::new(pool_threads()))
+    pool_of(
+        CatalogManager {
+            sqlite: manager,
+            reader: None,
+        },
+        Arc::new(pool_threads()),
+    )
 }
 
 /// A pool of connections that `manager` opens, kept supplied by `threads`,
 /// which the pool keeps for as long as it lives and no longer.
-fn pool_of(
-    manager: SqliteConnectionManager,
+fn pool_of<M: ManageConnection>(
+    manager: M,
     threads: Arc<ScheduledThreadPool>,
-) -> Result<Arc<Pool<SqliteConnectionManager>>> {
+) -> Result<Arc<Pool<M>>> {
     // One connection per logical CPU (falling back to 1), capped at 32. SQLite
     // serializes writers under WAL, so a larger pool mainly helps concurrent reads.
     let logical = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
@@ -2986,18 +3189,31 @@ const BESIDE_A_DATABASE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Decide how the catalog at `db_path` can be read, and check on the way that
-/// it is a catalog in the format this version supports.
-fn how_to_read(db_path: &Path) -> Result<Reading> {
-    let refused = {
-        let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
-        match check_catalog_format(&conn) {
-            Ok(()) => return Ok(Reading::Shared),
-            Err(err) if wants_to_write(&err) => err,
-            Err(err) => return Err(err),
+/// Open for a look at the catalog mark without reading its format.
+fn how_to_read(db_path: &Path) -> Result<(Reading, Connection)> {
+    let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+    match application_id(&conn) {
+        Ok(_) => Ok((Reading::Shared, conn)),
+        Err(err)
+            if wants_to_write(&err) && directory_unwritable(&std::fs::canonicalize(db_path)?) =>
+        {
+            drop(conn);
+            unchanging_connection(db_path, err)
         }
-    };
+        Err(err) => Err(err),
+    }
+}
 
+fn directory_unwritable(db_path: &Path) -> bool {
+    db_path.parent().is_some_and(|parent| {
+        matches!(
+            rustix::fs::access(parent, rustix::fs::Access::WRITE_OK),
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::ROFS)
+        )
+    })
+}
+
+fn unchanging_connection(db_path: &Path, refused: anyhow::Error) -> Result<(Reading, Connection)> {
     // The database can only be shared with a writer through files beside it,
     // and they can neither be made nor written here. Without changes waiting
     // in one of them, the file is the whole catalog. They are beside the file
@@ -3035,8 +3251,7 @@ fn how_to_read(db_path: &Path) -> Result<Reading> {
     }
 
     let conn = Connection::open_with_flags(unchanging(db_path), READ_UNCHANGING)?;
-    check_catalog_format(&conn)?;
-    Ok(Reading::Unchanging)
+    Ok((Reading::Unchanging, conn))
 }
 
 /// Whether `err` is `SQLite` saying that it has to write, or to make a file,
@@ -3097,7 +3312,8 @@ fn catalog_uri(db_path: &Path, options: &str) -> String {
 fn create_reading_pool(
     db_file: &Path,
     reading: Reading,
-) -> Result<Arc<Pool<SqliteConnectionManager>>> {
+    reader: Option<Arc<std::fs::File>>,
+) -> Result<Arc<Pool<CatalogManager>>> {
     let manager = match reading {
         Reading::Shared => SqliteConnectionManager::file(db_file).with_flags(READ_ONLY),
         Reading::Unchanging => {
@@ -3105,7 +3321,10 @@ fn create_reading_pool(
         }
     };
     pool_of(
-        manager.with_init(|conn| catalog_cache(conn)),
+        CatalogManager {
+            sqlite: manager.with_init(|conn| catalog_cache(conn)),
+            reader,
+        },
         Arc::new(pool_threads()),
     )
 }

@@ -183,8 +183,8 @@ impl SqliteCatalog {
         mut visit: impl FnMut(PruneRecord) -> Result<()>,
     ) -> Result<()> {
         let file = tempfile::NamedTempFile::new_in(scratch)?;
-        let mut db = Connection::open_in_memory()?;
-        self.attach_work(&db)?;
+        let mut db = crate::db::sqlite::CatalogConnection::new(Connection::open_in_memory()?);
+        self.attach_work(&mut db)?;
         retention::prepare_mark(&db, file.path())?;
         let tx = db.transaction()?;
         if let Some(limits) = limits {
@@ -412,8 +412,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let file = tempfile::NamedTempFile::new_in(tmp.path())?;
         let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
-        let mut db = Connection::open_in_memory()?;
-        catalog.attach_work(&db)?;
+        let mut db = crate::db::sqlite::CatalogConnection::new(Connection::open_in_memory()?);
+        catalog.attach_work(&mut db)?;
         retention::prepare_mark(&db, file.path())?;
         let tx = db.transaction()?;
         retention::plan_repack(&tx, &RepackLimits::default())?;

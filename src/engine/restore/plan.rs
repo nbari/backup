@@ -5,7 +5,7 @@ use super::output::{Inode, Parked};
 
 mod sql;
 use crate::{
-    db::sqlite::SqliteCatalog,
+    db::sqlite::{CatalogConnection, SqliteCatalog},
     storage::PackHash,
     utils::{
         chunk::{ChunkHash, MAX_CHUNK_LEN, MIN_ENCODING_LEN, framed_len},
@@ -91,8 +91,9 @@ CREATE TABLE RestoreErrors (
 ";
 
 pub(super) struct Plan {
-    conn: Mutex<Connection>,
+    conn: Mutex<CatalogConnection>,
     data_version: Mutex<i64>,
+    pub(super) format: i64,
 }
 
 pub(super) struct Pack {
@@ -136,7 +137,7 @@ impl Plan {
     pub fn scratch_transaction_open(&self) -> bool {
         !self.conn().is_autocommit()
     }
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    fn conn(&self) -> MutexGuard<'_, CatalogConnection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -155,8 +156,10 @@ impl Plan {
         let conn = catalog.open_work(&scratch.canonicalize()?.join(PLAN_FILE))?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch("BEGIN")?;
+        let format = conn.query_row(sql::CATALOG_FORMAT, [], |row| row.get(0))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            format,
             data_version: Mutex::new(0),
         })
     }
@@ -202,6 +205,11 @@ impl Plan {
     pub fn refresh(&self, version: i64) -> Result<Option<bool>> {
         let conn = self.conn();
         conn.execute_batch("COMMIT; BEGIN")?;
+        let format: i64 = conn.query_row(sql::CATALOG_FORMAT, [], |row| row.get(0))?;
+        if format != self.format {
+            conn.execute_batch("COMMIT; BEGIN")?;
+            return Ok(None);
+        }
         let current: i64 = conn.query_row("PRAGMA catalog.data_version", [], |row| row.get(0))?;
         let mut prior = self
             .data_version
@@ -219,9 +227,10 @@ impl Plan {
     }
 
     pub fn rebase(&self, catalog: &SqliteCatalog, version: i64) -> Result<bool> {
-        let conn = self.conn();
-        conn.execute_batch("COMMIT; DETACH DATABASE catalog")?;
-        catalog.attach_work(&conn)?;
+        let mut conn = self.conn();
+        conn.execute_batch("COMMIT")?;
+        conn.detach_catalog()?;
+        catalog.attach_work(&mut conn)?;
         conn.execute_batch("BEGIN")?;
         rebuild_locations(&conn, version, true)?;
         *self
@@ -801,6 +810,21 @@ mod tests {
         let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
         let plan = Plan::new(&catalog, scratch.path())?;
         crate::db::sqlite::assert_indexed_queries(&plan.conn(), sql::ALL.iter().copied())
+    }
+
+    #[test]
+    fn migration_restore_refresh_keeps_its_starting_format() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("backup.db");
+        let catalog = SqliteCatalog::initialize(&path)?;
+        let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;
+        let plan = Plan::new(&catalog, scratch.path())?;
+        plan.build([])?;
+        let writer = Connection::open(path)?;
+        writer.pragma_update(None, "user_version", plan.format + 1)?;
+        assert_eq!(plan.refresh(1)?, None);
+        assert!(plan.scratch_transaction_open());
+        Ok(())
     }
 
     #[test]

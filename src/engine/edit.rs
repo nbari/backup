@@ -7,7 +7,7 @@
 //! An edit that changes something works under the backup's lock: a run at work
 //! reads the sources when it starts and the destinations when it stores, and an
 //! edit in between would have it store the old sources in the new destinations.
-//! An edit with nothing to add or remove only reads, and takes no lock.
+//! An edit with nothing to add or remove shares the reader lock.
 
 use crate::{
     db::sqlite::{Idents, SqliteCatalog},
@@ -64,6 +64,28 @@ pub struct EditBackupResult {
     pub unmatched_removals: Vec<String>,
 }
 
+fn lock_for_edit(request: &EditBackupRequest, db_path: &Path) -> Result<Option<CatalogLock>> {
+    let changes = !(request.add_directories.is_empty()
+        && request.add_files.is_empty()
+        && request.add_destinations.is_empty()
+        && request.remove_directories.is_empty()
+        && request.remove_files.is_empty()
+        && request.remove_destinations.is_empty()
+        && request.remove_destination_ids.is_empty());
+    if changes {
+        let lock = CatalogLock::try_acquire_existing(&request.config_dir, &request.name)?;
+        crate::db::sqlite::migrate::bring_forward(db_path, &lock)?;
+        Ok(Some(lock))
+    } else if db_path.exists() {
+        Ok(None)
+    } else {
+        Err(anyhow!(
+            "No backup named \"{}\" found. Create a new backup first.",
+            request.name
+        ))
+    }
+}
+
 /// Apply edits to a backup's configuration and return the resulting sets.
 ///
 /// # Errors
@@ -81,30 +103,9 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
-    let changes = !(request.add_directories.is_empty()
-        && request.add_files.is_empty()
-        && request.add_destinations.is_empty()
-        && request.remove_directories.is_empty()
-        && request.remove_files.is_empty()
-        && request.remove_destinations.is_empty()
-        && request.remove_destination_ids.is_empty());
-    // Held from before the configuration is read until the new one is written.
-    let lock = if changes {
-        Some(CatalogLock::try_acquire_existing(
-            &request.config_dir,
-            &request.name,
-        )?)
-    } else if db_path.exists() {
-        None
-    } else {
-        return Err(anyhow!(
-            "No backup named \"{}\" found. Create a new backup first.",
-            request.name
-        ));
-    };
-
+    let lock = lock_for_edit(&request, &db_path)?;
     // Without a change the configuration is only read.
-    let catalog = if changes {
+    let catalog = if lock.is_some() {
         SqliteCatalog::open(&db_path)?
     } else {
         SqliteCatalog::open_to_read(&db_path)?

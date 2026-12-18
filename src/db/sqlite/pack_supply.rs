@@ -1,6 +1,6 @@
 //! Read the recorded pack copies that can supply a run.
 
-use super::{PackEntry, SqliteCatalog, joined_path};
+use super::{CatalogConnection, PackEntry, SqliteCatalog, joined_path};
 use crate::{
     storage::PackHash,
     utils::{
@@ -781,7 +781,7 @@ pub(super) fn pack_entries_sql(filter: &str) -> String {
 }
 
 // These indexes live in SQLite's scratch file for the command.
-pub(crate) struct PackWork(Connection);
+pub(crate) struct PackWork(CatalogConnection);
 
 const PLAN: &str = "INSERT OR IGNORE INTO planned VALUES (?1, ?2, ?3)";
 const QUEUE_BACKFILL: &str = "INSERT OR IGNORE INTO backfill_retries VALUES (?1)";

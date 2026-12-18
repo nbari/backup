@@ -264,9 +264,15 @@ impl Execution<'_, '_> {
             if self.staged_images.contains(&identity) {
                 continue;
             }
-            let found =
-                stage_reader_image(&source.store, &keys, self.context.temp_dir, version, head)
-                    .await;
+            let found = stage_reader_image(
+                &source.store,
+                &keys,
+                self.context.temp_dir,
+                version,
+                head,
+                self.plan.format,
+            )
+            .await;
             match found {
                 Ok(image) => {
                     self.staged_images.insert(identity);

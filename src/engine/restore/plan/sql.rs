@@ -34,6 +34,7 @@ pub(super) const CLEAR_LOCATIONS: &[&str] = &[
 ];
 
 queries! {
+    CATALOG_FORMAT = "PRAGMA catalog.user_version";
     CLEAR_LOCATION_ROWS = "DELETE FROM RestoreLocations";
     CLEAR_PACK_ROWS = "DELETE FROM RestorePacks";
     CLEAR_HOLDER_ROWS = "DELETE FROM RestoreHolders";

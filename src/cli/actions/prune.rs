@@ -1,6 +1,6 @@
 use crate::{
     cli::{
-        actions::{Action, lock_backup, run::ask_phrase},
+        actions::{Action, lock_backup, migrate_backup, run::ask_phrase},
         globals::GlobalArgs,
     },
     db::sqlite::PruneRecord,
@@ -37,6 +37,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     } = action
     {
         let lock = lock_backup(globals, &name, wait).await?;
+        migrate_backup(globals, &name, wait, &lock).await?;
         let request = Request {
             config: &globals.home,
             name: &name,
@@ -336,7 +337,8 @@ mod tests {
         )?;
         fs::write(cfg.path().join("t.wkey"), "key cache bytes")?;
         let _lock = CatalogLock::try_acquire(cfg.path(), "t")?;
-        let names = ["t.db", "t.db-wal", "t.wkey", "t.lock"];
+        drop(crate::engine::lock::reader_lock(&db, false)?);
+        let names = ["t.db", "t.db-wal", "t.wkey", "t.lock", "t.read"];
         let read = || {
             names
                 .iter()

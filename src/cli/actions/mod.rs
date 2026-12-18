@@ -43,6 +43,35 @@ pub(crate) async fn lock_backup(
     .await
 }
 
+pub(crate) async fn migrate_backup(
+    globals: &GlobalArgs,
+    name: &str,
+    wait: bool,
+    lock: &CatalogLock,
+) -> Result<()> {
+    use crate::{
+        db::sqlite::migrate,
+        engine::lock::{CatalogBusy, WAIT_INTERVAL},
+    };
+    let path = globals.home.join(format!("{name}.db"));
+    let mut told = false;
+    loop {
+        match migrate::bring_forward(&path, lock) {
+            Err(err) if wait && err.is::<CatalogBusy>() => {
+                if !told && !globals.quiet {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Waiting for readers of \"{name}\" before migrating..."
+                    );
+                    told = true;
+                }
+                tokio::time::sleep(WAIT_INTERVAL).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Action {
     New {

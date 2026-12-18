@@ -116,7 +116,7 @@ impl SqliteCatalog {
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        check_catalog_format(&conn)?;
+        check_catalog_format(&conn, &self.db_path)?;
         catalog_cache(&conn)?;
         conn.execute_batch(
             "PRAGMA main.synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA foreign_keys = ON;",

@@ -1,6 +1,6 @@
 use crate::{
     cli::{
-        actions::{Action, lock_backup, run::resolve_keys},
+        actions::{Action, lock_backup, migrate_backup, run::resolve_keys},
         globals::GlobalArgs,
     },
     engine::verify::{Depth, Sample, VerifyReport, verify_to},
@@ -30,7 +30,9 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // that finds another command at work says so and changes nothing. A check
         // only reads and needs no lock.
         let lock = if repair {
-            Some(lock_backup(globals, &name, wait).await?)
+            let lock = lock_backup(globals, &name, wait).await?;
+            migrate_backup(globals, &name, wait, &lock).await?;
+            Some(lock)
         } else {
             None
         };

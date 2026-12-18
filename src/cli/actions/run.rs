@@ -1,6 +1,6 @@
 use crate::{
     cli::{
-        actions::{Action, lock_backup},
+        actions::{Action, lock_backup, migrate_backup},
         globals::GlobalArgs,
     },
     engine::{
@@ -287,6 +287,26 @@ fn destination_failures(version: i64, destinations: &[DestinationReport]) -> Opt
     ))
 }
 
+async fn prepare_run(
+    globals: &GlobalArgs,
+    name: &str,
+    dry_run: bool,
+    wait: bool,
+) -> Result<(crate::engine::lock::CatalogLock, Keys)> {
+    if dry_run {
+        // Refuse a catalog of another format before changing the writer lock.
+        crate::db::sqlite::SqliteCatalog::open_to_read(&globals.home.join(format!("{name}.db")))?;
+    }
+    let lock = lock_backup(globals, name, wait).await?;
+    let keys = if dry_run {
+        wkey::preview_keys(&globals.home, name, ask_phrase(&globals.home, name))?
+    } else {
+        migrate_backup(globals, name, wait, &lock).await?;
+        resolve_keys(&globals.home, name)?
+    };
+    Ok((lock, keys))
+}
+
 /// Handle the run action.
 ///
 /// # Errors
@@ -321,11 +341,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
 
         // Before anything else, the mnemonic prompt included: a run that finds
         // another one at work says so and changes nothing.
-        let lock = lock_backup(&globals, &name, wait).await?;
-
-        // Resolve the keys before rendering progress, since unlocking may
-        // prompt for the mnemonic interactively.
-        let keys = resolve_keys(&globals.home, &name)?;
+        let (lock, keys) = prepare_run(&globals, &name, dry_run, wait).await?;
         let backup_name = name.clone();
 
         let progress = progress_renderer(globals.quiet)?;

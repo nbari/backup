@@ -121,6 +121,7 @@ pub(crate) fn put_in_place(
     // catalog goes in place only where no file of another is beside it.
     let wkey_path = wkey::wkey_path(config_dir, name);
     let placed = ensure_names_free(db_path, &wkey_path, name).and_then(|()| {
+        super::lock::prepare_reader_lock(db_path, &staging.catalog())?;
         std::fs::rename(staging.catalog(), db_path)
             .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))
     });
@@ -894,6 +895,29 @@ pub(crate) fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) ->
             ));
         }
     }
+    let mut prefix = db_path
+        .file_name()
+        .ok_or_else(|| anyhow!("Catalog has no file name"))?
+        .as_encoded_bytes()
+        .to_ascii_lowercase();
+    prefix.extend_from_slice(b".format-");
+    let dir = db_path
+        .parent()
+        .ok_or_else(|| anyhow!("Catalog has no directory"))?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .get(..prefix.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(&prefix))
+        {
+            return Err(anyhow!(
+                "{} is left from a backup named '{name}'. Move it away to create the backup again.",
+                escaped_path(&entry.path())
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1086,7 +1110,7 @@ mod tests {
             .into_iter()
             .filter(|entry| !entry.starts_with("t.db-"))
             .collect();
-        assert_eq!(kept, ["t.db", "t.lock", "t.wkey"]);
+        assert_eq!(kept, ["t.db", "t.lock", "t.read", "t.wkey"]);
 
         // A finished backup is never made anew.
         let Err(err) = created(request()) else {

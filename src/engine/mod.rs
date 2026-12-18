@@ -34,6 +34,17 @@ fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
         .is_some_and(|name| !name.is_empty())
     {
         Some("Catalog being published left out")
+    } else if name
+        .strip_suffix(b".read")
+        .is_some_and(|name| !name.is_empty())
+    {
+        Some("Catalog reader lock left out")
+    } else if name
+        .windows(b".db.format-".len())
+        .skip(1)
+        .any(|part| part == b".db.format-")
+    {
+        Some("Catalog migration copy left out")
     } else {
         None
     }
