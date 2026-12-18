@@ -72,9 +72,11 @@ fixed so recovery can identify other backups across releases.
 Generate the schema with the ignored `migration_write_catalog_fixture` test.
 While the oldest and current formats coincide it also builds the oldest
 catalog and its expected listing through the engine. It refuses a changed
-schema at an existing number. Add a test that brings a copy of the oldest
-fixture to the new step's source, applies the step, checks the new schema
-and reads the rows it moved. Use the runner's rebuild helpers for table
+schema at an existing number. The listing ends with every row of every
+table of that catalog. Add a test that brings a copy of the oldest
+fixture to the new step's source, applies the step, checks the new schema,
+compares the listing but for the tables the step changed (`compare` in
+`src/db/sqlite/migrate/fixture.rs`) and reads the rows it moved. Use the runner's rebuild helpers for table
 changes. Copy rows inside the step's transaction, using a primary-key cursor
 when needed to bound memory. Derived state such as `StatCache` can be emptied
 and filled by the next run.

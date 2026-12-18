@@ -270,6 +270,54 @@ mod tests {
         assert!(!equivalent("SELECT \"1\"", "SELECT 1"));
     }
 
+    /// What a step must not lose or change is never folded away.
+    #[test]
+    fn migration_schema_keeps_every_real_difference() {
+        const TRIGGER: &str = "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t WHERE c = ";
+        let trigger = |value: &str| format!("{TRIGGER}{value}; END");
+        for (left, right) in [
+            (
+                "CREATE TABLE t (c TEXT CHECK (length(c) > 0))",
+                "CREATE TABLE t (c TEXT)",
+            ),
+            (
+                "CREATE TABLE t (c TEXT CHECK (length(c) > 0))",
+                "CREATE TABLE t (c TEXT CHECK (length(c) > 1))",
+            ),
+            ("CREATE TABLE t (c TEXT)", "CREATE TABLE t (c TEXT, d TEXT)"),
+            ("CREATE TABLE t (c TEXT)", "CREATE TABLE t (c BLOB)"),
+            (
+                "CREATE TABLE t (c TEXT)",
+                "CREATE TABLE t (c TEXT NOT NULL)",
+            ),
+            ("CREATE TABLE t (c TEXT) STRICT", "CREATE TABLE t (c TEXT)"),
+            (
+                "CREATE TABLE t (c INTEGER PRIMARY KEY AUTOINCREMENT)",
+                "CREATE TABLE t (c INTEGER PRIMARY KEY)",
+            ),
+            (
+                "CREATE TABLE t (c REFERENCES u(id) ON DELETE CASCADE)",
+                "CREATE TABLE t (c REFERENCES u(id))",
+            ),
+            (
+                "CREATE INDEX i ON t (c) WHERE c IS NOT NULL",
+                "CREATE INDEX i ON t (c)",
+            ),
+            (
+                "CREATE INDEX i ON t (c) WHERE c > 0",
+                "CREATE INDEX i ON t (c) WHERE c > 1",
+            ),
+            ("CREATE UNIQUE INDEX i ON t (c)", "CREATE INDEX i ON t (c)"),
+            (
+                "CREATE VIEW v AS SELECT c FROM t",
+                "CREATE VIEW v AS SELECT c FROM t WHERE c > 0",
+            ),
+            (trigger("1").as_str(), trigger("2").as_str()),
+        ] {
+            assert!(!equivalent(left, right), "{left} / {right}");
+        }
+    }
+
     #[test]
     fn migration_schema_queries_use_no_temporary_btrees() -> Result<()> {
         let conn = Connection::open_in_memory()?;

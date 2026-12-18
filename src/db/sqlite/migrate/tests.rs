@@ -143,7 +143,16 @@ fn migration_steps_are_ordered_and_copy_is_single_file() -> Result<()> {
     Ok(())
 }
 
-const FAILURES: [(&str, Step); 4] = [
+const FAILURES: [(&str, Step); 5] = [
+    // All of the next format but the CHECK of its table.
+    ("Schema differs for table A", |tx, _| {
+        tx.execute_batch(
+            "DROP TRIGGER b_write;
+            CREATE TRIGGER b_write AFTER INSERT ON B BEGIN
+                UPDATE A SET value = value || '?' WHERE id = new.id; END;",
+        )?;
+        Ok(())
+    }),
     ("stopped in body", |tx, rebuild| {
         rebuild_a(tx, rebuild)?;
         Err(anyhow!("stopped in body"))
@@ -238,15 +247,27 @@ fn migration_refuses_wrong_formats_and_bad_source_without_a_copy() -> Result<()>
         drop(conn);
         let before = fs::read(&path)?;
         let lock = CatalogLock::try_acquire(dir.path(), "t")?;
+        let names = || -> Result<Vec<std::ffi::OsString>> {
+            let mut names = fs::read_dir(dir.path())?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<Result<Vec<_>>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let listed = names()?;
         let err = refusal(bring_forward(&path, &lock))?;
         assert!(format!("{err:#}").contains(message), "{err:#}");
+        // A reader and an ordinary open refuse it as well, and write as little.
+        refusal(SqliteCatalog::open_to_read(&path))?;
+        refusal(SqliteCatalog::open(&path))?;
         assert_eq!(fs::read(&path)?, before);
-        assert!(
-            !fs::read_dir(dir.path())?.any(|entry| entry.is_ok_and(|entry| entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(b"t.db.format-")))
-        );
+        // No copy and no file of SQLite's. Only what carries the catalog
+        // mark gets the lock of its readers: another database gets nothing.
+        let mut left = names()?;
+        if !matches!(message, "0.1.x" | "Not a backup catalog") {
+            left.retain(|name| name != "t.read");
+        }
+        assert_eq!(left, listed, "{message}");
     }
     Ok(())
 }
@@ -280,37 +301,55 @@ fn migration_readers_and_writers_refuse_an_older_supported_format() -> Result<()
 
 #[test]
 fn migration_reader_lock_lives_with_borrowed_pool_and_attached_connection() -> Result<()> {
+    use std::sync::{Arc, Weak};
     let (dir, path) = fixture()?;
-    let reader = {
+    let open = || {
         let _test = test_formats(Formats {
             current: 43,
             steps: &[],
             schemas: &[BEFORE],
             ..TWO_STEPS
         });
-        SqliteCatalog::open_to_read(&path)?
+        SqliteCatalog::open_to_read(&path)
     };
-    let held = std::sync::Arc::downgrade(reader.reader.as_ref().context("No reader lock")?);
+    // An r2d2 worker can still be opening an idle connection after the
+    // catalog is dropped. Wait until the holders left are the ones kept here.
+    let settled = |held: &Weak<fs::File>, holders: usize| -> Result<()> {
+        // Long enough for a loaded machine; the wait ends as soon as it can.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while held.strong_count() != holders {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "The reader lock has {} holders, not {holders}",
+                held.strong_count()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    let _test = test_formats(TWO_STEPS);
+    let lock = CatalogLock::try_acquire(dir.path(), "t")?;
+
+    // A connection of the pool alone: the catalog that made it is gone.
+    let reader = open()?;
+    let held = Arc::downgrade(reader.reader.as_ref().context("No reader lock")?);
     let pooled = reader.pool.get()?;
+    drop(reader);
+    assert!(refusal(bring_forward(&path, &lock))?.is::<CatalogBusy>());
+    drop(pooled);
+    settled(&held, 0)?;
+
+    // A connection the catalog was attached to, alone.
+    let reader = open()?;
+    let held = Arc::downgrade(reader.reader.as_ref().context("No reader lock")?);
     let mut attached = super::super::CatalogConnection::new(Connection::open_in_memory()?);
     reader.attach_work(&mut attached)?;
     drop(reader);
-    let _test = test_formats(TWO_STEPS);
-    let lock = CatalogLock::try_acquire(dir.path(), "t")?;
-    assert!(refusal(bring_forward(&path, &lock))?.is::<CatalogBusy>());
-    drop(pooled);
+    settled(&held, 1)?;
     assert!(refusal(bring_forward(&path, &lock))?.is::<CatalogBusy>());
     attached.detach_catalog()?;
-    // An r2d2 worker can still be opening an idle connection after the
-    // last checkout is returned. Wait for the pool to close those too.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while held.strong_count() != 0 {
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "The closed catalog still holds its reader lock"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    settled(&held, 0)?;
+
     bring_forward(&path, &lock)?;
     assert_eq!(format_at(&path)?, 45);
     Ok(())
@@ -414,7 +453,8 @@ fn migration_copy_carries_committed_wal_and_can_be_restored_after_kill() -> Resu
         .env(WAL_CHILD, dir.path())
         .spawn()?;
     let mut ready = false;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Long enough for a loaded machine; the wait ends as soon as it can.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline && child.try_wait()?.is_none() {
         if dir.path().join("ready").exists() {
             ready = true;

@@ -18,6 +18,8 @@ const VERSIONS: &str = "SELECT version_id, timestamp, completed_at, pruned, need
     FROM Versions ORDER BY version_id";
 const CONTENTS: &str = "SELECT hash FROM Contents ORDER BY hash";
 const CHUNKS: &str = "SELECT hash FROM Chunks ORDER BY hash";
+const TABLES: &str = "SELECT name FROM main.sqlite_schema
+    WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_' ORDER BY name";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalog")
@@ -115,7 +117,71 @@ fn write_listing(catalog: &SqliteCatalog, mut out: impl Write) -> Result<()> {
         let seq = sequence(&conn, name)?.with_context(|| format!("Missing {name} sequence"))?;
         writeln!(out, "sequence {name} {seq}")?;
     }
+    write_rows(&conn, &mut out)
+}
+
+/// Every row of every table, in the order of its columns: what the catalog's
+/// own queries leave out (an owner, a copy on its way out, a pending delete,
+/// a head, a mount point) shows here when a step loses or changes it.
+fn write_rows(conn: &Connection, out: &mut impl Write) -> Result<()> {
+    use rusqlite::types::ValueRef;
+    let tables = conn
+        .prepare(TABLES)?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for table in tables {
+        let name = schema::quote(&table);
+        let columns = conn
+            .prepare(&format!("SELECT * FROM main.{name}"))?
+            .column_count();
+        let order = (1..=columns)
+            .map(|column| column.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut query = conn.prepare(&format!("SELECT * FROM main.{name} ORDER BY {order}"))?;
+        writeln!(
+            out,
+            "table {table} {}",
+            query.column_names().collect::<Vec<_>>().join(",")
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            write!(out, " ")?;
+            for column in 0..columns {
+                match row.get_ref(column)? {
+                    ValueRef::Null => write!(out, " NULL")?,
+                    ValueRef::Integer(value) => write!(out, " {value}")?,
+                    ValueRef::Real(value) => write!(out, " {value:?}")?,
+                    ValueRef::Text(value) => match std::str::from_utf8(value) {
+                        Ok(text) => write!(out, " {text:?}")?,
+                        Err(_) => write!(out, " text:{}", hex::encode(value))?,
+                    },
+                    ValueRef::Blob(value) => write!(out, " x'{}'", hex::encode(value))?,
+                }
+            }
+            writeln!(out)?;
+        }
+    }
     Ok(())
+}
+
+/// The listing without the rows of the tables a step changed, which the test
+/// of that step reads itself.
+fn without(listing: &str, changed: &[&str]) -> String {
+    let mut left_out = false;
+    let mut kept = String::with_capacity(listing.len());
+    for line in listing.split_inclusive('\n') {
+        if !line.starts_with(' ') {
+            left_out = line
+                .strip_prefix("table ")
+                .and_then(|rest| rest.split(' ').next())
+                .is_some_and(|table| changed.contains(&table));
+        }
+        if !left_out {
+            kept.push_str(line);
+        }
+    }
+    kept
 }
 
 fn write_version(catalog: &SqliteCatalog, version: i64, out: &mut impl Write) -> Result<()> {
@@ -240,7 +306,7 @@ fn copy() -> Result<(tempfile::TempDir, PathBuf, Vec<u8>)> {
     Ok((dir, path, expected))
 }
 
-fn compare(path: &Path, expected: &[u8]) -> Result<()> {
+fn compare(path: &Path, expected: &[u8], changed: &[&str]) -> Result<()> {
     let catalog = SqliteCatalog::open_to_read(path)?;
     catalog.check()?;
     let conn = catalog.pool.get()?;
@@ -251,7 +317,74 @@ fn compare(path: &Path, expected: &[u8]) -> Result<()> {
     drop(conn);
     let mut actual = Vec::new();
     write_listing(&catalog, &mut actual)?;
-    assert_eq!(String::from_utf8(actual)?, std::str::from_utf8(expected)?);
+    assert_eq!(
+        without(std::str::from_utf8(&actual)?, changed),
+        without(std::str::from_utf8(expected)?, changed)
+    );
+    Ok(())
+}
+
+#[test]
+fn migration_fixture_listing_leaves_out_only_the_tables_named() {
+    let listing = "version 1\n  file a\ntable A x\n  1\ntable AB x\n  2\nsequence A 3\n";
+    assert_eq!(without(listing, &[]), listing);
+    assert_eq!(
+        without(listing, &["A"]),
+        "version 1\n  file a\ntable AB x\n  2\nsequence A 3\n"
+    );
+}
+
+/// The listing sees a change of any row, also where no query of the catalog
+/// tells it: here the owner of an entry, a copy on its way out that is
+/// settled, a pending delete that is gone and a head no longer retained.
+#[test]
+fn migration_fixture_listing_sees_every_row() -> Result<()> {
+    for (change, table) in [
+        (
+            "UPDATE Entries SET uid = uid + 1 WHERE entry_id = (SELECT min(entry_id) FROM Entries)",
+            "Entries",
+        ),
+        (
+            "UPDATE PackCopies SET state = 'deleted' WHERE state = 'retiring'",
+            "PackCopies",
+        ),
+        (
+            "DELETE FROM DeleteIntents WHERE rowid = (SELECT max(rowid) FROM DeleteIntents)",
+            "DeleteIntents",
+        ),
+        (
+            "UPDATE PublicationHeads SET retained = 0 WHERE retained != 0",
+            "PublicationHeads",
+        ),
+        (
+            "UPDATE Destinations SET target = target || 'x' WHERE dest_id = 1",
+            "Destinations",
+        ),
+        ("DELETE FROM MountPoints", "MountPoints"),
+        (
+            "DELETE FROM HeldVersions WHERE version_id = (SELECT max(version_id) FROM HeldVersions)",
+            "HeldVersions",
+        ),
+    ] {
+        let (_dir, path, expected) = copy()?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+        ensure!(conn.execute(change, [])? > 0, "{change} changed nothing");
+        let mut actual = Vec::new();
+        write_rows(&conn, &mut actual)?;
+        let actual = String::from_utf8(actual)?;
+        let expected = std::str::from_utf8(&expected)?;
+        let rows = expected
+            .find("table ")
+            .and_then(|at| expected.get(at..))
+            .context("No rows in the expected listing")?;
+        assert_ne!(actual, rows, "{change}");
+        assert_eq!(
+            without(&actual, &[table]),
+            without(rows, &[table]),
+            "{change}"
+        );
+    }
     Ok(())
 }
 
@@ -269,7 +402,7 @@ fn migration_fixture_opens_and_matches_its_expected_history() -> Result<()> {
                 .exists()
         );
     }
-    compare(&path, &expected)
+    compare(&path, &expected, &[])
 }
 
 #[test]
@@ -328,5 +461,6 @@ fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids()
             .get::<_, i64>(0))?,
         4
     );
-    compare(&path, &expected)
+    // The table the second step added is the only one the fixture lacks.
+    compare(&path, &expected, &["History"])
 }
