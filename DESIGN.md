@@ -478,9 +478,13 @@ A backup has one or more **destinations** (§6.7, #19), each one of two backends
   Hardlinks recorded by (device, inode) so they re-link instead of duplicating.
   (Generalizes today's `FileNames → file_id`, which assumed every entry had content.)
 - `Packs(pack_id, object_key, size, …)`.
-- Per-version chunk reference counts for prune (§8). The schema version is
-  `PRAGMA user_version` (§4); the catalog copy uploaded to a destination carries
-  its own envelope version, readable before decryption.
+- **Retention (built, §8):** `Versions.pruned` preserves the IDs used as
+  entry interval endpoints. A scratch mark finds the intervals that
+  intersect the kept versions and follows them through `Contents` and
+  `ContentChunks` to the live chunks. `PackCopies` records `retiring` copies
+  with their `retired_gen`, and `DeleteIntents` records archival deletes.
+  The schema version is `PRAGMA user_version` (§4). The catalog objects
+  uploaded to a destination carry their own framing version.
 - A per-file **stat signature** (size, mtime, inode/ctime) for fast stat-based
   change detection (§6.7), plus a `changed-during-backup` flag.
 - Per-`(chunk/pack, destination)` **upload status** (pending/uploaded/verified)
@@ -549,23 +553,23 @@ happen here, **not** at `run`.
   target `s3://host/bucket/prefix` whose host (endpoint, region, keys) is one
   of s3m's `config.yml` (`$S3M_HOME`, otherwise `~/.config/s3m`). **Credentials
   are never stored in the catalog**: static keys from that file, which
-  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` override when set; there is
-  no profile, session token or IAM role.
+  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` override for routine commands
+  when set. Live S3 prune requires both variables unset and a separate
+  private configuration with delete access (§8).
 - A **version is sealed per destination** — recoverable from a destination
   alone only once **all its chunks have landed there** and a catalog that has
   the version is published there. With several destinations, S3 may be sealed
   while a mount still lags; "can I restore v7 from X?" is answered
   per-destination, so seal state is tracked per `(version, destination)`.
   *Today:* a completed version is **held** at a destination
-  (`HeldVersions`) once every blob of it has a recorded copy there; this
-  catalog restores it from there. It is **sealed** there when, besides, the
-  destination has the credit of a catalog that has it and the keys as they are
-  now: `acked_gen(D) >= max(needs_gen(v), rekey_gen)`. That is one SQL view
-  (`VersionSeals`) every query goes through, so a lost copy (which takes the
-  versions that need it off what the destination holds) and a replaced key
-  (which raises `rekey_gen`) take the seals off in the transaction that
-  records them, and a destination known only by its floor (a recovered
-  source) has no credit and no seal.
+  (`HeldVersions`) once every distinct chunk of it has a counted pack copy
+  there. It is **sealed** there when `acked_gen(D) >= seal_gen(v, D)`
+  (`VersionSeals`). The threshold covers the version's `needs_gen` and
+  the earliest generation with a usable counted copy of each chunk.
+  A confirmed loss removes uncovered holdings and raises thresholds as
+  needed for the survivors. Prune raises the threshold when it retires
+  copies, which cease to count in the same transaction. A destination
+  known only by its floor (a recovered source) has no credit and no seal.
 
 **Implemented (whole-file blobs, inside `run`):** the catalog, not the
 destination, says what a destination holds. `run` stores, at each destination,
@@ -604,12 +608,12 @@ record at the destinations before it seals the content again, and takes it
 where it is; and a conflict whose object turns out to be the blob on record (a
 key that came back with its disk) is given up, so that the blob is taken. A
 stopped run also
-leaves the content it stored on record without a version that has it; if the
-file is gone by the next run, that content stays, unused, until `prune` (#44).
-`verify` owes it to no destination (it is neither missing where it is lacking
-nor copied there), but looks at its recorded copies, because the run that finds
-the content again goes by them: `--repair` records one that is gone or damaged
-as lost.
+leaves the content it stored on record without a version that has it. If the
+file is gone by the next run, a prune with a retention rule can clear the
+unreferenced content and retire packs that hold only unneeded chunks (§8).
+`verify` still checks its recorded copies, because the run that finds
+the content again goes by them. `--repair` records one that is gone or
+damaged as lost.
 
 A copy is passed on only when its bytes are those on record: `run` (backfill)
 and `verify --repair` read the copy they work from and compare it with the
@@ -694,7 +698,13 @@ and then the sealed manifest and tagged head at each destination before giving
 credit. A manifest maps the complete image, including inherited pieces that
 count by their earlier confirmation. Recovery checks that map and assembles
 the image from the selected destination. See [the step 4 plan](docs/design/step-4-plan.md)
-for the publication and recovery rules.
+for the publication and recovery rules. Prune keeps evidence for the two
+latest acknowledged catalogs at each destination. For a retention barrier it
+publishes to bring the older of the pair through the barrier and the kept
+seals. One invocation can publish up to two barrier generations. It checks
+the digest of inherited pieces before writing a head for such a publication,
+including on resume. It authenticates both retained heads and
+checks their manifests and pieces before removing older heads (§8).
 
 The whole-catalog implementation described below, through **Catalog
 authenticity & rollback**, is historical. It used `catalog/<g>` at the
@@ -789,20 +799,14 @@ destination and `<g>.catalog` in the local publication directory.
   is given on first use (#41). Whoever holds the
   `.wkey` of a backup can tag catalogs for it (it can already add anything a run
   adds), but cannot decrypt any content.
-- **Append-only / immutability (ransomware defense).** The data model is
-  append-only *by intent* (content-addressed blobs are added; a run or a
-  repair creates a blob only where nothing is at its name, and never writes
-  over an object there, §6.7). Enforce it at the storage layer so a *compromised*
-  client can't erase history, not just a well-behaved one: the routine backup
-  credential is **write-but-not-delete** (e.g. S3 `PutObject` allowed,
-  `DeleteObject` denied), ideally with **Object Lock (WORM) + versioning** so
-  even overwrites are blocked until a retention period expires. This pairs with
-  the write-only host: a compromised cron host can then neither **read** (public
-  key only) nor **delete** — it can only add. Deletion is therefore *not* a
-  routine-client capability (see `prune`, §8): a run deletes only its own
-  temporary objects (a create-only probe, an upload in parts that stopped, a
-  stale temporary file), best effort, and works without delete permission
-  (what it could not remove is left). The credential and Object Lock are #39.
+- **Append-only / immutability (ransomware defense).** A run or repair
+  creates a pack or catalog object only where its name is free. The store
+  must enforce the routine client's inability to erase history. At S3, grant
+  routine writes, reads, listings, probe deletion under `.tmp/` and multipart
+  abort. Reserve archival deletion for the separate credential used by
+  `prune` (§8). On disk the separation depends on OS policy. Object Lock
+  and versioning can protect objects from a compromised writer, and
+  reclamation for those buckets remains #39.
 - Inherent leak (all dedup tools): the store sees **blob (later chunk) count
   and size distribution**, and from the heads how many catalogs were published
   and the number of the latest version.
@@ -930,28 +934,65 @@ destination and `<g>.catalog` in the local publication directory.
 - **Status (C):** `status <name>` — pending vs uploaded bytes/chunks,
   per-destination progress, the last **sealed** version, and recent failures
   (the upload runs for hours, so this matters).
-- **Prune + retention (C):** reference-count chunks by version; `prune` applies a
-  **GFS-style retention policy** (keep last N; hourly/daily/weekly/monthly/yearly;
-  keep-within a duration), then mark-and-sweeps unreferenced chunks and repacks
-  packs to reclaim space. Because `prune` **deletes**, it must run on a
-  **separate, privileged path** — a delete-capable credential used from a trusted
-  admin context, *not* the append-only backup credential (§7) — or rely on Object
-  Lock retention expiry. The routine, always-exposed backup runner never deletes.
+- **Prune + retention (C, built):** under the writer lock, admit every
+  configured destination by marker and head. Before changing the catalog,
+  prove deletion at each destination with a synced canary journal and check
+  the markers and tips again. A read-only preflight can finish an already
+  clean invocation under that lock. Settle stopped writes, publications and
+  earlier retirements before applying the union of the keep-last, UTC calendar and
+  keep-within rules. A policy-free invocation settles and cleans up existing
+  work. The dry run reads one catalog snapshot without a writer lock or store.
+  - Mark the kept versions (always including the highest completed ID), the
+    entry intervals they intersect, and the contents and chunks those entries
+    use. Verify counted coverage of the kept versions at each destination,
+    repack selected mixed copies as needed and confirm a baseline catalog
+    before committing retention. The transaction preserves pruned version
+    IDs as interval endpoints, sweeps unreferenced metadata, and marks the
+    selected copies `retiring`. They cease to count toward holding and seal
+    proofs, and keep their bytes, maps and wraps for fallback.
+  - Publish until the older of the destination's two retained catalogs
+    covers the retirement barrier and kept seals. Prove both retained
+    catalogs at the destination before deleting older authenticated heads.
+    An authenticated head between the two requires another acknowledgment
+    before it can go. Sweep aged manifests and pieces outside the retained
+    and pending catalogs and their reuse bases when all remaining heads
+    are accounted for. A pack delete needs valid credit at or above its retirement
+    generation at every configured destination. Both retained catalogs at
+    the destination of deletion must map counted survivors, and prune
+    reads back and checks an encoding for each affected live chunk there.
+    A later survivor requires newer retained catalogs. A stopped first run
+    with no completed history or head can reclaim unused packs once prune
+    proves the tips are empty. Unproved deletes wait for a later pass.
+    Each delete is journaled and synced before dispatch and settles only
+    on confirmed absence. The last copy's settlement frees the map and any
+    unused encodings and wraps when no other record pins them.
+  - For S3 use a private admin configuration at the same place as the
+    routine configuration, with a distinct key allowed to delete archival
+    objects, list versions and check bucket Object Lock. Both AWS key
+    overrides must be unset. Prune refuses Object Lock and stops when it
+    detects versioned deletes or canary remnants. The host running prune
+    has the admin key during the command and needs access to the catalog,
+    its lock and configuration directory.
+  - **Disk exception.** An ordinary writable disk grants deletion through
+    OS file permissions. Separating routine and prune access there takes
+    an OS policy that makes routine access append-only and gives prune
+    deletion access. Run and repair send no archival deletes.
 - **Locking (B):** a catalog lock prevents concurrent `run`/`prune` on the same
   backup from corrupting state. *Implemented:* every command that writes to a
-  backup (`run`, `verify --repair`, an `edit` that changes something, `new`,
-  `recover`) holds an exclusive `flock` on `<name>.lock` in the config directory; `prune`
-  will take the same lock. A second process fails at once with exit status 75
-  (`EX_TEMPFAIL`), before it asks for the mnemonic; `run` and `verify --repair`
-  can wait with `--wait`. The kernel drops the lock when the holder exits, so
-  there is no stale lock to break. Everything that writes for a `run` or a
-  repair holds a share of the lock until it is done (the worker tasks, the
-  thread that commits the metadata, each step that moves a blob into place),
+  backup (`run`, `verify --repair`, live `prune`, an `edit` that changes
+  something, `new`, `recover`) holds an exclusive `flock` on `<name>.lock`
+  in the config directory. A second process fails at once with exit status
+  75 (`EX_TEMPFAIL`), before it asks for the mnemonic. `run`,
+  `verify --repair` and `prune` can wait with `--wait`. The kernel drops the
+  lock when the holder exits, so there is no stale lock to break. Everything
+  that writes for a `run` or a repair holds a share of the lock until it is
+  done (the worker tasks, the thread that commits the metadata, each step
+  that moves a blob into place),
   and a run that fails waits for its workers before it returns, so the lock is
   not free while something of a failed or abandoned run still writes to the
   catalog or puts a blob in place (the skipped-files log, a diagnostics file,
   is outside this guarantee). Read-only commands (`show`, `view`, `restore`, a
-  `verify` without `--repair`) take no lock.
+  `verify` without `--repair`, `prune --dry-run`) take no lock.
 
 ## 9. Future / deferred
 
@@ -1010,8 +1051,8 @@ the least risk; nothing in a later phase blocks an earlier one.
       decompress → verify the keyed digest → write below `--into` (§8)
 - [x] `restore`: re-apply attributes, links, empty directories, pipes (§6.8, §8);
       hard links not yet
-- [x] Catalog lock against concurrent `run`/`verify --repair`/`edit`/`new`/`recover`
-      (§8); `prune` takes it when it exists
+- [x] Catalog lock against concurrent `run`/`verify --repair`/`prune`/
+      `edit`/`new`/`recover` (§8)
 
 ### Phase 2 — remote & redundancy
 - [x] Filesystem backend (any path/mount/FUSE: NFS, drives, s3fs, Cryptomator) (§6.5)
@@ -1041,7 +1082,8 @@ the least risk; nothing in a later phase blocks an earlier one.
       and re-hashes every recorded copy (§8)
 - [ ] Ordered catalog migrations, before the first release meant for real
       backups (§4, #25)
-- [ ] `prune` + GFS retention policy, on a separate delete-capable credential (§8, #44)
+- [x] `prune` + GFS retention, with a separate delete-capable S3 credential (§8, #44)
+      Versioned and Object Lock reclamation remains #39.
 
 ### Phase 4 — chunking & packs
 - [ ] FastCDC chunking + file manifests (`FileChunks`) (§6.1, §6.4, #42)

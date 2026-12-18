@@ -11,7 +11,10 @@ groups and their restore (f956cb3, 6a99193, 9fd0829), a file of several
 names read once in a run (76408eb, c598131), the entry of a source and of
 `/` (d6d7086), `--ignore-inode` and `--ignore-ctime` with FAT detection and
 the volume identity (0dff9da, 80bbf26), and a version recorded a directory
-at a time (dff6351). Next: steps 3, 4, 5 (section 6), and #25 last.
+at a time (dff6351).
+
+Steps 3, 4 and 5 are built (§6). Prune is built as of 060712a. Versioned
+and Object Lock reclamation remains #39, and #25 comes last.
 
 The design covers #37 (entries, attributes, stat cache), #42 (FastCDC
 chunks and manifests), #43 (packs), #46 (incremental catalog publication),
@@ -93,9 +96,9 @@ changed little publishes little (#46).
   The single-use-key STREAM construction stays sound by construction, not by
   the determinism of the compressor.
 - The encoding records `(key_id, seq)`, not the pack it first went into: a
-  repack copies encodings byte for byte into a new pack and needs no key, so
-  prune and repack run with the public key alone. A repacked encoding keeps
-  its key and sequence number.
+  repack copies encodings byte for byte into a new pack without opening
+  their keys. A repacked encoding keeps its key and sequence number. Prune
+  uses the catalog key to authenticate markers and heads.
 - The builder dedups within its pack, and the builders of one run share a set
   of chunk hashes in flight, so one run seals a chunk once (a second request
   waits for the first encoding, and seals the chunk itself if that builder
@@ -167,8 +170,8 @@ changed little publishes little (#46).
   again as a new encoding; the old ones stay for the destinations and the
   published catalogs that have them. `Proposals`' replacement rule,
   `rekey_gen` and the refusals to seal again go.
-- A destination holds a chunk when a pack with an encoding of it has a copy
-  there. Restore, verify and repair open each copy with its own encoding's key.
+- A destination holds a chunk when a pack with an encoding of it has a
+  counted copy there. Restore opens the encoding with its recorded key.
 
 ### D7. Entries (#37) and the empty content
 
@@ -423,20 +426,26 @@ repeated on real catalogs. Whatever it is, it meets these requirements:
    page-hash file per destination (rebuildable; missing means publish in full)
    says what D already has. Each pack key the manifest names has its wrap in
    it.
-4. **Credit needs every dependency.** D is credited with g only once every
-   piece and pack g's manifest names is at D (written in the order pieces,
-   manifest, head, then acknowledgment). `verify` checks them; a lost one
-   withdraws the credit in its transaction (the floor stays), and a repair
-   publishes a new self-contained generation (an immutable manifest cannot be
-   repaired in place).
+4. **Credit and seals.** D is credited with g once the catalog publication
+   is confirmed: pieces, manifest, head, then acknowledgment. The image can
+   describe versions that D cannot restore by itself. The holding and
+   seal rules (§4, D13) say which versions D can recover alone. When
+   `verify --repair` confirms loss of a credited catalog object, it
+   withdraws the credit and leaves the floor, then publishes again.
 5. **Resumable.** What is kept locally is the sealed pieces and manifest, not a
    snapshot to seal again (the digests on record must keep matching); a
    resumed publication settles without a new debt; crashes at each boundary
    are tested.
-6. **Retention.** Before #44 a destination keeps every generation it was
-   credited with (at page grain that costs only the changes). With #44, the
-   latest credited generation and the one before it are kept, with every pack
-   they name; older ones are retired before the packs only they name.
+6. **Retention (built, #44).** Each destination retains its two latest
+   acknowledged catalogs with their manifests and pieces. Prune checks
+   both closures before deleting older authenticated heads. Both retained
+   catalogs there must cover the kept seals and map counted copies for the
+   kept chunks. Before a retiring pack goes, prune reads a counted survivor
+   for each live chunk the pack contains. The survivor's recorded
+   generation must be at or below the older retained generation. Prune
+   checks the bytes read at that destination. A later survivor requires
+   newer retained catalogs. A retained catalog may still carry
+   the retiring pack's map and wraps (D13).
 7. **Dependencies are transitive and bounded** (review 161): a generation
    described against an earlier one needs the whole chain down to a full
    table; credit, `verify` and retention follow that chain, and the chain has
@@ -446,26 +455,30 @@ repeated on real catalogs. Whatever it is, it meets these requirements:
    sealed. It is tagged with the catalog key and bound to D's identity and
    generation; a file that fails its check means a full publication.
 
-### D13. Prune and repack, the invariant now (#44 later)
+### D13. Prune and repack (built, #44)
 
-- A pack copy at D goes in steps (review 161, 11): its replacements are created
-  and recorded first; then it is marked **retiring** (excluded from new plans
-  and new catalogs' maps, its bytes kept, and still counted for the seal
-  while it exists **and** a catalog that D acknowledged and still retains
-  holds its map and wraps, so a stopped prune unseals nothing and a seal
-  never rests on a copy no recoverable catalog describes; it is recomputed
-  when D's acknowledged or retained catalogs change and when a replacement is
-  lost (review 162, Medium; tested: the replacement lost between the
-  acknowledgment and the deletion, after the old catalog aged out); a catalog without it
-  is published and acknowledged by D; it is deleted only once every held
-  version that uses it has a seal computed without it that D has
-  acknowledged, through a resumable deletion record; pending
-  publications, intents and retained generations (D12.6) pin what they name,
-  including when the last intent of a pack is cleaned up. A destination that
-  is away keeps everything its credited catalogs need.
-- Readers take no lock: a restore that finds a pack gone retries from a
-  newer authenticated plan for the same retained version, rather than relying
-  on a grace period alone; the grace period only makes that rare.
+- Replacements are created and counted before a pack copy at D is marked
+  **retiring**. The retention transaction checks coverage outside the
+  retirement set, preserves the map and wraps and raises the seal
+  threshold at D. Retiring copies never count toward holdings or seals.
+  A seal can wait for a new acknowledgment after the mark.
+- Prune publishes the barrier and proves both retained catalogs at D
+  (D12.6). Every configured destination needs valid credit at or above
+  the retirement generation. D must have kept holdings and seals, and
+  prune checks a counted survivor at D for each affected live chunk.
+  The delete is sent only after its intent is synced, and a retry needs
+  fresh proof. A stopped first run with no completed version or published
+  head can retire unused packs after the empty history and tips are
+  proved.
+- A published catalog can keep a pack's map and wraps after the bytes are
+  gone. Each retained image keeps the maps and wraps it was published
+  with. Restore tries counted holders first, then fallback copies. If a
+  pack is gone, restore can try another holder or replan unfinished files
+  of the same version from a newer catalog. Readers take no writer lock.
+- Once the last copy is confirmed deleted, its map goes from the live
+  catalog in the settlement transaction if no write intent or orphan
+  record still pins it. The deleted rows go with the map. Encodings and
+  wraps still used by another pack stay.
 
 ### D14. One catalog format
 
@@ -643,21 +656,22 @@ intervals per name, every key with its wraps.
 ## 4. The rules that change
 
 - **Holding.** v is held at D when every distinct chunk of the contents of v's
-  entries has an encoding in a pack with a copy at D. Derived from v−1: if
-  v−1 is held at D and D lost no copy since, v is held when the contents new
-  in v are; the set query (measured: 0.8–1.4 s at 10^6 chunks, 6.4–6.7 s at
-  10^7, per destination, warm) is the fallback for a new or returning disk and
-  after a loss.
+  entries has an encoding in a pack with a counted copy at D. Derived
+  from v−1: if v−1 is held at D and D lost no copy since, v is held when
+  the contents new in v are. The set query (measured: 0.8–1.4 s at 10^6
+  chunks, 6.4–6.7 s at 10^7, per destination, warm) is the fallback for a
+  new or returning disk and after a loss.
 - **Seal.** `seal_gen(v, D) = max(needs_gen(v), max over the distinct chunks
-  of v of (min over the pack copies at D with an encoding of the chunk of
-  recorded_gen))`; a chunk with no such copy means v is not held. A copy's
+  of v of (min over the counted pack copies at D with an encoding of the chunk
+  of recorded_gen))`; a chunk with no such copy means v is not held. A copy's
   `recorded_gen` is `catalog_gen + 1` in the commit that records it (and its
   map and wraps); verification keeps it. v is sealed at D when `acked_gen(D)
   >= seal_gen(v, D)`. A version with no chunk uses `needs_gen(v)`; the
-  missing case is explicit in the query (SQL aggregates skip NULL). Recomputed, in the same transaction, for every held
-  version that uses a copy that is removed for any reason (loss, repair,
-  prune, detach). The copy-change publication debt (`copies_changed_gen`)
-  stays.
+  missing case is explicit in the query (SQL aggregates skip NULL). A
+  confirmed loss recomputes affected holdings and seals in its transaction.
+  Prune raises the kept seal thresholds at a destination with retirements
+  to at least the retirement generation (D13). The copy-change publication
+  debt (`copies_changed_gen`) stays.
 - **Write path.** A pack is proposed (map, encodings, keys and wraps, all
   validated, D5) and its intents for every destination it goes to are
   recorded in one transaction; then create-only, then the commit of that
@@ -778,9 +792,10 @@ What follows for step 3:
    as several commits (a fixed-size cutter first, FastCDC behind the same
    interface last; chunk and crypto vectors, proposal/intent crash tests and
    one-destination recovery tests first), ships whole.
-4. **#46** (D12): measure page-grain publication on real catalogs, fix the
-   format, implement it with its eight requirements.
-5. **#44 prune** (D13), with #39's separate credential in view.
+4. **#46** (D12): page-grain publication built. See the
+   [step 4 plan](step-4-plan.md) for the format.
+5. **#44 prune** (D12.6, D13): built, with a separate S3 admin credential.
+   Versioned and Object Lock reclamation remains #39.
 
 ## 7. Questions for round 5
 
@@ -788,5 +803,5 @@ What follows for step 3:
    `weak` cache bits, the source-wide unread root for an unplaced error, and
    the end of a directory's subtree on a kind change: enough for step 2c?
 2. D7: the hardlink reuse rule with both observations non-racy.
-3. D13: a retiring copy counted for a seal only while an acknowledged,
-   retained catalog describes it.
+3. D13 is settled. Holdings and seals use counted copies, and retiring
+   copies remain available as fallback until deletion.

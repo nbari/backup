@@ -35,17 +35,17 @@ Implemented:
   of [s3m](https://github.com/s3m/s3m)'s configuration
 - verify stored packs against the catalog and repair missing chunks
   (copy from a healthy destination, or re-seal from the source file)
-- lock a backup while a command changes it (`run`, `verify --repair`, `edit`,
-  `new`, `recover`), so overlapping runs cannot interleave
+- lock a backup while a command changes it (`run`, `verify --repair`, `prune`,
+  `edit`, `new`, `recover`), so overlapping writers cannot interleave
 - restore the files of a version (all of them, a directory or one file) into a
   directory, with their content checked against the catalog
 - keep hard links: the names of one file in the backup are restored as one
   file again (see below)
+- apply retention with `prune` and reclaim unused packs and old catalogs
 
 Not implemented yet:
 
 - access control lists and extended attributes
-- pruning: content that no version needs any more stays stored
 
 ## Usage
 
@@ -187,7 +187,8 @@ version to each destination that lacks them:
 
 - A destination added with `backup edit mybackup -t <path>` is filled by the next
   run with everything that is backed up now, copied from a destination that
-  already holds it (the same bytes, so one key opens every copy).
+  already holds it. A whole-pack transfer gets a fresh name and keeps the
+  encodings and their keys.
 - Content that was recorded while the backup had no destination is stored once
   it has one. Backfill can read an unchanged file when existing packs cannot
   supply its chunks.
@@ -246,9 +247,9 @@ credit relies on the prior confirmation of inherited pieces.
 
 In the configuration directory, `.<name>.publish/` keeps the page maps used
 to decide what each destination needs, and the sealed pieces and manifests
-of unfinished publications. Leave it alone. The next `run` or
-`verify --repair` takes up an unfinished publication before writing anything
-new there. Missing kept bytes mean a new publication, and a missing
+of unfinished publications. Leave it alone. The next `run`, `verify --repair`
+or `prune` takes up an unfinished publication before writing anything new
+there. Missing kept bytes mean a new publication, and a missing
 confirmed map means sending every page again. A run skips this directory
 when backing up a source.
 
@@ -263,10 +264,10 @@ also supply chunks needed by older versions. Use `verify --repair` to supply
 what earlier versions still need.
 
 Removing a destination (`backup edit mybackup --rm-to <path>`) forgets what it
-holds. If you add it again, use `verify --repair` to discover unrecorded
-copies and count them after checking their bytes against the catalog. During
-a planned write, a run can count an existing pack by confirming identical
-bytes at the intended name.
+holds. If you add it again, `verify --repair` can use checked, unrecorded
+packs to supply missing chunks in packs with fresh names. A stopped write
+with an intent on record can count the pack at its original name after
+confirming its bytes.
 
 A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
@@ -313,11 +314,12 @@ backup edit mybackup --to s3://rustfs/backups
 
 `aws` and `rustfs` are hosts of s3m's configuration (`config.yml` in
 `$S3M_HOME`, otherwise `~/.config/s3m`): the endpoint or region, and the access
-key and secret key. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, when they
-are set, take the place of the keys of every host. Keys are never part of a
-target. An endpoint is reached over `https`; `http` is
-taken only for a loopback address. A target is kept in one spelling (no
-trailing `/`), and its prefix has only letters, digits, `.`, `_`, `-` and `/`.
+key and secret key. For routine commands, `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` take the place of the keys of every host when set.
+Keys are never part of a target. An endpoint is reached over `https`.
+Plain `http` is taken only for a loopback address. A target is kept in one
+spelling (no trailing `/`), and its prefix has only letters, digits, `.`,
+`_`, `-` and `/`.
 
 When an S3 destination is added, `new` and `edit` first check that the service
 refuses to create an object where one is (`If-None-Match: *`, for a PUT and
@@ -339,18 +341,6 @@ target is not used: mount or link it at another path and move it there with
 its records, `backup edit mybackup --rm-id 3 --to /mnt/disk-a` (the marker on
 the disk says it is that destination).
 
-For a live S3 prune preflight, supply a private s3m configuration file with
-the same host and endpoint and a separate access key. The admin grant needs
-archive deletion, version listing and the bucket Object Lock check in
-addition to routine access. Clear both AWS credential overrides when invoking
-the command.
-
-```sh
-env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY backup prune mybackup --s3-admin-config FILE
-```
-
-Live prune currently stops after checking each destination's deletion rights.
-
 What backup assumes of a bucket, and what to set on it:
 
 - **One writer.** As with a disk, a backup has one writer: stop the former
@@ -366,18 +356,181 @@ What backup assumes of a bucket, and what to set on it:
   nothing comes back for.
 - **Versioned buckets.** Packs, catalog pieces, manifests and heads stay at
   their original names with their original bytes. A replacement from a
-  repair gets a new object name. Objects that no catalog records stay until
-  they are removed by hand. Each run, repair and enrollment writes a small
-  probe under `.tmp/probe-` in the backup's objects and
+  repair gets a new object name. Reclaiming old objects in a versioned
+  bucket requires separate administration. See
+  [Pruning a backup](#pruning-a-backup). Each run, repair and enrollment
+  writes a small probe under `.tmp/probe-` in the backup's objects and
   deletes it; in a versioned bucket every probe leaves a noncurrent version
   and a delete marker. A lifecycle rule for that prefix (`<prefix>/<namespace>/.tmp/`)
   that expires noncurrent versions and expired delete markers keeps them
   from adding up.
 
+### Pruning a backup
+
+`backup prune` applies retention to a backup and reclaims space at its
+destinations. Preview the policy first, then run it with every configured
+destination available. For S3, see [Deletion access](#deletion-access).
+
+```bash
+backup prune mybackup --keep-last 3 --keep-daily 7 --dry-run
+backup prune mybackup --keep-last 3 --keep-daily 7
+```
+
+Live prune locks the backup, checks every destination's marker and latest
+head, and proves deletion rights before making changes. It uses the key
+cache, or asks for the recovery mnemonic if the cache is missing. It
+settles stopped pack writes, publications and earlier prune work first. It checks that
+each destination has enough data for the versions to keep. If retiring a
+pack would leave it short, prune copies the needed chunks into new packs
+and confirms the replacements. It publishes a current catalog if needed,
+then removes expired versions from the history and marks the selected pack
+copies for retirement.
+
+Prune publishes catalogs that cover the kept versions and their surviving
+copies. At each destination it checks both retained catalogs before removing
+older authenticated heads. It then removes old manifests and pieces that no
+retained or pending catalog needs once it can account for all remaining
+heads. Before deleting a retiring pack, it reads back and checks the
+surviving data needed from that pack at the same destination. Both retained
+catalogs there must describe surviving copies the backup counts as held.
+Prune keeps a pack when it cannot prove the survivors. A stopped first run
+with no completed version or catalog head can leave packs with nothing to
+preserve. Prune checks that there is no history or head before
+reclaiming them. It syncs a record of every deletion intent before sending
+the delete. `run` and `verify --repair` never delete packs, heads, manifests
+or catalog pieces.
+
+#### Retention rules
+
+A completed version stays if any rule keeps it. Each rule counts on its own,
+so a version kept by two rules uses a place in both. Count rules default to
+`0`, which disables the rule. The highest completed version ID always stays,
+even if a clock change gave it an older completion time.
+
+- `--keep-last N` keeps the N most recently completed versions. A tie in
+  completion time goes to the higher version ID.
+- `--keep-hourly N`, `--keep-daily N`, `--keep-weekly N`,
+  `--keep-monthly N` and `--keep-yearly N` each keep the newest completion
+  in each of the N newest occupied buckets. Buckets use UTC. ISO weeks
+  start on Monday, including the week that crosses New Year. Empty buckets
+  take no places.
+- `--keep-within DURATION` keeps every version completed at or after the
+  cutoff, including future-dated completions. Prune reads the current time
+  once. Give a positive integer followed by `s`, `m`, `h`, `d` or `w`.
+  A day is 24 hours and a week is seven days. This rule is off by default.
+
+`backup prune mybackup --keep-last 2 --keep-daily 3 --dry-run` keeps Tuesday
+18:00 and Tuesday 09:00 if those are the last two completions. If the
+other occupied days are Sunday and Friday, it also keeps the last completion
+of each of those days. Tuesday 18:00 fills Tuesday's daily place.
+
+`backup prune mybackup --keep-weekly 2 --dry-run` keeps the latest completion
+in each of the last two occupied ISO weeks. If the only completions were
+Sunday 2025-01-05, Monday 2025-01-06 and Sunday 2025-01-12, it keeps both
+Sundays. The Monday belongs to the same week as the second Sunday.
+
+`backup prune mybackup --keep-within 48h --dry-run` at Wednesday 12:00 UTC
+keeps versions completed from Monday 12:00 UTC onward, including one
+completed at exactly Monday 12:00. It also keeps the highest completed ID
+even if that version falls outside the window.
+
+`--dry-run` reads one catalog snapshot. It lists the IDs and completion times
+of versions that would expire, pack keys and byte counts by destination,
+repack input costs, packs pinned by the repack limits, pending writes,
+publications, retirements and deletes. It also shows recorded catalog
+credit, publication barriers, any unreferenced metadata the policy would
+clear, and the objects pinned by available local catalog evidence. The
+policy estimate is for the work after settlement. Reconciling a stopped
+write can change the estimate. The preview takes no
+writer lock and opens no destination.
+
+#### Repacking and resuming
+
+- `--min-dead-percent PERCENT` takes a value from `0` to `100` and defaults
+  to `50`. A mixed pack qualifies when the percentage of its encoding
+  bytes that no kept version uses exceeds that threshold. Lower it to
+  reclaim space from more mixed packs, or raise it to write fewer
+  replacements. Packs with no needed encodings qualify at any threshold.
+- `--max-repack BYTES` defaults to `0`. Give it an input byte allowance to
+  include mixed packs at or below the threshold. Each selected copy must
+  fit by its full pack length. The allowance is shared across destinations
+  for this invocation and goes to packs with the highest dead fraction
+  first. Packs above the threshold do not use it.
+- `--deep` reads and checks the whole digest of each existing pack used to
+  prove retention. By default a matching inventory size suffices for that
+  check. Use it to check for damage that leaves the size unchanged. The
+  survivor check before deletion reads and checks bytes either way.
+- `--wait` waits for the backup's writer lock. By default prune exits when
+  another writer holds it. Use `--wait` when prune should run after the
+  current writer finishes.
+
+`backup prune mybackup` with no positive rule only settles work. It can
+finish retirements and clean up old catalog objects without expiring any more
+versions. If a prune stops or leaves work pending, run it again to resume.
+It checks the evidence again before deleting. Pass the retention rules again
+if you still want to apply them after settlement.
+
+The live summary counts versions removed from history and, for each
+destination, pack copies confirmed gone (with their bytes), heads removed,
+and catalog manifests and pieces swept. Witness heads are the retained
+catalogs used as evidence. Other heads are left in place, and pinned catalog
+objects still have a catalog that needs them. Young objects wait for the
+24-hour staging window. Kept or deferred retiring packs still await a
+deletion check or completion. `Retention pending` and `Pending` give the
+reasons work remains.
+
+- Status `0` means the command succeeded. If only young catalog objects were
+  deferred, run prune again after the staging window to reclaim them.
+- Status `1` means an error or pending work needs attention. Read the reason,
+  correct the problem and retry. If prune reports missing or damaged data
+  needed by the kept versions, use `backup verify mybackup --repair` before
+  trying again. The first prune can already have removed versions or objects.
+- Status `75` means another writer holds the lock and prune changed nothing.
+  Retry later or use `--wait`.
+
+#### Deletion access
+
+For S3, give routine runs permission to put, get and list objects, delete
+create-only probes under the backup's `.tmp/` prefix, and list and abort
+multipart uploads. Keep deletion of packs and catalogs out of the routine
+grant. The admin credential needs those routine grants plus archival deletes
+(including under `packs/` for the canary), version listing
+(`ListObjectVersions`) and the bucket Object Lock configuration check
+(`GetObjectLockConfiguration`).
+
+`FILE` is a separate s3m configuration file. It must be a private regular
+file (for example mode `0600`) with an entry for each configured S3 host,
+pointing to the same place as the routine configuration and using a
+different access key ID. Keep the routine keys in the ordinary s3m config
+and invoke prune with both AWS overrides unset:
+
+```sh
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY backup prune NAME --s3-admin-config FILE
+```
+
+The overrides can replace keys from the config files. Prune refuses either
+variable even if it is set to an empty value. Use a trusted host with access
+to the catalog, its lock and its configuration directory. The admin key is
+exposed to that host for the length of the command.
+
+Prune requires the bucket's Object Lock check to show it is off or
+unconfigured. Reclamation requires an unversioned bucket. During a prune
+that changes the backup, the command creates, reads and deletes a test
+object and checks it for versions and delete markers. Versioned deletes or
+remnants stop pruning. If the command reports canary remnants, it gives
+the prefix to list and remove by version ID.
+
+An ordinary writable disk is the exception. Its filesystem permissions grant
+deletion, so the routine user usually has the same deletion access as prune.
+To separate those rights on disk, use OS policy to make the routine user's
+access append-only and run prune with access that lifts the restriction.
+
 ### Recovering a backup
 
 When the catalog is lost with the host or the configuration directory, one
-destination and the recovery phrase are enough to get the backup back:
+destination and the recovery phrase are enough to get the backup back.
+An explicit generation must still have its head at the destination. Prune
+can remove older heads.
 
 ```bash
 backup recover mybackup --from /mnt/disk-a
@@ -438,7 +591,8 @@ An interrupted run also **keeps what it stored**. Each pack write is recorded
 before it starts, and its copy counts as soon as the write is confirmed. The
 next run checks unfinished writes before storing anything else and can take up
 a complete pack that a stopped run left in place. Content stored for a file
-that is gone by the next run can remain unused until a future prune.
+that is gone by the next run can remain unused until `prune` applies a
+retention rule.
 
 Routine runs read the local `<name>.wkey` cache and need no secret, so they work
 unattended (for example from `cron`). If that cache file is missing, `run` (and
@@ -450,13 +604,13 @@ never stores a `.wkey` file of the configuration directory, even when that
 directory is below a source: the skipped-files log says "Key cache left out".
 
 **One command at a time.** Every command that changes a backup (`run`,
-`verify --repair`, an `edit` that adds or removes something, `new`,
-`recover`) locks it
+`verify --repair`, live `prune`, an `edit` that adds or removes something,
+`new`, `recover`) locks it
 while it works (an advisory lock on `~/.backup/<name>.lock`), so two of them can
 never write to the same catalog or mix their work. If you start one while another
 is still at work on the same backup, it changes nothing, asks for nothing, and
-exits at once with status **75**. `run` and `verify --repair` can wait for the
-other command instead:
+exits at once with status **75**. `run`, `verify --repair` and `prune` can wait
+for the other command with `--wait`:
 
 ```bash
 backup run mybackup --wait
@@ -475,7 +629,7 @@ the process that holds it exits, however it ends, so a crashed or killed run
 never leaves a backup locked and there is nothing to clean up: leave the
 `.lock` file where it is. Different backups do not block each other, and
 commands that only read (`show`, `view`, `restore`, `verify` without
-`--repair`, `edit` without changes) do not take the lock.
+`--repair`, `prune --dry-run`, `edit` without changes) do not take the lock.
 
 Runs show scan progress by default, including active hashing workers and the
 SQLite metadata write phase. Use `-q` or `--quiet` to suppress progress and
@@ -531,9 +685,10 @@ backup verify mybackup --repair --deep
 
 A repair drops records for copies it confirms are gone or damaged and records
 copies as soon as it writes them. It first tries to supply missing chunks
-using packs at healthy destinations. It can also count a known pack found at
-a destination without a copy on record, after checking the whole pack and
-confirming the write. It checks every pack it copies, even without `--deep`.
+using packs at healthy destinations. Retiring packs and known packs found
+off record can supply missing chunks for new packs. Only confirmation of an
+exact stopped write counts a copy at its old name. Repair checks the bytes
+it copies, even without `--deep`.
 
 When existing packs cannot supply the missing chunks, a repair can re-read
 source files and seal chunks that match the ids on record in new packs. A
@@ -615,10 +770,11 @@ What a restore writes is what was backed up, and it checks that:
 - The restore reads, decrypts and checks each chunk from a pack, then checks the
   keyed digest of the assembled file against the catalog before putting it
   in place.
-- Destinations with a recorded copy are tried first. Different chunks can
-  come from different destinations, so a version can be restored even if
-  no single destination holds it in full. The summary reports when a chunk
-  came from a pack copy that was missing from the catalog.
+- Destinations with a counted copy are tried first. Retiring and other
+  fallback copies can still supply chunks. Different chunks can come from
+  different destinations, so a version can be restored even if no single
+  destination holds it in full. The summary reports when a chunk came from
+  a destination that is not recorded to hold it.
 - A file whose content no destination gives, or that cannot be written, is
   reported on stderr with the reason (also with `-q`), and the other files are
   restored. The first 50 files that were not restored are listed, the ones that
@@ -758,7 +914,7 @@ are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
 
-The catalog carries a format number. This version requires format 37 and
+The catalog carries a format number. This version requires format 45 and
 leaves older catalogs untouched. Recovery requires a paged publication.
 There are no migrations yet. To start a new backup with `backup new`, use a
 free name or a separate configuration directory. Objects written by an
@@ -951,7 +1107,7 @@ The goal is to support:
 - encryption with a key of its own for each pack
 - content-addressable encrypted packs
 - deduplication by keyed chunk identifier
-- complete version history
+- version history with configurable retention
 - deleted-file tracking
 - point-in-time restore
 - storage backends: local filesystems and S3-compatible services today
