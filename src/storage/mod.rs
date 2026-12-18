@@ -498,6 +498,17 @@ pub trait BlobStore: Send + Sync {
     /// Returns an error on a refusal, obstruction or uncertain absence.
     fn delete_batch(&self, keys: &[ObjectKey]) -> impl Future<Output = Result<()>> + Send;
 
+    /// Return confirmed absence per key. An unacknowledged or refused key is false.
+    fn delete_batch_confirmed(
+        &self,
+        keys: &[ObjectKey],
+    ) -> impl Future<Output = Result<Vec<bool>>> + Send {
+        async move {
+            self.delete_batch(keys).await?;
+            Ok(vec![true; keys.len()])
+        }
+    }
+
     /// The named digests and observed sizes in one catalog object directory.
     ///
     /// # Errors
@@ -1149,6 +1160,9 @@ impl Store {
         match self {
             Self::Local(store) => {
                 let store = store.clone();
+                if store.held_identity()?.is_some() {
+                    return Ok(Self::Local(store));
+                }
                 Ok(Self::Local(
                     tokio::task::spawn_blocking(move || store.pinned()).await??,
                 ))
@@ -1351,6 +1365,13 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.delete_batch(keys).await,
             Self::S3(store) => Box::pin(store.delete_batch(keys)).await,
+        }
+    }
+
+    async fn delete_batch_confirmed(&self, keys: &[ObjectKey]) -> Result<Vec<bool>> {
+        match self {
+            Self::Local(store) => store.delete_batch_confirmed(keys).await,
+            Self::S3(store) => Box::pin(store.delete_batch_confirmed(keys)).await,
         }
     }
 

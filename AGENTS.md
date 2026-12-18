@@ -193,6 +193,14 @@ drains during the scan, and an interrupted scan leaves no version. A pack with n
 copy or intent is removed with its unused encodings and wraps when eligible
 for reclamation.
 
+Archival deletion has its own `DeleteIntents` journal. A bounded batch of
+typed pack, head, manifest or piece keys is committed with its destination
+marker, attempt and barrier before the store is touched. Pending rows survive
+denial and uncertain proof; only confirmed absence settles a row. A settled
+pack copy is `deleted` until its map is removed. A removed destination's
+intents become inactive, and recovery drops them in pages with the retiring
+rows. Run and repair do not dispatch archival deletes.
+
 Before sealing a missing chunk from source, run looks for a counted copy in
 the catalog. Backfill tries counted locations in destination order, then
 pack order within each destination, and plans each pack once per reader

@@ -78,11 +78,11 @@ CREATE UNIQUE INDEX idx_packentries_encoding ON PackEntries(enc_id, pack_id);
 CREATE TABLE PackCopies (
     pack_id INTEGER NOT NULL REFERENCES Packs(pack_id),
     dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
-    state   TEXT NOT NULL CHECK (state IN ('uploaded', 'verified', 'retiring')),
+    state   TEXT NOT NULL CHECK (state IN ('uploaded', 'verified', 'retiring', 'deleted')),
     recorded_gen INTEGER NOT NULL CHECK (recorded_gen >= 1),
     retired_gen INTEGER CHECK (retired_gen BETWEEN recorded_gen AND 4611686018427387904),
     uploaded_at INTEGER, verified_at INTEGER,
-    CHECK ((state = 'retiring') = (retired_gen IS NOT NULL)),
+    CHECK ((state IN ('retiring', 'deleted')) = (retired_gen IS NOT NULL)),
     PRIMARY KEY (pack_id, dest_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_packcopies_destination ON PackCopies(dest_id, pack_id);

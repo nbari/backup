@@ -264,6 +264,10 @@ impl BlobStore for S3Store {
         self.remove_batch(keys).await
     }
 
+    async fn delete_batch_confirmed(&self, keys: &[ObjectKey]) -> Result<Vec<bool>> {
+        self.remove_batch_confirmed(keys).await
+    }
+
     async fn delete(&self, key: &ObjectKey) -> Result<()> {
         let name = self.name(key);
         let request = DeleteObject::new(&name);

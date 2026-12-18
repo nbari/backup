@@ -2133,6 +2133,38 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn prune_delete_refuses_directories_and_pipes() -> Result<()> {
+        use std::os::unix::fs::FileTypeExt as _;
+        let (root, store) = store()?;
+        let key = ObjectKey::Head(Generation::new(7)?);
+        let head = store.object_path(&key);
+        let heads = head.parent().context("head directory")?;
+        std::fs::create_dir_all(heads)?;
+        std::fs::create_dir(&head)?;
+        assert!(
+            store
+                .delete_batch(std::slice::from_ref(&key))
+                .await
+                .is_err()
+        );
+        assert!(head.is_dir());
+        std::fs::remove_dir(&head)?;
+        let made = std::process::Command::new("mkfifo").arg(&head).status()?;
+        assert!(made.success());
+        assert!(
+            store
+                .delete_batch(std::slice::from_ref(&key))
+                .await
+                .is_err()
+        );
+        assert!(std::fs::symlink_metadata(&head)?.file_type().is_fifo());
+        std::fs::remove_file(&head)?;
+        store.delete_batch(&[key]).await?;
+        assert!(root.path().exists());
+        Ok(())
+    }
+
     /// The directories whose names this store has put on disk, in order, and
     /// how many it made above its root that still wait for that.
     fn named(store: &LocalStore) -> (Vec<PathBuf>, usize) {

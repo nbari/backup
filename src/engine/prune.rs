@@ -5,6 +5,8 @@ use anyhow::{Result, ensure};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{path::Path, time::Duration};
 
+#[allow(dead_code)] // Prune still refuses after preflight; later work wires dispatch.
+pub(crate) mod delete;
 pub(crate) mod preflight;
 
 #[cfg(test)]

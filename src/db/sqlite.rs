@@ -27,6 +27,8 @@ use x25519_dalek::PublicKey;
 
 mod check;
 mod contents;
+#[allow(dead_code)] // The live prune command does not dispatch archival deletes yet.
+mod delete_intents;
 mod holding;
 mod pack_supply;
 mod packs;
@@ -34,6 +36,8 @@ mod prune;
 mod scan_files;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
+#[allow(unused_imports)]
+pub(crate) use delete_intents::DeleteIntent;
 pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 #[cfg(test)]
 pub(crate) use packs::EncodingSource;
@@ -84,8 +88,8 @@ pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 /// Format 35 kept exact heads only while their destinations were configured.
 /// Format 36 allowed whole-file publication alongside paged publication.
 /// Format 39 records pruned versions, retiring copies and publication barriers.
-/// Format 40 preserves entry IDs across retention.
-pub(crate) const CATALOG_FORMAT: i64 = 40;
+/// Format 40 preserves entry IDs across retention. Format 41 journals deletes.
+pub(crate) const CATALOG_FORMAT: i64 = 41;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -920,7 +924,7 @@ impl SqliteCatalog {
         )?;
         // A recovered image can still name bytes being retired. Keep their
         // maps for reads, but discard the old policy's retirement decision.
-        // Delete intents are cleared here when their table is introduced.
+        delete_intents::discard_recovered(&tx)?;
         discard_retiring_copies(&tx)?;
         finish_publications(&tx)?;
         tx.execute(
@@ -2160,7 +2164,7 @@ impl SqliteCatalog {
 }
 
 const ADOPT_RETIRING_PAGE: &str = "SELECT pack_id, dest_id FROM PackCopies
-    WHERE (pack_id, dest_id) > (?1, ?2) AND state = 'retiring'
+    WHERE (pack_id, dest_id) > (?1, ?2) AND state IN ('retiring', 'deleted')
     ORDER BY pack_id, dest_id LIMIT 64";
 const ADOPT_ORPHAN_MAP: &str = "UPDATE Packs SET orphaned = 1 WHERE pack_id = ?1";
 const ADOPT_DELETE_RETIRING: &str = "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2";
@@ -2470,6 +2474,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     tx.execute_batch(&[ENTRY_INDEXES, STAT_CACHE_SCHEMA, LINK_SCHEMA, UNREAD_SCHEMA].concat())?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
     tx.execute_batch(packs::SCHEMA)?;
+    tx.execute_batch(delete_intents::SCHEMA)?;
     tx.execute_batch(contents::SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
@@ -3297,6 +3302,17 @@ fn set_destinations_in(
     let mut changed = !reattached.is_empty() || moved;
     for destination in configured_destinations(tx)? {
         if !destinations.contains(&&destination.target) {
+            let other_pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM DeleteIntents
+                 WHERE active = 1 AND state = 'pending' AND ident != ?1)",
+                params![destination.ident.map(|ident| ident.to_vec())],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !other_pending,
+                "Cannot remove {} while another destination has pending deletes",
+                destination.label()
+            );
             packs::delete_destination(tx, destination.id)?;
             changed = true;
         }

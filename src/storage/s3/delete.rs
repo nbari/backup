@@ -15,16 +15,44 @@ use std::{collections::BTreeSet, fmt::Write as _};
 
 impl S3Store {
     pub(super) async fn remove_batch(&self, keys: &[ObjectKey]) -> Result<()> {
-        let mut names: Vec<_> = keys.iter().map(|key| self.name(key)).collect();
-        names.sort_unstable();
-        names.dedup();
-        for names in names.chunks(DeleteObjects::MAX_OBJECTS) {
-            self.remove_page(names).await?;
-        }
+        let results = self.remove_batch_confirmed(keys).await?;
+        ensure!(
+            results.iter().all(|result| *result),
+            self.error(Op::Delete, "the delete batch", Kind::AccessDenied)
+        );
         Ok(())
     }
 
-    async fn remove_page(&self, names: &[String]) -> Result<()> {
+    pub(super) async fn remove_batch_confirmed(&self, keys: &[ObjectKey]) -> Result<Vec<bool>> {
+        let mut names: Vec<_> = keys.iter().map(|key| self.name(key)).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut confirmed = vec![false; names.len()];
+        let mut offset = 0;
+        for names in names.chunks(DeleteObjects::MAX_OBJECTS) {
+            let page = self.remove_page(names).await?;
+            for found in page {
+                if let Some(slot) = confirmed.get_mut(offset) {
+                    *slot = found;
+                }
+                offset += 1;
+            }
+        }
+        keys.iter()
+            .map(|key| {
+                let name = self.name(key);
+                let position = names
+                    .binary_search(&name)
+                    .map_err(|_| anyhow::anyhow!("missing delete key"))?;
+                confirmed
+                    .get(position)
+                    .copied()
+                    .ok_or_else(|| anyhow::anyhow!("missing delete result"))
+            })
+            .collect()
+    }
+
+    async fn remove_page(&self, names: &[String]) -> Result<Vec<bool>> {
         let what = "the delete batch";
         let request = DeleteObjects::new(Vec::new(), false);
         let mut payload =
@@ -41,34 +69,27 @@ impl S3Store {
             })
             .await?;
         let invalid = |why| self.error(Op::Delete, what, Kind::Protocol(why));
-        if result
-            .errors
-            .iter()
-            .any(|err| Kind::of_status(200, Some(&err.code)) == Kind::AccessDenied)
-        {
-            return Err(self.error(Op::Delete, what, Kind::AccessDenied).into());
-        }
-        ensure!(
-            result.errors.is_empty(),
-            invalid("the provider refused a key in the batch")
-        );
         let first = names
             .first()
             .ok_or_else(|| invalid("an empty delete batch"))?;
         let last = names
             .last()
             .ok_or_else(|| invalid("an empty delete batch"))?;
-        let mut acknowledged: BTreeSet<_> = names.iter().map(String::as_str).collect();
+        let mut mentioned: BTreeSet<_> = BTreeSet::new();
+        let mut acknowledged: BTreeSet<_> = BTreeSet::new();
         for entry in result.deleted {
             ensure!(
-                acknowledged.remove(entry.key.as_str()),
+                names.binary_search(&entry.key).is_ok() && mentioned.insert(entry.key.clone()),
+                invalid("an unexpected key in the delete result")
+            );
+            acknowledged.insert(entry.key);
+        }
+        for entry in result.errors {
+            ensure!(
+                names.binary_search(&entry.key).is_ok() && mentioned.insert(entry.key),
                 invalid("an unexpected key in the delete result")
             );
         }
-        ensure!(
-            acknowledged.is_empty(),
-            invalid("the delete result omitted a key")
-        );
 
         // Start strictly before the first key and read through the last.
         // Typed names are ASCII and always longer than the root.
@@ -79,7 +100,7 @@ impl S3Store {
             &what,
             Some((start, last)),
             |entry| {
-                if names.binary_search(&entry.key).is_ok() {
+                if acknowledged.contains(&entry.key) {
                     return Err(invalid("a deleted key is still listed"));
                 }
                 Ok(())
@@ -90,7 +111,10 @@ impl S3Store {
             !versioned,
             self.error(Op::Delete, what, Kind::VersionedDelete)
         );
-        Ok(())
+        Ok(names
+            .iter()
+            .map(|name| acknowledged.contains(name))
+            .collect())
     }
 
     pub(crate) async fn require_object_lock_off(&self) -> Result<()> {
@@ -446,6 +470,41 @@ mod tests {
                 .count()
                 > 1
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_per_key_denial_preserves_only_the_denied_key() -> Result<()> {
+        let (mock, store) = store().await?;
+        let keys = [
+            ObjectKey::Head(Generation::new(30)?),
+            ObjectKey::Head(Generation::new(31)?),
+            ObjectKey::Head(Generation::new(32)?),
+        ];
+        for key in &keys {
+            store.put(key, b"head").await?;
+        }
+        let [first, middle, last] = keys.each_ref().map(|key| store.name(key));
+        let response = format!(
+            "<DeleteResult><Deleted><Key>{first}</Key></Deleted>\
+             <Error><Key>{middle}</Key><Code>AccessDenied</Code></Error>\
+             <Deleted><Key>{last}</Key></Deleted></DeleteResult>"
+        );
+        let removed = [first, last];
+        mock.hook(move |request, state| {
+            if !request.query.contains_key("delete") {
+                return None;
+            }
+            for name in &removed {
+                state.objects.remove(name);
+            }
+            Some(Reply::new(200).body(response.clone()).into())
+        });
+        assert_eq!(
+            store.delete_batch_confirmed(&keys).await?,
+            [true, false, true]
+        );
+        assert!(mock.state().objects.contains_key(&middle));
         Ok(())
     }
 

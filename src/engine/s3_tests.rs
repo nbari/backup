@@ -10,7 +10,7 @@ use crate::{
         verify::verify,
         wkey,
     },
-    storage::s3::mock,
+    storage::{ObjectKey, s3::mock},
 };
 use anyhow::{Result, anyhow};
 use std::{
@@ -24,6 +24,82 @@ use std::{
 /// A prefix no other test writes under.
 fn prefix() -> String {
     format!("t{:016x}", rand::random::<u64>())
+}
+
+#[tokio::test]
+async fn run_and_repair_leave_archival_delete_intents_alone() -> Result<()> {
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&cfg)?;
+    std::fs::create_dir(&src)?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    created(CreateBackupRequest {
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target],
+    })?;
+    let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("destination"))?;
+    let ident = dest.ident.ok_or_else(|| anyhow!("marker"))?;
+    catalog.record_delete_intents(
+        dest.id,
+        ident,
+        &[ObjectKey::Head(crate::storage::Generation::new(99)?)],
+        1,
+        0,
+    )?;
+    let sent = Arc::new(AtomicBool::new(false));
+    let seen = sent.clone();
+    mock::shared().0.add_hook(move |request, _| {
+        if request.query.contains_key("delete")
+            && request
+                .body
+                .windows(prefix.len())
+                .any(|part| part == prefix.as_bytes())
+        {
+            seen.store(true, Ordering::Relaxed);
+        }
+        None
+    });
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key.clone(),
+        catalog_key: keys.catalog_key.clone(),
+        lock: CatalogLock::try_acquire(&cfg, "t")?,
+    })
+    .await?;
+    verify(
+        &cfg,
+        "t",
+        Some(CatalogLock::try_acquire(&cfg, "t")?),
+        Some(keys),
+    )
+    .await?;
+    assert!(!sent.load(Ordering::Relaxed));
+    assert_eq!(
+        catalog
+            .delete_intents_page(ident, "pending", true, 0, 10)?
+            .len(),
+        1
+    );
+    Ok(())
 }
 
 /// The names in the bucket under `prefix`.
