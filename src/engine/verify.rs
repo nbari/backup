@@ -43,8 +43,10 @@ use x25519_dalek::PublicKey;
 
 mod heads;
 mod packs;
+mod protection;
 
 pub use heads::{HeadReport, HeadState};
+pub use protection::{Found, MarkerRead, Protected, ProtectionReport, protection};
 
 #[cfg(not(test))]
 const CONTENTS_PAGE: usize = 4096;
@@ -58,6 +60,10 @@ pub struct VerifyReport {
     pub missing: usize,
     /// Recorded pack copies with a different length or different bytes.
     pub damaged: usize,
+    /// The recorded pack copies found gone or damaged, each as
+    /// `destination: object (gone|damaged)` with the object named as its
+    /// store names it.
+    pub lost_copies: Sample,
     /// Copies made from packs found in place without a copy record.
     pub from_unrecorded: usize,
     pub repaired_by_copy: usize,
@@ -197,6 +203,7 @@ impl VerifyReport {
             pack_copies: PackCopiesChecked::default(),
             missing: 0,
             damaged: 0,
+            lost_copies: Sample::default(),
             from_unrecorded: 0,
             repaired_by_copy: 0,
             repaired_by_reseal: 0,
@@ -1584,6 +1591,18 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", None, None).await?;
         assert_eq!((report.pack_copies.missing, report.damaged), (1, 1));
+        // The damaged copy is named by its object, as the store names it.
+        let [named] = report.lost_copies.as_slice() else {
+            anyhow::bail!("not one copy named: {:?}", report.lost_copies);
+        };
+        let object = named
+            .split_once(": ")
+            .and_then(|(_, rest)| rest.strip_suffix(" (damaged)"))
+            .ok_or_else(|| anyhow!("not a damaged copy: {named}"))?;
+        assert!(
+            object.contains("/packs/") && Path::new(object).is_file(),
+            "{named}"
+        );
         // A check records nothing.
         assert_eq!(fx.copies(&id)?, vec![uploaded, uploaded]);
 
@@ -1652,6 +1671,27 @@ mod tests {
     }
 
     /// The copy a repair works from is read and compared, also without
+    /// A copy that is gone is named by the object that is not there.
+    #[tokio::test]
+    async fn a_gone_copy_is_named() -> Result<()> {
+        let fx = setup(2).await?;
+        let id = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        fx.store(0)?.remove(&id)?;
+        let report = verify(&fx.cfg, "t", None, None).await?;
+        let [named] = report.lost_copies.as_slice() else {
+            anyhow::bail!("not one copy named: {:?}", report.lost_copies);
+        };
+        let object = named
+            .split_once(": ")
+            .and_then(|(_, rest)| rest.strip_suffix(" (gone)"))
+            .ok_or_else(|| anyhow!("not a gone copy: {named}"))?;
+        assert!(
+            object.contains("/packs/") && !Path::new(object).exists(),
+            "{named}"
+        );
+        Ok(())
+    }
+
     /// `--deep`: a damaged copy is not written to the destination that lacks
     /// the blob. It stops counting, and the content is sealed again from its
     /// source, for the destinations that have nothing at its name (the

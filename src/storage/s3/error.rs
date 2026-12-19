@@ -39,16 +39,19 @@ impl fmt::Display for Op {
 
 /// The codes an error keeps: the ones the store acts on or that say what to
 /// do. Any other code is dropped, as the text of the error is.
-const CODES: [&str; 14] = [
+const CODES: [&str; 17] = [
     "AccessDenied",
     "ConditionalRequestConflict",
+    "ExpiredToken",
     "InternalError",
     "InvalidAccessKeyId",
     "InvalidBucketName",
+    "InvalidToken",
     "NoSuchBucket",
     "NoSuchKey",
     "NoSuchUpload",
     "PreconditionFailed",
+    "RequestTimeTooSkewed",
     "RequestTimeout",
     "ServiceUnavailable",
     "SignatureDoesNotMatch",
@@ -69,6 +72,10 @@ pub enum Kind {
     AccessDenied,
     /// The S3 admin credentials were refused or lack the required grant.
     AdminAccessDenied,
+    /// A refusal that is not an access denial of keys the provider
+    /// authenticated (see [`Kind::of_denial`]): its status, and its code when
+    /// the code is one that is kept.
+    NotAccepted(u16, Option<&'static str>),
     /// The server asks to slow down.
     Throttled,
     /// An error of the server (5xx).
@@ -157,6 +164,36 @@ impl Kind {
         }
     }
 
+    /// The kind of `err` where an access denial of keys the provider
+    /// authenticated has to be told from every other refusal (the probes of
+    /// `verify --protection`, the sweep of an admission): a 403 with the code
+    /// `AccessDenied` is [`Kind::AccessDenied`], as `RustFS` and AWS S3 answer a
+    /// request a policy does not allow. Any other answer that [`Kind::of`]
+    /// takes for a refusal (a 401, a signature or a key that is not taken, an
+    /// expired token, a clock too far off, a 403 without that code) is
+    /// [`Kind::NotAccepted`]; anything else is what [`Kind::of`] says.
+    #[must_use]
+    pub fn of_denial(err: &ClientError) -> Self {
+        let code = err
+            .code()
+            .and_then(|code| CODES.into_iter().find(|kept| *kept == code));
+        match (Self::of(err), err) {
+            (Self::AccessDenied, ClientError::Api(api))
+                if api.status == 403 && code == Some("AccessDenied") =>
+            {
+                Self::AccessDenied
+            }
+            (Self::AccessDenied, ClientError::Api(api)) => Self::NotAccepted(api.status, code),
+            (kind, _) => kind,
+        }
+    }
+
+    /// Whether the keys were refused: a right they were not given.
+    #[must_use]
+    pub const fn refuses_keys(self) -> bool {
+        matches!(self, Self::AccessDenied | Self::AdminAccessDenied)
+    }
+
     /// Whether a request that failed so may be sent again: the connection,
     /// time, throttling, and the server's own failures.
     #[must_use]
@@ -199,6 +236,16 @@ impl fmt::Display for Kind {
             }
             Self::AdminAccessDenied => f.write_str(
                 "access denied by S3: check the credentials and grants in the S3 admin config",
+            ),
+            Self::NotAccepted(status, Some(code)) => write!(
+                f,
+                "the keys were not accepted ({status} {code}): check the keys of the host in \
+                 s3m's config.yml"
+            ),
+            Self::NotAccepted(status, None) => write!(
+                f,
+                "the keys were not accepted ({status}): check the keys of the host in s3m's \
+                 config.yml"
             ),
             Self::Throttled => f.write_str("the server asks to slow down"),
             Self::Server(status) => write!(f, "an error of the server ({status})"),
@@ -304,6 +351,58 @@ mod tests {
         assert!(Kind::Server(503).is_transient() && Kind::Throttled.is_transient());
         assert!(!Kind::Server(501).is_transient() && !Kind::AccessDenied.is_transient());
         assert!(!Kind::Precondition.is_transient() && !Kind::Conflict.is_transient());
+    }
+
+    /// Only a 403 `AccessDenied` is a denial of keys that were taken: an
+    /// answer that says the keys, the signature, the token or the clock were
+    /// not taken is another refusal, and a missing bucket is not one.
+    #[test]
+    fn a_policy_denial_is_told_from_keys_not_accepted() {
+        let kinds = [
+            (403, "AccessDenied", Kind::AccessDenied),
+            (
+                403,
+                "SignatureDoesNotMatch",
+                Kind::NotAccepted(403, Some("SignatureDoesNotMatch")),
+            ),
+            (
+                403,
+                "InvalidAccessKeyId",
+                Kind::NotAccepted(403, Some("InvalidAccessKeyId")),
+            ),
+            (
+                403,
+                "RequestTimeTooSkewed",
+                Kind::NotAccepted(403, Some("RequestTimeTooSkewed")),
+            ),
+            (
+                403,
+                "ExpiredToken",
+                Kind::NotAccepted(403, Some("ExpiredToken")),
+            ),
+            (400, "ExpiredToken", Kind::Status(400, Some("ExpiredToken"))),
+            (403, "Unknown", Kind::NotAccepted(403, None)),
+            (
+                401,
+                "AccessDenied",
+                Kind::NotAccepted(401, Some("AccessDenied")),
+            ),
+            (
+                200,
+                "AccessDenied",
+                Kind::NotAccepted(200, Some("AccessDenied")),
+            ),
+            (404, "NoSuchBucket", Kind::NoSuchBucket),
+            (404, "NoSuchKey", Kind::NotFound),
+        ];
+        for (status, code, kind) in kinds {
+            assert_eq!(
+                Kind::of_denial(&api(status, code, "m")),
+                kind,
+                "{status} {code}"
+            );
+        }
+        assert!(!Kind::NotAccepted(403, None).refuses_keys());
     }
 
     #[test]

@@ -978,3 +978,150 @@ async fn the_sweep_deletes_the_probes_left() -> Result<()> {
     assert!(state.objects.contains_key(&stray));
     Ok(())
 }
+
+/// Keys without the right to delete probes or abort uploads sweep without
+/// an error: what they may not remove stays, the rest of the sweep is done,
+/// and a refusal is not asked again. Another failure is still the sweep's.
+#[tokio::test]
+async fn a_sweep_without_delete_rights_is_no_error() -> Result<()> {
+    let (mock, store) = store().await?;
+    let root = store.root().clone();
+    let probes = [root.probe(1), root.probe(2)];
+    let upload = store.name(&ObjectKey::Head(crate::storage::Generation::new(3)?));
+    let leave = || {
+        let mut state = mock.state();
+        for probe in &probes {
+            state.objects.insert(probe.clone(), b"first".to_vec());
+        }
+        state.uploads.insert(
+            "u1".to_string(),
+            super::mock::Upload {
+                key: upload.clone(),
+                ..Default::default()
+            },
+        );
+        state.log.clear();
+    };
+    let deletes = |aborts: bool| {
+        mock.state()
+            .log
+            .iter()
+            .filter(|sent| sent.starts_with("DELETE ") && sent.ends_with("?uploadId") == aborts)
+            .count()
+    };
+    let refuse = |aborts: bool, status: u16, code: &'static str| {
+        mock.hook(move |request, _| {
+            (request.method == "DELETE" && request.query.contains_key("uploadId") == aborts)
+                .then(|| Reply::error(status, code).into())
+        });
+    };
+
+    // Probe deletes refused: the upload is aborted, both probes stay, and
+    // only the first delete was sent.
+    leave();
+    refuse(false, 403, "AccessDenied");
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 1);
+    assert!(mock.state().uploads.is_empty());
+    assert!(
+        probes
+            .iter()
+            .all(|probe| mock.state().objects.contains_key(probe))
+    );
+    assert_eq!(deletes(false), 1);
+
+    // Aborts refused: the upload stays, and the probes are still deleted.
+    leave();
+    refuse(true, 403, "AccessDenied");
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
+    assert_eq!(mock.state().uploads.len(), 1);
+    assert!(
+        probes
+            .iter()
+            .all(|probe| !mock.state().objects.contains_key(probe))
+    );
+    assert_eq!(deletes(true), 1);
+
+    // A probe delete that fails otherwise fails the sweep.
+    mock.state().uploads.clear();
+    leave();
+    mock.state().uploads.clear();
+    refuse(false, 400, "InvalidRequest");
+    let err = store.sweep_exclusive(Duration::ZERO).await.unwrap_err();
+    assert_eq!(kind(&err), Some(Kind::Status(400, None)));
+    mock.hook(|_, _| None);
+    Ok(())
+}
+
+/// The sweep is quiet only for an access denial of keys that were taken
+/// (403 `AccessDenied`): keys, a signature, a token or a clock that are not
+/// taken, and a bucket that is not there, are the sweep's error, for a probe
+/// delete as for an abort. A probe that is not there (404 `NoSuchKey`) is
+/// done.
+#[tokio::test]
+async fn a_sweep_is_quiet_only_for_a_policy_denial() -> Result<()> {
+    let (mock, store) = store().await?;
+    let root = store.root().clone();
+    let probes = [root.probe(1), root.probe(2)];
+    let upload = store.name(&ObjectKey::Head(crate::storage::Generation::new(3)?));
+    let leave = |with_upload: bool| {
+        let mut state = mock.state();
+        for probe in &probes {
+            state.objects.insert(probe.clone(), b"first".to_vec());
+        }
+        state.uploads.clear();
+        if with_upload {
+            state.uploads.insert(
+                "u1".to_string(),
+                super::mock::Upload {
+                    key: upload.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+    };
+    let answer = |aborts: bool, status: u16, code: &'static str| {
+        mock.hook(move |request, _| {
+            (request.method == "DELETE" && request.query.contains_key("uploadId") == aborts)
+                .then(|| Reply::error(status, code).into())
+        });
+    };
+    for (status, code, failed) in [
+        (
+            403,
+            "SignatureDoesNotMatch",
+            Kind::NotAccepted(403, Some("SignatureDoesNotMatch")),
+        ),
+        (
+            403,
+            "InvalidAccessKeyId",
+            Kind::NotAccepted(403, Some("InvalidAccessKeyId")),
+        ),
+        (
+            403,
+            "ExpiredToken",
+            Kind::NotAccepted(403, Some("ExpiredToken")),
+        ),
+        (400, "ExpiredToken", Kind::Status(400, Some("ExpiredToken"))),
+        (
+            403,
+            "RequestTimeTooSkewed",
+            Kind::NotAccepted(403, Some("RequestTimeTooSkewed")),
+        ),
+        (401, "Unauthorized", Kind::NotAccepted(401, None)),
+        (404, "NoSuchBucket", Kind::NoSuchBucket),
+    ] {
+        for aborts in [false, true] {
+            leave(aborts);
+            answer(aborts, status, code);
+            let err = store.sweep_exclusive(Duration::ZERO).await.unwrap_err();
+            assert_eq!(kind(&err), Some(failed), "{status} {code} aborts: {aborts}");
+        }
+    }
+
+    // A probe delete answered 404 NoSuchKey is done: both are counted.
+    leave(false);
+    answer(false, 404, "NoSuchKey");
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
+    mock.hook(|_, _| None);
+    Ok(())
+}

@@ -159,72 +159,17 @@ impl BlobStore for S3Store {
 
     /// Abort every multipart upload of an object this store names: under the
     /// one-writer rule (the backup's lock), each is a write of this backup that
-    /// stopped. `idle` is for a disk's temporary files, and not needed here.
-    /// A page is acted on only once it is known to answer its request.
+    /// stopped. Then delete the probes that were left. `idle` is for a disk's
+    /// temporary files, and not needed here. A page is acted on only once it
+    /// is known to answer its request.
+    ///
+    /// Neither is a right the routine keys need: a refused abort or probe
+    /// delete ends that part of the sweep without an error (the bucket's
+    /// lifecycle rule removes what is left), with a debug line. Any other
+    /// failure is the sweep's.
     async fn sweep_exclusive(&self, _idle: std::time::Duration) -> Result<usize> {
-        let what = Listing("the uploads");
-        let root = self.root();
-        let page_size = self.inner.policy.page;
-        let mut request = ListMultipartUploads::new(Some(page_size.to_string()));
-        request.prefix = Some(root.as_str().to_string());
-        let mut seen = HashSet::new();
-        let mut listed = HashSet::new();
-        let mut aborted = 0;
-        loop {
-            let page = self
-                .retrying(Op::List, &what, || async {
-                    self.uploads_listing(&request).await
-                })
-                .await?;
-            let next = uploads_page(
-                &request,
-                &page,
-                &self.inner.bucket,
-                page_size,
-                &mut seen,
-                &mut listed,
-            )
-            .map_err(|problem| self.error(Op::List, &what, Kind::Protocol(problem)))?;
-            for upload in page.upload.unwrap_or_default() {
-                if !root.is_ours(&upload.key) {
-                    continue;
-                }
-                let abort = AbortMultipartUpload::new(&upload.key, &upload.upload_id);
-                self.retrying(Op::Abort, &what, || async {
-                    Ok(abort.request_if_open(self.s3()).await?)
-                })
-                .await?;
-                aborted += 1;
-            }
-            match next {
-                None => break,
-                Some((key, id)) => {
-                    (request.key_marker, request.upload_id_marker) = (Some(key), Some(id));
-                }
-            }
-        }
-        // The probes of an enrollment that could not be deleted.
-        let mut probes = Vec::new();
-        self.list(&root.probes(), page_size, &Listing("the probes"), |entry| {
-            if root.is_probe(&entry.key) {
-                probes.push(entry.key);
-            }
-            Ok(())
-        })
-        .await?;
-        for name in probes {
-            let request = DeleteObject::new(&name);
-            self.retrying(Op::Delete, &Listing("a probe"), || async {
-                match request.request(self.s3()).await {
-                    Ok(_) => Ok(()),
-                    Err(err) if err.status() == Some(404) => Ok(()),
-                    Err(err) => Err(Kind::of(&err)),
-                }
-            })
-            .await?;
-            aborted += 1;
-        }
-        Ok(aborted)
+        let aborted = self.abort_stopped_uploads().await?;
+        Ok(aborted + self.delete_left_probes().await?)
     }
 
     async fn inventory(
@@ -314,6 +259,111 @@ impl BlobStore for S3Store {
 }
 
 impl S3Store {
+    /// Abort the stopped uploads of this backup (see `sweep_exclusive`).
+    /// Gives how many were.
+    async fn abort_stopped_uploads(&self) -> Result<usize> {
+        let what = Listing("the uploads");
+        let root = self.root();
+        let page_size = self.inner.policy.page;
+        let mut request = ListMultipartUploads::new(Some(page_size.to_string()));
+        request.prefix = Some(root.as_str().to_string());
+        let mut seen = HashSet::new();
+        let mut listed = HashSet::new();
+        let mut aborted = 0;
+        loop {
+            let page = self
+                .retrying(Op::List, &what, || async {
+                    self.uploads_listing(&request).await
+                })
+                .await?;
+            let next = uploads_page(
+                &request,
+                &page,
+                &self.inner.bucket,
+                page_size,
+                &mut seen,
+                &mut listed,
+            )
+            .map_err(|problem| self.error(Op::List, &what, Kind::Protocol(problem)))?;
+            for upload in page.upload.unwrap_or_default() {
+                if !root.is_ours(&upload.key) {
+                    continue;
+                }
+                let abort = AbortMultipartUpload::new(&upload.key, &upload.upload_id);
+                let done = self
+                    .retrying(Op::Abort, &what, || async {
+                        abort
+                            .request_if_open(self.s3())
+                            .await
+                            .map_err(|err| Kind::of_denial(&err))
+                    })
+                    .await;
+                match done {
+                    Ok(()) => aborted += 1,
+                    Err(err) if err.kind.refuses_keys() => {
+                        tracing::debug!(
+                            destination = %self.label(),
+                            "aborts are not granted: stopped uploads stay for the lifecycle rule"
+                        );
+                        return Ok(aborted);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            match next {
+                None => break,
+                Some((key, id)) => {
+                    (request.key_marker, request.upload_id_marker) = (Some(key), Some(id));
+                }
+            }
+        }
+        Ok(aborted)
+    }
+
+    /// Delete the probes of an enrollment or admission that could not be
+    /// deleted then. Gives how many were.
+    async fn delete_left_probes(&self) -> Result<usize> {
+        let root = self.root();
+        let mut probes = Vec::new();
+        let page_size = self.inner.policy.page;
+        self.list(&root.probes(), page_size, &Listing("the probes"), |entry| {
+            if root.is_probe(&entry.key) {
+                probes.push(entry.key);
+            }
+            Ok(())
+        })
+        .await?;
+        let mut deleted = 0;
+        for name in probes {
+            let request = DeleteObject::new(&name);
+            let done = self
+                .retrying(Op::Delete, &Listing("a probe"), || async {
+                    // A probe that is not there is done; a bucket that is
+                    // not there is an error.
+                    match request.request(self.s3()).await {
+                        Ok(_) => Ok(()),
+                        Err(err) => match Kind::of_denial(&err) {
+                            Kind::NotFound => Ok(()),
+                            kind => Err(kind),
+                        },
+                    }
+                })
+                .await;
+            match done {
+                Ok(()) => deleted += 1,
+                Err(err) if err.kind.refuses_keys() => {
+                    tracing::debug!(
+                        destination = %self.label(),
+                        "probe deletes are not granted: the probes stay for the lifecycle rule"
+                    );
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(deleted)
+    }
+
     async fn uploads_listing(
         &self,
         request: &ListMultipartUploads,

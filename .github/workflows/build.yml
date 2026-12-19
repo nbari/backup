@@ -153,6 +153,45 @@ jobs:
           bash scripts/test-s3-e2e.sh 2>&1 | tee s3-e2e.log
           grep -q '^test-s3-e2e: ok' s3-e2e.log
 
+  # A protected bucket against RustFS: Object Lock with a default COMPLIANCE
+  # retention of a day, a routine key without delete rights, and the whole
+  # routine suite through the binary (`scripts/test-s3-protected.sh`): one
+  # version per object outside `.tmp/`, `verify --protection`, and prune
+  # refused with nothing changed. The administrator's key (the container's
+  # own) makes the bucket and the keys; the tool never gets it.
+  s3-protected:
+    name: S3 protected bucket (RustFS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      rustfs:
+        image: ghcr.io/rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff
+        ports:
+          - 19000:9000
+        env:
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+    env:
+      BACKUP_TEST_S3_ENDPOINT: http://127.0.0.1:19000
+      BACKUP_TEST_S3_ADMIN_KEY: rustfsadmin
+      BACKUP_TEST_S3_ADMIN_SECRET: rustfsadmin
+      BACKUP_TEST_S3_PROTECTED_BUCKET: backup-protected
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: ./.github/actions/rust-toolchain
+
+      - name: Back up into a protected bucket with a key that cannot delete
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-s3-protected.sh 2>&1 | tee s3-protected.log
+          grep -q '^test-s3-protected: ok' s3-protected.log
+
   # The same crate checks the release runs, so a package crates.io would refuse (missing
   # metadata, unpublishable files) fails here on develop, not after the release tag exists.
   crate:
@@ -187,6 +226,7 @@ jobs:
       - build
       - macos
       - s3
+      - s3-protected
       - crate
     runs-on: ubuntu-latest
     steps:

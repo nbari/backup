@@ -28,7 +28,9 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo clippy --all-targets --all-features`: run required lint checks.
 - `cargo fmt --all -- --check`: verify formatting.
 - `just test`: check formatting, run clippy, the tests with `--nocapture`, then
-  the release script tests (`scripts/test-release-*.sh`).
+  the release script tests (`scripts/test-release-*.sh`) and the S3 scripts
+  (`scripts/test-s3-e2e.sh`, `scripts/test-s3-protected.sh`), each skipped
+  unless its `BACKUP_TEST_S3_*` variables are set.
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
   The release notes are the commit subjects since the previous version, so a
   subject has to say what changed for someone who uses the tool. There is no
@@ -368,7 +370,12 @@ looked up in s3m's `config.yml` (`open::config_file`; in tests the loopback
 bucket `mock::shared`). It is enrolled like a disk, after
 `prove_create_only` (the provider refuses a second create, by PUT and by
 completion; the probe is `<root>.tmp/probe-<hex>`, swept at admission with
-the uploads of stopped writes), proved so again when `run` or `verify
+the uploads of stopped writes; the routine keys need no delete: an abort
+or probe delete refused by an access denial of the keys (403 `AccessDenied`,
+`error::Kind::of_denial`) ends that part of the sweep without an error, with
+a debug line, while keys that are not taken, an expired token, a clock too
+far off or a missing bucket stay the sweep's error, and a probe delete
+answered 404 is done only when the bucket is there), proved so again when `run` or `verify
 --repair` admits it, before anything is written there, and checked against the destinations on
 record by its `Place` (the origin and the whole path its client sends to).
 A stored target is never printed: messages name a destination by
@@ -767,6 +774,43 @@ proved intents by name. A settled copy is deleted on record and pins
 nothing: once no other copy and no write of the pack is left, its map goes in
 that transaction with the encodings and wraps nothing else uses. The barrier clears after the last retiring copy and pending
 pack intent are settled. Run and repair do not send archival deletes.
+
+`verify --protection` (`engine::verify::protection`,
+`storage::s3::protection`) reads the destinations and the key cache (the
+catalog's reader lock for a moment, no writer lock, no mnemonic), lets the
+catalog go, and asks each enrolled S3 destination what its keys were
+allowed to do just now at a few names. First the marker is read whole and
+judged with `destination::judge_marker` when the key cache is there (of a
+marker's length when it is not); when that read fails for any reason no
+probe is sent and the destination could not be checked. Then the bucket's
+default retention (`delete::object_lock`, the parser prune's
+`require_object_lock_off` uses; never the lock of an object), a delete at
+four distinct new names, one in each archival family (`Root::delete_probe`:
+fresh, outside every grammar; never the marker), and a PUT without
+`If-None-Match` at one new probe under `.tmp/`. A probe is refused only by
+403 `AccessDenied` (`Kind::of_denial`), accepted only by a 2xx answer, and
+anything else is a probe that could not be made. The summary
+(`Protection::summary`) says what was sent and how it was answered and
+draws no conclusion about the objects that are there (they were not
+tried); the lock line (`lock_words`) says what was read of the default and
+always that the retention of each version is not read. Versioning is told
+only as Object Lock implies it (s3m-core 0.27 has no
+`GetBucketVersioning`). Disks are not checked. A missing backup is exit 1
+before any probe; otherwise it exits 1 only when a destination could not
+be checked. It writes, so it is opt-in and not to be scheduled: an
+accepted delete may leave a delete marker at its name on a versioned
+bucket, an accepted PUT leaves a 5-byte object under `.tmp/` (locked only
+where the bucket has a default retention); a request sent again after a
+lost answer can leave more than one at the same name, and a request whose
+answer was lost may have taken effect though it is reported as not probed
+(`Protection::left_behind` says so, and that the lifecycle rules make
+these eligible for removal rather than removing them).
+
+A check names each pack copy it finds gone or damaged
+(`VerifyReport::lost_copies`, a `Sample`) by its object as the store names
+it (`Store::object_name`: the escaped path on a disk, the name in the bucket
+at S3, the destination by its label), and the command line shows the first
+20 and how many more.
 
 `verify` checks the credited head by digest always, and the manifest and
 mapped pieces (`check_credited`) by size with a read to confirm a mismatch,

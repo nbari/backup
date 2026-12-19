@@ -270,6 +270,7 @@ async fn run_and_verify(fx: &Fixture) -> Result<()> {
                 temp_dir: None,
                 deep: true,
                 wait: false,
+                protection: false,
             },
             &GlobalArgs::new(&fx.config, true),
         )
@@ -1356,6 +1357,7 @@ async fn run_verify(fx: &Fixture, deep: bool) -> Result<()> {
             temp_dir: None,
             deep,
             wait: false,
+            protection: false,
         },
         &GlobalArgs::new(&fx.config, true),
     )

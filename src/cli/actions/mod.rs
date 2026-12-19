@@ -196,5 +196,7 @@ pub enum Action {
         deep: bool,
         /// Wait for another command that is changing the backup instead of failing.
         wait: bool,
+        /// Report what the keys of each S3 destination may do there instead.
+        protection: bool,
     },
 }

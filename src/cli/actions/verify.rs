@@ -3,9 +3,17 @@ use crate::{
         actions::{Action, lock_backup, migrate_backup, run::resolve_keys},
         globals::GlobalArgs,
     },
-    engine::verify::{Depth, HeadState, Sample, VerifyReport, verify_to},
+    engine::verify::{
+        Depth, Found, HeadState, MarkerRead, ProtectionReport, Sample, VerifyReport, protection,
+        verify_to,
+    },
+    storage::s3::{
+        error::Kind,
+        protection::{Probe, Protection},
+    },
 };
 use anyhow::{Result, anyhow};
+use std::fmt::Write as _;
 
 /// How many troubles are spelled out; the rest is counted.
 const TROUBLES_SHOWN: usize = 20;
@@ -24,8 +32,12 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         temp_dir,
         deep,
         wait,
+        protection: probe,
     } = action
     {
+        if probe {
+            return report_protection(&name, globals).await;
+        }
         // A repair writes, so it takes the backup's lock, before anything else: one
         // that finds another command at work says so and changes nothing. A check
         // only reads and needs no lock.
@@ -396,6 +408,9 @@ fn print_packs(
             packs.missing,
             damaged_note(report)
         );
+        for line in lost_copy_lines(report) {
+            println!("{line}");
+        }
     }
     if repair {
         if report.repaired_by_copy > 0 {
@@ -424,9 +439,148 @@ fn print_packs(
     print_lost_catalogs(name, repair, deep, report);
 }
 
+/// The gone or damaged copies a report names, each with its object as the
+/// store names it: the first [`TROUBLES_SHOWN`], then how many more.
+fn lost_copy_lines(report: &VerifyReport) -> Vec<String> {
+    let mut lines: Vec<String> = report
+        .lost_copies
+        .iter()
+        .take(TROUBLES_SHOWN)
+        .map(|copy| format!("  {copy}"))
+        .collect();
+    let more = report.lost_copies.len().saturating_sub(lines.len());
+    if more > 0 {
+        lines.push(format!("  (and {more} more)"));
+    }
+    lines
+}
+
 fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
     print_packs(name, repair, deep, report, &report.pack_copies);
     print_heads(report);
+}
+
+/// The sentences every report of protection ends with: what the probes
+/// cannot show.
+const PROTECTION_LIMITS: &str = "These checks show what this key was allowed to do just now, at \
+     the names it was tried at. They cannot show who else can change the bucket's settings, or \
+     that the provider keeps its promises. A policy that names objects one by one, or another \
+     prefix, can answer these samples differently from the real objects.";
+
+/// What every report that sent probes says of them.
+const PROBES_WRITE: &str = "This command writes to the destination: it is not a read-only \
+     check, and it should not be scheduled. The delete probes are sent in the archival \
+     directories on purpose (a policy may allow deletes under .tmp/ only, so a probe there would \
+     show nothing about the archive). The destination marker was not probed: a delete there, if \
+     allowed, would hide it.";
+
+/// `verify --protection`: what the keys of each S3 destination were
+/// allowed to do there, at a few names. A report whatever it finds; it
+/// fails only when a destination could not be checked (a marker not read or
+/// not on record, a probe that could not be made, a store not opened).
+async fn report_protection(name: &str, globals: &GlobalArgs) -> Result<()> {
+    let report = protection(&globals.home, name).await?;
+    if !globals.quiet {
+        print!("{}", protection_text(name, &report));
+    }
+    let failed = report
+        .destinations
+        .iter()
+        .filter(|destination| destination.found.not_checked())
+        .count();
+    if failed > 0 {
+        return Err(anyhow!(
+            "{failed} destination(s) could not be checked: the marker could not be read or is \
+             not the one on record, or a probe could not be made"
+        ));
+    }
+    Ok(())
+}
+
+fn protection_text(name: &str, report: &ProtectionReport) -> String {
+    let mut text = format!(
+        "What the keys of \"{name}\" were allowed to do at each destination, at the names tried \
+         just now:\n"
+    );
+    let mut probed = false;
+    let mut needs_checksum = false;
+    for destination in &report.destinations {
+        let label = &destination.label;
+        let said = match &destination.found {
+            Found::S3(marker, found) => {
+                probed = true;
+                needs_checksum |= found.retention().is_some()
+                    || matches!(found.overwrite, Probe::Failed(Kind::Status(400, _)));
+                let _ = write!(text, "  {label}:\n{}", protection_lines(marker, found));
+                continue;
+            }
+            Found::Disk => "not checked: on a disk, deletion is governed by the OS permissions \
+                 of the user running backup"
+                .to_string(),
+            Found::Detached => "not checked: detached, at no place".to_string(),
+            Found::NotEnrolled => {
+                "not checked: never enrolled, so nothing is sent there".to_string()
+            }
+            Found::Unopened(why) => format!("could not be checked: {why}"),
+            Found::Unread(why) => {
+                format!("could not be checked: this key cannot read the destination ({why})")
+            }
+            Found::NotOnRecord(why) => format!(
+                "could not be checked: its marker is not the one on record ({why}); no probe was \
+                 sent"
+            ),
+        };
+        let _ = writeln!(text, "  {label}: {said}");
+    }
+    if needs_checksum {
+        text.push_str(
+            "AWS S3 refuses an upload into a bucket with a default retention unless it carries a \
+             Content-MD5 or checksum header, and this release sends neither: such a bucket is \
+             not supported at AWS S3 yet, only where the provider does not demand the header.\n",
+        );
+    }
+    if probed {
+        text.push_str(PROBES_WRITE);
+        text.push('\n');
+    }
+    text.push_str(PROTECTION_LIMITS);
+    text.push('\n');
+    text
+}
+
+/// The lines of one S3 destination's report: how its marker was read, the
+/// bucket's default retention, what each probe was answered, the summary
+/// and what the probes left there.
+fn protection_lines(marker: &MarkerRead, found: &Protection) -> String {
+    let marker = match marker {
+        MarkerRead::OnRecord => "read whole, the one on record".to_string(),
+        MarkerRead::OfItsLength(None) => {
+            "read whole, of a marker's length (not judged: there is no key cache)".to_string()
+        }
+        MarkerRead::OfItsLength(Some(why)) => {
+            format!("read whole, of a marker's length (not judged: {why})")
+        }
+    };
+    let mut lines = format!(
+        "    marker: {marker}\n    Object Lock: {}\n    versioning: {}\n    deletes:\n",
+        found.lock_words(),
+        found.versioning_words(),
+    );
+    for line in found.delete_lines() {
+        let _ = writeln!(lines, "      {line}");
+    }
+    let summary = found
+        .summary()
+        .unwrap_or_else(|| format!("none: could not be probed: {}", found.failures().join("; ")));
+    let _ = write!(
+        lines,
+        "    overwrite: {}\n    summary: {summary}\n",
+        found.overwrite_line()
+    );
+    for left in found.left_behind() {
+        let _ = writeln!(lines, "    left there: {left}");
+    }
+    lines
 }
 
 fn print_unrecoverable_ids(report: &VerifyReport) {
@@ -497,6 +651,7 @@ mod tests {
             },
             missing: 0,
             damaged: 0,
+            lost_copies: Sample::default(),
             from_unrecorded: 0,
             repaired_by_copy: 0,
             repaired_by_reseal: 0,
@@ -509,6 +664,25 @@ mod tests {
             scratch_warnings: Vec::new(),
             heads: Vec::new(),
         }
+    }
+
+    /// The gone or damaged copies are named, the first twenty of them in
+    /// order, then how many more there are.
+    #[test]
+    fn lost_copies_are_named_up_to_twenty() {
+        let mut report = report();
+        assert_eq!(lost_copy_lines(&report), [] as [String; 0]);
+        report.lost_copies = (0..25)
+            .map(|n| format!("s3://h/b/p: p/ns/packs/{n:02}/x (damaged)"))
+            .collect::<Vec<_>>()
+            .into();
+        let lines = lost_copy_lines(&report);
+        assert_eq!(lines.len(), TROUBLES_SHOWN + 1);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("  s3://h/b/p: p/ns/packs/00/x (damaged)")
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("  (and 5 more)"));
     }
 
     /// Each destination's catalog generation is told; a head this catalog
@@ -844,6 +1018,7 @@ mod tests {
             temp_dir: None,
             deep: true,
             wait: false,
+            protection: false,
         };
         for name in ["t", "u"] {
             handle(check(name, false), &globals).await?;
@@ -862,6 +1037,7 @@ mod tests {
             temp_dir: None,
             deep: false,
             wait: false,
+            protection: false,
         }
     }
 
@@ -901,6 +1077,179 @@ mod tests {
         fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         handle(verify_action(false), &globals).await?;
 
+        Ok(())
+    }
+
+    /// A report of protection is no failure whatever it finds: a backup on
+    /// a disk alone is not checked and exits 0, and its report still ends
+    /// with what the checks cannot show; an S3 probe that gets no answer
+    /// telling refused or allowed exits 1.
+    #[tokio::test]
+    async fn protection_fails_only_when_a_probe_cannot_be_made() -> Result<()> {
+        use crate::storage::s3::mock;
+        let tmp = TempRoot::new()?;
+        let (cfg, src, disk) = (
+            tmp.path().join("cfg"),
+            tmp.path().join("src"),
+            tmp.path().join("disk"),
+        );
+        for dir in [&cfg, &src, &disk] {
+            fs::create_dir_all(dir)?;
+        }
+        let prefix = format!("v{:016x}", rand::random::<u64>());
+        for (name, destination) in [
+            ("d", disk.to_string_lossy().into_owned()),
+            ("s", format!("s3://mock/bucket/{prefix}")),
+        ] {
+            create(CreateBackupRequest {
+                name: name.to_string(),
+                config_dir: cfg.clone(),
+                directories: vec![src.clone()],
+                files: Vec::new(),
+                destinations: vec![destination],
+            })?;
+        }
+        let globals = GlobalArgs::new(&cfg, true);
+        let probe = |name: &str| Action::Verify {
+            name: name.to_string(),
+            repair: false,
+            temp_dir: None,
+            deep: false,
+            wait: false,
+            protection: true,
+        };
+        handle(probe("d"), &globals).await?;
+        let report = protection(&cfg, "d").await?;
+        assert!(protection_text("d", &report).ends_with(&format!("{PROTECTION_LIMITS}\n")));
+
+        let ours = format!("{prefix}/");
+        mock::shared().0.add_hook(move |request, _| {
+            (request.key.starts_with(&ours)
+                && request.method == "PUT"
+                && !request.headers.contains_key("if-none-match"))
+            .then(|| mock::Reply::error(400, "InvalidRequest").into())
+        });
+        assert!(handle(probe("s"), &globals).await.is_err());
+        Ok(())
+    }
+
+    /// A backup `name` in `cfg` whose one destination is a fresh prefix of
+    /// the shared mock bucket, where every request is answered as `answer`
+    /// says (`None`: as the bucket answers).
+    fn on_the_mock(
+        cfg: &std::path::Path,
+        src: &std::path::Path,
+        name: &str,
+        answer: impl Fn(&crate::storage::s3::mock::Request) -> Option<crate::storage::s3::mock::Answer>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        let prefix = format!("v{:016x}", rand::random::<u64>());
+        create(CreateBackupRequest {
+            name: name.to_string(),
+            config_dir: cfg.to_path_buf(),
+            directories: vec![src.to_path_buf()],
+            files: Vec::new(),
+            destinations: vec![format!("s3://mock/bucket/{prefix}")],
+        })?;
+        let ours = format!("{prefix}/");
+        crate::storage::s3::mock::shared()
+            .0
+            .add_hook(move |request, _| request.key.starts_with(&ours).then(|| answer(request))?);
+        Ok(())
+    }
+
+    /// A key with rights on the marker and on one real head only, refused
+    /// everywhere else: every probe is refused, and the report says what
+    /// was observed at the names tried, never that the key is append-only
+    /// (the head it may replace and delete was not tried). Exit 0.
+    #[tokio::test]
+    async fn a_key_granted_one_real_head_is_not_called_append_only() -> Result<()> {
+        use crate::storage::s3::mock;
+        let tmp = TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        for dir in [&cfg, &src] {
+            fs::create_dir_all(dir)?;
+        }
+        on_the_mock(&cfg, &src, "h", |request| {
+            let granted = (request.method == "GET" && request.key.ends_with("/destination"))
+                || request.key.ends_with("/heads/1");
+            (!granted).then(|| mock::Reply::error(403, "AccessDenied").into())
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+        handle(
+            Action::Verify {
+                name: "h".to_string(),
+                repair: false,
+                temp_dir: None,
+                deep: false,
+                wait: false,
+                protection: true,
+            },
+            &globals,
+        )
+        .await?;
+        let text = protection_text("h", &protection(&cfg, "h").await?);
+        assert!(
+            text.contains(
+                "    summary: the four deletes at new names and the PUT without the create-only \
+                 condition at a new name under .tmp/ were refused. The objects that are there, \
+                 and the marker, were not tried.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("      a delete at one new name under heads/ was refused\n"),
+            "{text}"
+        );
+        for overclaim in ["append-only", "not protected", "write over a name"] {
+            assert!(!text.to_lowercase().contains(overclaim), "{text}");
+        }
+        assert!(text.ends_with(&format!("{PROTECTION_LIMITS}\n")));
+        Ok(())
+    }
+
+    /// A wrong secret: the marker cannot be read, nothing is probed, and the
+    /// destination could not be checked. Exit 1.
+    #[tokio::test]
+    async fn a_wrong_secret_could_not_be_checked() -> Result<()> {
+        use crate::storage::s3::mock;
+        let tmp = TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        for dir in [&cfg, &src] {
+            fs::create_dir_all(dir)?;
+        }
+        // Enrolled first, with keys that were taken; then every answer is
+        // the provider's to a secret that does not sign.
+        let wrong = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let now_wrong = wrong.clone();
+        on_the_mock(&cfg, &src, "w", move |_| {
+            now_wrong
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| mock::Reply::error(403, "SignatureDoesNotMatch").into())
+        })?;
+        wrong.store(true, std::sync::atomic::Ordering::SeqCst);
+        let globals = GlobalArgs::new(&cfg, true);
+        let failed = handle(
+            Action::Verify {
+                name: "w".to_string(),
+                repair: false,
+                temp_dir: None,
+                deep: false,
+                wait: false,
+                protection: true,
+            },
+            &globals,
+        )
+        .await;
+        assert!(failed.is_err());
+        let text = protection_text("w", &protection(&cfg, "w").await?);
+        assert!(
+            text.contains(": could not be checked: this key cannot read the destination ("),
+            "{text}"
+        );
+        assert!(!text.contains("summary:"), "{text}");
+        assert!(!text.contains(PROBES_WRITE), "{text}");
         Ok(())
     }
 }

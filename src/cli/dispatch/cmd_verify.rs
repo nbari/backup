@@ -12,5 +12,6 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         temp_dir: matches.get_one("temp-dir").cloned(),
         deep: matches.get_flag("deep"),
         wait: matches.get_flag("wait"),
+        protection: matches.get_flag("protection"),
     })
 }

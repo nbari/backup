@@ -281,7 +281,7 @@ impl LocalStore {
         path
     }
 
-    fn object_path(&self, key: &ObjectKey) -> PathBuf {
+    pub(crate) fn object_path(&self, key: &ObjectKey) -> PathBuf {
         let (directory, name) = self.place(key);
         directory.join(name)
     }

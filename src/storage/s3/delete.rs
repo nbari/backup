@@ -4,6 +4,7 @@ use super::{
     S3Store,
     error::{Kind, Op},
     proof_xml::{Field, INVALID_LISTING, check_listing, check_xml},
+    protection::{Lock, Period, Retention, RetentionMode},
 };
 use crate::storage::ObjectKey;
 use anyhow::{Result, ensure};
@@ -193,6 +194,20 @@ fn delete_result(xml: &[u8]) -> Result<(DeleteObjectsResult, bool), Kind> {
 }
 
 fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> {
+    match object_lock(status, xml)? {
+        Lock::Off => Ok(()),
+        Lock::On(_) => Err(Kind::Protocol(
+            "Object Lock is enabled or its state is unknown",
+        )),
+    }
+}
+
+/// The bucket's Object Lock configuration from the answer to
+/// `GetObjectLockConfiguration` (`status`, `xml`): off when there is none
+/// (404 `ObjectLockConfigurationNotFoundError`) or it says `Disabled` with no
+/// rule; on, with its default retention if it has one, when it says
+/// `Enabled`. Anything else is an error: its state is not known.
+pub(super) fn object_lock(status: reqwest::StatusCode, xml: &[u8]) -> Result<Lock, Kind> {
     let invalid = Kind::Protocol("an invalid Object Lock configuration");
     if status == reqwest::StatusCode::NOT_FOUND {
         check_xml(xml, "Error", &[], |parent, name| {
@@ -204,7 +219,7 @@ fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> 
         })?;
         let error: ErrorResponse = quick_xml::de::from_reader(xml).map_err(|_| invalid)?;
         return if error.code == "ObjectLockConfigurationNotFoundError" {
-            Ok(())
+            Ok(Lock::Off)
         } else {
             Err(Kind::of_status(status.as_u16(), Some(&error.code)))
         };
@@ -223,12 +238,28 @@ fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> 
         },
     )?;
     let config: ObjectLockConfiguration = quick_xml::de::from_reader(xml).map_err(|_| invalid)?;
-    if config.object_lock_enabled.as_deref() == Some("Disabled") && config.rule.is_none() {
-        Ok(())
-    } else {
-        Err(Kind::Protocol(
+    match (config.object_lock_enabled.as_deref(), config.rule) {
+        (Some("Disabled"), None) => Ok(Lock::Off),
+        (Some("Enabled"), None) => Ok(Lock::On(None)),
+        (Some("Enabled"), Some(rule)) => match rule.default_retention {
+            None => Ok(Lock::On(None)),
+            Some(retention) => {
+                let mode = match retention.mode.as_deref() {
+                    Some("COMPLIANCE") => RetentionMode::Compliance,
+                    Some("GOVERNANCE") => RetentionMode::Governance,
+                    _ => return Err(invalid),
+                };
+                let period = match (retention.days, retention.years) {
+                    (Some(days), None) if days > 0 => Period::Days(days),
+                    (None, Some(years)) if years > 0 => Period::Years(years),
+                    _ => return Err(invalid),
+                };
+                Ok(Lock::On(Some(Retention { mode, period })))
+            }
+        },
+        _ => Err(Kind::Protocol(
             "Object Lock is enabled or its state is unknown",
-        ))
+        )),
     }
 }
 

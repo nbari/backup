@@ -1247,6 +1247,17 @@ impl Store {
         }
     }
 
+    /// The name of the object of `key` as this store names it, for a
+    /// message: its path on a disk (escaped), its name in the bucket at S3
+    /// (never the stored target, which a message names by its label).
+    #[must_use]
+    pub fn object_name(&self, key: &ObjectKey) -> String {
+        match self {
+            Self::Local(store) => crate::utils::format::escaped_path(&store.object_path(key)),
+            Self::S3(store) => store.name(key),
+        }
+    }
+
     /// This store, held to the place it is now: what is admitted as the
     /// destination on record is what the command goes on working with (see
     /// [`LocalStore::pinned`]).

@@ -70,15 +70,47 @@ Three choices define it:
   it can write: that destination then refuses the true host as newer than it
   knows of, a backup whose every destination it can write stops its runs, and
   such a head is taken by neither `--at-least` nor the other destinations for
-  a forgery. **Malicious deletion / ransomware** is to
-  be resisted by an append-only credential + Object Lock (planned, #39), so a
-  compromised backup runner could add but not read or destroy history (§7).
+  a forgery. **Malicious deletion / ransomware** is resisted at S3 by a
+  routine credential without delete rights on a versioned bucket with an
+  Object Lock default retention (#39, §7). A compromised backup runner can
+  then add objects, and replace current ones where the provider does not
+  enforce create-only writes; its credential's policy refuses its deletes
+  and gives it no retention rights, so it cannot delete a version or unlock
+  one. A replaced original stays as a noncurrent version: a retention it
+  inherited from a default in force when it was written (the only kind the
+  tool's uploads get) holds until its retain-until date, an administrator
+  can give a version a retention or a legal hold of its own, and the
+  README's lifecycle rules make it eligible for removal once both that date
+  and their noncurrent days have passed. That is no minimum lifetime
+  against a principal allowed to delete versions, which can remove one as
+  soon as its retention has expired and no legal hold is on it. Per actor
+  below.
   An export (§9) reveals the tree to whoever can read it (names, paths and
   link targets as they are, sizes and times): sealed (the default), to
   whoever holds its view key; plain, to whoever has the file.
 - **Out of scope:** an attacker with code execution on the trusted machine while
   a backup runs (can read the live naming key / mnemonic input). See the
   `.wkey` note in §3.
+
+### 2.1 Per actor
+
+What each actor can do, what stops it, and what does not. A **protected
+bucket** is a versioned S3 bucket with an Object Lock default retention
+and the routine policy of the README (no delete of any kind). At AWS S3
+such a bucket does not work with this release: uploads with a default
+retention need a checksum header that it does not send yet, so the
+destination is refused when it is added and a run fails for that
+destination (it exits 1; the other destinations are still supplied)
+(README, "A protected S3 bucket").
+
+| Actor | Can do | Stopped by | Not stopped |
+|---|---|---|---|
+| A store that lies or loses data | Serve an older genuine state, replay, delete selectively, truncate a listing, read what it holds | Sealed content and catalog (C); encoding digests, keyed content ids, head tags, manifest and image checks (I); the floor at each writer and at `verify` (H); `verify` finds losses, `verify --repair` refills them from other destinations (A) | A store that controls every reachable destination can serve a consistent older catalog to a fresh `recover`, which takes it unless `--at-least` is given or the time shown is rejected; data lost at every destination; counts, sizes, timing and the numbers in clear heads (M) |
+| A holder of the routine S3 key (no code on the host) | Read ciphertext; list; create objects; replace the current object at a name with a PUT without the create-only condition unless the provider refuses it by policy; delete, where its key's policy allows it | The key's policy, on any bucket: with the README's routine policy (no `s3:DeleteObject`, `s3:DeleteObjectVersion`, retention, lifecycle, versioning or policy rights) its deletes are refused, so it writes no delete marker and cannot unlock a version; on a protected bucket a PUT at an existing name makes the original a noncurrent version, which it cannot remove; restore detects damage and never returns it | A PUT without the create-only condition still replaces the current object unless the provider refuses it by policy (AWS `s3:if-none-match`; RustFS cannot); the original survives only as a noncurrent version, locked by inheritance only if it was written while a default retention was in force and its date has not passed (a later change or removal of the default leaves that retention as it was; an administrator can give a version a retention or a legal hold of its own); the README's lifecycle rules make it eligible for removal once both that date and their noncurrent days have passed, and a principal allowed to delete versions can remove it as soon as its retention has expired and no legal hold is on it; it is restored by hand; with create-only enforced it can still add names, take the names of future heads (blocking publications) and fill the bucket; locked garbage is paid for during the retention |
+| Code on the backup host (has `NAME.wkey`: naming and catalog keys, and the routine key) | All of the above; tag catalogs and heads, so publish a forged authentic catalog at a higher generation; read content keys if the mnemonic is typed there | The true host's `run` and `verify` refuse that destination as newer than they know of; on a protected bucket the earlier heads, manifests, pieces and packs stay; `recover --generation <known good>` reads the current version of that head and of what it names, so it works once those are the originals (reinstated by hand from their versions if they were replaced), and authenticates that head, its manifest and pieces, so it is the test of a candidate version of that head; `verify` reads the marker, the newest head, the credited catalog (whose head can be another than the newest) and the pack copies, and reads no other head, so it cannot tell whether an older head is sound: keep a known-good generation written down off the host and, after an attack, test its recovery with a new read key, from a catalog and key cache that were not on the compromised host; the newest generation is not trusted because it authenticates, and going on from the known-good one loses the versions recorded after it | A fresh `recover` takes the forged higher catalog by default (`--at-least` does not help); a head above what a recovered catalog published or was recovered from refuses that destination while it is the current object at its name: going on from the known-good generation takes an administrator hiding the newer heads (a delete marker on a versioned bucket; the versions stay, locked as they were), after which a generation number can be published a second time and no longer identifies one publication (the head's version ID does), or a new backup at another prefix; out of scope while it runs (§2) |
+| Someone who steals a disk destination | Read object counts, sizes and the clear heads | Sealed content; other destinations and this host's floors are untouched; a disk returned rolled back is refused by the fence | That copy is gone until it is replaced |
+| A second machine running the same backup | Publish its own catalogs at shared destinations | Each host's admission refuses heads the other published; `verify` on either reports it; neither deletes in `run` or `repair` | The two histories are not merged: the operator picks one |
+| Whoever can change the bucket's settings (root account, provider) | Anything, including removing Object Lock where the mode allows it | COMPLIANCE mode, as far as the provider honors it (AWS documents closing the account as an exception) | That the provider keeps its promises: trust, not something backup can check; `verify --protection` says so in every report |
 
 ## 3. Cryptography (implemented)
 
@@ -952,13 +984,79 @@ current format.
   comes from **locally remembered trusted state**, by the current rule stated
   at the start of this section.
 - **Append-only / immutability (ransomware defense).** A run or repair
-  creates a pack or catalog object only where its name is free. The store
-  must enforce the routine client's inability to erase history. At S3, grant
-  routine writes, reads, listings, probe deletion under `.tmp/` and multipart
-  abort. Reserve archival deletion for the separate credential used by
-  `prune` (§8). On disk the separation depends on OS policy. Object Lock
-  and versioning can protect objects from a compromised writer, and
-  reclamation for those buckets remains #39.
+  creates every archival object with the create-only condition (packs,
+  pieces and manifests named by their hash, heads by a generation above
+  every one seen, the marker once); a retry or a confirmation at a name
+  that holds the object reads it and never writes over it, so nothing needs
+  an update path. A pack goes in a single-part transfer at the default part
+  threshold; any request can be sent again after a lost answer. The store
+  must enforce the routine client's inability to erase history. At S3, the
+  routine credential needs reads, creates and listings, and no delete:
+  deleting its own probes under `.tmp/` and aborting its stopped uploads
+  are optional (without the abort grant they stay until the lifecycle rule
+  aborts them), and a probe delete or abort refused by an access denial of
+  the key (403 `AccessDenied`) ends that part of the admission sweep
+  without an error; keys that are not taken, an expired token, a clock too
+  far off or a missing bucket are the sweep's error as before. Its deletes
+  are refused because of its policy: the same key on an unprotected bucket
+  is refused them as well. Without a delete it writes no delete marker; a
+  PUT at an existing name does make the original noncurrent. Archival deletion stays with
+  the separate credential used by `prune` (§8). "No delete" alone is not
+  append-only: an unconditional PUT replaces the current object, and only a
+  provider policy on `If-None-Match` (AWS) refuses it. History is therefore
+  kept by the bucket: versioning with an Object Lock default retention set
+  by someone other than the backup host. `verify --protection` reports
+  what the routine key was allowed to do just now at a few names: after
+  the marker is read whole (and judged with the key cache when there is
+  one; no probe is sent when that read fails), the bucket's default
+  retention (never the lock of an object), a delete in each archival
+  family at one new name outside the grammar, and an unconditional PUT at
+  one new name under `.tmp/` (an unconditional PUT, unlike the tool's
+  archival creates). The deletes go to four distinct new names, one per
+  directory. A probe is refused by 403 `AccessDenied`, accepted by a 2xx
+  answer, and could not be probed for any other answer. The summary says
+  what was sent and how it was answered, and draws no conclusion about the
+  objects that are there, which are not tried; the lock line says what was
+  read of the default and that the retention of each version is not read.
+  A policy that names objects one by one, or another prefix, can answer the
+  samples otherwise. It writes, so it is not a read-only check: an accepted
+  delete may leave a delete marker at its name on a versioned bucket, an
+  accepted PUT leaves a 5-byte object under `.tmp/` (locked only where the
+  bucket has a default retention); a request sent again after a lost
+  answer can leave more than one at the same name, and a request whose
+  answer was lost may have taken effect though it is reported as not
+  probed. The lifecycle rules make these eligible for removal, not
+  removed: a lone delete marker at a name (not one of several), a `.tmp/`
+  object by its age and, where locked, after its retention, when the
+  provider runs its lifecycle. After an
+  attack, the routine key is revoked and the tool needs a new key that can
+  read before `verify` checks anything; the check is made from a catalog
+  and key cache that were not on a compromised host; the work starts from a
+  generation known to be good by a note kept off the host, since every
+  head a compromised host published authenticates and the newest is not
+  trusted for that; digest-named objects are picked by their BLAKE3, and
+  the marker is reinstated before the newest head is compared, since
+  `verify` compares it only once the marker is the one on record;
+  `verify` (plain or deep) reads the marker, the newest head, the credited
+  catalog (whose head can be another than the newest) and the pack copies,
+  and reads no other head, so a candidate version of an older
+  head is tested by recovering its generation (`recover --generation N`
+  into an empty configuration directory, then a restore), which
+  authenticates that head, its manifest and pieces; a refusal that names
+  another object than the head is settled at that object, not by trying
+  another version of the head. Going on from N loses the versions recorded
+  after it, and a head above N refuses the destination while it is the
+  current object at its name: the guide has the administrator hide those
+  heads (a delete marker; the locked versions stay) before the repair that
+  publishes, or start a new backup at another prefix. The next publications
+  can then take numbers that were used before, so the note of a known-good
+  generation carries its head's version ID. Not yet: a default retention at AWS S3
+  (the uploads lack the checksum header AWS requires there, which waits for
+  s3m-core), and prune on a protected bucket. On a locked bucket prune
+  refuses before changing anything; on a versioned bucket without a lock
+  its refusal comes from the deletion proof, which makes its own canary and
+  leaves it hidden behind a delete marker, so it does change the bucket by
+  that. On disk the separation depends on OS policy.
 - Inherent leak (all dedup tools): the store sees **blob (later chunk) count
   and size distribution**, and from the heads how many catalogs were published
   and the number of the latest version.
@@ -1431,7 +1529,10 @@ the least risk; nothing in a later phase blocks an earlier one.
       temporary directory (`--temp-dir`); packs later
 - [x] Destinations config via `-t/--to`; S3 hosts and keys from s3m's
       `config.yml`, overridden by `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (§6.7)
-- [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7, #39)
+- [~] Append-only credential + Object Lock/WORM support (ransomware defense) (§7, #39):
+      a routine key without delete rights, a protected-bucket guide and
+      `verify --protection`; a default retention at AWS S3 (checksum on
+      uploads) and prune on a versioned bucket remain
 - [x] `status` command (§8, #40)
 - [x] Automatic sealed-catalog upload + store layout + DR pull (`recover`) (§7, #35)
 - [x] Incremental catalog publication by SQLite page (§7, #46)

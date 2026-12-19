@@ -18,6 +18,7 @@ mod objects;
 pub mod open;
 mod probe;
 mod proof_xml;
+pub mod protection;
 mod read;
 pub mod target;
 mod write;

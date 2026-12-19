@@ -98,6 +98,21 @@ impl Root {
         format!("{}{nonce:032x}", self.probes())
     }
 
+    /// A name in the archival directory `dir` (`heads` or a sharded one)
+    /// that no object of the backup has or ever will: `protection-` and the
+    /// nonce in hex is outside every family's grammar. `verify --protection`
+    /// asks for a delete there to learn whether the keys may delete in that
+    /// directory, without risking an object of the backup.
+    #[must_use]
+    pub fn delete_probe(&self, dir: &str, nonce: u128) -> String {
+        let hex = format!("{nonce:032x}");
+        if format!("{dir}/") == HEADS {
+            return format!("{}protection-{hex}", self.heads());
+        }
+        let shard = hex.get(..2).unwrap_or_default();
+        format!("{}{shard}/protection-{hex}", self.sharded_prefix(dir))
+    }
+
     /// Whether `name` is that of a probe: the probe prefix and 32 lowercase
     /// hex digits, nothing else.
     #[must_use]
@@ -219,5 +234,30 @@ mod tests {
         ] {
             assert!(!root.is_probe(&not), "{not}");
         }
+    }
+
+    /// A delete probe is in the directory of its family, and is no name
+    /// of the backup: not a head, not a sharded digest, not a probe.
+    #[test]
+    fn a_delete_probe_is_in_its_family_and_no_name_of_ours() {
+        let root = root(Some("p"));
+        let nonce = 0xab00_0000_0000_0000_0000_0000_0000_0001_u128;
+        for dir in [
+            PACK_DIR,
+            CatalogObjects::Pieces.directory(),
+            CatalogObjects::Manifests.directory(),
+        ] {
+            let name = root.delete_probe(dir, nonce);
+            assert!(
+                name.starts_with(&format!("{}ab/", root.sharded_prefix(dir))),
+                "{name}"
+            );
+            assert_eq!(Root::sharded_hash(&root.sharded_prefix(dir), &name), None);
+            assert!(!root.is_ours(&name) && !root.is_probe(&name), "{name}");
+        }
+        let head = root.delete_probe("heads", nonce);
+        assert!(head.starts_with(&root.heads()), "{head}");
+        assert!(root.generation(&head).is_err() && !root.is_ours(&head));
+        assert_ne!(root.delete_probe("heads", 2), root.delete_probe("heads", 3));
     }
 }

@@ -48,6 +48,7 @@ pub(super) async fn check(
         copies.missing += outcome.copies.missing;
         report.missing += outcome.missing_chunks;
         report.damaged += outcome.damaged;
+        report.lost_copies.merge(outcome.lost);
         report.troubles.merge(outcome.troubles);
     }
     report.pack_copies = copies;
@@ -84,6 +85,7 @@ pub(super) async fn repair(
         copies.checked += outcome.copies.checked;
         copies.missing += outcome.copies.missing;
         report.damaged += outcome.damaged;
+        report.lost_copies.merge(outcome.lost);
         if outcome.readable {
             checked.push(dest.id);
         }
@@ -142,6 +144,8 @@ pub(super) async fn repair(
 struct Outcome {
     copies: PackCopiesChecked,
     damaged: usize,
+    /// The copies found gone or damaged, by object name.
+    lost: Sample,
     missing_chunks: usize,
     salvaged: usize,
     readable: bool,
@@ -211,7 +215,7 @@ async fn check_copies(
             if repair.is_none() && !catalog.copy_still_counted(&pack, dest.id)? {
                 continue;
             }
-            let hash = pack.hash;
+            let (hash, len) = (pack.hash, pack.len);
             let mut found = found?;
             if matches!(found, BlobCopy::Damaged)
                 && let Some((repair, work)) = repair
@@ -251,6 +255,12 @@ async fn check_copies(
                     outcome.copies.checked += 1;
                     outcome.copies.missing += 1;
                     outcome.damaged += usize::from(damaged);
+                    outcome.lost.push(format!(
+                        "{}: {} ({})",
+                        dest.name,
+                        dest.store.object_name(&ObjectKey::Pack(hash, len)),
+                        if damaged { "damaged" } else { "gone" }
+                    ));
                 }
             }
         }

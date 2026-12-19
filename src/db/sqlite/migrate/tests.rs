@@ -1007,6 +1007,7 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
             temp_dir: None,
             deep: false,
             wait: false,
+            protection: false,
         },
         &globals,
     )
