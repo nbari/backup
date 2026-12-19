@@ -507,7 +507,7 @@ impl PackRun {
     async fn reseal_for_repair(self: &Arc<Self>, skipped_log: &Path, latest: bool) -> Result<()> {
         let (pool, receiver) = PackPool::new(
             self.sealing.scratch.clone(),
-            self.sealing.public_key,
+            self.catalog.wrap_recipients()?.into(),
             1,
             super::QUEUED_PACKS,
         );

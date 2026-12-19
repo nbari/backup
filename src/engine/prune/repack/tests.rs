@@ -90,7 +90,7 @@ impl Backup {
         for chunk in chunks {
             builder.push(chunk, &self.keys()?.naming_key)?;
         }
-        let (spool, proposal) = builder.finish(&key)?;
+        let (spool, proposal) = builder.finish(&[key])?;
         let destinations = catalog.destinations()?;
         let ids: Vec<_> = destinations.iter().take(at).map(|dest| dest.id).collect();
         let intents = catalog.propose_pack(&proposal, &ids)?;
@@ -855,10 +855,10 @@ async fn unauthentic_old_head_stays_while_authenticated_ones_go() -> Result<()> 
 
 #[tokio::test]
 async fn an_object_of_another_length_at_a_head_name_is_not_read() -> Result<()> {
-    use crate::engine::catalog_pages::head::HEAD_LEN;
+    use crate::engine::catalog_pages::head::head_len;
     // Far more than a cleanup could read or spool: it has to tell by the
     // length alone. Bytes as long as a head that are no head are read.
-    for len in [1 << 40, HEAD_LEN as u64] {
+    for len in [1 << 40, head_len(0) as u64] {
         let backup = Backup::new()?;
         backup.seed(&[KEPT, DEAD], 2).await?;
         backup.history().await?;
@@ -915,7 +915,7 @@ async fn authenticated_sibling_below_witness_is_removed() -> Result<()> {
         manifest: older.manifest,
         image_commitment: [0; 32],
     }
-    .encode(&backup.keys()?.catalog_key)?;
+    .encode(&backup.keys()?.catalog_key, &[])?;
     let namespace = Namespace::of(&catalog.public_key()?);
     let path = backup.dest[0].join(namespace.as_str()).join("heads/1");
     fs::write(&path, sibling)?;
@@ -1080,7 +1080,7 @@ async fn authenticated_head_in_witness_gap_forces_one_more_acknowledgment() -> R
         manifest: newer.manifest,
         image_commitment: [0; 32],
     }
-    .encode(&backup.keys()?.catalog_key)?;
+    .encode(&backup.keys()?.catalog_key, &[])?;
     let store = Store::open(
         dest.kind,
         &dest.target,

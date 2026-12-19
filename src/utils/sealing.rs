@@ -256,11 +256,11 @@ pub(crate) fn wrapped_key_context(content_id: &str) -> Vec<u8> {
 
 /// Seals the content that is written to it into a version 2 blob: compressed,
 /// cut into frames, each frame sealed under a key that is made for this blob.
-/// [`Sealer::finish`] ends the blob and gives the key, wrapped.
+/// [`Sealer::finish`] ends the blob and gives the key, wrapped to each
+/// recipient.
 pub struct Sealer<W: Write> {
     encoder: zstd::stream::write::Encoder<'static, Frames<W>>,
     key: Zeroizing<[u8; 32]>,
-    public_key: PublicKey,
     content_id: String,
 }
 
@@ -270,17 +270,12 @@ impl<W: Write> Sealer<W> {
     /// # Errors
     /// Returns an error if `out` cannot be written to or the compression
     /// cannot be set up.
-    pub fn new(out: W, public_key: &PublicKey, content_id: &str) -> Result<Self> {
-        Self::with_key(out, generate_file_key(), public_key, content_id)
+    pub fn new(out: W, content_id: &str) -> Result<Self> {
+        Self::with_key(out, generate_file_key(), content_id)
     }
 
     /// [`Sealer::new`] under a given key, which must not seal anything else.
-    fn with_key(
-        mut out: W,
-        key: Zeroizing<[u8; 32]>,
-        public_key: &PublicKey,
-        content_id: &str,
-    ) -> Result<Self> {
+    fn with_key(mut out: W, key: Zeroizing<[u8; 32]>, content_id: &str) -> Result<Self> {
         out.write_all(&[VERSION_FRAMED, CODEC_ZSTD])?;
         let encoder = compressed_frames(
             out,
@@ -291,37 +286,36 @@ impl<W: Write> Sealer<W> {
         Ok(Self {
             encoder,
             key,
-            public_key: *public_key,
             content_id: content_id.to_string(),
         })
     }
 
     /// End the blob: what is left is sealed as its last frame. Gives back the
     /// writer, which has the whole blob now, and the key of the blob wrapped
-    /// to the public key.
+    /// to each of the `recipients`, in their order. Every wrap has the same
+    /// associated data; each has its own ephemeral key.
     ///
     /// # Errors
     /// Returns an error if the end of the blob cannot be compressed, sealed or
-    /// written, or if the key cannot be wrapped.
-    pub fn finish(self) -> Result<(W, WrappedKey)> {
+    /// written, or if the key cannot be wrapped to one of the recipients.
+    pub fn finish(self, recipients: &[PublicKey]) -> Result<(W, Vec<WrappedKey>)> {
         let frames = self
             .encoder
             .finish()
             .map_err(|err| anyhow!("compression failed: {err}"))?;
         let out = frames.finish()?;
-        let (wrapped, ephemeral_public_key) = encrypt(
-            &self.key,
-            &self.public_key,
-            &wrapped_key_context(&self.content_id),
-        )?;
-
-        Ok((
-            out,
-            WrappedKey {
-                wrapped,
-                ephemeral_public_key,
-            },
-        ))
+        let aad = wrapped_key_context(&self.content_id);
+        let keys = recipients
+            .iter()
+            .map(|recipient| {
+                let (wrapped, ephemeral_public_key) = encrypt(&self.key, recipient, &aad)?;
+                Ok(WrappedKey {
+                    wrapped,
+                    ephemeral_public_key,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((out, keys))
     }
 }
 
@@ -740,9 +734,9 @@ mod tests {
 
     fn seal(content: &[u8], key: [u8; 32], id: &str) -> Result<Vec<u8>> {
         let (_, public_key) = keys()?;
-        let mut sealer = Sealer::with_key(Vec::new(), Zeroizing::new(key), &public_key, id)?;
+        let mut sealer = Sealer::with_key(Vec::new(), Zeroizing::new(key), id)?;
         sealer.write_all(content)?;
-        Ok(sealer.finish()?.0)
+        Ok(sealer.finish(&[public_key])?.0)
     }
 
     /// Open a blob that comes in pieces of `piece` bytes.
@@ -783,12 +777,15 @@ mod tests {
             3 * FRAME_LEN + 17,
         ] {
             for content in [noise(len), vec![b'a'; len]] {
-                let mut sealer = Sealer::new(Vec::new(), &public_key, TEST_ID)?;
+                let mut sealer = Sealer::new(Vec::new(), TEST_ID)?;
                 // Written in pieces that do not line up with the frames.
                 for part in content.chunks(5000) {
                     sealer.write_all(part)?;
                 }
-                let (blob, key) = sealer.finish()?;
+                let (blob, keys) = sealer.finish(&[public_key])?;
+                let [key] = keys.as_slice() else {
+                    return Err(anyhow!("one wrap for one recipient"));
+                };
                 assert_eq!(blob.get(..HEADER_LEN), Some(&[2, CODEC_ZSTD][..]));
 
                 let key = decrypt(

@@ -4,7 +4,7 @@ use super::delete;
 use crate::{
     db::sqlite::{RetainedClosure, SqliteCatalog},
     engine::{
-        catalog_pages::head::{HEAD_LEN, Head},
+        catalog_pages::head::{HEAD_MAX, Head, is_head_len, stored_len},
         publish::{self, Evidence, Outlet, Publisher},
     },
     storage::{
@@ -352,11 +352,13 @@ async fn prove_pair(
 ) -> Result<Option<ClosureFailure>> {
     for witness in pair {
         let at = witness.publication;
+        // A head's length is not on record: the proof read takes the one
+        // the store gives it, and 0 stands for that here.
         index.insert_proof(
             1,
             BlobDigest {
                 hash: at.head,
-                len: HEAD_LEN as u64,
+                len: 0,
             },
             at.generation,
         )?;
@@ -419,11 +421,13 @@ async fn check_index(
             after = id;
             let key = proof_key(kind, digest, generation)?;
             if presence_only
-                && outlet
-                    .store
-                    .head(&key)
-                    .await?
-                    .is_some_and(|meta| meta.size == digest.len)
+                && outlet.store.head(&key).await?.is_some_and(|meta| {
+                    if kind == 1 {
+                        is_head_len(meta.size)
+                    } else {
+                        meta.size == digest.len
+                    }
+                })
             {
                 continue;
             }
@@ -461,11 +465,15 @@ async fn check_proof_object(
     let ObjectKey::Head(generation) = key else {
         return check_object(outlet.store, key, digest).await;
     };
+    let digest = BlobDigest {
+        len: stored_len(outlet.store, key).await,
+        ..digest
+    };
     Ok(
         match read_object(outlet.store, key, digest, publisher.scratch).await? {
             BlobCopy::Blob(blob) => {
-                let mut bytes = [0; HEAD_LEN];
-                if blob.read_at(&mut bytes, 0)? != HEAD_LEN
+                let mut bytes = vec![0; usize::try_from(digest.len)?];
+                if blob.read_at(&mut bytes, 0)? != bytes.len()
                     || Head::decode(publisher.key, &bytes, *generation, outlet.ident).is_err()
                 {
                     BlobCopy::Damaged
@@ -560,11 +568,13 @@ async fn authenticate_head(
         return Ok(HeadLook::Invalid);
     };
     // Only as much as a head is long is read: an object of another length
-    // at the name is not a head, whatever else it is.
+    // at the name is not a head, whatever else it is. The store tells the
+    // length, and the read is of exactly that.
+    let len = stored_len(outlet.store, key).await;
     let read = Box::pin(outlet.store.get_whole_tagged_into(
         key,
-        HEAD_LEN as u64,
-        publisher.scratch.bounded_spool(HEAD_LEN),
+        len,
+        publisher.scratch.bounded_spool(HEAD_MAX),
     ))
     .await;
     let (spool, tag) = match read {
@@ -578,8 +588,8 @@ async fn authenticate_head(
         }
     };
     let blob = spool.finish();
-    let mut bytes = [0; HEAD_LEN];
-    if blob.read_at(&mut bytes, 0)? != HEAD_LEN {
+    let mut bytes = vec![0; usize::try_from(len)?];
+    if blob.read_at(&mut bytes, 0)? != bytes.len() {
         return Ok(HeadLook::Uncertain);
     }
     if Head::decode(publisher.key, &bytes, *generation, outlet.ident).is_ok() {
@@ -590,7 +600,7 @@ async fn authenticate_head(
     Ok(
         if outlet
             .store
-            .confirms_other(key, HEAD_LEN as u64, tag)
+            .confirms_other(key, len, tag)
             .await
             .unwrap_or(false)
         {

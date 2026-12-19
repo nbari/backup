@@ -1,9 +1,14 @@
 //! The immutable objects of a paged catalog publication.
 //!
-//! The piece and manifest envelopes start with their magic, format 1 and
-//! identity, then carry the ephemeral public key, the wrapped key, and one
-//! zstd v2 blob. Piece plaintext is a sequence of whole pages in slot order.
-//! The tagged head authenticates the manifest, which authenticates the pieces.
+//! The piece and manifest envelopes start with their magic, format (2) and
+//! identity, then the count of their wraps (1 to 16) and one ephemeral
+//! public key and wrapped key per recipient, the founding one first, each
+//! wrapping the same object key. One zstd v2 blob follows. The content id
+//! names the format, the namespace and the object's identity; it is the
+//! associated data of every wrap and the context of every frame. An
+//! envelope of another format is refused by its format byte. Piece
+//! plaintext is a sequence of whole pages in slot order. The tagged head
+//! authenticates the manifest, which authenticates the pieces.
 
 mod dictionary;
 pub(crate) mod head;
@@ -11,6 +16,7 @@ pub(crate) mod manifest;
 pub(crate) mod plan;
 pub(crate) mod recovery;
 pub(in crate::engine) mod send_list;
+pub(crate) mod slot;
 pub(crate) mod state;
 pub(in crate::engine) mod work;
 
@@ -30,24 +36,30 @@ use crate::{
         sealing::{Opener, Sealer, wrapped_key_context},
     },
 };
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use std::io::{self, BufReader, Read, Write};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const PIECE_MAGIC: [u8; 8] = *b"backupP\0";
 const MANIFEST_MAGIC: [u8; 8] = *b"backupM\0";
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
+/// The most recipients a catalog object is sealed to.
+pub(crate) const MAX_RECIPIENTS: usize = 16;
 const WRAPPED_LEN: usize = 61;
 const ZSTD_V2: [u8; 2] = [2, 1];
 const TAG_LEN: u64 = 16;
 
 pub(crate) const PAGE_SIZE: u32 = 4096;
 pub(crate) const PIECE_PAGES: u16 = 1024;
+// A piece of 1024 pages that does not compress, with its frame tags and
+// sixteen wraps, stays well below this.
 const PIECE_MAX: u64 = 5 << 20;
 const IMAGE_MAX: u64 = 1 << 40;
 const MANIFEST_MAX: u64 = 1 << 40;
-const PIECE_MIN: u64 = 8 + 1 + 16 + 32 + WRAPPED_LEN as u64 + 2 + TAG_LEN;
+// The shortest object: one wrap. Its reader reads each of its wraps exactly,
+// so one that says it has more and is shorter is refused there.
+const PIECE_MIN: u64 = 8 + 1 + 16 + 1 + 32 + WRAPPED_LEN as u64 + 2 + TAG_LEN;
 const MANIFEST_MIN: u64 = PIECE_MIN + 8;
 
 /// The digest names the complete sealed object and the count names the
@@ -89,10 +101,10 @@ impl Envelope<'_> {
     fn content_id(self) -> String {
         match self {
             Self::Piece(namespace, id) => {
-                format!("catalog piece v1 {namespace} {}", hex::encode(id))
+                format!("catalog piece v{FORMAT} {namespace} {}", hex::encode(id))
             }
             Self::Manifest(at) => format!(
-                "catalog manifest v1 {} {} {}",
+                "catalog manifest v{FORMAT} {} {} {}",
                 at.namespace,
                 hex::encode(at.destination),
                 at.generation,
@@ -121,7 +133,7 @@ impl Envelope<'_> {
 
 pub(crate) fn seal_piece(
     pages: &[u8],
-    recipient: &PublicKey,
+    recipients: &[PublicKey],
     namespace: &Namespace,
     scratch: &Scratch,
 ) -> Result<(Piece, Spooled)> {
@@ -132,7 +144,7 @@ pub(crate) fn seal_piece(
     let count = u16::try_from(pages.len() / PAGE_SIZE as usize)?;
     ensure!(count <= PIECE_PAGES, "too many pages in a piece");
     let envelope = Envelope::Piece(namespace, rand::random());
-    let sealed = seal(envelope, recipient, scratch, |sealer| {
+    let sealed = seal(envelope, recipients, scratch, |sealer| {
         Ok(sealer.write_all(pages)?)
     })?;
     let piece = Piece {
@@ -173,46 +185,69 @@ pub(crate) fn open_piece(
     Ok(plain)
 }
 
+/// Seal what `write` writes in an envelope, its key wrapped to
+/// each of `recipients` in their order.
 fn seal(
     envelope: Envelope<'_>,
-    recipient: &PublicKey,
+    recipients: &[PublicKey],
     scratch: &Scratch,
     write: impl FnOnce(&mut Sealer<Spool>) -> Result<()>,
 ) -> Result<Spooled> {
-    let content_id = envelope.content_id();
-    let mut sealer = Sealer::new(scratch.spool(), recipient, &content_id)?;
-    write(&mut sealer)?;
-    let (body, key) = sealer.finish()?;
     ensure!(
-        key.wrapped.len() == WRAPPED_LEN,
-        "incorrect wrapped key length"
+        (1..=MAX_RECIPIENTS).contains(&recipients.len()),
+        "a catalog object is sealed to 1 to {MAX_RECIPIENTS} recipients"
     );
+    let content_id = envelope.content_id();
+    let mut sealer = Sealer::new(scratch.spool(), &content_id)?;
+    write(&mut sealer)?;
+    let (body, keys) = sealer.finish(recipients)?;
     let mut out = scratch.spool();
     out.write_all(&envelope.prefix())?;
-    out.write_all(&key.ephemeral_public_key)?;
-    out.write_all(&key.wrapped)?;
+    out.write_all(&[u8::try_from(keys.len())?])?;
+    for key in &keys {
+        ensure!(
+            key.wrapped.len() == WRAPPED_LEN,
+            "incorrect wrapped key length"
+        );
+        out.write_all(&key.ephemeral_public_key)?;
+        out.write_all(&key.wrapped)?;
+    }
     body.finish().write_to(&mut out)?;
     Ok(out.finish())
 }
 
+/// Open the body of an envelope whose identity was read: its key is the
+/// first wrap that opens with `recipient`. Every wrap is read, so the blob
+/// starts where it does whichever opens.
 fn open_body<W: Write>(
     envelope: Envelope<'_>,
     reader: &mut impl Read,
     recipient: &StaticSecret,
     out: W,
 ) -> Result<W> {
-    let ephemeral = array(reader)?;
-    let wrapped = array::<WRAPPED_LEN>(reader)?;
+    let [count] = array(reader)?;
+    ensure!(
+        (1..=MAX_RECIPIENTS).contains(&usize::from(count)),
+        "invalid recipient count in a catalog object"
+    );
+    let content_id = envelope.content_id();
+    let aad = wrapped_key_context(&content_id);
+    let (mut key, mut failed) = (None, None);
+    for _ in 0..count {
+        let ephemeral = array(reader)?;
+        let wrapped = array::<WRAPPED_LEN>(reader)?;
+        if key.is_none() {
+            match unwrap_key(&wrapped, &ephemeral, recipient, &aad) {
+                Ok(opened) => key = Some(opened),
+                Err(err) => failed = Some(err),
+            }
+        }
+    }
     let header = array(reader)?;
     ensure!(header == ZSTD_V2, "expected a zstd v2 envelope");
-    let content_id = envelope.content_id();
-    let key = unwrap_key(
-        &wrapped,
-        &ephemeral,
-        recipient,
-        &wrapped_key_context(&content_id),
-    )
-    .context("cannot unwrap the catalog object key")?;
+    let key = key
+        .ok_or_else(|| failed.unwrap_or_else(|| anyhow!("no wrap")))
+        .context("cannot unwrap the catalog object key")?;
     let key: Zeroizing<[u8; 32]> = Zeroizing::new(key.as_slice().try_into()?);
 
     // Plaintext stays in private scratch until the last frame opens.
@@ -230,10 +265,17 @@ fn check_digest(sealed: &Spooled, expected: BlobDigest) -> Result<()> {
     Ok(())
 }
 
+/// Read the magic and the format of an envelope. One of another format is
+/// told by its number: one of an earlier release is not read by this one.
 fn read_format(reader: &mut impl Read, magic: [u8; 8]) -> Result<()> {
+    let found = array::<8>(reader)? == magic;
+    let [format] = array(reader)?;
+    ensure!(found, "unexpected catalog object format");
     ensure!(
-        array::<8>(reader)? == magic && array::<1>(reader)? == [FORMAT],
-        "unexpected catalog object format"
+        format == FORMAT,
+        "a catalog object of format {format} is not supported by this release of backup, which \
+         reads format {FORMAT} only. A backup made by an earlier release cannot be opened by \
+         this one: make it again with `backup new`."
     );
     Ok(())
 }

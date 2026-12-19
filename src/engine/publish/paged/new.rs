@@ -68,7 +68,8 @@ pub(crate) async fn publish(
     let inputs = Inputs {
         generation,
         version,
-        recipient: publisher.public_key,
+        namespace: Namespace::of(&publisher.public_key),
+        recipients: vec![publisher.public_key],
         key: publisher.key.clone(),
         scratch: publisher.scratch.clone(),
         #[cfg(test)]
@@ -329,10 +330,14 @@ async fn snapshot(publisher: &Publisher<'_>) -> Result<(Snapshot, File)> {
         .await
 }
 
+/// What a draft is sealed with. The namespace comes from the backup's
+/// identity; the catalog objects are wrapped to each of `recipients`, for
+/// now the founding recipient alone, and its heads carry no slot.
 struct Inputs {
     generation: Generation,
     version: u64,
-    recipient: PublicKey,
+    namespace: Namespace,
+    recipients: Vec<PublicKey>,
     key: std::sync::Arc<CatalogKey>,
     scratch: Scratch,
     #[cfg(test)]
@@ -382,7 +387,6 @@ impl Draft {
         #[cfg(test)]
         (inputs.hook)(testing::Event::Hashed(snapshot.path()))?;
         let stage = tempfile::tempdir_in(snapshot.0.path())?;
-        let namespace = Namespace::of(&inputs.recipient);
         let baselines: Vec<_> = targets
             .iter()
             .map(|at| at.baseline.as_ref().map(|(_, state)| state.as_ref()))
@@ -390,8 +394,8 @@ impl Draft {
         let plans = Plans::build(
             &frozen,
             &baselines,
-            &inputs.recipient,
-            &namespace,
+            &inputs.recipients,
+            &inputs.namespace,
             &inputs.scratch,
             |piece, bytes| Ok(stage_bytes(&staged_piece(stage.path(), piece), bytes)?),
         )?;
@@ -403,7 +407,7 @@ impl Draft {
             match Self::finish(
                 stage.path(),
                 inputs,
-                &namespace,
+                &inputs.namespace,
                 (&plans, index),
                 candidate,
                 commitment,
@@ -443,7 +447,7 @@ impl Draft {
             manifest: sealed,
             state: bytes,
             pieces: closure,
-        } = plans.finish(index, &inputs.recipient, at, &inputs.scratch)?;
+        } = plans.finish(index, &inputs.recipients, at, &inputs.scratch)?;
         let manifest = sealed.digest();
         let state_digest = bytes.digest().hash;
         stage_bytes(
@@ -482,8 +486,12 @@ impl Draft {
                 base,
             },
         };
-        pending.publication.head =
-            *blake3::hash(&head(pending, destination)?.encode(&inputs.key)?).as_bytes();
+        let head = head(pending, destination)?.encode(&inputs.key, &[])?;
+        pending.publication.head = *blake3::hash(&head).as_bytes();
+        stage_bytes(
+            &stage.join(state::head_name(dest_id, generation)),
+            &Spooled::of(head),
+        )?;
         Ok(Staged { pending, pieces })
     }
 
@@ -539,8 +547,12 @@ impl Draft {
             keep_link(&common, &own, |from, to| fs::hard_link(from, to))
                 .with_context(|| format!("cannot keep {}", escaped_path(&own)))?;
         }
-        let manifest = state::manifest_name(dest, generation);
-        move_kept(&stage.join(&manifest), &directory.path.join(manifest))?;
+        for name in [
+            state::manifest_name(dest, generation),
+            state::head_name(dest, generation),
+        ] {
+            move_kept(&stage.join(&name), &directory.path.join(name))?;
+        }
         move_kept(
             &stage.join(format!("{dest}.state")),
             &state::state_path(directory, dest, generation),
@@ -652,7 +664,8 @@ mod tests {
         let inputs = Inputs {
             generation: Generation::new(1)?,
             version: 1,
-            recipient,
+            namespace: Namespace::of(&recipient),
+            recipients: vec![recipient],
             key: Arc::new(CatalogKey::from(zeroize::Zeroizing::new([4; 32]))),
             scratch,
             hook: testing::hook(),

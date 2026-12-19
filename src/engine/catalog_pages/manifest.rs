@@ -287,7 +287,7 @@ pub(super) fn seal_mapped_manifest(
     dictionary: Dictionary<'_>,
     run_count: u32,
     runs: impl IntoIterator<Item = Result<Run>>,
-    recipient: &PublicKey,
+    recipients: &[PublicKey],
     at: ManifestAt<'_>,
     scratch: &Scratch,
 ) -> Result<Spooled> {
@@ -295,7 +295,7 @@ pub(super) fn seal_mapped_manifest(
     image.check()?;
     image.check_runs(run_count)?;
     let mut map = MapCheck::new(image, dictionary, scratch)?;
-    let sealed = seal(Envelope::Manifest(at), recipient, scratch, |out| {
+    let sealed = seal(Envelope::Manifest(at), recipients, scratch, |out| {
         let mut out = BufWriter::new(out);
         out.write_all(&PAGE_SIZE.to_be_bytes())?;
         out.write_all(&image.pages.to_be_bytes())?;
@@ -376,7 +376,7 @@ pub(crate) fn seal_manifest(
     pieces: &[super::Piece],
     run_count: u32,
     runs: impl IntoIterator<Item = Result<Run>>,
-    recipient: &PublicKey,
+    recipients: &[PublicKey],
     at: ManifestAt<'_>,
     scratch: &Scratch,
 ) -> Result<Spooled> {
@@ -386,7 +386,7 @@ pub(crate) fn seal_manifest(
         list.dictionary(),
         run_count,
         runs,
-        recipient,
+        recipients,
         at,
         scratch,
     )

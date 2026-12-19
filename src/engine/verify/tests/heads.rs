@@ -67,7 +67,7 @@ fn foreign_head(fx: &Fixture, generation: u64, ident: [u8; 16]) -> Result<Vec<u8
         },
         image_commitment: [6; 32],
     }
-    .encode(&fx.keys.catalog_key)
+    .encode(&fx.keys.catalog_key, &[])
 }
 
 fn ident_of(fx: &Fixture, index: usize) -> Result<[u8; 16]> {
@@ -200,7 +200,10 @@ async fn verify_reports_an_unknown_newer_head() -> Result<()> {
     assert!(why.contains("by others than its owner"), "{why}");
     fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
 
-    put(&head_path(one, 3)?, &[7; PAGED_HEAD_LEN])?;
+    put(
+        &head_path(one, 3)?,
+        &[7; crate::engine::catalog_pages::head::head_len(0)],
+    )?;
     let report = verify(&fx.cfg, "t", None, None).await?;
     let (summary, _) = refused(head_at(&report, 0)?)?;
     assert!(summary.starts_with("NOT A HEAD"), "{summary}");
@@ -461,7 +464,7 @@ async fn verify_reports_heads_at_an_s3_destination() -> Result<()> {
         },
         image_commitment: [6; 32],
     }
-    .encode(&keys.catalog_key)?;
+    .encode(&keys.catalog_key, &[])?;
     let third = second.replace("/heads/2", "/heads/3");
     mock::shared().0.state().objects.insert(third, newer);
     let summary = summary_at(&check().await?)?;

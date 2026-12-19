@@ -1873,7 +1873,7 @@ async fn the_next_run_takes_up_stops_after_proposal_and_after_put() -> Result<()
         let scratch = Scratch::new(backup.root.path());
         let mut builder = PackBuilder::new(&scratch)?;
         builder.push(bytes, &backup.naming)?;
-        let (pack, proposal) = builder.finish(&backup.keys.public_key)?;
+        let (pack, proposal) = builder.finish(&[backup.keys.public_key])?;
         catalog.propose_pack(&proposal, &[dest])?;
         let store = backup.store(0)?;
         if put {
@@ -2389,7 +2389,7 @@ async fn seed_pack_on(backup: &PackBackup, chunks: &[Vec<u8>], copies: usize) ->
     for chunk in chunks {
         builder.push(chunk, &backup.naming)?;
     }
-    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
     let holders: Vec<_> = catalog
         .destinations()?
         .into_iter()

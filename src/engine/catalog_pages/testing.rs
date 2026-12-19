@@ -18,6 +18,13 @@ use anyhow::{Context as _, Result};
 use bip39::{Language, Mnemonic};
 use std::{fs::File, io, path::Path};
 
+/// The phrases of the known answers of the published catalog objects: the
+/// founding one, and a second one that receives.
+pub(crate) const FOUNDING_PHRASE: &str = "abandon abandon abandon abandon abandon abandon \
+                                          abandon abandon abandon abandon abandon about";
+pub(crate) const OTHER_PHRASE: &str =
+    "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
 pub(crate) fn keys(phrase: &str) -> Result<BackupKeys> {
     backup_keys(&Mnemonic::parse_in_normalized(Language::English, phrase)?)
 }
@@ -67,7 +74,7 @@ pub(crate) async fn publish_after_hash(
     let plans = Plans::build(
         &frozen,
         &[baseline],
-        &keys.public_key,
+        &[keys.public_key],
         &namespace,
         &scratch,
         |piece, bytes| {
@@ -77,7 +84,7 @@ pub(crate) async fn publish_after_hash(
     )?;
     let SealedPlan {
         manifest, state, ..
-    } = plans.finish(0, &keys.public_key, at, &scratch)?;
+    } = plans.finish(0, &[keys.public_key], at, &scratch)?;
     let manifest_digest = manifest.digest();
     let state_digest = state.digest().hash;
     let state = State::open(state, state_digest, manifest_digest, &scratch)?;
@@ -108,7 +115,7 @@ pub(crate) async fn publish_after_hash(
     store
         .create_spooled(
             &ObjectKey::Head(generation),
-            &Spooled::of(head.encode(&keys.catalog_key)?),
+            &Spooled::of(head.encode(&keys.catalog_key, &[])?),
         )
         .await?;
     Ok((head, state))

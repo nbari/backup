@@ -176,13 +176,17 @@ destination (it exits 1; the other destinations are still supplied)
   and takes one line. Destinations are text (a local path or an S3 target).
 - The SQLite application mark is `PRAGMA application_id` ("bckp") and
   the format is `PRAGMA user_version`. `CATALOG_FORMAT` is the format this
-  build writes and `OLDEST_FORMAT` is the first it can migrate.
-  `OLDEST_FORMAT` is frozen at 45, the format of 0.5.0, the first release
-  meant for real backups. `CATALOG_FORMAT` is 45 too until a release
-  changes the schema. Reads and ordinary opens require the current
-  format. Recovery identifies peer catalogs from the mark, format and
+  build writes and `OLDEST_FORMAT` is the first it can migrate. The
+  project is a prototype with no users: a format change bumps both
+  together, with no migration step, so both are 46 and a catalog of
+  another format is refused (a backup made by an earlier release, 0.5.0
+  included, is made again with `backup new`). Heads (format 3) and catalog
+  envelopes (format 2) follow the same rule. Reads and ordinary opens
+  require the current format. Recovery identifies peer catalogs from the mark, format and
   stable `Config.public_key` encoding in one snapshot.
-- The ordered migration list has one transaction per format increment
+- The ordered migration list, empty while the oldest and current formats
+  coincide and kept for the day formats have to be carried forward, has
+  one transaction per format increment
   ([#25](https://github.com/nbari/backup/issues/25)). The writer holds both
   locks while it checks the source schema and foreign keys, keeps a synced
   single-file SQLite snapshot and applies the steps. Every step checks
@@ -301,8 +305,7 @@ catalog + naming key); no round-trip to the store.
   ephemeral key and recipient, preventing confusion across recipients when
   multi-recipient support is added. The 61-byte wrap is
   `0x02 ‖ nonce(12) ‖ ciphertext(48)`, including the ChaCha20-Poly1305 tag.
-  Readers recognize legacy wraps by their exact 60-byte length. These begin
-  with the nonce and use only `b"backup wrap"` as HKDF info. Wrapping and
+  The untagged 60-byte wrap of 0.1.x is not read. Wrapping and
   unwrapping reject non-contributory X25519 shared secrets before deriving the KEK.
 - **Multiple recipients (planned):** the content key may be wrapped to **several**
   public keys, so a backup can be recovered by more than one keyholder (org
@@ -1105,7 +1108,7 @@ current format.
   held so far (`Found::reopen`): a disk's namespace found there anew must be
   the directory held when it was read (device and number, the destination's
   own directory too), and its marker, read whole once with no other request
-  (a store that answers reads and refuses HEAD recovers, as with 0.5.0),
+  (a store that answers reads and refuses HEAD recovers),
   must be the one the staging authenticated, judged by the rule admission
   and `verify` share (`destination::judge_marker`, bytes in, verdict out;
   each reads the marker its own way). What follows, the selected head last,

@@ -325,7 +325,7 @@ async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() ->
     for value in 0..256_u32 {
         builder.push(&value.to_le_bytes(), &[13; 32])?;
     }
-    let (pack, proposal) = builder.finish(&recipient)?;
+    let (pack, proposal) = builder.finish(&[recipient])?;
     store_pack(&healthy, &pack).await?;
     let source = PackToCheck {
         id: 1,

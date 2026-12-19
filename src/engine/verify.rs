@@ -19,7 +19,7 @@ use crate::{
         SqliteCatalog,
     },
     engine::{
-        catalog_pages::head::HEAD_LEN as PAGED_HEAD_LEN,
+        catalog_pages::head::stored_len,
         destination,
         lock::CatalogLock,
         publish::{
@@ -39,7 +39,6 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use std::{collections::HashSet, io::Write as _, path::Path, sync::Arc};
-use x25519_dalek::PublicKey;
 
 mod heads;
 mod packs;
@@ -360,7 +359,6 @@ pub async fn verify_to(
         .map(|(keys, recorder)| Repair {
             catalog: &catalog,
             recorder,
-            public_key,
             naming_key: &keys.naming_key,
             scratch: &scratch,
         });
@@ -587,14 +585,16 @@ async fn check_credited(
             credit.manifest,
         )
         .await;
-    // A head is as long as any other head: it is told by its bytes, which
-    // are one small read.
+    // A head is told by its bytes, which are one small read; its length is
+    // the one the store gives it, and the read compares the bytes.
+    let head = ObjectKey::Head(generation);
+    let len = stored_len(&dest.store, &head).await;
     checked
         .object_at(
             "head",
-            &ObjectKey::Head(generation),
+            &head,
             BlobDigest {
-                len: PAGED_HEAD_LEN as u64,
+                len,
                 hash: credit.head,
             },
             Depth::Bytes,
@@ -1320,7 +1320,6 @@ struct Repair<'a> {
     catalog: &'a SqliteCatalog,
     /// Records the writes and the copies they make.
     recorder: &'a Recorder,
-    public_key: PublicKey,
     naming_key: &'a NamingKey,
     /// Where a pack that is passed on is kept meanwhile.
     scratch: &'a Scratch,
@@ -2269,7 +2268,10 @@ mod tests {
         let (at, _) = pending_manifest(fx, 2)?;
         let generation = at.generation;
         let dest = at.publication.dest_id;
-        let mut expected = vec![format!("{generation}.{dest}.manifest")];
+        let mut expected = vec![
+            format!("{generation}.{dest}.head"),
+            format!("{generation}.{dest}.manifest"),
+        ];
         let after = catalog_piece_hashes(fx, 1).await?;
         assert!(after.is_superset(before));
         assert_ne!(&after, before);
@@ -2374,7 +2376,17 @@ mod tests {
             .create_new(true)
             .open(&file)?;
         let store = crate::storage::local::LocalStore::new(namespace);
-        drop(assemble(&store, head, &keys, &Scratch::new(&fx.cfg), output).await?);
+        drop(
+            assemble(
+                &store,
+                head,
+                &keys.identity,
+                &keys.private_key,
+                &Scratch::new(&fx.cfg),
+                output,
+            )
+            .await?,
+        );
         assert_eq!(
             SqliteCatalog::open_to_read(&file)?.latest_version()?,
             Some(latest)
@@ -3925,7 +3937,7 @@ mod tests {
         let catalog = fx.catalog()?;
         let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
         builder.push(content, &fx.naming_key)?;
-        let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+        let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
         let dest = catalog
             .destinations()?
             .into_iter()

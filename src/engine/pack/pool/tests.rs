@@ -12,7 +12,7 @@ fn pool(dir: &std::path::Path, workers: usize, queued: usize) -> (Arc<PackPool>,
     let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
     PackPool::new(
         Scratch::with_pack_budget(dir, 0),
-        recipient,
+        Arc::from([recipient]),
         workers,
         queued,
     )
@@ -227,7 +227,7 @@ fn a_failed_pack_finish_reports_the_loss_and_forgets_its_claims() -> Result<()> 
     let dir = tempfile::tempdir()?;
     let (pool, mut finished) = PackPool::new(
         Scratch::with_pack_budget(dir.path(), 0),
-        PublicKey::from([0; 32]),
+        Arc::from([PublicKey::from([0; 32])]),
         1,
         1,
     );

@@ -110,7 +110,6 @@ pub(super) async fn repair(
         repair.catalog,
         repair.recorder,
         Sealing {
-            public_key: repair.public_key,
             naming_key: repair.naming_key.clone(),
             scratch: repair.scratch.clone(),
         },

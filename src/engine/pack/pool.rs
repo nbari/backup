@@ -97,7 +97,7 @@ impl Drop for PackClaims {
 /// The receiver reports any loss after the writer drains the queue.
 pub(crate) struct PackPool {
     scratch: Scratch,
-    recipient: PublicKey,
+    recipients: Arc<[PublicKey]>,
     chunks: Arc<Chunks>,
     idle: Mutex<Vec<Option<PackBuilder>>>,
     finished: mpsc::Sender<FinishedPack>,
@@ -115,7 +115,7 @@ impl PackPool {
     /// Dropping the receiver lets blocked workers stop if the writer fails.
     pub(crate) fn new(
         scratch: Scratch,
-        recipient: PublicKey,
+        recipients: Arc<[PublicKey]>,
         workers: usize,
         queued: usize,
     ) -> (Arc<Self>, PackReceiver) {
@@ -124,7 +124,7 @@ impl PackPool {
         (
             Arc::new(Self {
                 scratch,
-                recipient,
+                recipients,
                 chunks: Arc::clone(&chunks),
                 idle: Mutex::new((0..workers).map(|_| None).collect()),
                 finished,
@@ -185,7 +185,7 @@ impl PackPool {
             chunks: Arc::clone(&self.chunks),
             hashes: std::mem::take(&mut builder.chunks),
         };
-        let (spool, proposal) = builder.finish(&self.recipient)?;
+        let (spool, proposal) = builder.finish(&self.recipients)?;
         Ok(Some(FinishedPack {
             spool,
             proposal,

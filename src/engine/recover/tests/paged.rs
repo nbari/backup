@@ -158,6 +158,29 @@ async fn recovery_refuses_a_whole_catalog_head_without_installing() -> Result<()
     refused(&fx, &cfg, &fx.phrase, "recovery needs a paged publication").await
 }
 
+/// A destination whose head is of format 2, as an earlier release published
+/// it (145 bytes, the format byte 2), is refused by that format, named in
+/// the error, and nothing is installed.
+#[tokio::test]
+async fn recovery_refuses_a_head_of_format_2_without_installing() -> Result<()> {
+    let fx = fixture().await?;
+    let from = fx.dest(0)?;
+    let cfg = fx.other_host("earlier-format")?;
+    let path = namespace_dir(from)?.join("heads/1");
+    let mut earlier = fs::read(&path)?;
+    earlier.truncate(113);
+    *earlier.get_mut(8).context("short head")? = 2;
+    earlier.resize(145, 0);
+    overwrite(&path, &earlier)?;
+    refused(
+        &fx,
+        &cfg,
+        &fx.phrase,
+        "paged head of format 2 is not supported",
+    )
+    .await
+}
+
 pub(super) fn object_path(namespace: &Path, kind: &str, digest: BlobDigest) -> Result<PathBuf> {
     let hash = hex::encode(digest.hash);
     Ok(namespace
@@ -209,7 +232,7 @@ async fn paged_recovery_authenticates_piece_image_and_head_before_install() -> R
         &map.pieces().collect::<Result<Vec<_>>>()?,
         u32::try_from(map.runs().len())?,
         map.runs(),
-        &keys.public_key,
+        &[keys.public_key],
         ManifestAt { generation, ..at },
         &scratch,
     )?;
@@ -231,14 +254,14 @@ async fn paged_recovery_authenticates_piece_image_and_head_before_install() -> R
             image_commitment: [0; 32],
             ..head
         }
-        .encode(&keys.catalog_key)?,
+        .encode(&keys.catalog_key, &[])?,
     )?;
     let Err(err) = fx.recover(&cfg, from, Some(2), &fx.phrase).await else {
         anyhow::bail!("accepted the wrong image commitment");
     };
     assert!(format!("{err:#}").contains("tag"), "{err:#}");
     nothing_in(&cfg)?;
-    overwrite(&head_path, &head.encode(&keys.catalog_key)?)?;
+    overwrite(&head_path, &head.encode(&keys.catalog_key, &[])?)?;
     let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
     refused(
         &fx,
@@ -255,7 +278,7 @@ async fn put_head(store: &LocalStore, keys: &BackupKeys, head: Head) -> Result<(
     store
         .create_spooled(
             &ObjectKey::Head(head.generation),
-            &Spooled::of(head.encode(&keys.catalog_key)?),
+            &Spooled::of(head.encode(&keys.catalog_key, &[])?),
         )
         .await
 }
@@ -390,7 +413,7 @@ async fn paged_publication_admits_a_late_recovered_sibling_by_image_commitment()
         image_commitment: [7; 32],
         ..valid
     };
-    fs::write(&tip, unrelated.encode(&keys.catalog_key)?)?;
+    fs::write(&tip, unrelated.encode(&keys.catalog_key, &[])?)?;
     let namespace = Namespace::of(&catalog.public_key()?);
     let lock = CatalogLock::try_acquire(&cfg, "t")?;
     let store =

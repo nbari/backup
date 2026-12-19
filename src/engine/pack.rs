@@ -1,7 +1,7 @@
 //! Assemble immutable packs from freshly sealed chunks.
 
 use crate::{
-    db::sqlite::{PackEntry, PackProposal},
+    db::sqlite::{PackEntry, PackProposal, RecipientWrap},
     storage::{
         PackHash,
         spool::{Scratch, Spool, Spooled},
@@ -97,18 +97,32 @@ impl PackBuilder {
     }
 
     /// Verify all extents against the bytes that will be sent. Only the
-    /// recipient wrap leaves the builder with the ciphertext.
-    pub(crate) fn finish(self, recipient: &PublicKey) -> Result<(Spooled, PackProposal)> {
+    /// wraps of the key, one for each of `recipients`, leave the builder
+    /// with the ciphertext.
+    pub(crate) fn finish(self, recipients: &[PublicKey]) -> Result<(Spooled, PackProposal)> {
         let pack = self.spool.finish();
         let digest = pack.digest();
         ensure!(digest.len == self.len, "Incorrect pack length");
-        let wrap = self.sealer.wrap_key(recipient)?;
-        check_map(&pack, &self.entries, wrap.key_id)?;
+        let wraps = recipients
+            .iter()
+            .map(|recipient| {
+                Ok(RecipientWrap {
+                    recipient: *recipient,
+                    wrap: self.sealer.wrap_key(recipient)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let key = wraps
+            .first()
+            .context("A pack key is wrapped to one recipient at least")?
+            .wrap
+            .key_id;
+        check_map(&pack, &self.entries, key)?;
         let proposal = PackProposal {
             hash: PackHash::from_bytes(digest.hash),
             len: digest.len,
             entries: self.entries,
-            wraps: vec![wrap],
+            wraps,
         };
         Ok((pack, proposal))
     }

@@ -20,9 +20,12 @@ use x25519_dalek::PublicKey;
 mod tests;
 
 pub(super) const SCHEMA: &str = "
-CREATE TABLE Recipients (
+CREATE TABLE Recipients (         -- the founding one has no slot
     recipient_id INTEGER PRIMARY KEY,
-    public_key   BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32)
+    public_key   BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32),
+    state        TEXT NOT NULL DEFAULT 'active'
+                 CHECK (state IN ('adding', 'active', 'removing')),
+    slot         BLOB CHECK (length(slot) = 186)
 ) STRICT;
 
 CREATE TABLE Keys (                -- one per pack key
@@ -110,12 +113,31 @@ pub struct PackEntry {
     pub digest: BlobDigest,
 }
 
+/// The recipients a new pack key is wrapped to: each one being added or
+/// active, by number. At most 16 rows, read whole.
+pub(super) const WRAP_RECIPIENTS: &str = "SELECT recipient_id, public_key FROM Recipients
+    WHERE state IN ('adding', 'active') ORDER BY recipient_id";
+/// The first active recipient a reused key has no wrap for.
+pub(super) const UNWRAPPED_RECIPIENT: &str = "SELECT r.recipient_id FROM Recipients AS r
+    WHERE r.state = 'active' AND NOT EXISTS (
+        SELECT 1 FROM KeyWraps AS w WHERE w.key_id = ?1 AND w.recipient_id = r.recipient_id
+    ) ORDER BY r.recipient_id LIMIT 1";
+
+/// A new pack key wrapped to one recipient.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecipientWrap {
+    /// The recipient the key is wrapped to.
+    pub recipient: PublicKey,
+    /// The wrap.
+    pub wrap: PackKeyWrap,
+}
+
 /// An immutable map of a pack and the wraps of its new keys.
 pub struct PackProposal {
     pub hash: PackHash,
     pub len: u64,
     pub entries: Vec<PackEntry>,
-    pub wraps: Vec<PackKeyWrap>,
+    pub wraps: Vec<RecipientWrap>,
 }
 
 /// A pack write as reconciliation found it on record.
@@ -251,6 +273,18 @@ impl SqliteCatalog {
         Ok(sources)
     }
 
+    /// The public keys a new pack key is wrapped to: every recipient that is
+    /// being added or is active, by number.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub(crate) fn wrap_recipients(&self) -> Result<Vec<PublicKey>> {
+        Ok(wrapping_in(&*self.pool.get()?)?
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect())
+    }
+
     pub(crate) fn pack_key_wrap(&self, key_id: i64, recipient: &PublicKey) -> Result<PackKeyWrap> {
         let conn = self.pool.get()?;
         conn.prepare_cached(
@@ -296,9 +330,7 @@ impl SqliteCatalog {
         let wraps = validate_map(proposal)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let recipient = tx
-            .query_one("SELECT recipient_id FROM Recipients", [], |row| row.get(0))
-            .context("A pack proposal requires exactly one recipient")?;
+        let recipients = wrapping_in(&tx)?;
         let pack_id = tx.query_row(
             "INSERT INTO Packs (hash, len) VALUES (?1, ?2) RETURNING pack_id",
             params![
@@ -317,9 +349,9 @@ impl SqliteCatalog {
                     std::collections::hash_map::Entry::Occupied(key) => *key.get(),
                     std::collections::hash_map::Entry::Vacant(key) => *key.insert(record_key(
                         &tx,
-                        recipient,
+                        &recipients,
                         &entry.key,
-                        wraps.get(&entry.key).copied(),
+                        wraps.get(&entry.key).map(Vec::as_slice),
                     )?),
                 };
                 let enc_id = record_encoding(&tx, key_id, entry, reuse_only)?;
@@ -613,7 +645,7 @@ impl SqliteCatalog {
     }
 }
 
-fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, &PackKeyWrap>> {
+fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, Vec<&RecipientWrap>>> {
     ensure!(!proposal.entries.is_empty(), "A pack needs an encoding");
     let mut offset = 16_u64;
     let mut used_keys = HashSet::new();
@@ -638,28 +670,56 @@ fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, &PackKeyWrap>>
         used_keys.insert(entry.key);
     }
     ensure!(offset == proposal.len, "Pack extents do not cover the pack");
-    let mut wraps = HashMap::new();
+    let mut wraps: HashMap<KeyId, Vec<&RecipientWrap>> = HashMap::new();
     for wrap in &proposal.wraps {
         ensure!(
-            used_keys.contains(&wrap.key_id),
+            used_keys.contains(&wrap.wrap.key_id),
             "Pack has a wrap for an unused key"
         );
+        let of_key = wraps.entry(wrap.wrap.key_id).or_default();
         ensure!(
-            wraps.insert(wrap.key_id, wrap).is_none(),
-            "Pack has two wraps for one key"
+            of_key
+                .iter()
+                .all(|other| other.recipient.as_bytes() != wrap.recipient.as_bytes()),
+            "Pack has two wraps of one key for one recipient"
         );
+        of_key.push(wrap);
     }
     Ok(wraps)
 }
 
-/// A reused key keeps its wrap. A new key must bring one for the recipient.
+/// The recipients new keys are wrapped to, with their numbers.
+fn wrapping_in(conn: &Connection) -> Result<Vec<(i64, PublicKey)>> {
+    conn.prepare_cached(WRAP_RECIPIENTS)?
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .map(|row| {
+            let (id, key) = row?;
+            let key: [u8; 32] = key
+                .try_into()
+                .map_err(|_| anyhow!("A recipient's public key is damaged"))?;
+            Ok((id, PublicKey::from(key)))
+        })
+        .collect()
+}
+
+/// A reused key keeps its wraps, and has one for every active recipient. A
+/// new key brings one for each recipient being added or active
+/// (`recipients`), and none for another.
 fn record_key(
     conn: &Connection,
-    recipient: i64,
+    recipients: &[(i64, PublicKey)],
     key: &KeyId,
-    wrap: Option<&PackKeyWrap>,
+    wraps: Option<&[&RecipientWrap]>,
 ) -> Result<i64> {
-    if wrap.is_some() {
+    if let Some(wraps) = wraps {
+        ensure!(
+            wraps.iter().all(|wrap| recipients
+                .iter()
+                .any(|(_, recipient)| recipient.as_bytes() == wrap.recipient.as_bytes())),
+            "Pack key has a wrap for a recipient that is neither being added nor active"
+        );
         conn.prepare_cached(
             "INSERT INTO Keys (ident, kind) VALUES (?1, 'pack') ON CONFLICT (ident) DO NOTHING",
         )?
@@ -669,29 +729,50 @@ fn record_key(
         .prepare_cached("SELECT key_id, retired FROM Keys WHERE ident = ?1 AND kind = 'pack'")?
         .query_row([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
     ensure!(!retired, "Pack key is retired");
-    if let Some(wrap) = wrap {
-        conn.prepare_cached(
-            "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (key_id, recipient_id) DO NOTHING",
-        )?
-        .execute(params![
-            id,
-            recipient,
-            wrap.ephemeral_public_key.as_slice(),
-            wrap.wrapped
-        ])?;
-    }
-    let recorded: Option<(Vec<u8>, Vec<u8>)> = conn.prepare_cached(
-        "SELECT ephemeral_public_key, wrapped FROM KeyWraps WHERE key_id = ?1 AND recipient_id = ?2",
-    )?.query_row(params![id, recipient], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-    let Some((ephemeral, wrapped)) = recorded else {
-        return Err(anyhow!("Pack key has no wrap for the recipient"));
+    let Some(wraps) = wraps else {
+        let unwrapped: Option<i64> = conn
+            .prepare_cached(UNWRAPPED_RECIPIENT)?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        return match unwrapped {
+            Some(recipient) => Err(anyhow!("Pack key has no wrap for recipient {recipient}")),
+            None => Ok(id),
+        };
     };
+    for (recipient_id, recipient) in recipients {
+        let wrap = wraps
+            .iter()
+            .find(|wrap| wrap.recipient.as_bytes() == recipient.as_bytes())
+            .map(|wrap| &wrap.wrap)
+            .with_context(|| format!("Pack key has no wrap for recipient {recipient_id}"))?;
+        record_wrap(conn, id, *recipient_id, wrap)?;
+    }
+    Ok(id)
+}
+
+/// Record `wrap` of key `id` for a recipient, or find it on record already.
+fn record_wrap(conn: &Connection, id: i64, recipient: i64, wrap: &PackKeyWrap) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (key_id, recipient_id) DO NOTHING",
+    )?
+    .execute(params![
+        id,
+        recipient,
+        wrap.ephemeral_public_key.as_slice(),
+        wrap.wrapped
+    ])?;
+    let (ephemeral, wrapped): (Vec<u8>, Vec<u8>) = conn
+        .prepare_cached(
+            "SELECT ephemeral_public_key, wrapped FROM KeyWraps
+             WHERE key_id = ?1 AND recipient_id = ?2",
+        )?
+        .query_row(params![id, recipient], |row| Ok((row.get(0)?, row.get(1)?)))?;
     ensure!(
-        wrap.is_none_or(|wrap| ephemeral == wrap.ephemeral_public_key && wrapped == wrap.wrapped),
+        ephemeral == wrap.ephemeral_public_key && wrapped == wrap.wrapped,
         "Pack key wrap differs from the one on record"
     );
-    Ok(id)
+    Ok(())
 }
 
 /// A repack can reuse an encoding only with the same chunk and sealed bytes.

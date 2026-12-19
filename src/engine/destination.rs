@@ -23,7 +23,7 @@
 use crate::{
     db::sqlite::{Destination, GENERATION_MAX, Idents, SqliteCatalog},
     engine::{
-        catalog_pages::head::{HEAD_LEN, Head},
+        catalog_pages::head::{HEAD_MAX, Head, stored_len},
         published::{MARKER_LEN, marker, read_marker},
     },
     storage::{
@@ -605,17 +605,18 @@ async fn checked_tip(
     generation: Generation,
 ) -> Result<Option<Tip>> {
     let object = ObjectKey::Head(generation);
-    let bytes = Scratch::new(std::env::temp_dir()).bounded_spool(HEAD_LEN);
-    let (spool, tag) =
-        match Box::pin(store.get_whole_tagged_into(&object, HEAD_LEN as u64, bytes)).await {
-            Ok(found) => found,
-            Err(error) if error.is::<OtherLength>() => return Ok(None),
-            Err(error) => return Err(error.context(format!("head {generation} is unreadable"))),
-        };
+    // A head of either format: the store tells the length, the read is exact.
+    let len = stored_len(store, &object).await;
+    let bytes = Scratch::new(std::env::temp_dir()).bounded_spool(HEAD_MAX);
+    let (spool, tag) = match Box::pin(store.get_whole_tagged_into(&object, len, bytes)).await {
+        Ok(found) => found,
+        Err(error) if error.is::<OtherLength>() => return Ok(None),
+        Err(error) => return Err(error.context(format!("head {generation} is unreadable"))),
+    };
     let blob = spool.finish();
-    let mut bytes = [0; HEAD_LEN];
+    let mut bytes = vec![0; usize::try_from(len)?];
     anyhow::ensure!(
-        blob.read_at(&mut bytes, 0)? == HEAD_LEN,
+        blob.read_at(&mut bytes, 0)? == bytes.len(),
         "head {generation} is unreadable"
     );
     if let Ok(authenticated) = Head::authenticate(key, &bytes) {
@@ -631,7 +632,7 @@ async fn checked_tip(
         }));
     }
     anyhow::ensure!(
-        store.confirms_other(&object, HEAD_LEN as u64, tag).await?,
+        store.confirms_other(&object, len, tag).await?,
         "head {generation} could not be read conclusively"
     );
     Ok(None)
@@ -644,8 +645,9 @@ async fn read_tip(
     ident: [u8; 16],
     target: &str,
 ) -> Result<Tip> {
+    let object = ObjectKey::Head(generation);
     let bytes = store
-        .get_whole(&ObjectKey::Head(generation), HEAD_LEN as u64)
+        .get_whole(&object, stored_len(store, &object).await)
         .await
         .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
     let head = Head::decode(key, &bytes, generation, ident)
@@ -996,7 +998,7 @@ mod tests {
                 },
                 image_commitment: [6; 32],
             }
-            .encode(&*self.key()?)
+            .encode(&*self.key()?, &[])
         }
 
         fn edit(&self, add: &[&Path], ask: Option<AskPhrase>) -> Result<()> {
@@ -1107,7 +1109,12 @@ mod tests {
         fx.put_head(one, 2, fx.head(2, other)?).await?;
         refused(fx.admit(one).await, "at another destination")?;
 
-        fx.put_head(one, 3, vec![0; HEAD_LEN]).await?;
+        fx.put_head(
+            one,
+            3,
+            vec![0; crate::engine::catalog_pages::head::head_len(0)],
+        )
+        .await?;
         assert!(fx.admit(one).await.is_err());
 
         let past = GENERATION_MAX.unsigned_abs() + 1;

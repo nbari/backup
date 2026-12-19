@@ -150,7 +150,7 @@ impl<'a> Plans<'a> {
     pub(crate) fn build(
         frozen: &'a Frozen,
         baselines: &[Option<&State>],
-        recipient: &PublicKey,
+        recipients: &[PublicKey],
         namespace: &crate::storage::Namespace,
         scratch: &Scratch,
         mut keep: impl FnMut(Piece, &Spooled) -> Result<()>,
@@ -173,7 +173,7 @@ impl<'a> Plans<'a> {
         selection::compact(&db, frozen.image.pages)?;
         let mut stage = selection::Stage {
             frozen,
-            recipient,
+            recipients,
             namespace,
             scratch,
             keep: &mut keep,
@@ -207,7 +207,7 @@ impl<'a> Plans<'a> {
     pub(crate) fn finish(
         &self,
         plan: usize,
-        recipient: &PublicKey,
+        recipients: &[PublicKey],
         at: ManifestAt<'_>,
         scratch: &Scratch,
     ) -> Result<SealedPlan> {
@@ -227,7 +227,7 @@ impl<'a> Plans<'a> {
             pieces.dictionary(),
             run_count,
             (0..run_count).map(move |_| Run::read(&mut input)),
-            recipient,
+            recipients,
             at,
             scratch,
         )?;

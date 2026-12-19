@@ -1120,8 +1120,8 @@ mod tests {
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
-            naming_key: std::sync::Arc::new(keys.naming_key),
-            catalog_key: std::sync::Arc::new(keys.catalog_key),
+            naming_key: std::sync::Arc::new(keys.identity.naming_key),
+            catalog_key: std::sync::Arc::new(keys.identity.catalog_key),
         })
         .await;
         assert!(ran.is_err());

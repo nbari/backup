@@ -1,5 +1,5 @@
 use crate::{
-    db::sqlite::{NeedsMigration, SqliteCatalog},
+    db::sqlite::{NeedsMigration, SqliteCatalog, UnsupportedFormat},
     engine::lock::CatalogBusy,
     utils::format::escaped_path,
 };
@@ -11,16 +11,21 @@ use std::{
 
 pub struct BackupDefinition {
     pub name: String,
-    pub migration: Option<String>,
+    /// Why nothing else of the backup is listed: its catalog is of a format
+    /// this release does not open, or is being brought to a newer one.
+    pub note: Option<String>,
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub destinations: Vec<String>,
 }
 
-/// List configured backups in a config directory.
+/// List configured backups in a config directory. A backup whose catalog is
+/// of a format this release does not open is listed with the refusal, as one
+/// that is being brought forward is, and the others are listed all the same.
 ///
 /// # Errors
-/// Returns an error if backup databases cannot be listed or read.
+/// Returns an error if backup databases cannot be listed or read for another
+/// reason than their format.
 pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
     let db_files = get_db_files(config_dir)?;
     let mut backups = Vec::new();
@@ -33,8 +38,13 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
         ));
         let catalog = match SqliteCatalog::open_to_read(&db_file) {
             Ok(catalog) => catalog,
-            // One that is being brought forward right now is busy, no more.
-            Err(err) if err.is::<NeedsMigration>() || err.is::<CatalogBusy>() => {
+            // One that is being brought forward right now is busy, no more;
+            // one of another format is told with its refusal.
+            Err(err)
+                if err.is::<NeedsMigration>()
+                    || err.is::<CatalogBusy>()
+                    || err.is::<UnsupportedFormat>() =>
+            {
                 let note = if err.is::<CatalogBusy>() {
                     "Another command is bringing this catalog to a newer format. Try again \
                      when it has finished."
@@ -44,7 +54,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
                 };
                 backups.push(BackupDefinition {
                     name,
-                    migration: Some(note),
+                    note: Some(note),
                     directories: Vec::new(),
                     files: Vec::new(),
                     destinations: Vec::new(),
@@ -57,7 +67,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
         };
         backups.push(BackupDefinition {
             name,
-            migration: None,
+            note: None,
             directories: catalog.configured_directories()?,
             files: catalog.configured_files()?,
             // By their labels: a stored target is never printed.
@@ -117,6 +127,44 @@ mod tests {
 
         let backups = list(dir.path())?;
         assert_eq!(backups.len(), 1);
+        Ok(())
+    }
+
+    /// A catalog of a format this release does not open is listed with its
+    /// refusal, in the words of the open, and the other backups beside it
+    /// are listed in full.
+    #[test]
+    fn a_catalog_of_another_format_is_listed_with_its_refusal() -> Result<()> {
+        let dir = tempdir()?;
+        for name in ["old", "fresh"] {
+            crate::engine::create::created(crate::engine::create::CreateBackupRequest {
+                name: name.to_string(),
+                config_dir: dir.path().to_path_buf(),
+                directories: vec![PathBuf::from("/srv/data")],
+                files: Vec::new(),
+                destinations: Vec::new(),
+            })?;
+        }
+        let old = dir.path().join("old.db");
+        rusqlite::Connection::open(&old)?.pragma_update(None, "user_version", 45)?;
+        let Err(refusal) = SqliteCatalog::open_to_read(&old) else {
+            return Err(anyhow!("opened a catalog of format 45"));
+        };
+
+        let backups = list(dir.path())?;
+        let listed = |name: &str| {
+            backups
+                .iter()
+                .find(|backup| backup.name == name)
+                .ok_or_else(|| anyhow!("{name} is not listed"))
+        };
+        assert_eq!(backups.len(), 2);
+        let old = listed("old")?;
+        assert_eq!(old.note.as_deref(), Some(refusal.to_string().as_str()));
+        assert_eq!(old.directories, Vec::<PathBuf>::new());
+        let fresh = listed("fresh")?;
+        assert_eq!(fresh.note, None);
+        assert_eq!(fresh.directories, vec![PathBuf::from("/srv/data")]);
         Ok(())
     }
 

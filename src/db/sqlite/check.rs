@@ -24,7 +24,59 @@ pub(super) fn catalog(conn: &Connection) -> Result<()> {
 
 fn check(conn: &Connection) -> Result<()> {
     check_history(conn)?;
+    check_recipients(conn)?;
     check_packs(conn)
+}
+
+/// The most recipients a backup has: the founding one and 15 more.
+const MAX_RECIPIENTS: i64 = 16;
+/// How many recipients there are, and how many have no slot. At most a
+/// few rows, read whole.
+pub(super) const RECIPIENT_COUNTS: &str =
+    "SELECT count(*), count(*) FILTER (WHERE slot IS NULL) FROM Recipients";
+/// The recipient without a slot.
+pub(super) const FOUNDING_RECIPIENT: &str =
+    "SELECT public_key, state FROM Recipients WHERE slot IS NULL";
+/// The first live key in a range that is retired with encodings, or that
+/// lacks a wrap for an active recipient.
+pub(super) const INVALID_KEY: &str = "SELECT k.key_id, k.retired FROM Keys AS k
+    WHERE k.key_id BETWEEN ?1 AND ?2
+      AND CASE WHEN k.retired = 1 THEN EXISTS (
+          SELECT 1 FROM Encodings AS e WHERE e.key_id = k.key_id
+      ) ELSE EXISTS (
+          SELECT 1 FROM Recipients AS r
+          WHERE r.state = 'active' AND NOT EXISTS (
+              SELECT 1 FROM KeyWraps AS w
+              WHERE w.key_id = k.key_id AND w.recipient_id = r.recipient_id
+          )
+      ) END
+    ORDER BY k.key_id LIMIT 1";
+
+/// One recipient has no slot: the founding one, whose key is the backup's
+/// public key, and which is active. Every other has its slot, and there are
+/// at most 16.
+fn check_recipients(conn: &Connection) -> Result<()> {
+    let (count, without_slot): (i64, i64) =
+        conn.query_row(RECIPIENT_COUNTS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    ensure!(
+        count <= MAX_RECIPIENTS,
+        "The catalog has {count} recipients, more than {MAX_RECIPIENTS}"
+    );
+    ensure!(
+        without_slot == 1,
+        "{without_slot} recipients have no slot: only the founding one has none"
+    );
+    let (key, state): (Vec<u8>, String) =
+        conn.query_row(FOUNDING_RECIPIENT, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    ensure!(
+        key.as_slice() == public_key_in(conn)?.as_bytes().as_slice(),
+        "The recipient without a slot is not the backup's public key"
+    );
+    ensure!(
+        state == "active",
+        "The founding recipient is {state}, not active"
+    );
+    Ok(())
 }
 
 fn check_history(conn: &Connection) -> Result<()> {
@@ -82,40 +134,18 @@ fn check_packs(conn: &Connection) -> Result<()> {
     })?;
     pack_extents(conn)?;
 
-    let recipient = public_key_in(conn)?;
     pages(conn, "Keys", "key_id", |first, last| {
         // Encodings keep their key live. Restore can only use keys that have
-        // not been retired, and every live key needs all its wraps.
+        // not been retired, and every live key needs a wrap for each active
+        // recipient (the founding one among them). One being added or
+        // removed is not owed one: a stopped edit still publishes.
         let invalid: Option<(i64, bool)> = conn
-            .prepare_cached(
-                "SELECT k.key_id, k.retired FROM Keys AS k
-                 WHERE k.key_id BETWEEN ?1 AND ?2
-                   AND CASE WHEN k.retired = 1 THEN EXISTS (
-                       SELECT 1 FROM Encodings AS e WHERE e.key_id = k.key_id
-                   ) ELSE (
-                       NOT EXISTS (
-                           SELECT 1 FROM Recipients AS r
-                           JOIN KeyWraps AS w USING (recipient_id)
-                           WHERE r.public_key = ?3 AND w.key_id = k.key_id
-                       )
-                       OR EXISTS (
-                           SELECT 1 FROM Recipients AS r
-                           WHERE NOT EXISTS (
-                               SELECT 1 FROM KeyWraps AS w
-                               WHERE w.key_id = k.key_id AND w.recipient_id = r.recipient_id
-                           )
-                       )
-                   ) END
-                 ORDER BY k.key_id LIMIT 1",
-            )?
-            .query_row(
-                params![first, last, recipient.as_bytes().as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .prepare_cached(INVALID_KEY)?
+            .query_row(params![first, last], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         if let Some((id, retired)) = invalid {
             ensure!(!retired, "Retired key {id} still has encodings");
-            anyhow::bail!("Live key {id} has no wrap for a recipient");
+            anyhow::bail!("Live key {id} has no wrap for an active recipient");
         }
         Ok(())
     })?;

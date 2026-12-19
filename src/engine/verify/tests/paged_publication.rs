@@ -1330,3 +1330,125 @@ async fn paged_publication_bad_pending_head_is_local() -> Result<()> {
     assert_eq!(generations_at(&fx, 1, "heads")?, [1, 2]);
     Ok(())
 }
+
+/// The kept head of an attempt that a recipient's slot was given to when
+/// it was made (a slot the catalog does not give now) is the head resume
+/// sends, not one made again from the catalog, and it is acknowledged.
+#[tokio::test]
+async fn paged_publication_resume_sends_the_head_the_attempt_kept() -> Result<()> {
+    use crate::engine::catalog_pages::{
+        head::Head,
+        slot::{SLOT_LEN, Slot},
+    };
+
+    let fx = setup(1).await?;
+    let [pending] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("one attempt"))?;
+    let (generation, id) = (pending.generation, pending.publication.dest_id);
+    let kept = kept_path(&fx, generation, id, "head");
+    let made = fs::read(&kept)?;
+    assert_eq!(blake3::hash(&made).as_bytes(), &pending.publication.head);
+    let key = &fx.keys.catalog_key;
+    let ident = fx
+        .catalog()?
+        .destinations()?
+        .first()
+        .and_then(|dest| dest.ident)
+        .context("no marker")?;
+    let head = Head::decode(key, &made, Generation::new(generation)?, ident)?;
+    let with_slot = head.encode(key, &[Slot([5; SLOT_LEN])])?;
+    assert_ne!(with_slot, head.encode(key, &[])?);
+    fs::write(&kept, &with_slot)?;
+    {
+        let _lock = fx.lock()?;
+        let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        db.execute(
+            "UPDATE PublicationHeads SET head_digest = ?1 WHERE gen = ?2 AND dest_id = ?3",
+            rusqlite::params![
+                blake3::hash(&with_slot).as_bytes().to_vec(),
+                i64::try_from(generation)?,
+                id
+            ],
+        )?;
+    }
+    let report = repair(&fx).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [i64::try_from(generation)?]);
+    assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+    let dest = fx.dests.first().context("one disk")?;
+    let sent = fs::read(namespace_dir(dest)?.join(format!("heads/{generation}")))?;
+    assert_eq!(sent, with_slot);
+    assert!(!kept.exists());
+    Ok(())
+}
+
+/// A kept head that is missing, or of other bytes than the digest the
+/// attempt recorded, leaves the attempt's bytes lost: resume gives it up
+/// without sending a head, and the next publication succeeds.
+#[tokio::test]
+async fn paged_publication_lost_kept_head_gives_the_attempt_up() -> Result<()> {
+    for missing in [true, false] {
+        let fx = setup(2).await?;
+        let [first, second] = stop_after_keep(&fx)
+            .await?
+            .try_into()
+            .map_err(|_| anyhow!("two attempts"))?;
+        let path = kept_path(&fx, 2, first.publication.dest_id, "head");
+        if missing {
+            fs::remove_file(&path)?;
+        } else {
+            let mut bytes = fs::read(&path)?;
+            *bytes.last_mut().context("empty head")? ^= 1;
+            fs::write(&path, bytes)?;
+        }
+        let expected = kept_objects(&fx, &[second])?;
+        let report = repair(&fx).await?;
+        assert!(
+            report.troubles.is_empty(),
+            "{missing}: {:?}",
+            report.troubles
+        );
+        assert_eq!(acked(&fx)?, [3, 2], "{missing}");
+        assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+        assert_eq!(generations_at(&fx, 0, "heads")?, [1, 3], "{missing}");
+        for (path, bytes) in expected {
+            assert_eq!(fs::read(path)?, bytes);
+        }
+    }
+    Ok(())
+}
+
+/// The sweep that follows a resume keeps the head of an attempt still
+/// pending and removes the head of one that was settled; the pending one's
+/// goes once it is settled too.
+#[tokio::test]
+async fn paged_publication_sweep_keeps_the_head_of_a_pending_attempt() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = setup(2).await?;
+    let [first, second] = stop_after_keep(&fx)
+        .await?
+        .try_into()
+        .map_err(|_| anyhow!("two attempts"))?;
+    let head = |attempt: PendingPagedPublication| {
+        kept_path(&fx, attempt.generation, attempt.publication.dest_id, "head")
+    };
+    assert!(head(first).exists() && head(second).exists());
+    let manifest = kept_path(&fx, 2, first.publication.dest_id, "manifest");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000))?;
+    if fs::File::open(&manifest).is_err() {
+        let report = repair(&fx).await?;
+        assert!(!report.troubles.is_empty());
+        assert_eq!(fx.catalog()?.pending_paged_publications()?, [first]);
+        assert!(head(first).exists());
+        assert!(!head(second).exists());
+    }
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600))?;
+    let report = repair(&fx).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [2, 2]);
+    assert!(!head(first).exists() && !head(second).exists());
+    Ok(())
+}

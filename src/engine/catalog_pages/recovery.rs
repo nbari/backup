@@ -7,13 +7,14 @@ use crate::{
         spool::{Scratch, Spooled},
     },
     utils::{
-        crypto::BackupKeys,
+        crypto::Identity,
         hash::{BlobDigest, BlobDigester},
     },
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use rusqlite::{Connection, params};
 use std::{fs::File, io, os::unix::fs::FileExt as _};
+use x25519_dalek::StaticSecret;
 
 const SCHEMA: &str = "
     CREATE TABLE Runs (
@@ -38,11 +39,12 @@ tokio::task_local! {
 pub(crate) async fn assemble(
     store: &impl BlobStore,
     head: Head,
-    keys: &BackupKeys,
+    identity: &Identity,
+    private_key: &StaticSecret,
     scratch: &Scratch,
     mut file: File,
 ) -> Result<File> {
-    let namespace = Namespace::of(&keys.public_key);
+    let namespace = Namespace::of(&identity.public_key);
     let at = ManifestAt {
         namespace: &namespace,
         destination: head.destination,
@@ -55,7 +57,7 @@ pub(crate) async fn assemble(
         scratch,
     )
     .await?;
-    let manifest = Manifest::open(&sealed, head.manifest, &keys.private_key, at, scratch)?;
+    let manifest = Manifest::open(&sealed, head.manifest, private_key, at, scratch)?;
     drop(sealed);
     let image = manifest.image();
     let grouped = group_runs(&manifest, scratch)?;
@@ -68,7 +70,7 @@ pub(crate) async fn assemble(
             scratch,
         )
         .await?;
-        let plain = open_piece(&sealed, piece, &keys.private_key, at.namespace, scratch)?;
+        let plain = open_piece(&sealed, piece, private_key, at.namespace, scratch)?;
         place(&grouped.db, &file, index, piece, &plain)?;
     }
     let size = u64::from(image.pages) * u64::from(PAGE_SIZE);
@@ -83,7 +85,7 @@ pub(crate) async fn assemble(
         digest.len == size && digest.hash == image.digest,
         "recovered catalog image digest differs"
     );
-    head.verify_image(&keys.catalog_key, &digest.hash)?;
+    head.verify_image(&identity.catalog_key, &digest.hash)?;
     Ok(file)
 }
 

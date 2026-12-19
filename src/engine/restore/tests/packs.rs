@@ -220,7 +220,7 @@ async fn a_chunk_can_use_another_encoding_when_its_first_key_cannot_open() -> Re
     let scratch = Scratch::new(&fx.cfg);
     let mut builder = PackBuilder::new(&scratch)?;
     builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
     let dests = fx.destination_ids()?;
     let intents = catalog.propose_pack(&proposal, &dests)?;
     let [intent] = intents.as_slice() else {
@@ -476,7 +476,7 @@ async fn pack_chunks_at(
     for chunk in chunks {
         builder.push(chunk, &fx.naming_key)?;
     }
-    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
     let dests = fx.destination_ids()?;
     let id = *dests.get(index).context("missing destination id")?;
     let dest = fx.dests.get(index).context("missing destination path")?;
@@ -1705,7 +1705,7 @@ async fn a_new_intent_only_pack_counts_as_restore_progress() -> Result<()> {
     plan.take_pack(&first)?;
     let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
     builder.push(bytes, &fx.naming_key)?;
-    let (_, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (_, proposal) = builder.finish(&[catalog.public_key()?])?;
     catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     assert_eq!(plan.refresh(1)?, Some(true));
     let found = plan.peek_pack()?.context("new off-record pack")?;
@@ -1725,7 +1725,7 @@ async fn an_unchanged_off_record_failure_is_tried_only_once() -> Result<()> {
     let catalog = fx.catalog()?;
     let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
     builder.push(bytes, &fx.naming_key)?;
-    let (_, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (_, proposal) = builder.finish(&[catalog.public_key()?])?;
     let intent = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let hash = intent.first().context("intent")?.hash;
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1957,7 +1957,7 @@ async fn recovered_restore_replans_from_a_newer_authenticated_catalog() -> Resul
     let catalog = fx.catalog()?;
     let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
     builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
     let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let intent = intents.first().context("replacement intent")?;
     store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
@@ -2015,7 +2015,7 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
     let catalog = fx.catalog()?;
     let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
     builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
     let second_id = *fx.destination_ids()?.get(1).context("second id")?;
     let intents = catalog.propose_pack(&proposal, &[second_id])?;
     let intent = intents.first().context("replacement intent")?;
@@ -2127,7 +2127,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
         let catalog = SqliteCatalog::open(&writer_a.join("t.db"))?;
         let mut builder = PackBuilder::new(&Scratch::new(&writer_a))?;
         builder.push(content, &fx.naming_key)?;
-        let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+        let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
         let id = *fx
             .destination_ids()?
             .first()
@@ -2150,7 +2150,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
     let catalog = SqliteCatalog::open(&writer_b.join("t.db"))?;
     let mut builder = PackBuilder::new(&Scratch::new(&writer_b))?;
     builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
     let id = *fx
         .destination_ids()?
         .get(1)
@@ -2268,7 +2268,7 @@ async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
         let catalog = fx.catalog()?;
         let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
         builder.push(content, &fx.naming_key)?;
-        let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+        let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
         let id = *ids.get(stage).context("destination id")?;
         let intents = catalog.propose_pack(&proposal, &[id])?;
         let intent = intents.first().context("replacement intent")?;
@@ -2390,7 +2390,7 @@ async fn a_new_catalog_does_not_reuse_a_cached_numeric_pack_key() -> Result<()> 
     let catalog = fx.catalog()?;
     let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
     builder.push(second_bytes, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
     let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let intent = intents.first().context("replacement intent")?;
     store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
@@ -2450,7 +2450,7 @@ async fn restore_skips_a_pack_whose_wrap_disappeared_after_selection() -> Result
     let catalog = fx.catalog()?;
     let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
     builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
     let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let intent = intents.first().context("alternate encoding intent")?;
     let dest = fx.dests.first().context("destination")?;

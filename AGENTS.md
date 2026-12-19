@@ -62,27 +62,36 @@ A content id is a `utils::hash::ContentId` (32 bytes) end to end, and the
 catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 `src/db/sqlite.rs`. Use lowercase hex (`to_hex`) for textual output.
 
-A catalog format change bumps `CATALOG_FORMAT` in `src/db/sqlite.rs`.
-`OLDEST_FORMAT` is frozen at 45, the format of 0.5.0 (`OLDEST_RELEASE`), the
-first release meant for real backups: a format change never moves it.
-Append one step per format to `MIGRATIONS` in
-`src/db/sqlite/migrate.rs`, name its first release and embed the new schema with
-`include_str!`. Keep shipped steps and schemas fixed. Keep the catalog mark,
-`Config(name, value)` and the base64 encoding of its 32-byte `public_key`
-fixed so recovery can identify other backups across releases.
+The project is a prototype with no users. A catalog format change bumps
+`CATALOG_FORMAT` and `OLDEST_FORMAT` in `src/db/sqlite.rs` together, with no
+migration step: a catalog of another format is refused, and a backup made by
+an earlier release is made again with `backup new`. Name the first release
+that writes the format in `OLDEST_RELEASE` (`src/db/sqlite/migrate.rs`) and
+embed the new schema with `include_str!`. The migration runner (`MIGRATIONS`,
+empty while the two formats coincide) stays for the day formats have to be
+carried forward. Heads and catalog envelopes follow the same rule: one
+format of each is read and written. An envelope of another format is
+refused by its format byte. A head is refused by its length first:
+admission, verify and prune read only the lengths of a head of format 3
+(`HEAD_LENGTHS`) and refuse any other as a head they cannot read, without
+naming a format. Only recovery names an earlier head: it also reads the 145
+bytes of a head of format 2 (`EARLIER_FORMAT_LEN`, 0.5.0) to refuse it by
+that format, and a 113-byte whole-file head is refused as "recovery needs
+a paged publication". A head of a length of format 3 with another format
+byte is refused by that byte. Keep the catalog mark, `Config(name, value)`
+and the base64 encoding of its 32-byte `public_key` fixed so recovery can
+identify other backups across releases: `recovery_public_key` reads them
+from every marked catalog of format `IDENTITY_FORMAT` (45, the first with
+them) or later, a format this release does not open included, so an
+unrelated catalog of an earlier release does not stop a recovery and one
+of the same backup does.
 
-Generate the schema with the ignored `migration_write_catalog_fixture` test.
-While the oldest and current formats coincide it also builds the oldest
-catalog and its expected listing through the engine; leave `format-45.db` as
-it is, the catalog 0.5.0 writes. It refuses a changed
-schema at an existing number. The listing ends with every row of every
-table of that catalog. Add a test that brings a copy of the oldest
-fixture to the new step's source, applies the step, checks the new schema,
-compares the listing but for the tables the step changed (`compare` in
-`src/db/sqlite/migrate/fixture.rs`) and reads the rows it moved. Use the runner's rebuild helpers for table
-changes. Copy rows inside the step's transaction, using a primary-key cursor
-when needed to bound memory. Derived state such as `StatCache` can be emptied
-and filled by the next run.
+Regenerate the schema and oldest-catalog fixtures with the ignored
+`migration_write_catalog_fixture` test. It removes the fixtures of formats
+below `OLDEST_FORMAT`, writes `schema-<N>.sql` (it refuses a changed schema
+at an existing number) and, while the oldest and current formats coincide,
+builds the oldest catalog `format-<N>.db` and its expected listing through
+the engine. The listing ends with every row of every table of that catalog.
 
 A new catalog table or column is classified in `engine::export::inventory`
 (exported or left out, and why) in the commit that adds it; the inventory test
@@ -575,8 +584,9 @@ directory others can write is not protected against them.
 `export` (`src/engine/export`) writes a browse-only copy of a backup's history:
 a new SQLite file with a schema and a format number of its own (`build`),
 made from one snapshot of the catalog. It opens the catalog with
-`open_to_read` (the shared reader lock, no writer lock: a run at work goes on,
-and 75 while a migration holds the reader lock) and builds the export in a
+`open_to_read` (the shared reader lock, no writer lock: a run at work goes on;
+when `MIGRATIONS` has steps (none today), 75 while a migration holds the
+reader lock) and builds the export in a
 private scratch directory through `open_work`, in one transaction, reading
 the entries through `idx_entries_path_history` a row at a time with no
 temporary b-tree (its plan test). Only columns `inventory` marks exported go
@@ -639,8 +649,12 @@ live pages from inherited pieces to meet those bounds.
 
 `record_paged_publication` records each manifest, state digest, head and
 reuse baseline, and the generation's shared image commitment. The private
-`.{name}.publish` directory keeps the synced pending manifests and pieces
-and the state files of pending and credited generations. `send_piece`
+`.{name}.publish` directory keeps the synced pending heads, manifests and
+pieces and the state files of pending and credited generations. A pending
+head is kept as it was made (`{generation}.{dest}.head`): resume sends
+those bytes once their BLAKE3 matches the digest the attempt recorded,
+never a head made again from the catalog, whose recipients can change in
+the meantime. `send_piece`
 reads and hashes shared kept ciphertext once and sends it with up to four
 creates in flight. Each destination confirms its new pieces, manifest and
 head in that order before `acknowledge` raises the floor and gives credit
@@ -846,9 +860,11 @@ admission. `without_latest_catalog` checks the latest version by the seal rule.
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `prune`, `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`
-take it themselves. Under that lock, a writing command brings a supported
-older catalog forward before opening it. Migration takes the exclusive
-`{name}.read` lock and keeps a pre-migration SQLite copy as
+take it themselves. When `MIGRATIONS` has steps (none today), a writing
+command brings a supported older catalog forward under that lock before
+opening it: the migration takes the exclusive `{name}.read` lock (a
+reader holding it makes the command exit with 75, or wait with `--wait`)
+and keeps a pre-migration SQLite copy as
 `{name}.db.format-{N}`. Both names are excluded from scans, and both files
 are given to the catalog's owner when root makes them. A restore does not
 write over the reader lock. Connections from
@@ -857,8 +873,10 @@ lifetime, including pooled connections and scratch attachments. They leave
 the catalog's journal mode as it is. A reader that uses the immutable mode
 in an unwritable directory can continue when the lock file cannot be
 opened. Leave the reader and writer lock files in place. Private images use
-no reader lock. Recovery migrates a fetched image in staging and records the
-commitment it fetched. Restore uses replan images in its starting format.
+no reader lock. When `MIGRATIONS` has steps (none today), recovery migrates
+a fetched image in staging and records the commitment it fetched; today it
+refuses a fetched image of another format and installs nothing. Restore
+uses replan images in its starting format.
 A `verify` that finds a copy missing fails, like a repair that cannot supply
 an owed chunk. Work that can go on
 without its caller (a spawned task, a `spawn_blocking` closure) owns a share of

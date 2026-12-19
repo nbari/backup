@@ -51,7 +51,7 @@ impl Fixture {
         Plans::build(
             frozen,
             states,
-            &self.public,
+            &[self.public],
             &self.namespace,
             &self.scratch,
             |piece, _| {
@@ -75,7 +75,7 @@ impl Fixture {
             manifest: sealed,
             state,
             ..
-        } = plan.finish(index, &self.public, at, &self.scratch)?;
+        } = plan.finish(index, &[self.public], at, &self.scratch)?;
         Ok((
             Manifest::open(&sealed, sealed.digest(), &self.secret, at, &self.scratch)?,
             State::open(

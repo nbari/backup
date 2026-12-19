@@ -32,14 +32,17 @@ pub(crate) struct Migration {
 }
 
 // Entry i writes OLDEST_FORMAT + i + 1. A shipped entry and its schema stay fixed.
-const OLDEST_RELEASE: &str = "0.5.0";
+// No step is shipped: the oldest format is the current one, and a catalog of
+// another format is refused. The runner stays for the day formats have to be
+// carried forward.
+const OLDEST_RELEASE: &str = "0.5.1";
 const MIGRATIONS: [Migration; 0] = [];
 const _: () = assert!(MIGRATIONS.len() as u64 == (CATALOG_FORMAT - OLDEST_FORMAT).cast_unsigned());
-// Keep the rebuild entry points checked in builds before the first step ships.
+// Keep the rebuild entry points checked in builds while no step is shipped.
 const _: Step = |tx, rebuild| rebuild.tables(tx, |tables| tables.table("", |_, _| Ok(())));
 
 const SCHEMAS: [&str; MIGRATIONS.len() + 1] = [include_str!(
-    "../../../tests/fixtures/catalog/schema-45.sql"
+    "../../../tests/fixtures/catalog/schema-46.sql"
 )];
 
 #[derive(Clone, Copy)]
@@ -298,8 +301,8 @@ pub(crate) struct Rebuild<'a> {
 }
 
 impl Rebuild<'_> {
-    // The first shipped step will use these helpers. They are also used by
-    // the migrations exercised in tests.
+    // A shipped step uses these helpers. They are also used by the migrations
+    // exercised in tests.
     pub(crate) fn tables(
         &self,
         tx: &Transaction<'_>,

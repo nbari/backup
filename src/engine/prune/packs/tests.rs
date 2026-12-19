@@ -117,7 +117,7 @@ impl Backup {
         for chunk in chunks {
             builder.push(chunk, &keys.naming_key)?;
         }
-        let (spool, proposal) = builder.finish(&key)?;
+        let (spool, proposal) = builder.finish(&[key])?;
         let dests = catalog.destinations()?;
         let ids: Vec<_> = dests.iter().map(|d| d.id).collect();
         for (dest, intent) in dests.iter().zip(catalog.propose_pack(&proposal, &ids)?) {
@@ -1081,7 +1081,7 @@ async fn live_prune_reconciles_and_removes_a_stopped_first_pack_put() -> Result<
     let mut builder = PackBuilder::new(&scratch)?;
     builder.push(DEAD, &backup.keys()?.naming_key)?;
     let public = catalog.public_key()?;
-    let (spool, proposal) = builder.finish(&public)?;
+    let (spool, proposal) = builder.finish(&[public])?;
     let store = Store::open(place.kind, &place.target, &Namespace::of(&public))?.context("disk")?;
     catalog.propose_pack(&proposal, &[place.id])?;
     store_pack(&store, &spool).await?;

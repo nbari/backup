@@ -90,7 +90,6 @@ pub(super) fn for_scan(
         publisher.recorder.clone(),
         ready.targets.clone(),
         Sealing {
-            public_key: publisher.public_key,
             naming_key: naming_key.clone(),
             scratch: publisher.scratch.clone(),
         },
@@ -823,7 +822,7 @@ impl PackRun {
     fn start_writers(self: &Arc<Self>, workers: usize, stop: Option<&Stop>) -> Result<PackWriters> {
         let (pool, receiver) = PackPool::new(
             self.sealing.scratch.clone(),
-            self.sealing.public_key,
+            self.catalog.wrap_recipients()?.into(),
             workers,
             QUEUED_PACKS,
         );

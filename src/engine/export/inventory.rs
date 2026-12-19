@@ -45,7 +45,7 @@ const fn to(to: &'static str) -> Disposition {
     }
 }
 
-/// The tables of catalog format 45, each with every one of its columns.
+/// The tables of catalog format 46, each with every one of its columns.
 pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     // Marker identities and head digests of removed destinations.
     (
@@ -291,9 +291,17 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("recovered", Left(E)),
         ],
     ),
+    // Key material and its state: the recipients' public keys, the slots
+    // that carry the naming and catalog keys to them, and whether each is
+    // being added, active or being removed.
     (
         "Recipients",
-        &[("recipient_id", Left(K)), ("public_key", Left(K))],
+        &[
+            ("recipient_id", Left(K)),
+            ("public_key", Left(K)),
+            ("state", Left(K)),
+            ("slot", Left(K)),
+        ],
     ),
     // Inode, device and change time, link counts: derived state.
     (

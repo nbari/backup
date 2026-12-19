@@ -2231,7 +2231,7 @@ async fn a_head_published_during_the_marker_read_after_the_answer_is_seen() -> R
 
 /// A recovery reads the source's marker whole, with no other request: a
 /// store that answers a read of the marker and refuses a HEAD of it is
-/// recovered from, as 0.5.0 recovered from it. The marker is read when the
+/// recovered from. The marker is read when the
 /// destination is selected, in the look once the catalog is staged, and in
 /// the look after the answer.
 #[tokio::test]

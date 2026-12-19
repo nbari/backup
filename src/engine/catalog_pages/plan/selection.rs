@@ -107,7 +107,7 @@ fn group(db: &Connection) -> Result<()> {
 
 pub(super) struct Stage<'a, F> {
     pub(super) frozen: &'a Frozen,
-    pub(super) recipient: &'a PublicKey,
+    pub(super) recipients: &'a [PublicKey],
     pub(super) namespace: &'a Namespace,
     pub(super) scratch: &'a Scratch,
     pub(super) keep: &'a mut F,
@@ -164,7 +164,7 @@ impl<F: FnMut(Piece, &Spooled) -> Result<()>> Stage<'_, F> {
             {
                 self.frozen.load_page(page, dest)?;
             }
-            let (piece, sealed) = seal_piece(bytes, self.recipient, self.namespace, self.scratch)?;
+            let (piece, sealed) = seal_piece(bytes, self.recipients, self.namespace, self.scratch)?;
             (self.keep)(piece, &sealed)?;
             let id = register_piece(db, piece)?;
             db.prepare_cached("INSERT INTO Batches VALUES (?1, ?2)")?

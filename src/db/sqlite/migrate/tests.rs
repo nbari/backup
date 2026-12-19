@@ -230,7 +230,7 @@ fn migration_resumes_from_last_committed_format() -> Result<()> {
 fn migration_refuses_wrong_formats_and_bad_source_without_a_copy() -> Result<()> {
     let _test = test_formats(TWO_STEPS);
     for (sql, message) in [
-        ("PRAGMA user_version=42", "intermediate release"),
+        ("PRAGMA user_version=42", "make it again with `backup new`"),
         ("PRAGMA user_version=46", "newer release"),
         (
             "PRAGMA application_id=0; CREATE TABLE BackupVersions(id)",
@@ -598,6 +598,8 @@ async fn migration_show_and_dry_run_and_read_only_edit() -> Result<()> {
     let current = path.with_file_name("current.db");
     fs::write(path.with_file_name("t.db.format-reserved.db"), b"reserved")?;
     super::super::create_metadata_schema(&current)?;
+    // The catalog that is current under the formats of this test.
+    Connection::open(&current)?.pragma_update(None, "user_version", TWO_STEPS.current)?;
     // Pre-existing locks are reusable and no command should need to create
     // or change one to refuse the older format.
     drop(reader_lock(&path, false)?);
@@ -609,12 +611,12 @@ async fn migration_show_and_dry_run_and_read_only_edit() -> Result<()> {
     assert!(
         backups
             .iter()
-            .any(|entry| entry.name == "t" && entry.migration.is_some())
+            .any(|entry| entry.name == "t" && entry.note.is_some())
     );
     assert!(
         backups
             .iter()
-            .any(|entry| entry.name == "current" && entry.migration.is_none())
+            .any(|entry| entry.name == "current" && entry.note.is_none())
     );
     let err = refusal(edit(EditBackupRequest {
         name: "t".to_owned(),
@@ -735,7 +737,7 @@ async fn migration_wait_retries_the_reader_lock() -> Result<()> {
 
 #[test]
 fn migration_recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
-    use super::super::{RECOVERY_PUBLIC_KEY, recovery_public_key};
+    use super::super::{IDENTITY_FORMAT, RECOVERY_PUBLIC_KEY, recovery_public_key};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("t.db");
     super::super::create_metadata_schema(&path)?;
@@ -764,17 +766,20 @@ fn migration_recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
     assert_eq!(stored, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
     tx.commit()?;
     super::super::assert_indexed_queries(&conn, [("recovery public key", RECOVERY_PUBLIC_KEY)])?;
+    // The bound is the first format of the fixed key row (0.5.0), below the
+    // oldest format this release opens, whatever the formats table says.
+    assert_eq!(IDENTITY_FORMAT, 45);
     let _test = test_formats(TWO_STEPS);
-    for format in [43, 44, 45, 46] {
+    for format in [IDENTITY_FORMAT, CATALOG_FORMAT, CATALOG_FORMAT + 1] {
         conn.pragma_update(None, "user_version", format)?;
         let expected = fs::read(&path)?;
         assert_eq!(recovery_public_key(&path)?, key);
         assert_eq!(fs::read(&path)?, expected);
         assert!(!path.with_extension("read").exists());
     }
-    conn.pragma_update(None, "user_version", 42)?;
+    conn.pragma_update(None, "user_version", IDENTITY_FORMAT - 1)?;
     assert!(recovery_public_key(&path).is_err());
-    conn.pragma_update(None, "user_version", 43)?;
+    conn.pragma_update(None, "user_version", IDENTITY_FORMAT)?;
     conn.pragma_update(None, "application_id", 0)?;
     assert!(recovery_public_key(&path).is_err());
     Ok(())
@@ -851,7 +856,7 @@ fn migration_show_lists_a_catalog_that_is_being_brought_forward() -> Result<()> 
     let backups = crate::engine::show::list(dir.path())?;
     assert_eq!(backups.len(), 2);
     for backup in &backups {
-        let note = backup.migration.as_deref();
+        let note = backup.note.as_deref();
         if backup.name == "t" {
             assert!(note.is_some_and(|note| note.contains("Another command")));
         } else {

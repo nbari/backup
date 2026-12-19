@@ -43,8 +43,8 @@ fn pages_round_trip_in_image_order() -> Result<()> {
     let first = vec![0x41; PAGE_SIZE as usize];
     let second = vec![0x42; PAGE_SIZE as usize];
     let pages = [first.clone(), second.clone()].concat();
-    let (piece, sealed) = seal_piece(&pages, &public, &namespace, &scratch)?;
-    let (other, sealed_again) = seal_piece(&pages, &public, &namespace, &scratch)?;
+    let (piece, sealed) = seal_piece(&pages, &[public], &namespace, &scratch)?;
+    let (other, sealed_again) = seal_piece(&pages, &[public], &namespace, &scratch)?;
     assert_ne!(piece.sealed, other.sealed);
     assert_eq!(
         open_piece(&sealed_again, other, &recipient, &namespace, &scratch)?.in_memory(),
@@ -53,7 +53,7 @@ fn pages_round_trip_in_image_order() -> Result<()> {
     let image_order = [second, first].concat();
     let image = image(&image_order)?;
     let runs = [run(0, 1, 1), run(0, 0, 1)];
-    let manifest = seal_manifest(image, &[piece], 2, runs.map(Ok), &public, at, &scratch)?;
+    let manifest = seal_manifest(image, &[piece], 2, runs.map(Ok), &[public], at, &scratch)?;
     let opened = Manifest::open(&manifest, manifest.digest(), &recipient, at, &scratch)?;
     assert_eq!(opened.image(), image);
     assert_eq!(opened.pieces().collect::<Result<Vec<_>>>()?, [piece]);
@@ -83,7 +83,7 @@ fn a_sealed_piece_does_not_contain_its_pages_in_plaintext() -> Result<()> {
         .update(b"catalog page fixture")
         .finalize_xof()
         .fill(&mut page);
-    let (_, sealed) = seal_piece(&page, &public, &namespace, &scratch)?;
+    let (_, sealed) = seal_piece(&page, &[public], &namespace, &scratch)?;
     let mut bytes = Vec::new();
     sealed.write_to(&mut bytes)?;
     let canary = page.get(..32).ok_or_else(|| anyhow!("short page"))?;
@@ -101,7 +101,7 @@ fn piece_context_includes_kind_namespace_and_identity() -> Result<()> {
     let other_namespace = Namespace::of(&PublicKey::from([8; 32]));
     let at = location(&namespace)?;
     let pages = vec![0; PAGE_SIZE as usize];
-    let (piece, sealed) = seal_piece(&pages, &public, &namespace, &scratch)?;
+    let (piece, sealed) = seal_piece(&pages, &[public], &namespace, &scratch)?;
     assert!(
         error(open_piece(
             &sealed,
@@ -161,13 +161,13 @@ fn manifest_context_includes_namespace_destination_and_generation() -> Result<()
     let other_namespace = Namespace::of(&PublicKey::from([8; 32]));
     let at = location(&namespace)?;
     let pages = vec![0; PAGE_SIZE as usize];
-    let (piece, _) = seal_piece(&pages, &public, &namespace, &scratch)?;
+    let (piece, _) = seal_piece(&pages, &[public], &namespace, &scratch)?;
     let manifest = seal_manifest(
         image(&pages)?,
         &[piece],
         1,
         [Ok(run(0, 0, 1))],
-        &public,
+        &[public],
         at,
         &scratch,
     )?;
@@ -220,13 +220,13 @@ fn digest_and_length_are_checked_before_opening_and_finality_is_required() -> Re
     let namespace = Namespace::of(&public);
     let at = location(&namespace)?;
     let pages = vec![0; PAGE_SIZE as usize];
-    let (piece, sealed) = seal_piece(&pages, &public, &namespace, &scratch)?;
+    let (piece, sealed) = seal_piece(&pages, &[public], &namespace, &scratch)?;
     let manifest = seal_manifest(
         image(&pages)?,
         &[piece],
         1,
         [Ok(run(0, 0, 1))],
-        &public,
+        &[public],
         at,
         &scratch,
     )?;
@@ -285,8 +285,8 @@ fn digest_and_length_are_checked_before_opening_and_finality_is_required() -> Re
         )
         .is_err()
     );
-    assert!(seal_piece(&[], &public, &namespace, &scratch).is_err());
-    assert!(seal_piece(&[1], &public, &namespace, &scratch).is_err());
+    assert!(seal_piece(&[], &[public], &namespace, &scratch).is_err());
+    assert!(seal_piece(&[1], &[public], &namespace, &scratch).is_err());
     Ok(())
 }
 
@@ -331,7 +331,7 @@ fn open_raw(raw: &[u8], seal_scratch: &Scratch, open_scratch: &Scratch) -> Resul
     let public = PublicKey::from(&recipient);
     let namespace = Namespace::of(&public);
     let at = location(&namespace)?;
-    let sealed = seal(Envelope::Manifest(at), &public, seal_scratch, |out| {
+    let sealed = seal(Envelope::Manifest(at), &[public], seal_scratch, |out| {
         Ok(out.write_all(raw)?)
     })?;
     Manifest::open(&sealed, sealed.digest(), &recipient, at, open_scratch)
@@ -498,7 +498,7 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
         },
         image_commitment: Head::commit_image(&key, generation, &image),
     };
-    let bytes = head.encode(&key)?;
+    let bytes = head.encode(&key, &[])?;
     let destination = head.destination;
     let decoded = Head::decode(&key, &bytes, generation, destination)?;
     assert_eq!(decoded, head);
@@ -511,7 +511,7 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
         destination: [18; 16],
         ..head
     };
-    let sibling_bytes = sibling.encode(&key)?;
+    let sibling_bytes = sibling.encode(&key, &[])?;
     assert_eq!(
         Head::decode(&key, &sibling_bytes, generation, sibling.destination)?,
         sibling
@@ -543,16 +543,20 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
     Ok(())
 }
 
-const PIECE_BYTES: &str = concat!(
+/// A piece, a manifest and a head that an earlier release (0.5.0) published
+/// together: the piece and the manifest are envelopes of format 1, sealed to
+/// the recipient 7…7, and the head is of format 2 under the catalog key 11…11.
+const EARLIER_PIECE_BYTES: &str = concat!(
     "6261636b75705000010d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d197fc2c567dc03ee2aadf0ed86681dac24daa76e83ca55",
     "5875dd3be7376e530602050505050505050505050505341e501685d793ce2ee8e7d3633f959d539b84de2b8399ed7ffc",
     "e410f8bd597a966c8c9f4c3860089d95d3319704248802016f353e810fc7e0aad5447810e6700d367b706cf169609840",
     "868e21726ed9cfc0479bd1",
 );
-const PIECE_DIGEST: &str = "d06c98bfac76239125caacaa27d1ac778eea6c97e2452b55111e4240e0b740f8";
-const PIECE_LENGTH: u64 = 155;
+const EARLIER_PIECE_DIGEST: &str =
+    "d06c98bfac76239125caacaa27d1ac778eea6c97e2452b55111e4240e0b740f8";
+const EARLIER_PIECE_LENGTH: u64 = 155;
 
-const MANIFEST_BYTES: &str = concat!(
+const EARLIER_MANIFEST_BYTES: &str = concat!(
     "6261636b75704d0001111111111111111111111111111111110000000000000007197fc2c567dc03ee2aadf0ed86681d",
     "ac24daa76e83ca555875dd3be7376e5306020606060606060606060606066e423623edbc7a13abf2c2c1744c0621a66c",
     "36a0ec16e910b4eb8b490d39422e8e9559793c93ac52aadff030860928c102018ad0e119f83d00a6eb47cbc7451869a2",
@@ -560,19 +564,19 @@ const MANIFEST_BYTES: &str = concat!(
     "2bfb75d694d9fc77c79d87df371d24ba589a0814c5ee21958d97bcb86b0ccf5c8968e8422e2fafaa0dc698fd57d93917",
     "2aea2b8c9b5a343eae1d01",
 );
-const MANIFEST_DIGEST: &str = "e81f5f91307a16bd59d4355bacb5b43db0814b38410b35fa9a8d055966fef2ef";
-const MANIFEST_LENGTH: u64 = 251;
+const EARLIER_MANIFEST_DIGEST: &str =
+    "e81f5f91307a16bd59d4355bacb5b43db0814b38410b35fa9a8d055966fef2ef";
+const EARLIER_MANIFEST_LENGTH: u64 = 251;
 
-const HEAD_BYTES: &str = concat!(
+const EARLIER_HEAD_BYTES: &str = concat!(
     "6261636b7570680002000000000000000700000000000000031111111111111111111111111111111100000000000000",
     "fbe81f5f91307a16bd59d4355bacb5b43db0814b38410b35fa9a8d055966fef2ef26b62e81f72997eeaf77692f1375aa",
     "7056d96e7a9e646e0b5baf7a9180d676360638de4b5b57c0be8e078b22092cd2bdcb0633a8d2b4700b27d6ada563150c",
     "b8",
 );
-const HEAD_DIGEST: &str = "c7129c23e39de6001ad2362b36fbb737516a6e1457ced7c151f1b9b983792b73";
-const HEAD_LENGTH: u64 = 145;
-
-const IMAGE_DIGEST: &str = "4598e001cd6e4c4fe4aa57bb055c11f1cbe10b3e0def42de0da8ec4036500f6c";
+const EARLIER_HEAD_DIGEST: &str =
+    "c7129c23e39de6001ad2362b36fbb737516a6e1457ced7c151f1b9b983792b73";
+const EARLIER_HEAD_LENGTH: u64 = 145;
 
 fn known_digest(hash: &str, len: u64) -> Result<BlobDigest> {
     let mut bytes = [0; 32];
@@ -580,51 +584,53 @@ fn known_digest(hash: &str, len: u64) -> Result<BlobDigest> {
     Ok(BlobDigest { hash: bytes, len })
 }
 
+/// What an earlier release published is refused by its format, which the
+/// error names: the head of format 2 and the manifest and the piece of
+/// format 1, each read with the digest that names it and the key that
+/// opened it then.
 #[test]
-fn known_piece_manifest_and_head_open_together() -> Result<()> {
+fn objects_of_earlier_formats_are_refused_by_their_format() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path());
     let recipient = StaticSecret::from([7; 32]);
     let namespace = Namespace::of(&PublicKey::from(&recipient));
     let at = location(&namespace)?;
     let key = CatalogKey::from(Zeroizing::new([11; 32]));
-    let head_bytes = hex::decode(HEAD_BYTES)?;
+    let head_bytes = hex::decode(EARLIER_HEAD_BYTES)?;
     assert_eq!(
         BlobDigest::of(&head_bytes),
-        known_digest(HEAD_DIGEST, HEAD_LENGTH)?
+        known_digest(EARLIER_HEAD_DIGEST, EARLIER_HEAD_LENGTH)?
     );
-    let head = Head::decode(&key, &head_bytes, at.generation, at.destination)?;
-    assert_eq!(head.version, 3);
-    assert_eq!(head.destination, at.destination);
-    assert_eq!(
-        head.manifest,
-        known_digest(MANIFEST_DIGEST, MANIFEST_LENGTH)?
+    let err = error(Head::decode(
+        &key,
+        &head_bytes,
+        at.generation,
+        at.destination,
+    ))?;
+    assert!(
+        err.contains("paged head of format 2 is not supported"),
+        "{err}"
     );
-    assert_eq!(head.encode(&key)?, head_bytes);
 
-    let sealed = Spooled::of(hex::decode(MANIFEST_BYTES)?);
-    let manifest = Manifest::open(&sealed, head.manifest, &recipient, at, &scratch)?;
-    assert_eq!(
-        manifest.image(),
-        Image {
-            pages: 1,
-            digest: known_digest(IMAGE_DIGEST, u64::from(PAGE_SIZE))?.hash,
-        }
+    let manifest = known_digest(EARLIER_MANIFEST_DIGEST, EARLIER_MANIFEST_LENGTH)?;
+    let sealed = Spooled::of(hex::decode(EARLIER_MANIFEST_BYTES)?);
+    let err = error(Manifest::open(&sealed, manifest, &recipient, at, &scratch))?;
+    assert!(
+        err.contains("catalog object of format 1 is not supported"),
+        "{err}"
     );
-    head.verify_image(&key, &manifest.image().digest)?;
+    assert!(err.contains("backup new"), "{err}");
+
     let piece = Piece {
-        sealed: known_digest(PIECE_DIGEST, PIECE_LENGTH)?,
+        sealed: known_digest(EARLIER_PIECE_DIGEST, EARLIER_PIECE_LENGTH)?,
         pages: 1,
     };
-    assert_eq!(manifest.pieces().collect::<Result<Vec<_>>>()?, [piece]);
-    assert_eq!(manifest.runs().collect::<Result<Vec<_>>>()?, [run(0, 0, 1)]);
-    let sealed = Spooled::of(hex::decode(PIECE_BYTES)?);
-    let plain = open_piece(&sealed, piece, &recipient, &namespace, &scratch)?;
-    assert_eq!(
-        plain.in_memory(),
-        Some(vec![0x41; PAGE_SIZE as usize].as_slice())
+    let sealed = Spooled::of(hex::decode(EARLIER_PIECE_BYTES)?);
+    let err = error(open_piece(&sealed, piece, &recipient, &namespace, &scratch))?;
+    assert!(
+        err.contains("catalog object of format 1 is not supported"),
+        "{err}"
     );
-    assert_eq!(plain.digest().hash, manifest.image().digest);
     Ok(())
 }
 
@@ -641,14 +647,14 @@ fn a_rewrapped_piece_still_needs_the_original_frame_context() -> Result<()> {
         &public,
         &wrapped_key_context(&envelope.content_id()),
     )?;
-    let fixture = hex::decode(PIECE_BYTES)?;
+    let fixture = hex::decode(PIECE_2_BYTES)?;
     let mut changed = envelope.prefix();
-    let frame_at = changed.len() + ephemeral.len() + wrapped.len();
+    changed.push(1);
     changed.extend_from_slice(&ephemeral);
     changed.extend_from_slice(&wrapped);
     changed.extend_from_slice(
         fixture
-            .get(frame_at..)
+            .get(PIECE_WRAPS_AT + 1 + 2 * WRAP_LEN..)
             .ok_or_else(|| anyhow!("missing envelope"))?,
     );
     let sealed = Spooled::of(changed);
@@ -670,7 +676,7 @@ fn a_full_piece_spills_and_requires_its_last_frame() -> Result<()> {
     let namespace = Namespace::of(&public);
     let mut pages = vec![0; PAGE_SIZE as usize * usize::from(PIECE_PAGES)];
     blake3::Hasher::new().finalize_xof().fill(&mut pages);
-    let (piece, sealed) = seal_piece(&pages, &public, &namespace, &scratch)?;
+    let (piece, sealed) = seal_piece(&pages, &[public], &namespace, &scratch)?;
     assert_eq!(piece.pages, PIECE_PAGES);
     assert!(sealed.in_memory().is_none());
     let plain = open_piece(&sealed, piece, &recipient, &namespace, &scratch)?;
@@ -686,5 +692,317 @@ fn a_full_piece_spills_and_requires_its_last_frame() -> Result<()> {
         ..piece
     };
     assert!(open_piece(&truncated, piece, &recipient, &namespace, &scratch).is_err());
+    Ok(())
+}
+
+fn three() -> ([StaticSecret; 3], [PublicKey; 3]) {
+    let secrets = [7, 9, 21].map(|byte| StaticSecret::from([byte; 32]));
+    let publics = [0, 1, 2].map(|index| match secrets.get(index) {
+        Some(secret) => PublicKey::from(secret),
+        None => PublicKey::from([0; 32]),
+    });
+    (secrets, publics)
+}
+
+/// An object of format 2 sealed to three recipients opens with the private
+/// key of each, not with another; it says its format and its count, and
+/// each wrap more is one ephemeral key and one wrapped key longer.
+#[test]
+fn an_envelope_of_format_2_opens_for_each_of_its_recipients() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path());
+    let (secrets, publics) = three();
+    let namespace = Namespace::of(&publics[0]);
+    let at = location(&namespace)?;
+    let pages = vec![0x41; PAGE_SIZE as usize];
+    let (piece, sealed) = seal_piece(&pages, &publics, &namespace, &scratch)?;
+    let (_, alone) = seal_piece(&pages, &publics[..1], &namespace, &scratch)?;
+    let bytes = sealed.in_memory().context("piece in memory")?;
+    assert_eq!(bytes.get(8), Some(&FORMAT));
+    assert_eq!(bytes.get(8 + 1 + 16), Some(&3));
+    assert_eq!(
+        sealed.digest().len,
+        alone.digest().len + 2 * (32 + WRAPPED_LEN as u64)
+    );
+    let manifest = seal_manifest(
+        image(&pages)?,
+        &[piece],
+        1,
+        [Ok(run(0, 0, 1))],
+        &publics,
+        at,
+        &scratch,
+    )?;
+    for secret in &secrets {
+        let plain = open_piece(&sealed, piece, secret, &namespace, &scratch)?;
+        assert_eq!(plain.digest(), BlobDigest::of(&pages));
+        let opened = Manifest::open(&manifest, manifest.digest(), secret, at, &scratch)?;
+        assert_eq!(opened.image(), image(&pages)?);
+    }
+    let stranger = StaticSecret::from([5; 32]);
+    let err = error(open_piece(&sealed, piece, &stranger, &namespace, &scratch))?;
+    assert!(
+        err.contains("cannot unwrap the catalog object key"),
+        "{err}"
+    );
+    let err = error(Manifest::open(
+        &manifest,
+        manifest.digest(),
+        &stranger,
+        at,
+        &scratch,
+    ))?;
+    assert!(
+        err.contains("cannot unwrap the catalog object key"),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// An object is sealed to 1 to 16 recipients, and one that says it has
+/// none or more than 16 is refused before any wrap is tried.
+#[test]
+fn an_envelope_has_1_to_16_recipients() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path());
+    let (secrets, publics) = three();
+    let namespace = Namespace::of(&publics[0]);
+    let pages = vec![0x41; PAGE_SIZE as usize];
+    assert!(seal_piece(&pages, &[], &namespace, &scratch).is_err());
+    let many = vec![publics[0]; MAX_RECIPIENTS + 1];
+    assert!(seal_piece(&pages, &many, &namespace, &scratch).is_err());
+    let (_, full) = seal_piece(
+        &pages,
+        many.get(..MAX_RECIPIENTS).context("short list")?,
+        &namespace,
+        &scratch,
+    )?;
+    let (_, sealed) = seal_piece(&pages, &publics, &namespace, &scratch)?;
+    for count in [0, 17, 255] {
+        let mut bytes = sealed.in_memory().context("piece in memory")?.to_vec();
+        *bytes.get_mut(8 + 1 + 16).context("short piece")? = count;
+        let changed = Spooled::of(bytes);
+        let piece = Piece {
+            sealed: changed.digest(),
+            pages: 1,
+        };
+        let err = error(open_piece(
+            &changed,
+            piece,
+            &secrets[0],
+            &namespace,
+            &scratch,
+        ))?;
+        assert!(err.contains("recipient count"), "{count}: {err}");
+    }
+    assert!(full.digest().len < PIECE_MAX);
+    Ok(())
+}
+
+/// Where the count of wraps of a piece and of a manifest is: after the
+/// magic, the format and the identity.
+const PIECE_WRAPS_AT: usize = 8 + 1 + 16;
+const MANIFEST_WRAPS_AT: usize = 8 + 1 + 16 + 8;
+const WRAP_LEN: usize = 32 + WRAPPED_LEN;
+
+/// The wraps of the envelope `bytes` whose count is at `at`.
+fn wraps_of(bytes: &[u8], at: usize) -> Result<Vec<[u8; WRAP_LEN]>> {
+    let count = usize::from(*bytes.get(at).context("short envelope")?);
+    let wraps = bytes
+        .get(at + 1..at + 1 + count * WRAP_LEN)
+        .context("short envelope")?;
+    Ok(wraps.as_chunks::<WRAP_LEN>().0.to_vec())
+}
+
+/// The envelope `bytes` with `wraps` in place of its own, and their count.
+fn with_wraps(bytes: &[u8], at: usize, wraps: &[[u8; WRAP_LEN]]) -> Result<Spooled> {
+    let own = usize::from(*bytes.get(at).context("short envelope")?);
+    let mut changed = bytes.get(..at).context("short envelope")?.to_vec();
+    changed.push(u8::try_from(wraps.len())?);
+    for wrap in wraps {
+        changed.extend_from_slice(wrap);
+    }
+    changed.extend_from_slice(
+        bytes
+            .get(at + 1 + own * WRAP_LEN..)
+            .context("short envelope")?,
+    );
+    Ok(Spooled::of(changed))
+}
+
+/// The ways a wrap can be taken out, put in, put in another order or moved
+/// from another object (`other`, of the same backup) of the envelope
+/// `bytes` of three wraps.
+fn changed_wraps(bytes: &[u8], other: &[u8], at: usize) -> Result<Vec<(&'static str, Spooled)>> {
+    let own = wraps_of(bytes, at)?;
+    let theirs = wraps_of(other, at)?;
+    let ([first, second, third], [other_first, other_second, _]) =
+        (own.as_slice(), theirs.as_slice())
+    else {
+        anyhow::bail!("three wraps");
+    };
+    Ok(vec![
+        ("removed", with_wraps(bytes, at, &[*first, *third])?),
+        (
+            "added",
+            with_wraps(bytes, at, &[*first, *second, *third, *other_first])?,
+        ),
+        (
+            "reordered",
+            with_wraps(bytes, at, &[*second, *first, *third])?,
+        ),
+        (
+            "moved",
+            with_wraps(bytes, at, &[*first, *other_second, *third])?,
+        ),
+    ])
+}
+
+/// A wrap of a piece or a manifest removed, added, put in another order or
+/// moved from another piece or manifest of the same backup changes the
+/// object's digest: it is refused by the digest its manifest or head names.
+/// Even under a digest made its own, a moved wrap does not open for its
+/// recipient: its associated data names the object it was made for.
+#[test]
+fn a_wrap_removed_added_reordered_or_moved_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path());
+    let (secrets, publics) = three();
+    let namespace = Namespace::of(&publics[0]);
+    let at = location(&namespace)?;
+    let pages = vec![0x41; PAGE_SIZE as usize];
+    let (piece, sealed) = seal_piece(&pages, &publics, &namespace, &scratch)?;
+    let (_, other) = seal_piece(&pages, &publics, &namespace, &scratch)?;
+    let manifest = |at| {
+        seal_manifest(
+            image(&pages)?,
+            &[piece],
+            1,
+            [Ok(run(0, 0, 1))],
+            &publics,
+            at,
+            &scratch,
+        )
+    };
+    let sealed_manifest = manifest(at)?;
+    let other_manifest = manifest(ManifestAt {
+        generation: Generation::new(8)?,
+        ..at
+    })?;
+    let bytes = |spooled: &Spooled| -> Result<Vec<u8>> {
+        Ok(spooled.in_memory().context("object in memory")?.to_vec())
+    };
+    for (what, changed) in changed_wraps(&bytes(&sealed)?, &bytes(&other)?, PIECE_WRAPS_AT)? {
+        let err = error(open_piece(
+            &changed,
+            piece,
+            &secrets[2],
+            &namespace,
+            &scratch,
+        ))?;
+        assert!(
+            err.contains("length or digest differs"),
+            "piece, {what}: {err}"
+        );
+        if what == "moved" {
+            let piece = Piece {
+                sealed: changed.digest(),
+                pages: 1,
+            };
+            let err = error(open_piece(
+                &changed,
+                piece,
+                &secrets[1],
+                &namespace,
+                &scratch,
+            ))?;
+            assert!(err.contains("cannot unwrap"), "piece, {what}: {err}");
+        }
+    }
+    let changes = changed_wraps(
+        &bytes(&sealed_manifest)?,
+        &bytes(&other_manifest)?,
+        MANIFEST_WRAPS_AT,
+    )?;
+    for (what, changed) in changes {
+        let err = error(Manifest::open(
+            &changed,
+            sealed_manifest.digest(),
+            &secrets[2],
+            at,
+            &scratch,
+        ))?;
+        assert!(
+            err.contains("length or digest differs"),
+            "manifest, {what}: {err}"
+        );
+        if what == "moved" {
+            let err = error(Manifest::open(
+                &changed,
+                changed.digest(),
+                &secrets[1],
+                at,
+                &scratch,
+            ))?;
+            assert!(err.contains("cannot unwrap"), "manifest, {what}: {err}");
+        }
+    }
+    Ok(())
+}
+
+const PIECE_2_BYTES: &str = concat!(
+    "6261636b7570500002af93c0788423374c635007fd56d7eec70281343296ba6780b215b64bc05be90a4913d1eb1cea06",
+    "ce0f34e97182fa753d1f02f947c07352a4cc7150be6486f8acd94cba8af90cd2d88aa3e0f4f6527f337d5e953449fd91",
+    "66fc7263d306cb531f9b98d9f2a06182bb4ae92e94a13b559abdcc73a4817c26907ed1ac355e4e4836ce1ff4a533e519",
+    "ac364b997d771f0275cbbcbc9cbd3f3d15efe71e4c47a809a8eb8ce5214f057ed64c51ad61c57d835c6270fbf944c683",
+    "c757bfd6ad7d544679ae7215729dfe3b6236ad980201243563d5b842cfb4ffff1eb97c140d17a936e7b77235e0e50ac5",
+    "0e8a5b2e9fed29a4",
+);
+const MANIFEST_2_BYTES: &str = concat!(
+    "6261636b75704d00021111111111111111111111111111111100000000000000070256cc0e0fc8e59cd75bb8fbdbe0b4",
+    "62c9bf929dbcd5e6f6e20f3378bfae421b3d021440e5e7c77864e1beacdba02137780e3aeb9dd9ef279bf49a25b408a4",
+    "d6159ca81086677d08d4b49d2e585b6bdbb54d0e0527aff7ef2f96ea837e17fd855af119d3af61c4ac4b7301de87f7ce",
+    "47257d658bc24d2e1a15ec8f67d94c0234a7f9fdda927a080087cab69c49cca5730c56b793e25ddb1ca4ac1ef67f732a",
+    "028207aa5f3d2349c088f339d4ef3b5174b42d30e83ee2709122ab17020192b09a361a15bc90e0d8f195a4432885ff3f",
+    "fa5687db0464fe86c111321c5510a62ae395cf53a482eaa29107e73fcd0ecfc63d21b7191593fe86d78ca8c0e66ba637",
+    "124eff680b1e371cbc7e3604d9b804cd1b5e4d87854611e344da6e2419de06ce06ba4bae6c0a31b98d2a9c6170ab8578",
+    "6bb58cb74fea0914b6d481ac",
+);
+const HEAD_3_BYTES: &str = concat!(
+    "6261636b7570680003000000000000000700000000000000031111111111111111111111111111111100000000000001",
+    "5ca8bcd59f6c64d28488467c04830bc3a4d6190680b5843ccc65076e011cc7de6626b62e81f72997eeaf77692f1375aa",
+    "7056d96e7a9e646e0b5baf7a9180d6763600399ea9a38464cdc7571c311b27dd037fb61ed3dacaaafde532ff402ae62d",
+    "ab02",
+);
+
+/// A piece and a manifest of format 2, sealed once by this implementation to
+/// the recipients 7…7 and 9…9 (in that order), and the head of format 3
+/// that names them under the catalog key 11…11, still open together with
+/// either private key: the formats are what they were.
+#[test]
+fn known_piece_and_manifest_of_format_2_and_head_of_format_3_open_together() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let scratch = Scratch::new(dir.path());
+    let (secrets, publics) = three();
+    let namespace = Namespace::of(&publics[0]);
+    let at = location(&namespace)?;
+    let key = CatalogKey::from(Zeroizing::new([11; 32]));
+    let head_bytes = hex::decode(HEAD_3_BYTES)?;
+    let head = Head::decode(&key, &head_bytes, at.generation, at.destination)?;
+    assert_eq!(head.encode(&key, &[])?, head_bytes);
+    let pages = vec![0x41; PAGE_SIZE as usize];
+    let sealed_manifest = Spooled::of(hex::decode(MANIFEST_2_BYTES)?);
+    let sealed_piece = Spooled::of(hex::decode(PIECE_2_BYTES)?);
+    for secret in secrets.get(..2).context("two recipients")? {
+        let manifest = Manifest::open(&sealed_manifest, head.manifest, secret, at, &scratch)?;
+        assert_eq!(manifest.image(), image(&pages)?);
+        head.verify_image(&key, &manifest.image().digest)?;
+        let pieces = manifest.pieces().collect::<Result<Vec<_>>>()?;
+        let [piece] = pieces.as_slice() else {
+            return Err(anyhow!("one piece"));
+        };
+        let plain = open_piece(&sealed_piece, *piece, secret, &namespace, &scratch)?;
+        assert_eq!(plain.digest(), BlobDigest::of(&pages));
+    }
     Ok(())
 }

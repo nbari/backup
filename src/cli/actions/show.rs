@@ -18,7 +18,7 @@ pub fn handle(globals: &GlobalArgs) -> Result<()> {
 
     while let Some(backup) = backup_iter.next() {
         println!("Backup: {}", backup.name);
-        if let Some(message) = &backup.migration {
+        if let Some(message) = &backup.note {
             println!("  {message}");
         }
 

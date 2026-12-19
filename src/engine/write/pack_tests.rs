@@ -77,7 +77,7 @@ impl Fixture {
     fn propose(&self) -> Result<(Spooled, ObjectKey)> {
         let mut builder = PackBuilder::new(&self.scratch)?;
         builder.push(b"one chunk", &[9; 32])?;
-        let (pack, proposal) = builder.finish(&PublicKey::from(&self.secret))?;
+        let (pack, proposal) = builder.finish(&[PublicKey::from(&self.secret)])?;
         self.catalog.propose_pack(&proposal, &[self.dest])?;
         Ok((pack, ObjectKey::Pack(proposal.hash, proposal.len)))
     }
@@ -571,7 +571,7 @@ fn a_failed_seal_burns_its_sequence_and_the_pack_opens() -> Result<()> {
     builder.push(b"first", &naming_key)?;
     builder.push(b"first", &naming_key)?;
     builder.push(b"second", &naming_key)?;
-    let (pack, proposal) = builder.finish(&PublicKey::from(&fx.secret))?;
+    let (pack, proposal) = builder.finish(&[PublicKey::from(&fx.secret)])?;
     let [first, second] = proposal.entries.as_slice() else {
         anyhow::bail!("expected two entries")
     };
@@ -579,7 +579,7 @@ fn a_failed_seal_burns_its_sequence_and_the_pack_opens() -> Result<()> {
     let [wrap] = proposal.wraps.as_slice() else {
         anyhow::bail!("expected one wrap")
     };
-    let key = PackKey::unwrap(wrap, &fx.secret)?;
+    let key = PackKey::unwrap(&wrap.wrap, &fx.secret)?;
     for (entry, plain) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
         let mut encoding = vec![0; usize::try_from(entry.digest.len)?];
         assert_eq!(pack.read_at(&mut encoding, entry.offset)?, encoding.len());

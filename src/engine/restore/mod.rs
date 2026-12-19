@@ -579,7 +579,7 @@ fn keys_of(
             "Incorrect mnemonic: it is not the one of backup \"{name}\"."
         ));
     }
-    Ok((keys.private_key, Arc::new(keys.naming_key)))
+    Ok((keys.private_key, Arc::new(keys.identity.naming_key)))
 }
 
 /// The `files` and `specials` that are not below a directory that could not

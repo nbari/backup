@@ -18,7 +18,12 @@
 //!
 //! [`backup_keys`]: crate::utils::crypto::backup_keys
 
-use crate::utils::{crypto::backup_keys, format::escaped_path, hash::open_plain, tag::CatalogKey};
+use crate::utils::{
+    crypto::{Identity, backup_keys},
+    format::escaped_path,
+    hash::open_plain,
+    tag::CatalogKey,
+};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
 use bip39::{Language, Mnemonic};
@@ -320,12 +325,14 @@ pub(crate) fn preview_keys(
     })
 }
 
-/// Derive keys in memory, checking the mnemonic against the catalog.
+/// Derive the identity of the backup in memory, checking the mnemonic
+/// against the catalog. The private key the phrase gives is not needed here
+/// and is dropped at once.
 pub(crate) fn derive_keys(
     name: &str,
     public_key: &PublicKey,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
-) -> Result<crate::utils::crypto::BackupKeys> {
+) -> Result<Identity> {
     let phrase = ask()?;
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
         .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
@@ -338,7 +345,7 @@ pub(crate) fn derive_keys(
         ));
     }
 
-    Ok(keys)
+    Ok(keys.identity)
 }
 
 /// The keys in the cache of a test backup, checked against the public key of

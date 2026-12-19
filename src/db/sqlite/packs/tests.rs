@@ -9,7 +9,7 @@ use x25519_dalek::StaticSecret;
 
 struct Proposal {
     entries: Vec<PackEntry>,
-    wraps: Vec<PackKeyWrap>,
+    wraps: Vec<RecipientWrap>,
     hash: PackHash,
 }
 
@@ -25,10 +25,13 @@ impl Proposal {
                 offset: 16,
                 digest: BlobDigest::of(&[key; framed_len(4)]),
             }],
-            wraps: vec![PackKeyWrap {
-                key_id: [key; 16],
-                wrapped: vec![key; 61],
-                ephemeral_public_key: [key; 32],
+            wraps: vec![RecipientWrap {
+                recipient: public_key(),
+                wrap: PackKeyWrap {
+                    key_id: [key; 16],
+                    wrapped: vec![key; 61],
+                    ephemeral_public_key: [key; 32],
+                },
             }],
             hash: PackHash::from_bytes([pack; 32]),
         }
@@ -68,7 +71,10 @@ fn pack_key_wrap_selects_the_requested_recipient() -> Result<()> {
         return Err(anyhow!("expected one entry"));
     };
     entry.key = sealer.key_id();
-    proposal.wraps = vec![backup_wrap.clone()];
+    proposal.wraps = vec![RecipientWrap {
+        recipient: public_key(),
+        wrap: backup_wrap.clone(),
+    }];
     catalog.propose_pack(&proposal, &[a])?;
 
     let conn = catalog.pool.get()?;
@@ -430,8 +436,10 @@ fn a_proposal_checks_chunk_and_encoding_length_bounds() -> Result<()> {
     Ok(())
 }
 
+/// A proposal whose wraps are not for the recipients on record is refused:
+/// with none on record, and with two that are not the one it wraps to.
 #[test]
-fn a_proposal_requires_exactly_one_recipient() -> Result<()> {
+fn a_proposal_needs_wraps_for_the_recipients_on_record() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
     let proposal = Proposal::new(1, 1);
     let conn = catalog.pool.get()?;
@@ -446,10 +454,12 @@ fn a_proposal_requires_exactly_one_recipient() -> Result<()> {
         let error = catalog
             .propose_pack(&proposal.map(), &[a])
             .err()
-            .ok_or_else(|| anyhow!("a proposal without exactly one recipient was accepted"))?;
-        assert_eq!(
-            error.to_string(),
-            "A pack proposal requires exactly one recipient"
+            .ok_or_else(|| anyhow!("a proposal for recipients not on record was accepted"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("a recipient that is neither being added nor active"),
+            "{error:#}"
         );
         assert_eq!(counts(&catalog)?, [0; 8]);
     }
@@ -691,4 +701,185 @@ fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A recipient row of format 46 for the tests: `key` stands for its public
+/// key, `state` is its state, and its slot is 186 zero bytes.
+fn add_recipient(catalog: &SqliteCatalog, key: u8, state: &str) -> Result<i64> {
+    Ok(catalog.pool.get()?.query_row(
+        "INSERT INTO Recipients (public_key, state, slot) VALUES (?1, ?2, zeroblob(186))
+         RETURNING recipient_id",
+        params![
+            PublicKey::from(&StaticSecret::from([key; 32]))
+                .as_bytes()
+                .as_slice(),
+            state
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+fn wrap_for(key: u8, pack_key: u8) -> RecipientWrap {
+    RecipientWrap {
+        recipient: PublicKey::from(&StaticSecret::from([key; 32])),
+        wrap: PackKeyWrap {
+            key_id: [pack_key; 16],
+            wrapped: vec![key; 61],
+            ephemeral_public_key: [key; 32],
+        },
+    }
+}
+
+/// A new key is wrapped to every recipient being added or active, by
+/// number, and to no other: a wrap left out, one for a recipient being
+/// removed and two for one recipient are each refused, with nothing
+/// recorded.
+#[test]
+fn a_new_pack_key_is_wrapped_to_every_recipient_being_added_or_active() -> Result<()> {
+    let (_dir, catalog, a, _) = setup()?;
+    let adding = add_recipient(&catalog, 8, "adding")?;
+    add_recipient(&catalog, 9, "removing")?;
+    let founding = public_key();
+    let added = PublicKey::from(&StaticSecret::from([8; 32]));
+    assert_eq!(catalog.wrap_recipients()?, [founding, added]);
+    catalog.check()?;
+
+    let mut proposal = Proposal::new(1, 1).map();
+    let refusals = [
+        (vec![], format!("no wrap for recipient {adding}")),
+        (
+            vec![wrap_for(8, 1), wrap_for(9, 1)],
+            "neither being added nor active".to_owned(),
+        ),
+        (
+            vec![wrap_for(8, 1), wrap_for(8, 1)],
+            "two wraps of one key".to_owned(),
+        ),
+    ];
+    for (more, told) in refusals {
+        let before = counts(&catalog)?;
+        proposal.wraps = Proposal::new(1, 1).wraps;
+        proposal.wraps.extend(more);
+        let err = catalog
+            .propose_pack(&proposal, &[a])
+            .err()
+            .context("an incomplete set of wraps was taken")?;
+        assert!(format!("{err:#}").contains(&told), "{err:#}");
+        assert_eq!(counts(&catalog)?, before);
+    }
+    proposal.wraps = Proposal::new(1, 1).wraps;
+    proposal.wraps.push(wrap_for(8, 1));
+    catalog.propose_pack(&proposal, &[a])?;
+    let wrapped: Vec<i64> = catalog
+        .pool
+        .get()?
+        .prepare("SELECT recipient_id FROM KeyWraps ORDER BY recipient_id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(wrapped, [1, adding]);
+    catalog.check()?;
+    Ok(())
+}
+
+/// A reused key needs a wrap for every active recipient already on record.
+#[test]
+fn a_reused_pack_key_has_a_wrap_for_every_active_recipient() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
+    let active = add_recipient(&catalog, 8, "active")?;
+    let mut reuse = Proposal::new(2, 1).map();
+    reuse.wraps.clear();
+    let err = catalog
+        .propose_pack(&reuse, &[b])
+        .err()
+        .context("a reused key without a wrap for an active recipient was taken")?;
+    assert!(
+        format!("{err:#}").contains(&format!("no wrap for recipient {active}")),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// Each rule of the catalog check on recipients is told when it is broken:
+/// at most 16 rows; exactly one without a slot; that one is the backup's
+/// public key and active; every live key has a wrap for every active
+/// recipient, while one being added or removed is not owed one.
+#[test]
+fn the_catalog_check_holds_the_rules_of_recipients() -> Result<()> {
+    let broken = |change: &dyn Fn(&SqliteCatalog) -> Result<()>, told: &str| -> Result<()> {
+        let (_dir, catalog, a, _) = setup()?;
+        catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
+        catalog.check()?;
+        change(&catalog)?;
+        let err = catalog
+            .check()
+            .err()
+            .context("a broken rule was not told")?;
+        assert!(format!("{err:#}").contains(told), "{err:#}");
+        Ok(())
+    };
+    let sql = |statement: &'static str| {
+        move |catalog: &SqliteCatalog| -> Result<()> {
+            catalog.pool.get()?.execute_batch(statement)?;
+            Ok(())
+        }
+    };
+    broken(
+        &|catalog| {
+            for key in 10..26 {
+                add_recipient(catalog, key, "adding")?;
+            }
+            Ok(())
+        },
+        "17 recipients, more than 16",
+    )?;
+    broken(
+        &|catalog| {
+            add_recipient(catalog, 8, "adding")?;
+            sql("UPDATE Recipients SET slot = NULL")(catalog)
+        },
+        "2 recipients have no slot",
+    )?;
+    broken(
+        &sql("UPDATE Recipients SET slot = zeroblob(186)"),
+        "0 recipients have no slot",
+    )?;
+    broken(
+        &sql("PRAGMA foreign_keys = OFF; UPDATE Recipients SET public_key = zeroblob(32)"),
+        "not the backup's public key",
+    )?;
+    broken(
+        &sql("UPDATE Recipients SET state = 'adding'"),
+        "founding recipient is adding, not active",
+    )?;
+    broken(
+        &|catalog| add_recipient(catalog, 8, "active").map(drop),
+        "no wrap for an active recipient",
+    )?;
+
+    let (_dir, catalog, a, _) = setup()?;
+    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
+    add_recipient(&catalog, 8, "adding")?;
+    add_recipient(&catalog, 9, "removing")?;
+    catalog.check()?;
+    Ok(())
+}
+
+#[test]
+fn recipient_statements_use_no_temporary_btree() -> Result<()> {
+    let (_dir, catalog, _, _) = setup()?;
+    let conn = catalog.pool.get()?;
+    crate::db::sqlite::assert_indexed_queries(
+        &conn,
+        [
+            ("wrap recipients", WRAP_RECIPIENTS),
+            ("unwrapped recipient", UNWRAPPED_RECIPIENT),
+            ("recipient counts", super::super::check::RECIPIENT_COUNTS),
+            (
+                "founding recipient",
+                super::super::check::FOUNDING_RECIPIENT,
+            ),
+            ("invalid key", super::super::check::INVALID_KEY),
+        ],
+    )
 }

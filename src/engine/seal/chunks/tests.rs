@@ -19,8 +19,8 @@ const CHUNK_LEN: usize = MAX_CHUNK_LEN;
 #[test]
 fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
     let dir = TempRoot::new()?;
-    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
-    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (sealing, recipients) = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let mut file = io::Cursor::new(vec![7; 2 * CHUNK_LEN]);
     let stop = AtomicBool::default();
@@ -44,18 +44,22 @@ fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
     Ok(())
 }
 
-fn sealing(dir: &Path, key: &StaticSecret) -> Sealing {
-    Sealing {
-        public_key: PublicKey::from(key),
-        naming_key: Arc::new(Zeroizing::new([7; 32])),
-        scratch: Scratch::new(dir),
-    }
+/// What a test seals with, and the recipients its packs are wrapped to:
+/// the holder of `key`.
+fn sealing(dir: &Path, key: &StaticSecret) -> (Sealing, Arc<[PublicKey]>) {
+    (
+        Sealing {
+            naming_key: Arc::new(Zeroizing::new([7; 32])),
+            scratch: Scratch::new(dir),
+        },
+        Arc::from([PublicKey::from(key)]),
+    )
 }
 
 #[test]
 fn resealing_a_changed_file_supplies_only_matching_chunks_at_its_old_cuts() -> Result<()> {
     let dir = TempRoot::new()?;
-    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (sealing, recipients) = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
     let byte = uncut_bytes(&sealing.naming_key)
         .next()
@@ -65,7 +69,7 @@ fn resealing_a_changed_file_supplies_only_matching_chunks_at_its_old_cuts() -> R
     fs::write(&path, &scanned)?;
     let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
     let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
-    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (_, manifest) = sealing.chunk_opened(
         scanned.as_slice(),
@@ -109,7 +113,7 @@ fn resealing_a_changed_file_supplies_only_matching_chunks_at_its_old_cuts() -> R
 fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let dir = TempRoot::new()?;
     let secret = StaticSecret::from([42; 32]);
-    let sealing = sealing(dir.path(), &secret);
+    let (sealing, recipients) = sealing(dir.path(), &secret);
     let path = dir.path().join("source");
     let mut bytes = vec![1; 2 * CHUNK_LEN];
     bytes.extend_from_slice(b"tail");
@@ -117,7 +121,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
     let db_path = dir.path().join("catalog.db");
     let catalog = SqliteCatalog::initialize(&db_path)?;
-    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
@@ -161,7 +165,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
     let mut packed = Vec::new();
     pack.spool.write_to(&mut packed)?;
     let key = PackKey::unwrap(
-        proposal.wraps.first().context("Missing pack wrap")?,
+        &proposal.wraps.first().context("Missing pack wrap")?.wrap,
         &secret,
     )?;
     let mut restored = Vec::new();
@@ -195,14 +199,14 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
 #[test]
 fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
     let dir = TempRoot::new()?;
-    let mut sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (mut sealing, recipients) = sealing(dir.path(), &StaticSecret::from([42; 32]));
     sealing.scratch = sealing.scratch.keeping_in_memory(ROW_LEN);
     let path = dir.path().join("source");
     let mut bytes = vec![3; CHUNK_LEN];
     bytes.push(42);
     fs::write(&path, &bytes)?;
     let id = blake3_keyed_bytes(&bytes, &sealing.naming_key);
-    let (pool, _packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, _packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let (found, manifest) = sealing.chunk_opened(
         fs::File::open(&path)?,
@@ -226,8 +230,8 @@ fn a_manifest_spills_past_its_memory_bound() -> Result<()> {
 #[tokio::test]
 async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
     let dir = TempRoot::new()?;
-    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
-    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (sealing, recipients) = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
     let mut hashes = Vec::new();
 
     for (name, bytes) in [("first", b"one"), ("second", b"two")] {
@@ -274,9 +278,9 @@ async fn a_checked_out_worker_keeps_one_pack_across_files() -> Result<()> {
 #[test]
 fn a_manifest_can_skip_every_encoding() -> Result<()> {
     let dir = TempRoot::new()?;
-    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (sealing, recipients) = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
-    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     for bytes in [vec![], vec![1; CHUNK_LEN + 7]] {
         fs::write(&path, &bytes)?;
@@ -362,10 +366,10 @@ fn a_manifest_comparison_checks_rows_beyond_a_full_page() -> Result<()> {
 #[test]
 fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     let dir = TempRoot::new()?;
-    let sealing = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let (sealing, recipients) = sealing(dir.path(), &StaticSecret::from([42; 32]));
     let path = dir.path().join("source");
     let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
-    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), sealing.public_key, 1, 1);
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
     let mut worker = pool.checkout().context("No pack worker available")?;
     let mut versions = Vec::new();
 

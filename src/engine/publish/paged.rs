@@ -8,7 +8,12 @@ pub(crate) use new::publish;
 use super::{Outlet, PublicationDir, Publisher, Troubles, open_kept_file, state, sync_directory};
 use crate::{
     db::sqlite::{CreditedPublication, PendingPagedPublication, Refused, SqliteCatalog},
-    engine::catalog_pages::{Piece, head::Head, send_list::PieceList, state::State},
+    engine::catalog_pages::{
+        Piece,
+        head::{Head, is_head_len},
+        send_list::PieceList,
+        state::State,
+    },
     storage::{
         AlreadyThere, BlobCopy, BlobStore, Generation, ObjectKey, check_object, spool::Spooled,
     },
@@ -146,7 +151,7 @@ async fn send<'a>(
     let mut sending = Vec::new();
     let mut results = Vec::new();
     for (outlet, attempt) in attempts {
-        match ready(publisher, outlet, attempt).await? {
+        match ready(publisher, attempt).await? {
             Ok((ready, pieces)) => {
                 let mut at = Sending {
                     outlet,
@@ -222,18 +227,12 @@ async fn record_failure(
 
 async fn ready(
     publisher: &Publisher<'_>,
-    outlet: &Outlet<'_>,
     attempt: PendingPagedPublication,
 ) -> Result<Result<(Ready, PieceList), Failed>> {
-    let (generation, bytes) = match head(attempt, outlet.ident)
-        .and_then(|head| Ok((head.generation, head.encode(publisher.key)?)))
-    {
-        Ok(head) => head,
-        Err(err) => return Ok(Err(Failed::Refused(err.context("cannot encode the head")))),
+    let numbered = match Generation::new(attempt.generation) {
+        Ok(numbered) => numbered,
+        Err(err) => return Ok(Err(Failed::Refused(err.context("cannot send the head")))),
     };
-    if blake3::hash(&bytes).as_bytes() != &attempt.publication.head {
-        return Ok(Err(Failed::LostBytes));
-    }
     let config = publisher.config_dir.to_path_buf();
     let name = publisher.name.to_owned();
     let scratch = publisher.scratch.clone();
@@ -267,7 +266,7 @@ async fn ready(
                 attempt,
                 credit,
                 &scratch,
-                (generation, bytes),
+                numbered,
                 prune_proof,
             ))
         })
@@ -292,10 +291,11 @@ fn read_attempt(
     attempt: PendingPagedPublication,
     credit: Option<CreditedPublication>,
     scratch: &super::Scratch,
-    (numbered, head): (Generation, Vec<u8>),
+    numbered: Generation,
     prune_proof: bool,
 ) -> Result<(Ready, PieceList), Failed> {
     let (at, generation) = (attempt.publication, attempt.generation);
+    let head = recorded_head(&directory, generation, at.dest_id, at.head)?;
     let inherited = credit
         .zip(at.base)
         .map(|(credit, base)| {
@@ -350,6 +350,42 @@ fn read_attempt(
         },
         pieces,
     ))
+}
+
+/// The head the attempt was made with, as it kept it, checked against the
+/// digest the attempt recorded. It is never made again from the catalog,
+/// which can hold other recipients by the time the attempt is resumed. A
+/// head missing or of another digest leaves the attempt's bytes lost.
+fn recorded_head(
+    directory: &PublicationDir,
+    generation: u64,
+    dest: i64,
+    digest: [u8; 32],
+) -> Result<Vec<u8>, Failed> {
+    let path = directory.path.join(state::head_name(dest, generation));
+    read_kept_head(&path)?
+        .filter(|bytes| blake3::hash(bytes).as_bytes() == &digest)
+        .ok_or(Failed::LostBytes)
+}
+
+fn read_kept_head(path: &Path) -> Result<Option<Vec<u8>>, Failed> {
+    let uncertain = |err: io::Error| {
+        Failed::Uncertain(anyhow!(
+            "cannot read the kept publication file {}: {err}",
+            escaped_path(path)
+        ))
+    };
+    let Some((file, len)) = open_kept_file(path).map_err(uncertain)? else {
+        return Ok(None);
+    };
+    if !is_head_len(len) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(uncertain)?;
+    Ok((bytes.len() as u64 == len).then_some(bytes))
 }
 
 fn piece_path(directory: &PublicationDir, generation: u64, dest: i64, piece: Piece) -> PathBuf {

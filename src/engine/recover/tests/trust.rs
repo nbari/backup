@@ -398,7 +398,7 @@ async fn a_replaced_witness_head_is_told() -> Result<()> {
         },
         image_commitment: [6; 32],
     }
-    .encode(&wkey::cached_keys(&fx.cfg, "t")?.catalog_key)?;
+    .encode(&wkey::cached_keys(&fx.cfg, "t")?.catalog_key, &[])?;
     overwrite(&heads.join("1"), &other)?;
 
     let cfg = fx.other_host("new-host")?;

@@ -42,7 +42,7 @@ pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 #[cfg(test)]
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
-pub use packs::{PackEntry, PackProposal, WriteIntent};
+pub use packs::{PackEntry, PackProposal, RecipientWrap, WriteIntent};
 pub(crate) use prune::PruneRecord;
 pub(crate) use prune::{OrphanSummary, PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
@@ -92,8 +92,12 @@ pub use status::{
 /// Format 40 preserves entry IDs across retention. Format 41 journals deletes.
 /// Format 42 records physical delete names and non-reusable receipts.
 /// Format 44 adds a persistent archival delete attempt counter.
-pub(crate) const CATALOG_FORMAT: i64 = 45;
-pub(crate) const OLDEST_FORMAT: i64 = 45;
+/// Format 45 (0.5.0) gave a recipient neither a state nor a slot.
+///
+/// The project is a prototype with no users: this binary opens its own format
+/// only, and refuses a catalog of any other one.
+pub(crate) const CATALOG_FORMAT: i64 = 46;
+pub(crate) const OLDEST_FORMAT: i64 = 46;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -3011,6 +3015,20 @@ impl std::fmt::Display for NeedsMigration {
 
 impl std::error::Error for NeedsMigration {}
 
+/// The refusal of a catalog this release does not open because of its
+/// format: one of an earlier release (0.1.x included) or of a later one.
+/// Typed so that `show` can list the backup with these words and go on.
+#[derive(Debug)]
+pub(crate) struct UnsupportedFormat(String);
+
+impl std::fmt::Display for UnsupportedFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedFormat {}
+
 impl CatalogFormat {
     fn require_current(self, path: &Path, current: i64) -> Result<()> {
         match self {
@@ -3022,15 +3040,18 @@ impl CatalogFormat {
                     .map_or_else(|| "NAME".to_owned(), |name| escaped_path(Path::new(name))),
             }
             .into()),
-            Self::TooOld(format) => Err(anyhow!(
-                "Catalog format {format} is not supported by this version of backup. Use an intermediate release that can read format {format}."
-            )),
-            Self::Newer(format) => Err(anyhow!(
+            Self::TooOld(format) => Err(UnsupportedFormat(format!(
+                "Catalog format {format} is not supported by this release of backup, which reads format {current} only. A backup made by an earlier release cannot be opened by this one: make it again with `backup new`."
+            ))
+            .into()),
+            Self::Newer(format) => Err(UnsupportedFormat(format!(
                 "Catalog format {format} is not supported by this version of backup, which uses format {current}. Use a newer release."
-            )),
-            Self::Legacy => Err(anyhow!(
-                "This backup was created by an earlier version of backup (0.1.x). Use the release that wrote it to read it."
-            )),
+            ))
+            .into()),
+            Self::Legacy => Err(UnsupportedFormat(
+                "This backup was created by an earlier version of backup (0.1.x). Use the release that wrote it to read it.".to_owned(),
+            )
+            .into()),
             Self::Foreign => Err(anyhow!("Not a backup catalog")),
         }
     }
@@ -3052,8 +3073,18 @@ pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
     public_key_in(&conn)
 }
 
-// The catalog mark, Config's shape and this row's encoding are stable from
-// OLDEST_FORMAT on. Take the format and key from the same SQLite snapshot.
+/// The first catalog format whose mark, `Config(name, value)` table and
+/// base64 `public_key` row are as they are today (format 45, 0.5.0). They are
+/// kept fixed from it on, so the backup a catalog of such a format belongs to
+/// can be told even where this release opens no other format than its own:
+/// recovery must not stop at an unrelated catalog of an earlier release, nor
+/// install a second catalog of a backup whose earlier catalog is there.
+/// Not `OLDEST_FORMAT`, which is the oldest format this release opens.
+const IDENTITY_FORMAT: i64 = 45;
+
+// Read only for the backup a catalog belongs to, from IDENTITY_FORMAT on (a
+// later format included). Take the format and key from the same SQLite
+// snapshot.
 const RECOVERY_PUBLIC_KEY: &str = "SELECT value FROM main.Config WHERE name = 'public_key'
     AND (SELECT application_id FROM pragma_application_id) = ?1
     AND (SELECT user_version FROM pragma_user_version) >= ?2";
@@ -3063,7 +3094,7 @@ pub(crate) fn recovery_public_key(path: &Path) -> Result<PublicKey> {
     let read = |conn: &Connection| -> Result<PublicKey> {
         let key: String = conn.query_row(
             RECOVERY_PUBLIC_KEY,
-            params![APPLICATION_ID, migrate::formats().oldest],
+            params![APPLICATION_ID, IDENTITY_FORMAT],
             |row| row.get(0),
         )?;
         decode_public_key(&key)
@@ -5370,7 +5401,7 @@ mod tests {
         if catalog.public_key().is_err() {
             catalog.save_public_key(&public_key())?;
         }
-        let (_, proposal) = builder.finish(&public_key())?;
+        let (_, proposal) = builder.finish(&[public_key()])?;
         let intents = catalog.propose_pack(&proposal, &[dest])?;
         let [intent] = intents.as_slice() else {
             return Err(anyhow!("expected one intent"));
@@ -6322,14 +6353,14 @@ mod tests {
         assert!(SqliteCatalog::fold_into_file(&missing).is_err());
         assert!(!missing.exists());
 
-        // A catalog in another format is not folded: not a byte of it, nor
-        // of its log, changes.
+        // A catalog in an unsupported format is not folded: not a byte of
+        // it, nor of its log, changes.
         let other = dir.path().join("other");
         let catalog = SqliteCatalog::initialize(&other)?;
         catalog.save_definition(&PublicKey::from([7; 32]), &[], &[], &[], &Idents::new())?;
         let raw = Connection::open(&other)?;
         raw.pragma_update(None, "wal_autocheckpoint", 0)?;
-        raw.pragma_update(None, "user_version", CATALOG_FORMAT - 1)?;
+        raw.pragma_update(None, "user_version", OLDEST_FORMAT - 1)?;
         drop(catalog);
         let log = dir.path().join("other-wal");
         let before = (std::fs::read(&other)?, std::fs::read(&log)?);
@@ -7740,7 +7771,7 @@ mod tests {
                  CREATE TABLE config_destinations (id INTEGER PRIMARY KEY, target TEXT) STRICT;
                  PRAGMA application_id = {APPLICATION_ID};
                  PRAGMA user_version = {};",
-                CATALOG_FORMAT - 1
+                OLDEST_FORMAT - 1
             ),
         )?;
         // Databases that are not catalogs, whatever they carry: nothing, a format
@@ -7771,7 +7802,7 @@ mod tests {
         let unsupported = |format: i64| format!("Catalog format {format} is not supported");
         let (too_new, too_old) = (
             unsupported(CATALOG_FORMAT + 1),
-            unsupported(CATALOG_FORMAT - 1),
+            unsupported(OLDEST_FORMAT - 1),
         );
         for (db_path, message, attempts) in [
             (
@@ -7807,6 +7838,41 @@ mod tests {
         SqliteCatalog::initialize(&empty)?;
         assert_eq!(user_version(&empty)?, CATALOG_FORMAT);
 
+        Ok(())
+    }
+
+    /// A catalog of format 45, the format of 0.5.0, is not opened or brought
+    /// forward: every way in refuses it, says this release does not read
+    /// that format and that the backup has to be made again, and changes
+    /// nothing.
+    #[test]
+    fn a_catalog_of_format_45_is_refused_and_has_to_be_made_again() -> Result<()> {
+        assert_eq!((OLDEST_FORMAT, CATALOG_FORMAT), (46, 46));
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("t.db");
+        create_metadata_schema(&db_path)?;
+        Connection::open(&db_path)?.pragma_update(None, "user_version", 45)?;
+        let before = std::fs::read(&db_path)?;
+        let lock = crate::engine::lock::CatalogLock::try_acquire(dir.path(), "t")?;
+        let errors = [
+            SqliteCatalog::open(&db_path).err(),
+            SqliteCatalog::open_to_read(&db_path).err(),
+            SqliteCatalog::initialize(&db_path).err(),
+            migrate::bring_forward(&db_path, &lock).err(),
+        ];
+        for error in errors {
+            let error = format!(
+                "{:#}",
+                error.ok_or_else(|| anyhow!("a catalog of format 45 was opened"))?
+            );
+            assert!(
+                error.contains("Catalog format 45 is not supported by this release"),
+                "{error}"
+            );
+            assert!(error.contains("make it again with `backup new`"), "{error}");
+            assert_eq!(std::fs::read(&db_path)?, before);
+        }
+        assert!(!dir.path().join("t.db.format-45").exists());
         Ok(())
     }
 

@@ -401,12 +401,7 @@ A destination is never printed with what was typed for it: messages, `show`
 and the reports of a run name an S3 destination by its target as it is kept
 (`s3://aws/my-bucket/backups`). A value that may name an S3 target (it has
 `://` or `s3:` in it) is refused where a command takes a local path, and is
-not shown. A destination kept by an earlier release in a form that cannot be
-shown is named by its number (`S3 destination #3`), and is removed by it:
-`backup edit mybackup --rm-id 3`. A disk kept at a path that looks like an S3
-target is not used: mount or link it at another path and move it there with
-its records, `backup edit mybackup --rm-id 3 --to /mnt/disk-a` (the marker on
-the disk says it is that destination).
+not shown.
 
 What backup assumes of a bucket, and what to set on it:
 
@@ -1298,10 +1293,12 @@ never leaves a backup locked and there is nothing to clean up: leave the
 read-only commands such as `show`, `status`, `view`, `restore`, `verify`
 without `--repair`, `prune --dry-run` and `edit` without changes share a separate
 `.read` lock. They can run while another command backs up or checks the same
-catalog. A migration needs exclusive use of the reader lock. If a reader
-holds it, the migration exits with status 75, or waits with `--wait` on
-`run`, `verify --repair` or `prune`. Overlapping readers can prolong the wait.
-Leave both lock files in place.
+catalog. In a release that brings catalogs of an earlier format forward (this
+one has no such step: it opens its own format only), a migration needs
+exclusive use of the reader lock. If a reader holds it, the migration exits
+with status 75, or waits with `--wait` on `run`, `verify --repair` or
+`prune`. Overlapping readers can prolong the wait. Leave both lock files in
+place.
 
 Runs show scan progress by default, including active hashing workers and the
 SQLite metadata write phase. Use `-q` or `--quiet` to suppress progress and
@@ -1724,8 +1721,9 @@ exit status 0. A sealed export is first built as a plain SQLite file in a
 private scratch directory (`.backup-scratch-*`, yours alone, in the
 configuration directory or `--temp-dir`), removed when the command ends: a
 command that is killed can leave it there, unsealed. `export` only reads the catalog: it runs while `run` is at work
-(and leaves out the version that run has not completed), and exits with status
-75 while another command brings the catalog to a newer format.
+(and leaves out the version that run has not completed). In a release that
+brings catalogs forward (not this one), it exits with status 75 while another
+command brings the catalog to a newer format.
 
 By default the export is **sealed to a view key**: 32 random bytes, unrelated
 to the recovery mnemonic. With `--key-file PATH` the key is kept in that file:
@@ -1825,8 +1823,7 @@ What is in the way stays, unless you say otherwise:
   gone.
 - A directory that has the name of a restored file is never replaced, and
   neither is a device, a pipe or a socket, except that with `--overwrite` a
-  pipe in the place of a pipe on record is replaced by a new one (as 0.5.0
-  does).
+  pipe in the place of a pipe on record is replaced by a new one.
 - Below the directory given, a link is not followed: a file whose path would go
   through one is not restored. (The directory given may itself be a link.)
 - Nothing is written into the backup's own directories, the configuration
@@ -2103,12 +2100,6 @@ differ.
   once it admits the destination: `backup verify NAME` tells whether it is the
   one on record. Every call says so again
   until a fresh publication there is acknowledged.
-- **A destination is not used.** A disk on record at a path that looks like
-  an S3 target (one an earlier release took for a path) is refused by every
-  command that would open it, whatever it holds on record. It is named by its
-  number only, with what to do: mount or link the disk at another path and
-  move it there with its records (`backup edit <name> --rm-id <number> --to
-  <path>`).
 - **A credit has no evidence.** The catalog gives a destination credit for a
   published catalog with no record of that publication's acknowledged head.
   `verify` cannot check it ("inconsistent publication evidence"), so status
@@ -2165,7 +2156,8 @@ characters escaped as `\xNN`.
 the catalog and the key cache as they are and takes no writer lock, so it can
 run while `run` is at work (it
 reports what that run has committed). Like any reader it shares the
-catalog's readers' lock, so a migration waits for it as for any reader. It does not keep a
+catalog's readers' lock, so a migration (in a release that has one; this one
+has none) waits for it as for any reader. It does not keep a
 log of runs: what it tells as trouble is what the catalog has on record. To
 check the copies themselves, run `verify`. What it may leave beside the
 catalog is what any first reader leaves: the empty file of the readers' lock
@@ -2177,7 +2169,7 @@ an empty write-ahead log.
 | `0` | The backup is ok. |
 | `1` | The backup is not ok (after the report and its reasons), or the backup is missing or its catalog could not be read. |
 | `2` | The command line is wrong (an unknown option, a `--max-age` it does not take). |
-| `75` | Another command is bringing the catalog to a newer format; try again. |
+| `75` | Another command is bringing the catalog to a newer format; try again (only in a release that brings catalogs forward; this one does not). |
 
 When the backup is not ok, standard error also gets one line,
 `Error: Backup "NAME" is not ok: ` and the reasons, with or without `-q`.
@@ -2330,41 +2322,24 @@ with a newline: where the disk can fill, check that before the rename.
 When the status file and the object must be of the same call, run one call
 at a time (for example under `flock`).
 
-### Catalog upgrades
+### Catalog format
 
-This release opens format 45 and supports migrations starting at format 45.
-When a newer release changes the format, the first `backup run NAME`,
-`verify --repair`, live `prune` or `edit` with changes brings a supported
-older catalog forward before it works. A read-only command or dry run
-tells you to run a writing command first. `backup show` lists such a backup
-with that note, or as busy while another command brings it forward, and goes
-on with the others. A format below the supported
-range needs an intermediate release. A newer format needs a newer release.
-Recovery can bring a supported older published catalog forward in staging
-while leaving its original at the destination.
-
-Before the first step, backup saves the catalog, including committed
-write-ahead log changes, as `~/.backup/<name>.db.format-<old-format>`.
-It reports the starting and final formats, which release reads the copy
-and where the copy is, even with `-q`. Each step commits separately. If a
-step fails, the next attempt resumes at the last committed format.
-Allow disk space for the copy, the largest step's write-ahead log, and
-SQLite's temporary files. SQLite uses its own temporary directory for
-migration queries.
-
-To go back using the copy, finish or stop every command for the backup first.
-
-1. Remove `<name>.db-wal`, `<name>.db-shm` and `<name>.db-journal` if present.
-   Do this before putting the copy in place so SQLite cannot replay the
-   migrated catalog's journal into it.
-2. Move the migrated `<name>.db` aside. Put the saved copy at `<name>.db`.
-3. Run the release that wrote the copy's format.
-
-This procedure restores the old catalog cleanly while the migrated
-catalog has published nothing. Once it has published, the destination
-holds a head the older catalog does not know about and the older release
-refuses the destination. Continue with the newer release, using
-`backup recover` if the migrated catalog is gone.
+This release writes and opens catalog format 46, with heads of format 3 and
+catalog pieces and manifests of envelope format 2, and no other format. A
+backup made by an earlier release (0.5.0 included) cannot be opened by this
+one: every command refuses its catalog (format 45 or older) with a message
+that says so (`show` lists the backup with that message, beside the others).
+`backup recover` refuses a destination whose head or catalog objects are of
+an earlier format and installs nothing: it names the format of a catalog
+piece or manifest, and of a head of format 2 (the head of 0.5.0), and it
+refuses the whole-catalog head of releases before paged publication with
+"recovery needs a paged publication". `run`, `verify` and `prune` refuse a
+head of an earlier format by its length, as a head they cannot read, without
+naming its format. A catalog of 0.5.0 left in the configuration directory
+does not stop the recovery of another backup there, and stops the recovery
+of its own backup (that would make two catalogs of one backup). Make such a backup again with `backup new` and `backup run`; keep
+the earlier release for as long as you need what it wrote. A newer format
+needs a newer release.
 
 Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:

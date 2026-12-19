@@ -157,12 +157,15 @@ fn copy(
             .get(index)
             .and_then(Option::as_ref)
             .context("Missing partial pack")?;
-        let wrap = source
+        // A partial pack has one key, wrapped to each recipient.
+        let key = source
             .proposal
             .wraps
             .first()
-            .context("Missing partial pack wrap")?;
-        wraps.entry(wrap.key_id).or_insert(wrap);
+            .context("Missing partial pack wrap")?
+            .wrap
+            .key_id;
+        wraps.entry(key).or_insert(&source.proposal.wraps);
         for &entry in &source.proposal.entries {
             before_copy()?;
             pack.append_for_merge(entry, &source.spool)?;
@@ -171,7 +174,7 @@ fn copy(
     let (spool, mut proposal) = pack.finish().context("No encodings to merge")?;
     // The original maps checked lengths and headers. The copy checks each
     // digest, and the proposal validates the new extents and key wraps.
-    proposal.wraps = wraps.into_values().cloned().collect();
+    proposal.wraps = wraps.into_values().flatten().cloned().collect();
     Ok((spool, proposal))
 }
 
@@ -188,7 +191,7 @@ mod tests {
 
     fn pool(scratch: Scratch) -> (Arc<PackPool>, super::super::PackReceiver) {
         let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
-        PackPool::new(scratch, recipient, 1, 3)
+        PackPool::new(scratch, Arc::from([recipient]), 1, 3)
     }
 
     fn partial(pool: &Arc<PackPool>, bytes: &[u8]) -> Result<FinishedPack> {

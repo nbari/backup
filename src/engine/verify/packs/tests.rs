@@ -381,12 +381,17 @@ const INVALID_CATALOGS: &[(bool, &str, &str)] = &[
     (
         false,
         "INSERT INTO Recipients (public_key) VALUES (zeroblob(32))",
-        "has no wrap",
+        "2 recipients have no slot",
+    ),
+    (
+        false,
+        "INSERT INTO Recipients (public_key, slot) VALUES (zeroblob(32), zeroblob(186))",
+        "no wrap for an active recipient",
     ),
     (
         false,
         "UPDATE Recipients SET public_key = zeroblob(32)",
-        "has no wrap",
+        "not the backup's public key",
     ),
     (false, "UPDATE Keys SET retired = 1", "still has encodings"),
 ];

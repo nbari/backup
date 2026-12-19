@@ -441,7 +441,7 @@ mod tests {
         let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
         let mut builder = PackBuilder::new(&scratch)?;
         builder.push(b"spill", &[13; 32])?;
-        let (spool, proposal) = builder.finish(&recipient)?;
+        let (spool, proposal) = builder.finish(&[recipient])?;
         let entry = *proposal.entries.first().context("missing encoding")?;
         let mut pack = Repack::new(&scratch)?;
         let mut reads = 0;
@@ -467,7 +467,7 @@ mod tests {
         let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
         let mut builder = PackBuilder::new(&scratch)?;
         builder.push(b"extent", &[13; 32])?;
-        let (_, proposal) = builder.finish(&recipient)?;
+        let (_, proposal) = builder.finish(&[recipient])?;
         let template = *proposal.entries.first().context("missing encoding")?;
 
         for (size, count) in [(1, PACK_MAX_ENCODINGS + 1), (1 << 20, 34)] {
@@ -507,7 +507,7 @@ mod tests {
         let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
         let mut template = PackBuilder::new(&scratch)?;
         template.push(b"template", &[13; 32])?;
-        let (_, proposal) = template.finish(&recipient)?;
+        let (_, proposal) = template.finish(&[recipient])?;
         let template = *proposal.entries.first().context("missing encoding")?;
         let spool = Spooled::of(vec![3; 32]);
         let first = PackEntry {
@@ -560,7 +560,7 @@ mod tests {
         ] {
             builder.push(bytes, &[13; 32])?;
         }
-        let (pack, original) = builder.finish(&recipient)?;
+        let (pack, original) = builder.finish(&[recipient])?;
         let [first, _, third, _, last] = original.entries.as_slice() else {
             anyhow::bail!("expected five encodings");
         };

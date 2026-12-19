@@ -988,7 +988,7 @@ mod measurement;
 
 #[tokio::test]
 async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() -> Result<()> {
-    use crate::engine::catalog_pages::head::HEAD_LEN;
+    use crate::engine::catalog_pages::head::head_len;
     for remote in [false, true] {
         let backup = Backup::new(&[remote])?;
         let original = backup.history_with_mixed_pack().await?;
@@ -1001,7 +1001,7 @@ async fn live_prune_leaves_invalid_heads_but_uncertain_heads_block_deletion() ->
             .max()
             .context("retained head")?
             + 50;
-        let mut fake = [7; HEAD_LEN];
+        let mut fake = [7; head_len(0)];
         if remote {
             let below = backup.remote_object(0, "heads/1")?;
             let upper = backup.remote_object(0, &format!("heads/{above}"))?;
@@ -1598,7 +1598,7 @@ async fn live_prune_refuses_authenticated_misbound_heads() -> Result<()> {
             destination: second.ident.context("second marker")?,
             ..head
         }
-        .encode(&keys.catalog_key)?;
+        .encode(&keys.catalog_key, &[])?;
         for (bytes, reason) in [
             (foreign, "at another destination"),
             (bytes, "names another generation"),

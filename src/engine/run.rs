@@ -3367,7 +3367,7 @@ mod tests {
         let catalog = SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
         let keys = backup_keys(&mnemonic)?;
-        let naming_key: NamingKey = Arc::new(keys.naming_key);
+        let naming_key: NamingKey = Arc::new(keys.identity.naming_key);
         let mut expected = BTreeMap::new();
         let mut expected_versions = Vec::new();
 

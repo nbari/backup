@@ -38,7 +38,6 @@ async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
         Recorder::new(catalog.clone(), lock),
         targets,
         Sealing {
-            public_key,
             naming_key,
             scratch,
         },

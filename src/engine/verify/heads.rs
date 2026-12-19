@@ -23,7 +23,7 @@ use super::{Dest, PUBLISHED_TRIES, VerifyReport};
 use crate::{
     db::sqlite::{Destination, GENERATION_MAX, SqliteCatalog},
     engine::{
-        catalog_pages::head::{HEAD_LEN, Head},
+        catalog_pages::head::{Head, stored_len},
         destination::{self, Fenced, Refused, Seen},
         wkey,
     },
@@ -240,10 +240,8 @@ async fn look(
             })
         }
         Some(generation) => {
-            let digest = match store
-                .get_whole(&ObjectKey::Head(generation), HEAD_LEN as u64)
-                .await
-            {
+            let key = ObjectKey::Head(generation);
+            let digest = match store.get_whole(&key, stored_len(&store, &key).await).await {
                 Ok(read) => Some(*blake3::hash(bytes.insert(read)).as_bytes()),
                 Err(err) if err.is::<OtherLength>() => None,
                 Err(err) => return Ok(unread(err.context(format!("head {generation}")))),

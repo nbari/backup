@@ -33,7 +33,7 @@ use crate::{
     },
     engine::{
         catalog_pages::{
-            head::{HEAD_LEN, Head},
+            head::{EARLIER_FORMAT_LEN, HEAD_LENGTHS, Head},
             recovery::assemble,
         },
         create::{Staging, check_name, directory_of, ensure_names_free, put_in_place},
@@ -48,7 +48,7 @@ use crate::{
         ObjectKey, OtherLength, Store, local::LocalStore, spool::Scratch,
     },
     utils::{
-        crypto::{BackupKeys, backup_keys},
+        crypto::{BackupKeys, Identity, backup_keys},
         format::escaped_path,
     },
 };
@@ -769,7 +769,7 @@ enum Probed {
 
 /// What the marker at the S3 destination `target` of the backup that `keys`
 /// are of says of the identity `ident`.
-async fn probe(target: &str, namespace: &Namespace, keys: &BackupKeys, ident: [u8; 16]) -> Probed {
+async fn probe(target: &str, namespace: &Namespace, keys: &Identity, ident: [u8; 16]) -> Probed {
     match marked(DestinationKind::S3, target, namespace, keys).await {
         Ok((_, Some(found))) if found == ident => Probed::Same,
         Ok(_) => Probed::Other,
@@ -790,7 +790,7 @@ async fn marked(
     kind: DestinationKind,
     target: &str,
     namespace: &Namespace,
-    keys: &BackupKeys,
+    keys: &Identity,
 ) -> Result<(Store, Option<[u8; 16]>)> {
     let store =
         Store::open(kind, target, namespace)?.ok_or_else(|| anyhow!("it is at no place"))?;
@@ -835,7 +835,7 @@ async fn witness(
     dest: &Destination,
     ident: [u8; 16],
     namespace: &Namespace,
-    keys: &BackupKeys,
+    keys: &Identity,
     recovered: &Head,
 ) -> Witnessed {
     let store = match marked(dest.kind, &dest.target, namespace, keys).await {
@@ -911,7 +911,7 @@ fn lock_directory(config_dir: &Path) -> Result<std::fs::File> {
 /// # Errors
 /// Returns an error if the directory cannot be read, or a catalog in it cannot
 /// be opened: whether it is of the backup cannot be told then.
-fn catalog_of(config_dir: &Path, keys: &BackupKeys) -> Result<Option<String>> {
+fn catalog_of(config_dir: &Path, keys: &Identity) -> Result<Option<String>> {
     for entry in std::fs::read_dir(config_dir)? {
         let entry = entry?;
         if super::reserved_work_name(entry.file_name().as_encoded_bytes()).is_some() {
@@ -944,7 +944,7 @@ fn catalog_of(config_dir: &Path, keys: &BackupKeys) -> Result<Option<String>> {
 /// destination by what it holds all the same.
 async fn newer_head(
     store: &Store,
-    keys: &BackupKeys,
+    keys: &Identity,
     ident: [u8; 16],
     asked: Generation,
 ) -> Option<u64> {
@@ -962,16 +962,16 @@ async fn newer_head(
 
 pub(in crate::engine) async fn read_head(
     store: &Store,
-    keys: &BackupKeys,
+    keys: &Identity,
     ident: [u8; 16],
     generation: Generation,
 ) -> Result<(Head, [u8; 32])> {
     const WHOLE_HEAD_LEN: u64 = 113;
+    // Heads of earlier formats are read only to be refused by what they are.
+    let mut lengths = HEAD_LENGTHS.to_vec();
+    lengths.extend([WHOLE_HEAD_LEN, EARLIER_FORMAT_LEN]);
     let bytes = store
-        .get_small(
-            &ObjectKey::Head(generation),
-            &[HEAD_LEN as u64, WHOLE_HEAD_LEN],
-        )
+        .get_small(&ObjectKey::Head(generation), &lengths)
         .await?;
     anyhow::ensure!(
         bytes.len() as u64 != WHOLE_HEAD_LEN,
@@ -1041,7 +1041,8 @@ pub(in crate::engine) async fn stage_reader_image(
         let file = assemble(
             store,
             head,
-            keys,
+            &keys.identity,
+            &keys.private_key,
             &scratch,
             staging.directory()?.database_file()?,
         )
@@ -1138,7 +1139,7 @@ struct Found {
 }
 
 impl Found {
-    async fn final_check(&mut self, keys: &BackupKeys, explicit: bool) -> Result<bool> {
+    async fn final_check(&mut self, keys: &Identity, explicit: bool) -> Result<bool> {
         if !explicit && !self.head_still_there(keys).await? {
             return self.follow_retired(keys, explicit).await;
         }
@@ -1152,7 +1153,7 @@ impl Found {
         Ok(false)
     }
 
-    async fn follow_retired(&mut self, keys: &BackupKeys, explicit: bool) -> Result<bool> {
+    async fn follow_retired(&mut self, keys: &Identity, explicit: bool) -> Result<bool> {
         anyhow::ensure!(!explicit, "the selected head was retired during recovery");
         anyhow::ensure!(
             self.advance(keys).await?,
@@ -1168,7 +1169,7 @@ impl Found {
         kind: DestinationKind,
         from: &str,
         generation: Option<u64>,
-        keys: &BackupKeys,
+        keys: &Identity,
     ) -> Result<Self> {
         let namespace = Namespace::of(&keys.public_key);
         let store = Store::open(kind, from, &namespace)
@@ -1231,7 +1232,7 @@ impl Found {
         })
     }
 
-    async fn advance(&mut self, keys: &BackupKeys) -> Result<bool> {
+    async fn advance(&mut self, keys: &Identity) -> Result<bool> {
         loop {
             let newest = match self.store.highest().await? {
                 Some(newest) if newest > self.head.generation => newest,
@@ -1261,7 +1262,7 @@ impl Found {
         }
     }
 
-    async fn head_still_there(&self, keys: &BackupKeys) -> Result<bool> {
+    async fn head_still_there(&self, keys: &Identity) -> Result<bool> {
         match read_head(&self.store, keys, self.ident, self.head.generation).await {
             Ok((_, digest)) => Ok(digest == self.head_digest),
             Err(err) => match self
@@ -1293,7 +1294,15 @@ impl Found {
             .mode(0o600)
             .open(&path)?;
         let scratch = Scratch::ready(config_dir.to_path_buf())?;
-        let file = assemble(&self.store, self.head, keys, &scratch, file).await?;
+        let file = assemble(
+            &self.store,
+            self.head,
+            &keys.identity,
+            &keys.private_key,
+            &scratch,
+            file,
+        )
+        .await?;
         file.sync_all()?;
         drop(file);
 
@@ -1313,7 +1322,7 @@ impl Found {
     /// destination read is an S3 destination: another target may be the same
     /// place (another name of its host, a legacy spelling). Nothing for a
     /// disk: an S3 destination is not one.
-    async fn probe(&self, on_record: &[Destination], keys: &BackupKeys) -> Vec<(i64, Probed)> {
+    async fn probe(&self, on_record: &[Destination], keys: &Identity) -> Vec<(i64, Probed)> {
         if !matches!(self.binding, Binding::Remote) {
             return Vec::new();
         }
@@ -1331,7 +1340,7 @@ impl Found {
     /// What each other destination on record (`on_record`, as adopted)
     /// shows of the catalog (see [`witness`]). A detached destination, and
     /// one never enrolled, is not looked at.
-    async fn witnesses(&self, on_record: &[Destination], keys: &BackupKeys) -> Vec<Witness> {
+    async fn witnesses(&self, on_record: &[Destination], keys: &Identity) -> Vec<Witness> {
         let namespace = Namespace::of(&keys.public_key);
         let mut witnesses = Vec::new();
         for dest in on_record {
@@ -1376,7 +1385,7 @@ impl Found {
     async fn still_as_staged(
         &mut self,
         staged: &Staged,
-        keys: &BackupKeys,
+        keys: &Identity,
         explicit: bool,
         told: &[Witness],
     ) -> (Vec<Witness>, Result<()>) {
@@ -1573,7 +1582,7 @@ impl Found {
     async fn reopen(
         &mut self,
         staged: &Staged,
-        keys: &BackupKeys,
+        keys: &Identity,
         on_record: &[Destination],
         probed: &[(i64, Probed)],
     ) -> Result<()> {
@@ -1612,7 +1621,7 @@ impl Found {
     /// # Errors
     /// Returns an error that tells whether the destination could not be
     /// read, or is not the one read.
-    async fn afresh(&self, staged: &Staged, keys: &BackupKeys) -> Result<Store> {
+    async fn afresh(&self, staged: &Staged, keys: &Identity) -> Result<Store> {
         let shown = &staged.shown;
         let unread = |why: &dyn std::fmt::Display| anyhow!("{shown} could not be read: {why}");
         let other = |why: &dyn std::fmt::Display| {
@@ -2331,6 +2340,64 @@ mod tests {
         nothing_in(&cfg)
     }
 
+    /// The backup a catalog in the configuration directory belongs to is told
+    /// from format 45 (0.5.0) on, which this release does not open: an
+    /// unrelated one is passed by, one of this backup stops the recovery (two
+    /// catalogs of one backup), and one whose backup cannot be told (older,
+    /// or without the catalog mark) stops it, as it did before.
+    #[tokio::test]
+    async fn earlier_catalogs_beside_a_recovery_are_told_by_their_key() -> Result<()> {
+        let fx = fixture().await?;
+        let from = fx.dest(0)?;
+        let cfg = fx.other_host("earlier-catalogs")?;
+        let stamp = |path: &Path, format: i64| -> Result<()> {
+            rusqlite::Connection::open(path)?.pragma_update(None, "user_version", format)?;
+            Ok(())
+        };
+        let refused = |result: Result<Recovered>, why: &str| match result {
+            Ok(_) => Err(anyhow!("recovered, expected: {why}")),
+            Err(err) if format!("{err:#}").contains(why) && !cfg.join("t.db").exists() => Ok(()),
+            Err(err) => Err(anyhow!("{err:#}, expected: {why}")),
+        };
+
+        let same = cfg.join("old.db");
+        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.paged_snapshot_into(&same)?;
+        stamp(&same, 45)?;
+        refused(
+            fx.recover(&cfg, from, None, &fx.phrase).await,
+            "The backup \"old\" in this configuration directory is this backup",
+        )?;
+        stamp(&same, 44)?;
+        refused(
+            fx.recover(&cfg, from, None, &fx.phrase).await,
+            "Cannot tell whether the backup \"old\" in this configuration directory",
+        )?;
+        fs::remove_file(&same)?;
+        let unmarked = cfg.join("notes.db");
+        rusqlite::Connection::open(&unmarked)?
+            .execute_batch("CREATE TABLE Config (name TEXT, value TEXT);")?;
+        refused(
+            fx.recover(&cfg, from, None, &fx.phrase).await,
+            "Cannot tell whether the backup \"notes\" in this configuration directory",
+        )?;
+        fs::remove_file(&unmarked)?;
+
+        let unrelated = cfg.join("other.db");
+        let other = SqliteCatalog::initialize(&unrelated)?;
+        other.save_public_key(&x25519_dalek::PublicKey::from([42; 32]))?;
+        drop(other);
+        SqliteCatalog::fold_into_file(&unrelated)?;
+        stamp(&unrelated, 45)?;
+        let kept = fs::read(&unrelated)?;
+        fx.recover(&cfg, from, None, &fx.phrase).await?;
+        assert_eq!(
+            SqliteCatalog::open_to_read(&cfg.join("t.db"))?.format()?,
+            crate::db::sqlite::CATALOG_FORMAT
+        );
+        assert_eq!(fs::read(&unrelated)?, kept);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn migration_in_recovery_preserves_the_fetched_image_and_reads_an_older_peer()
     -> Result<()> {
@@ -2341,7 +2408,8 @@ mod tests {
             },
             engine::{catalog_pages::testing as pages, lock::reader_lock, testing::tree},
         };
-        const SCHEMA: &str = include_str!("../../tests/fixtures/catalog/schema-45.sql");
+        // The image is of the current schema, stamped one format older.
+        const SCHEMA: &str = include_str!("../../tests/fixtures/catalog/schema-46.sql");
         let fx = fixture().await?;
         let cfg = fx.other_host("migrated-recovery")?;
         let peer = cfg.join("peer.db");
@@ -2392,7 +2460,10 @@ mod tests {
         let recovered = fx.recover(&cfg, from, Some(2), &fx.phrase).await?;
         assert_eq!((recovered.generation, recovered.version), (2, 1));
         assert_eq!(tree(from)?, before);
-        assert!(!cfg.join("t.db.format-44").exists());
+        assert!(
+            !cfg.join(format!("t.db.format-{}", CATALOG_FORMAT - 1))
+                .exists()
+        );
         let local = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
         assert_eq!(local.format()?, CATALOG_FORMAT);
         let source = local
@@ -2439,7 +2510,10 @@ mod tests {
         else {
             anyhow::bail!("The reader used another format");
         };
-        assert!(format!("{err:#}").contains("format 44"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains(&format!("format {}", CATALOG_FORMAT - 1)),
+            "{err:#}"
+        );
         assert_eq!(existing_scratch(&fx.cfg, |_| {}), Vec::<PathBuf>::new());
         assert_eq!(
             SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.format()?,

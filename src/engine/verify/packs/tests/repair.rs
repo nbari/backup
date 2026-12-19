@@ -120,7 +120,7 @@ impl Backup {
         let mut builder = PackBuilder::new(&Scratch::new(self.root()))?;
         builder.push(CONTENT, &keys.naming_key)?;
         let catalog = self.catalog()?;
-        let (pack, proposal) = builder.finish(&catalog.public_key()?)?;
+        let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
         let intents = catalog.propose_pack(&proposal, at)?;
         Ok((pack, intents))
     }
@@ -1178,7 +1178,7 @@ async fn a_pack_damaged_after_the_size_check_is_salvaged() -> Result<()> {
     let mut builder = PackBuilder::new(&Scratch::new(backup.root()))?;
     builder.push(CONTENT, &keys.naming_key)?;
     builder.push(other, &keys.naming_key)?;
-    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
     let intents = catalog.propose_pack(&proposal, &[first])?;
     let intent = intents.first().context("missing intent")?;
     store_pack(&backup.store(0)?, &spool).await?;
@@ -1446,7 +1446,7 @@ async fn seed_local_pack(backup: &Backup, chunks: &[&[u8]], disk: usize) -> Resu
     for bytes in chunks {
         builder.push(bytes, &keys.naming_key)?;
     }
-    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
     let id = *backup.ids()?.get(disk).context("missing disk")?;
     let intents = catalog.propose_pack(&proposal, &[id])?;
     let intent = intents.first().context("missing intent")?;
@@ -1941,7 +1941,7 @@ async fn seed_remote_pack(backup: &Backup, chunks: &[&[u8]]) -> Result<PackHash>
     for bytes in chunks {
         builder.push(bytes, &keys.naming_key)?;
     }
-    let (spool, proposal) = builder.finish(&catalog.public_key()?)?;
+    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
     let intents = catalog.propose_pack(&proposal, &[dest])?;
     let intent = intents.first().context("missing intent")?;
     store_pack(&store, &spool).await?;
@@ -2391,7 +2391,6 @@ async fn deep_repair_of_intact_packs_needs_no_scratch_writes() -> Result<()> {
         Repair {
             catalog: &catalog,
             recorder: &recorder,
-            public_key: catalog.public_key()?,
             naming_key: &keys.naming_key,
             scratch: &scratch,
         },
@@ -2439,7 +2438,6 @@ async fn an_evidence_sink_failure_aborts_repair_and_keeps_the_copy() -> Result<(
         Repair {
             catalog: &catalog,
             recorder: &recorder,
-            public_key: catalog.public_key()?,
             naming_key: &keys.naming_key,
             scratch: &scratch,
         },

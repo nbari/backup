@@ -1067,7 +1067,7 @@ mod tests {
         let heads = crate::engine::testing::namespace_dir(one)?.join("heads");
         fs::write(
             heads.join("5"),
-            [7; crate::engine::catalog_pages::head::HEAD_LEN],
+            [7; crate::engine::catalog_pages::head::head_len(0)],
         )?;
 
         let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.cfg, true)).await else {

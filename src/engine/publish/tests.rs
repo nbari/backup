@@ -77,7 +77,7 @@ pub(in crate::engine) async fn stage_paged(
         pages: 1,
         digest: *blake3::hash(&image_bytes).as_bytes(),
     };
-    let (piece, sealed_piece) = seal_piece(&image_bytes, &recipient, &namespace, &scratch)?;
+    let (piece, sealed_piece) = seal_piece(&image_bytes, &[recipient], &namespace, &scratch)?;
     let sealed_manifest = seal_manifest(
         image,
         &[piece],
@@ -87,7 +87,7 @@ pub(in crate::engine) async fn stage_paged(
             slot: 0,
             count: 1,
         })],
-        &recipient,
+        &[recipient],
         ManifestAt {
             namespace: &namespace,
             destination: ident,
@@ -104,7 +104,7 @@ pub(in crate::engine) async fn stage_paged(
         manifest,
         image_commitment,
     }
-    .encode(&key)?;
+    .encode(&key, &[])?;
     let bytes = Spooled::of(encode_fixture_state(
         manifest,
         piece,

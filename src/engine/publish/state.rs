@@ -272,6 +272,12 @@ pub(super) fn manifest_name(dest: i64, generation: u64) -> String {
     format!("{generation}.{dest}.manifest")
 }
 
+/// The head of a pending attempt, kept as it was made: whatever the catalog
+/// holds by the time the attempt is resumed, it sends this head.
+pub(super) fn head_name(dest: i64, generation: u64) -> String {
+    format!("{generation}.{dest}.head")
+}
+
 pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Result<()> {
     let mut kept = HashSet::new();
     let mut attempts = HashSet::new();
@@ -279,6 +285,7 @@ pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Resu
         kept.insert(state_name(dest, generation));
         if pending {
             kept.insert(manifest_name(dest, generation));
+            kept.insert(head_name(dest, generation));
             attempts.insert((generation, dest));
         }
     }
@@ -338,6 +345,7 @@ fn is_per_destination(name: &str) -> bool {
     name == match kind {
         "state" => state_name(dest, generation.get()),
         "manifest" => manifest_name(dest, generation.get()),
+        "head" => head_name(dest, generation.get()),
         _ => return false,
     }
 }
