@@ -1510,8 +1510,10 @@ async fn stop_and_go_on(interruption: Interruption) -> Result<Resumed> {
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&cfg)?;
     std::fs::create_dir_all(&src)?;
-    // A pack is sealed once it is past 32 MiB: two of those and a short one.
-    let large = incompressible(b"three packs", (64 << 20) + (1 << 20));
+    // A pack is sealed by the chunk that takes it past 32 MiB, and a chunk
+    // is at most 4 MiB: two packs hold less than 73 MiB whatever the cuts
+    // (they follow the backup's own key), so this is three packs every time.
+    let large = incompressible(b"three packs", 74 << 20);
     std::fs::write(src.join("large.bin"), &large)?;
     std::fs::write(src.join("a.txt"), b"a short file")?;
     let prefix = prefix();
