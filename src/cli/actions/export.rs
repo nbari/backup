@@ -152,14 +152,17 @@ mod tests {
     use crate::engine::{
         create::{CreateBackupRequest, created},
         export::ViewKey,
+        testing::TempRoot,
     };
     use anyhow::anyhow;
     use std::{fs, path::PathBuf};
 
     /// A backup with one completed version, in its own configuration
     /// directory.
-    async fn backup() -> Result<(tempfile::TempDir, GlobalArgs)> {
-        let dir = tempfile::tempdir()?;
+    async fn backup() -> Result<(TempRoot, GlobalArgs)> {
+        // By its real path: a source directory reached through a link (as
+        // the temporary directory of macOS is) is refused by a run.
+        let dir = TempRoot::new()?;
         let cfg = dir.path().join("cfg");
         let src = dir.path().join("src");
         fs::create_dir(&cfg)?;
