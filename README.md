@@ -348,6 +348,12 @@ What backup assumes of a bucket, and what to set on it:
 - **The same place.** The endpoint and bucket of a host stay what they were
   while a command runs; a host moved to another place is another destination
   (its marker is not there).
+- **Reads of what is there now.** A read gives the object that is at a name
+  now, as the service has committed it (as AWS S3 does): no cache or replica
+  in front of the bucket that can answer with an object that was removed
+  since. A pack that a stopped run had put and not yet recorded is counted
+  once it reads back whole, without being sent again, and that rests on it.
+  Nothing but backup writes or removes below the backup's prefix.
 - **https.** A service on the local network that speaks only `http` (a NAS)
   is reached through a TLS proxy, or on a loopback address.
 - **Stopped uploads.** A write stopped half way leaves an upload in parts,

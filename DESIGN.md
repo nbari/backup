@@ -603,8 +603,11 @@ a proposal (`Proposals`) that becomes the content's encoding with its first
 copy. What a stopped run can leave behind is a blob that was put in place and
 not yet recorded (at most one for each upload under way): its write is on
 record, and the next command reconciles it before it writes anything else
-there. The blob whole where it was intended is put on disk again and counts;
-nothing there gives the write up; another object there is a conflict; and a
+there. The blob whole where it was intended counts: on a disk once it is put
+on disk again (its file and the names that lead to it synced, which a crash
+may have left undone), at S3 by the read that found it whole, since a bucket
+answers a read only from an object it has committed, so its bytes are not
+sent again; nothing there gives the write up; another object there is a conflict; and a
 write whose destination cannot be looked at stays on record and keeps the key
 its blob needs, so the content is not sealed again under another one. A blob is
 never written over: what is at its name and is not the blob on record (damaged,

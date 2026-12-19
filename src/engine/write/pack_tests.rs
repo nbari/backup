@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     engine::pack::PackBuilder,
-    storage::{local::LocalStore, s3},
+    storage::{
+        local::{LocalStore, take_synced_file},
+        s3,
+    },
     utils::chunk::PackKey,
 };
 use anyhow::Context;
@@ -92,6 +95,33 @@ impl Fixture {
         .await
     }
 
+    /// Reconcile the writes at `store` as a run does or, when `repairing`,
+    /// as a repair does, which reports the conflicts it leaves apart. Gives
+    /// the troubles and the conflicts reported.
+    async fn reconcile_as(
+        &self,
+        store: &Store,
+        repairing: bool,
+    ) -> Result<(Vec<(i64, String)>, Vec<String>)> {
+        if !repairing {
+            return Ok((self.reconcile(store).await?, Vec::new()));
+        }
+        let mut conflicts = Vec::new();
+        let mut report = |conflict: String| conflicts.push(conflict);
+        let troubles = reconcile_writes(
+            &self.recorder,
+            &[Place {
+                dest_id: self.dest,
+                name: "destination",
+                store,
+            }],
+            &self.scratch,
+            Some(&mut report),
+        )
+        .await?;
+        Ok((troubles, conflicts))
+    }
+
     fn intent(&self) -> Result<WriteIntent> {
         self.catalog
             .write_intents(&[self.dest])?
@@ -159,6 +189,49 @@ async fn a_local_stop_at_or_after_put_is_reconciled() -> Result<()> {
     Ok(())
 }
 
+/// A pack that a stopped write left on a disk without its record is
+/// created there again before it counts: a crash may have left the file
+/// and the names that lead to it in the cache only, and creating it again
+/// syncs the file and those names. A read that finds it whole syncs
+/// nothing.
+#[tokio::test]
+async fn a_pack_left_on_a_disk_is_synced_again_before_it_counts() -> Result<()> {
+    let fx = Fixture::new()?;
+    let (path, store) = fx.local()?;
+    let (pack, key) = fx.propose()?;
+    let wrote = write_pack_using(&fx.recorder, fx.dest, &pack, async {
+        store_pack(&store, &pack).await?;
+        anyhow::bail!("stopped after putting the pack");
+    })
+    .await?;
+    assert!(matches!(wrote, Wrote::Failed(_)));
+    let ObjectKey::Pack(hash, len) = key else {
+        anyhow::bail!("missing pack key")
+    };
+    let name = hash.to_hex();
+    let shard = name.get(..2).context("short pack hash")?.to_owned();
+    let packs = path.join("packs");
+    let object = packs.join(&shard).join(&name);
+    assert!(take_synced_file(&object)?);
+
+    // The store of the next command, which has synced nothing yet.
+    let next = LocalStore::new(path.clone());
+    assert!(matches!(
+        read_pack(&next, hash, len, &fx.scratch).await?,
+        BlobCopy::Blob(_)
+    ));
+    assert_eq!(next.synced_names(), Vec::<PathBuf>::new());
+    assert!(!take_synced_file(&object)?);
+    fx.check_stop(&Store::Local(next.clone()), &key, true)
+        .await?;
+    assert!(take_synced_file(&object)?);
+    assert_eq!(
+        next.synced_names(),
+        vec![path.clone(), packs.clone(), packs.join(shard)]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_s3_stop_at_or_after_put_is_reconciled() -> Result<()> {
     for put in [false, true] {
@@ -189,8 +262,50 @@ async fn an_s3_stop_at_or_after_put_is_reconciled() -> Result<()> {
             assert_eq!(fx.intent()?, pending);
             assert_eq!(fx.copies()?, 0);
         }
-        mock.hook(|_, _| None);
+        // The log names a request's query, not its headers: whether a read
+        // was of a range is noted here. The hook answers nothing.
+        let ranged = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&ranged);
+        mock.hook(move |request, _| {
+            if request.headers.contains_key("range") {
+                noted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(request.key.clone());
+            }
+            None
+        });
+        let from = mock.state().log.len();
         fx.check_stop(&store, &key, put).await?;
+        if put {
+            // The look of `check_stop`, then the one whole read that counts
+            // the pack: nothing is sent to its name again.
+            let ObjectKey::Pack(hash, _) = &key else {
+                anyhow::bail!("missing pack key")
+            };
+            let name = hash.to_hex();
+            let sent: Vec<String> = mock
+                .state()
+                .log
+                .iter()
+                .skip(from)
+                .filter(|entry| {
+                    entry
+                        .split_once('?')
+                        .is_some_and(|(request, _)| request.ends_with(&name))
+                })
+                .cloned()
+                .collect();
+            assert!(
+                matches!(sent.as_slice(), [head, get]
+                    if head.starts_with("HEAD ") && get.starts_with("GET ")),
+                "{sent:?}"
+            );
+            assert_eq!(
+                *ranged.lock().unwrap_or_else(PoisonError::into_inner),
+                Vec::<String>::new()
+            );
+        }
     }
     Ok(())
 }
@@ -377,6 +492,73 @@ async fn a_pack_that_replaces_a_foreign_object_is_counted() -> Result<()> {
     )?;
     assert_eq!(rows, (1, 1, 1));
     assert_eq!(std::fs::read(&path)?, wanted);
+    Ok(())
+}
+
+/// At S3, a conflict whose object now has the pack's bytes is counted, by a
+/// run as by a repair, through the read that finds it whole: nothing is
+/// sent to its name.
+#[tokio::test]
+async fn a_pack_that_replaces_a_foreign_object_at_s3_is_counted() -> Result<()> {
+    for repairing in [false, true] {
+        let fx = Fixture::new()?;
+        let (mock, store) = s3::mocked().await?;
+        let store = Store::S3(store);
+        let (pack, key) = fx.propose()?;
+        let ObjectKey::Pack(hash, _) = key else {
+            anyhow::bail!("missing pack key")
+        };
+        let mut wanted = Vec::new();
+        pack.write_to(&mut wanted)?;
+        let mut foreign = wanted.clone();
+        *foreign.first_mut().context("empty pack")? ^= 1;
+        // Another object takes the pack's name just before it is put.
+        let taken = foreign.clone();
+        mock.hook(move |request, state| {
+            if request.method == "PUT" && !state.objects.contains_key(&request.key) {
+                state.objects.insert(request.key.clone(), taken.clone());
+            }
+            None
+        });
+        assert!(matches!(
+            write_pack(&fx.recorder, &store, fx.dest, &pack).await?,
+            Wrote::Foreign
+        ));
+        mock.hook(|_, _| None);
+        let conflict = fx.intent()?;
+        assert!(conflict.conflict);
+        let name = mock
+            .state()
+            .objects
+            .keys()
+            .find(|name| name.ends_with(&hash.to_hex()))
+            .cloned()
+            .context("no object at the pack's name")?;
+
+        let (troubles, conflicts) = fx.reconcile_as(&store, repairing).await?;
+        assert_eq!(troubles, []);
+        assert_eq!(conflicts.len(), usize::from(repairing), "{conflicts:?}");
+        assert_eq!(fx.intent()?, conflict);
+        assert_eq!(fx.copies()?, 0);
+        assert_eq!(mock.state().objects.get(&name), Some(&foreign));
+
+        mock.state().objects.insert(name.clone(), wanted.clone());
+        let from = mock.state().log.len();
+        assert_eq!(fx.reconcile_as(&store, repairing).await?, (vec![], vec![]));
+        assert_eq!(fx.catalog.write_intents(&[fx.dest])?, []);
+        assert_eq!(fx.copies()?, 1);
+        let writes: Vec<String> = mock
+            .state()
+            .log
+            .iter()
+            .skip(from)
+            .filter(|entry| entry.contains(&format!(" {name}?")))
+            .filter(|entry| entry.starts_with("PUT ") || entry.starts_with("POST "))
+            .cloned()
+            .collect();
+        assert_eq!(writes, Vec::<String>::new(), "repairing: {repairing}");
+        assert_eq!(mock.state().objects.get(&name), Some(&wanted));
+    }
     Ok(())
 }
 

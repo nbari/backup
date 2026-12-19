@@ -205,7 +205,10 @@ wraps and initial `WriteIntents` together. `engine::write::write_pack` creates
 or confirms the pack and records its copy against the attempt number. Before
 further writes, reconciliation counts a matching pack after confirmation,
 discards an absent attempt, and records a foreign object as a conflict. An
-uncertain read preserves the intent and its keys. Run admits destinations,
+uncertain read preserves the intent and its keys. The confirmation of a pack
+that reads back whole and equal is a create again on a disk, which syncs it,
+and that read itself at S3, where a complete read confirms a durable object
+(`BlobStore::complete_read_confirms_durable`): the pack is not sent again. Run admits destinations,
 reconciles writes and resumes publications before scanning. Its pack writer
 drains during the scan, and an interrupted scan leaves no version. A pack with no remaining
 copy or intent is removed with its unused encodings and wraps when eligible

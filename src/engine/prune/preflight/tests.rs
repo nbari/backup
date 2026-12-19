@@ -88,7 +88,17 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// A backup at a disk and at an S3 destination.
     fn new() -> Result<Self> {
+        Self::with_s3(true)
+    }
+
+    /// A backup at a disk alone.
+    fn on_disk() -> Result<Self> {
+        Self::with_s3(false)
+    }
+
+    fn with_s3(s3: bool) -> Result<Self> {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let disk = tmp.path().join("disk");
@@ -99,15 +109,16 @@ impl Fixture {
         fs::write(&file, b"first")?;
         let prefix = format!("prune-{:032x}", rand::random::<u128>());
         let target = format!("s3://mock/bucket/{prefix}");
+        let mut destinations = vec![disk.to_str().context("non-text disk path")?.to_owned()];
+        if s3 {
+            destinations.push(target.clone());
+        }
         let backup = created(CreateBackupRequest {
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![source],
             files: Vec::new(),
-            destinations: vec![
-                disk.to_str().context("non-text disk path")?.into(),
-                target.clone(),
-            ],
+            destinations,
         })?;
         let namespace =
             Namespace::of(&SqliteCatalog::open_to_read(&cfg.join("t.db"))?.public_key()?);
@@ -181,6 +192,24 @@ fn disk_tree(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
         }
     }
     Ok(snapshot)
+}
+
+/// Each file of a catalog by its name, with its bytes when it is there.
+type CatalogFiles = Vec<(&'static str, Option<Vec<u8>>)>;
+
+/// The bytes of the catalog of `t` in `config`, of its WAL where there is
+/// one, and of its key cache: what a refused prune leaves as it was.
+fn catalog_files(config: &Path) -> Result<CatalogFiles> {
+    ["t.db", "t.db-wal", "t.wkey"]
+        .into_iter()
+        .map(|name| match fs::read(config.join(name)) {
+            Ok(bytes) => Ok((name, Some(bytes))),
+            Err(err) if name == "t.db-wal" && err.kind() == std::io::ErrorKind::NotFound => {
+                Ok((name, None))
+            }
+            Err(err) => Err(err.into()),
+        })
+        .collect()
 }
 
 fn objects(mock: &Mock, prefix: &str) -> BTreeMap<String, Vec<u8>> {
@@ -295,13 +324,9 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
          INSERT INTO WriteIntents (pack_id, dest_id, state, attempt)
          SELECT pack_id, dest_id, 'intended', 1 FROM PackCopies LIMIT 1;",
     )?;
-    let read = || {
-        ["t.db", "t.db-wal", "t.wkey"]
-            .into_iter()
-            .map(|name| fs::read(fx.config.join(name)))
-            .collect::<std::io::Result<Vec<_>>>()
-    };
+    let read = || catalog_files(&fx.config);
     let before = read()?;
+    assert!(before.iter().all(|(_, bytes)| bytes.is_some()));
     let store = Store::S3(S3Store::open(
         &S3Target::parse(&fx.target)?,
         &fx.namespace,
@@ -410,12 +435,14 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
     let prefix = format!("{}/", fx.prefix);
     let disk_before = disk_tree(&fx.disk)?;
     let remote_before = objects(mock, &prefix);
+    let catalog_before = catalog_files(&fx.config)?;
     for (path, expected) in [(&same, "must differ"), (&remote, "endpoint does not match")] {
         let err = fx.live(path).await.err().context("invalid config passed")?;
         assert!(format!("{err:#}").contains(expected), "{err:#}");
         assert!(!fx.staging().exists());
         assert_eq!(disk_tree(&fx.disk)?, disk_before);
         assert_eq!(objects(mock, &prefix), remote_before);
+        assert_eq!(catalog_files(&fx.config)?, catalog_before);
     }
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     assert_eq!(other.state().log, Vec::<String>::new());
@@ -430,6 +457,7 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
     assert!(!fx.disk.exists());
     assert_eq!(disk_tree(&offline)?, disk_before);
     assert_eq!(objects(mock, &prefix), remote_before);
+    assert_eq!(catalog_files(&fx.config)?, catalog_before);
     fs::rename(&offline, &fx.disk)?;
 
     let key = wkey::cached_keys(&fx.config, "t")?;
@@ -448,11 +476,13 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
 
     assert_eq!(disk_tree(&fx.disk)?, disk_before);
     assert_eq!(objects(mock, &prefix), remote_before);
+    assert_eq!(catalog_files(&fx.config)?, catalog_before);
     let conn = rusqlite::Connection::open(fx.config.join("t.db"))?;
     conn.execute(
         "UPDATE Destinations SET kind='detached', target='detached:1' WHERE kind='filesystem'",
         [],
     )?;
+    let catalog_before = catalog_files(&fx.config)?;
     let err = fx.live(&real).await.err().context("detached disk passed")?;
     assert!(
         format!("{err:#}").contains("the destination is detached"),
@@ -460,6 +490,7 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
     );
     assert_eq!(disk_tree(&fx.disk)?, disk_before);
     assert_eq!(objects(mock, &prefix), remote_before);
+    assert_eq!(catalog_files(&fx.config)?, catalog_before);
     Ok(())
 }
 
@@ -1437,6 +1468,7 @@ async fn live_prune_refuses_aws_override_and_missing_admin_before_s3_requests() 
     let fx = Fixture::new()?;
     let admin = fx.admin()?;
     let traffic = Traffic::watch(&fx);
+    let catalog_before = catalog_files(&fx.config)?;
     for overridden in [false, true] {
         let mut child = std::process::Command::new(std::env::current_exe()?);
         child
@@ -1461,10 +1493,143 @@ async fn live_prune_refuses_aws_override_and_missing_admin_before_s3_requests() 
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(catalog_files(&fx.config)?, catalog_before);
     }
     assert_eq!(traffic.reads.load(Ordering::Relaxed), 0);
     assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
     Ok(())
+}
+
+/// The directories below `root`, `root` included.
+fn directories(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = vec![root.to_path_buf()];
+    let mut next = 0;
+    while let Some(directory) = found.get(next).cloned() {
+        next += 1;
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                found.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Directories made read-only, given back the modes they had when this is
+/// released or dropped: a test that fails leaves nothing it cannot remove.
+struct ReadOnly(Vec<(PathBuf, fs::Permissions)>);
+
+impl ReadOnly {
+    fn of(directories: &[PathBuf]) -> Result<Self> {
+        let mut locked = Self(Vec::new());
+        for directory in directories {
+            let mode = fs::metadata(directory)?.permissions();
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o555))?;
+            locked.0.push((directory.clone(), mode));
+        }
+        Ok(locked)
+    }
+
+    /// Every directory is given its mode back, also after one fails: the
+    /// first failure is what is returned.
+    fn release(mut self) -> Result<()> {
+        let mut failed = Ok(());
+        for (directory, mode) in std::mem::take(&mut self.0) {
+            if let Err(err) = fs::set_permissions(directory, mode)
+                && failed.is_ok()
+            {
+                failed = Err(err.into());
+            }
+        }
+        failed
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        for (directory, mode) in std::mem::take(&mut self.0) {
+            if let Err(err) = fs::set_permissions(&directory, mode) {
+                eprintln!(
+                    "cannot give {} its mode back: {err}",
+                    crate::utils::format::escaped_path(&directory)
+                );
+            }
+        }
+    }
+}
+
+/// A live prune with a retention rule at a disk whose pack directories
+/// refuse writes fails as a failure, with the proof's message, when the
+/// proof's object cannot be made there, before it changes anything: the
+/// catalog and the key cache are byte for byte as they were, its WAL holds
+/// the bytes it held (none where there was no WAL), the disk holds what it
+/// held, and nothing of the proof is left there. Once the disk allows it
+/// again, the same prune expires the first version and the versions it keeps
+/// restore. A disk that creates and does not delete is not made here: that
+/// takes root (an append-only attribute) or another user.
+#[tokio::test]
+async fn live_prune_at_a_disk_that_refuses_writes_changes_nothing() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root removes files whatever the permissions of their directory");
+        return Ok(());
+    }
+    let fx = Fixture::on_disk()?;
+    fx.history().await?;
+    let globals = GlobalArgs::new(&fx.config, true);
+    let prune = || {
+        actions::prune::handle(
+            Action::Prune {
+                name: "t".into(),
+                policy: crate::engine::prune::Retention {
+                    last: 2,
+                    ..Default::default()
+                },
+                min_dead_percent: 50,
+                max_repack: 0,
+                s3_admin_config: None,
+                deep: false,
+                wait: false,
+                dry_run: false,
+            },
+            &globals,
+        )
+    };
+    let packs = fx.disk.join(fx.namespace.as_str()).join("packs");
+    let locked = directories(&packs)?;
+    let catalog_before = catalog_files(&fx.config)?;
+    let disk_before = disk_tree(&fx.disk)?;
+    let read_only = ReadOnly::of(&locked)?;
+    let refused = prune().await;
+    read_only.release()?;
+    let err = refused
+        .err()
+        .context("a prune went on at a disk that refuses writes")?;
+    assert_eq!(crate::cli::exit::status(&err), 1);
+    assert!(
+        format!("{err:#}").contains("Cannot prove deletion at"),
+        "{err:#}"
+    );
+    for ((name, before), (_, after)) in catalog_before.iter().zip(&catalog_files(&fx.config)?) {
+        if *name == "t.db-wal" {
+            assert_eq!(
+                before.as_deref().unwrap_or_default(),
+                after.as_deref().unwrap_or_default(),
+                "{name}"
+            );
+        } else {
+            assert_eq!(before, after, "{name}");
+        }
+    }
+    assert_eq!(disk_tree(&fx.disk)?, disk_before);
+    assert!(!fx.staging().exists());
+
+    prune().await?;
+    let catalog = fx.catalog()?;
+    assert_eq!(catalog.latest_version()?, Some(3));
+    assert!(crate::engine::restore::select(&fx.config, "t", None, Some(1)).is_err());
+    fx.recover_kept(fx.disk.to_str().context("disk")?, "from-disk")
+        .await
 }
 
 #[tokio::test]

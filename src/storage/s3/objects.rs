@@ -133,6 +133,11 @@ impl BlobStore for S3Store {
         self.create(key, blob).await
     }
 
+    /// The provider answers a read only from an object it has committed.
+    fn complete_read_confirms_durable(&self) -> bool {
+        true
+    }
+
     async fn highest(&self) -> Result<Option<Generation>> {
         let what = Listing("the heads");
         let root = self.root();

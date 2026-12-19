@@ -15,7 +15,10 @@ use std::{
 };
 
 /// Check `store`, which holds nothing, against what [`BlobStore`] promises.
-pub(crate) async fn check<S: BlobStore>(store: &S) -> Result<()> {
+/// `durable_on_read` is what the backend says of
+/// [`BlobStore::complete_read_confirms_durable`].
+pub(crate) async fn check<S: BlobStore>(store: &S, durable_on_read: bool) -> Result<()> {
+    assert_eq!(store.complete_read_confirms_durable(), durable_on_read);
     nothing_is_there(store).await?;
     each_kind_of_object_round_trips(store).await?;
     put_replaces(store).await?;

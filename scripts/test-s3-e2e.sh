@@ -2,7 +2,11 @@
 # A backup at an S3-compatible service, end to end through the binary: `new`
 # with a disk and a bucket, `run`, `verify --deep`, `restore`, then, with the
 # configuration directory gone, `recover` from the bucket alone, `restore`
-# again and a `run` that publishes there again.
+# again and a `run` that publishes there again. Then a second backup, kept on
+# a disk alone for two runs, is given a destination in the bucket under a
+# prefix of its own: the next run fills it from the disk, `verify --deep`
+# finds it whole, and with the disk and the configuration gone it is
+# recovered from the bucket alone and restored.
 #
 # It needs a service and a bucket of its own (RustFS in development, never a
 # bucket that holds anything else):
@@ -56,7 +60,8 @@ src="$work/src"
 mkdir -p "$src/dir" "$work/disk"
 printf 'the first file\n' >"$src/a.txt"
 printf 'a name with a space\n' >"$src/dir/b c.txt"
-# Incompressible chunks for a pack larger than one upload part.
+# Incompressible chunks: several of them in one pack, which is still sent in
+# one PUT (an upload part is 128 MiB).
 head -c $((20 * 1024 * 1024)) /dev/urandom >"$src/dir/large.bin"
 
 fail() {
@@ -120,5 +125,43 @@ if grep -Fq "$target" "$work/verify.log" ||
 fi
 grep -q "across 2 destination(s)" "$work/verify.log" ||
   fail "verify said: $(cat "$work/verify.log")"
+
+# A backup on a disk alone, for two runs; its third adds the bucket.
+second="$work/second"
+src="$second/src"
+cfg="$second/cfg"
+mkdir -p "$src/dir" "$cfg" "$second/disk"
+printf 'the same in every run\n' >"$src/kept.txt"
+printf 'in the first run only\n' >"$src/gone.txt"
+printf 'first\n' >"$src/dir/changed.txt"
+head -c $((3 * 1024 * 1024)) /dev/urandom >"$src/dir/random.bin"
+phrase="$("$bin" -c "$cfg" new added -d "$src" -t "$second/disk" |
+  sed -n 's/^\[ \(.*\) \]$/\1/p')"
+[[ "$(wc -w <<<"$phrase")" -eq 12 ]] || fail "new printed no recovery phrase"
+"$bin" -c "$cfg" -q run added
+rm "$src/gone.txt"
+printf 'second\n' >"$src/dir/changed.txt"
+"$bin" -c "$cfg" -q run added
+
+added="s3://e2e/$BACKUP_TEST_S3_BUCKET/e2e-added-$(date +%s)-$RANDOM"
+"$bin" -c "$cfg" -q edit added -t "$added"
+"$bin" -c "$cfg" run added >"$second/run.log"
+grep -Eq "^  $added: [1-9][0-9]* pack\(s\) stored, version 3 can be recovered from here alone" \
+  "$second/run.log" || fail "the run that adds the bucket said: $(shown "$second/run.log")"
+"$bin" -c "$cfg" verify added --deep >"$second/verify.log"
+grep -Eq "^Checked [1-9][0-9]* recorded pack copy" "$second/verify.log" ||
+  fail "verify said: $(shown "$second/verify.log")"
+grep -q "across 2 destination(s)" "$second/verify.log" ||
+  fail "verify said: $(shown "$second/verify.log")"
+
+rm -rf "$cfg" "$second/disk"
+cfg="$second/recovered"
+mkdir -p "$cfg"
+typed "$bin" -c "$cfg" recover added --from "$added" >"$second/recover.log"
+grep -q "Recovered \"added\" from $added:" "$second/recover.log" ||
+  fail "recover said: $(shown "$second/recover.log")"
+typed "$bin" -c "$cfg" -q restore added --into "$second/out" >/dev/null
+diff -r "$src" "$second/out$src" ||
+  fail "the files of the backup that was given the bucket differ"
 
 echo "test-s3-e2e: ok ($target)"

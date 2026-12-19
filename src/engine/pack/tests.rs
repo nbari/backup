@@ -1,6 +1,12 @@
 use super::*;
 use crate::storage::spool::PACK_MEMORY;
 
+/// No pack is longer than a part of an upload to S3: a run sends each pack
+/// there in one put, so what lands of a pack is the whole object or nothing.
+/// A pack in parts is only the store's case
+/// (`a_stopped_upload_in_parts_is_swept_and_the_pack_is_sent_whole_again`).
+const _: () = assert!(PACK_MAX as u64 <= crate::storage::s3::PART);
+
 #[test]
 fn a_map_with_other_bytes_cannot_be_proposed() -> Result<()> {
     let dir = tempfile::tempdir()?;

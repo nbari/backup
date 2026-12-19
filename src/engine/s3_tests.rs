@@ -6,7 +6,7 @@ use crate::{
         create::{CreateBackupRequest, created},
         edit::{EditBackupRequest, edit},
         lock::CatalogLock,
-        run::{IgnoreRules, RunBackupRequest, run},
+        run::{DestinationOutcome, IgnoreRules, RunBackupRequest, run},
         verify::verify,
         wkey,
     },
@@ -16,7 +16,7 @@ use anyhow::{Result, anyhow};
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -1254,5 +1254,584 @@ fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<(
     // Given up in the same edit, it is in nobody's way.
     let edited = add(vec![legacy])?;
     assert_eq!(edited.destinations, vec![added.clone()]);
+    Ok(())
+}
+
+/// Names of objects in the bucket.
+type Names = std::collections::BTreeSet<String>;
+
+/// A run of the backup `t` in `cfg`, with the lock taken for it.
+fn run_request(cfg: &std::path::Path) -> Result<RunBackupRequest> {
+    let keys = wkey::cached_keys(cfg, "t")?;
+    Ok(RunBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.to_path_buf(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key,
+        catalog_key: keys.catalog_key,
+        lock: CatalogLock::try_acquire(cfg, "t")?,
+    })
+}
+
+/// `len` bytes that do not compress, the same for the same `seed`.
+fn incompressible(seed: &[u8], len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    blake3::Hasher::new()
+        .update(seed)
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
+}
+
+/// The pack objects in the bucket under `prefix`.
+fn packs_under(prefix: &str) -> Names {
+    names_under(prefix)
+        .into_iter()
+        .filter(|name| name.contains("/packs/"))
+        .collect()
+}
+
+/// The requests in the bucket's log from `from` on that name an object
+/// under `prefix`.
+fn requests_under(prefix: &str, from: usize) -> Vec<String> {
+    mock::shared()
+        .0
+        .state()
+        .log
+        .iter()
+        .skip(from)
+        .filter(|request| request.contains(&format!(" {prefix}/")))
+        .cloned()
+        .collect()
+}
+
+/// Takes out of the shared bucket, when it is dropped, what a test left
+/// under its prefix: its objects and its uploads in parts. The bucket keeps
+/// them in memory for the whole test run, and a test that fails would
+/// otherwise leave them to the tests after it.
+struct Forget(String);
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        let under = format!("{}/", self.0);
+        let mut state = mock::shared().0.state();
+        state.objects.retain(|name, _| !name.starts_with(&under));
+        state
+            .uploads
+            .retain(|_, upload| !upload.key.starts_with(&under));
+    }
+}
+
+/// Whether the logged `request` is for one of the objects `names`.
+fn names_any(request: &str, names: &Names) -> bool {
+    request
+        .split_once(' ')
+        .and_then(|(_, rest)| rest.split_once('?'))
+        .is_some_and(|(name, _)| names.contains(name))
+}
+
+/// Where a run at an S3 destination is stopped, before it records its
+/// version. Its one scan worker seals three packs, one after the other.
+#[derive(Clone, Copy, Debug)]
+enum Interruption {
+    /// Before the put of the second pack: the first is put and on record,
+    /// the second is proposed and not put.
+    BeforeSecondPut,
+    /// Between the put of the second pack and the commit that records it:
+    /// the first is put and on record, the second is put and not on record.
+    BeforeSecondRecord,
+}
+
+/// What the run that went on from a stopped one did at the bucket.
+struct Resumed {
+    /// The pack objects in the bucket when it started.
+    landed: Names,
+    /// Those of them whose copy was on record.
+    recorded: Names,
+    /// Its requests for objects under the backup's prefix, in order.
+    requests: Vec<String>,
+    /// The objects it read a range of, rather than whole.
+    ranged: Names,
+}
+
+impl Resumed {
+    /// The requests that would write at the name of a pack that was in the
+    /// bucket already: a put, the start of an upload in parts, a part or a
+    /// completion.
+    fn writes_to_landed(&self) -> Vec<&String> {
+        self.requests
+            .iter()
+            .filter(|request| request.starts_with("PUT ") || request.starts_with("POST "))
+            .filter(|request| names_any(request, &self.landed))
+            .collect()
+    }
+
+    /// The requests for a pack whose copy was on record.
+    fn sent_to_recorded(&self) -> Vec<&String> {
+        self.requests
+            .iter()
+            .filter(|request| names_any(request, &self.recorded))
+            .collect()
+    }
+}
+
+/// Stop the first run of `t` in `cfg` as `interruption` says, and check
+/// what it left: no version, one pack copy on record and one write that is
+/// not. Gives the pack objects in the bucket under `prefix`, and those of
+/// them whose copy is on record.
+async fn stop_first_run(
+    cfg: &std::path::Path,
+    prefix: &str,
+    interruption: Interruption,
+) -> Result<(Names, Names)> {
+    use crate::engine::run::pack_testing::{HOOKS, Hooks};
+    use std::sync::atomic::AtomicUsize;
+
+    let raw = rusqlite::Connection::open(cfg.join("t.db"))?;
+    let puts = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        scan_workers: Some(1),
+        before_write: matches!(interruption, Interruption::BeforeSecondPut).then(|| {
+            Arc::new(move |_, _| {
+                anyhow::ensure!(
+                    puts.fetch_add(1, Ordering::SeqCst) == 0,
+                    "stopped before the second put"
+                );
+                Ok(())
+            }) as _
+        }),
+        ..Hooks::default()
+    };
+    if matches!(interruption, Interruption::BeforeSecondRecord) {
+        raw.execute_batch(
+            "CREATE TRIGGER stop_record BEFORE INSERT ON PackCopies
+             WHEN (SELECT count(*) FROM PackCopies) >= 1
+             BEGIN SELECT RAISE(ABORT, 'stopped before the second record'); END;",
+        )?;
+    }
+    let stopped = HOOKS.scope(hooks, run(run_request(cfg)?)).await;
+    let Err(err) = stopped else {
+        return Err(anyhow!("the run was not stopped ({interruption:?})"));
+    };
+    assert!(
+        format!("{err:#}").contains("stopped before the second"),
+        "{err:#}"
+    );
+    raw.execute_batch("DROP TRIGGER IF EXISTS stop_record")?;
+    let count = |table: &str| -> Result<i64> {
+        Ok(
+            raw.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?,
+        )
+    };
+    assert_eq!(
+        SqliteCatalog::open_to_read(&cfg.join("t.db"))?.latest_version()?,
+        None
+    );
+    assert_eq!((count("PackCopies")?, count("WriteIntents")?), (1, 1));
+    let landed = packs_under(prefix);
+    let expected = match interruption {
+        Interruption::BeforeSecondPut => 1,
+        Interruption::BeforeSecondRecord => 2,
+    };
+    assert_eq!(landed.len(), expected, "{landed:?}");
+    let recorded: Names = raw
+        .prepare("SELECT p.hash FROM Packs AS p JOIN PackCopies USING (pack_id)")?
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .map(|hash| Ok(hex::encode(hash?)))
+        .collect::<Result<Vec<String>>>()?
+        .into_iter()
+        .filter_map(|hash| landed.iter().find(|name| name.ends_with(&hash)).cloned())
+        .collect();
+    assert_eq!(recorded.len(), 1, "{landed:?}");
+    Ok((landed, recorded))
+}
+
+/// Check that each pack object under `prefix` that is not in `landed` was
+/// put once in `requests` and nothing else was sent for it, that there are
+/// `stored_now` of them, and that the packs in the bucket hold the `files`
+/// bytes of the files once, with the framing of their chunks: what had
+/// landed was not sealed again under other names.
+fn check_fresh_packs(
+    prefix: &str,
+    landed: &Names,
+    requests: &[String],
+    stored_now: usize,
+    files: usize,
+) {
+    let packs = packs_under(prefix);
+    let fresh: Vec<&String> = packs.difference(landed).collect();
+    assert!(
+        stored_now > 0 && stored_now == fresh.len(),
+        "{stored_now} {fresh:?}"
+    );
+    for name in &fresh {
+        let sent: Vec<&String> = requests
+            .iter()
+            .filter(|request| request.contains(&format!(" {name}?")))
+            .collect();
+        assert!(
+            matches!(sent.as_slice(), [put] if **put == format!("PUT {name}?")),
+            "{sent:?}"
+        );
+    }
+    let stored: usize = {
+        let state = mock::shared().0.state();
+        packs
+            .iter()
+            .filter_map(|name| state.objects.get(name).map(Vec::len))
+            .sum()
+    };
+    assert!(
+        (files..files + (1 << 20)).contains(&stored),
+        "{stored} bytes of packs for {files} bytes of files"
+    );
+}
+
+/// A backup kept at an S3 destination alone, whose first run is stopped as
+/// `interruption` says; the next run goes on from there. Checks what holds
+/// whatever is sent again: the stopped run left no version and what it said
+/// at the bucket; the run that goes on puts each pack that had not landed
+/// once, completes its version, holds and seals it at the bucket, `verify`
+/// that reads every byte finds nothing wrong, and the files restore from
+/// the bucket byte for byte.
+async fn stop_and_go_on(interruption: Interruption) -> Result<Resumed> {
+    use crate::engine::verify::{Depth, verify_to};
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    // A pack is sealed once it is past 32 MiB: two of those and a short one.
+    let large = incompressible(b"three packs", (64 << 20) + (1 << 20));
+    std::fs::write(src.join("large.bin"), &large)?;
+    std::fs::write(src.join("a.txt"), b"a short file")?;
+    let prefix = prefix();
+    let _forget = Forget(prefix.clone());
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![target],
+    })?
+    .recovery_phrase;
+    let (landed, recorded) = stop_first_run(&cfg, &prefix, interruption).await?;
+
+    // The log names a request's query, not its headers: whether a read was
+    // of a range is noted here. The hook answers nothing.
+    let read_in_ranges = Arc::new(Mutex::new(Names::new()));
+    let noted = Arc::clone(&read_in_ranges);
+    let under = format!("{prefix}/");
+    mock::shared().0.add_hook(move |request, _| {
+        if request.key.starts_with(&under) && request.headers.contains_key("range") {
+            noted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(request.key.clone());
+        }
+        None
+    });
+    let from = mock::shared().0.state().log.len();
+    let result = run(run_request(&cfg)?).await?;
+    let requests = requests_under(&prefix, from);
+    let ranged = read_in_ranges
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let [report] = result.destinations.as_slice() else {
+        return Err(anyhow!("{:?}", result.destinations));
+    };
+    assert!(report.held && report.sealed, "{report:?}");
+    assert_eq!(report.outcome, DestinationOutcome::Supplied);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    assert_eq!(
+        SqliteCatalog::open_to_read(&cfg.join("t.db"))?.latest_version()?,
+        Some(result.version)
+    );
+    // Every write the stopped run left is settled: counted, or given up.
+    let intents: i64 = rusqlite::Connection::open(cfg.join("t.db"))?.query_row(
+        "SELECT count(*) FROM WriteIntents",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(intents, 0);
+    check_fresh_packs(&prefix, &landed, &requests, report.stored, large.len());
+
+    let checked = verify_to(&cfg, "t", None, None, Depth::Bytes, None).await?;
+    assert!(checked.troubles.is_empty(), "{:?}", checked.troubles);
+    assert_eq!((checked.missing, checked.damaged), (0, 0));
+    let out = tmp.path().join("out");
+    restore_version(&cfg, &phrase, &out, None).await?;
+    let restored = out.join(src.strip_prefix("/")?);
+    assert!(std::fs::read(restored.join("large.bin"))? == large);
+    assert_eq!(std::fs::read(restored.join("a.txt"))?, b"a short file");
+    Ok(Resumed {
+        landed,
+        recorded,
+        requests,
+        ranged,
+    })
+}
+
+/// A run at an S3 destination that was stopped after a pack was put and
+/// recorded, before its version, is gone on with by the next run, which
+/// sends nothing to the name of that pack: no put, no upload in parts, not
+/// even a read (the copy is on record). The pack that was proposed and not
+/// put is given up and its chunks go in fresh packs, each put once.
+#[tokio::test]
+async fn a_run_stopped_at_s3_sends_no_recorded_pack_again() -> Result<()> {
+    let resumed = stop_and_go_on(Interruption::BeforeSecondPut).await?;
+    assert_eq!(resumed.landed, resumed.recorded);
+    assert_eq!(resumed.sent_to_recorded(), Vec::<&String>::new());
+    Ok(())
+}
+
+/// A run at an S3 destination that was stopped between the put of a pack
+/// and the commit that records it is gone on with by the next run: the
+/// version is completed, held and sealed there, the pack that was put
+/// earlier and on record gets no request at all, and the bytes of the pack
+/// that was put and not recorded are not sealed again under another name.
+/// That pack is reconciled without a write to its name: no put, upload in
+/// parts or completion is sent for any pack that was in the bucket. The one
+/// read of the unrecorded pack, whole, is what confirms it.
+#[tokio::test]
+async fn a_run_stopped_at_s3_between_put_and_record_sends_no_landed_pack_again() -> Result<()> {
+    let resumed = stop_and_go_on(Interruption::BeforeSecondRecord).await?;
+    assert_eq!(resumed.sent_to_recorded(), Vec::<&String>::new());
+    assert_eq!(
+        resumed.writes_to_landed(),
+        Vec::<&String>::new(),
+        "{:?}",
+        resumed.requests
+    );
+    let unrecorded: Names = resumed
+        .landed
+        .difference(&resumed.recorded)
+        .cloned()
+        .collect();
+    let names: Vec<&String> = unrecorded.iter().collect();
+    let [name] = names.as_slice() else {
+        return Err(anyhow!("{unrecorded:?}"));
+    };
+    let sent: Vec<&String> = resumed
+        .requests
+        .iter()
+        .filter(|request| names_any(request, &unrecorded))
+        .collect();
+    assert_eq!(sent, [&format!("GET {name}?")], "{:?}", resumed.requests);
+    assert!(!resumed.ranged.contains(*name), "{:?}", resumed.ranged);
+    Ok(())
+}
+
+/// The names of the pack objects below the directory `root` of a disk.
+fn disk_packs(root: &std::path::Path) -> Result<Names> {
+    let namespace = crate::engine::testing::namespace_dir(root)?;
+    Ok(crate::engine::testing::tree(&namespace.join("packs"))?
+        .into_keys()
+        .filter_map(|path| Some(path.file_name()?.to_str()?.to_owned()))
+        .collect())
+}
+
+/// For each destination of `t` in `cfg`, whether `version` is held and
+/// sealed there.
+fn seals(cfg: &std::path::Path, version: i64) -> Result<Vec<(bool, bool)>> {
+    Ok(SqliteCatalog::open_to_read(&cfg.join("t.db"))?
+        .version_seals(version)?
+        .into_iter()
+        .map(|seal| (seal.held_at.is_some(), seal.sealed))
+        .collect())
+}
+
+/// Add `target` to the destinations of `t` in `cfg` as the command line
+/// does.
+fn add_destination(cfg: &std::path::Path, target: &str) -> Result<()> {
+    use crate::cli::{
+        actions::{self, Action},
+        globals::GlobalArgs,
+    };
+    actions::edit::handle(
+        Action::Edit {
+            name: "t".to_string(),
+            add_directories: Vec::new(),
+            add_files: Vec::new(),
+            add_destinations: vec![target.to_owned()],
+            remove_directories: Vec::new(),
+            remove_files: Vec::new(),
+            remove_destinations: Vec::new(),
+            remove_destination_ids: Vec::new(),
+        },
+        &GlobalArgs::new(cfg, true),
+    )
+}
+
+/// Check that the pack objects under `prefix`, `stored` of them, are the
+/// pack copies on record at the S3 destination of `t` in `cfg`, none of
+/// them under the name of a pack on the disk `disk`.
+fn check_bucket_against_record(
+    cfg: &std::path::Path,
+    prefix: &str,
+    disk: &std::path::Path,
+    stored: usize,
+) -> Result<()> {
+    let in_bucket = packs_under(prefix);
+    assert!(stored > 0 && stored == in_bucket.len(), "{in_bucket:?}");
+    let on_record: Names = rusqlite::Connection::open(cfg.join("t.db"))?
+        .prepare(
+            "SELECT p.hash FROM Packs AS p JOIN PackCopies AS c USING (pack_id)
+             JOIN Destinations AS d USING (dest_id)
+             WHERE d.kind = 's3' AND c.state IN ('uploaded', 'verified')",
+        )?
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+        .map(|hash| Ok(hex::encode(hash?)))
+        .collect::<Result<_>>()?;
+    let names: Names = in_bucket
+        .iter()
+        .filter_map(|name| name.rsplit('/').next().map(str::to_owned))
+        .collect();
+    assert_eq!(names, on_record);
+    assert!(names.is_disjoint(&disk_packs(disk)?));
+    Ok(())
+}
+
+/// Recover `t` from `target` alone, with `phrase`, into a configuration
+/// directory below `root`; check that it is recovered at `version` and restore
+/// that version below `root`, which is given.
+async fn recover_and_restore(
+    root: &std::path::Path,
+    target: &str,
+    phrase: &str,
+    version: i64,
+) -> Result<PathBuf> {
+    use crate::engine::recover::Recovery;
+    use zeroize::Zeroizing;
+
+    let other = root.join("other");
+    std::fs::create_dir_all(&other)?;
+    let given = Zeroizing::new(phrase.to_owned());
+    let recovered = Recovery::begin(&other, "t")?
+        .recover(target, None, move || Ok(given))
+        .await?;
+    assert_eq!(recovered.at, target);
+    assert_eq!(i64::try_from(recovered.version)?, version);
+    let out = root.join("out");
+    restore_version(&other, phrase, &out, None).await?;
+    Ok(out)
+}
+
+/// An S3 destination that `edit` adds to a backup kept on a disk is supplied
+/// by the next run from the disk: the source is not read again, every pack
+/// copy on record there is an object in the bucket, under a fresh name, and
+/// what is backed up now is held and sealed there. As at a disk added later,
+/// what goes there is what the packs of the files backed up now hold for
+/// a content on record, and a version is held there when all of it is:
+/// the run's own and the one before it; the first too, as its file that is
+/// gone shares a pack with a file backed up now; not the second, whose
+/// older content of the changed file is in a pack of its own. With the
+/// configuration directory and the disk gone, the backup is recovered from
+/// the bucket alone and its latest version restores.
+#[tokio::test]
+async fn an_s3_destination_added_later_is_backfilled_from_the_disk() -> Result<()> {
+    use crate::engine::run::pack_testing::{HOOKS, Hooks};
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let disk = tmp.path().join("disk");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    // In the first pack, with the files that stay.
+    std::fs::write(
+        src.join("gone.txt"),
+        incompressible(b"only in version 1", 64 << 10),
+    )?;
+    std::fs::write(src.join("stable.txt"), b"unchanged in every version")?;
+    std::fs::write(src.join("changed.txt"), b"one")?;
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![
+            disk.to_str()
+                .ok_or_else(|| anyhow!("disk path"))?
+                .to_owned(),
+        ],
+    })?
+    .recovery_phrase;
+    let v1 = run(run_request(&cfg)?).await?.version;
+    std::fs::remove_file(src.join("gone.txt"))?;
+    std::fs::write(src.join("changed.txt"), b"two!")?;
+    let v2 = run(run_request(&cfg)?).await?.version;
+    std::fs::write(src.join("changed.txt"), b"three")?;
+    // Past the racy margin, the next run's look at each file is one the run
+    // after it trusts. Setting the times back would not do: the change time
+    // counts too, a change of the times sets it to now, and only the system
+    // can set it back.
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+        .await;
+    let v3 = run(run_request(&cfg)?).await?.version;
+
+    let prefix = prefix();
+    let _forget = Forget(prefix.clone());
+    let target = format!("s3://mock/bucket/{prefix}");
+    add_destination(&cfg, &target)?;
+    assert_eq!(seals(&cfg, v3)?, [(true, true), (false, false)]);
+    assert!(packs_under(&prefix).is_empty());
+
+    let opened = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = opened.clone();
+    let hooks = Hooks {
+        source_opened: Some(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })),
+        read_attempts: Some(reads.clone()),
+        ..Hooks::default()
+    };
+    let v4 = HOOKS.scope(hooks, run(run_request(&cfg)?)).await?;
+    assert_eq!(v4.read_files, 0);
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    assert!(reads.load(Ordering::SeqCst) > 0);
+    let [at_disk, at_s3] = v4.destinations.as_slice() else {
+        return Err(anyhow!("{:?}", v4.destinations));
+    };
+    assert_eq!(
+        (at_disk.stored, at_disk.held, at_disk.sealed),
+        (0, true, true)
+    );
+    assert!(at_s3.held && at_s3.sealed, "{at_s3:?}");
+    check_bucket_against_record(&cfg, &prefix, &disk, at_s3.stored)?;
+    for (version, expected) in [
+        (v1, [(true, true), (true, true)]),
+        (v2, [(true, true), (false, false)]),
+        (v3, [(true, true), (true, true)]),
+        (v4.version, [(true, true), (true, true)]),
+    ] {
+        assert_eq!(seals(&cfg, version)?, expected, "version {version}");
+    }
+
+    std::fs::remove_dir_all(&cfg)?;
+    std::fs::remove_dir_all(&disk)?;
+    let restored = recover_and_restore(tmp.path(), &target, &phrase, v4.version)
+        .await?
+        .join(src.strip_prefix("/")?);
+    assert_eq!(
+        std::fs::read(restored.join("stable.txt"))?,
+        b"unchanged in every version"
+    );
+    assert_eq!(std::fs::read(restored.join("changed.txt"))?, b"three");
+    assert!(!restored.join("gone.txt").exists());
     Ok(())
 }

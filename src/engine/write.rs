@@ -3,7 +3,8 @@
 //! A write intent preserves the pack map and its key wraps before the put.
 //! The store creates the pack or confirms matching bytes already in place.
 //! A copy counts after the catalog commits it. Reconciliation confirms a
-//! complete pack, drops an absent attempt, or records a foreign object as a
+//! complete pack (by creating it again where a read does not confirm a
+//! durable object), drops an absent attempt, or records a foreign object as a
 //! conflict. An uncertain read leaves the attempt on record.
 
 use crate::{
@@ -191,8 +192,8 @@ pub(crate) struct Place<'a> {
 
 /// Reconcile unrecorded pack copies at `places` and look again at
 /// conflicts, including objects that no version uses.
-/// An intended object in place whole is a copy (put on disk again,
-/// then counted), nothing at its name gives the write up, and another object
+/// An intended object in place whole is a copy (on a disk put on disk
+/// again, then counted; at S3 counted by the read), nothing at its name gives the write up, and another object
 /// there is a conflict, left as it is; a conflict whose object is gone is
 /// given up too. A conflict with the intended pack in place is counted as
 /// a copy. Gives, for each write that could not be told, its
@@ -308,7 +309,15 @@ async fn reconcile_pack(
                     .await?;
                 intent.conflict = false;
             }
-            let put = store_pack(place.store, &pack).await;
+            // The read compared the whole object with the key. Where that
+            // confirms a durable object (S3) the pack counts as it is:
+            // creating it again would send it whole once more. A disk
+            // creates it again, which syncs it and its names.
+            let put = if place.store.complete_read_confirms_durable() {
+                Ok(())
+            } else {
+                store_pack(place.store, &pack).await
+            };
             Ok(match finish_pack_write(recorder, intent, put).await? {
                 Wrote::Copy => None,
                 Wrote::Foreign => Some(foreign()),

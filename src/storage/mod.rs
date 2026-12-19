@@ -557,6 +557,18 @@ pub trait BlobStore: Send + Sync {
         blob: &Spooled,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// Whether a complete read of an object that gives back exactly the bytes
+    /// expected confirms that the object is durable, as
+    /// [`BlobStore::create_spooled`] would confirm it. A bucket answers a read
+    /// only from an object it has committed: yes, and creating it again would
+    /// only send its bytes once more. A disk can answer from its cache what a
+    /// crash before a sync would lose: no, it has to be created again, which
+    /// syncs the file and the names that lead to it. An object deleted from
+    /// outside between the read and the record is counted all the same, and
+    /// the next `verify` finds it missing, as it does any later deletion from
+    /// outside.
+    fn complete_read_confirms_durable(&self) -> bool;
+
     /// The highest generation of the heads, or `None` when there
     /// are none. Every name where they are must be that of a generation.
     ///
@@ -1340,6 +1352,13 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.create_spooled(key, blob).await,
             Self::S3(store) => Box::pin(store.create_spooled(key, blob)).await,
+        }
+    }
+
+    fn complete_read_confirms_durable(&self) -> bool {
+        match self {
+            Self::Local(store) => store.complete_read_confirms_durable(),
+            Self::S3(store) => store.complete_read_confirms_durable(),
         }
     }
 

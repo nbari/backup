@@ -94,6 +94,35 @@ struct Names {
     made: Mutex<HashSet<PathBuf>>,
 }
 
+/// The files (device and file number) that a store synced to disk as an
+/// object, or as what became one: a test asks of an object whether its file
+/// was synced ([`take_synced_file`]). Kept by tests only.
+#[cfg(test)]
+static SYNCED_FILES: Mutex<BTreeSet<(i128, i128)>> = Mutex::new(BTreeSet::new());
+
+/// Sync `file`, an object or the file that is to be one, to disk.
+fn sync_object(file: &std::fs::File) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(test)]
+    {
+        let stat = rustix::fs::fstat(file)?;
+        locked(&SYNCED_FILES).insert((i128::from(stat.st_dev), i128::from(stat.st_ino)));
+    }
+    Ok(())
+}
+
+/// Whether the file at `object` was synced as an object since this was
+/// last asked of it.
+///
+/// # Errors
+/// Returns an error if `object` cannot be looked at.
+#[cfg(test)]
+pub(crate) fn take_synced_file(object: &Path) -> io::Result<bool> {
+    let stat = rustix::fs::lstat(object)?;
+    let file = (i128::from(stat.st_dev), i128::from(stat.st_ino));
+    Ok(locked(&SYNCED_FILES).remove(&file))
+}
+
 impl LocalStore {
     /// The store whose objects are under `root`, which is made (with what
     /// leads to it) when an object is first written: for tests, which look at
@@ -162,6 +191,15 @@ impl LocalStore {
         let mut store = self.clone();
         store.pinned = Some(Arc::new(Pinned { base, root }));
         Ok(store)
+    }
+
+    /// The directories whose names this store, or a copy of it, has synced
+    /// to disk, in order.
+    #[cfg(test)]
+    pub(crate) fn synced_names(&self) -> Vec<PathBuf> {
+        let mut synced: Vec<PathBuf> = locked(&self.names.synced).iter().cloned().collect();
+        synced.sort();
+        synced
     }
 
     /// Which directory (device and number) the destination's directory that
@@ -666,6 +704,12 @@ impl BlobStore for LocalStore {
             })
         })
         .await?
+    }
+
+    /// A read can come from the cache of a file that a crash before its
+    /// sync would lose, and says nothing of the names that lead to it.
+    fn complete_read_confirms_durable(&self) -> bool {
+        false
     }
 
     async fn highest(&self) -> Result<Option<Generation>> {
@@ -1385,7 +1429,7 @@ fn create_by_link(
 ) -> Result<Fingerprint> {
     let object = path.join(name);
     let (tmp, mut file) = temporary_file(tmp_directory, path, name)?;
-    let written = blob.write_to(&mut file).and_then(|()| file.sync_all());
+    let written = blob.write_to(&mut file).and_then(|()| sync_object(&file));
     if let Err(err) = written {
         let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
         return Err(anyhow!("cannot write {}: {err}", object.display()));
@@ -1574,8 +1618,7 @@ fn confirm(
     if other {
         return Err(Taken.into());
     }
-    file.sync_all()
-        .map_err(|err| anyhow!("cannot sync {}: {err}", object.display()))?;
+    sync_object(&file).map_err(|err| anyhow!("cannot sync {}: {err}", object.display()))?;
     sync_directory_fd(directory, path, durability)?;
     if fingerprint(&rustix::fs::fstat(&file)?) != opened {
         return Err(changed());
@@ -1880,7 +1923,7 @@ fn temporary_file(directory: &OwnedFd, path: &Path, name: &str) -> Result<(Strin
 /// is a record of.
 fn write_then_rename(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Result<()> {
     let (tmp, mut file) = temporary_file(directory, path, name)?;
-    let written = blob.write_to(&mut file).and_then(|()| file.sync_all());
+    let written = blob.write_to(&mut file).and_then(|()| sync_object(&file));
     drop(file);
     let renamed = written
         .map_err(|err| anyhow!("cannot write {}: {err}", path.join(name).display()))
@@ -2653,7 +2696,8 @@ mod tests {
     #[tokio::test]
     async fn the_local_store_does_what_a_backend_does() -> Result<()> {
         let (_dir, store) = store()?;
-        contract::check(&store).await
+        // A read may come from the cache: a pack is created again to be synced.
+        contract::check(&store, false).await
     }
 
     #[tokio::test]
@@ -2983,7 +3027,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = LocalStore::new(dir.path().join("not").join("yet"));
 
-        contract::check(&store).await
+        contract::check(&store, false).await
     }
 
     #[tokio::test]

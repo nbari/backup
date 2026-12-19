@@ -89,13 +89,14 @@ async fn a_disconnect_after_the_request_is_a_transport_error() -> Result<()> {
 #[tokio::test]
 async fn the_store_keeps_the_contract() -> Result<()> {
     let (_mock, store) = store().await?;
-    contract::check(&store).await
+    // A bucket reads back only what it committed: no create again to confirm.
+    contract::check(&store, true).await
 }
 
 #[tokio::test]
 async fn the_contract_holds_across_pages() -> Result<()> {
     let (_mock, store) = store_with(Policy { page: 2, ..quick() }).await?;
-    contract::check(&store).await
+    contract::check(&store, true).await
 }
 
 #[tokio::test]
@@ -626,6 +627,81 @@ async fn a_completion_that_is_refused_starts_again() -> Result<()> {
     Ok(())
 }
 
+/// A pack longer than a part whose upload stops once two of its parts are in
+/// (the process ends: nothing is aborted) leaves an upload and no object.
+/// The sweep that admission makes aborts the upload, and the next create of
+/// the pack starts a fresh upload and sends every part again: what lands of
+/// a pack is the whole object, never a part that a later create takes up.
+#[tokio::test]
+async fn a_stopped_upload_in_parts_is_swept_and_the_pack_is_sent_whole_again() -> Result<()> {
+    let (mock, store) = store_with(Policy {
+        part: 1000,
+        ..quick()
+    })
+    .await?;
+    let bytes = bytes(4500);
+    let key = pack_key(&bytes);
+    let name = store.name(&key);
+    let blob = Spooled::of(bytes.clone());
+    let (answered, mut parts) = tokio::sync::mpsc::unbounded_channel();
+    let mut held = Vec::new();
+    mock.hook(move |request, state| {
+        let number: u16 = request.query.get("partNumber")?.parse().ok()?;
+        if number <= 2 {
+            let reply = state.answer(request);
+            let _ = answered.send(number);
+            return Some(reply.into());
+        }
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        held.push(release);
+        Some(Answer::Await(receiver))
+    });
+    {
+        let creating = store.create_spooled(&key, &blob);
+        tokio::pin!(creating);
+        let mut stored = 0;
+        while stored < 2 {
+            tokio::select! {
+                biased;
+                part = parts.recv() => {
+                    part.ok_or_else(|| anyhow::anyhow!("the hook is gone"))?;
+                    stored += 1;
+                }
+                done = &mut creating => {
+                    anyhow::bail!("the upload ended before it was stopped: {done:?}");
+                }
+            }
+        }
+    }
+    mock.hook(|_, _| None);
+    {
+        let state = mock.state();
+        assert!(!state.objects.contains_key(&name));
+        let uploads: Vec<(&String, Vec<u16>)> = state
+            .uploads
+            .values()
+            .map(|upload| (&upload.key, upload.parts.keys().copied().collect()))
+            .collect();
+        assert_eq!(uploads, [(&name, vec![1, 2])]);
+    }
+
+    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 1);
+    assert!(mock.state().uploads.is_empty());
+    let from = mock.state().log.len();
+    store.create_spooled(&key, &blob).await?;
+    assert_eq!(mock.state().objects.get(&name), Some(&bytes));
+    let log = mock.state().log[from..].to_vec();
+    let count = |entry: String| log.iter().filter(|sent| **sent == entry).count();
+    assert_eq!(count(format!("POST {name}?uploads")), 1, "{log:?}");
+    assert_eq!(
+        count(format!("PUT {name}?partNumber&uploadId")),
+        5,
+        "{log:?}"
+    );
+    assert_eq!(count(format!("POST {name}?uploadId")), 1, "{log:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_blob_that_is_not_its_encoding_is_not_sent() -> Result<()> {
     let (mock, store) = store().await?;
@@ -764,7 +840,7 @@ async fn a_real_server_keeps_the_contract() -> Result<()> {
         },
     ] {
         if let Some(store) = real(policy)? {
-            contract::check(&store).await?;
+            contract::check(&store, true).await?;
             // The provider refuses a second create, by a PUT and by a
             // completion, as enrollment proves.
             store.prove_create_only().await?;
