@@ -3532,12 +3532,27 @@ mod tests {
             .context("no pack shard")?
             .parent()
             .context("no pack directory")?;
+        // The shards that are there refuse too: the pack that would replace
+        // the blob has a name of its own, which can fall in one of them.
+        let mut shards = Vec::new();
+        for entry in fs::read_dir(pack_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                shards.push(entry.path());
+            }
+        }
         if !deny_writes(pack_dir)? {
             return Ok(());
+        }
+        for shard in &shards {
+            deny_writes(shard)?;
         }
 
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         allow_writes(pack_dir)?;
+        for shard in &shards {
+            allow_writes(shard)?;
+        }
         assert_eq!(repaired?.troubles.len(), 1);
         assert_eq!(fx.copies(&id)?, vec![true, false, false]);
         assert_eq!(fx.held()?, vec![true, true, false]);
