@@ -528,6 +528,32 @@ proof even without a policy. A failure at one destination does not stop
 another destination from cleaning up its catalog. A failed proof of credit
 or surviving data keeps the pack deletes that depend on it pending.
 
+`status` (`engine::status`, `SqliteCatalog::status`) reads the catalog alone
+in one read transaction under the readers' lock: no destination, mnemonic
+or scratch, and the catalog and the key cache are left unchanged (a first
+reader can create the empty `{name}.read` and SQLite's side files). Per
+destination it reports holding and the seal by the
+`VersionSeals` rule, unconfirmed writes, conflicts, publication credit and
+pending prune deletes. It counts owed chunks only at an enrolled destination
+that is not detached and does not hold the latest version, in one indexed
+aggregate over `Chunks`; at a destination that is detached or was never
+enrolled all four coverage numbers are null in JSON, also where it holds the
+version on record (`DestinationStatus::can_hold_records`). Ok means at least
+one destination is configured, the latest completed version is sealed at
+every destination, none is refused by its record alone
+(`storage::refused_by_record`, the rule `Store::open` applies), none has a
+credit without matching evidence (`SqliteCatalog::credited_in`, as `verify`
+asks it), no destination has `publication_fresh` (stricter than `view`:
+credit stays on a distrusted catalog until `verify --repair`, and every call
+says so until a fresh publication is acknowledged), the version is not dated
+more than `CLOCK_TOLERANCE` ahead of the clock, and it is not older than
+`--max-age`: exit 0, else 1 after the reasons. A floor
+with no credit and no retained head, in a catalog with a recovered
+publication, is told as not published since the recovery, not as a
+withdrawn credit. Text output escapes control characters
+(`utils::format::escaped_text`). `--json` is a versioned interface
+(`JSON_SCHEMA`) compared whole in a test.
+
 `prune --dry-run` uses one read-only catalog snapshot and private scratch
 (a `.backup-scratch-*` directory in the configuration directory, or in the
 system's temporary directory when that one cannot be written; the mark of a

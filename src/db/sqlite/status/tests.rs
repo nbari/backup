@@ -1,0 +1,458 @@
+use super::*;
+use crate::db::sqlite::{
+    CREDITED, OWED_GENERATION, VERSION_SEALS, assert_indexed_queries, owed_destinations,
+    tests::{catalog_with, scan_storing},
+};
+use anyhow::Context;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What a statement may go through whole: on the path of a destination that
+/// holds the latest version, `Destinations` and `Versions` (one row per
+/// destination or run) and the one row of `Generations`.
+const HELD_PATH: &[&str] = &["d", "Destinations", "Versions", "Generations"];
+
+/// Every statement status runs, with whether it is on the path of a
+/// destination that holds the latest version (all but the chunk count and the
+/// question whether the catalog was recovered), and the tables it may go
+/// through whole.
+fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
+    vec![
+        ("version counts", VERSION_COUNTS.to_owned(), true, HELD_PATH),
+        ("latest version", LATEST.to_owned(), true, HELD_PATH),
+        ("version seals", VERSION_SEALS.to_owned(), true, HELD_PATH),
+        (
+            "owed generation",
+            OWED_GENERATION.to_owned(),
+            true,
+            HELD_PATH,
+        ),
+        ("owed destinations", owed_destinations(), true, HELD_PATH),
+        ("destinations", destinations_sql(), true, HELD_PATH),
+        ("credited evidence", CREDITED.to_owned(), true, HELD_PATH),
+        ("pack copies", COPIES.to_owned(), true, HELD_PATH),
+        ("pack writes", WRITES.to_owned(), true, HELD_PATH),
+        ("deletes", DELETES.to_owned(), true, HELD_PATH),
+        ("refusals", REFUSALS.to_owned(), true, HELD_PATH),
+        ("coverage", COVERAGE.to_owned(), false, &["c"]),
+        // One row per generation, asked only where a destination has a floor
+        // and neither credit nor a retained head.
+        ("recovered", RECOVERED.to_owned(), false, &["Publications"]),
+    ]
+}
+
+/// No statement sorts, builds a temporary table or an index of its own, and
+/// on the path where every destination holds the latest version none goes
+/// through `Entries`, `ContentChunks` or `PackEntries`: what is scanned
+/// there is `Destinations` and `Versions`, one row per destination or run,
+/// and the one row of `Generations`.
+/// The chunk count goes through `Chunks` once and looks up the rest; the
+/// question whether the catalog was recovered goes through `Publications`.
+#[test]
+fn status_statements_are_indexed() -> Result<()> {
+    let (_dir, catalog, _, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    let conn = catalog.pool.get()?;
+    let statements = statements();
+    assert_indexed_queries(
+        &conn,
+        statements
+            .iter()
+            .map(|(name, sql, _, _)| (*name, sql.as_str())),
+    )?;
+    for (name, sql, held_path, allowed) in &statements {
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let mut rows = plan.raw_query();
+        while let Some(row) = rows.next()? {
+            let detail: String = row.get(3)?;
+            if let Some(scanned) = detail.strip_prefix("SCAN ") {
+                let table = scanned.split_whitespace().next().unwrap_or_default();
+                // The chunk count reads its rows from a co-routine: they are
+                // made one at a time as the aggregate asks for them, never
+                // kept (the bytecode check above finds no temporary table).
+                let coroutine = !*held_path && table.starts_with("(subquery-");
+                assert!(
+                    allowed.contains(&table) || table == "CONSTANT" || coroutine,
+                    "{name} scans {detail}"
+                );
+            }
+        }
+        if *held_path {
+            for table in ["Entries", "ContentChunks", "PackEntries"] {
+                assert!(!sql.contains(table), "{name} reads {table}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pack_id_of(conn: &Connection, chunk_bytes: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT pe.pack_id FROM PackEntries AS pe JOIN Encodings AS enc USING (enc_id)
+         JOIN Chunks AS c USING (chunk_id) WHERE c.size = ?1 ORDER BY pe.pack_id LIMIT 1",
+        [i64::try_from(chunk_bytes.len())?],
+        |row| row.get(0),
+    )?)
+}
+
+/// What `version` has at `dest`, counted here the plain way and not by the
+/// rule status uses: every chunk of every name the version has (the names of
+/// a version, as `show` and `restore` take them), put in a set, and looked
+/// up among the copies that count (uploaded or verified: a retiring copy is
+/// on its way out and a deleted one is gone).
+fn counted(conn: &Connection, dest: i64, version: i64) -> Result<Coverage> {
+    let chunks: BTreeMap<i64, i64> = conn
+        .prepare(
+            "SELECT cc.chunk_id, c.size FROM Entries AS e
+             JOIN ContentChunks AS cc ON cc.content_id = e.content_id
+             JOIN Chunks AS c ON c.chunk_id = cc.chunk_id
+             WHERE e.kind = 'file' AND e.first_version <= ?1
+               AND (e.last_version IS NULL OR e.last_version >= ?1)",
+        )?
+        .query_map([version], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let stored: BTreeSet<i64> = conn
+        .prepare(
+            "SELECT enc.chunk_id FROM Encodings AS enc
+             JOIN PackEntries AS pe ON pe.enc_id = enc.enc_id
+             JOIN PackCopies AS pc ON pc.pack_id = pe.pack_id
+             WHERE pc.dest_id = ?1 AND pc.state IN ('uploaded', 'verified')",
+        )?
+        .query_map([dest], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut coverage = Coverage::default();
+    for (chunk, size) in chunks {
+        let size = u64::try_from(size)?;
+        if stored.contains(&chunk) {
+            coverage.held_chunks += 1;
+            coverage.held_bytes += size;
+        } else {
+            coverage.owed_chunks += 1;
+            coverage.owed_bytes += size;
+        }
+    }
+    Ok(coverage)
+}
+
+/// The second destination misses a chunk of the latest version: its chunks
+/// are counted (a chunk two files share once) and match a count made apart;
+/// the first holds it and is not counted.
+#[test]
+fn a_destination_behind_is_counted_and_one_that_holds_is_not() -> Result<()> {
+    let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    let first = scan_storing(
+        &catalog,
+        &[(b"/src/one", "alpha")],
+        &[("alpha", a), ("alpha", b)],
+    )?;
+    let second = scan_storing(
+        &catalog,
+        &[
+            (b"/src/one", "alpha"),
+            (b"/src/same", "alpha"),
+            (b"/src/two", "bravo bravo"),
+        ],
+        &[("bravo bravo", a)],
+    )?;
+
+    let status = catalog.status()?;
+    assert_eq!(status.completed, 2);
+    assert_eq!(status.pruned, 0);
+    assert_eq!(status.latest.map(|latest| latest.version), Some(second));
+    let [at_a, at_b] = status.destinations.as_slice() else {
+        return Err(anyhow!("expected two destinations"));
+    };
+    assert_eq!((at_a.dest_id, at_a.label()), (a, "/mnt/a".to_owned()));
+    assert!(at_a.enrolled && at_a.holds_latest);
+    assert_eq!(at_a.latest_held, Some(second));
+    assert_eq!(at_a.coverage, None);
+
+    assert!(!at_b.holds_latest && !at_b.sealed_latest);
+    assert_eq!(at_b.latest_held, Some(first));
+    let conn = catalog.pool.get()?;
+    let expected = counted(&conn, b, second)?;
+    assert_eq!(at_b.coverage, Some(expected));
+    assert_eq!(
+        expected,
+        Coverage {
+            owed_chunks: 1,
+            owed_bytes: 11,
+            held_chunks: 1,
+            held_bytes: 5,
+        }
+    );
+    let pack_len = |pack: i64| -> Result<u64> {
+        Ok(u64::try_from(conn.query_row(
+            "SELECT len FROM Packs WHERE pack_id = ?1",
+            [pack],
+            |row| row.get::<_, i64>(0),
+        )?)?)
+    };
+    let alpha = pack_id_of(&conn, "alpha")?;
+    let bravo = pack_id_of(&conn, "bravo bravo")?;
+    assert_eq!(
+        at_a.packs,
+        Tally {
+            count: 2,
+            bytes: pack_len(alpha)? + pack_len(bravo)?,
+        }
+    );
+    assert_eq!(
+        at_b.packs,
+        Tally {
+            count: 1,
+            bytes: pack_len(alpha)?,
+        }
+    );
+    Ok(())
+}
+
+/// A chunk whose only copy at a destination is one prune retires, or one it
+/// deleted, is owed there: neither is a counted copy (`PackCopies`: only
+/// uploaded and verified copies hold a chunk). A name the latest version
+/// ended is not counted, though no copy of its chunk is there.
+#[test]
+fn retiring_and_deleted_copies_hold_nothing() -> Result<()> {
+    let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    scan_storing(
+        &catalog,
+        &[(b"/src/one", "alpha"), (b"/src/gone", "delta delta delta")],
+        &[("alpha", a), ("alpha", b), ("delta delta delta", a)],
+    )?;
+    let second = scan_storing(
+        &catalog,
+        &[
+            (b"/src/one", "alpha"),
+            (b"/src/two", "bravo bravo"),
+            (b"/src/three", "charlie charlie charlie"),
+        ],
+        &[("bravo bravo", a), ("charlie charlie charlie", a)],
+    )?;
+    let conn = catalog.pool.get()?;
+    let alpha = pack_id_of(&conn, "alpha")?;
+    let bravo = pack_id_of(&conn, "bravo bravo")?;
+    let charlie = pack_id_of(&conn, "charlie charlie charlie")?;
+    conn.execute(
+        "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, retired_gen)
+         VALUES (?1, ?3, 'retiring', 1, 1), (?2, ?3, 'deleted', 1, 1)",
+        params![bravo, charlie, b],
+    )?;
+    let len = |pack: i64| -> Result<u64> {
+        Ok(u64::try_from(conn.query_row(
+            "SELECT len FROM Packs WHERE pack_id = ?1",
+            [pack],
+            |row| row.get::<_, i64>(0),
+        )?)?)
+    };
+
+    let status = catalog.status()?;
+    let at_b = status
+        .destinations
+        .iter()
+        .find(|d| d.dest_id == b)
+        .context("destination b")?;
+    // Delta of the first version is at the first destination alone.
+    assert!(!at_b.holds_latest);
+    assert_eq!(at_b.latest_held, None);
+    // Owed: bravo (retiring there) and charlie (deleted there), 11 + 23
+    // bytes; held: alpha, 5 bytes; delta, ended, is not of the version.
+    let expected = Coverage {
+        owed_chunks: 2,
+        owed_bytes: 34,
+        held_chunks: 1,
+        held_bytes: 5,
+    };
+    assert_eq!(at_b.coverage, Some(expected));
+    assert_eq!(counted(&conn, b, second)?, expected);
+    assert_eq!(
+        (at_b.packs, at_b.retiring),
+        (
+            Tally {
+                count: 1,
+                bytes: len(alpha)?,
+            },
+            Tally {
+                count: 1,
+                bytes: len(bravo)?,
+            }
+        )
+    );
+    Ok(())
+}
+
+/// The seal of the latest version goes by the credit of each destination,
+/// as `view` and `verify` have it; the latest sealed is the newest so.
+#[test]
+fn the_latest_sealed_version_follows_the_credit() -> Result<()> {
+    let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    let version = scan_storing(
+        &catalog,
+        &[(b"/src/one", "alpha")],
+        &[("alpha", a), ("alpha", b)],
+    )?;
+    let credit = |dest: i64| -> Result<()> {
+        catalog.pool.get()?.execute(
+            "UPDATE Destinations SET acked_gen = 1000, acked_state_digest = zeroblob(32),
+             floor_gen = 1000, floor_head = zeroblob(32) WHERE dest_id = ?1",
+            [dest],
+        )?;
+        Ok(())
+    };
+    credit(a)?;
+    let status = catalog.status()?;
+    let seals: Vec<_> = status
+        .destinations
+        .iter()
+        .map(|d| (d.holds_latest, d.sealed_latest, d.latest_sealed))
+        .collect();
+    assert_eq!(seals, [(true, true, Some(version)), (true, false, None)]);
+    let expected: Vec<bool> = catalog
+        .version_seals(version)?
+        .iter()
+        .map(|seal| seal.sealed)
+        .collect();
+    assert_eq!(expected, [true, false]);
+    let [at_a, at_b] = status.destinations.as_slice() else {
+        return Err(anyhow!("expected two destinations"));
+    };
+    assert_eq!(at_a.publication.credited_gen, Some(1000));
+    assert!(!at_a.publication.owed && at_b.publication.owed);
+    assert!(!at_b.publication.credit_withdrawn());
+    Ok(())
+}
+
+/// A destination that cannot hold records is not counted: the second, behind
+/// and counted while it is a disk, is not once it is detached with its marker
+/// identity and holdings kept (as a recovery leaves the disk it moved from).
+#[test]
+fn a_detached_destination_is_not_counted() -> Result<()> {
+    let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    scan_storing(&catalog, &[(b"/src/one", "alpha")], &[("alpha", a)])?;
+    let at_b = |status: &CatalogStatus| -> Result<DestinationStatus> {
+        status
+            .destinations
+            .iter()
+            .find(|d| d.dest_id == b)
+            .cloned()
+            .context("destination b")
+    };
+    let behind = at_b(&catalog.status()?)?;
+    assert!(!behind.holds_latest);
+    assert!(behind.coverage.is_some());
+
+    let conn = catalog.pool.get()?;
+    let ident: Vec<u8> = conn.query_row(
+        "SELECT ident FROM Destinations WHERE dest_id = ?1",
+        [b],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE Destinations SET kind = 'detached', target = ?1 WHERE dest_id = ?2",
+        params![
+            DestinationKind::detached_target(ident.as_slice().try_into()?),
+            b
+        ],
+    )?;
+    let detached = at_b(&catalog.status()?)?;
+    assert!(detached.enrolled && !detached.holds_latest);
+    assert!(!detached.can_hold_records());
+    assert_eq!(detached.coverage, None);
+    Ok(())
+}
+
+/// Unconfirmed writes and conflicts are counted apart, with the length of
+/// their packs; deletes count only active pending rows of the destination's
+/// marker, and tell the reasons on record.
+#[test]
+fn writes_and_deletes_on_record_are_counted() -> Result<()> {
+    let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    scan_storing(
+        &catalog,
+        &[
+            (b"/src/one", "alpha"),
+            (b"/src/two", "bravo bravo"),
+            (b"/src/three", "charlie charlie charlie"),
+        ],
+        &[
+            ("alpha", a),
+            ("bravo bravo", a),
+            ("charlie charlie charlie", a),
+        ],
+    )?;
+    let conn = catalog.pool.get()?;
+    let alpha = pack_id_of(&conn, "alpha")?;
+    let bravo = pack_id_of(&conn, "bravo bravo")?;
+    let charlie = pack_id_of(&conn, "charlie charlie charlie")?;
+    conn.execute(
+        "INSERT INTO WriteIntents (pack_id, dest_id, state, attempt) VALUES
+         (?1, ?4, 'intended', 1), (?3, ?4, 'intended', 1), (?2, ?4, 'conflict', 1)",
+        params![alpha, bravo, charlie, b],
+    )?;
+    let ident_of = |dest: i64| -> Result<Vec<u8>> {
+        Ok(conn.query_row(
+            "SELECT ident FROM Destinations WHERE dest_id = ?1",
+            [dest],
+            |row| row.get(0),
+        )?)
+    };
+    for (n, (dest, state, active, reason)) in [
+        (b, "pending", 1, None),
+        (b, "pending", 1, Some("denied by the provider")),
+        (b, "pending", 0, Some("superseded by a new attempt")),
+        (b, "settled", 1, None),
+        (a, "pending", 1, Some("not at this destination")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = u8::try_from(n)?;
+        conn.execute(
+            "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation,
+                                        attempt, barrier_gen, state, active, reason)
+             VALUES (?1, 'pack', ?2, ?3, zeroblob(32), 10, 0, 1, 0, ?4, ?5, ?6)",
+            params![
+                ident_of(dest)?,
+                format!("pack-{n}"),
+                [n; 16].as_slice(),
+                state,
+                active,
+                reason
+            ],
+        )?;
+    }
+    let len = |pack: i64| -> Result<u64> {
+        Ok(u64::try_from(conn.query_row(
+            "SELECT len FROM Packs WHERE pack_id = ?1",
+            [pack],
+            |row| row.get::<_, i64>(0),
+        )?)?)
+    };
+
+    let status = catalog.status()?;
+    let at_b = status
+        .destinations
+        .iter()
+        .find(|d| d.dest_id == b)
+        .context("destination b")?;
+    assert_eq!(
+        at_b.unconfirmed_writes,
+        Tally {
+            count: 2,
+            bytes: len(alpha)? + len(charlie)?,
+        }
+    );
+    assert_eq!(
+        at_b.conflicts,
+        Tally {
+            count: 1,
+            bytes: len(bravo)?
+        }
+    );
+    assert_eq!(
+        at_b.deletes,
+        Deletes {
+            pending: 2,
+            refused: 1,
+            refusals: vec!["pack: denied by the provider".to_owned()],
+        }
+    );
+    Ok(())
+}

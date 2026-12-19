@@ -32,7 +32,9 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
         .get_one::<String>("config")
         .map_or_else(default_config_dir, PathBuf::from);
 
-    if matches.subcommand_name() != Some("prune") {
+    // Prune and status only read the configuration directory before they
+    // find the backup there: a missing one stays missing.
+    if !matches!(matches.subcommand_name(), Some("prune" | "status")) {
         fs::create_dir_all(&config_dir).with_context(|| {
             format!(
                 "failed to create config directory {}",
@@ -113,6 +115,7 @@ const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
     ("verify", &["config", "temp-dir"]),
     ("view", &["config", "target"]),
     ("show", &["config"]),
+    ("status", &["config"]),
 ];
 
 /// What to say of a command line that gives a path that may name an S3
@@ -253,6 +256,7 @@ mod tests {
         for args in [
             vec!["backup", "-c", path, "prune", "t"],
             vec!["backup", "-c", path, "prune", "t", "--dry-run"],
+            vec!["backup", "-c", path, "status", "t"],
         ] {
             let matches = commands::new(default_config_dir()).try_get_matches_from(args)?;
             assert_eq!(resolve_config_dir(&matches)?, missing);

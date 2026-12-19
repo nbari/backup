@@ -10,7 +10,38 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+/// Accept a positive whole number of seconds, minutes, hours, days or weeks
+/// (`90m`, `36h`, `2d`), as `prune --keep-within` and `status --max-age` take it.
+///
+/// # Errors
+/// Returns a message when the value is not such a duration or overflows.
+pub fn duration(value: &str) -> Result<Duration, &'static str> {
+    const INVALID: &str = "use a positive integer followed by s, m, h, d, or w";
+    let Some((&unit, digits)) = value.as_bytes().split_last() else {
+        return Err(INVALID);
+    };
+    let scale = match unit {
+        b's' => 1,
+        b'm' => 60,
+        b'h' => 3_600,
+        b'd' => 86_400,
+        b'w' => 604_800,
+        _ => return Err(INVALID),
+    };
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return Err(INVALID);
+    }
+    value
+        .get(..digits.len())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .and_then(|n| n.checked_mul(scale))
+        .map(Duration::from_secs)
+        .ok_or(INVALID)
+}
 
 /// Accept a backup name (see [`crate::engine::create::check_name`]).
 #[must_use]

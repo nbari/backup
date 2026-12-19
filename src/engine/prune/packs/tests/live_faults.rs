@@ -238,6 +238,62 @@ fn deny_pack_delete(backup: &Backup, pack: PackHash) -> Result<Arc<AtomicBool>> 
     Ok(deny)
 }
 
+/// A prune stopped with a pack delete refused at the S3 destination: `status`
+/// tells, at each destination, the retiring copies and the pending deletes
+/// the catalog has on record there, with the reason the provider gave.
+#[tokio::test]
+async fn status_tells_what_a_stopped_prune_left_to_do() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    let deny = deny_pack_delete(&backup, original)?;
+    backup
+        .stopped(Some(&admin), 2, Point::BeforeBarrierClear)
+        .await?;
+    deny.store(false, Relaxed);
+
+    let report =
+        crate::engine::status::status(&backup.cfg, "t", Timestamp::now().as_second(), None)?;
+    let conn = backup.db()?;
+    for at in &report.catalog.destinations {
+        let (retiring, bytes): (i64, i64) = conn.query_row(
+            "SELECT count(*), coalesce(sum(p.len), 0) FROM PackCopies AS pc
+             JOIN Packs AS p USING (pack_id) WHERE pc.dest_id = ?1 AND pc.state = 'retiring'",
+            [at.dest_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(
+            (at.retiring.count, at.retiring.bytes),
+            (u64::try_from(retiring)?, u64::try_from(bytes)?)
+        );
+        let (pending, refused): (i64, i64) = conn.query_row(
+            "SELECT count(*), count(i.reason) FROM DeleteIntents AS i
+             JOIN Destinations AS d ON d.ident = i.ident
+             WHERE d.dest_id = ?1 AND i.active = 1 AND i.state = 'pending'",
+            [at.dest_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(
+            (at.deletes.pending, at.deletes.refused),
+            (u64::try_from(pending)?, u64::try_from(refused)?)
+        );
+    }
+    let remote = report
+        .catalog
+        .destinations
+        .get(1)
+        .context("S3 destination")?;
+    assert!(remote.retiring.count > 0, "{remote:?}");
+    assert!(
+        remote.deletes.pending > 0 && remote.deletes.refused > 0,
+        "{remote:?}"
+    );
+    assert!(!remote.deletes.refusals.is_empty(), "{remote:?}");
+    let json = report.json()?;
+    assert!(json.contains("\"retiring\":{\"count\":"), "{json}");
+    Ok(())
+}
+
 async fn assert_resumes_at(point: Point) -> Result<()> {
     for last in [0, 3] {
         let backup = Backup::new(&[false, true])?;

@@ -1,0 +1,443 @@
+//! What `status` reads of the catalog: the committed state of the backup and
+//! of each destination, in one read.
+
+use super::{BARRIER_PENDING, SqliteCatalog, format_number, owed_publication_in, version_seals_in};
+use crate::storage::DestinationKind;
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+#[cfg(test)]
+mod tests;
+
+/// How many refused deletes of a destination are told with their reason; the
+/// rest are counted.
+pub const REFUSALS_SHOWN: usize = 3;
+
+/// The latest completed version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LatestVersion {
+    pub version: i64,
+    /// When its run completed it (Unix seconds).
+    pub completed_at: i64,
+}
+
+/// How much of the latest version a destination that does not hold it has,
+/// by the distinct chunks of the version and their size before compression
+/// and encryption.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Coverage {
+    /// Chunks with no counted copy there.
+    pub owed_chunks: u64,
+    pub owed_bytes: u64,
+    /// Chunks with a counted copy there.
+    pub held_chunks: u64,
+    pub held_bytes: u64,
+}
+
+/// A number of packs and the bytes they take.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Tally {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+/// What the catalog has on record of one destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DestinationStatus {
+    pub dest_id: i64,
+    pub kind: DestinationKind,
+    /// The target as it is stored: never printed (see
+    /// [`DestinationStatus::label`]).
+    target: String,
+    /// Whether it was enrolled (its marker identity is on record), so that
+    /// it holds records: an S3 destination that never was holds none.
+    pub enrolled: bool,
+    /// The newest completed version it holds all the data of.
+    pub latest_held: Option<i64>,
+    /// The newest completed version sealed there.
+    pub latest_sealed: Option<i64>,
+    /// Whether it holds the latest completed version, and whether that one
+    /// is sealed there.
+    pub holds_latest: bool,
+    pub sealed_latest: bool,
+    /// What it has of the latest completed version, counted only where it
+    /// does not hold it and can hold records
+    /// ([`DestinationStatus::can_hold_records`]).
+    pub coverage: Option<Coverage>,
+    /// Counted pack copies (uploaded or verified), and those prune retires.
+    pub packs: Tally,
+    pub retiring: Tally,
+    /// Pack writes on record and not confirmed, and those that found another
+    /// object at the name of the pack.
+    pub unconfirmed_writes: Tally,
+    pub conflicts: Tally,
+    pub publication: Publication,
+    pub deletes: Deletes,
+}
+
+impl DestinationStatus {
+    /// What the destination is called in a message (see
+    /// [`crate::storage::label`]).
+    #[must_use]
+    pub fn label(&self) -> String {
+        crate::storage::label(self.kind, self.dest_id, &self.target)
+    }
+
+    /// Why its store is never opened, known from its record alone (see
+    /// [`crate::storage::refused_by_record`]): what it holds on record is
+    /// of no use until it is moved.
+    #[must_use]
+    pub fn refused(&self) -> Option<&'static str> {
+        crate::storage::refused_by_record(self.kind, &self.target)
+    }
+
+    /// Whether it can hold records: enrolled and not detached. Only there is
+    /// what it has of the latest version counted, or is nothing owed for
+    /// holding it.
+    #[must_use]
+    pub fn can_hold_records(&self) -> bool {
+        self.enrolled && self.kind != DestinationKind::Detached
+    }
+}
+
+/// The published catalog at a destination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Publication {
+    /// The generation of the published catalog it has the credit of.
+    pub credited_gen: Option<u64>,
+    /// The newest head known to be there.
+    pub floor_gen: Option<u64>,
+    /// The newest publication sent there and not acknowledged.
+    pub pending_gen: Option<u64>,
+    /// The next publication there must not reuse what is there.
+    pub fresh_required: bool,
+    /// A catalog published now would give it credit it has not.
+    pub owed: bool,
+    /// Prune waits for a publication there before it removes anything.
+    pub prune_barrier_pending: bool,
+    /// The credited generation where no acknowledged head of it with the
+    /// credited state digest is on record, which `verify` tells as
+    /// inconsistent publication evidence ([`SqliteCatalog::credited_in`]).
+    pub credit_without_evidence: Option<u64>,
+    /// The generation of the published catalog this catalog was recovered
+    /// from, where it has not published since: a recovery clears every
+    /// credit and the mark of every head it retained, and only an
+    /// acknowledged publication marks one again, while `verify` withdrawing
+    /// credit leaves the mark.
+    pub recovered_gen: Option<u64>,
+}
+
+impl Publication {
+    /// A catalog was confirmed there (a floor) and no credit stands now,
+    /// and not because the catalog was recovered: `verify` withdrew it after
+    /// a loss.
+    #[must_use]
+    pub const fn credit_withdrawn(&self) -> bool {
+        self.credited_gen.is_none() && self.floor_gen.is_some() && self.recovered_gen.is_none()
+    }
+}
+
+/// The deletes prune recorded at a destination and has not settled.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Deletes {
+    pub pending: u64,
+    /// How many of them carry the reason their last attempt failed.
+    pub refused: u64,
+    /// The first [`REFUSALS_SHOWN`] of those reasons, each with the kind of
+    /// object.
+    pub refusals: Vec<String>,
+}
+
+/// What the catalog has on record of the backup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogStatus {
+    pub format: i64,
+    pub completed: u64,
+    pub pruned: u64,
+    pub latest: Option<LatestVersion>,
+    /// In destination order.
+    pub destinations: Vec<DestinationStatus>,
+}
+
+impl SqliteCatalog {
+    /// What the catalog has on record of the backup and of each destination.
+    ///
+    /// One read transaction, so every number is of the same committed state,
+    /// also while a run commits. Nothing is written. The chunks of the latest
+    /// version are counted only at a destination that does not hold it.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn status(&self) -> Result<CatalogStatus> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let status = read_status(&tx)?;
+        tx.commit()?;
+        Ok(status)
+    }
+}
+
+pub(super) const VERSION_COUNTS: &str =
+    "SELECT count(completed_at), coalesce(sum(pruned), 0) FROM Versions";
+
+pub(super) const LATEST: &str = "SELECT version_id, completed_at FROM Versions
+    WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1";
+
+/// Each destination with its publication state, the newest completed version
+/// it holds and the newest sealed there (by the rule of the `VersionSeals`
+/// view), and its newest pending publication.
+pub(super) fn destinations_sql() -> String {
+    format!(
+        "SELECT d.dest_id, d.kind, d.target, d.ident, d.acked_gen, d.floor_gen,
+                d.publication_fresh, {BARRIER_PENDING},
+                (SELECT h.version_id FROM HeldVersions AS h
+                 INDEXED BY idx_heldversions_destination
+                 WHERE h.dest_id = d.dest_id AND EXISTS (
+                     SELECT 1 FROM Versions AS v
+                     WHERE v.version_id = h.version_id AND v.completed_at IS NOT NULL)
+                 ORDER BY h.version_id DESC LIMIT 1),
+                (SELECT s.version_id FROM VersionSeals AS s
+                 WHERE s.dest_id = d.dest_id AND EXISTS (
+                     SELECT 1 FROM Versions AS v
+                     WHERE v.version_id = s.version_id AND v.completed_at IS NOT NULL)
+                 ORDER BY s.version_id DESC LIMIT 1),
+                (SELECT max(p.gen) FROM PublicationHeads AS p
+                 WHERE p.dest_id = d.dest_id AND p.state = 'pending'),
+                EXISTS (SELECT 1 FROM PublicationHeads AS r
+                        INDEXED BY idx_publicationheads_retained
+                        WHERE r.dest_id = d.dest_id AND r.retained = 1)
+         FROM Destinations AS d
+         ORDER BY d.dest_id"
+    )
+}
+
+/// The generation this catalog was last recovered from, if it was:
+/// `adopt_recovered` records the publication it came from. It goes back from
+/// the newest generation (the key, so with no sort) to the first recovered;
+/// there is one row per generation and no index on the mark, so it is asked
+/// only where a destination has a floor, no credit and no retained head,
+/// never on the path of a healthy backup.
+pub(super) const RECOVERED: &str =
+    "SELECT gen FROM Publications WHERE recovered = 1 ORDER BY gen DESC LIMIT 1";
+
+pub(super) const COPIES: &str = "SELECT
+        count(*) FILTER (WHERE pc.state IN ('uploaded', 'verified')),
+        coalesce(sum(p.len) FILTER (WHERE pc.state IN ('uploaded', 'verified')), 0),
+        count(*) FILTER (WHERE pc.state = 'retiring'),
+        coalesce(sum(p.len) FILTER (WHERE pc.state = 'retiring'), 0)
+    FROM PackCopies AS pc INDEXED BY idx_packcopies_destination
+    CROSS JOIN Packs AS p USING (pack_id)
+    WHERE pc.dest_id = ?1";
+
+pub(super) const WRITES: &str = "SELECT
+        count(*) FILTER (WHERE w.state = 'intended'),
+        coalesce(sum(p.len) FILTER (WHERE w.state = 'intended'), 0),
+        count(*) FILTER (WHERE w.state = 'conflict'),
+        coalesce(sum(p.len) FILTER (WHERE w.state = 'conflict'), 0)
+    FROM WriteIntents AS w INDEXED BY idx_writeintents_destination
+    CROSS JOIN Packs AS p USING (pack_id)
+    WHERE w.dest_id = ?1";
+
+pub(super) const DELETES: &str = "SELECT count(*), count(reason)
+    FROM DeleteIntents INDEXED BY idx_delete_intents_page
+    WHERE ident = ?1 AND active = 1 AND state = 'pending'";
+
+pub(super) const REFUSALS: &str = "SELECT kind, reason
+    FROM DeleteIntents INDEXED BY idx_delete_intents_page
+    WHERE ident = ?1 AND active = 1 AND state = 'pending' AND reason IS NOT NULL
+    ORDER BY intent_id LIMIT ?2";
+
+/// The distinct chunks of the latest completed version, whose names are
+/// those no version has ended (`NamesOf::Latest`), and which of them have a
+/// counted copy at `?1`. It goes through `Chunks` once, so a chunk named
+/// twice is counted once with no sort and no table of its own; the subquery
+/// keeps its `LIMIT` so it is not merged into the aggregate, which would ask
+/// for the copy twice.
+pub(super) const COVERAGE: &str = "SELECT count(*), coalesce(sum(size), 0),
+        coalesce(sum(held), 0), coalesce(sum(size * held), 0)
+    FROM (
+        SELECT c.size AS size, EXISTS (
+            SELECT 1 FROM Encodings AS enc
+            CROSS JOIN PackEntries AS pe USING (enc_id)
+            CROSS JOIN PackCopies AS pc USING (pack_id)
+            WHERE enc.chunk_id = c.chunk_id AND pc.dest_id = ?1
+              AND pc.state IN ('uploaded', 'verified')
+        ) AS held
+        FROM Chunks AS c
+        WHERE EXISTS (
+            SELECT 1 FROM ContentChunks AS cc INDEXED BY idx_contentchunks_chunk
+            CROSS JOIN Entries AS e INDEXED BY idx_entries_active_content
+              ON e.content_id = cc.content_id
+            WHERE cc.chunk_id = c.chunk_id AND e.last_version IS NULL
+        )
+        LIMIT -1
+    )";
+
+fn read_status(conn: &Connection) -> Result<CatalogStatus> {
+    let format = format_number(conn)?;
+    let (completed, pruned) = conn.query_row(VERSION_COUNTS, [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let latest = conn
+        .query_row(LATEST, [], |row| {
+            Ok(LatestVersion {
+                version: row.get(0)?,
+                completed_at: row.get(1)?,
+            })
+        })
+        .optional()?;
+    let seals = match latest {
+        Some(latest) => version_seals_in(conn, latest.version)?,
+        None => Vec::new(),
+    };
+    let owed = owed_publication_in(conn)?;
+    // A scan of `Destinations` with keyed lookups of the head and the
+    // publication of each credit, as `verify` asks it.
+    let inconsistent = SqliteCatalog::credited_in(conn)?.inconsistent;
+
+    let mut destinations = Vec::new();
+    let mut stmt = conn.prepare(&destinations_sql())?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(1)?;
+        let kind = DestinationKind::from_tag(&kind)
+            .ok_or_else(|| anyhow!("Unknown destination kind in the catalog: {kind}"))?;
+        let ident: Option<Vec<u8>> = row.get(3)?;
+        let dest_id: i64 = row.get(0)?;
+        let seal = seals.iter().find(|seal| seal.dest_id == dest_id);
+        let holds_latest = seal.is_some_and(|seal| seal.held_at.is_some());
+        let (packs, retiring) = tallies(conn, COPIES, dest_id)?;
+        let (unconfirmed_writes, conflicts) = tallies(conn, WRITES, dest_id)?;
+        let deletes = match &ident {
+            Some(ident) => deletes(conn, ident)?,
+            None => Deletes::default(),
+        };
+        let mut publication = publication(conn, row, owed.contains(&dest_id))?;
+        publication.credit_without_evidence = inconsistent
+            .iter()
+            .find(|(id, _)| *id == dest_id)
+            .map(|(_, generation)| *generation);
+        let mut destination = DestinationStatus {
+            dest_id,
+            kind,
+            target: row.get(2)?,
+            enrolled: ident.is_some(),
+            latest_held: row.get(8)?,
+            latest_sealed: row.get(9)?,
+            holds_latest,
+            sealed_latest: seal.is_some_and(|seal| seal.sealed),
+            coverage: None,
+            packs,
+            retiring,
+            unconfirmed_writes,
+            conflicts,
+            publication,
+            deletes,
+        };
+        // The chunks are counted only where the version is not on record as
+        // held and the destination can hold records: one that holds it, is
+        // detached or was never enrolled costs no scan, as the count could
+        // not change what is told of it.
+        if latest.is_some() && !holds_latest && destination.can_hold_records() {
+            destination.coverage = Some(coverage(conn, dest_id)?);
+        }
+        destinations.push(destination);
+    }
+
+    Ok(CatalogStatus {
+        format,
+        completed: u64::try_from(completed)?,
+        pruned: u64::try_from(pruned)?,
+        latest,
+        destinations,
+    })
+}
+
+/// The published catalog at the destination of `row` (of
+/// [`destinations_sql`]). The generation the catalog was recovered from is
+/// asked only for a destination with a floor, no credit and no retained head.
+fn publication(conn: &Connection, row: &rusqlite::Row<'_>, owed: bool) -> Result<Publication> {
+    let credited_gen = generation(row.get(4)?)?;
+    let floor_gen = generation(row.get(5)?)?;
+    let retained: bool = row.get(11)?;
+    let recovered_gen = if credited_gen.is_none() && floor_gen.is_some() && !retained {
+        conn.prepare_cached(RECOVERED)?
+            .query_row([], |row| row.get::<_, i64>(0))
+            .optional()?
+            .map(u64::try_from)
+            .transpose()?
+    } else {
+        None
+    };
+    Ok(Publication {
+        credited_gen,
+        floor_gen,
+        pending_gen: row
+            .get::<_, Option<i64>>(10)?
+            .map(u64::try_from)
+            .transpose()?,
+        fresh_required: row.get(6)?,
+        owed,
+        prune_barrier_pending: row.get(7)?,
+        recovered_gen,
+        credit_without_evidence: None,
+    })
+}
+
+/// A generation on record, where 0 is none.
+fn generation(value: i64) -> Result<Option<u64>> {
+    Ok((value > 0).then(|| u64::try_from(value)).transpose()?)
+}
+
+fn tallies(conn: &Connection, sql: &str, dest_id: i64) -> Result<(Tally, Tally)> {
+    let (a, a_bytes, b, b_bytes): (i64, i64, i64, i64) =
+        conn.prepare_cached(sql)?.query_row([dest_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+    Ok((
+        Tally {
+            count: u64::try_from(a)?,
+            bytes: u64::try_from(a_bytes)?,
+        },
+        Tally {
+            count: u64::try_from(b)?,
+            bytes: u64::try_from(b_bytes)?,
+        },
+    ))
+}
+
+fn coverage(conn: &Connection, dest_id: i64) -> Result<Coverage> {
+    let (chunks, bytes, held_chunks, held_bytes): (i64, i64, i64, i64) =
+        conn.prepare_cached(COVERAGE)?.query_row([dest_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+    Ok(Coverage {
+        owed_chunks: u64::try_from(chunks - held_chunks)?,
+        owed_bytes: u64::try_from(bytes - held_bytes)?,
+        held_chunks: u64::try_from(held_chunks)?,
+        held_bytes: u64::try_from(held_bytes)?,
+    })
+}
+
+/// The deletes pending at the destination whose marker identity is `ident`:
+/// the journal is kept by marker, not by destination row.
+fn deletes(conn: &Connection, ident: &[u8]) -> Result<Deletes> {
+    let (pending, refused): (i64, i64) = conn
+        .prepare_cached(DELETES)?
+        .query_row([ident], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let refusals = conn
+        .prepare_cached(REFUSALS)?
+        .query_map(params![ident, i64::try_from(REFUSALS_SHOWN)?], |row| {
+            Ok(format!(
+                "{}: {}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Deletes {
+        pending: u64::try_from(pending)?,
+        refused: u64::try_from(refused)?,
+        refusals,
+    })
+}

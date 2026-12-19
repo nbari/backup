@@ -66,7 +66,9 @@ rusqlite = { version = "0.43", features = ["backup", "bundled", "unlock_notify"]
 # configuration alone.
 s3m-core = { version = "0.27.0", default-features = false }
 secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2.2"
+serde_json = "1"
 scheduled-thread-pool = "0.2.8"
 sha2 = "0.11.3"
 tempfile = "3.27"

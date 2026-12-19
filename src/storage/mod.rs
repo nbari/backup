@@ -1128,6 +1128,21 @@ pub fn label(kind: DestinationKind, id: i64, target: &str) -> String {
     }
 }
 
+/// Why the store of the destination of kind `kind` at `target` is never
+/// opened, known from its record alone ([`Store::open`] refuses it, and
+/// `status` tells it): a disk whose path may name S3 (a value an earlier
+/// release took for a path), as whatever an error would say of it would show
+/// it, and it may carry keys. `None` for every other destination.
+#[must_use]
+pub fn refused_by_record(kind: DestinationKind, target: &str) -> Option<&'static str> {
+    (kind == DestinationKind::Filesystem && DestinationKind::may_name_s3(target.as_bytes()))
+        .then_some(
+            "its path looks like an S3 target, which is not shown: it is not used. Mount or \
+             link the disk at a path without '://' or 's3:' and move it there with its \
+             records (`backup edit <name> --rm-id <number> --to <path>`)",
+        )
+}
+
 /// What a command that skips the detached destination `target` says: it
 /// has no store until `edit` points it at a place.
 #[must_use]
@@ -1159,17 +1174,10 @@ impl Store {
         target: &str,
         namespace: &Namespace,
     ) -> Result<Option<Self>> {
+        if let Some(why) = refused_by_record(kind, target) {
+            return Err(anyhow!("{why}"));
+        }
         match kind {
-            // A path that may name S3 (a value an earlier release took for a
-            // path) is not opened: whatever an error would say of it would
-            // show it, and it may carry keys.
-            DestinationKind::Filesystem if DestinationKind::may_name_s3(target.as_bytes()) => {
-                Err(anyhow!(
-                    "its path looks like an S3 target, which is not shown: it is not used. \
-                     Mount or link the disk at a path without '://' or 's3:' and move it there \
-                     with its records (`backup edit <name> --rm-id <number> --to <path>`)"
-                ))
-            }
             DestinationKind::Filesystem => Ok(Some(Self::Local(LocalStore::at(target, namespace)))),
             DestinationKind::S3 => {
                 let parsed = s3::target::S3Target::parse(target)

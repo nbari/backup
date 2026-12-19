@@ -42,6 +42,8 @@ Implemented:
 - keep hard links: the names of one file in the backup are restored as one
   file again (see below)
 - apply retention with `prune` and reclaim unused packs and old catalogs
+- tell whether the latest version is sealed at every destination, and what
+  is missing where, with `status` (text or JSON, and an exit status for cron)
 
 Not implemented yet:
 
@@ -642,8 +644,8 @@ overlapped the previous one from a run that failed. The lock is released when
 the process that holds it exits, however it ends, so a crashed or killed run
 never leaves a backup locked and there is nothing to clean up: leave the
 `.lock` file where it is. Different backups do not block each other, and
-read-only commands such as `show`, `view`, `restore`, `verify` without
-`--repair`, `prune --dry-run` and `edit` without changes share a separate
+read-only commands such as `show`, `status`, `view`, `restore`, `verify`
+without `--repair`, `prune --dry-run` and `edit` without changes share a separate
 `.read` lock. They can run while another command backs up or checks the same
 catalog. A migration needs exclusive use of the reader lock. If a reader
 holds it, the migration exits with status 75, or waits with `--wait` on
@@ -932,6 +934,260 @@ cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries
 are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.
+
+### Where a backup stands
+
+`status` tells, from the catalog alone, whether the latest version of a backup
+is safely at every destination, and if not, what is missing where:
+
+```bash
+backup status mybackup
+backup status mybackup --max-age 36h
+backup status mybackup --max-age 36h --json
+```
+
+The backup is **ok** when there is a completed version, at least one
+destination is configured, and the version is **sealed** at every configured
+destination: the destination holds all its data and a published catalog that
+has it, so the version can be recovered from there alone (the rule `view` and
+`verify` use). With `--max-age` (`90m`, `36h`,
+`2d`, `1w`) the latest version must also have completed no longer ago than
+that.
+
+`status` is stricter than `view` in four cases:
+
+- **A fresh publication is owed.** The catalog may have on record that the
+  catalog published at a destination must be replaced by a fresh one: a piece
+  of it was found missing or damaged there, or the local evidence of it was
+  lost. Its credit stays until `verify --repair` withdraws it, so `view` still
+  says the version is sealed there. `status` says not ok until the next run or
+  `verify --repair` publishes a fresh catalog, because what the catalog has on
+  record against that copy is enough to doubt it. Every call says so again
+  until a fresh publication there is acknowledged.
+- **A destination is not used.** A disk on record at a path that looks like
+  an S3 target (one an earlier release took for a path) is refused by every
+  command that would open it, whatever it holds on record. It is named by its
+  number only, with what to do: mount or link the disk at another path and
+  move it there with its records (`backup edit <name> --rm-id <number> --to
+  <path>`).
+- **A credit has no evidence.** The catalog gives a destination credit for a
+  published catalog with no record of that publication's acknowledged head.
+  `verify` cannot check it ("inconsistent publication evidence"), so status
+  says not ok and asks to run `backup verify NAME`.
+- **The clock is behind.** A latest version dated more than five minutes ahead
+  of the clock is not ok, with or without `--max-age`, because no age limit
+  could fire before the clock reaches that date: check the clock. Its age is
+  then 0, never negative.
+
+```text
+Backup "mybackup": not ok
+Catalog format:       45
+Versions:             2 completed, 0 pruned
+Latest version:       2, completed 2026-12-18 20:46:50 UTC (0s ago)
+
+Destination 1: /mnt/a (disk)
+  Enrolled:           yes
+  Latest held:        2
+  Latest sealed:      2
+  Version 2:          held, sealed
+  Packs:              2 (126 B)
+  Catalog:            credited generation 2
+
+Destination 2: /mnt/b (disk)
+  Enrolled:           yes
+  Latest held:        1
+  Latest sealed:      1
+  Version 2:          not held: 1 chunk(s) (292.97 KiB) owed, 1 chunk(s) (2.15 KiB) held
+  Packs:              1 (62 B)
+  Catalog:            credited generation 1, publication owed
+
+Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there
+```
+
+Each destination is named by its number and label (an S3 destination by its
+canonical target; a stored target is never printed). Its block says whether it
+was enrolled, the newest version it holds and the newest sealed there, what it
+has of the latest version, its pack copies, and what the catalog has on
+record of trouble there: pack writes that were not confirmed, conflicts (another
+object at the name of a pack), the published catalog (credited generation, a
+pending publication, a publication owed, a fresh publication required, a
+credit `verify` withdrew, a credit with no matching head on record, or no
+publication there since the catalog was recovered) and what prune left to do (retiring copies, pending deletes and the
+reason a delete was refused). Chunks and bytes owed are counted only at an
+enrolled destination that does not hold the latest version; bytes of chunks
+are their size before compression and encryption, bytes of packs what is
+stored. When the backup is not ok, the reasons come last, one per line. Text
+kept from elsewhere (a refusal, a label) is written with its control
+characters escaped as `\xNN`.
+
+`status` only reads: it opens no destination, asks for no mnemonic, leaves
+the catalog and the key cache as they are and takes no writer lock, so it can
+run while `run` is at work (it
+reports what that run has committed). Like any reader it shares the
+catalog's readers' lock, so a migration waits for it as for any reader. It does not keep a
+log of runs: what it tells as trouble is what the catalog has on record. To
+check the copies themselves, run `verify`. What it may leave beside the
+catalog is what any first reader leaves: the empty file of the readers' lock
+(`mybackup.read`, kept for the next one), and SQLite's shared-memory file and
+an empty write-ahead log.
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The backup is ok. |
+| `1` | The backup is not ok (after the report and its reasons), or the backup is missing or its catalog could not be read. |
+| `2` | The command line is wrong (an unknown option, a `--max-age` it does not take). |
+| `75` | Another command is bringing the catalog to a newer format; try again. |
+
+When the backup is not ok, standard error also gets one line,
+`Error: Backup "NAME" is not ok: ` and the reasons, with or without `-q`.
+With `-q` the text is left out and the exit status still tells.
+`--json` prints one object on standard output and nothing else there (also
+with `-q`), with the same exit status. On an error before the object (a
+missing backup, a busy or unreadable catalog, a wrong command line) standard
+output stays empty:
+
+```json
+{
+  "schema": 1,
+  "name": "mybackup",
+  "ok": false,
+  "reasons": [
+    "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there"
+  ],
+  "catalog_format": 45,
+  "versions": {
+    "completed": 2,
+    "pruned": 0
+  },
+  "latest": {
+    "version": 2,
+    "completed_at": "2026-12-18T20:46:50Z",
+    "completed_at_unix": 1797626810,
+    "age_seconds": 0
+  },
+  "destinations": [
+    {
+      "id": 1,
+      "label": "/mnt/a",
+      "kind": "filesystem",
+      "enrolled": true,
+      "latest_held_version": 2,
+      "latest_sealed_version": 2,
+      "holds_latest": true,
+      "sealed_latest": true,
+      "owed_chunks": 0,
+      "owed_bytes": 0,
+      "held_chunks": null,
+      "held_bytes": null,
+      "packs": { "count": 2, "bytes": 126 },
+      "unconfirmed_writes": { "count": 0, "bytes": 0 },
+      "conflicts": { "count": 0, "bytes": 0 },
+      "catalog": {
+        "credited_generation": 2,
+        "floor_generation": 2,
+        "pending_generation": null,
+        "publication_owed": false,
+        "fresh_publication_required": false,
+        "credit_withdrawn": false,
+        "recovered_generation": null
+      },
+      "prune": {
+        "barrier_pending": false,
+        "retiring": { "count": 0, "bytes": 0 },
+        "pending_deletes": 0,
+        "refused_deletes": 0,
+        "refusals": []
+      }
+    },
+    {
+      "id": 2,
+      "label": "/mnt/b",
+      "kind": "filesystem",
+      "enrolled": true,
+      "latest_held_version": 1,
+      "latest_sealed_version": 1,
+      "holds_latest": false,
+      "sealed_latest": false,
+      "owed_chunks": 1,
+      "owed_bytes": 300000,
+      "held_chunks": 1,
+      "held_bytes": 2200,
+      "packs": { "count": 1, "bytes": 62 },
+      "unconfirmed_writes": { "count": 0, "bytes": 0 },
+      "conflicts": { "count": 0, "bytes": 0 },
+      "catalog": {
+        "credited_generation": 1,
+        "floor_generation": 1,
+        "pending_generation": null,
+        "publication_owed": true,
+        "fresh_publication_required": false,
+        "credit_withdrawn": false,
+        "recovered_generation": null
+      },
+      "prune": {
+        "barrier_pending": false,
+        "retiring": { "count": 0, "bytes": 0 },
+        "pending_deletes": 0,
+        "refused_deletes": 0,
+        "refusals": []
+      }
+    }
+  ]
+}
+```
+
+The object is an interface for monitoring: its fields keep their names and
+meaning while `schema` is 1. Every field is always there; a fact the catalog
+does not have is `null`.
+
+| Field | Meaning |
+|---|---|
+| `schema` | The version of this object: 1. |
+| `name`, `ok`, `reasons` | The backup, the verdict, and why it is not ok (empty when it is). |
+| `catalog_format` | The catalog format. |
+| `versions.completed`, `versions.pruned` | How many versions are completed, and how many prune removed. |
+| `latest` | The latest completed version: `version`, `completed_at` (RFC 3339, UTC), `completed_at_unix`, `age_seconds` (0 when it is dated ahead of the clock, never negative); `null` when there is none. |
+| `destinations[].id`, `label`, `kind` | The destination's number, label, and kind (`filesystem`, `s3`, `detached`). |
+| `enrolled` | Its marker identity is on record (an S3 destination that never was holds no records). |
+| `latest_held_version`, `latest_sealed_version` | The newest completed version it holds all the data of, and the newest sealed there. |
+| `holds_latest`, `sealed_latest` | Whether it holds the latest version, and whether that is sealed there. |
+| `owed_chunks`, `owed_bytes` | Chunks of the latest version with no counted copy there, and their size: `0` where it holds the version; `null` with no version, and at a destination that is detached or was never enrolled, where they are not counted (it holds no records), also when a holding of the version is on record there. |
+| `held_chunks`, `held_bytes` | Chunks of the latest version it has: counted only at an enrolled destination that does not hold the version, `null` otherwise. |
+| `packs` | Counted pack copies there (`count`, stored `bytes`). |
+| `unconfirmed_writes`, `conflicts` | Pack writes on record and not confirmed, and those that found another object at the pack's name. |
+| `catalog.credited_generation`, `floor_generation`, `pending_generation` | The published catalog it has the credit of, the newest head known there, and a publication sent and not acknowledged. |
+| `catalog.publication_owed`, `fresh_publication_required`, `credit_withdrawn` | A publication would give it credit it lacks; the catalog published there is to be replaced by a fresh one that reuses nothing there (the backup is then not ok); a catalog was confirmed there and `verify` withdrew its credit. |
+| `catalog.recovered_generation` | The generation of the published catalog this catalog was recovered from, while it has not published there since (a run publishes there); `null` otherwise. |
+| `prune.barrier_pending`, `retiring`, `pending_deletes`, `refused_deletes`, `refusals` | Prune waits for a publication there; copies it retires; deletes it recorded and has not settled, how many carry the reason their last attempt failed, and the first three of those reasons. |
+
+From `cron`, a check each morning that mails only when there is something to
+do (the backup is not ok, or 36 hours passed without a version):
+
+```bash
+0 7 * * * backup -q status mybackup --max-age 36h
+```
+
+For a monitoring system, keep the status, and the object only when one was
+written (status 0 or 1 with an object; on an error before it, standard output
+is empty and the object from before stays):
+
+```bash
+out=/var/lib/backup/mybackup.json
+tmp=$(mktemp "$out.XXXXXX") || exit 1
+trap 'rm -f "$tmp"' EXIT
+backup status mybackup --max-age 36h --json > "$tmp"
+status=$?
+if [ "$status" -le 1 ] && [ -s "$tmp" ]; then
+    mv "$tmp" "$out"
+fi
+echo "$status" > /var/lib/backup/mybackup.status
+```
+
+Each call writes to a file of its own beside the object, so calls that
+overlap never write into one another's. The object is one line that ends
+with a newline: where the disk can fill, check that before the rename.
+When the status file and the object must be of the same call, run one call
+at a time (for example under `flock`).
 
 ### Catalog upgrades
 

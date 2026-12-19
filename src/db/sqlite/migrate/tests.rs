@@ -859,6 +859,63 @@ fn migration_show_lists_a_catalog_that_is_being_brought_forward() -> Result<()> 
     Ok(())
 }
 
+/// `status` reads as every reader does: a catalog in an older format is
+/// refused with the readers' message (status 1) and left as it is, and one
+/// that another command is bringing forward is busy (status 75).
+#[test]
+fn migration_status_refuses_an_older_catalog_and_is_busy_during_a_migration() -> Result<()> {
+    use crate::cli::{
+        actions::{Action, status::handle_to},
+        exit,
+        globals::GlobalArgs,
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    super::super::create_metadata_schema(&path)?;
+    let globals = GlobalArgs::new(dir.path(), false);
+    let status = || {
+        let action = Action::Status {
+            name: "t".to_owned(),
+            json: true,
+            max_age: None,
+        };
+        let mut out = Vec::new();
+        let result = handle_to(action, &globals, 0, &mut out);
+        (result, out)
+    };
+    {
+        let _test = test_formats(BEHIND);
+        Connection::open(&path)?.pragma_update(None, "user_version", BEHIND.oldest)?;
+        let before = fs::read(&path)?;
+        let (result, out) = status();
+        let err = refusal(result)?;
+        assert!(
+            err.chain()
+                .any(<dyn std::error::Error>::is::<NeedsMigration>),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains("backup run t"), "{err:#}");
+        assert_eq!(exit::status(&err), exit::FAILURE);
+        assert_eq!(out, Vec::<u8>::new());
+        assert_eq!(fs::read(&path)?, before);
+    }
+    Connection::open(&path)?.pragma_update(None, "user_version", CATALOG_FORMAT)?;
+    let migrating = reader_lock(&path, true)?;
+    let (result, out) = status();
+    let err = refusal(result)?;
+    assert_eq!(exit::status(&err), exit::BUSY);
+    assert_eq!(out, Vec::<u8>::new());
+    drop(migrating);
+    let (result, _) = status();
+    assert!(
+        refusal(result)?
+            .to_string()
+            .contains("No completed version"),
+        "the catalog reads once the migration is done"
+    );
+    Ok(())
+}
+
 /// A real catalog one format behind, by a step that changes nothing.
 const BEHIND: Formats = Formats {
     oldest: CATALOG_FORMAT - 1,

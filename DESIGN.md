@@ -945,9 +945,33 @@ destination and `<g>.catalog` in the local publication directory.
   chunks/packs exist on each destination (cheap), optionally re-download and
   re-hash (deep), and reconcile catalog↔store drift (e.g. catalog says uploaded
   but the object is missing). Essential against an untrusted/bit-rotting store.
-- **Status (C):** `status <name>` — pending vs uploaded bytes/chunks,
-  per-destination progress, the last **sealed** version, and recent failures
-  (the upload runs for hours, so this matters).
+- **Status (C, built):** `status <name> [--json] [--max-age D]` reads the
+  catalog alone, in one read transaction, under the readers' lock: no
+  destination, no mnemonic, and it answers while a run works. It changes
+  neither the catalog nor the key cache; as a first reader it can create the
+  empty readers' lock file (`{name}.read`), and `SQLite` its shared-memory
+  file and an empty write-ahead log beside the catalog. For
+  each destination it tells the newest version held and the newest
+  **sealed** (by the `VersionSeals` rule), what it lacks of the latest
+  version (chunks and bytes, counted only where that version is not on
+  record as held), its counted and retiring pack copies, unconfirmed pack
+  writes and conflicts, the published catalog (credit, a pending
+  publication, a publication owed, a withdrawn credit) and the deletes prune
+  left pending with their refusals. "Recent failures" are what the catalog
+  has on record; no log of runs is kept. The backup is ok when there is a
+  completed version, at least one destination is configured, the version is
+  sealed at every configured destination, no destination is refused by its
+  store from its record alone (a disk whose path may name S3:
+  `storage::refused_by_record`, the rule `Store::open` applies), no
+  destination has credit without an acknowledged head of that generation and
+  state digest on record (what `verify` calls inconsistent publication
+  evidence), no destination is owed a fresh publication (stricter than
+  `view`: credit stays on a distrusted catalog until `verify --repair`, and
+  every call says so until a fresh publication is acknowledged), the version
+  is not dated more than five minutes ahead of the clock, and it is not
+  older than `--max-age`; exit 0 when ok, 1 when not (after the reasons), 75
+  while a migration runs. `--json` is a versioned object for monitoring
+  (`schema: 1`). See [step 7](docs/design/step-7-status.md).
 - **Prune + retention (C, built):** under the writer lock, admit every
   configured destination by marker and head. Before changing the catalog,
   prove deletion at each destination with a synced canary journal and check
@@ -1084,7 +1108,7 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [x] Destinations config via `-t/--to`; S3 hosts and keys from s3m's
       `config.yml`, overridden by `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (§6.7)
 - [ ] Append-only credential + Object Lock/WORM support (ransomware defense) (§7, #39)
-- [ ] `status` command (§8, #40)
+- [x] `status` command (§8, #40)
 - [x] Automatic sealed-catalog upload + store layout + DR pull (`recover`) (§7, #35)
 - [x] Incremental catalog publication by SQLite page (§7, #46)
 

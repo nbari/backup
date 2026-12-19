@@ -1,6 +1,6 @@
 use super::validators;
 use clap::{Arg, ArgAction, Command, value_parser};
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 pub fn command() -> Command {
     let mut command = Command::new("prune")
@@ -49,7 +49,7 @@ pub fn command() -> Command {
                 .long("keep-within")
                 .value_name("DURATION")
                 .help("Keep versions completed within a positive duration (s, m, h, d, or w)")
-                .value_parser(duration),
+                .value_parser(validators::duration),
         )
         .arg(
             Arg::new("min-dead-percent")
@@ -94,36 +94,12 @@ pub fn command() -> Command {
         )
 }
 
-fn duration(value: &str) -> Result<Duration, &'static str> {
-    const INVALID: &str = "use a positive integer followed by s, m, h, d, or w";
-    let Some((&unit, digits)) = value.as_bytes().split_last() else {
-        return Err(INVALID);
-    };
-    let scale = match unit {
-        b's' => 1,
-        b'm' => 60,
-        b'h' => 3_600,
-        b'd' => 86_400,
-        b'w' => 604_800,
-        _ => return Err(INVALID),
-    };
-    if !digits.iter().all(u8::is_ascii_digit) {
-        return Err(INVALID);
-    }
-    value
-        .get(..digits.len())
-        .and_then(|digits| digits.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .and_then(|n| n.checked_mul(scale))
-        .map(Duration::from_secs)
-        .ok_or(INVALID)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::{actions::Action, dispatch::cmd_prune::dispatch};
     use anyhow::{Context, Result};
+    use std::time::Duration;
 
     const COUNTS: [&str; 6] = [
         "--keep-last",

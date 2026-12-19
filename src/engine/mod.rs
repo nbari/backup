@@ -16,6 +16,7 @@ mod s3_tests;
 mod scratch;
 pub(crate) mod seal;
 pub mod show;
+pub mod status;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod verify;

@@ -35,22 +35,12 @@ pub fn format_duration(duration: Duration) -> String {
 #[must_use]
 pub fn escaped_path(path: &Path) -> String {
     let mut out = String::new();
-    let push_byte = |out: &mut String, byte: u8| {
-        // Writing to a String cannot fail.
-        let _ = write!(out, "\\x{byte:02X}");
-    };
-
     for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
         for character in chunk.valid().chars() {
             if character == '\\' {
                 out.push_str("\\\\");
-            } else if character.is_control() {
-                let mut buffer = [0; 4];
-                for byte in character.encode_utf8(&mut buffer).bytes() {
-                    push_byte(&mut out, byte);
-                }
             } else {
-                out.push(character);
+                push_character(&mut out, character);
             }
         }
         for byte in chunk.invalid() {
@@ -58,6 +48,36 @@ pub fn escaped_path(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Spell text kept from elsewhere (an error a destination gave, a
+/// destination's target) on one line: every byte of a control character is
+/// written as `\xNN`, as [`escaped_path`] writes it. Everything else is kept as
+/// it is, a backslash too, so a path that text holds as [`escaped_path`]
+/// spelled it is not spelled again.
+#[must_use]
+pub fn escaped_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        push_character(&mut out, character);
+    }
+    out
+}
+
+fn push_character(out: &mut String, character: char) {
+    if character.is_control() {
+        let mut buffer = [0; 4];
+        for byte in character.encode_utf8(&mut buffer).bytes() {
+            push_byte(out, byte);
+        }
+    } else {
+        out.push(character);
+    }
+}
+
+fn push_byte(out: &mut String, byte: u8) {
+    // Writing to a String cannot fail.
+    let _ = write!(out, "\\x{byte:02X}");
 }
 
 /// The path that [`escaped_path`] spells as `text`, if `text` has a backslash
@@ -137,6 +157,19 @@ fn hex_digit(digit: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text keeps its line: control characters are spelled as
+    /// [`escaped_path`] spells them, and a backslash is kept, so text that
+    /// holds an escaped path is not spelled again.
+    #[test]
+    fn escaped_text_escapes_control_characters_alone() {
+        let text = "cannot remove /d/a\\x0Ab: denied\n\u{1b}[31m\u{85}é";
+        assert_eq!(
+            escaped_text(text),
+            "cannot remove /d/a\\x0Ab: denied\\x0A\\x1B[31m\\xC2\\x85é"
+        );
+        assert_eq!(escaped_text(&escaped_text(text)), escaped_text(text));
+    }
 
     /// What [`escaped_path`] spells comes back to the path it spelled, for
     /// every byte, alone, after text, and before it.

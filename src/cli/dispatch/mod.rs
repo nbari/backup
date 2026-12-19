@@ -5,6 +5,7 @@ pub mod cmd_recover;
 pub mod cmd_restore;
 pub mod cmd_run;
 pub mod cmd_show;
+pub mod cmd_status;
 pub mod cmd_verify;
 pub mod cmd_view;
 
@@ -25,6 +26,7 @@ pub fn handler(matches: &clap::ArgMatches) -> Result<Action> {
     match matches.subcommand_name() {
         Some("new") => cmd_new::dispatch(get_subcommand_matches(matches, "new")?),
         Some("show") => Ok(cmd_show::dispatch()),
+        Some("status") => cmd_status::dispatch(get_subcommand_matches(matches, "status")?),
         Some("run") => cmd_run::dispatch(get_subcommand_matches(matches, "run")?),
         Some("prune") => cmd_prune::dispatch(get_subcommand_matches(matches, "prune")?),
         Some("view") => cmd_view::dispatch(get_subcommand_matches(matches, "view")?),

@@ -9,6 +9,12 @@
 //!
 //! 75 is `EX_TEMPFAIL` of `sysexits.h`: a temporary failure, try again later. A
 //! scheduler can tell a run that overlapped the previous one from a run that failed.
+//!
+//! `status` uses the same statuses for what it finds: 0 when the backup is ok
+//! (its latest completed version is sealed at every configured destination,
+//! and not older than `--max-age`), 1 when it is not (after the report and its
+//! reasons) or when the catalog cannot be read, and 75 while another command
+//! brings the catalog to a newer format.
 
 use crate::engine::lock::CatalogBusy;
 

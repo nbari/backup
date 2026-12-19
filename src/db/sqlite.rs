@@ -34,6 +34,7 @@ mod pack_supply;
 mod packs;
 mod prune;
 mod scan_files;
+mod status;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use delete_intents::DeleteIntent;
@@ -45,6 +46,10 @@ pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::PruneRecord;
 pub(crate) use prune::{OrphanSummary, PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
+pub use status::{
+    CatalogStatus, Coverage, Deletes, DestinationStatus, LatestVersion, Publication,
+    REFUSALS_SHOWN, Tally,
+};
 
 /// The format this binary writes, kept in `PRAGMA user_version`.
 ///
@@ -333,6 +338,21 @@ pub(crate) struct PublicationCredits {
     /// Destination and generation of each credit without matching evidence.
     pub inconsistent: Vec<(i64, u64)>,
 }
+
+/// Each credited destination with the acknowledged head of its credited
+/// generation and state digest and that generation's publication, looked up
+/// by their keys; a credit without both is inconsistent evidence.
+const CREDITED: &str = "SELECT d.dest_id, d.acked_gen, h.head_digest,
+        h.manifest_len, h.manifest_digest,
+        d.acked_state_digest, d.publication_fresh,
+        p.gen IS NOT NULL AND h.state_digest IS NOT NULL
+    FROM Destinations d
+    LEFT JOIN PublicationHeads h
+      ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
+      AND h.state_digest = d.acked_state_digest
+    LEFT JOIN Publications p ON p.gen = h.gen
+    WHERE d.acked_gen > 0
+    ORDER BY d.dest_id";
 
 /// The credited state used to plan a paged publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1667,20 +1687,10 @@ impl SqliteCatalog {
         Self::credited_in(&conn)
     }
 
+    /// Each credit with its evidence, or as inconsistent where it has none
+    /// (`verify` and `status` ask this).
     fn credited_in(conn: &Connection) -> Result<PublicationCredits> {
-        let mut stmt = conn.prepare(
-            "SELECT d.dest_id, d.acked_gen, h.head_digest,
-                    h.manifest_len, h.manifest_digest,
-                    d.acked_state_digest, d.publication_fresh,
-                    p.gen IS NOT NULL AND h.state_digest IS NOT NULL
-             FROM Destinations d
-             LEFT JOIN PublicationHeads h
-               ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
-               AND h.state_digest = d.acked_state_digest
-             LEFT JOIN Publications p ON p.gen = h.gen
-             WHERE d.acked_gen > 0
-             ORDER BY d.dest_id",
-        )?;
+        let mut stmt = conn.prepare_cached(CREDITED)?;
         let mut rows = stmt.query([])?;
         let mut credits = PublicationCredits::default();
         while let Some(row) = rows.next()? {
@@ -1795,27 +1805,7 @@ impl SqliteCatalog {
     /// Returns an error if the catalog cannot be read.
     pub fn owed_publication(&self, dest_ids: &[i64]) -> Result<Vec<i64>> {
         let conn = self.pool.get()?;
-        let owed: Option<i64> = conn
-            .query_row(
-                "SELECT max(
-                 copies_changed_gen,
-                 (SELECT max(needs_gen) FROM Versions WHERE completed_at IS NOT NULL)
-             )
-             FROM Generations
-             WHERE EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL)",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT d.dest_id FROM Destinations AS d
-             WHERE {BARRIER_PENDING}
-                OR (?1 IS NOT NULL AND (d.acked_gen < ?1 OR d.publication_fresh = 1))
-             ORDER BY d.dest_id"
-        ))?;
-        let rows = stmt.query_map(params![owed], |row| row.get(0))?;
-        let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids = owed_publication_in(&conn)?;
         Ok(ids.into_iter().filter(|id| dest_ids.contains(id)).collect())
     }
 
@@ -1929,35 +1919,7 @@ impl SqliteCatalog {
     /// Returns an error if the catalog cannot be queried.
     pub fn version_seals(&self, version: i64) -> Result<Vec<DestinationSeal>> {
         let conn = self.pool.get()?;
-        let seals = conn
-            .prepare(
-                "SELECT Destinations.dest_id, Destinations.kind, Destinations.target,
-                        HeldVersions.held_at,
-                        EXISTS (
-                            SELECT 1
-                            FROM VersionSeals
-                            WHERE VersionSeals.version_id = ?1
-                              AND VersionSeals.dest_id = Destinations.dest_id
-                        )
-                 FROM Destinations
-                 LEFT JOIN HeldVersions
-                   ON HeldVersions.dest_id = Destinations.dest_id
-                  AND HeldVersions.version_id = ?1
-                 ORDER BY Destinations.dest_id",
-            )?
-            .query_map(params![version], |row| {
-                let kind: String = row.get(1)?;
-                Ok(DestinationSeal {
-                    dest_id: row.get(0)?,
-                    kind: DestinationKind::from_tag(&kind).unwrap_or(DestinationKind::S3),
-                    target: row.get(2)?,
-                    held_at: row.get(3)?,
-                    sealed: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(seals)
+        version_seals_in(&conn, version)
     }
 
     /// Create a backup version.
@@ -3405,6 +3367,70 @@ struct DestinationRow {
     acked_gen: i64,
     floor_gen: i64,
     floor_head: Option<Vec<u8>>,
+}
+
+/// For each configured destination, whether it holds `?1` in full and whether
+/// the version is sealed there, by the rule of the `VersionSeals` view
+/// ([`SqliteCatalog::version_seals`]).
+const VERSION_SEALS: &str = "SELECT Destinations.dest_id, Destinations.kind, Destinations.target,
+        HeldVersions.held_at,
+        EXISTS (
+            SELECT 1
+            FROM VersionSeals
+            WHERE VersionSeals.version_id = ?1
+              AND VersionSeals.dest_id = Destinations.dest_id
+        )
+ FROM Destinations
+ LEFT JOIN HeldVersions
+   ON HeldVersions.dest_id = Destinations.dest_id
+  AND HeldVersions.version_id = ?1
+ ORDER BY Destinations.dest_id";
+
+fn version_seals_in(conn: &Connection, version: i64) -> Result<Vec<DestinationSeal>> {
+    Ok(conn
+        .prepare_cached(VERSION_SEALS)?
+        .query_map(params![version], |row| {
+            let kind: String = row.get(1)?;
+            Ok(DestinationSeal {
+                dest_id: row.get(0)?,
+                kind: DestinationKind::from_tag(&kind).unwrap_or(DestinationKind::S3),
+                target: row.get(2)?,
+                held_at: row.get(3)?,
+                sealed: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The credit a catalog published now would give: the generation of the last
+/// change of copies or of the newest completed version's needs, whichever is
+/// higher; none while no version is completed.
+const OWED_GENERATION: &str = "SELECT max(
+     copies_changed_gen,
+     (SELECT max(needs_gen) FROM Versions WHERE completed_at IS NOT NULL)
+ )
+ FROM Generations
+ WHERE EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL)";
+
+/// The destinations owed a catalog by [`OWED_GENERATION`] bound as `?1`.
+fn owed_destinations() -> String {
+    format!(
+        "SELECT d.dest_id FROM Destinations AS d
+         WHERE {BARRIER_PENDING}
+            OR (?1 IS NOT NULL AND (d.acked_gen < ?1 OR d.publication_fresh = 1))
+         ORDER BY d.dest_id"
+    )
+}
+
+/// Every destination owed a catalog ([`SqliteCatalog::owed_publication`]).
+fn owed_publication_in(conn: &Connection) -> Result<Vec<i64>> {
+    let owed: Option<i64> = conn
+        .query_row(OWED_GENERATION, [], |row| row.get(0))
+        .optional()?
+        .flatten();
+    let mut stmt = conn.prepare(&owed_destinations())?;
+    let rows = stmt.query_map(params![owed], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
@@ -5227,7 +5253,7 @@ mod tests {
 
     /// Record a full scan of `files` as a new version, after the pack `copies`
     /// (content id and destination) that were written for it, as a run does.
-    fn scan_storing(
+    pub(super) fn scan_storing(
         catalog: &SqliteCatalog,
         files: &[(&[u8], &str)],
         copies: &[(&str, i64)],

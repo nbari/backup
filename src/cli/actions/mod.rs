@@ -5,6 +5,7 @@ pub mod recover;
 pub mod restore;
 pub mod run;
 pub mod show;
+pub mod status;
 pub mod verify;
 pub mod view;
 
@@ -82,6 +83,13 @@ pub enum Action {
         config: PathBuf,
     },
     Show,
+    Status {
+        name: String,
+        /// Print one JSON object instead of text.
+        json: bool,
+        /// A latest version older than this is not ok.
+        max_age: Option<std::time::Duration>,
+    },
     Prune {
         name: String,
         policy: crate::engine::prune::Retention,

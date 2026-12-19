@@ -1,0 +1,559 @@
+//! `status`: whether the latest version of a backup is safely at every
+//! destination, and if not, what is missing where. It reads the catalog alone:
+//! no destination is opened, no secret is asked for and nothing is written.
+
+use crate::{
+    db::sqlite::{CatalogStatus, DestinationStatus, LatestVersion, Publication, Tally},
+    engine::prune::open_catalog,
+    storage::DestinationKind,
+    utils::format::{escaped_text, format_duration},
+};
+use anyhow::Result;
+use indicatif::BinaryBytes;
+use serde::Serialize;
+use std::{io::Write, path::Path, time::Duration};
+
+#[cfg(test)]
+mod tests;
+
+/// The version of the JSON object `status --json` prints. Its fields are a
+/// public interface: a change to them gets a new number.
+pub const JSON_SCHEMA: u32 = 1;
+
+/// How far ahead of the clock the latest version may be dated before the
+/// backup is not ok: a little skew between hosts or after a clock step is
+/// no alarm, a version dated later than that keeps `--max-age` from firing
+/// until the clock reaches it.
+pub const CLOCK_TOLERANCE: i64 = 300;
+
+/// Where a backup stands, as its catalog has it, and the verdict.
+#[derive(Debug)]
+pub struct Report {
+    pub name: String,
+    pub catalog: CatalogStatus,
+    /// Seconds from the completion of the latest version to the time of the
+    /// report; 0 when it is dated after that time.
+    pub age: Option<i64>,
+    /// Why the backup is not ok: none when it is.
+    pub reasons: Vec<String>,
+}
+
+/// The status of backup `name` at `now` (Unix seconds); with `max_age`, a
+/// latest version that completed longer ago than that is not ok.
+///
+/// # Errors
+/// Returns an error if the backup does not exist or its catalog cannot be
+/// read: [`crate::engine::lock::CatalogBusy`] while it is being brought to a
+/// newer format, the readers' refusal when it is in an older one.
+pub fn status(config: &Path, name: &str, now: i64, max_age: Option<Duration>) -> Result<Report> {
+    let catalog = open_catalog(config, name)?.status()?;
+    Ok(Report::new(name, catalog, now, max_age))
+}
+
+impl Report {
+    #[must_use]
+    pub fn new(name: &str, catalog: CatalogStatus, now: i64, max_age: Option<Duration>) -> Self {
+        let age = catalog
+            .latest
+            .map(|latest| now.saturating_sub(latest.completed_at).max(0));
+        let reasons = reasons(name, &catalog, now, max_age);
+        Self {
+            name: name.to_owned(),
+            catalog,
+            age,
+            reasons,
+        }
+    }
+
+    /// There is a completed version, at least one destination is configured,
+    /// the version is sealed at every one, none is refused by its record
+    /// alone, none has credit without its evidence on record, no
+    /// destination's published catalog is to be replaced by a fresh one, it
+    /// is not dated ahead of the clock, and it is not older than the limit
+    /// given.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.reasons.is_empty()
+    }
+
+    /// The report as one JSON object (schema [`JSON_SCHEMA`]).
+    ///
+    /// # Errors
+    /// Returns an error if a time on record is out of range.
+    pub fn json(&self) -> Result<String> {
+        let latest = match (self.catalog.latest, self.age) {
+            (Some(latest), Some(age)) => Some(JsonLatest {
+                version: latest.version,
+                completed_at: jiff::Timestamp::from_second(latest.completed_at)?.to_string(),
+                completed_at_unix: latest.completed_at,
+                age_seconds: age,
+            }),
+            _ => None,
+        };
+        let has_latest = latest.is_some();
+        Ok(serde_json::to_string(&JsonReport {
+            schema: JSON_SCHEMA,
+            name: &self.name,
+            ok: self.ok(),
+            reasons: &self.reasons,
+            catalog_format: self.catalog.format,
+            versions: JsonVersions {
+                completed: self.catalog.completed,
+                pruned: self.catalog.pruned,
+            },
+            latest,
+            destinations: self
+                .catalog
+                .destinations
+                .iter()
+                .map(|destination| JsonDestination::of(destination, has_latest))
+                .collect(),
+        })?)
+    }
+
+    /// The report as text: the backup, one block per destination, and last one
+    /// line per reason it is not ok.
+    ///
+    /// # Errors
+    /// Returns an error if the output cannot be written.
+    pub fn write_text(&self, out: &mut impl Write) -> std::io::Result<()> {
+        let verdict = if self.ok() { "ok" } else { "not ok" };
+        writeln!(out, "Backup \"{}\": {verdict}", self.name)?;
+        field(out, "Catalog format", &self.catalog.format.to_string())?;
+        field(
+            out,
+            "Versions",
+            &format!(
+                "{} completed, {} pruned",
+                self.catalog.completed, self.catalog.pruned
+            ),
+        )?;
+        let latest = match (self.catalog.latest, self.age) {
+            (Some(latest), Some(age)) => format!(
+                "{}, completed {} ({} ago)",
+                latest.version,
+                utc(latest.completed_at),
+                format_duration(Duration::from_secs(u64::try_from(age).unwrap_or(0)))
+            ),
+            _ => "none".to_owned(),
+        };
+        field(out, "Latest version", &latest)?;
+        for destination in &self.catalog.destinations {
+            writeln!(out)?;
+            self.write_destination(out, destination)?;
+        }
+        if !self.reasons.is_empty() {
+            writeln!(out)?;
+            for reason in &self.reasons {
+                writeln!(out, "{}", escaped_text(reason))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_destination(
+        &self,
+        out: &mut impl Write,
+        destination: &DestinationStatus,
+    ) -> std::io::Result<()> {
+        writeln!(
+            out,
+            "Destination {}: {} ({})",
+            destination.dest_id,
+            escaped_text(&destination.label()),
+            kind_word(destination.kind)
+        )?;
+        let yes_no = |value: bool| if value { "yes" } else { "no" };
+        let version =
+            |value: Option<i64>| value.map_or_else(|| "none".to_owned(), |v| v.to_string());
+        field(out, "  Enrolled", yes_no(destination.enrolled))?;
+        field(out, "  Latest held", &version(destination.latest_held))?;
+        field(out, "  Latest sealed", &version(destination.latest_sealed))?;
+        if let Some(latest) = self.catalog.latest {
+            field(
+                out,
+                &format!("  Version {}", latest.version),
+                &latest_state(destination),
+            )?;
+        }
+        field(out, "  Packs", &tally(destination.packs))?;
+        if destination.unconfirmed_writes.count > 0 {
+            field(
+                out,
+                "  Unconfirmed writes",
+                &tally(destination.unconfirmed_writes),
+            )?;
+        }
+        if destination.conflicts.count > 0 {
+            field(out, "  Conflicts", &tally(destination.conflicts))?;
+        }
+        field(out, "  Catalog", &catalog_state(destination.publication))?;
+        if destination.retiring.count > 0 || destination.deletes.pending > 0 {
+            field(out, "  Prune", &prune_state(destination))?;
+        }
+        // A refusal is the error a destination gave, as it was stored: its
+        // control characters are escaped so it stays on its line.
+        for refusal in &destination.deletes.refusals {
+            field(out, "  Refused delete", &escaped_text(refusal))?;
+        }
+        Ok(())
+    }
+}
+
+/// The width of the names of the fields of the text output.
+const FIELD: usize = 22;
+
+fn field(out: &mut impl Write, name: &str, value: &str) -> std::io::Result<()> {
+    writeln!(out, "{:<FIELD$}{value}", format!("{name}:"))
+}
+
+fn utc(seconds: i64) -> String {
+    jiff::Timestamp::from_second(seconds).map_or_else(
+        |_| format!("at {seconds} (Unix seconds)"),
+        |time| time.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
+    )
+}
+
+fn bytes(count: u64) -> String {
+    BinaryBytes(count).to_string()
+}
+
+fn tally(tally: Tally) -> String {
+    format!("{} ({})", tally.count, bytes(tally.bytes))
+}
+
+const fn kind_word(kind: DestinationKind) -> &'static str {
+    match kind {
+        DestinationKind::Filesystem => "disk",
+        DestinationKind::S3 => "S3",
+        DestinationKind::Detached => "detached",
+    }
+}
+
+fn latest_state(destination: &DestinationStatus) -> String {
+    match (
+        destination.holds_latest,
+        destination.sealed_latest,
+        destination.coverage,
+    ) {
+        (true, true, _) => "held, sealed".to_owned(),
+        (true, false, _) => "held, not sealed".to_owned(),
+        (false, _, Some(coverage)) => format!(
+            "not held: {} chunk(s) ({}) owed, {} chunk(s) ({}) held",
+            coverage.owed_chunks,
+            bytes(coverage.owed_bytes),
+            coverage.held_chunks,
+            bytes(coverage.held_bytes)
+        ),
+        (false, _, None) => "not held".to_owned(),
+    }
+}
+
+fn catalog_state(publication: Publication) -> String {
+    let mut parts = vec![publication.credited_gen.map_or_else(
+        || "no credit".to_owned(),
+        |generation| format!("credited generation {generation}"),
+    )];
+    if let Some(generation) = publication.pending_gen {
+        parts.push(format!("generation {generation} pending"));
+    }
+    if publication.owed {
+        parts.push("publication owed".to_owned());
+    }
+    if publication.fresh_required {
+        parts.push("fresh publication required".to_owned());
+    }
+    if let Some(generation) = publication.recovered_gen {
+        parts.push(format!(
+            "not published since the catalog was recovered (from generation {generation})"
+        ));
+    }
+    if publication.credit_withdrawn() {
+        parts.push("credit withdrawn".to_owned());
+    }
+    if publication.prune_barrier_pending {
+        parts.push("prune waits for a publication".to_owned());
+    }
+    if let Some(generation) = publication.credit_without_evidence {
+        parts.push(format!(
+            "no matching head of credited generation {generation} on record"
+        ));
+    }
+    parts.join(", ")
+}
+
+fn prune_state(destination: &DestinationStatus) -> String {
+    format!(
+        "{} retiring pack(s) ({}), {} delete(s) pending, {} refused",
+        destination.retiring.count,
+        bytes(destination.retiring.bytes),
+        destination.deletes.pending,
+        destination.deletes.refused
+    )
+}
+
+/// How a reason names a destination: its number, kind and label.
+fn named(destination: &DestinationStatus) -> String {
+    format!(
+        "destination {} ({} {})",
+        destination.dest_id,
+        kind_word(destination.kind),
+        destination.label()
+    )
+}
+
+fn reasons(
+    name: &str,
+    catalog: &CatalogStatus,
+    now: i64,
+    max_age: Option<Duration>,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if catalog.latest.is_none() {
+        reasons.push("No completed version".to_owned());
+    }
+    for destination in &catalog.destinations {
+        destination_reasons(name, destination, catalog.latest, &mut reasons);
+    }
+    if catalog.destinations.is_empty() {
+        reasons.push("No destination configured".to_owned());
+    }
+    if let Some(latest) = catalog.latest {
+        let ahead = latest.completed_at.saturating_sub(now);
+        if ahead > CLOCK_TOLERANCE {
+            reasons.push(format!(
+                "Latest version is dated {} in the future ({}): check the clock",
+                format_duration(Duration::from_secs(u64::try_from(ahead).unwrap_or(0))),
+                utc(latest.completed_at)
+            ));
+        }
+        let age = Duration::from_secs(
+            u64::try_from(now.saturating_sub(latest.completed_at)).unwrap_or(0),
+        );
+        if let Some(limit) = max_age
+            && age > limit
+        {
+            reasons.push(format!(
+                "Latest version is {} old (limit {})",
+                format_duration(age),
+                format_duration(limit)
+            ));
+        }
+    }
+    reasons
+}
+
+/// Why the backup is not ok at one destination: its store is refused by its
+/// record alone; the latest version is not sealed there, or it is and a fresh
+/// publication is required; its credit has no evidence on record.
+fn destination_reasons(
+    name: &str,
+    destination: &DestinationStatus,
+    latest: Option<LatestVersion>,
+    reasons: &mut Vec<String>,
+) {
+    // What it holds on record is of no use while no command opens its store:
+    // `verify` and `run` refuse it with the same words.
+    if let Some(why) = destination.refused() {
+        reasons.push(format!("Not used: {}: {why}", named(destination)));
+    }
+    if let Some(latest) = latest {
+        if !destination.sealed_latest {
+            reasons.push(format!(
+                "Not sealed at {}: {}",
+                named(destination),
+                not_sealed(name, destination, latest.version)
+            ));
+        } else if destination.publication.fresh_required {
+            // The seal goes by credit alone, which stays when the catalog
+            // published there is found damaged or its local evidence lost,
+            // until `verify --repair` withdraws it. What the catalog has on
+            // record against that copy is reason enough to say it is not ok.
+            reasons.push(format!(
+                "Catalog at {} to be published afresh: the one there is distrusted or its \
+                 local evidence is lost (the next run or `verify --repair` publishes a fresh \
+                 one)",
+                named(destination)
+            ));
+        }
+    }
+    // The seal goes by the credited generation alone; with no acknowledged
+    // head of it on record, `verify` cannot check that catalog there.
+    if destination.publication.credit_without_evidence.is_some() {
+        reasons.push(format!(
+            "Credit at {}: the catalog's record of its published catalog is inconsistent: \
+             run `backup verify {name}`",
+            named(destination)
+        ));
+    }
+}
+
+/// Why the latest version is not sealed at a destination: the first of what
+/// stands in the way.
+fn not_sealed(name: &str, destination: &DestinationStatus, version: i64) -> String {
+    if destination.kind == DestinationKind::Detached {
+        "detached, at no place".to_owned()
+    } else if !destination.enrolled {
+        "never enrolled, nothing is on record there".to_owned()
+    } else if !destination.holds_latest {
+        match destination.coverage {
+            Some(coverage) if coverage.owed_chunks > 0 => format!(
+                "{} chunk(s) ({}) of version {version} not stored there",
+                coverage.owed_chunks,
+                bytes(coverage.owed_bytes)
+            ),
+            _ => format!(
+                "version {version} not yet recorded as held (the next run or repair checks it)"
+            ),
+        }
+    } else if let Some(generation) = destination.publication.pending_gen {
+        format!("publication pending (generation {generation})")
+    } else if destination.publication.recovered_gen.is_some() {
+        format!(
+            "this catalog was recovered and has not published there yet: run `backup run {name}`"
+        )
+    } else if destination.publication.credit_withdrawn() {
+        "catalog credit withdrawn".to_owned()
+    } else if destination.publication.owed {
+        "publication owed".to_owned()
+    } else {
+        "catalog credit below the version's seal".to_owned()
+    }
+}
+
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    schema: u32,
+    name: &'a str,
+    ok: bool,
+    reasons: &'a [String],
+    catalog_format: i64,
+    versions: JsonVersions,
+    latest: Option<JsonLatest>,
+    destinations: Vec<JsonDestination<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonVersions {
+    completed: u64,
+    pruned: u64,
+}
+
+#[derive(Serialize)]
+struct JsonLatest {
+    version: i64,
+    completed_at: String,
+    completed_at_unix: i64,
+    age_seconds: i64,
+}
+
+/// One destination in the JSON object. Where it holds the latest version
+/// nothing is owed there and its chunks were not counted (`held_*` null); with
+/// no latest version, or at a destination that is detached or was never
+/// enrolled, nothing was counted (all four null).
+#[derive(Serialize)]
+struct JsonDestination<'a> {
+    id: i64,
+    label: String,
+    kind: &'static str,
+    enrolled: bool,
+    latest_held_version: Option<i64>,
+    latest_sealed_version: Option<i64>,
+    holds_latest: bool,
+    sealed_latest: bool,
+    owed_chunks: Option<u64>,
+    owed_bytes: Option<u64>,
+    held_chunks: Option<u64>,
+    held_bytes: Option<u64>,
+    packs: JsonTally,
+    unconfirmed_writes: JsonTally,
+    conflicts: JsonTally,
+    catalog: JsonCatalog,
+    prune: JsonPrune<'a>,
+}
+
+#[derive(Serialize)]
+struct JsonTally {
+    count: u64,
+    bytes: u64,
+}
+
+impl From<Tally> for JsonTally {
+    fn from(tally: Tally) -> Self {
+        Self {
+            count: tally.count,
+            bytes: tally.bytes,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct JsonCatalog {
+    credited_generation: Option<u64>,
+    floor_generation: Option<u64>,
+    pending_generation: Option<u64>,
+    publication_owed: bool,
+    fresh_publication_required: bool,
+    credit_withdrawn: bool,
+    recovered_generation: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct JsonPrune<'a> {
+    barrier_pending: bool,
+    retiring: JsonTally,
+    pending_deletes: u64,
+    refused_deletes: u64,
+    refusals: &'a [String],
+}
+
+impl<'a> JsonDestination<'a> {
+    fn of(destination: &'a DestinationStatus, has_latest: bool) -> Self {
+        let (owed_chunks, owed_bytes, held_chunks, held_bytes) = match destination.coverage {
+            Some(coverage) => (
+                Some(coverage.owed_chunks),
+                Some(coverage.owed_bytes),
+                Some(coverage.held_chunks),
+                Some(coverage.held_bytes),
+            ),
+            None if has_latest && destination.holds_latest && destination.can_hold_records() => {
+                (Some(0), Some(0), None, None)
+            }
+            None => (None, None, None, None),
+        };
+        let publication = destination.publication;
+        Self {
+            id: destination.dest_id,
+            label: destination.label(),
+            kind: destination.kind.tag(),
+            enrolled: destination.enrolled,
+            latest_held_version: destination.latest_held,
+            latest_sealed_version: destination.latest_sealed,
+            holds_latest: destination.holds_latest,
+            sealed_latest: destination.sealed_latest,
+            owed_chunks,
+            owed_bytes,
+            held_chunks,
+            held_bytes,
+            packs: destination.packs.into(),
+            unconfirmed_writes: destination.unconfirmed_writes.into(),
+            conflicts: destination.conflicts.into(),
+            catalog: JsonCatalog {
+                credited_generation: publication.credited_gen,
+                floor_generation: publication.floor_gen,
+                pending_generation: publication.pending_gen,
+                publication_owed: publication.owed,
+                fresh_publication_required: publication.fresh_required,
+                credit_withdrawn: publication.credit_withdrawn(),
+                recovered_generation: publication.recovered_gen,
+            },
+            prune: JsonPrune {
+                barrier_pending: publication.prune_barrier_pending,
+                retiring: destination.retiring.into(),
+                pending_deletes: destination.deletes.pending,
+                refused_deletes: destination.deletes.refused,
+                refusals: &destination.deletes.refusals,
+            },
+        }
+    }
+}
