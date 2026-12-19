@@ -3010,9 +3010,15 @@ fn already_made(
             let held = rustix::fs::readlinkat(directory, name, Vec::new())?;
             #[cfg(test)]
             run_hook(&AFTER_READ_LINK);
-            // The bytes read are those of the link that was looked at.
+            // The bytes read are those of the link that was looked at: it
+            // is still that link by its number, and, as another link made
+            // in its place can be given the number of the one removed,
+            // read again after that look it still holds those bytes.
             let after = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            (inode_of(&after) == inode_of(stat) && held.as_bytes() == target.as_os_str().as_bytes())
+            let recorded = target.as_os_str().as_bytes();
+            let still = rustix::fs::readlinkat(directory, name, Vec::new())
+                .is_ok_and(|again| again.as_bytes() == recorded);
+            (inode_of(&after) == inode_of(stat) && held.as_bytes() == recorded && still)
                 .then_some(after)
         }
         (Special::Fifo, FileType::Fifo) => Some(*stat),
