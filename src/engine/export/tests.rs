@@ -195,6 +195,45 @@ async fn history(others: &[String]) -> Result<Backup> {
     Ok(backup)
 }
 
+/// A version that prune removed is refused as removed by prune by every
+/// command that takes a version (export, view, restore), and a version that
+/// never was as none: one lookup for all of them.
+#[tokio::test]
+async fn a_pruned_version_is_told_removed_by_prune() -> Result<()> {
+    let backup = history(&[]).await?;
+    let pruned = "Backup \"t\" has no version 2: version 2 was removed by prune.";
+    let never = "Backup \"t\" has no version 9.";
+    let told = |result: Result<()>| -> Result<String> {
+        let Err(err) = result else {
+            anyhow::bail!("the version was taken");
+        };
+        Ok(format!("{err:#}"))
+    };
+    let exported = |version| {
+        told(
+            backup
+                .export("x.db", Some(version), Sealing::Plain)
+                .map(drop),
+        )
+    };
+    assert_eq!(exported(2)?, pruned);
+    assert_eq!(exported(9)?, never);
+    assert!(!backup.at("x.db").exists());
+
+    let viewed = |version| {
+        told(crate::engine::view::open_at_version(&backup.cfg, "t", Some(version)).map(drop))
+    };
+    assert_eq!(viewed(2)?, pruned);
+    assert_eq!(viewed(9)?, never);
+
+    let catalog = SqliteCatalog::open_to_read(&backup.cfg.join("t.db"))?;
+    let restored = |version| told(catalog.restore_snapshot("t", Some(version), None).map(drop));
+    assert_eq!(restored(2)?, pruned);
+    assert_eq!(restored(9)?, never);
+    assert_eq!(catalog.completed_version("t", 3)?, 3);
+    Ok(())
+}
+
 fn export_db(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
         path,

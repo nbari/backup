@@ -44,8 +44,8 @@ use crate::{
         wkey,
     },
     storage::{
-        BlobStore, DestinationKind, Generation, Namespace, ObjectKey, OtherLength, Store,
-        local::LocalStore, spool::Scratch,
+        Absent, BlobStore, DestinationKind, Generation, Namespace, NoNamespace, NotMounted,
+        ObjectKey, OtherLength, Store, local::LocalStore, spool::Scratch,
     },
     utils::{
         crypto::{BackupKeys, backup_keys},
@@ -655,6 +655,107 @@ fn place_of(from: &str) -> Result<(DestinationKind, String)> {
     }
 }
 
+/// The words of a recovery for a first open of the disk `from` that failed
+/// with `err`: there is no installed catalog to edit, so none of the advice
+/// written for one. A destination that is not there is told so; a directory
+/// without the backup's namespace is the phrase of another backup, or of none
+/// there; anything else is the error of the look.
+fn first_open_failed(from: &str, err: &anyhow::Error) -> anyhow::Error {
+    let away = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<NotMounted>());
+    let unsure = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<NoNamespace>())
+        .map(|found| found.unsure.clone());
+    match (away, unsure) {
+        (Some(NotMounted::Missing { .. }), _) => anyhow!(
+            "The destination {from} is not there: is its disk mounted? Check the destination."
+        ),
+        (Some(NotMounted::EmptyMountPoint { .. }), _) => anyhow!(
+            "{} If {from} is where a disk is mounted, nothing is mounted there now: mount it.",
+            no_backup_of_the_phrase(from)
+        ),
+        (None, Some(None)) => anyhow!("{}", no_backup_of_the_phrase(from)),
+        (None, Some(Some(why))) => anyhow!(
+            "{} Whether a volume is mounted at {from} cannot be told: {why}",
+            no_backup_of_the_phrase(from)
+        ),
+        (None, None) => anyhow!("{from}: {err:#}"),
+    }
+}
+
+/// What a recovery says when nothing of the backup of its phrase is at
+/// `from`: the phrase is a valid one (it gave the backup's keys), so it is
+/// another backup's, or the destination holds none.
+fn no_backup_of_the_phrase(from: &str) -> String {
+    format!(
+        "No backup of this recovery phrase is at {from}: the phrase is a valid one, and it opens \
+         another backup or none here. Check the phrase and the destination."
+    )
+}
+
+/// The marker at `store`, opened at `from` under the namespace of the
+/// phrase. A marker that is confirmed not there is told apart from one that
+/// cannot be read (the error of the read), with what was looked at: the
+/// name of the newest catalog head as listed (that object is not read or
+/// checked, so it is told as a name, never as a head), and at a disk the
+/// namespace's directory, which is there. Nothing else is listed, so
+/// nothing is said of other objects.
+async fn marker_at(store: &Store, kind: DestinationKind, from: &str) -> Result<Vec<u8>> {
+    let err = match store
+        .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+        .await
+    {
+        Ok(marker) => return Ok(marker),
+        Err(err) => err,
+    };
+    let unread = |err: &anyhow::Error| anyhow!("{from}: the marker of the destination: {err:#}");
+    let absent = err.is::<Absent>() || matches!(store.head(&ObjectKey::Marker).await, Ok(None));
+    if !absent {
+        return Err(unread(&err));
+    }
+    let heads = store.highest().await;
+    let found = match (kind, heads) {
+        // At S3 the namespace is no directory that could be seen there.
+        (DestinationKind::S3, Ok(None)) => {
+            return Err(anyhow!(
+                "Neither a destination marker nor a catalog head of the backup of this recovery \
+                 phrase is at {from} (other objects were not looked for): the phrase is a valid \
+                 one, and it opens another backup here or none, or this backup's marker and \
+                 heads were removed there. Check the phrase and the destination. Nothing can be \
+                 recovered from it."
+            ));
+        }
+        (DestinationKind::S3, Err(look)) => {
+            return Err(unread(&err).context(format!("{look:#}")));
+        }
+        (DestinationKind::S3, Ok(Some(head))) => format!(
+            "At {from} no destination marker of the backup of this recovery phrase is there, \
+             but the name of a catalog head is listed (generation {}; that object was not read \
+             or checked)",
+            head.get()
+        ),
+        (_, heads) => format!(
+            "At {from} the directory of the backup of this recovery phrase is there, but no \
+             destination marker is in it{}",
+            match heads {
+                Ok(None) => ", and no catalog head is listed in it".to_string(),
+                Ok(Some(head)) => format!(
+                    ", though the name of a catalog head is listed in it (generation {}; that \
+                     file was not read or checked)",
+                    head.get()
+                ),
+                Err(look) => format!(" (its catalog heads could not be looked at: {look:#})"),
+            }
+        ),
+    };
+    Err(anyhow!(
+        "{found}: a `backup new` that did not finish, or a marker that was removed there. \
+         Nothing can be recovered from it."
+    ))
+}
+
 /// What the marker at an S3 target on record says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Probed {
@@ -1073,19 +1174,11 @@ impl Found {
         let store = Store::open(kind, from, &namespace)
             .map_err(|err| anyhow!("{from}: {err:#}"))?
             .ok_or_else(|| anyhow!("{from} has no store"))?;
-        // A namespace that is not there is a backup of another phrase, or a
-        // disk that is not mounted: nothing of this backup is there.
-        let store = store.pinned().await.map_err(|err| {
-            anyhow!(
-                "No backup of this recovery phrase is at {from} (another phrase's, or a disk \
-                 that is not mounted): {err:#}"
-            )
-        })?;
-
-        let marker = store
-            .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+        let store = store
+            .pinned()
             .await
-            .map_err(|err| anyhow!("{from}: the marker of the destination: {err:#}"))?;
+            .map_err(|err| first_open_failed(from, &err))?;
+        let marker = marker_at(&store, kind, from).await?;
         let ident =
             read_marker(&keys.catalog_key, &marker).map_err(|err| anyhow!("{from}: {err:#}"))?;
 
@@ -1800,6 +1893,109 @@ mod tests {
         Ok(())
     }
 
+    /// The first look of a recovery at its destination tells, in words of its
+    /// own (there is no installed catalog to edit), the phrase of another
+    /// backup apart from a disk that is not there, from the backup's
+    /// directory without its marker, and from a marker that cannot be read.
+    #[tokio::test]
+    async fn a_recovery_tells_what_its_first_look_found() -> Result<()> {
+        let fx = fixture().await?;
+        let from = fx.dest(0)?;
+        let cfg = fx.other_host("new-host")?;
+        let told = |result: Result<Recovered>| -> Result<String> {
+            let Err(err) = result else {
+                anyhow::bail!("recovered");
+            };
+            let told = format!("{err:#}");
+            assert!(!told.contains("backup edit"), "{told}");
+            nothing_in(&cfg)?;
+            Ok(told)
+        };
+        let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
+        let phrase_of_another = format!(
+            "No backup of this recovery phrase is at {}: the phrase is a valid one, and it opens \
+             another backup or none here. Check the phrase and the destination.",
+            from.display()
+        );
+
+        let said = told(fx.recover(&cfg, from, None, &other.to_string()).await)?;
+        assert!(said.starts_with(&phrase_of_another), "{said}");
+        assert!(!said.contains("marker"), "{said}");
+
+        let away = from.with_file_name("away");
+        fs::rename(from, &away)?;
+        let said = told(fx.recover(&cfg, from, None, &fx.phrase).await)?;
+        assert!(
+            said.contains("is not there: is its disk mounted?"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("No backup of this recovery phrase"),
+            "{said}"
+        );
+        fs::rename(&away, from)?;
+
+        let marker = namespace_dir(from)?.join("destination");
+        let kept = fs::read(&marker)?;
+        fs::remove_file(&marker)?;
+        let said = told(fx.recover(&cfg, from, None, &fx.phrase).await)?;
+        assert!(said.contains("but no destination marker"), "{said}");
+        // What was looked at is told (the directory, the name of the head
+        // listed there, which is not read), and nothing that was not.
+        let listed = "though the name of a catalog head is listed in it (generation 1; that file \
+                      was not read or checked)";
+        assert!(
+            said.contains("the directory of the backup of this recovery phrase is there")
+                && said.contains(listed),
+            "{said}"
+        );
+        assert!(!said.contains("holds objects"), "{said}");
+        let heads = namespace_dir(from)?.join("heads");
+        let heads_away = from.with_file_name("heads-away");
+        fs::rename(&heads, &heads_away)?;
+        fs::create_dir(&heads)?;
+        let without_heads = told(fx.recover(&cfg, from, None, &fx.phrase).await);
+        // An empty file at the name of a head is a name, never a head.
+        fs::write(heads.join("1"), b"")?;
+        let empty_head = told(fx.recover(&cfg, from, None, &fx.phrase).await);
+        fs::remove_dir_all(&heads)?;
+        fs::rename(&heads_away, &heads)?;
+        let without_heads = without_heads?;
+        assert!(
+            without_heads
+                .contains("no destination marker is in it, and no catalog head is listed in it"),
+            "{without_heads}"
+        );
+        let empty_head = empty_head?;
+        assert!(empty_head.contains(listed), "{empty_head}");
+        assert!(
+            said.contains("a `backup new` that did not finish"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("No backup of this recovery phrase"),
+            "{said}"
+        );
+
+        // A marker that cannot be read is told with the error of the read.
+        if !rustix::process::geteuid().is_root() {
+            overwrite(&marker, &kept)?;
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o000))?;
+            let said = told(fx.recover(&cfg, from, None, &fx.phrase).await);
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
+            let said = said?;
+            assert!(said.contains("the marker of the destination:"), "{said}");
+            assert!(
+                !said.contains("No backup of this recovery phrase"),
+                "{said}"
+            );
+            assert!(!said.contains("no destination marker"), "{said}");
+        }
+        overwrite(&marker, &kept)?;
+        fx.recover(&cfg, from, None, &fx.phrase).await?;
+        Ok(())
+    }
+
     /// With the host, the sources and every other destination gone, a backup
     /// is recovered from one destination, and its files restored from there
     /// alone, byte for byte.
@@ -1853,14 +2049,188 @@ mod tests {
         );
         drop(catalog);
 
+        // Before it, a check tells each destination as not published since
+        // the recovery, and nothing there as gone, damaged or older; a disk
+        // that is not there is a trouble of its own.
+        let check = || crate::engine::verify::verify(&cfg, "t", None, None);
+        let report = check().await?;
+        assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+        assert_eq!(report.unpublished_since_recovery.len(), 2);
+        assert!(
+            report.unpublished_since_recovery.iter().all(|told| told
+                .contains("recovered from generation 1 and has no publication credit there yet")),
+            "{:?}",
+            report.unpublished_since_recovery
+        );
+        let other = fx.dest(1)?;
+        let away = other.with_file_name("away");
+        fs::rename(other, &away)?;
+        let report = check().await;
+        fs::rename(&away, other)?;
+        let report = report?;
+        assert!(
+            report
+                .troubles
+                .iter()
+                .any(|told| told.contains("is not there")),
+            "{:?}",
+            report.troubles
+        );
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+        assert_eq!(report.unpublished_since_recovery.len(), 1);
+        assert!(
+            matches!(report.unreached_catalogs.as_slice(), [told] if told.contains("could not be looked at")),
+            "{:?}",
+            report.unreached_catalogs
+        );
+
         run_in(&cfg).await?;
         for dest in &fx.dests {
             let heads = namespace_dir(dest)?.join("heads");
             assert!(heads.join("2").is_file(), "{}", dest.display());
         }
-        let report = crate::engine::verify::verify(&cfg, "t", None, None).await?;
+        let report = check().await?;
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!((report.missing, report.lost_catalogs.len()), (0, 0));
+        assert_eq!(report.unpublished_since_recovery, Vec::<String>::new());
+        assert_eq!(report.unreached_catalogs, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// The first regular file found below `dir`.
+    fn first_file_below(dir: &Path) -> Result<PathBuf> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                return Ok(path);
+            }
+            if path.is_dir()
+                && let Ok(found) = first_file_below(&path)
+            {
+                return Ok(found);
+            }
+        }
+        Err(anyhow!("no file below {}", dir.display()))
+    }
+
+    /// Whether a check found the newest head at a destination refused, with
+    /// a summary that starts with `told`.
+    fn refused_head(report: &crate::engine::verify::VerifyReport, told: &str) -> bool {
+        report.heads.iter().any(|head| {
+            matches!(
+                &head.state,
+                crate::engine::verify::HeadState::Refused { summary, .. } if summary.starts_with(told)
+            )
+        })
+    }
+
+    /// After a recovery, the newest head at a destination decides how a
+    /// check tells a destination with no publication credit, before any
+    /// advice to publish: the source's head removed is a destination rolled
+    /// back, and the sibling's head removed after it had published leaves no
+    /// head at all; neither is told as not published since the recovery.
+    /// Where the head is one the catalog knows, the credit is told as a
+    /// local fact and the catalog there as not checked, also when a piece of
+    /// it is gone.
+    #[tokio::test]
+    async fn a_check_after_a_recovery_tells_the_head_before_the_credit() -> Result<()> {
+        let fx = fixture().await?;
+        let cfg = fx.other_host("new-host")?;
+        fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+        let check = || crate::engine::verify::verify(&cfg, "t", None, None);
+        let (source, sibling) = (namespace_dir(fx.dest(0)?)?, namespace_dir(fx.dest(1)?)?);
+        let away = fx.tmp.path().join("away");
+
+        let piece = first_file_below(&source.join("catalog-pieces"))?;
+        let kept = fs::read(&piece)?;
+        fs::remove_file(&piece)?;
+        let report = check().await;
+        overwrite(&piece, &kept)?;
+        let report = report?;
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+        assert_eq!(report.unsettled_catalogs, Vec::<String>::new());
+        assert_eq!(report.unpublished_since_recovery.len(), 2);
+        assert!(
+            report.unpublished_since_recovery.iter().all(|told| {
+                told.contains("has no publication credit there yet")
+                    && told.contains("was not checked")
+            }),
+            "{:?}",
+            report.unpublished_since_recovery
+        );
+
+        let head = source.join("heads").join("1");
+        fs::rename(&head, &away)?;
+        let report = check().await;
+        fs::rename(&away, &head)?;
+        let report = report?;
+        assert!(refused_head(&report, "ROLLED BACK: it holds no head"));
+        assert!(
+            matches!(report.unsettled_catalogs.as_slice(), [told] if told.contains("not what this catalog knows")),
+            "{:?}",
+            report.unsettled_catalogs
+        );
+        assert_eq!(report.unpublished_since_recovery.len(), 1);
+        assert_eq!(report.lost_catalogs, Vec::<String>::new());
+
+        let head = sibling.join("heads").join("1");
+        fs::rename(&head, &away)?;
+        let report = check().await;
+        fs::rename(&away, &head)?;
+        let report = report?;
+        assert!(
+            report
+                .heads
+                .iter()
+                .any(|head| head.state == crate::engine::verify::HeadState::Empty)
+        );
+        assert!(
+            matches!(report.lost_catalogs.as_slice(), [told] if told.contains("it holds no catalog head")),
+            "{:?}",
+            report.lost_catalogs
+        );
+        assert_eq!(report.unpublished_since_recovery.len(), 1);
+        Ok(())
+    }
+
+    /// After a recovery of generation 2, the source's head 2 removed exposes
+    /// its head 1: a destination rolled back, told before any advice to
+    /// publish, and not as not published since the recovery.
+    #[tokio::test]
+    async fn a_check_after_a_recovery_tells_an_older_head_exposed() -> Result<()> {
+        let fx = fixture().await?;
+        fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
+        run_in(&fx.cfg).await?;
+        let cfg = fx.other_host("new-host")?;
+        let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+        assert_eq!(recovered.generation, 2);
+        let head = namespace_dir(fx.dest(0)?)?.join("heads").join("2");
+        let away = fx.tmp.path().join("away");
+        fs::rename(&head, &away)?;
+        let report = crate::engine::verify::verify(&cfg, "t", None, None).await;
+        fs::rename(&away, &head)?;
+        let report = report?;
+        assert!(refused_head(
+            &report,
+            "ROLLED BACK: its newest head is generation 1"
+        ));
+        assert!(
+            matches!(report.unsettled_catalogs.as_slice(), [told] if told.contains("not what this catalog knows")),
+            "{:?}",
+            report.unsettled_catalogs
+        );
+        let source = fx.dest(0)?.to_string_lossy().into_owned();
+        assert!(
+            !report
+                .unpublished_since_recovery
+                .iter()
+                .chain(&report.lost_catalogs)
+                .any(|told| told.starts_with(&format!("{source}:"))),
+            "{:?} {:?}",
+            report.unpublished_since_recovery,
+            report.lost_catalogs
+        );
         Ok(())
     }
 
@@ -1919,7 +2289,10 @@ mod tests {
         let marker = namespace.join("destination");
         let kept = fs::read(&marker)?;
         fs::remove_file(&marker)?;
-        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "the marker")?;
+        refused(
+            fx.recover(&cfg, from, None, &fx.phrase).await,
+            "no destination marker",
+        )?;
         overwrite(&marker, &kept)?;
 
         // The head of one destination is not taken at the other.

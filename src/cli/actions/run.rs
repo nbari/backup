@@ -393,6 +393,11 @@ async fn prepare_run(
         migrate_backup(globals, name, wait, &lock).await?;
         resolve_keys(&globals.home, name)?
     };
+    if !globals.quiet
+        && let Some(exposed) = crate::engine::create::exposed_catalog(&globals.home, name)
+    {
+        eprintln!("{exposed}");
+    }
     Ok((lock, keys))
 }
 

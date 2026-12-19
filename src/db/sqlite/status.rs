@@ -188,7 +188,42 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         latest_sealed_in(&conn, dest_id)
     }
+
+    /// The generation this catalog was recovered from, when the destination
+    /// `dest_id` has had no publication of it since: no credit and no
+    /// retained head, in a catalog that was recovered. It is the rule `status`
+    /// tells it by ([`Publication::recovered_gen`]) but for the floor, which
+    /// a destination lacks where the image recovered was made before any
+    /// head was confirmed there.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn unpublished_since_recovery(&self, dest_id: i64) -> Result<Option<u64>> {
+        let conn = self.pool.get()?;
+        let waiting: Option<bool> = conn
+            .prepare_cached(SINCE_RECOVERY)?
+            .query_row([dest_id], |row| row.get(0))
+            .optional()?;
+        if waiting != Some(true) {
+            return Ok(None);
+        }
+        Ok(conn
+            .prepare_cached(RECOVERED)?
+            .query_row([], |row| row.get::<_, i64>(0))
+            .optional()?
+            .map(u64::try_from)
+            .transpose()?)
+    }
 }
+
+/// Whether the destination `?1` has no credit and no retained head: what a
+/// recovery leaves at every destination until a publication there is
+/// acknowledged. One row by its key, and the retained heads by their index.
+pub(super) const SINCE_RECOVERY: &str = "SELECT d.acked_gen = 0
+        AND NOT EXISTS (SELECT 1 FROM PublicationHeads AS r
+                        INDEXED BY idx_publicationheads_retained
+                        WHERE r.dest_id = d.dest_id AND r.retained = 1)
+    FROM Destinations AS d WHERE d.dest_id = ?1";
 
 /// The newest completed version sealed at the destination `?1` (by the rule
 /// of the `VersionSeals` view), with its completion time. It goes down the

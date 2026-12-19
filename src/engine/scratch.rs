@@ -28,6 +28,11 @@ pub(super) fn is_scratch_name(name: &[u8]) -> bool {
         .is_some_and(|suffix| !suffix.is_empty())
 }
 
+/// The directories in `base` whose names have the scratch prefix: what
+/// looks like the scratch of a backup command (stopped, or still at work).
+/// A file or a link of such a name is no scratch (scratch is always a
+/// directory) and is not counted; the entry's own type is used, so a link
+/// is not followed. What cannot be listed or told is given to `warn`.
 pub(super) fn existing_scratch(base: &Path, mut warn: impl FnMut(String)) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut listing_error = |err: io::Error| {
@@ -41,7 +46,11 @@ pub(super) fn existing_scratch(base: &Path, mut warn: impl FnMut(String)) -> Vec
             for entry in entries {
                 match entry {
                     Ok(entry) if is_scratch_name(entry.file_name().as_encoded_bytes()) => {
-                        paths.push(entry.path());
+                        match entry.file_type() {
+                            Ok(kind) if kind.is_dir() => paths.push(entry.path()),
+                            Ok(_) => {}
+                            Err(err) => listing_error(err),
+                        }
                     }
                     Ok(_) => {}
                     Err(err) => listing_error(err),
@@ -56,13 +65,37 @@ pub(super) fn existing_scratch(base: &Path, mut warn: impl FnMut(String)) -> Vec
 
 pub(super) fn existing_warnings(base: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
-    for path in existing_scratch(base, |warning| warnings.push(warning)) {
-        warnings.push(format!(
-            "Existing scratch left in place: {}",
-            escaped_path(&path)
-        ));
-    }
+    let paths = existing_scratch(base, |warning| warnings.push(warning));
+    warnings.extend(left_behind(&paths));
     warnings
+}
+
+/// What a command tells, once, of the directories `paths` that it found in
+/// its temporary base with the scratch prefix: they look like the scratch
+/// of a backup command, and what to do with them. A command never removes
+/// them itself, as one that is still running may be using its own.
+#[must_use]
+pub(crate) fn left_behind(paths: &[PathBuf]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut told = format!(
+        "Found {} temporary director{} like those of a backup command; this command goes on \
+         without them. Only the name tells them, and one may belong to a backup command still at \
+         work: remove one once you know it is a backup command's scratch and no `backup` \
+         command is running:",
+        paths.len(),
+        if paths.len() == 1 {
+            "y that looks"
+        } else {
+            "ies that look"
+        }
+    );
+    for path in paths {
+        told.push_str("\n  ");
+        told.push_str(&escaped_path(path));
+    }
+    Some(told)
 }
 
 pub(super) struct ScratchDirectory {
@@ -385,6 +418,62 @@ mod tests {
         Ok(())
     }
 
+    /// Scratch left by stopped commands is told once, whatever how much of
+    /// it there is: each directory named (escaped), with what to do.
+    #[test]
+    fn scratch_left_behind_is_told_once_with_what_to_do() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = tempfile::tempdir()?;
+        assert_eq!(existing_warnings(base.path()), Vec::<String>::new());
+        let odd = base
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b".backup-scratch-z\nline"));
+        let plain = base.path().join(format!("{SCRATCH_PREFIX}plain"));
+        fs::create_dir(&odd)?;
+        fs::create_dir(&plain)?;
+        // A regular file and a link with the prefix are no scratch: neither
+        // counted nor named.
+        let regular = base.path().join(format!("{SCRATCH_PREFIX}regular"));
+        fs::write(&regular, b"x")?;
+        let link = base.path().join(format!("{SCRATCH_PREFIX}link"));
+        std::os::unix::fs::symlink(&plain, &link)?;
+        let warnings = existing_warnings(base.path());
+        let [told] = warnings.as_slice() else {
+            anyhow::bail!("told {warnings:?}");
+        };
+        assert!(
+            told.starts_with(
+                "Found 2 temporary directories that look like those of a backup command"
+            ),
+            "{told}"
+        );
+        assert!(
+            !told.contains("regular") && !told.contains("link"),
+            "{told}"
+        );
+        assert!(told.contains("still at work"), "{told}");
+        assert!(
+            told.contains(
+                "remove one once you know it is a backup command's scratch and no `backup` \
+                 command is running:"
+            ),
+            "{told}"
+        );
+        assert!(told.contains("goes on without them"));
+        // In the order of their names' bytes.
+        assert!(told.contains(&format!(":\n  {}\n", escaped_path(&plain))));
+        assert!(
+            told.ends_with(&format!("\n  {}", escaped_path(&odd))),
+            "{told}"
+        );
+        // A control character in a name is spelled, not printed (a byte
+        // that is not UTF-8 would be too, but macOS refuses such a name).
+        assert!(told.contains("z\\x0Aline"), "{told}");
+        assert!(odd.is_dir() && plain.is_dir());
+        Ok(())
+    }
+
     #[test]
     fn scratch_is_private_and_existing_entries_are_left_alone() -> Result<()> {
         let base = tempfile::tempdir()?;
@@ -396,7 +485,7 @@ mod tests {
         let (live, _) = scratch(base.path())?;
         fs::create_dir(base.path().join(SCRATCH_PREFIX))?;
 
-        let mut paths = vec![foreign.clone(), live.path().to_path_buf(), stale.clone()];
+        let mut paths = vec![live.path().to_path_buf(), stale.clone()];
         paths.sort_unstable();
         assert_eq!(existing_scratch(base.path(), |_| {}), paths);
         let (mut next, _) = scratch(base.path())?;

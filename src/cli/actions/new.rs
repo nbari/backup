@@ -1,6 +1,6 @@
 use crate::{
-    cli::actions::Action,
-    engine::create::{CreateBackupRequest, create},
+    cli::{actions::Action, globals::GlobalArgs},
+    engine::create::{CreateBackupRequest, create, exposed_catalog},
 };
 use anyhow::{Result, anyhow};
 use std::io::Write;
@@ -9,10 +9,21 @@ use std::io::Write;
 ///
 /// # Errors
 /// Returns an error if the backup database cannot be created or initialized.
-pub fn handle(action: Action) -> Result<()> {
+pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    let made = match &action {
+        Action::New { name, config, .. } => Some((name.clone(), config.clone())),
+        _ => None,
+    };
     // Standard output is taken only once the backup is made: a destination
     // is enrolled on a thread of its own, which may log there meanwhile.
-    handle_to(action, || std::io::stdout().lock())
+    handle_to(action, || std::io::stdout().lock())?;
+    if !globals.quiet
+        && let Some((name, config)) = made
+        && let Some(exposed) = exposed_catalog(&config, &name)
+    {
+        eprintln!("{exposed}");
+    }
+    Ok(())
 }
 
 /// [`handle`], which gives the recovery phrase to what `out` gives once the

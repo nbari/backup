@@ -770,6 +770,40 @@ impl fmt::Display for NotMounted {
 
 impl std::error::Error for NotMounted {}
 
+/// The error of a disk destination whose directory is there, with a volume
+/// mounted on it (or where whether one is cannot be told: `unsure`, why),
+/// and without the directory of the backup's namespace: a blank disk, or one
+/// of another backup. Unlike [`NotMounted`], it is no disk that is away.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NoNamespace {
+    pub destination: std::path::PathBuf,
+    /// The name of the namespace (the hex of the backup's key).
+    pub namespace: String,
+    pub unsure: Option<String>,
+}
+
+impl fmt::Display for NoNamespace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A destination is text (its path as it was given), never a source
+        // path.
+        let (destination, namespace) = (self.destination.display(), &self.namespace);
+        match &self.unsure {
+            None => write!(
+                f,
+                "a volume is mounted at {destination} but holds no directory of this backup \
+                 ({namespace}): a blank or another disk?"
+            ),
+            Some(why) => write!(
+                f,
+                "the destination {destination} holds no directory of this backup ({namespace}), \
+                 and whether a volume is mounted there cannot be told: {why}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NoNamespace {}
+
 /// Whether `err` says that a disk destination is not mounted, and nothing
 /// else ([`NotMounted`]).
 #[must_use]

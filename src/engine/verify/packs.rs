@@ -7,7 +7,7 @@ use crate::{
     db::sqlite::{PackToCheck, SqliteCatalog},
     engine::{
         pack::repack,
-        run::{RepairTarget, repair_packs},
+        run::{RepairTarget, cleanup_skipped_log, keep_log_private, repair_packs},
         scratch::PackPlan,
         seal::Sealing,
         write::{Place, Wrote, pack_conflict, propose_repack, write_pack_or_repack},
@@ -64,6 +64,9 @@ pub(super) async fn repair(
     unresolved: &mut HashSet<i64>,
     skipped_log: &Path,
 ) -> Result<()> {
+    // The log names paths: private before the repair writes into it, and
+    // gone again when the repair leaves it empty.
+    keep_log_private(skipped_log, repair.catalog.db_path()).await?;
     let work = Arc::new(PackPlan::new(repair.scratch, repair.catalog));
     // Keep whole checks from the start when orphan reclamation can use them.
     if !repair.catalog.orphan_packs_page(0)?.is_empty() {
@@ -116,6 +119,7 @@ pub(super) async fn repair(
         skipped_log,
     )
     .await?;
+    cleanup_skipped_log(skipped_log).await?;
     copies.missing += supplied.lost_copies;
     report.pack_copies = copies;
     report.damaged += supplied.damaged_copies;

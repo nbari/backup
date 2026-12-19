@@ -193,13 +193,33 @@ fn marker_unsettled(report: &VerifyReport) -> bool {
         .any(|head| matches!(head.state, HeadState::NotThisDestination(_)))
 }
 
+/// What has to be settled before a repair, which refuses a destination
+/// whose marker is not the one on record or whose newest head is not one
+/// this catalog knows: told after the advice to repair, as the markers and
+/// heads told `place` (above, or told below).
+fn settle_first(report: &VerifyReport, place: &str) -> String {
+    let heads = report
+        .heads
+        .iter()
+        .any(|head| matches!(head.state, HeadState::Refused { .. }));
+    let what = match (marker_unsettled(report), heads) {
+        (true, true) => "markers and heads",
+        (true, false) => "markers",
+        (false, true) => "heads",
+        (false, false) => return String::new(),
+    };
+    format!(", once the {what} {place} are settled")
+}
+
 /// What a report says of the newest head at a destination.
 fn head_line(state: &HeadState) -> String {
     let version = |version: &Option<u64>| {
         version.map_or_else(String::new, |version| format!(" (version {version})"))
     };
     match state {
-        HeadState::Empty => "no catalog published there yet".to_string(),
+        HeadState::Empty => {
+            "EMPTY: it holds no catalog head, and none is on record there".to_string()
+        }
         HeadState::Current {
             generation,
             version: latest,
@@ -260,6 +280,19 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
             report.lost_catalogs.len()
         ));
     }
+    if !report.unpublished_since_recovery.is_empty() {
+        lacks.push(format!(
+            "This catalog was recovered and has no publication credit at {} destination(s) yet.",
+            report.unpublished_since_recovery.len()
+        ));
+    }
+    if !report.unsettled_catalogs.is_empty() {
+        lacks.push(format!(
+            "At {} destination(s) the newest catalog head or the marker is not what this catalog \
+             knows (told above).",
+            report.unsettled_catalogs.len()
+        ));
+    }
     if !report.retention_pending.is_empty() {
         lacks.push(format!(
             "Retention publication is pending at {} destination(s).",
@@ -270,16 +303,13 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
         && (report.pack_copies.missing > 0
             || report.missing > 0
             || !report.lost_catalogs.is_empty()
+            || !report.unpublished_since_recovery.is_empty()
             || !report.retention_pending.is_empty())
     {
         lacks.push(format!(
             "Run `{}` to repair the destination(s){}.",
             repair_command(name, deep),
-            if marker_unsettled(report) {
-                ", once the markers above are settled"
-            } else {
-                ""
-            }
+            settle_first(report, "above")
         ));
     }
     (!lacks.is_empty()).then(|| lacks.join("\n"))
@@ -364,31 +394,76 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
     for pending in &report.retention_pending {
         println!("  {pending}.");
     }
-    if report.lost_catalogs.is_empty() {
-        return;
+    for line in catalog_gaps(name, repair, deep, report) {
+        println!("{line}");
     }
-    if repair {
-        println!(
+}
+
+/// The lines that tell where what was backed up last cannot be recovered
+/// from a destination alone, each case under a first line of its own. What
+/// the newest head there is comes first: one that is not what this catalog
+/// knows of the destination (settle it first: a repair refuses it), and one
+/// that could not be looked at or was not checked (what is published there
+/// is not known). Then a published catalog that is gone, damaged or older,
+/// and last this catalog, recovered, with no publication credit there yet
+/// while the newest head there is one it knows (a local fact: the catalog
+/// that head names there was not checked).
+fn catalog_gaps(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut told = |first: String, entries: &[String]| {
+        if !entries.is_empty() {
+            lines.push(first);
+            lines.extend(entries.iter().map(|entry| format!("  {entry}")));
+        }
+    };
+    told(
+        format!(
+            "At {} destination(s) no publication of this catalog is known to have the latest \
+             version, and the newest catalog head there, or the marker, is not what this \
+             catalog knows (see the catalog heads): settle that first, as told with them; \
+             `backup verify {name} --repair` refuses such a destination until then:",
+            report.unsettled_catalogs.len()
+        ),
+        &report.unsettled_catalogs,
+    );
+    told(
+        format!(
+            "At {} destination(s) the newest catalog head could not be looked at (not mounted, \
+             or not reachable) or was not checked, so whether what was backed up last can be \
+             recovered from there alone is not known; check again once what is told about \
+             them is settled:",
+            report.unreached_catalogs.len()
+        ),
+        &report.unreached_catalogs,
+    );
+    let lost = if repair {
+        format!(
             "The published catalog is gone or damaged at {} destination(s), and could not be \
              published there again:",
             report.lost_catalogs.len()
-        );
+        )
     } else {
-        println!(
+        format!(
             "What was backed up last cannot be recovered from {} destination(s) alone: the \
              catalog published there is gone, damaged or older. Run `{}` to publish it{}:",
             report.lost_catalogs.len(),
             repair_command(name, deep),
-            if marker_unsettled(report) {
-                ", once the markers told below are settled"
-            } else {
-                ""
-            }
-        );
-    }
-    for lost in &report.lost_catalogs {
-        println!("  {lost}");
-    }
+            settle_first(report, "told below")
+        )
+    };
+    told(lost, &report.lost_catalogs);
+    told(
+        format!(
+            "This catalog was recovered and has no publication credit at {} destination(s) \
+             yet. The newest catalog head there is one this catalog knows, but the catalog it \
+             names there was not checked: this check checks only a catalog it has credit for. \
+             `backup run {name}` or `backup verify {name} --repair` publishes this catalog \
+             there, and a check after that checks it:",
+            report.unpublished_since_recovery.len()
+        ),
+        &report.unpublished_since_recovery,
+    );
+    lines
 }
 
 fn print_packs(
@@ -642,6 +717,100 @@ mod tests {
         Ok(())
     }
 
+    /// After a recovery, a destination whose newest head is not one the
+    /// catalog knows, one that could not be looked at, one whose published
+    /// catalog is lost and one with no publication credit yet are each told
+    /// under a first line of its own, in that order: what the head is comes
+    /// before any advice to publish, only the lost one is told as gone,
+    /// damaged or older, and the credit is told as a local fact, with the
+    /// catalog there not checked and nothing promised of a publication.
+    #[test]
+    fn each_catalog_gap_has_its_own_first_line() {
+        let first = |report: &VerifyReport| {
+            catalog_gaps("t", false, false, report)
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let since = VerifyReport {
+            unpublished_since_recovery: vec!["/mnt/a: recovered".into()],
+            ..report()
+        };
+        let told = first(&since);
+        assert!(told.starts_with("This catalog was recovered and has no publication credit"));
+        assert!(told.contains("was not checked"), "{told}");
+        assert!(told.contains("`backup run t` or `backup verify t --repair`"));
+        assert!(!told.contains("gone, damaged or older"), "{told}");
+        assert!(!told.contains("can be recovered from there"), "{told}");
+
+        let unsettled = VerifyReport {
+            unsettled_catalogs: vec!["/mnt/d: not what this catalog knows".into()],
+            heads: vec![crate::engine::verify::HeadReport {
+                name: "/mnt/d".to_string(),
+                state: HeadState::Refused {
+                    summary: "ROLLED BACK".to_string(),
+                    advice: "find out why".to_string(),
+                },
+            }],
+            ..report()
+        };
+        let told = first(&unsettled);
+        assert!(told.contains("settle that first"), "{told}");
+        assert!(!told.contains("recovered"), "{told}");
+        let lack = lack_summary("t", false, false, &unsettled).unwrap_or_default();
+        assert!(lack.contains("not what this catalog knows"), "{lack}");
+
+        let unreached = VerifyReport {
+            unreached_catalogs: vec!["/mnt/b: not looked at".into()],
+            ..report()
+        };
+        let told = first(&unreached);
+        assert!(told.contains("could not be looked at (not mounted, or not reachable)"));
+        assert!(!told.contains("gone, damaged or older"), "{told}");
+
+        let lost = VerifyReport {
+            lost_catalogs: vec!["/mnt/c: head 2 is gone".into()],
+            ..report()
+        };
+        assert!(first(&lost).contains("gone, damaged or older"));
+
+        let all = VerifyReport {
+            unpublished_since_recovery: since.unpublished_since_recovery,
+            unreached_catalogs: unreached.unreached_catalogs,
+            lost_catalogs: lost.lost_catalogs,
+            unsettled_catalogs: unsettled.unsettled_catalogs,
+            heads: unsettled.heads,
+            ..report()
+        };
+        let lines = catalog_gaps("t", false, false, &all);
+        assert_eq!(lines.len(), 8, "{lines:?}");
+        let at = |what: &str| lines.iter().position(|line| line.contains(what));
+        let firsts = [
+            "settle that first",
+            "could not be looked at",
+            "gone, damaged or older",
+            "no publication credit",
+        ];
+        assert!(firsts.iter().all(|what| at(what).is_some()), "{lines:?}");
+        assert!(at("settle that first") < at("could not be looked at"));
+        assert!(at("could not be looked at") < at("gone, damaged or older"));
+        assert!(at("gone, damaged or older") < at("no publication credit"));
+        // A repair refuses a destination whose head is refused: its advice
+        // says to settle the heads first.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("once the heads told below are settled")),
+            "{lines:?}"
+        );
+        let lack = lack_summary("t", false, false, &all).unwrap_or_default();
+        assert!(
+            lack.contains("no publication credit at 1 destination(s) yet"),
+            "{lack}"
+        );
+        assert!(lack.contains("once the heads above are settled"), "{lack}");
+    }
+
     fn report() -> VerifyReport {
         VerifyReport {
             destinations: 2,
@@ -657,6 +826,9 @@ mod tests {
             repaired_by_reseal: 0,
             unrecoverable: Sample::default(),
             lost_catalogs: Vec::new(),
+            unpublished_since_recovery: Vec::new(),
+            unreached_catalogs: Vec::new(),
+            unsettled_catalogs: Vec::new(),
             retention_pending: Vec::new(),
             republished: Vec::new(),
             republish_requested: Vec::new(),
@@ -701,7 +873,7 @@ mod tests {
         );
         assert_eq!(
             head_line(&HeadState::Empty),
-            "no catalog published there yet"
+            "EMPTY: it holds no catalog head, and none is on record there"
         );
         let head = |state| HeadReport {
             name: "/mnt/a".to_string(),

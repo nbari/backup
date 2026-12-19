@@ -67,6 +67,9 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     if !globals.quiet {
         // Told once the backup is recovered; it is recovered all the same.
         let _ = report(&mut std::io::stdout().lock(), &name, &recovered);
+        if let Some(exposed) = crate::engine::create::exposed_catalog(&globals.home, &name) {
+            eprintln!("{exposed}");
+        }
     }
     Ok(())
 }

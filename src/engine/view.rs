@@ -307,12 +307,7 @@ pub(crate) fn open_at_version(
     let version = match version {
         // A version that a run started and did not complete has no files of its
         // own: what would show under its number is the version before it.
-        Some(version) => {
-            if !catalog.is_completed_version(version)? {
-                return Err(anyhow!("Backup \"{name}\" has no version {version}."));
-            }
-            version
-        }
+        Some(version) => catalog.completed_version(name, version)?,
         None => match catalog.latest_version()? {
             Some(version) => version,
             None => return Ok(None),

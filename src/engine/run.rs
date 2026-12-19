@@ -43,7 +43,7 @@ use std::{
     },
 };
 use tokio::{
-    fs::{OpenOptions, remove_file, write},
+    fs::{OpenOptions, remove_file},
     io::{self, AsyncWriteExt},
     sync::Semaphore,
 };
@@ -458,7 +458,12 @@ async fn scan_and_store(
     allow_absent: bool,
 ) -> Result<(ScanResults, usize, Recorded)> {
     if dry_run {
-        start_log(ctx.skipped_files_log, nothing_to_let_go).await?;
+        start_log(
+            ctx.skipped_files_log,
+            ctx.catalog.db_path(),
+            nothing_to_let_go,
+        )
+        .await?;
         let (scan, reported) = scan(ctx, None).await?;
         return Ok((scan, reported, Recorded::default()));
     }
@@ -482,7 +487,7 @@ async fn scan_and_store(
     // opened) stops the run: both are work the next run would do, and
     // doing it again changes nothing.
     let ready = ready_targets(catalog, lock, publisher, allow_absent).await?;
-    start_log(skipped_files_log, nothing_to_let_go).await?;
+    start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go).await?;
     let files = ScanWork::open(temp, lock.clone())?;
     ctx.live_scratch = files.directory_identity;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
@@ -558,9 +563,100 @@ fn scratch_of(temp: &Path, dry_run: bool) -> Result<Scratch> {
 /// Start the skipped-files log of a run anew, with the paths given to let go
 /// that had no mount point at or below them. Only once there is a backup to
 /// run: a run that is refused keeps the log of the last one.
-async fn start_log(log: &Path, nothing_to_let_go: &[PathBuf]) -> Result<()> {
-    write(log, "").await?;
+///
+/// The log names paths, so it is made private ([`private_log`]) before it
+/// is emptied, also when it was there before with another mode.
+async fn start_log(log: &Path, catalog: &Path, nothing_to_let_go: &[PathBuf]) -> Result<()> {
+    let (path, catalog) = (log.to_path_buf(), catalog.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let file = private_log(&path, &catalog)?;
+        rustix::fs::ftruncate(&file, 0)?;
+        anyhow::Ok(())
+    })
+    .await??;
     tell_nothing_to_let_go(log, nothing_to_let_go).await
+}
+
+/// Make the skipped-files log `log` of a repair private ([`private_log`])
+/// before the repair writes into it. It is kept as it is otherwise: a
+/// repair adds to it.
+pub(super) async fn keep_log_private(log: &Path, catalog: &Path) -> Result<()> {
+    let (log, catalog) = (log.to_path_buf(), catalog.to_path_buf());
+    tokio::task::spawn_blocking(move || private_log(&log, &catalog).map(drop)).await?
+}
+
+/// Open the skipped-files log `log` without following a link and without
+/// waiting on a pipe, and give it mode 0600 through the open descriptor.
+/// One that is not there is made, given to the owner of the catalog
+/// `catalog` when root makes it; one that is there is taken only when it is
+/// a regular file [`takes_existing_log`] allows. Anything else at its name
+/// is refused and nothing is written into it.
+fn private_log(log: &Path, catalog: &Path) -> Result<rustix::fd::OwnedFd> {
+    use rustix::{
+        fs::{FileType, Mode, OFlags, fchmod, fstat, open},
+        io::Errno,
+    };
+    let refused = |why: &str| {
+        anyhow!(
+            "the skipped-files log {} {why}, so nothing is written into it: remove it and run \
+             again",
+            escaped_path(log)
+        )
+    };
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    // Made here, or there before: only what is made here is given away.
+    let (file, made) = match open(
+        log,
+        flags | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(file) => Ok((file, true)),
+        Err(Errno::EXIST) => open(log, flags, Mode::empty()).map(|file| (file, false)),
+        Err(err) => Err(err),
+    }
+    .map_err(|err| match err {
+        // `EMLINK` on FreeBSD, `ELOOP` elsewhere.
+        Errno::LOOP | Errno::MLINK => refused("is a link"),
+        // A directory, or a pipe with nobody to read it.
+        Errno::ISDIR | Errno::NXIO => refused("is not a regular file"),
+        err => anyhow!(
+            "cannot open the skipped-files log {}: {err}",
+            escaped_path(log)
+        ),
+    })?;
+    let seen = fstat(&file)?;
+    if FileType::from_raw_mode(seen.st_mode) != FileType::RegularFile {
+        return Err(refused("is not a regular file"));
+    }
+    let catalog = rustix::fs::stat(catalog)
+        .with_context(|| format!("cannot look at the catalog {}", escaped_path(catalog)))?;
+    if made {
+        crate::utils::stat::give_to_catalog_owner(&file, &catalog)?;
+    } else {
+        let euid = rustix::process::geteuid().as_raw();
+        takes_existing_log(euid, seen.st_uid, catalog.st_uid).map_err(refused)?;
+    }
+    fchmod(&file, Mode::from_raw_mode(0o600))?;
+    Ok(file)
+}
+
+/// Whether a command run by the user `euid` takes a skipped-files log that
+/// is there already and belongs to `log`, beside a catalog of `catalog`, or
+/// why not. It takes one of the catalog's owner, run by that owner or by
+/// root (the owner is left as it is), and one of the user who runs it when
+/// that is not root. Root does not take a log of its own beside the catalog
+/// of another user: made 0600 it would leave the catalog's owner unable to
+/// run. Nor does it give such a log to that owner: the directory is the
+/// owner's, so the name may be a hard link to another file of root's, which
+/// would be given away. Refused, the log is one the owner can remove.
+fn takes_existing_log(euid: u32, log: u32, catalog: u32) -> Result<(), &'static str> {
+    if (log == catalog && euid == 0) || (log == euid && euid != 0) {
+        Ok(())
+    } else if euid == 0 && log == 0 {
+        Err("belongs to root, beside the catalog of another user, who could not run with it")
+    } else {
+        Err("belongs to another user")
+    }
 }
 
 /// Tell each path given to let go that had no mount point at or below it.
@@ -2650,7 +2746,7 @@ async fn is_log_file_empty(log_file: &Path) -> io::Result<bool> {
     Ok(metadata.len() == 0)
 }
 
-async fn cleanup_skipped_log(skipped_files_log: &Path) -> Result<()> {
+pub(super) async fn cleanup_skipped_log(skipped_files_log: &Path) -> Result<()> {
     if is_log_file_empty(skipped_files_log).await? {
         remove_file(skipped_files_log).await?;
     }
@@ -2659,9 +2755,12 @@ async fn cleanup_skipped_log(skipped_files_log: &Path) -> Result<()> {
 }
 
 async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
+    // Never through a link: the log was made private when the run began.
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(log_file)
         .await?;
 
@@ -4683,7 +4782,10 @@ mod tests {
         assert_eq!(
             second.scratch_warnings,
             [format!(
-                "Existing scratch left in place: {}",
+                "Found 1 temporary directory that looks like those of a backup command; this \
+                 command goes on without them. Only the name tells them, and one may belong to a \
+                 backup command still at work: remove one once you know it is a backup \
+                 command's scratch and no `backup` command is running:\n  {}",
                 escaped_path(&old)
             )]
         );
@@ -4793,7 +4895,10 @@ mod tests {
         assert_eq!(
             next.scratch_warnings,
             [format!(
-                "Existing scratch left in place: {}",
+                "Found 1 temporary directory that looks like those of a backup command; this \
+                 command goes on without them. Only the name tells them, and one may belong to a \
+                 backup command still at work: remove one once you know it is a backup \
+                 command's scratch and no `backup` command is running:\n  {}",
                 escaped_path(remaining)
             )]
         );
@@ -7398,6 +7503,139 @@ mod tests {
         assert_eq!(fs::read_to_string(&log)?, "from the last run\n");
         assert_eq!(fs::read(&db_file)?, b"");
 
+        Ok(())
+    }
+
+    /// A skipped-files log that is there from before with mode 0644 is given
+    /// mode 0600 before the run writes a path into it; a link, a directory
+    /// or a pipe at its name is refused, nothing is written through the
+    /// link, and the run records no version.
+    #[tokio::test]
+    async fn an_existing_skipped_log_is_made_private_or_refused() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+        let log = backup.cfg.join("t-skipped_files.log");
+        fs::write(&log, "from before\n")?;
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
+        fs::remove_file(&backup.configured_file)?;
+        let second = backup.run().await?;
+        assert_eq!(second.skipped_files_log, log);
+        assert_eq!(fs::metadata(&log)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read_to_string(&log)?,
+            format!(
+                "Missing configured file: {}\n",
+                backup.configured_file.display()
+            )
+        );
+
+        let elsewhere = backup.cfg.join("elsewhere");
+        fs::write(&elsewhere, "")?;
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o644))?;
+        fs::remove_file(&log)?;
+        std::os::unix::fs::symlink(&elsewhere, &log)?;
+        let refused = backup.run().await.err().context("ran through a link")?;
+        assert!(format!("{refused:#}").contains("is a link"), "{refused:#}");
+        assert_eq!(fs::read(&elsewhere)?, b"");
+        assert_eq!(
+            fs::metadata(&elsewhere)?.permissions().mode() & 0o777,
+            0o644
+        );
+
+        fs::remove_file(&log)?;
+        fs::create_dir(&log)?;
+        let refused = backup.run().await.err().context("ran with a directory")?;
+        assert!(
+            format!("{refused:#}").contains("is not a regular file"),
+            "{refused:#}"
+        );
+        // A pipe that someone reads opens for writing: what it is is told
+        // by the open descriptor.
+        fs::remove_dir(&log)?;
+        let made = std::process::Command::new("mkfifo").arg(&log).status()?;
+        anyhow::ensure!(made.success(), "mkfifo failed");
+        let reader = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&log)?
+        };
+        let refused = backup.run().await.err().context("ran with a pipe")?;
+        drop(reader);
+        assert!(
+            format!("{refused:#}").contains("is not a regular file"),
+            "{refused:#}"
+        );
+        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+        assert_eq!(catalog.latest_version()?, Some(second.version));
+        assert!(second.version > first.version);
+        Ok(())
+    }
+
+    /// An existing log is taken when it is the catalog owner's, run by that
+    /// owner or by root, or the own log of a user who is not root; root's
+    /// own log beside the catalog of another user is refused with words of
+    /// its own, and any other user's log is refused.
+    #[test]
+    fn who_takes_an_existing_skipped_log() {
+        let (root, owner, other) = (0, 1000, 2000);
+        for (euid, log, catalog) in [
+            (owner, owner, owner),
+            (root, owner, owner),
+            (root, root, root),
+            (owner, owner, other),
+        ] {
+            assert_eq!(takes_existing_log(euid, log, catalog), Ok(()));
+        }
+        let refused = takes_existing_log(root, root, owner);
+        assert!(
+            refused.is_err_and(|why| why.contains("belongs to root")),
+            "{refused:?}"
+        );
+        for (euid, log, catalog) in [
+            (owner, root, owner),
+            (owner, other, owner),
+            (root, other, owner),
+            (other, owner, owner),
+        ] {
+            assert_eq!(
+                takes_existing_log(euid, log, catalog),
+                Err("belongs to another user"),
+                "{euid} {log} {catalog}"
+            );
+        }
+    }
+
+    /// A log that is not there is made 0600 for the user who runs (the
+    /// catalog's owner here); one of that user's that is there with mode
+    /// 0644 is given 0600 through the descriptor, its owner and what it
+    /// holds left as they are (a run empties it afterwards). Giving a made
+    /// log to another catalog owner, and refusing root's own log beside it,
+    /// need root and are told by `who_takes_an_existing_skipped_log`.
+    #[test]
+    fn a_skipped_log_is_made_or_kept_private_for_its_owner() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = TempRoot::new()?;
+        let catalog = tmp.path().join("t.db");
+        fs::write(&catalog, b"")?;
+        let euid = rustix::process::geteuid().as_raw();
+        let made = tmp.path().join("made.log");
+        drop(private_log(&made, &catalog)?);
+        let seen = fs::metadata(&made)?;
+        assert_eq!(
+            (seen.mode() & 0o777, seen.uid(), seen.len()),
+            (0o600, euid, 0)
+        );
+
+        let kept = tmp.path().join("kept.log");
+        fs::write(&kept, "from before\n")?;
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o644))?;
+        drop(private_log(&kept, &catalog)?);
+        let seen = fs::metadata(&kept)?;
+        assert_eq!((seen.mode() & 0o777, seen.uid()), (0o600, euid));
+        assert_eq!(fs::read_to_string(&kept)?, "from before\n");
         Ok(())
     }
 

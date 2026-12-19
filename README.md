@@ -186,6 +186,19 @@ Its filesystem needs room for pack and manifest spools. A run or a repair
 that cannot make a file there fails before it records or stores anything.
 Running out of space later is handled like any other write error.
 
+A run, a repair (`verify --repair`), a restore and a prune also make a
+private scratch directory there, `.backup-scratch-*` (yours alone), for the
+plans they work from, and remove it when they end. A command that is killed
+(or whose machine stops) leaves its directory behind. The next run, repair
+or restore says so once, naming each directory it found there whose name
+starts with `.backup-scratch-`: temporary directories that look like those
+of a backup command (a file or a link of such a name is not counted). The
+command goes on without them. Only the name tells them, and one of them
+may be the scratch of a backup command that is still at work: remove one
+(`rm -r` the directory named) once you know it is a backup command's scratch
+and no `backup` command is running; no command removes them itself. A run does not back them up when they are in the configuration
+directory or in its `--temp-dir`.
+
 **Each destination is kept up to date on its own.** The catalog records which
 destination holds each pack, and every run supplies the chunks of the current
 version to each destination that lacks them:
@@ -320,16 +333,23 @@ an attempt to admit each destination, which, as far as it got there (a disk
 that is not mounted has nothing read, and a refused head ends it before the
 probe), read its marker and newest head and, at S3, made the create-only
 probe.
-First find out which host runs this backup now. If another one does, stop the
-runs of this host for good, and do not recover here: two hosts that write one
-backup stop each other. If this host is the only one, compare what `backup
-recover --from` that destination shows (in an empty configuration directory,
-answered no: its generation, latest version and time) with this catalog's
-latest version before you set this catalog aside. After a deliberate recovery
-of an older generation (`recover --generation`), each destination that holds
-a newer head stays refused until those heads (the objects `heads/<generation>`
-above the recovered one, in the backup's directory there) are removed by hand,
-and a backup whose every destination holds one stops its runs. Removing the
+Most likely another host writes this backup now. Never run two hosts on one
+backup: they stop each other, and each one's versions are lost to the other.
+If you know which host published it and that host is yours and sound, then
+to go on from this host, recover the newer catalog (`backup recover NAME
+--from DEST`, in an empty configuration directory: it shows the generation,
+latest version and time before it installs anything) and stop the runs of
+the other host for good; to go on from the other host, stop the runs of this
+one. If you do not know, do not recover it: code on a compromised host has
+the backup's keys and publishes heads that authenticate too; see "After an
+attack" under [A protected S3 bucket](#a-protected-s3-bucket). After a
+deliberate recovery of an older generation (`recover --generation`), each
+destination that holds a newer head stays refused until those heads (the
+objects `heads/<generation>` above the recovered one, in the backup's
+directory there) are gone: removed by hand on a disk, or hidden by an
+administrator at S3 (a delete without a version ID, which on a versioned
+bucket writes a delete marker and keeps the version; "After an attack", step
+9). A backup whose every destination holds one stops its runs. Removing the
 destination and adding it again does not help: the head stays unknown to this
 catalog. Something in the place of a head that is not one (of another
 length, or a tag that does not authenticate) makes `run` and `verify
@@ -986,6 +1006,59 @@ variable even if it is set to an empty value. Use a trusted host with access
 to the catalog, its lock and its configuration directory. The admin key is
 exposed to that host for the length of the command.
 
+For example, a backup with the destination `s3://rustfs/backups`, whose
+routine key is in s3m's `config.yml` on the backup host:
+
+```yaml
+# ~/.config/s3m/config.yml (or $S3M_HOME/config.yml): the routine key
+hosts:
+  rustfs:
+    endpoint: https://s3.example.net
+    access_key: ROUTINE-KEY-ID
+    secret_key: routine-secret
+```
+
+The admin file has an entry under the same host name (`rustfs`, the host of
+the target) that leads to the same place (the same `endpoint`, or `region`
+for AWS), with the other key, whose access key ID differs from the routine
+one; neither of its keys may be empty:
+
+```yaml
+# prune-admin.yml: the admin key, brought for the prune only
+hosts:
+  rustfs:
+    endpoint: https://s3.example.net
+    access_key: ADMIN-KEY-ID
+    secret_key: admin-secret
+```
+
+Make the file private from the start, so the key is never readable by
+others, not even for a moment: write it in a directory made new for it
+(`mktemp -d` makes one that only you can enter, mode `0700`), under a
+restrictive umask, and stop if the directory cannot be made or entered:
+
+```sh
+dir=$(mktemp -d) && cd "$dir" || exit 1
+umask 077
+# write prune-admin.yml here (from a password manager, for example)
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY \
+    backup prune mybackup --keep-last 30 --s3-admin-config prune-admin.yml
+rm prune-admin.yml && cd && rmdir "$dir"
+```
+
+Do not write the key into a path that is there already (a directory made
+with `mkdir -p`, a file you write over) unless you have checked what it is
+and its mode: `mkdir -p` and a umask leave an existing directory or file
+with the mode it had, which may let others read the key.
+
+Prune refuses the file when group or others have any permission bit on it,
+when its name is a link (it is opened without following one), or when it is
+not a regular file; `0600` and `0400` pass. It also refuses a file that has
+no entry for the host of the target. Do not keep the admin key on the backup host: the
+routine runs there never need it, and a key kept there gives whoever takes
+that host the deletion it is meant to withhold. Bring the file for the prune
+(from a password manager, for example) and remove it when the command ends.
+
 Prune requires the bucket's Object Lock check to show it is off or
 unconfigured. Reclamation requires an unversioned bucket. During a prune
 that changes the backup, the command creates, reads and deletes a test
@@ -1108,7 +1181,13 @@ is to be run again, when:
 - without `--generation`, a witness now holds a newer catalog, or another one
   of the same generation;
 - the selected head is gone or is another one, or (without `--generation`) a
-  newer head is there.
+  newer head is there;
+- the selected head is there but cannot be read or confirmed (the error of
+  the read says why), with `--generation` too;
+- without `--generation`, the final listing of the heads cannot be read, or
+  shows no head or a newest one below the selected head, or lists a newer
+  head that does not authenticate (and no newer one after it), or the
+  catalog went on to a newer head more than three times during the recovery.
 
 A witness that became rolled back or replaced meanwhile is told, and does not
 refuse; one that cannot be checked any more is not checked, as before the
@@ -1262,8 +1341,11 @@ backup run mybackup --allow-absent
 A disk is then reported as absent in two cases only: nothing is at its path,
 or its path is a directory with nothing mounted on it and no directory of the
 backup in it (the empty mount point an unmounted disk leaves). Anything else
-there fails the run as before: a file or a link that leads nowhere at the
-path, a file or a link in place of the backup's directory, and a volume
+there fails the run as before: a file at the path, a link at the path that
+leads nowhere or to a directory without the backup's directory in it (a link
+there is never taken for a disk that is away; one that leads to the disk's
+own directory is used as the destination), a file or a link in place of the
+backup's directory, and a volume
 mounted at the path that holds no directory of this backup ("a volume is
 mounted at PATH but holds no directory of this backup: a blank or another
 disk?"). What absent cannot tell: a destination that is a plain directory on
@@ -1440,6 +1522,19 @@ copies, as well as chunks that a destination owes. With `--deep`, it reads
 the pack and compares its BLAKE3 digest with the catalog. The digest is of
 encrypted data, so the check needs no mnemonic.
 
+Without `--deep`, `verify` and `verify --repair` compare sizes: they ask
+each destination for the size of each pack, and read a pack only to confirm
+a size that is not the one on record. A pack of the right length with a
+flipped byte passes them; only `--deep`, which reads every pack, finds it,
+and `verify --repair --deep` replaces it. A schedule that covers both:
+
+- `backup verify mybackup --repair` often (daily, say, after the run). It
+  costs a look at the size of every pack at every destination, and the reads
+  and writes of what it repairs.
+- `backup verify mybackup --deep` (or `--repair --deep`) at a longer
+  interval (monthly, say). It reads every pack at every destination: the
+  whole stored size of the backup, which at S3 is also transfer.
+
 The check exits with status 1 for missing or damaged copies, including with
 `-q`. A pack can hold chunks needed by several files or versions. Every
 destination owes the chunks of every completed version, and a recorded pack
@@ -1502,6 +1597,39 @@ source bytes are available. A version can lose its seal when a destination
 loses a pack it needs. Repair updates holdings and publishes the catalog for the
 destinations where it could complete the work.
 
+A repair deletes no archival object (pack, head, catalog manifest or
+piece): what it takes off record stays in place at the destination. The
+only things removed when a repair admits a destination are the leftovers
+of writes that stopped, described below, and at S3 the create-only probe it
+makes there itself (it deletes it at once; one it could not delete is left
+to the next admission's sweep or the bucket's lifecycle rules). It can leave two kinds of objects
+there off record:
+
+- **A pack it replaced** after `--deep` found it damaged. The copy is taken
+  off record and the object stays. While no destination counts another copy
+  of that pack, the catalog keeps its map as an orphan. A prune with a
+  retention rule (`backup prune mybackup --keep-last N`, any rule) removes
+  such an object only when its inventory of the destination is complete and
+  lists the object at the length on record (a pack that was cut short or
+  grew is not listed so, and stays), and only after the proof it makes
+  before it deletes any pack: that the kept versions are still covered
+  without it. While another destination
+  still counts a copy, the map is no orphan and nothing removes the damaged
+  object; once that copy is retired too, the map goes and no command knows
+  the object any more: it stays until it is removed by hand. The search of
+  `verify --repair` for packs off record only takes chunks from them; it
+  removes nothing.
+- **The temporary file of a repair (or run) that was killed** while writing
+  to a disk, `.tmp/.*.tmp` in the backup's directory there. The next
+  `backup run mybackup` or `backup verify mybackup --repair` that admits the
+  disk removes it once it is a day old; a younger one is left, as a write
+  may still own it. At S3 an upload stopped half way is aborted, and a
+  probe object that the check of create-only keys left under `.tmp/`
+  (`.tmp/probe-*`) is deleted, when the next run or repair admits the
+  destination, if its key may abort uploads and delete those probes; where
+  the provider denies that, the upload or the probe is left in place for
+  the bucket's lifecycle rules to remove.
+
 Show configured backups:
 
 ```bash
@@ -1514,8 +1642,12 @@ Browse the backed-up file tree of a snapshot (alias: `browse`):
 backup view mybackup
 ```
 
-`view` reads the versioned metadata and prints the actual captured file tree,
-below a header that says which destinations the version can be restored from.
+`view` reads the versioned metadata and lists the regular files of the
+version and the directories that hold them, below a header that says which
+destinations the version can be restored from. Symlinks, pipes, sockets,
+devices and empty directories are recorded and restored (a restore leaves
+sockets and devices out, and says so), but `view` does not list them: a
+restore shows them.
 By default it shows the latest snapshot to a depth of 2, annotating deeper
 directories with their file count. Each file is shown with a stable id (`[N]`)
 in the left gutter. Use `-d`/`--depth N` (`0` for the full tree) and
@@ -2404,6 +2536,38 @@ content-decryption (private) key.
 - **What stays plaintext (by design):** file paths and names in the local
   catalog, so the metadata can be browsed. Decrypting file contents requires
   the mnemonic.
+- **Local file modes:** a configuration directory the tool makes is `0700`,
+  and every file it makes in it is `0600` (a umask can only take more away):
+  the catalog (SQLite gives its `-wal` and `-shm` the same mode), the copy
+  kept before a migration (`NAME.db.format-N`), the locks, the publication
+  state, the scratch, the logs of skipped files and the key cache. What root
+  makes there (the reader lock, the copy kept before a migration, a log of
+  skipped files) is given to the catalog's owner, so these do not stop the
+  owner's next run. The publication directory (`.NAME.publish`) is not:
+  root's run makes it root's when it makes it, and a later run by the owner
+  then records its version but cannot publish it (it requires that directory
+  to belong to the user who runs). Run a backup as the user who owns it.
+  Of the files that are there already, the
+  logs of skipped files are tightened: a run (`NAME-skipped_files.log`) and a
+  repair (`NAME-repair-skipped_files.log`) open theirs without following a
+  link, take it only when it is a regular file of the user who runs the
+  command (or of the catalog's owner when root runs it; the owner stays as
+  it is), and give it mode `0600` through the open file before they write a
+  path into it; anything else at that name stops the command before it
+  writes there. A log of root's beside the catalog of another user is
+  refused too, not tightened (that would leave the owner unable to run) nor
+  given to the owner (in the owner's directory the name could be a hard link
+  to another file of root's): remove it and run again.
+  Everything else that is there keeps its mode: the configuration
+  directory, the catalog, its `-wal` and `-shm`, the reader lock
+  (`NAME.read`, made with the catalog's mode), the lock, the key cache and
+  the publication state (earlier releases made them with the umask,
+  commonly `0755` and `0644`). The catalog is told, not changed: `new`,
+  `run` and `recover` say once, on standard error (not with `-q`), when it
+  can be read by other users: `NAME.db is readable by other users (mode
+  0644) and holds every path in plain text: chmod 600 it, and chmod 700 its
+  directory.` A configuration directory of mode `0700` keeps every file in
+  it from other users, whatever the file's own mode.
 - **What leaves the host:** only an export you make (`backup export`). The
   tool writes it to the file you name and publishes none to a destination (a
   file you name inside one is there). It lists the tree with its names, paths and link
@@ -2490,6 +2654,10 @@ Diagnostic tracing is disabled by default. Use `RUST_LOG`, for example
 `backup --version` prints the version with the commit it was built from, for
 example `backup 0.1.1 (8ba707eac 2026-11-28)`; `backup -V` prints the version
 alone.
+
+The report of the recovery drill of release 0.5.0, with what became of each
+of its findings, is in
+[docs/drills/recovery-drill-0.5.0.md](docs/drills/recovery-drill-0.5.0.md).
 
 ## Releasing
 

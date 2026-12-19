@@ -11,10 +11,32 @@ use anyhow::{Result, anyhow};
 use bip39::{Language, Mnemonic};
 use std::{
     io::Write,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use tracing::debug;
+
+/// What `new`, `run` and `recover` tell, once, when the catalog of the backup
+/// `name` in `config_dir` can be read by other users than its owner: it holds
+/// every path in plain text. A catalog the tool makes is not, but one made
+/// before, or by hand, may be; it is left as it is, as its owner may have
+/// chosen its mode. Nothing when it cannot be looked at: the command tells
+/// that itself.
+#[must_use]
+pub fn exposed_catalog(config_dir: &Path, name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(config_dir.join(format!("{name}.db")))
+        .ok()?
+        .permissions()
+        .mode();
+    (mode & 0o044 != 0).then(|| {
+        format!(
+            "{name}.db is readable by other users (mode {:04o}) and holds every path in plain \
+             text: chmod 600 it, and chmod 700 its directory.",
+            mode & 0o7777
+        )
+    })
+}
 
 pub struct CreateBackupRequest {
     pub name: String,
@@ -683,6 +705,7 @@ impl Staging {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(staging.dir.join("backup"))?;
             file.write_all(name.as_bytes())?;
             file.sync_all()?;

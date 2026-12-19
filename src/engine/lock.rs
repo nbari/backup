@@ -322,20 +322,14 @@ fn open_reader_lock(db: &Path, path: &Path, exclusive: bool) -> Result<File> {
 }
 
 fn create_reader_lock(path: &Path, catalog: &rustix::fs::Stat) -> std::io::Result<()> {
-    use rustix::fs::{Gid, Mode, OFlags, Uid, fchmod, fchown, open};
+    use rustix::fs::{Mode, OFlags, fchmod, open};
     let mode = Mode::from_raw_mode(catalog.st_mode);
     let file = open(
         path,
         OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
         mode,
     )?;
-    if rustix::process::geteuid().is_root() {
-        fchown(
-            &file,
-            Some(Uid::from_raw(catalog.st_uid)),
-            Some(Gid::from_raw(catalog.st_gid)),
-        )?;
-    }
+    crate::utils::stat::give_to_catalog_owner(&file, catalog)?;
     // The catalog's mode applies even under a more restrictive umask.
     fchmod(&file, mode)?;
     Ok(())

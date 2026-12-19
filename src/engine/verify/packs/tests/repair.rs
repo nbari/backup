@@ -500,6 +500,50 @@ async fn a_chunk_with_no_source_leaves_the_destination_incomplete() -> Result<()
     Ok(())
 }
 
+/// A repair's skipped-files log that is there from before with mode 0644 is
+/// given mode 0600 before the repair writes a path into it, and keeps what
+/// was in it; a link at its name is refused and nothing is written through
+/// it; a repair with nothing to log leaves no empty log behind.
+#[tokio::test]
+async fn an_existing_repair_log_is_made_private_or_refused() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
+    let backup = Backup::new()?;
+    backup.run().await?;
+    let log = backup.root().join("t-repair-skipped_files.log");
+    backup.repair(Depth::Bytes).await?;
+    assert!(fs::symlink_metadata(&log).is_err(), "an empty log was left");
+
+    backup.lose_local_copies().await?;
+    fs::remove_file(backup.source.join("a"))?;
+    fs::write(&log, "from before\n")?;
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644))?;
+    let elsewhere = backup.root().join("elsewhere");
+    fs::write(&elsewhere, "")?;
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o644))?;
+    backup.repair(Depth::Bytes).await?;
+    assert_eq!(mode(&log)?, 0o600);
+    let written = fs::read_to_string(&log)?;
+    assert!(written.starts_with("from before\n"), "{written}");
+    assert!(
+        written.contains(&escaped_path(&backup.source.join("a"))),
+        "{written}"
+    );
+
+    fs::remove_file(&log)?;
+    std::os::unix::fs::symlink(&elsewhere, &log)?;
+    let refused = backup
+        .repair(Depth::Bytes)
+        .await
+        .err()
+        .context("repaired through a link")?;
+    assert!(format!("{refused:#}").contains("is a link"), "{refused:#}");
+    assert_eq!(fs::read(&elsewhere)?, b"");
+    assert_eq!(mode(&elsewhere)?, 0o644);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_reseal_whose_writes_all_fail_leaves_no_copy_or_holding() -> Result<()> {
     let prefix = format!("pack-reseal-refused-{:016x}/", rand::random::<u64>());

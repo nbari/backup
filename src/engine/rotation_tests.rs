@@ -396,7 +396,7 @@ async fn two_disks_rotated_over_five_runs_each_restore_on_their_own() -> Result<
     assert_eq!(rig.sealed("a")?, set(&[1, 3, 4, 5]));
     assert_eq!(rig.held("b")?, set(&[2, 4, 5]));
     assert_eq!(rig.sealed("b")?, set(&[2, 4, 5]));
-    each_disk_restores_alone(&rig, &versions).await
+    Box::pin(each_disk_restores_alone(&rig, &versions)).await
 }
 
 /// The five runs of [`two_disks_rotated_over_five_runs_each_restore_on_their_own`],
@@ -1180,10 +1180,20 @@ async fn with_allow_absent_a_disk_that_is_there_and_refused_still_fails() -> Res
 /// What a case puts at a disk's path.
 type Put<'a> = Box<dyn Fn() -> std::io::Result<()> + 'a>;
 
+/// What a run with `--allow-absent` makes of a disk in one case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    Absent,
+    Failed,
+    Admitted,
+}
+
 /// With `--allow-absent`, a disk is absent only when nothing is at its path
 /// or its directory is an empty mount point (nothing mounted on it, no entry
-/// of the backup's directory): a file or a link that leads nowhere at its
-/// path, and a file or a link at the backup's directory, fail the run.
+/// of the backup's directory): a file, a link that leads nowhere or a link
+/// to a directory without the backup's directory at its path, and a file or
+/// a link at the backup's directory, fail the run. A link at its path that
+/// leads to the disk's own directory is the disk.
 #[tokio::test]
 async fn with_allow_absent_only_nothing_or_an_empty_mount_point_is_absent() -> Result<()> {
     let rig = Rig::new(&["a", "b"], &[])?;
@@ -1194,19 +1204,34 @@ async fn with_allow_absent_only_nothing_or_an_empty_mount_point_is_absent() -> R
         .next()
         .ok_or_else(|| anyhow!("no namespace at b"))??
         .file_name();
-    let away = rig.disk("b.away");
-    let cases: [(&str, bool, Put<'_>); 6] = [
-        ("nothing", true, Box::new(|| Ok(()))),
-        ("an empty directory", true, Box::new(|| fs::create_dir(&b))),
-        ("a file", false, Box::new(|| fs::write(&b, b"x"))),
+    let (away, blank) = (rig.disk("b.away"), rig.disk("blank"));
+    fs::create_dir(&blank)?;
+    let cases: [(&str, Expect, Put<'_>); 8] = [
+        ("nothing", Expect::Absent, Box::new(|| Ok(()))),
+        (
+            "an empty directory",
+            Expect::Absent,
+            Box::new(|| fs::create_dir(&b)),
+        ),
+        ("a file", Expect::Failed, Box::new(|| fs::write(&b, b"x"))),
         (
             "a link that leads nowhere",
-            false,
+            Expect::Failed,
             Box::new(|| std::os::unix::fs::symlink(rig.disk("none"), &b)),
         ),
         (
+            "a link to an empty directory",
+            Expect::Failed,
+            Box::new(|| std::os::unix::fs::symlink(&blank, &b)),
+        ),
+        (
+            "a link to the disk's directory",
+            Expect::Admitted,
+            Box::new(|| std::os::unix::fs::symlink(&away, &b)),
+        ),
+        (
             "a file at the backup's directory",
-            false,
+            Expect::Failed,
             Box::new(|| {
                 fs::create_dir(&b)?;
                 fs::write(b.join(&namespace), b"x")
@@ -1214,29 +1239,31 @@ async fn with_allow_absent_only_nothing_or_an_empty_mount_point_is_absent() -> R
         ),
         (
             "a link at the backup's directory",
-            false,
+            Expect::Failed,
             Box::new(|| {
                 fs::create_dir(&b)?;
                 std::os::unix::fs::symlink(away.join(&namespace), b.join(&namespace))
             }),
         ),
     ];
-    for (round, (what, absent, put)) in cases.iter().enumerate() {
+    for (round, (what, expect, put)) in cases.iter().enumerate() {
         fs::rename(&b, &away)?;
         put()?;
         rig.write("a.txt", format!("round {round}").as_bytes())?;
         let (_, reports) = rig.run_with(true).await?;
         let outcome = &report(&reports, "b")?.outcome;
-        assert_eq!(
-            matches!(outcome, DestinationOutcome::Absent { .. }),
-            *absent,
-            "{what}: {outcome:?}"
-        );
-        assert_eq!(
-            matches!(outcome, DestinationOutcome::Failed(_)),
-            !*absent,
-            "{what}: {outcome:?}"
-        );
+        let found = match outcome {
+            DestinationOutcome::Absent { .. } => Expect::Absent,
+            DestinationOutcome::Failed(_) => Expect::Failed,
+            _ => Expect::Admitted,
+        };
+        assert_eq!(found, *expect, "{what}: {outcome:?}");
+        if *what == "a link to an empty directory" {
+            assert!(
+                matches!(outcome, DestinationOutcome::Failed(why) if why.contains("is a link")),
+                "{what}: {outcome:?}"
+            );
+        }
         assert!(report(&reports, "a")?.sealed, "{what}: {reports:?}");
         if fs::symlink_metadata(&b).is_ok_and(|seen| seen.is_dir()) {
             fs::remove_dir_all(&b)?;
@@ -1244,6 +1271,54 @@ async fn with_allow_absent_only_nothing_or_an_empty_mount_point_is_absent() -> R
             fs::remove_file(&b)?;
         }
         fs::rename(&away, &b)?;
+    }
+    Ok(())
+}
+
+/// With `--allow-absent`, a disk on record with a trailing slash (set in the
+/// catalog: the command line leaves it out) is told as one without: a link
+/// that leads nowhere at its path fails the run, never a disk that is away,
+/// and a link to the disk's own directory is the disk, with the slash and
+/// without it.
+#[tokio::test]
+async fn with_allow_absent_a_trailing_slash_changes_nothing_of_a_link() -> Result<()> {
+    let rig = Rig::new(&["a", "b"], &[])?;
+    let (b, away) = (rig.disk("b"), rig.disk("b.away"));
+    rig.write("a.txt", b"one")?;
+    rig.run().await?;
+    let mut round = 0;
+    for slash in [false, true] {
+        if slash {
+            let target = b.to_string_lossy().into_owned();
+            let changed = rusqlite::Connection::open(rig.cfg.join("t.db"))?.execute(
+                "UPDATE Destinations SET target = ?1 WHERE target = ?2",
+                [format!("{target}/"), target],
+            )?;
+            assert_eq!(changed, 1);
+        }
+        for (leads_to, expect) in [
+            (rig.disk("none"), Expect::Failed),
+            (away.clone(), Expect::Admitted),
+        ] {
+            round += 1;
+            fs::rename(&b, &away)?;
+            std::os::unix::fs::symlink(&leads_to, &b)?;
+            rig.write("a.txt", format!("round {round}").as_bytes())?;
+            let (_, reports) = rig.run_with(true).await?;
+            fs::remove_file(&b)?;
+            fs::rename(&away, &b)?;
+            let outcome = &report(&reports, "b")?.outcome;
+            let found = match outcome {
+                DestinationOutcome::Absent { .. } => Expect::Absent,
+                DestinationOutcome::Failed(why) => {
+                    assert!(why.contains("a link that leads to nothing"), "{why}");
+                    Expect::Failed
+                }
+                _ => Expect::Admitted,
+            };
+            assert_eq!(found, expect, "slash {slash}, {leads_to:?}: {outcome:?}");
+            assert!(report(&reports, "a")?.sealed, "{reports:?}");
+        }
     }
     Ok(())
 }

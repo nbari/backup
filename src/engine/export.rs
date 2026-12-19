@@ -189,7 +189,11 @@ fn in_scratch(
     let path = directory.path().canonicalize()?.join(WORK_FILE);
     let Some(built) = build::build(catalog, &path, request.version, request.made_at)? else {
         return Err(match request.version {
-            Some(version) => anyhow!("Backup \"{}\" has no version {version}.", request.name),
+            // Why there is none: removed by prune, or never completed.
+            Some(version) => match catalog.completed_version(&request.name, version) {
+                Err(err) => err,
+                Ok(_) => anyhow!("Backup \"{}\" has no version {version}.", request.name),
+            },
             None => anyhow!(
                 "Backup \"{}\" has no completed version yet: run `backup run {}` first.",
                 request.name,

@@ -90,6 +90,17 @@ impl Selection {
         crate::engine::scratch::existing_scratch(temp_dir.unwrap_or(&self.config_dir), warn)
     }
 
+    /// What a restore tells, once, of the scratch entries already present in
+    /// its temporary base, if there are any (see
+    /// [`Selection::existing_scratch`]).
+    pub(crate) fn scratch_left_behind(
+        &self,
+        temp_dir: Option<&Path>,
+        warn: impl FnMut(String),
+    ) -> Option<String> {
+        crate::engine::scratch::left_behind(&self.existing_scratch(temp_dir, warn))
+    }
+
     /// For each configured destination, whether it holds the version in full.
     ///
     /// # Errors

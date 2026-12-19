@@ -21,7 +21,7 @@ async fn run() -> Result<()> {
 
     // Handle the action
     match action {
-        Action::New { .. } => actions::new::handle(action)?,
+        Action::New { .. } => actions::new::handle(action, &globals)?,
         Action::Show => actions::show::handle(&globals)?,
         Action::Status { .. } => actions::status::handle(action, &globals)?,
         Action::Prune { .. } => actions::prune::handle(action, &globals).await?,

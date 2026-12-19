@@ -38,6 +38,8 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
         // One row per generation, asked only where a destination has a floor
         // and neither credit nor a retained head.
         ("recovered", RECOVERED.to_owned(), false, &["Publications"]),
+        // What `verify` asks of a destination behind the latest version.
+        ("since recovery", SINCE_RECOVERY.to_owned(), true, HELD_PATH),
     ]
 }
 

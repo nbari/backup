@@ -1162,15 +1162,20 @@ current format.
   a binding changed (another path on record leads to the disk read or no
   longer does, another S3 destination's marker answers otherwise); without
   `--generation`, a witness now holds a newer catalog or another one at the
-  same generation; or the selected head is gone or another, or (without
-  `--generation`) a newer one is there. A witness that became rolled back or
-  replaced meanwhile is told and does not refuse. These are
+  same generation; or the selected head is gone or another, or is there and
+  cannot be read or confirmed (`head_still_there`, with `--generation` too),
+  or (without `--generation`) a newer one is there, or the final listing
+  (`advance`) cannot be read, shows no head or a newest one below the
+  selected head, lists a newer head that does not authenticate (and no newer
+  one after it), or would take a fourth advance. A witness that became
+  rolled back or replaced meanwhile is told and does not refuse. These are
   observations at different times: there is no atomic view of a store and
   the local install, and a head published after its look is told by the
-  next run. With `--generation`, a newer head there is
-  reported only when it authenticates as one of the destination's; heads that
-  cannot be listed or read do not stop the recovery (the fence of a later run
-  refuses the destination all the same). Nothing is written at the
+  next run. With `--generation`, a head newer than the selected one is
+  reported only when it authenticates as one of the destination's; newer
+  heads that cannot be listed or read do not stop the recovery (the fence of
+  a later run refuses the destination all the same). The selected head itself
+  is read and confirmed either way, as above. Nothing is written at the
   destination. A destination
   recovered from an older generation still holds the newer heads, a history
   this catalog does not know: runs and repairs refuse it (the fence), and

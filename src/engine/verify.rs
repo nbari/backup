@@ -78,6 +78,23 @@ pub struct VerifyReport {
     /// off and publishes the catalog there again; what is in here after a
     /// repair is what it could not publish again.
     pub lost_catalogs: Vec<String>,
+    /// The destinations (of a check) where this catalog, recovered, has no
+    /// publication credit yet, while the newest head there is one it knows
+    /// (the one it was recovered from, or one of its own), in words. The
+    /// credit is what this catalog has on record; the catalog that head names
+    /// there (its manifest and pieces) was not checked.
+    pub unpublished_since_recovery: Vec<String>,
+    /// The destinations (of a check) where no catalog on record seals the
+    /// latest version and whose newest head could not be looked at (not
+    /// mounted, or not reachable) or was not checked, in words: why is among
+    /// the troubles, or told with the heads.
+    pub unreached_catalogs: Vec<String>,
+    /// The destinations (of a check) where no catalog on record seals the
+    /// latest version and whose newest head is not one this catalog knows
+    /// (rolled back, replaced, newer, not a head), or whose marker is not the
+    /// one on record, in words: a repair refuses them until that is settled,
+    /// so publishing there is not what to do first.
+    pub unsettled_catalogs: Vec<String>,
     /// Destinations awaiting publication of the retention barrier.
     pub retention_pending: Vec<String>,
     /// The destinations where a repair found the published catalog gone or
@@ -209,6 +226,9 @@ impl VerifyReport {
             repaired_by_reseal: 0,
             unrecoverable: Sample::default(),
             lost_catalogs: Vec::new(),
+            unpublished_since_recovery: Vec::new(),
+            unreached_catalogs: Vec::new(),
+            unsettled_catalogs: Vec::new(),
             retention_pending: Vec::new(),
             republished: Vec::new(),
             republish_requested: Vec::new(),
@@ -814,16 +834,22 @@ async fn published_last<'a>(
     report: &mut VerifyReport,
     local: ((&Path, &str), &Scratch),
 ) -> Result<()> {
+    // What the newest head at each destination is decides how a destination
+    // behind on record is told (see [`behind_at`]).
+    let heads = report.heads.clone();
     let mut settled = false;
     for _ in 0..PUBLISHED_TRIES {
         let evidence = catalog.publication_evidence()?;
         let mut found = check_published(&evidence.0, None, looked_at.clone(), depth, local).await?;
         check_pending_evidence(local, &evidence.1, began, &mut found).await;
-        let (lacking, pending) = unpublished(catalog, admitted, &evidence.0, found.lost)?;
+        let gaps = unpublished(catalog, admitted, &evidence.0, found.lost, &heads)?;
         if catalog.publication_evidence()? == evidence {
             report.troubles.merge(found.troubles);
-            report.lost_catalogs = lacking;
-            report.retention_pending = pending;
+            report.lost_catalogs = gaps.lacking;
+            report.unpublished_since_recovery = gaps.since_recovery;
+            report.unreached_catalogs = gaps.unreached;
+            report.unsettled_catalogs = gaps.unsettled;
+            report.retention_pending = gaps.pending;
             settled = true;
             break;
         }
@@ -884,23 +910,109 @@ impl Began {
     }
 }
 
+/// What a check found lacking of the published catalogs, in words.
+struct Gaps {
+    /// The catalogs and heads that are lost, and the destinations where no
+    /// catalog published there seals the latest version.
+    lacking: Vec<String>,
+    /// The destinations behind only because this catalog, recovered, has
+    /// not published there since.
+    since_recovery: Vec<String>,
+    /// The destinations behind on record whose newest head could not be
+    /// looked at or was not checked.
+    unreached: Vec<String>,
+    /// The destinations behind on record whose newest head or marker is not
+    /// what this catalog knows of them.
+    unsettled: Vec<String>,
+    /// The destinations awaiting the publication of a retention.
+    pending: Vec<String>,
+}
+
+/// How a destination behind on record is told, by what its newest head is.
+enum Behind {
+    Lacking(String),
+    SinceRecovery(String),
+    Unreached(String),
+    Unsettled(String),
+}
+
+/// How the destination `dest`, behind on record (no catalog on record there
+/// seals the latest version) and with nothing found lost there, is told,
+/// by what a check found of its newest head in `heads`. That head decides
+/// first: one that is not what this catalog knows of the destination (or a
+/// marker that is not the one on record) is unsettled, one that could not
+/// be looked at or was not checked is unreached, and no head at all is told
+/// as such. Only where the newest head is one this catalog knows is the
+/// destination told as not published since a recovery, and then only as
+/// far as the catalog knows: it has no publication credit there, and the
+/// catalog that head names there was not checked.
+fn behind_at(catalog: &SqliteCatalog, dest: &Dest, heads: &[HeadReport]) -> Result<Behind> {
+    let name = &dest.name;
+    let state = heads
+        .iter()
+        .find(|head| head.name == *name)
+        .map(|head| &head.state);
+    let lacking = || {
+        Behind::Lacking(format!(
+            "{name}: no catalog published there has the latest version, with the keys as they \
+             are now"
+        ))
+    };
+    Ok(match state {
+        Some(HeadState::Current { generation, .. }) => {
+            match catalog.unpublished_since_recovery(dest.id)? {
+                Some(recovered) => Behind::SinceRecovery(format!(
+                    "{name}: this catalog was recovered from generation {recovered} and has no \
+                     publication credit there yet; the newest head there, generation \
+                     {generation}, is one this catalog knows, and the catalog it names there \
+                     (its manifest and pieces) was not checked"
+                )),
+                None => lacking(),
+            }
+        }
+        Some(HeadState::Empty) => Behind::Lacking(format!(
+            "{name}: it holds no catalog head, and none is on record there, so no catalog there \
+             has the latest version"
+        )),
+        Some(HeadState::Refused { .. } | HeadState::NotThisDestination(_)) => {
+            Behind::Unsettled(format!(
+                "{name}: no catalog on record there has the latest version, and what is there \
+                 is not what this catalog knows of it"
+            ))
+        }
+        Some(HeadState::Unknown(_) | HeadState::NoKeyCache(_) | HeadState::NotAdmitted) => {
+            Behind::Unreached(format!(
+                "{name}: no catalog on record there has the latest version, and what is \
+                 published there could not be looked at or was not checked"
+            ))
+        }
+        None => lacking(),
+    })
+}
+
 /// What a check found lacking of the published catalogs at `stores`: the
 /// catalogs and heads that are `lost`, and the destinations where no catalog
 /// published there seals the latest version (a publication there did not go
-/// through, or one that was lost was not replaced): what was backed up last
-/// cannot be recovered from there alone.
+/// through, or one that was lost was not replaced, or this catalog was
+/// recovered and has not published there since): what was backed up last
+/// cannot be recovered from there alone, as far as the catalog knows. Each
+/// is told by what its newest head in `heads` is ([`behind_at`]).
 fn unpublished(
     catalog: &SqliteCatalog,
     stores: &[Dest],
     credits: &PublicationCredits,
     lost: Vec<Lost>,
-) -> Result<(Vec<String>, Vec<String>)> {
+    heads: &[HeadReport],
+) -> Result<Gaps> {
     let ids: Vec<i64> = stores
         .iter()
         .map(|dest| dest.id)
         .filter(|id| !credits.inconsistent.iter().any(|(dest, _)| dest == id))
         .collect();
     let mut lacking = Vec::new();
+    let mut since_recovery = Vec::new();
+    let mut not_looked_at = Vec::new();
+    let mut unsettled = Vec::new();
     let mut pending = Vec::new();
     for (id, retention, behind) in catalog.publication_gaps(&ids)? {
         if let Some(dest) = stores.iter().find(|dest| dest.id == id) {
@@ -919,18 +1031,28 @@ fn unpublished(
                     format!("{}: retention publication is pending", dest.name)
                 });
             } else if behind && alone {
-                lacking.push(format!(
-                    "{}: no catalog published there has the latest version, with the keys as they \
-                     are now",
-                    dest.name
-                ));
+                match behind_at(catalog, dest, heads)? {
+                    Behind::Lacking(told) => lacking.push(told),
+                    Behind::SinceRecovery(told) => since_recovery.push(told),
+                    Behind::Unreached(told) => not_looked_at.push(told),
+                    Behind::Unsettled(told) => unsettled.push(told),
+                }
             }
         }
     }
     lacking.extend(lost.into_iter().map(|lost| lost.what));
     lacking.sort();
+    since_recovery.sort();
+    not_looked_at.sort();
+    unsettled.sort();
     pending.sort();
-    Ok((lacking, pending))
+    Ok(Gaps {
+        lacking,
+        since_recovery,
+        unreached: not_looked_at,
+        unsettled,
+        pending,
+    })
 }
 
 /// What the object `key` at `store` is, against `digest`, as far as `depth`

@@ -39,7 +39,7 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
         matches.subcommand_name(),
         Some("prune" | "status" | "export" | "unseal")
     ) {
-        fs::create_dir_all(&config_dir).with_context(|| {
+        make_config_dir(&config_dir).with_context(|| {
             format!(
                 "failed to create config directory {}",
                 escaped_path(&config_dir)
@@ -48,6 +48,17 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
     }
 
     Ok(config_dir)
+}
+
+/// Make the configuration directory `config_dir` (and what is missing above
+/// it) the owner's alone, whatever the umask: the catalog in it holds every
+/// path in plain text. One that is there is left as it is.
+pub(crate) fn make_config_dir(config_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(config_dir)
 }
 
 /// Start the CLI
@@ -221,6 +232,140 @@ mod tests {
         ])?;
         assert_eq!(s3_in_a_path(&matches), None);
         Ok(())
+    }
+
+    /// Under the umask 022 and under 077 alike, the configuration directory
+    /// the tool makes is 0700, and every directory and file a `new` and a
+    /// `run` make in it is the owner's alone (0700, 0600): the catalog and
+    /// its journal files, the key cache, the locks, the publication state,
+    /// the log of skipped files. One readable by others is told, once
+    /// someone made it so. Each umask runs in a process of its own, as the
+    /// umask is the process's.
+    #[tokio::test]
+    async fn what_the_tool_makes_in_its_directory_is_private() -> Result<()> {
+        use std::{os::unix::fs::PermissionsExt as _, path::Path};
+
+        const CHILD: &str = "BACKUP_TEST_PRIVATE_MODES_UMASK";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let test = thread.name().context("missing test name")?;
+            for umask in ["022", "077"] {
+                let output = std::process::Command::new("sh")
+                    .args(["-c", &format!("umask {umask}; exec \"$@\""), "sh"])
+                    .arg(std::env::current_exe()?)
+                    .args(["--exact", test, "--nocapture"])
+                    .env(CHILD, umask)
+                    .output()?;
+                anyhow::ensure!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "umask {umask}: {output:?}"
+                );
+            }
+            return Ok(());
+        }
+
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let cfg = tmp.path().join("home").join("cfg");
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&src)?;
+        fs::write(src.join("a.txt"), b"private")?;
+        let root = rustix::process::geteuid().is_root();
+        if !root {
+            // Skipped, so that the run keeps its log of skipped files.
+            fs::write(src.join("closed.txt"), b"closed")?;
+            fs::set_permissions(src.join("closed.txt"), fs::Permissions::from_mode(0o000))?;
+        }
+        let cfg_str = cfg.to_str().context("non-UTF-8 temp path")?;
+        let matches = commands::new(default_config_dir())
+            .try_get_matches_from(["backup", "-c", cfg_str, "show"])?;
+        assert_eq!(resolve_config_dir(&matches)?, cfg);
+        crate::engine::create::created(crate::engine::create::CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: vec![dest.to_str().context("non-UTF-8 temp path")?.to_string()],
+        })?;
+        let keys = crate::engine::wkey::cached_keys(&cfg, "t")?;
+        crate::engine::run::run(crate::engine::run::RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: crate::engine::run::IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: crate::utils::stat::Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            allow_absent: false,
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key,
+            catalog_key: keys.catalog_key,
+            lock: crate::engine::lock::CatalogLock::try_acquire(&cfg, "t")?,
+        })
+        .await?;
+        if !root {
+            fs::set_permissions(src.join("closed.txt"), fs::Permissions::from_mode(0o600))?;
+        }
+
+        let made = private_tree(&cfg)?;
+        let mut expected = vec!["t.db", "t.wkey", "t.lock", ".t.publish"];
+        if !root {
+            expected.push("t-skipped_files.log");
+        }
+        for name in expected {
+            assert!(
+                made.iter().any(|made| made == Path::new(name)),
+                "{name}: {made:?}"
+            );
+        }
+        assert!(
+            made.iter()
+                .any(|made| made.starts_with(".t.publish") && made != Path::new(".t.publish")),
+            "{made:?}"
+        );
+
+        // Made by the tool, the catalog is not told; made readable, it is.
+        assert_eq!(crate::engine::create::exposed_catalog(&cfg, "t"), None);
+        fs::set_permissions(cfg.join("t.db"), fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            crate::engine::create::exposed_catalog(&cfg, "t").as_deref(),
+            Some(
+                "t.db is readable by other users (mode 0644) and holds every path in plain text: \
+                 chmod 600 it, and chmod 700 its directory."
+            )
+        );
+        fs::set_permissions(cfg.join("t.db"), fs::Permissions::from_mode(0o640))?;
+        assert!(
+            crate::engine::create::exposed_catalog(&cfg, "t")
+                .is_some_and(|told| told.contains("(mode 0640)"))
+        );
+        Ok(())
+    }
+
+    /// What is below `root`, which, with every directory in it, is 0700,
+    /// and whose every other entry is 0600; each path relative to `root`.
+    fn private_tree(root: &std::path::Path) -> Result<Vec<PathBuf>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut found = Vec::new();
+        let mut below = vec![root.to_path_buf()];
+        while let Some(directory) = below.pop() {
+            let bits = fs::symlink_metadata(&directory)?.permissions().mode() & 0o7777;
+            assert_eq!(bits, 0o700, "{}", escaped_path(&directory));
+            for entry in fs::read_dir(&directory)? {
+                let path = entry?.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.is_dir() {
+                    below.push(path.clone());
+                } else {
+                    let bits = metadata.permissions().mode() & 0o7777;
+                    assert_eq!(bits, 0o600, "{}", escaped_path(&path));
+                }
+                found.push(path.strip_prefix(root)?.to_path_buf());
+            }
+        }
+        Ok(found)
     }
 
     #[test]

@@ -394,6 +394,29 @@ fn mounted_by(
     }
 }
 
+/// Give `file`, which this process has just made beside a catalog whose
+/// attributes are `catalog`, to the catalog's owner and group when the
+/// process runs as root: what root makes there (the reader lock, the copy a
+/// migration keeps, a skipped-files log) must not leave the catalog's owner
+/// unable to run the backup. Anyone else makes it as their own.
+///
+/// # Errors
+/// Returns an error if root cannot change the file's owner.
+pub fn give_to_catalog_owner(
+    file: impl rustix::fd::AsFd,
+    catalog: &rustix::fs::Stat,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{Gid, Uid, fchown};
+    if rustix::process::geteuid().is_root() {
+        fchown(
+            file,
+            Some(Uid::from_raw(catalog.st_uid)),
+            Some(Gid::from_raw(catalog.st_gid)),
+        )?;
+    }
+    Ok(())
+}
+
 /// An unsigned 64-bit value as the catalog keeps it: the same bits in a signed
 /// integer.
 #[must_use]

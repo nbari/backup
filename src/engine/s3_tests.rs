@@ -115,6 +115,26 @@ fn names_under(prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// Take the objects under `prefix` whose names `pick` chooses out of the
+/// mock bucket, to [`put_back`] once looked at without them.
+fn take_objects(prefix: &str, pick: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
+    names_under(prefix)
+        .into_iter()
+        .filter(|name| pick(name))
+        .filter_map(|name| {
+            let object = mock::shared().0.state().objects.remove(&name)?;
+            Some((name, object))
+        })
+        .collect()
+}
+
+/// Put the objects [`take_objects`] took back in the mock bucket.
+fn put_back(objects: Vec<(String, Vec<u8>)>) {
+    for (name, object) in objects {
+        mock::shared().0.state().objects.insert(name, object);
+    }
+}
+
 fn user_version(db: &std::path::Path) -> Result<i64> {
     Ok(rusqlite::Connection::open(db)?.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
@@ -431,6 +451,120 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
         .find(|report| report.target == target)
         .ok_or_else(|| anyhow!("{:?}", result.destinations))?;
     assert!(report.held && report.sealed, "{report:?}");
+    Ok(())
+}
+
+/// At S3, where a backup's namespace is no directory, the first look of a
+/// recovery tells the phrase of another backup (nothing under its namespace)
+/// apart from objects of this backup without their marker, and neither with
+/// advice for an installed backup.
+#[tokio::test]
+async fn a_recovery_at_s3_tells_another_phrase_from_a_missing_marker() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"kept in a bucket")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        allow_absent: false,
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key,
+        catalog_key: keys.catalog_key,
+        lock: CatalogLock::try_acquire(&cfg, "t")?,
+    })
+    .await?;
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    let recover = |phrase: String| {
+        let other = other.clone();
+        let target = target.clone();
+        async move {
+            let Err(err) = Recovery::begin(&other, "t")?
+                .recover(
+                    &target,
+                    None,
+                    move || Ok(Zeroizing::new(phrase)),
+                    crate::engine::recover::CONFIRMED,
+                )
+                .await
+            else {
+                anyhow::bail!("recovered");
+            };
+            let told = format!("{err:#}");
+            assert!(!told.contains("backup edit"), "{told}");
+            anyhow::Ok(told)
+        }
+    };
+    let another =
+        bip39::Mnemonic::generate_in(bip39::Language::English, bip39::WordCount::Words12)?;
+    let told = recover(another.to_string()).await?;
+    assert!(
+        told.starts_with(&format!(
+            "Neither a destination marker nor a catalog head of the backup of this recovery \
+             phrase is at {target} (other objects were not looked for)"
+        )),
+        "{told}"
+    );
+
+    let kept = take_objects(&prefix, |name| name.ends_with("/destination"));
+    anyhow::ensure!(kept.len() == 1, "missing marker");
+    let told = recover(phrase.clone()).await;
+    put_back(kept);
+    let told = told?;
+    assert!(
+        told.contains(
+            "no destination marker of the backup of this recovery phrase is there, but the name \
+             of a catalog head is listed (generation "
+        ) && told.contains("; that object was not read or checked)"),
+        "{told}"
+    );
+    assert!(
+        !told.contains("No backup of this recovery phrase"),
+        "{told}"
+    );
+
+    // The marker and every head gone, the packs and catalog objects left:
+    // what was looked at is told, and nothing is said of the rest.
+    let kept = take_objects(&prefix, |name| {
+        name.ends_with("/destination") || name.contains("/heads/")
+    });
+    assert!(kept.len() >= 2 && names_under(&prefix).len() > 1);
+    let told = recover(phrase.clone()).await;
+    put_back(kept);
+    let told = told?;
+    assert!(
+        told.contains("Neither a destination marker nor a catalog head")
+            && told.contains("(other objects were not looked for)"),
+        "{told}"
+    );
+    assert!(
+        !told.contains("No backup of this recovery phrase"),
+        "{told}"
+    );
     Ok(())
 }
 

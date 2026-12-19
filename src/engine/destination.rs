@@ -741,17 +741,22 @@ impl Refused {
                  knows of: a head that is authentic for this backup and that this catalog did \
                  not publish. Either this catalog is stale (another host, or this one before it was \
                  recovered from an older publication, published there), or someone who holds \
-                 the backup's keys wrote it. First find out which host runs this backup now. If \
-                 another one does, stop the runs of this host for good, and do not recover \
-                 here: two hosts that write one backup stop each other. If this host is the \
-                 only one, compare what `backup recover --from` that destination shows (run in \
-                 an empty configuration directory, and answered no: its generation, latest \
-                 version and time) with the latest version of this catalog before you set this \
-                 catalog aside. If this catalog was recovered on purpose from an older \
-                 generation, the heads above that generation at this destination (the objects \
-                 `heads/<generation>` in the backup's namespace there) have to be removed by \
-                 hand before it is written again. Removing the destination and adding it again \
-                 does not help: the head stays unknown to this catalog"
+                 the backup's keys wrote it. Most likely another host writes this backup now. \
+                 Never run two hosts on one backup: they stop each other, and each one's \
+                 versions are lost to the other. If you know which host published it and that \
+                 host is yours and sound, then to go on from this host, recover the newer \
+                 catalog (`backup recover <name> --from {target}` into an empty configuration \
+                 directory: it shows the generation, latest version and time before it installs \
+                 anything) and stop the runs of the other host for good; to go on from the \
+                 other host, stop the runs of this one. If you do not know, do not recover it: \
+                 code on a compromised host publishes heads that authenticate too (see \
+                 \"After an attack\" in the README). If this catalog was recovered on purpose \
+                 from an older generation, the heads above that generation at this destination \
+                 (the objects `heads/<generation>` in the backup's namespace there) have to be \
+                 gone before it is written again: removed by hand on a disk, hidden by an \
+                 administrator at S3 (a delete without a version ID, which on a versioned bucket \
+                 keeps the version). Removing the destination and adding it again does not \
+                 help: the head stays unknown to this catalog"
             ),
             Self::NotAHead { generation } => format!(
                 "{target}: what is in the place of head {generation} is not a head of this \
@@ -1243,10 +1248,11 @@ mod tests {
     /// A head newer than the catalog knows of is told apart from every other
     /// refusal, through the refusal of a destination that holds its marker.
     /// The advice does not take this catalog for the stale one: it gives both
-    /// explanations, and, in this order, finding the host that runs the
-    /// backup, comparing what a recovery shows, and removing the newer heads
-    /// by hand after a deliberate older recovery; never removing the
-    /// destination and adding it again.
+    /// explanations, and, in this order, never running two hosts on one
+    /// backup, recovering the newer catalog to go on from this host and
+    /// stopping the other one, and removing the newer heads by hand after a
+    /// deliberate older recovery; never removing the destination and adding
+    /// it again.
     #[tokio::test]
     async fn a_newer_head_is_told_apart() -> Result<()> {
         let fx = Fixture::new()?;
@@ -1266,9 +1272,13 @@ mod tests {
         assert!(told.contains("Either this catalog is stale"), "{told}");
         assert!(told.contains("holds the backup's keys"), "{told}");
         let steps = [
-            "which host runs this backup now",
-            "do not recover here",
-            "`backup recover --from`",
+            "another host writes this backup now",
+            "Never run two hosts on one backup",
+            &format!("`backup recover <name> --from {}`", one.display()),
+            "into an empty configuration directory",
+            "stop the runs of the other host",
+            "If you do not know, do not recover it",
+            "After an attack",
             "removed by hand",
         ]
         .map(|step| told.find(step));

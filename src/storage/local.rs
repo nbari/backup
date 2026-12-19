@@ -16,9 +16,9 @@
 //! component below the root without following links.
 
 use super::{
-    AlreadyThere, BlobStore, CatalogObjects, Generation, InventoryEntry, Namespace, NotMounted,
-    ObjectFamily, ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided,
-    digest_from_name, pack_listing, spool::Spooled,
+    AlreadyThere, BlobStore, CatalogObjects, Generation, InventoryEntry, Namespace, NoNamespace,
+    NotMounted, ObjectFamily, ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed,
+    Undecided, digest_from_name, pack_listing, spool::Spooled,
 };
 use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Context, Result, anyhow, bail};
@@ -507,6 +507,19 @@ impl LocalStore {
         // The namespace is the hex of the backup's key: text.
         let namespace = || name.to_string_lossy().into_owned();
         open_directory_below(base_fd, name).map_err(|err| match err {
+            // The destination's path is a link, which was followed to open
+            // the directory it leads to: one that holds the namespace is
+            // used as the destination, but one that does not is never taken
+            // for a disk that is away. What the link leads to is not the
+            // mount point the destination names, so whether something is
+            // mounted there tells nothing of the disk.
+            Errno::NOENT if is_link(base) => anyhow!(
+                "the destination {} is a link, and the directory it leads to does not hold \
+                 this backup ({}): a link at a destination's path is never taken for a disk \
+                 that is away. Check where the link leads, and mount the disk there",
+                base.display(),
+                namespace()
+            ),
             // Nothing of that name (a link, even one that leads nowhere, is
             // not followed and is refused otherwise): a mount point left
             // empty, unless a volume is mounted on it.
@@ -515,18 +528,16 @@ impl LocalStore {
                     destination: base.to_path_buf(),
                     namespace: namespace(),
                 }),
-                Ok(true) => anyhow!(
-                    "a volume is mounted at {} but holds no directory of this backup ({}): a \
-                     blank or another disk?",
-                    base.display(),
-                    namespace()
-                ),
-                Err(err) => anyhow!(
-                    "the destination {} holds no directory of this backup ({}), and whether a \
-                     volume is mounted there cannot be told: {err}",
-                    base.display(),
-                    namespace()
-                ),
+                Ok(true) => anyhow::Error::new(NoNamespace {
+                    destination: base.to_path_buf(),
+                    namespace: namespace(),
+                    unsure: None,
+                }),
+                Err(err) => anyhow::Error::new(NoNamespace {
+                    destination: base.to_path_buf(),
+                    namespace: namespace(),
+                    unsure: Some(err.to_string()),
+                }),
             },
             // `ELOOP`, `EMLINK` on FreeBSD, `ENOTDIR` on Linux: a link or a
             // file in its place.
@@ -617,14 +628,18 @@ fn open_directory_at<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
 
 /// Why the destination's directory `base` could not be opened (`err`). It
 /// is absent ([`NotMounted::Missing`]) only when nothing is at its path,
-/// looked at without following a link at its end: a link that leads nowhere,
-/// a file, or a path through something that is not a directory is another
-/// error.
+/// looked at without following a link at its end (also when the path ends
+/// in a slash, [`without_trailing_slash`]): a link that leads nowhere, a file, or a
+/// path through something that is not a directory is another error.
 fn base_refused(base: &Path, err: Errno) -> anyhow::Error {
     let refused = |why: &str| anyhow!("cannot open the destination {}: {why}", base.display());
     match err {
         Errno::NOENT => {
-            match rustix::fs::statat(rustix::fs::CWD, base, AtFlags::SYMLINK_NOFOLLOW) {
+            match rustix::fs::statat(
+                rustix::fs::CWD,
+                without_trailing_slash(base),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
                 Err(Errno::NOENT) => anyhow::Error::new(NotMounted::Missing {
                     destination: base.to_path_buf(),
                 }),
@@ -637,6 +652,23 @@ fn base_refused(base: &Path, err: Errno) -> anyhow::Error {
         Errno::NOTDIR => refused("it, or something on the way to it, is not a directory"),
         err => refused(&err.to_string()),
     }
+}
+
+/// Whether the last component of `path` is a link, looked at without
+/// following it ([`without_trailing_slash`]).
+fn is_link(path: &Path) -> bool {
+    rustix::fs::statat(
+        rustix::fs::CWD,
+        without_trailing_slash(path),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink)
+}
+
+/// `path` without a trailing slash, which would make a look that does not
+/// follow a link at its end follow it all the same.
+fn without_trailing_slash(path: &Path) -> PathBuf {
+    path.components().collect()
 }
 
 /// Whether opening a directory with [`open_directory_below`] failed because
@@ -3378,8 +3410,16 @@ mod tests {
             )),
             "{err:#}"
         );
+        // Both are a directory without the namespace, which a recovery tells
+        // as nothing of its phrase being there.
+        assert!(err.chain().any(<dyn std::error::Error>::is::<NoNamespace>));
         let err = refused(&dest, cannot_tell)?;
         assert_eq!(away(&err), None, "{err:#}");
+        assert!(err.chain().any(<dyn std::error::Error>::is::<NoNamespace>));
+        assert!(
+            format!("{err:#}").contains("whether a volume is mounted there cannot be told"),
+            "{err:#}"
+        );
 
         let at_namespace = dest.join(namespace.as_str());
         let elsewhere = dir.path().join("elsewhere");
@@ -3412,6 +3452,39 @@ mod tests {
         std::fs::create_dir(&at_namespace)?;
         LocalStore::at(&dest, &namespace)
             .with_mounted_on(something_mounted)
+            .pinned()?;
+        Ok(())
+    }
+
+    /// A link at the destination's path that leads to a directory without
+    /// the namespace is never away, also with nothing mounted where it leads
+    /// and spelled with a trailing slash: it is refused with words that say
+    /// a link is there. One that leads to the directory with the namespace
+    /// is the destination.
+    #[test]
+    fn a_link_at_the_destination_is_never_away() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let (dest, blank) = (dir.path().join("disk"), dir.path().join("blank"));
+        std::fs::create_dir(&blank)?;
+        std::os::unix::fs::symlink(&blank, &dest)?;
+        let nothing_mounted: MountedOn = |_, _| Ok(false);
+        let mut slashed = dest.clone().into_os_string();
+        slashed.push("/");
+        for at in [dest.clone(), PathBuf::from(slashed)] {
+            let err = LocalStore::at(&at, &namespace)
+                .with_mounted_on(nothing_mounted)
+                .pinned()
+                .err()
+                .context("a store was pinned")?;
+            assert_eq!(away(&err), None, "{err:#}");
+            assert!(!crate::storage::not_mounted(&err), "{err:#}");
+            assert!(format!("{err:#}").contains("is a link"), "{err:#}");
+        }
+
+        std::fs::create_dir(blank.join(namespace.as_str()))?;
+        LocalStore::at(&dest, &namespace)
+            .with_mounted_on(nothing_mounted)
             .pinned()?;
         Ok(())
     }

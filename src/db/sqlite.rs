@@ -2235,14 +2235,7 @@ impl SqliteCatalog {
         conn.execute_batch("BEGIN")?;
         let selected = (|| {
             let version = match requested {
-                Some(id) => {
-                    let completed: bool = conn.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND completed_at IS NOT NULL)",
-                        [id], |row| row.get(0),
-                    )?;
-                    anyhow::ensure!(completed, "Backup \"{name}\" has no version {id}.");
-                    id
-                }
+                Some(id) => completed_version_in(&conn, name, id)?,
                 None => match conn.query_row(
                     "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL",
                     [],
@@ -2338,6 +2331,18 @@ impl SqliteCatalog {
             [],
             |row| row.get::<_, Option<i64>>(0),
         )?)
+    }
+
+    /// The version `version` of the backup `name`, when a run completed it
+    /// and it was not removed: what every command that takes a version asks.
+    ///
+    /// # Errors
+    /// Returns an error that says the version was removed by prune when it
+    /// was, that the backup has no such version otherwise, or that the
+    /// catalog cannot be read.
+    pub fn completed_version(&self, name: &str, version: i64) -> Result<i64> {
+        let conn = self.pool.get()?;
+        completed_version_in(&conn, name, version)
     }
 
     /// Whether `version` is a version that a run completed.
@@ -2787,6 +2792,7 @@ const DESTINATION_SCHEMA: &str = "
 /// Returns an error if the database cannot be opened, already holds something
 /// else than a catalog in the current format, or a schema statement fails.
 pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let db_path = &catalog_file(db_path)?;
     // A file with something in it is only looked at: it must already be a
     // catalog in this format, and a writable connection would change it (it
@@ -2796,6 +2802,22 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         return check_catalog_format(&conn, db_path);
     }
 
+    // A catalog made here is the owner's alone, whatever the umask: it holds
+    // every path in plain text, and SQLite gives its journal files (`-wal`,
+    // `-shm`) the mode of the database. An empty file that is there keeps its
+    // own.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(db_path)
+    {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(anyhow!("Cannot create {}: {err}", escaped_path(db_path)));
+        }
+    }
     let mut conn = Connection::open(db_path)?;
     conn.pragma_update(None, "page_size", crate::engine::catalog_pages::PAGE_SIZE)?;
     conn.pragma_update(None, "auto_vacuum", "NONE")?;
@@ -5191,6 +5213,28 @@ const BARRIER_PENDING: &str = "(d.prune_barrier_gen > 0 AND NOT EXISTS (
            WHERE newer.dest_id = older.dest_id AND newer.retained = 1
              AND newer.closure_valid = 1 AND newer.gen > older.gen)))";
 
+/// Whether the version `?1` was completed, and whether it was removed by
+/// prune (which keeps its row): one row by its key.
+const VERSION_STATE: &str =
+    "SELECT completed_at IS NOT NULL, pruned FROM Versions WHERE version_id = ?1";
+
+/// The version `version` of the backup `name` when a run completed it, or
+/// why it cannot be used: prune removed it (its row stays, so that the
+/// intervals of the entries keep their ends), or there is no such version.
+pub(crate) fn completed_version_in(conn: &Connection, name: &str, version: i64) -> Result<i64> {
+    let state: Option<(bool, bool)> = conn
+        .prepare_cached(VERSION_STATE)?
+        .query_row([version], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    match state {
+        Some((true, _)) => Ok(version),
+        Some((false, true)) => Err(anyhow!(
+            "Backup \"{name}\" has no version {version}: version {version} was removed by prune."
+        )),
+        Some((false, false)) | None => Err(anyhow!("Backup \"{name}\" has no version {version}.")),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn assert_indexed_queries<'a, Q: IndexedQuery<'a>>(
     conn: &Connection,
@@ -5793,6 +5837,7 @@ mod tests {
                 ("publication version", PUBLICATION_VERSION),
                 ("version completed at", VERSION_COMPLETED_AT),
                 ("completed versions", COMPLETED_VERSIONS),
+                ("version state", VERSION_STATE),
             ],
         )
     }
