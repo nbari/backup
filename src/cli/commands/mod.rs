@@ -1,4 +1,5 @@
 pub mod cmd_edit;
+pub mod cmd_export;
 pub mod cmd_new;
 pub mod cmd_prune;
 pub mod cmd_recover;
@@ -6,6 +7,7 @@ pub mod cmd_restore;
 pub mod cmd_run;
 pub mod cmd_show;
 pub mod cmd_status;
+pub mod cmd_unseal;
 pub mod cmd_verify;
 pub mod cmd_view;
 pub mod validators;
@@ -48,6 +50,7 @@ pub fn new(config_path: PathBuf) -> Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .subcommand(cmd_edit::command())
+        .subcommand(cmd_export::command())
         .subcommand(cmd_new::command())
         .subcommand(cmd_prune::command())
         .subcommand(cmd_restore::command())
@@ -55,6 +58,7 @@ pub fn new(config_path: PathBuf) -> Command {
         .subcommand(cmd_run::command())
         .subcommand(cmd_show::command())
         .subcommand(cmd_status::command())
+        .subcommand(cmd_unseal::command())
         .subcommand(cmd_verify::command())
         .subcommand(cmd_view::command())
 }

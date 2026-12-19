@@ -32,9 +32,13 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
         .get_one::<String>("config")
         .map_or_else(default_config_dir, PathBuf::from);
 
-    // Prune and status only read the configuration directory before they
-    // find the backup there: a missing one stays missing.
-    if !matches!(matches.subcommand_name(), Some("prune" | "status")) {
+    // Prune, status and export only read the configuration directory before
+    // they find the backup there, and unseal needs none: a missing one stays
+    // missing.
+    if !matches!(
+        matches.subcommand_name(),
+        Some("prune" | "status" | "export" | "unseal")
+    ) {
         fs::create_dir_all(&config_dir).with_context(|| {
             format!(
                 "failed to create config directory {}",
@@ -108,10 +112,12 @@ const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
         "edit",
         &["config", "directory", "file", "rm-dir", "rm-file"],
     ),
+    ("export", &["config", "file", "key-file", "temp-dir"]),
     ("recover", &["config"]),
     ("restore", &["config", "target", "into", "temp-dir"]),
     ("run", &["config", "temp-dir"]),
     ("prune", &["config", "s3-admin-config"]),
+    ("unseal", &["config", "sealed", "file", "key-file"]),
     ("verify", &["config", "temp-dir"]),
     ("view", &["config", "target"]),
     ("show", &["config"]),
@@ -173,6 +179,12 @@ mod tests {
             vec!["run", "n", "--temp-dir", &shaped],
             vec!["verify", "n", "--temp-dir", &url],
             vec!["view", "n", &url],
+            vec!["export", "n", &url],
+            vec!["export", "n", "/tmp/x", "--key-file", &shaped],
+            vec!["export", "n", "/tmp/x", "--temp-dir", &url],
+            vec!["unseal", &url, "/tmp/x"],
+            vec!["unseal", "/tmp/x", &shaped],
+            vec!["unseal", "/tmp/x", "/tmp/y", "--key-file", &url],
         ]
         .iter()
         .map(|line| {
@@ -249,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_leaves_a_missing_config_directory_missing() -> Result<()> {
+    fn prune_and_unseal_leave_a_missing_config_directory_missing() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let missing = tmp.path().join("missing");
         let path = missing.to_str().context("non-utf8 temp path")?;
@@ -257,6 +269,8 @@ mod tests {
             vec!["backup", "-c", path, "prune", "t"],
             vec!["backup", "-c", path, "prune", "t", "--dry-run"],
             vec!["backup", "-c", path, "status", "t"],
+            vec!["backup", "-c", path, "export", "t", "out.bkv"],
+            vec!["backup", "-c", path, "unseal", "in.bkv", "out.db"],
         ] {
             let matches = commands::new(default_config_dir()).try_get_matches_from(args)?;
             assert_eq!(resolve_config_dir(&matches)?, missing);

@@ -44,6 +44,9 @@ Implemented:
 - apply retention with `prune` and reclaim unused packs and old catalogs
 - tell whether the latest version is sealed at every destination, and what
   is missing where, with `status` (text or JSON, and an exit status for cron)
+- export a browse-only copy of a backup's history, sealed to a view key by
+  default (`export`), for a dashboard or a viewer elsewhere, and read a sealed one
+  back (`unseal`)
 
 Not implemented yet:
 
@@ -765,6 +768,108 @@ The path must be the **full absolute path** as stored (e.g.
 `/home/nbari/projects/rust`, not `/rust`); matching is exact, with no partial or
 fuzzy resolution — use the file ids for a shorter handle.
 
+Browse a backup elsewhere — in a dashboard, or a viewer of your own — from a
+browse-only export of its history:
+
+```bash
+# Sealed to the view key in a key file, made readable by you alone when missing
+backup export mybackup mybackup.bkv --key-file ~/.backup/mybackup.view
+# Look at what you are about to share: the SQLite file the sealed one holds
+backup unseal mybackup.bkv mybackup.db --key-file ~/.backup/mybackup.view
+sqlite3 mybackup.db 'SELECT count(*) FROM Entries'
+backup export mybackup v3.bkv --version 3 --key-file ~/.backup/mybackup.view
+backup export mybackup mybackup.db --plain         # the SQLite file as it is
+```
+
+The export is a new SQLite file (its own `application_id`, `bckv`, and format
+number, `PRAGMA user_version = 1`) made from one snapshot of the catalog. It
+holds, for every completed version (or the one given with `--version`), the
+paths and names of the entries as their bytes, with the spelling a listing
+gives beside those that are not plain UTF-8, their kinds, sizes, permissions,
+modification times (to the nanosecond) and file ids (those of `view` and
+`restore`), the targets of symbolic links, what a run could not read, when
+each version was started and completed, when the export was made, and which
+destinations (by number and kind) hold each version and whether it is sealed
+there. A destination is `#N` and its kind; an export of every version also
+gives the number and total length of the packs on record there, which are
+those of the whole backup as it is now, not of the versions; an export of one
+version gives 0 for both, so that they tell nothing of the history it leaves
+out. An entry is in version `v` when `first_version <= v <= last_version`;
+its path is `Dirs.path`, then `/` and `Entries.name` (the empty name is the
+directory itself); show `shown` where it is set, the bytes otherwise.
+
+What it does not hold: file content, owners, inode or device numbers, and
+**nothing of what the catalog records of destinations' addresses, of keys and
+their wraps, of markers and namespaces, or of chunk, content and pack
+identities**. What it does hold, as it is: **the names, paths and link targets
+of your files**. Whatever they spell is in the file — a source path with a user
+or host name in it, a file named after a project, a symbolic link to a
+destination (whose target is that destination's path). And beyond the tree
+itself: sizes, times to the nanosecond, the shape of the tree and its changes
+between versions tell when the machine is used and can identify known files (a
+stock file is recognised by its path and size), and the times of the runs and
+of the export are in it.
+
+The file is made new, readable and writable by you alone (mode 0600), and
+never replaces one that exists. A command that fails removes it, and says so
+when it could not (it is removed only while its name still names the file the
+command made: what took its name meanwhile is left); use the file only after
+exit status 0. A sealed export is first built as a plain SQLite file in a
+private scratch directory (`.backup-scratch-*`, yours alone, in the
+configuration directory or `--temp-dir`), removed when the command ends: a
+command that is killed can leave it there, unsealed. `export` only reads the catalog: it runs while `run` is at work
+(and leaves out the version that run has not completed), and exits with status
+75 while another command brings the catalog to a newer format.
+
+By default the export is **sealed to a view key**: 32 random bytes, unrelated
+to the recovery mnemonic. With `--key-file PATH` the key is kept in that file:
+a missing one is made, readable by you alone, with a fresh key, and one that
+group or others can reach, or that is a link, is refused; one key file can seal
+every export. Without it, a key is made for the export and printed once as 43
+characters of base64url on standard output (also with `-q`; the summary and a
+warning go to standard error). To keep a key in a file, use `--key-file`: a
+file you redirect the printed key to is made by the shell, not by `backup`,
+with your umask (commonly 022: anyone on the machine can read it), and one
+that exists keeps the mode it has.
+
+The sealed file is `backupV\0`, a version byte (1) and a 32-byte salt, then
+the export compressed as one zstd frame and sealed in ChaCha20-Poly1305 frames
+of 64 KiB, as blobs are, under HKDF-SHA256 of the view key with that salt and
+the label `backup browse export v1`; every frame's associated data is the
+41-byte header. `tests/fixtures/export/sealed-1.kat` is a known answer to test
+another implementation against.
+
+`backup unseal SEALED FILE [--key-file PATH]` writes the SQLite file a sealed
+export holds to `FILE`, byte for byte what `--plain` would have written. It
+reads the view key from the key file (which has to exist), or asks for it on
+the terminal without showing it. It reads the sealed file a frame at a time,
+so memory does not grow with the export. `FILE` is made as `export` makes its
+output (new, mode 0600, never over what exists), and it is removed again, or
+the error says it could not be, when the key does not open the file, the file
+is damaged, cut short or longer than what was sealed, or what it holds is not
+marked as an export of a format this release reads. It reads those marks in the header of the
+file and nothing else of the database: the view key seals as well as it
+opens, so a sealed file tells a holder of the key nothing about who made it,
+and a program that reads an export treats it as input from any holder of the
+key. `FILE` is written as the frames open, as `export` writes its output as
+it goes: a command that is killed leaves what it wrote so far (readable by
+you alone), and only one that exits with 0 made a whole file. It needs no
+backup, no configuration directory and no lock; it exits with 0, 1 when it
+fails, and 2 for a command line it cannot parse.
+
+What sealing does and does not do: whoever stores the sealed file (a hosted
+dashboard, its backups, its logs) cannot read it without the key, but **a web
+page you give the key to can read all of it** — sealing protects the file
+where it is stored, not from the page that opens it. `--plain` writes a file
+that whoever stores or receives it can read. Either way, look at what you share
+with `sqlite3` first (`backup unseal` for a sealed one). Nothing in a view key
+opens content or a catalog the tool trusts: the export is the only thing it
+opens. It also seals: whoever you give it to can seal a file of their own
+that opens with it. A key that leaked keeps opening what was sealed to it for as long as a
+copy exists, so delete old uploads where they are stored and seal new exports
+to a new key (a new key file, or the fresh key of each export). Write exports
+outside the backup's sources: the next run would back them up.
+
 Restore files into a directory:
 
 ```bash
@@ -1395,15 +1500,23 @@ content-decryption (private) key.
 - **What stays plaintext (by design):** file paths and names in the local
   catalog, so the metadata can be browsed. Decrypting file contents requires
   the mnemonic.
+- **What leaves the host:** only an export you make (`backup export`). The
+  tool writes it to the file you name and publishes none to a destination (a
+  file you name inside one is there). It lists the tree with its names, paths and link
+  targets as they are (whatever they spell, a destination's path included),
+  sizes and times, but no content, keys or catalog record of a destination's
+  address; sealed (the default), it is readable by whoever holds its view key,
+  plain by whoever has the file.
 - **Limitation:** because `<name>.wkey` is a persistent plaintext cache, a local
   root user can read the naming key and de-anonymize the identifiers, and could
   tag a publication head for the backup. Content still needs the mnemonic
   to decrypt. Keyring/TPM-backed key storage is future work.
 
 Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3 (keyed), and
-BIP-39. Keys, and the program's own buffers that plaintext passes through, are
-wiped from memory when they are dropped (`Zeroizing`); the buffers inside zstd
-and the state of the keyed hash are not.
+BIP-39. Keys, and the buffers that hold an opened frame or chunk, are wiped
+from memory when they are dropped (`Zeroizing`); the buffers inside zstd, the
+state of the keyed hash and the buffered readers and writers of the standard
+library (an export and an unsealed file pass through one) are not.
 
 ## Design direction
 

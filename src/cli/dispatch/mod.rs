@@ -1,4 +1,5 @@
 pub mod cmd_edit;
+pub mod cmd_export;
 pub mod cmd_new;
 pub mod cmd_prune;
 pub mod cmd_recover;
@@ -6,6 +7,7 @@ pub mod cmd_restore;
 pub mod cmd_run;
 pub mod cmd_show;
 pub mod cmd_status;
+pub mod cmd_unseal;
 pub mod cmd_verify;
 pub mod cmd_view;
 
@@ -31,7 +33,9 @@ pub fn handler(matches: &clap::ArgMatches) -> Result<Action> {
         Some("prune") => cmd_prune::dispatch(get_subcommand_matches(matches, "prune")?),
         Some("view") => cmd_view::dispatch(get_subcommand_matches(matches, "view")?),
         Some("edit") => cmd_edit::dispatch(get_subcommand_matches(matches, "edit")?),
+        Some("export") => cmd_export::dispatch(get_subcommand_matches(matches, "export")?),
         Some("restore") => cmd_restore::dispatch(get_subcommand_matches(matches, "restore")?),
+        Some("unseal") => cmd_unseal::dispatch(get_subcommand_matches(matches, "unseal")?),
         Some("verify") => cmd_verify::dispatch(get_subcommand_matches(matches, "verify")?),
         Some("recover") => cmd_recover::dispatch(get_subcommand_matches(matches, "recover")?),
 

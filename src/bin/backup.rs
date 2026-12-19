@@ -28,7 +28,9 @@ async fn run() -> Result<()> {
         Action::Run { .. } => actions::run::handle(action, globals).await?,
         Action::View { .. } => actions::view::handle(action, &globals)?,
         Action::Edit { .. } => actions::edit::handle(action, &globals)?,
+        Action::Export { .. } => actions::export::handle(action, &globals)?,
         Action::Restore { .. } => actions::restore::handle(action, &globals).await?,
+        Action::Unseal { .. } => actions::unseal::handle(action, &globals)?,
         Action::Verify { .. } => actions::verify::handle(action, &globals).await?,
         Action::Recover { .. } => actions::recover::handle(action, &globals).await?,
     }

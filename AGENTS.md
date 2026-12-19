@@ -82,6 +82,14 @@ changes. Copy rows inside the step's transaction, using a primary-key cursor
 when needed to bound memory. Derived state such as `StatCache` can be emptied
 and filled by the next run.
 
+A new catalog table or column is classified in `engine::export::inventory`
+(exported or left out, and why) in the commit that adds it; the inventory test
+fails otherwise. An export format change bumps `EXPORT_FORMAT` in
+`src/engine/export/build.rs` and adds its schema fixture
+(`tests/fixtures/export/schema-<N>.sql`, written by the ignored
+`export_write_schema_fixture` test, which refuses a changed schema at an
+existing number).
+
 ## Testing Guidelines
 
 Add focused tests near changed code. Database tests should assert version and
@@ -446,6 +454,43 @@ and a temporary file that is not published is removed), which works relative to 
 directory of the backup or replaces a link that leads to one (known by device
 and file number), and never replaces what exists unless `--overwrite` is given
 (then a file or a link, nothing else).
+
+`export` (`src/engine/export`) writes a browse-only copy of a backup's history:
+a new SQLite file with a schema and a format number of its own (`build`),
+made from one snapshot of the catalog. It opens the catalog with
+`open_to_read` (the shared reader lock, no writer lock: a run at work goes on,
+and 75 while a migration holds the reader lock) and builds the export in a
+private scratch directory through `open_work`, in one transaction, reading
+the entries through `idx_entries_path_history` a row at a time with no
+temporary b-tree (its plan test). Only columns `inventory` marks exported go
+in: no key, wrap, content or chunk id, pack name, marker identity,
+namespace, owner, inode or device number, and nothing of what the catalog
+records of a destination's address (a destination is its number and kind,
+with its pack totals in a full export and 0 in a one-version one). The
+names, paths and link targets of the user's files are exported as they are
+(whatever they spell, a destination's path included), as bytes with
+`escaped_path`'s spelling beside those that differ; the warning and the
+README say so, and what sizes and times tell. The inventory test reads
+`pragma_table_xinfo`, generated columns included. The output (and a key
+file the export makes) is `export::made::Made`: made through a descriptor
+of its directory, new, given mode 0600 whatever the umask, never replacing what exists, synced with
+that directory, and on a failure removed only through it after the name's
+device and file number match the file still held open (a name that leads
+elsewhere is left and reported; the window between that check and the
+unlink is documented there). A key made for the export is given through the
+caller's `give_key`, inside the engine, so a key that cannot be given
+removes the export by the same rule. By default it is sealed (`seal`) to a view key: 32 random bytes
+unrelated to the mnemonic (`key`), made per export and printed once, or kept
+in an owner-only key file. The envelope is `backupV\0 ‖ 1 ‖ salt`, then the
+frames of `utils::sealing` (`compressed_frames`, shared with blobs, whose
+bytes it leaves as they were) under HKDF-SHA256 of the view key and salt, the
+header as associated data; `tests/fixtures/export/sealed-1.kat` pins it.
+`unseal` (`export::unseal`) streams a sealed export through
+`seal::open_into` (the shared `Unframer`) into a `Made` file, checks its
+SQLite header for the export's `application_id` and format (the marks alone:
+a view key seals as well as it opens), and removes it on any failure it
+returns from (a killed `export` or `unseal` leaves what it wrote); it needs no configuration directory (`start` does not make
+one for it), backup or lock. No command reads an export as a catalog.
 
 The backup's X25519 keypair, naming key and catalog key are derived from its
 mnemonic with HKDF-SHA256 over the BIP-39 seed. The labels stay fixed. Random

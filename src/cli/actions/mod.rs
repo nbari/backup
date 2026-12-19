@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod export;
 pub mod new;
 pub mod prune;
 pub mod recover;
@@ -6,6 +7,7 @@ pub mod restore;
 pub mod run;
 pub mod show;
 pub mod status;
+pub mod unseal;
 pub mod verify;
 pub mod view;
 
@@ -137,6 +139,18 @@ pub enum Action {
         remove_destinations: Vec<String>,
         remove_destination_ids: Vec<i64>,
     },
+    Export {
+        name: String,
+        file: PathBuf,
+        version: Option<i64>,
+        /// Write the export without sealing it.
+        plain: bool,
+        /// Seal to the key in this file, made when it is missing.
+        key_file: Option<PathBuf>,
+        /// Where the export is made: the configuration directory when there
+        /// is none.
+        temp_dir: Option<PathBuf>,
+    },
     Restore {
         temp_dir: Option<PathBuf>,
         name: String,
@@ -156,6 +170,13 @@ pub enum Action {
         /// The generation of the publication to recover from: the latest
         /// when there is none.
         generation: Option<u64>,
+    },
+    Unseal {
+        /// The sealed export to read.
+        sealed: PathBuf,
+        file: PathBuf,
+        /// Read the view key from this file instead of asking for it.
+        key_file: Option<PathBuf>,
     },
     Verify {
         name: String,

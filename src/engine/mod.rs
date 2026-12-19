@@ -2,6 +2,7 @@ pub(crate) mod catalog_pages;
 pub mod create;
 pub(crate) mod destination;
 pub mod edit;
+pub mod export;
 pub mod lock;
 // The run starts building packs in a later step.
 pub(crate) mod pack;

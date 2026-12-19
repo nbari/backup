@@ -45,6 +45,9 @@ Three choices define it:
   rollback seen by a reader is #41). **Malicious deletion / ransomware** is to
   be resisted by an append-only credential + Object Lock (planned, #39), so a
   compromised backup runner could add but not read or destroy history (§7).
+  An export (§9) reveals the tree to whoever can read it (names, paths and
+  link targets as they are, sizes and times): sealed (the default), to
+  whoever holds its view key; plain, to whoever has the file.
 - **Out of scope:** an attacker with code execution on the trusted machine while
   a backup runs (can read the live naming key / mnemonic input). See the
   `.wkey` note in §3.
@@ -728,7 +731,9 @@ destination and `<g>.catalog` in the local publication directory.
   its generation, the latest version, the destination's identity, the
   catalog's length and hash), and the destination's marker (its identity,
   tagged). An S3 destination also holds, for a moment, the probe of a
-  create-only check. It never sees plaintext paths/names.
+  create-only check. It never sees plaintext paths/names. An export (§9) is
+  the only way paths leave the host, made by the user's command and never
+  written to a destination.
 - The local plaintext catalog is the browsable map; the encrypted copy on the
   store is what a fresh machine restores from (mnemonic + store → rebuild).
 - **Catalog upload is automatic and needs no prompt.** The catalog is a *critical
@@ -1041,16 +1046,64 @@ destination and `<g>.catalog` in the local publication directory.
   records filesystem changes continuously and digests them on a schedule/priority
   (vs. today's on-demand `run`). A future operational mode on top of the same
   data plane.
-- **Extensible catalog visibility (future):** the catalog is
-  encrypted-by-default (zero-knowledge). Leave room for an optional
-  **metadata-only view key** — a capability that unlocks the *map* (paths/names)
-  without granting content access (content stays mnemonic-only) — and for an
-  opt-in plaintext catalog where a remote browse UI is wanted.
-  **Forward-compatibility (avoid a breaking change):** the uploaded catalog
-  is in a **versioned, tagged envelope** (`backupc\0 ‖ 1 ‖ …`, built), and
-  make any view key a new **HKDF-labeled** subkey of the mnemonic seed (like the
-  naming key). Then encrypted / view-key / plaintext modes are interchangeable
-  later with no on-disk or wire-format break.
+- **Browse export and view key (built, #47):** the catalog stays
+  encrypted-by-default (zero-knowledge) at the store. A remote browse UI gets
+  a **browse export** instead (`backup export NAME FILE`, `engine::export`):
+  a new SQLite file (`application_id` `bckv`, export format 1 in
+  `user_version`, its schema fixed in `tests/fixtures/export/schema-1.sql`)
+  made from one read-only snapshot of the catalog under its reader lock. It
+  holds the tree and its history (directories, names as bytes with their
+  shown spelling, kinds, sizes, modes, mtimes, link targets, file ids, unread
+  roots), the completed versions, and per version which destinations (by
+  number and kind) hold it and whether it is sealed there. It holds no key
+  material, no content or chunk ids (their equality would tell duplicates,
+  renames and reverts), no pack names, marker identities, namespaces or
+  publication evidence, no owners, inode or device numbers, and nothing of
+  what the catalog records of a destination's address. The names, paths and
+  link targets of the user's files are exported as they are, and whatever
+  they spell is in it (a link to a destination spells its path): a browser of
+  the history shows them. Sizes, nanosecond times, the shape of the tree and
+  its changes between versions tell when the machine is used and can
+  identify known files; the times of the runs and of the export are in it.
+  The command's warning and the README say all of that. A destination's pack
+  totals are those of the whole backup, so a one-version export gives 0 for
+  them. `engine::export::inventory` classifies every catalog column,
+  generated ones included (`pragma_table_xinfo`), and its test fails on one
+  that is not.
+  The export is **sealed to a view key** by default (`--plain` writes it as it
+  is): 32 random bytes **independent of the mnemonic**, fresh per export or
+  kept in a key file the user names. The envelope is `backupV\0 ‖ 1 ‖ salt(32)`
+  and the frames of blob version 2 over one zstd frame, under
+  HKDF-SHA256(salt, view key, `backup browse export v1`), the header as
+  associated data (`tests/fixtures/export/sealed-1.kat`). An HKDF subkey of
+  the seed was rejected: it could not be revoked or rotated once typed into a
+  third party's page, making exports unattended would put it in `.wkey`, and
+  re-deriving it buys nothing while the catalog is on the host. An X25519 view
+  keypair was rejected: sealing without the view secret protects nothing on a
+  host that holds the plaintext catalog, and it would need a catalog change
+  and a mnemonic prompt for every backup. Sealing keeps the tree from whoever
+  only stores the file; a page given the key can read all of it.
+  `backup unseal` opens a sealed export into a new file, byte for byte the
+  plain export, so the user can look at what they share; it streams the
+  frames (memory is one frame and the zstd window), needs no backup, and
+  checks the marks of an export in the SQLite header (`application_id`,
+  format) before success, nothing else of the database: the key that opens
+  also seals, so a holder of the view key can seal anything, and what reads
+  an export treats it as input from any holder. It writes the file as the
+  frames open: killed, it leaves an authenticated prefix there (0600), as
+  `export` leaves a part of its output.
+  No command reads an export as a catalog, and a view key opens neither
+  content nor a catalog the tool trusts.
+  The output of `export` and `unseal` and a key file `export` makes are made
+  through a descriptor of their directory (`engine::export::made`), and on a
+  failure removed only through it, after the name's device and file number
+  were compared with the file made, whose descriptor is held until then; a
+  name that leads elsewhere is left and the failure says so. A process that
+  can write that directory can still put another file at the name between
+  the comparison and the unlink, and that file is then removed: no system
+  call unlinks a name only if it names a given file. The plain export takes the place of an opt-in plaintext
+  catalog. A new key derived from the mnemonic still gets a new HKDF label of
+  its own (like the naming key).
 - **Nice-to-have (later):** snapshot tags/labels (name a version "pre-upgrade")
   alongside numeric versions; upload throttling, retry/backoff and parallelism
   knobs; S3 storage-class / lifecycle (cold tiers).
@@ -1158,3 +1211,4 @@ This document consolidates the early design issues; each maps to a section here.
 | #8 | streaming to S3, buffer dir, split size | §6.5, §6.7 | implemented (whole-file blobs) |
 | #18 | list files with id to restore | `view`/`browse` | **implemented** |
 | #19 | back up to multiple locations (S3 + mount) | §6.7 | **implemented** |
+| #47 | browse-only export for a dashboard, view key | §9, `backup export`, `backup unseal` | **implemented** |

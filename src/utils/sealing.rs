@@ -52,7 +52,7 @@ pub const FRAME_LEN: usize = 64 * 1024;
 /// The length of the tag that ends a sealed frame.
 pub(super) const TAG_LEN: usize = 16;
 /// A sealed frame at its longest.
-const SEALED_FRAME_LEN: usize = FRAME_LEN + TAG_LEN;
+pub(crate) const SEALED_FRAME_LEN: usize = FRAME_LEN + TAG_LEN;
 /// The blob that is sealed in frames.
 pub(super) const VERSION_FRAMED: u8 = 2;
 /// `version ‖ codec`.
@@ -143,8 +143,10 @@ pub(super) fn seal_chunk_frames(
     Ok(payload)
 }
 
-/// Cuts what is written to it into frames and seals each to `out`.
-struct Frames<W: Write> {
+/// Cuts what is written to it into frames and seals each to `out`, under
+/// `key`, with the same associated data for every frame. Blobs and the
+/// export envelope share it: each gives its own key and associated data.
+pub(crate) struct Frames<W: Write> {
     out: W,
     cipher: ChaCha20Poly1305,
     aad: Vec<u8>,
@@ -155,6 +157,16 @@ struct Frames<W: Write> {
 }
 
 impl<W: Write> Frames<W> {
+    fn new(out: W, key: &[u8; 32], aad: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            out,
+            cipher: cipher_for(key)?,
+            aad,
+            counter: 0,
+            pending: Zeroizing::new(Vec::with_capacity(FRAME_LEN)),
+        })
+    }
+
     fn seal(&mut self, last: bool) -> io::Result<()> {
         let mut frame = Vec::with_capacity(self.pending.len() + TAG_LEN);
         frame.extend_from_slice(&self.pending);
@@ -171,7 +183,7 @@ impl<W: Write> Frames<W> {
     }
 
     /// Seal what is left as the last frame, and give the writer back.
-    fn finish(mut self) -> io::Result<W> {
+    pub(crate) fn finish(mut self) -> io::Result<W> {
         self.seal(true)?;
         Ok(self.out)
     }
@@ -199,6 +211,37 @@ impl<W: Write> Write for Frames<W> {
         // the last one.
         self.out.flush()
     }
+}
+
+/// A stream compressed as one zstd frame (the level and window of blob
+/// version 2), cut into frames sealed under `key` with `aad`, to `out`.
+/// Ending it takes two steps: the compression's `finish`, then the frames'.
+///
+/// # Errors
+/// Returns an error if the key is not a key or the compression cannot be set
+/// up.
+pub(crate) fn compressed_frames<W: Write>(
+    out: W,
+    key: &[u8; 32],
+    aad: Vec<u8>,
+) -> Result<zstd::stream::write::Encoder<'static, Frames<W>>> {
+    let mut encoder = zstd::stream::write::Encoder::new(Frames::new(out, key, aad)?, ZSTD_LEVEL)
+        .map_err(|err| anyhow!("compression failed: {err}"))?;
+    encoder
+        .set_parameter(CParameter::WindowLog(WINDOW_LOG))
+        .map_err(|err| anyhow!("compression failed: {err}"))?;
+    Ok(encoder)
+}
+
+/// Opens what [`compressed_frames`] sealed under `key` with `aad`, into
+/// `out`: the frames, then the one zstd frame they hold, with a window of no
+/// more than 2^[`WINDOW_LOG_MAX`] bytes.
+pub(crate) fn compressed_unframer<W: Write>(
+    out: W,
+    key: &[u8; 32],
+    aad: Vec<u8>,
+) -> io::Result<Unframer<W>> {
+    Unframer::new(out, key, aad, CODEC_ZSTD, WINDOW_LOG_MAX, None)
 }
 
 /// Associated data for the version 2 envelope's wrapped key. The label is
@@ -239,18 +282,11 @@ impl<W: Write> Sealer<W> {
         content_id: &str,
     ) -> Result<Self> {
         out.write_all(&[VERSION_FRAMED, CODEC_ZSTD])?;
-        let frames = Frames {
+        let encoder = compressed_frames(
             out,
-            cipher: cipher_for(key.as_ref())?,
-            aad: content_aad(content_id, VERSION_FRAMED, CODEC_ZSTD),
-            counter: 0,
-            pending: Zeroizing::new(Vec::with_capacity(FRAME_LEN)),
-        };
-        let mut encoder = zstd::stream::write::Encoder::new(frames, ZSTD_LEVEL)
-            .map_err(|err| anyhow!("compression failed: {err}"))?;
-        encoder
-            .set_parameter(CParameter::WindowLog(WINDOW_LOG))
-            .map_err(|err| anyhow!("compression failed: {err}"))?;
+            &key,
+            content_aad(content_id, VERSION_FRAMED, CODEC_ZSTD),
+        )?;
 
         Ok(Self {
             encoder,
@@ -494,8 +530,8 @@ impl<W: Write> Decoded<W> {
     }
 }
 
-/// Opens STREAM frames as they come, regardless of the blob header layout.
-pub(super) struct Unframer<W: Write> {
+/// Opens STREAM frames as they come, regardless of the header around them.
+pub(crate) struct Unframer<W: Write> {
     out: Decoded<W>,
     cipher: ChaCha20Poly1305,
     aad: Vec<u8>,
@@ -523,7 +559,7 @@ impl<W: Write> Unframer<W> {
         })
     }
 
-    pub(super) fn push(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn push(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             if self.pending.len() == SEALED_FRAME_LEN {
                 self.open(false)?;
@@ -570,7 +606,7 @@ impl<W: Write> Unframer<W> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> io::Result<W> {
+    pub(crate) fn finish(mut self) -> io::Result<W> {
         // A full frame is kept until more comes, so there is always one left
         // to be the last.
         if self.pending.is_empty() {
