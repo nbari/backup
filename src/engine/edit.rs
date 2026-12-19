@@ -19,7 +19,7 @@ use crate::{
         destination,
         lock::CatalogLock,
         publish::cleanup_after_edit,
-        wkey,
+        recipients, wkey,
         write::Recorder,
     },
     storage::{DestinationKind, Namespace},
@@ -62,6 +62,11 @@ pub struct EditBackupResult {
     pub destinations: Vec<String>,
     /// Removals that named nothing in the backup, as they were given.
     pub unmatched_removals: Vec<String>,
+    /// The recipients, by number.
+    pub recipients: Vec<recipients::Listed>,
+    /// The backup reference, absent without a cache. An error explains why
+    /// it is unavailable and does not change the outcome of the edit.
+    pub reference: Result<Option<String>>,
 }
 
 fn lock_for_edit(request: &EditBackupRequest, db_path: &Path) -> Result<Option<CatalogLock>> {
@@ -195,6 +200,8 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         files,
         destinations: labels(&catalog)?,
         unmatched_removals,
+        recipients: recipients::listing(&catalog)?,
+        reference: recipients::reference(&request.config_dir, &request.name, &catalog),
     })
 }
 

@@ -132,7 +132,7 @@ pub(super) async fn open(
     )?;
     let key = match wkey::load_keys(config, name, &public)? {
         Some(keys) => keys.catalog_key,
-        None => wkey::derive_keys(name, &public, ask)?.catalog_key,
+        None => wkey::derive_keys(name, &catalog, ask)?.catalog_key,
     };
     let mut entries = Vec::with_capacity(stores.len());
     for (dest, store) in destinations.into_iter().zip(stores) {

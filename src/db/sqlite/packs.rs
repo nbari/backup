@@ -43,6 +43,7 @@ CREATE TABLE KeyWraps (
     wrapped BLOB NOT NULL CHECK (length(wrapped) = 61),
     PRIMARY KEY (key_id, recipient_id)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_keywraps_recipient ON KeyWraps(recipient_id);
 
 CREATE TABLE Chunks (
     chunk_id INTEGER PRIMARY KEY,

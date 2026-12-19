@@ -14,5 +14,6 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .ok_or_else(|| anyhow!("A destination is required"))?,
         generation: matches.get_one("generation").copied(),
         at_least: matches.get_one("at-least").copied(),
+        reference: matches.get_one("reference").cloned(),
     })
 }

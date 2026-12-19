@@ -33,6 +33,7 @@ pub(crate) mod migrate;
 mod pack_supply;
 mod packs;
 mod prune;
+mod recipients;
 mod scan_files;
 mod status;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
@@ -45,6 +46,7 @@ pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, RecipientWrap, WriteIntent};
 pub(crate) use prune::PruneRecord;
 pub(crate) use prune::{OrphanSummary, PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
+pub use recipients::{Begun, Recipient, RecipientState, Unwrapped};
 pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
 pub use status::{
     CatalogStatus, Coverage, Deletes, DestinationStatus, LatestVersion, Publication,

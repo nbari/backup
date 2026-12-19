@@ -1852,6 +1852,8 @@ fn add_destination(cfg: &std::path::Path, target: &str) -> Result<()> {
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            add_recipient: None,
+            remove_recipient: None,
         },
         &GlobalArgs::new(cfg, true),
     )
@@ -1883,6 +1885,90 @@ fn check_bucket_against_record(
         .collect();
     assert_eq!(names, on_record);
     assert!(names.is_disjoint(&disk_packs(disk)?));
+    Ok(())
+}
+
+/// A recipient added to a backup kept at an S3 destination recovers it from
+/// the bucket alone, with their own phrase and the reference, and restores
+/// its file.
+#[tokio::test]
+async fn a_recipient_added_to_a_backup_in_a_bucket_recovers_it() -> Result<()> {
+    use crate::engine::{recipients, recover::Recovery};
+    use zeroize::Zeroizing;
+
+    const OTHER: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"kept in a bucket")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    let request = || -> Result<RunBackupRequest> {
+        Ok(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: crate::utils::stat::Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            allow_absent: false,
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+        })
+    };
+    run(request()?).await?;
+
+    let their_key = crate::utils::crypto::content_keypair(&bip39::Mnemonic::parse_in_normalized(
+        bip39::Language::English,
+        OTHER,
+    )?)?;
+    let added = recipients::add(
+        (&cfg, "t"),
+        &crate::utils::recipient::recipient_string(&their_key.1),
+        Box::new({
+            let phrase = phrase.clone();
+            move || Ok(Zeroizing::new(phrase))
+        }),
+        &|_| {},
+    )?;
+    run(request()?).await?;
+    std::fs::remove_dir_all(&cfg)?;
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    let recovered = Recovery::begin(&other, "t")?
+        .recover_recipient(
+            &target,
+            &added.reference,
+            None,
+            || Ok(Zeroizing::new(OTHER.to_string())),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+    assert_eq!(recovered.at, target);
+    let out = tmp.path().join("out");
+    restore_version(&other, OTHER, &out, None).await?;
+    let relative = src.strip_prefix("/").unwrap_or(&src);
+    assert_eq!(
+        std::fs::read(out.join(relative).join("a.txt"))?,
+        b"kept in a bucket"
+    );
     Ok(())
 }
 

@@ -33,11 +33,11 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
         .map_or_else(default_config_dir, PathBuf::from);
 
     // Prune, status and export only read the configuration directory before
-    // they find the backup there, and unseal needs none: a missing one stays
-    // missing.
+    // they find the backup there, and unseal and recipient need none: a
+    // missing one stays missing.
     if !matches!(
         matches.subcommand_name(),
-        Some("prune" | "status" | "export" | "unseal")
+        Some("prune" | "status" | "export" | "unseal" | "recipient")
     ) {
         make_config_dir(&config_dir).with_context(|| {
             format!(
@@ -131,6 +131,7 @@ const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
     ("restore", &["config", "target", "into", "temp-dir"]),
     ("run", &["config", "temp-dir"]),
     ("prune", &["config", "s3-admin-config"]),
+    ("recipient", &["config"]),
     ("unseal", &["config", "sealed", "file", "key-file"]),
     ("verify", &["config", "temp-dir"]),
     ("view", &["config", "target"]),
@@ -419,6 +420,7 @@ mod tests {
             vec!["backup", "-c", path, "status", "t"],
             vec!["backup", "-c", path, "export", "t", "out.bkv"],
             vec!["backup", "-c", path, "unseal", "in.bkv", "out.db"],
+            vec!["backup", "-c", path, "recipient"],
         ] {
             let matches = commands::new(default_config_dir()).try_get_matches_from(args)?;
             assert_eq!(resolve_config_dir(&matches)?, missing);

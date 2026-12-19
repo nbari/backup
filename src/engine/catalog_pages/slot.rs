@@ -9,28 +9,20 @@
 //! backup's identity. A slot names no recipient; the recipient finds theirs
 //! by the wrap that opens.
 
-#[cfg(test)]
 use crate::storage::Namespace;
-#[cfg(test)]
 use crate::utils::{
     crypto::{encrypt, unwrap_key},
     tag::CatalogKey,
 };
-#[cfg(test)]
 use anyhow::{Context as _, Result};
-#[cfg(test)]
 use x25519_dalek::{PublicKey, StaticSecret};
-#[cfg(test)]
 use zeroize::Zeroizing;
 
 /// The length of a slot.
 pub(crate) const SLOT_LEN: usize = 2 * (32 + WRAPPED_LEN);
 const WRAPPED_LEN: usize = super::WRAPPED_LEN;
-#[cfg(test)]
 const LABEL: &[u8] = b"backup recipient slot v1";
-#[cfg(test)]
 const NAMING: u8 = 1;
-#[cfg(test)]
 const CATALOG: u8 = 2;
 
 /// A sealed slot, as the catalog keeps it and a head carries it.
@@ -38,13 +30,11 @@ const CATALOG: u8 = 2;
 pub(crate) struct Slot(pub(crate) [u8; SLOT_LEN]);
 
 /// The keys a slot gives its recipient.
-#[cfg(test)]
 pub(crate) struct SlotKeys {
     pub(crate) naming_key: Zeroizing<[u8; 32]>,
     pub(crate) catalog_key: CatalogKey,
 }
 
-#[cfg(test)]
 fn aad(kind: u8, namespace: &Namespace) -> Vec<u8> {
     let mut aad = Vec::with_capacity(LABEL.len() + 1 + namespace.as_str().len());
     aad.extend_from_slice(LABEL);
@@ -53,8 +43,6 @@ fn aad(kind: u8, namespace: &Namespace) -> Vec<u8> {
     aad
 }
 
-// Only tests seal and open slots until a recipient can be added.
-#[cfg(test)]
 impl Slot {
     /// Seal the naming key and the catalog key of the backup whose namespace
     /// is `namespace` to `recipient`.

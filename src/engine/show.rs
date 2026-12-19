@@ -17,6 +17,8 @@ pub struct BackupDefinition {
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub destinations: Vec<String>,
+    /// How many recipients it has, the founding one included.
+    pub recipients: usize,
 }
 
 /// List configured backups in a config directory. A backup whose catalog is
@@ -58,6 +60,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
                     directories: Vec::new(),
                     files: Vec::new(),
                     destinations: Vec::new(),
+                    recipients: 0,
                 });
                 continue;
             }
@@ -76,6 +79,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
                 .iter()
                 .map(crate::db::sqlite::Destination::label)
                 .collect(),
+            recipients: catalog.recipients()?.len(),
         });
     }
 

@@ -2,6 +2,7 @@ pub mod cmd_edit;
 pub mod cmd_export;
 pub mod cmd_new;
 pub mod cmd_prune;
+pub mod cmd_recipient;
 pub mod cmd_recover;
 pub mod cmd_restore;
 pub mod cmd_run;
@@ -53,6 +54,7 @@ pub fn new(config_path: PathBuf) -> Command {
         .subcommand(cmd_export::command())
         .subcommand(cmd_new::command())
         .subcommand(cmd_prune::command())
+        .subcommand(cmd_recipient::command())
         .subcommand(cmd_restore::command())
         .subcommand(cmd_recover::command())
         .subcommand(cmd_run::command())

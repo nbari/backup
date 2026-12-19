@@ -18,12 +18,7 @@
 //!
 //! [`backup_keys`]: crate::utils::crypto::backup_keys
 
-use crate::utils::{
-    crypto::{Identity, backup_keys},
-    format::escaped_path,
-    hash::open_plain,
-    tag::CatalogKey,
-};
+use crate::utils::{crypto::Identity, format::escaped_path, hash::open_plain, tag::CatalogKey};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
 use bip39::{Language, Mnemonic};
@@ -262,11 +257,12 @@ impl From<CachedKeys> for Keys {
     }
 }
 
-/// The keys of the backup `name`, from its cache, or from the recovery phrase
-/// that `ask` gives when there is no cache: the phrase is taken only if the
-/// public key it gives is the catalog's, and then the keys it gives are cached.
-/// A cache that is damaged, of another backup, or that others can read is an
-/// error, not a miss. Called under the backup's lock.
+/// The keys of the backup `name`, from its cache, or from the phrase that
+/// `ask` gives when there is no cache: the founding phrase, or that of any
+/// active recipient. The phrase is taken only if the recipient it names is
+/// one of this backup, and then the keys it gives are cached, bound to the
+/// backup's public key. A cache that is damaged, of another backup, or that
+/// others can read is an error, not a miss. Called under the backup's lock.
 ///
 /// # Errors
 /// Returns an error if there is no such backup, if its catalog or the cache
@@ -285,14 +281,15 @@ pub fn unlock(
     }
     // The catalog is opened first: one of another format is told as such,
     // whatever the cache holds.
-    let public_key = crate::db::sqlite::SqliteCatalog::open_to_read(&db_file)?.public_key()?;
+    let catalog = crate::db::sqlite::SqliteCatalog::open_to_read(&db_file)?;
+    let public_key = catalog.public_key()?;
 
     remove_leftover(config_dir, name)?;
     if let Some(keys) = load_keys(config_dir, name, &public_key)? {
         return Ok(Keys::from(keys));
     }
 
-    let keys = derive_keys(name, &public_key, ask)?;
+    let keys = derive_keys(name, &catalog, ask)?;
 
     write_keys(
         config_dir,
@@ -314,38 +311,33 @@ pub(crate) fn preview_keys(
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<Keys> {
     let path = config_dir.join(format!("{name}.db"));
-    let public_key = crate::db::sqlite::SqliteCatalog::open_to_read(&path)?.public_key()?;
+    let catalog = crate::db::sqlite::SqliteCatalog::open_to_read(&path)?;
+    let public_key = catalog.public_key()?;
     if let Some(keys) = load_keys(config_dir, name, &public_key)? {
         return Ok(keys.into());
     }
-    let keys = derive_keys(name, &public_key, ask)?;
+    let keys = derive_keys(name, &catalog, ask)?;
     Ok(Keys {
         naming_key: std::sync::Arc::new(keys.naming_key),
         catalog_key: std::sync::Arc::new(keys.catalog_key),
     })
 }
 
-/// Derive the identity of the backup in memory, checking the mnemonic
-/// against the catalog. The private key the phrase gives is not needed here
-/// and is dropped at once.
+/// Derive the identity of the backup `catalog` is of in memory, from the
+/// phrase of its founding recipient or of any active recipient (see
+/// [`crate::engine::recipients::unlock`]). The private key the phrase gives
+/// is not needed here and is dropped at once.
 pub(crate) fn derive_keys(
     name: &str,
-    public_key: &PublicKey,
+    catalog: &crate::db::sqlite::SqliteCatalog,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<Identity> {
     let phrase = ask()?;
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
         .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
-    let keys = backup_keys(&mnemonic)?;
-    // The bytes are compared: two encodings of one point compare equal as
-    // keys, and a key is wrapped to the bytes on record.
-    if keys.public_key.as_bytes() != public_key.as_bytes() {
-        return Err(anyhow!(
-            "Incorrect mnemonic: could not unlock backup \"{name}\""
-        ));
-    }
-
-    Ok(keys.identity)
+    Ok(crate::engine::recipients::unlock(catalog, &mnemonic, name)?
+        .keys
+        .identity)
 }
 
 /// The keys in the cache of a test backup, checked against the public key of

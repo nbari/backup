@@ -33,8 +33,9 @@ use crate::{
     },
     engine::{
         catalog_pages::{
-            head::{EARLIER_FORMAT_LEN, HEAD_LENGTHS, Head},
+            head::{EARLIER_FORMAT_LEN, HEAD_LENGTHS, Head, unauthenticated_slots},
             recovery::assemble,
+            slot::Slot,
         },
         create::{Staging, check_name, directory_of, ensure_names_free, put_in_place},
         destination::{MarkerVerdict, judge_marker},
@@ -48,8 +49,9 @@ use crate::{
         ObjectKey, OtherLength, Store, local::LocalStore, spool::Scratch,
     },
     utils::{
-        crypto::{BackupKeys, Identity, backup_keys},
+        crypto::{BackupKeys, Identity, backup_keys, content_keypair},
         format::escaped_path,
+        recipient::Reference,
     },
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -58,6 +60,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 /// A recovery that may go ahead: the name is free, and held.
@@ -240,14 +243,58 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
+        self.recover_with(from, None, selection, phrase, confirm)
+            .await
+    }
+
+    /// Recover as a recipient: their own phrase and the backup reference
+    /// their phrase was given. The reference names the backup (its founding
+    /// public key) and commits to its keys, so a recipient can tell the
+    /// genuine backup from one a writer to the destination made up. Nothing
+    /// else of the founding phrase is needed: the head carries the slot that
+    /// gives the naming key and the catalog key.
+    ///
+    /// # Errors
+    /// Returns what [`Self::recover`] returns, and what a reference that is
+    /// not one, a head with no slot this phrase opens, or one that offers
+    /// keys other than the reference's returns.
+    pub async fn recover_recipient(
+        self,
+        from: &str,
+        reference: &str,
+        selection: impl Into<Selection>,
+        phrase: impl FnOnce() -> Result<Zeroizing<String>>,
+        confirm: impl FnOnce(&Trusted) -> Result<bool>,
+    ) -> Result<Recovered> {
+        self.recover_with(from, Some(reference), selection, phrase, confirm)
+            .await
+    }
+
+    async fn recover_with(
+        self,
+        from: &str,
+        reference: Option<&str>,
+        selection: impl Into<Selection>,
+        phrase: impl FnOnce() -> Result<Zeroizing<String>>,
+        confirm: impl FnOnce(&Trusted) -> Result<bool>,
+    ) -> Result<Recovered> {
         let selection = selection.into();
         selection.asked_within()?;
         let (kind, from) = place_of(from)?;
         let from = from.as_str();
+        let reference = reference.map(Reference::parse).transpose()?;
         let phrase = phrase()?;
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
             .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
-        let keys = backup_keys(&mnemonic)?;
+        drop(phrase);
+        let (keys, expect) = keys_for(
+            kind,
+            from,
+            selection.generation,
+            &mnemonic,
+            reference.as_ref(),
+        )
+        .await?;
         // Held until the catalog is in place: no other recovery here looks
         // for the catalogs of the backup, under any name, meanwhile.
         let _recovering = lock_directory(&self.config_dir)?;
@@ -260,7 +307,7 @@ impl Recovery {
             ));
         }
 
-        let mut found = Found::at(kind, from, selection.generation, &keys).await?;
+        let mut found = Found::at(kind, from, selection.generation, &keys, expect).await?;
         // Before anything is staged: a catalog below what the operator knows
         // was published is not one to look at further.
         selection.reached(from, found.head.generation.get())?;
@@ -756,6 +803,129 @@ async fn marker_at(store: &Store, kind: DestinationKind, from: &str) -> Result<V
     ))
 }
 
+/// The recipient `row` has to be active in the catalog recovered, and the
+/// slot it holds has to give the keys this recovery was given: the catalog
+/// of a removed recipient, or one that holds other keys, is not this
+/// backup's.
+fn ensure_recipient_is_active(
+    row: &crate::db::sqlite::Recipient,
+    opened: &crate::engine::catalog_pages::slot::SlotKeys,
+    keys: &BackupKeys,
+) -> Result<()> {
+    use crate::db::sqlite::RecipientState;
+    anyhow::ensure!(
+        row.state == RecipientState::Active,
+        "Head names a catalog this phrase cannot open: the recipient is {} in it",
+        row.state.word()
+    );
+    anyhow::ensure!(
+        *opened.naming_key == *keys.naming_key
+            && opened.catalog_key.as_bytes() == keys.catalog_key.as_bytes(),
+        "Head names a catalog this phrase cannot open: the keys it holds for this recipient are \
+         other than those the destination gave"
+    );
+    Ok(())
+}
+
+/// The keys a recovery with `mnemonic` reads with, and the recipient the
+/// recovered catalog must have active (none for the founding phrase). Without
+/// a reference the phrase is the founding one and derives the keys. With one,
+/// the founding phrase of the backup it names still derives them, checked
+/// against the reference; any other phrase is a recipient's, which gives no
+/// keys of its own: the head at the destination carries the slot it opens,
+/// and the reference says those are the keys of this backup.
+async fn keys_for(
+    kind: DestinationKind,
+    from: &str,
+    generation: Option<u64>,
+    mnemonic: &Mnemonic,
+    reference: Option<&Reference>,
+) -> Result<(BackupKeys, Option<PublicKey>)> {
+    let Some(reference) = reference else {
+        return Ok((backup_keys(mnemonic)?, None));
+    };
+    let (_, own) = content_keypair(mnemonic)?;
+    if own.as_bytes() != reference.public_key().as_bytes() {
+        let keys = recipient_keys(kind, from, generation, mnemonic, reference).await?;
+        return Ok((keys, Some(own)));
+    }
+    let keys = backup_keys(mnemonic)?;
+    anyhow::ensure!(
+        reference.matches(&keys.naming_key, keys.catalog_key.as_bytes()),
+        "This founding phrase gives other keys than the reference commits to: refusing (the \
+         reference was altered)"
+    );
+    Ok((keys, None))
+}
+
+/// The keys of the backup a recipient recovers: their own phrase opens one
+/// of the slots the head at `from` carries, which gives the naming key and
+/// the catalog key. The reference says those are the keys of this backup;
+/// one that gives other keys is refused.
+///
+/// # Errors
+/// Returns an error if the destination cannot be opened, no head is there,
+/// the head is not of a length a head can have, no slot opens with the
+/// phrase (with the message the design gives for a head published before
+/// the recipient was added), or the keys it gives do not match the reference.
+async fn recipient_keys(
+    kind: DestinationKind,
+    from: &str,
+    generation: Option<u64>,
+    mnemonic: &Mnemonic,
+    reference: &Reference,
+) -> Result<BackupKeys> {
+    let namespace = Namespace::of(reference.public_key());
+    let store = Store::open(kind, from, &namespace)
+        .map_err(|err| anyhow!("{from}: {err:#}"))?
+        .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?;
+    let store = store.pinned().await.map_err(|err| {
+        anyhow!(
+            "No backup of this reference is at {from} (another backup's, or a disk that is not \
+             mounted): {err:#}"
+        )
+    })?;
+    let generation = match generation {
+        Some(asked) => Generation::new(asked)?,
+        None => store
+            .highest()
+            .await?
+            .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?,
+    };
+    let bytes = store
+        .get_small(&ObjectKey::Head(generation), &HEAD_LENGTHS)
+        .await
+        .map_err(|err| anyhow!("{from}: head {generation}: {err:#}"))?;
+    let slots = unauthenticated_slots(&bytes)?;
+    let (private_key, _) = content_keypair(mnemonic)?;
+    let opened = slots
+        .iter()
+        .find_map(|slot| slot.open(&private_key, &namespace).ok())
+        .ok_or_else(|| {
+            anyhow!(
+                "Head {generation} at {from} has no slot this phrase opens: it was published \
+                 before this recipient was added, the recipient was removed, or this phrase is \
+                 for a different backup. If the publication predates the add, a successful new \
+                 publication there can help; running again will not help with a different \
+                 backup's phrase"
+            )
+        })?;
+    if !reference.matches(&opened.naming_key, opened.catalog_key.as_bytes()) {
+        return Err(anyhow!(
+            "The keys {from} offers for this phrase do not match the reference: refusing \
+             (another backup's keys, or a destination that was tampered with)"
+        ));
+    }
+    Ok(BackupKeys {
+        identity: Identity {
+            public_key: *reference.public_key(),
+            naming_key: opened.naming_key,
+            catalog_key: opened.catalog_key,
+        },
+        private_key,
+    })
+}
+
 /// What the marker at an S3 target on record says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Probed {
@@ -1023,10 +1193,13 @@ impl Drop for ReaderStaging {
     }
 }
 
-/// Stage a newer authenticated image for a reader that still needs content.
+/// Stage a newer authenticated image for a reader that still needs content:
+/// the catalog is opened with the private key of the recipient it was
+/// recovered as.
 pub(in crate::engine) async fn stage_reader_image(
     store: &Store,
-    keys: &BackupKeys,
+    keys: &Identity,
+    private_key: &StaticSecret,
     temp_dir: &Path,
     version: i64,
     head: Head,
@@ -1041,8 +1214,8 @@ pub(in crate::engine) async fn stage_reader_image(
         let file = assemble(
             store,
             head,
-            &keys.identity,
-            &keys.private_key,
+            keys,
+            private_key,
             &scratch,
             staging.directory()?.database_file()?,
         )
@@ -1129,6 +1302,9 @@ struct Found {
     binding: Binding,
     /// The store it was read through, held to it.
     store: Store,
+    /// The recipient this recovery is as, when it is as one: the recovered
+    /// catalog must have it active, with the same keys.
+    expect: Option<PublicKey>,
     /// The generation of a head there newer than the one recovered by, when
     /// an older one was asked for and the newest there is a head of this
     /// destination.
@@ -1170,6 +1346,7 @@ impl Found {
         from: &str,
         generation: Option<u64>,
         keys: &Identity,
+        expect: Option<PublicKey>,
     ) -> Result<Self> {
         let namespace = Namespace::of(&keys.public_key);
         let store = Store::open(kind, from, &namespace)
@@ -1225,6 +1402,7 @@ impl Found {
             ident,
             binding,
             store,
+            expect,
             newer,
             head,
             head_digest,
@@ -1313,6 +1491,24 @@ impl Found {
             return Err(anyhow!(
                 "the recovered catalog is not of this recovery phrase"
             ));
+        }
+        if let Some(expect) = self.expect {
+            // A recipient recovers as one: the catalog has to have it, active,
+            // with the keys this one was given.
+            let row = catalog.recipient(&expect)?.ok_or_else(|| {
+                anyhow!(
+                    "Head {} names a catalog this phrase cannot open: the recipient is not in \
+                     it (it was removed, or it is another backup's catalog)",
+                    self.head.generation
+                )
+            })?;
+            let slot = row
+                .slot
+                .context("the catalog has a recipient without a slot")?;
+            let opened = Slot(slot)
+                .open(&keys.private_key, &Namespace::of(&keys.public_key))
+                .context("the recipient's slot in the catalog does not open with this phrase")?;
+            ensure_recipient_is_active(&row, &opened, keys)?;
         }
         catalog.check()?;
         catalog.destinations()
@@ -1693,6 +1889,35 @@ mod tests {
     };
     use crate::utils::hash::BlobDigest;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn an_invalid_reference_is_refused_without_asking_for_a_phrase() -> Result<()> {
+        let root = TempRoot::new()?;
+        let from = root.path().to_str().context("destination path")?;
+        for (reference, diagnosis) in [
+            ("backup-ref-00", "characters long"),
+            ("backup-recipient-00", "not a backup reference"),
+        ] {
+            let asked = std::cell::Cell::new(false);
+            let result = Recovery::begin(root.path(), "t")?
+                .recover_recipient(
+                    from,
+                    reference,
+                    Selection::default(),
+                    || {
+                        asked.set(true);
+                        Err(anyhow!("unexpected phrase prompt"))
+                    },
+                    |_| Err(anyhow!("unexpected confirmation")),
+                )
+                .await;
+            assert!(!asked.get(), "{reference}: asked for the phrase");
+            let error = result.err().context("an invalid reference was accepted")?;
+            assert!(error.to_string().contains(diagnosis), "{error:#}");
+            assert!(!root.path().join("t.db").exists());
+        }
+        Ok(())
+    }
 
     struct Fixture {
         tmp: TempRoot,
@@ -2506,7 +2731,16 @@ mod tests {
             .await?;
         let ident = read_marker(&keys.catalog_key, &marker)?;
         let (head, _) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
-        let Err(err) = stage_reader_image(&store, &keys, &fx.cfg, 1, head, CATALOG_FORMAT).await
+        let Err(err) = stage_reader_image(
+            &store,
+            &keys.identity,
+            &keys.private_key,
+            &fx.cfg,
+            1,
+            head,
+            CATALOG_FORMAT,
+        )
+        .await
         else {
             anyhow::bail!("The reader used another format");
         };
@@ -2889,7 +3123,7 @@ mod tests {
             .dest(0)?
             .to_str()
             .ok_or_else(|| anyhow!("destination path"))?;
-        let mut found = Found::at(DestinationKind::Filesystem, from, Some(1), &keys).await?;
+        let mut found = Found::at(DestinationKind::Filesystem, from, Some(1), &keys, None).await?;
         assert!(found.advance(&keys).await?);
         assert_eq!(found.head.generation.get(), 2);
         assert!(!found.advance(&keys).await?);
@@ -2934,7 +3168,8 @@ mod tests {
         let (head, _) = read_head(&store, &keys, ident, Generation::new(2)?).await?;
         let image = stage_reader_image(
             &store,
-            &keys,
+            &keys.identity,
+            &keys.private_key,
             &fx.cfg,
             1,
             head,
@@ -2978,7 +3213,8 @@ mod tests {
             pause.clone(),
             stage_reader_image(
                 &store,
-                &keys,
+                &keys.identity,
+                &keys.private_key,
                 &fx.cfg,
                 1,
                 head,

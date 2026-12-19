@@ -16,6 +16,9 @@ Implemented:
 - create named backup definitions
 - generate a BIP-39 recovery mnemonic and derive the backup's keys from it
   (the catalog stores the recipient public key and wrapped pack keys)
+- more than one recipient (at most 16): co-owners with phrases of their own,
+  each of whom can recover and restore the backup alone (see
+  [Recipients](#recipients))
 - track configured files and directories
 - scan the filesystem
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
@@ -91,7 +94,8 @@ through its canonical form (`--rm-dir ./src`, or the symlink you added). A
 removal that matches nothing is reported and changes nothing. After editing,
 directories are collapsed to non-overlapping parents and any file now covered by
 a directory is dropped — the same rules `new` applies. Running `edit mybackup`
-with no flags just prints the current configuration.
+with no flags prints the current configuration, with the recipients and the
+backup reference (see [Recipients](#recipients)).
 
 Run a backup:
 
@@ -245,9 +249,9 @@ the pack maps and keys needed to restore it. The version is then sealed there. `
 `view` and `restore` show it for the version they are asked about:
 
 ```text
-Stored 2 pack(s).
-  /mnt/disk-a: 2 pack(s) stored, version 3 can be recovered from here alone
-  /mnt/disk-b: 0 pack(s) stored, version 3 can be recovered from here alone
+Stored 1 pack(s).
+  /mnt/disk-a: 1 pack(s) stored, version 1 can be recovered from here alone, catalog generation 1
+  /mnt/disk-b: 1 pack(s) stored, version 1 can be recovered from here alone, catalog generation 1
 ```
 
 Every run publishes the catalog at each destination it could use, once the
@@ -855,7 +859,8 @@ backup prune mybackup --keep-last 3 --keep-daily 7
 
 Live prune locks the backup, checks every destination's marker and latest
 head, and proves deletion rights before making changes. It uses the key
-cache, or asks for the recovery mnemonic if the cache is missing. It
+cache, or asks for the recovery mnemonic (the founding one, or that of an
+active recipient) if the cache is missing. It
 settles stopped pack writes, publications and earlier prune work first. It checks that
 each destination has enough data for the versions to keep. If retiring a
 pack would leave it short, prune copies the needed chunks into new packs
@@ -1069,7 +1074,9 @@ access append-only and run prune with access that lifts the restriction.
 ### Recovering a backup
 
 When the catalog is lost with the host or the configuration directory, one
-destination and the recovery phrase are enough to get the backup back.
+destination and the founding recovery phrase are enough to get the backup
+back. An [added recipient](#recovering-as-a-recipient) also needs the
+backup reference.
 An explicit generation must still have its head at the destination. Prune
 can remove older heads.
 
@@ -1259,7 +1266,8 @@ retention rule.
 Routine runs read the local `<name>.wkey` cache and need no secret, so they work
 unattended (for example from `cron`). If that cache file is missing, `run` (and
 `verify --repair`) asks for the recovery mnemonic, takes it only if it is the
-backup's, and writes the cache again. A cache that is damaged or belongs to
+phrase of a recipient of the backup (the founding one, or one that is active;
+see [Recipients](#recipients)), and writes the cache again. A cache that is damaged or belongs to
 another backup, or one that others can read, is refused with a message that
 says to remove it (the phrase gives it again). A run
 never stores a `.wkey` file of the configuration directory, even when that
@@ -1309,6 +1317,270 @@ Preview a run without updating metadata:
 ```bash
 backup run mybackup --dry-run
 ```
+
+### Recipients
+
+A backup can have more than one recipient: at most 16, the founding one
+(whose phrase `backup new` printed) included. Each recipient has a phrase
+of their own, and any one of them can recover the backup's catalog from a
+destination and restore its files alone, without anyone else's phrase.
+
+A recipient is a co-owner of the backup, not a reader. Every recipient
+holds the backup's catalog key and naming key: the founding phrase derives
+them, and every other recipient gets them in a **slot** sealed to their
+phrase. With their phrase a recipient can restore, recover, run the
+backup, repair it, prune it, change its destinations, and add or remove
+recipients. Nothing of it is read-only. The founding recipient differs in
+two ways only: its public key is the backup's identity (it names the
+backup's directory at every destination, and the key cache is bound to
+it), and it cannot be removed.
+
+#### Adding a recipient
+
+The recipient makes their phrase and their recipient string on their own
+machine:
+
+```bash
+backup recipient --new
+```
+
+```text
+Your recovery phrase is:
+
+[ desert palm evil short another nasty minimum filter flame cake endorse cup ]
+...
+Please write this down and store it in a safe place.
+
+backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186
+Give this line to the owner of the backup. Keep your phrase offline; never type it on their machine.
+```
+
+`--new` makes a new 12-word phrase, prints it once, then prints its
+recipient string. Without `--new`, `backup recipient` asks for a phrase
+the recipient already has, on the terminal (it is not shown as it is
+typed), and prints its recipient string. It needs no backup, no
+configuration directory and no lock, and writes nothing. The recipient
+string tells only the public key of the phrase, and carries a check that
+catches a mistyped string. With `-q` the advice line is left out.
+
+The owner adds the recipient by that string:
+
+```bash
+backup edit docs --add-recipient backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186
+```
+
+```text
+Enter the recovery phrase of an active recipient of "docs" (yours, not the new recipient's):
+Recipient added: backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186
+A recipient is a co-owner of the backup: with their phrase and the reference below, they can recover and restore it, run it, and add or remove recipients.
+Pack objects were not changed. The recipient can recover from a destination after a fresh catalog publication succeeds there (about 308.00 KiB). `backup run`, `backup verify --repair` or a live `backup prune` can publish it.
+They keep their own phrase. Send them only this reference:
+backup-ref-3c50845e3b76f3caaf258130eaa875108da404f3b610b7c1512254a2a39f34424420b284d1aa8eb0130f231cbecf3fbee8b21c0c
+```
+
+The phrase asked for is that of an active recipient (the founding one, or
+another one that is active), never the new recipient's: it opens the pack
+keys so that they can be wrapped to the new recipient. The phrase of a
+recipient that is still being added or is being removed is refused, and so
+is one that gives other keys than the key cache holds. The add works
+under the backup's lock, so a `run` started meanwhile exits with status
+75, as with any other writer. It does three things, each committed on its
+own:
+
+1. It makes the recipient's row, with the slot sealed to them, as being
+   added. From then on a run wraps its new pack keys to that recipient
+   too, but its heads do not carry the slot yet.
+2. It wraps every live pack key to the recipient, 1,024 keys per
+   transaction, and shows how many it has wrapped. No pack object is read
+   or sent again: the wraps are rows of the catalog.
+3. It makes the recipient active. Every destination is then owed a fresh
+   publication, one that inherits no catalog piece from an earlier one,
+   and a publication that was pending (sealed without the recipient) is
+   given up.
+
+An add that is stopped (killed, a power cut) keeps what it committed.
+`backup edit NAME` lists the recipient as `(being added, unfinished: run
+the same edit again)`, and the same command, with a phrase again, goes on
+where it stopped: keys that already have a wrap for the recipient are
+skipped.
+
+The slot becomes available at each destination only after a fresh catalog
+publication succeeds there. Use `backup run` or `backup verify --repair`
+to publish it; a live `backup prune` can also publish it. A disk that is
+away gets the slot after it is admitted and the publication succeeds.
+Send the recipient only the backup reference. They keep their own phrase
+and never need to share it with you.
+
+`--add-recipient` and `--rm-recipient` are commands of their own: given
+with another change of `edit`, or together, they are a usage error
+(status 2). A backup has at most 16 recipients, counting those being added
+or removed; a 17th is refused.
+
+`backup edit NAME` with no change lists the recipients, each by its
+recipient string and its state, and the backup reference:
+
+```text
+  Recipients:
+  ├── backup-recipient-3c50845e3b76f3caaf258130eaa875108da404f3b610b7c1512254a2a39f34421fecdce3 (founding)
+  └── backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186 (active)
+  Reference: backup-ref-3c50845e3b76f3caaf258130eaa875108da404f3b610b7c1512254a2a39f34424420b284d1aa8eb0130f231cbecf3fbee8b21c0c
+```
+
+The reference is read from the key cache. Without the cache it says
+`Reference: needs the key cache (run the backup once)`. `backup show`
+prints the number of recipients of each backup (`Recipients: 2`).
+
+#### Recovering as a recipient
+
+A recipient keeps, apart from any host of the backup:
+
+- their phrase, offline;
+- the backup reference (`backup-ref-...`) the owner gave them, which
+  `backup edit NAME --add-recipient` and `backup edit NAME` print. It is
+  not secret: it names the backup (its founding public key) and commits to
+  its catalog key and naming key without telling them;
+- a destination of the backup: a disk they can mount, or its S3 target
+  (`s3://host/bucket/prefix`) and, for S3, an entry for that host in s3m's
+  `config.yml` with keys that can read the bucket. Recovery and restore
+  write nothing at a destination.
+
+To recover, give the name to recover under, the destination and the
+reference, then the phrase when it is asked for:
+
+```bash
+backup recover docs --from /tmp/recipients-demo/disk-b --reference backup-ref-3c50845e3b76f3caaf258130eaa875108da404f3b610b7c1512254a2a39f34424420b284d1aa8eb0130f231cbecf3fbee8b21c0c
+```
+
+```text
+Enter the recovery phrase of a recipient of "docs":
+About to install the catalog of "docs" from /tmp/recipients-demo/disk-b:
+  catalog generation 2, latest version 2, completed 2026-12-19 18:08:00 UTC (by the backup host's clock)
+  completed versions: 2
+  other destinations on record:
+    /tmp/recipients-demo/disk-a: newest head generation 2 (the same catalog)
+Nothing here proves this is the newest catalog: a destination can show an older one.
+If you noted a generation while the backup was healthy, recover with --at-least GENERATION.
+Install it? Type yes to continue:
+```
+
+Before anything is installed, the recovery checks, in this order:
+
+1. The reference: a recipient string given in its place, or a malformed
+   reference, is refused before the phrase is asked for.
+2. The head: the backup's directory at the destination is found from the
+   founding public key in the reference, and its newest head (or the one
+   of `--generation N`) is read. The phrase has to open one of the slots
+   it carries. When none opens, recovery is refused:
+
+   ```text
+   Error: Head 1 at /tmp/recipients-demo/disk-b has no slot this phrase opens: it was published before this recipient was added, the recipient was removed, or this phrase is for a different backup. If the publication predates the add, a successful new publication there can help; running again will not help with a different backup's phrase
+   ```
+
+3. The keys: the catalog key and the naming key the slot gives have to be
+   those the reference commits to. Otherwise: `The keys ... offers for
+   this phrase do not match the reference: refusing (another backup's
+   keys, or a destination that was tampered with)`. A slot can be sealed
+   to a public key by anyone; only the reference tells the backup's own.
+4. Then everything a founding recovery checks, with those keys: the
+   marker, the head's tag (which covers every slot), the manifest and the
+   pieces (whose key is wrapped to each active recipient), the assembled
+   catalog, and that its public key is the one in the reference.
+5. The recovered catalog has to list the recipient as active, with a slot
+   that gives the same keys. Otherwise: `Head N names a catalog this
+   phrase cannot open: ...`.
+6. The witnesses are checked before the report and question. After the
+   answer, they are checked again unless you chose `--generation`.
+   With `--at-least` there is no question, but the second check still
+   runs when no generation was specified. See
+   [Recovering a backup](#recovering-a-backup) for the source rechecks.
+
+The recovery installs the catalog and the same key cache a founding
+recovery installs. `restore` then asks for the recipient's phrase, and the
+backup can be run from there once the former host's scheduled runs are
+stopped (a backup has one writer). The founding phrase is taken with
+`--reference` too, and is then checked against the reference. Without
+`--reference` the phrase is taken as the founding one: a recipient's phrase
+is then refused, since the backup it would name is not at the
+destination.
+
+#### Removing a recipient
+
+```bash
+backup edit docs --rm-recipient backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186
+```
+
+```text
+Removed: backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186. It is no longer given new keys.
+Newly sealed chunks and new catalogs are not sealed to that phrase. Reused pack keys and inherited catalog pieces can still be readable. Removing is not revocation: the recipient keeps what they could read before and the keys that authenticate catalogs. Use a new phrase for a separate backup with different keys.
+```
+
+No phrase is needed. The recipient is set as being removed, and from then
+on no new pack key, catalog piece, manifest or head is sealed to it, and a
+publication that was pending (sealed with its slot) is given up. Then its
+wraps are deleted, 1,024 keys per transaction, and last its row. A removal
+that is stopped goes on when the same command is given again. Removing a
+recipient that is still being added abandons the add. The founding
+recipient cannot be removed (its phrase is the backup's identity). A
+removal owes no publication: the next run publishes as usual, and its
+heads carry no slot for the removed recipient.
+
+**Removing a recipient is not revocation.** It does not take back
+anything the recipient could read, nor the keys they hold:
+
+- They keep the catalog key and the naming key. With the catalog key they
+  can still tag heads and catalogs that every other recipient's `recover`
+  accepts (see [Security model](#security-model)).
+- They can still recover from heads published while they were active:
+  those heads carry their slot, the catalogs those heads name are wrapped
+  to them, and those catalogs hold a wrap of every live pack key of that
+  time for them. A chunk sealed before the removal keeps its pack key when
+  a repair or a prune copies it into another pack, so they can open that
+  chunk wherever it goes. Anything they copied stays theirs: a catalog
+  they recovered earlier still restores its versions from the destinations
+  while the packs are there.
+- What the removal does give: new pack keys are not wrapped to them, so
+  chunks first sealed after it, and catalogs published after it, are not
+  readable with their phrase. A catalog piece that a later publication
+  inherits from an earlier one stays wrapped to them, but holds only pages
+  of that earlier catalog.
+
+A run never deletes a head. At each destination, `prune` checks the two
+retained publications before deleting eligible older heads and counts a
+head as removed only after it confirms deletion. It then sweeps old
+catalog objects that no kept head needs. As long as a head with the
+removed recipient's slot and the catalog objects it names are still
+available, they can recover it with `--generation`. In the example above,
+after the removal and one more run:
+
+```bash
+backup recover docs --from /tmp/recipients-demo/disk-a --reference backup-ref-3c50845e3b76f3caaf258130eaa875108da404f3b610b7c1512254a2a39f34424420b284d1aa8eb0130f231cbecf3fbee8b21c0c
+```
+
+```text
+Error: Head 3 at /tmp/recipients-demo/disk-a has no slot this phrase opens: it was published before this recipient was added, the recipient was removed, or this phrase is for a different backup. If the publication predates the add, a successful new publication there can help; running again will not help with a different backup's phrase
+```
+
+while the same command with `--generation 2` installs the catalog of
+generation 2.
+
+To exclude someone from future backups, make a separate backup with a new
+phrase (`backup new`) and run it. The new backup has different keys. If
+you no longer need the old backup, remove it by hand: its files in the
+configuration directory and what it holds at each destination. The old
+keys still work on any copies the recipient made and on retained objects
+they could read and can still fetch.
+
+#### Recipient commands
+
+| Command | What it does |
+|---|---|
+| `backup recipient` | Asks for your phrase and prints its recipient string. Writes nothing. |
+| `backup recipient --new` | Makes a new 12-word phrase, prints it once, then its recipient string. |
+| `backup edit NAME --add-recipient RECIPIENT` | Adds a recipient by their string; asks for the phrase of an active recipient. Goes on with a stopped add. |
+| `backup edit NAME --rm-recipient RECIPIENT` | Removes a recipient by their string; asks for no phrase. Not revocation. Goes on with a stopped removal. |
+| `backup edit NAME` | Lists the recipients with their states, and the backup reference while the key cache is there. |
+| `backup recover NAME --from DEST --reference REFERENCE` | Recovers as a recipient, with their own phrase. |
+| `backup show` | Prints `Recipients: N` for each backup. |
 
 ### Rotating disks
 
@@ -1681,7 +1953,13 @@ backup export mybackup mybackup.bkv --key-file ~/.backup/mybackup.view
 backup unseal mybackup.bkv mybackup.db --key-file ~/.backup/mybackup.view
 sqlite3 mybackup.db 'SELECT count(*) FROM Entries'
 backup export mybackup v3.bkv --version 3 --key-file ~/.backup/mybackup.view
-backup export mybackup mybackup.db --plain         # the SQLite file as it is
+backup export mybackup mybackup-plain.db --plain   # use a new path; never overwrites
+```
+
+The last command reports, for example:
+
+```text
+Exported versions 1 to 3 of mybackup (3 versions, 4 entries) to mybackup-plain.db: 40960 bytes.
 ```
 
 The export is a new SQLite file (its own `application_id`, `bckv`, and format
@@ -1785,8 +2063,10 @@ backup restore mybackup /home/user/docs --into /tmp/restored  # a directory, or 
 
 `restore` asks for the recovery mnemonic, on the terminal. It needs nothing else
 that is secret: not the naming-key cache, and nothing that is not in the catalog
-and at the destinations. A mnemonic that is not the backup's is refused before
-a pack is read or anything is created in the directory restored into.
+and at the destinations. The phrase is the founding one or that of a recipient
+that is active in the catalog (see [Recipients](#recipients)). Any other phrase,
+or that of a recipient being added or removed, is refused before a pack is read
+or anything is created in the directory restored into.
 
 Each file is written below the directory given with `--into` (`-C`) at its
 **whole original path**: `/home/user/docs/a.txt` becomes
@@ -2111,24 +2391,24 @@ differ.
 
 ```text
 Backup "mybackup": not ok
-Catalog format:       45
+Catalog format:       46
 Versions:             2 completed, 0 pruned
-Latest version:       2, completed 2026-12-18 20:46:50 UTC (0s ago)
+Latest version:       2, completed 2026-12-19 19:02:30 UTC (0s ago)
 
 Destination 1: /mnt/a (disk)
   Enrolled:           yes
   Latest held:        2
-  Latest sealed:      2, completed 2026-12-18 20:46:50 UTC
+  Latest sealed:      2, completed 2026-12-19 19:02:30 UTC
   Version 2:          held, sealed
-  Packs:              2 (126 B)
+  Packs:              2 (117 B)
   Catalog:            credited generation 2
 
 Destination 2: /mnt/b (disk)
   Enrolled:           yes
   Latest held:        1
-  Latest sealed:      1, completed 2026-12-18 20:46:40 UTC
+  Latest sealed:      1, completed 2026-12-19 19:02:30 UTC
   Version 2:          not held: 1 chunk(s) (292.97 KiB) owed, 1 chunk(s) (2.15 KiB) held
-  Packs:              1 (62 B)
+  Packs:              1 (53 B)
   Catalog:            credited generation 1, publication owed
 
 Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there
@@ -2187,15 +2467,15 @@ output stays empty:
   "reasons": [
     "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there"
   ],
-  "catalog_format": 45,
+  "catalog_format": 46,
   "versions": {
     "completed": 2,
     "pruned": 0
   },
   "latest": {
     "version": 2,
-    "completed_at": "2026-12-18T20:46:50Z",
-    "completed_at_unix": 1797626810,
+    "completed_at": "2026-12-19T19:02:30Z",
+    "completed_at_unix": 1797706950,
     "age_seconds": 0
   },
   "destinations": [
@@ -2212,7 +2492,7 @@ output stays empty:
       "owed_bytes": 0,
       "held_chunks": null,
       "held_bytes": null,
-      "packs": { "count": 2, "bytes": 126 },
+      "packs": { "count": 2, "bytes": 117 },
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
       "catalog": {
@@ -2245,7 +2525,7 @@ output stays empty:
       "owed_bytes": 300000,
       "held_chunks": 1,
       "held_bytes": 2200,
-      "packs": { "count": 1, "bytes": 62 },
+      "packs": { "count": 1, "bytes": 53 },
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
       "catalog": {
@@ -2329,15 +2609,18 @@ catalog pieces and manifests of envelope format 2, and no other format. A
 backup made by an earlier release (0.5.0 included) cannot be opened by this
 one: every command refuses its catalog (format 45 or older) with a message
 that says so (`show` lists the backup with that message, beside the others).
-`backup recover` refuses a destination whose head or catalog objects are of
-an earlier format and installs nothing: it names the format of a catalog
-piece or manifest, and of a head of format 2 (the head of 0.5.0), and it
-refuses the whole-catalog head of releases before paged publication with
-"recovery needs a paged publication". `run`, `verify` and `prune` refuse a
-head of an earlier format by its length, as a head they cannot read, without
-naming its format. A catalog of 0.5.0 left in the configuration directory
-does not stop the recovery of another backup there, and stops the recovery
-of its own backup (that would make two catalogs of one backup). Make such a backup again with `backup new` and `backup run`; keep
+`backup recover` refuses earlier formats and installs nothing. It names
+the unsupported format of a catalog piece or manifest. The authenticated
+head reader (used first with the founding phrase) also reads a 145-byte
+head and names format 2 (the head of 0.5.0) when refusing it. It refuses a
+113-byte whole-catalog head with "recovery needs a paged publication".
+Recovery with an added recipient's phrase reads slots first and accepts
+only current head lengths in that read, so both older heads instead give
+a length error. `run`, `verify` and `prune` also refuse those heads by
+length without naming their format. A catalog of 0.5.0 left in the
+configuration directory does not stop recovery of another backup there,
+but stops recovery of its own backup (that would make two catalogs of one
+backup). Make such a backup again with `backup new` and `backup run`; keep
 the earlier release for as long as you need what it wrote. A newer format
 needs a newer release.
 
@@ -2497,6 +2780,61 @@ content-decryption (private) key.
   recipient keypair, the naming key and the catalog key. The catalog stores
   the recipient's public key and the wrapped pack keys. The private key is
   derived transiently from the mnemonic.
+- **Recipients:** every other recipient has a phrase of their own, from
+  which the same labels derive their own X25519 keypair (their naming and
+  catalog keys from it are not used). The catalog records each recipient's
+  public key. Every pack key is wrapped to every recipient that is active
+  or being added, and the key of each catalog piece and manifest is wrapped
+  to every active recipient. Each recipient but the founding one has a
+  **slot**: the backup's naming key and catalog key, each wrapped to that
+  recipient's public key, kept in the catalog and carried in every head.
+  So every recipient can restore, recover, run, repair, prune and change
+  the recipients: each one is a co-owner, and nothing of it is read-only.
+  A backup host still never holds a private key, the founding one or any
+  other; adding a recipient needs the phrase of an active one, because
+  only a private key opens the pack keys that are wrapped again.
+- **Backup reference:** `backup-ref-...`, the backup's founding public key
+  and a 16-byte commitment to its naming key and catalog key. It is not
+  secret. A recipient recovers with it: anyone can seal a slot to a public
+  key, so a destination could offer a recipient other keys, and the
+  reference is how the recovery tells the backup's own keys and refuses
+  others. A recipient string (`backup-recipient-...`) is a public key with
+  a check; it tells nothing else.
+- **Removing a recipient is not revocation.** The removed recipient keeps
+  the catalog key and the naming key, and can still open retained heads
+  with their slot, the catalogs those heads name, every pack key wrapped
+  to them then, and anything they copied.
+  New pack keys are not wrapped to them, and catalogs published after the
+  removal are not sealed to them, though reused pack keys and inherited
+  catalog pieces can still be readable. A separate backup made with a
+  new phrase has different keys; it does not invalidate old keys or
+  copies. See [Removing a recipient](#removing-a-recipient) for when
+  `prune` removes old heads.
+- **A recipient with write access to a destination** holds the catalog
+  key, so it can publish there a head and catalog that the other
+  recipients' fresh `recover` takes (a forged catalog at a higher
+  generation), a head without another recipient's slot (that recipient
+  cannot recover from it, and recovers with `--generation` or from another
+  destination), or a head that makes the writer's runs refuse that
+  destination. A writer trusts its own catalog over the destinations, so
+  this does not change it. Recovery and restore write nothing at a
+  destination, so give recipients who are not the writer credentials that
+  can only read (an S3 key with `s3:GetObject` and `s3:ListBucket`, a
+  read-only mount). Heads that a recipient can check but not make
+  (signatures) are not implemented.
+- **A holder of the routine S3 key** (without the catalog key) can read
+  the heads and their slots, which open only for their recipients, and
+  learns the number of recipients: a head is 146 bytes plus 186 per slot,
+  and a catalog piece or manifest carries one wrap per active recipient.
+  It cannot change, remove, add or reorder a slot in a head that
+  authenticates (the head's tag covers every slot, and a head copied to
+  another generation's name is refused). It can replace an existing head
+  only where create-only is not enforced. Even with a create-only policy,
+  it can take an unused future head name and block publication at that
+  generation. A recovery from such a head is refused, never given other
+  keys (the reference check). Trying an earlier generation with
+  `--generation` or another destination helps only if a usable copy is
+  still there.
 - **Naming key:** keys the BLAKE3 content identifiers, so the ids stored in the
   catalog are opaque to anyone without it (no known-file confirmation, no
   cross-backup correlation).

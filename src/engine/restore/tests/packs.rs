@@ -1279,11 +1279,12 @@ pub(in crate::engine::restore) fn read_context<'a>(
     sources: &'a [Source],
 ) -> Result<Context<'a>> {
     let catalog = fx.catalog()?;
-    let (private_key, naming_key) = keys_of(&catalog, &fx.mnemonic, "t")?;
+    let (identity, private_key, _) = keys_of(&catalog, &fx.mnemonic, "t")?;
+    let naming_key = std::sync::Arc::new(identity.naming_key.clone());
     let keys = crate::engine::restore::packs::PackKeys::new(catalog.public_key()?);
     Ok(Context {
         catalog: std::sync::Mutex::new(catalog),
-        mnemonic: &fx.mnemonic,
+        identity,
         temp_dir: &fx.cfg,
         private_key,
         naming_key,

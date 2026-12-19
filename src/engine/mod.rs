@@ -9,6 +9,7 @@ pub(crate) mod pack;
 pub mod prune;
 pub(crate) mod publish;
 pub mod published;
+pub mod recipients;
 pub mod recover;
 pub mod restore;
 #[cfg(test)]

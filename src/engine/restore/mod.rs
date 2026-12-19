@@ -27,7 +27,7 @@ use crate::{
     engine::view::{Reading, ViewTarget, parse_target, path_named},
     storage::{DestinationKind, Namespace, Store},
     utils::{
-        crypto::backup_keys,
+        crypto::Identity,
         format::escaped_path,
         hash::ContentId,
         stat::{Attributes, Special},
@@ -326,7 +326,9 @@ struct Source {
 /// What restoring a content needs.
 struct Context<'a> {
     catalog: Mutex<SqliteCatalog>,
-    mnemonic: &'a Mnemonic,
+    /// The backup's identity, and the recipient's own private key: the
+    /// phrase may be any active recipient's.
+    identity: Identity,
     temp_dir: &'a Path,
     private_key: StaticSecret,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
@@ -439,7 +441,10 @@ pub async fn restore(
     // Each hard-link set can hold a file and directory open on each volume.
     crate::engine::walk::raise_descriptor_limit();
 
-    let (private_key, naming_key) = keys_of(&catalog, mnemonic, &name)?;
+    // A wrap is selected by the recipient the phrase is of (`own`), which
+    // is the backup's founding one only for the founding phrase.
+    let (identity, private_key, own) = keys_of(&catalog, mnemonic, &name)?;
+    let naming_key = Arc::new(identity.naming_key.clone());
     let temp_dir = options.temp_dir.as_deref().unwrap_or(&config_dir);
     let mut report = RestoreReport {
         version,
@@ -496,12 +501,12 @@ pub async fn restore(
 
     let context = Context {
         catalog: Mutex::new(catalog),
-        mnemonic,
+        identity,
         temp_dir,
         private_key,
         naming_key,
         sources: &sources,
-        keys: packs::PackKeys::new(public_key),
+        keys: packs::PackKeys::new(own),
         output,
         root: &root,
         kept_out: &kept_out,
@@ -564,22 +569,20 @@ fn finish_scratch<T>(
     restored
 }
 
-/// The keys a restore of backup `name` reads with: from `mnemonic`, which
-/// has to be the backup's.
+/// The keys a restore of backup `name` reads with: the backup's identity, the
+/// private key of the phrase and the recipient it is of. The phrase is the
+/// founding one, or that of an active recipient, whose slot it opens.
 fn keys_of(
     catalog: &SqliteCatalog,
     mnemonic: &Mnemonic,
     name: &str,
-) -> Result<(StaticSecret, Arc<Zeroizing<[u8; 32]>>)> {
-    let keys = backup_keys(mnemonic)?;
-    // The bytes are compared: two encodings of one point compare equal as
-    // keys, and a key is wrapped to the bytes on record.
-    if keys.public_key.as_bytes() != catalog.public_key()?.as_bytes() {
-        return Err(anyhow!(
-            "Incorrect mnemonic: it is not the one of backup \"{name}\"."
-        ));
-    }
-    Ok((keys.private_key, Arc::new(keys.identity.naming_key)))
+) -> Result<(Identity, StaticSecret, x25519_dalek::PublicKey)> {
+    let unlocked = crate::engine::recipients::unlock(catalog, mnemonic, name)?;
+    Ok((
+        unlocked.keys.identity,
+        unlocked.keys.private_key,
+        unlocked.own,
+    ))
 }
 
 /// The `files` and `specials` that are not below a directory that could not

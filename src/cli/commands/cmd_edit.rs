@@ -2,9 +2,48 @@ use crate::cli::commands::validators;
 use clap::{Arg, ArgAction, Command, value_parser};
 use std::path::PathBuf;
 
+/// The arguments a change of recipients cannot be given with: it is a
+/// command of its own.
+const NOT_WITH_RECIPIENTS: [&str; 7] = [
+    "directory",
+    "file",
+    "to",
+    "rm-dir",
+    "rm-file",
+    "rm-to",
+    "rm-id",
+];
+
+/// What `edit --help` says: the recipients and what they can do.
+const LONG_ABOUT: &str = "Edit a backup configuration: add or remove directories, files, destinations and \
+             recipients. Without a change, show the configuration, the recipients and the \
+             backup reference.\n\n\
+             A recipient is a co-owner of the backup, not a reader: with their own phrase and \
+             the backup reference, they can recover the catalog from a destination and \
+             restore, and they hold the keys that name content and authenticate catalogs, with \
+             which they can also run the backup, publish its catalog and add or remove \
+             recipients. A backup has at most 16 recipients, the founding one included.\n\n\
+             --add-recipient takes the line `backup recipient` printed on the recipient's own \
+             machine, and asks for the phrase of an active recipient (yours), never theirs. \
+             Every live pack key is wrapped to them; no pack object is sent again. They can \
+             recover from a destination once a fresh catalog publication succeeds there. \
+             `backup run`, `backup verify --repair` or a live `backup prune` can publish it. \
+             Send them only the backup reference; they keep their own phrase.\n\n\
+             --rm-recipient stops giving that recipient new keys. Removing is not revocation: \
+             it can still read what it could before, and it keeps the keys that authenticate \
+             catalogs. A separate backup made with a new phrase has different keys; it \
+             does not invalidate old keys or copies. The founding recipient cannot be \
+             removed.\n\n\
+             A change of recipients that is stopped goes on when the same command is given \
+             again.";
+
 pub fn command() -> Command {
     Command::new("edit")
-        .about("Edit a backup configuration (add or remove directories, files and destinations)")
+        .about(
+            "Edit a backup configuration (add or remove directories, files, destinations and \
+             recipients)",
+        )
+        .long_about(LONG_ABOUT)
         .arg(
             Arg::new("name")
                 .help("Name of the backup configuration")
@@ -67,6 +106,27 @@ pub fn command() -> Command {
                 )
                 .value_parser(value_parser!(i64).range(1..)),
         )
+        .arg(
+            Arg::new("add-recipient")
+                .long("add-recipient")
+                .value_name("RECIPIENT")
+                .help(
+                    "Add a recipient by the line `backup recipient` printed for them \
+                     (backup-recipient-...); asks for the phrase of an active recipient",
+                )
+                .conflicts_with_all(NOT_WITH_RECIPIENTS)
+                .conflicts_with("rm-recipient"),
+        )
+        .arg(
+            Arg::new("rm-recipient")
+                .long("rm-recipient")
+                .value_name("RECIPIENT")
+                .help(
+                    "Stop giving a recipient new keys, by their line (backup-recipient-...); \
+                     this is not revocation",
+                )
+                .conflicts_with_all(NOT_WITH_RECIPIENTS),
+        )
 }
 
 #[cfg(test)]
@@ -77,6 +137,39 @@ mod tests {
 
     fn matches_for(args: &[&str]) -> Result<clap::ArgMatches> {
         Ok(command().try_get_matches_from(args)?)
+    }
+
+    /// A change of recipients is a command of its own: given with another
+    /// change, or both at once, it is a usage error.
+    #[test]
+    fn a_change_of_recipients_stands_alone() -> Result<()> {
+        let matches = matches_for(&["edit", "demo", "--add-recipient", "backup-recipient-00"])?;
+        assert_eq!(
+            matches
+                .get_one::<String>("add-recipient")
+                .map(String::as_str),
+            Some("backup-recipient-00")
+        );
+        matches_for(&["edit", "demo", "--rm-recipient", "backup-recipient-00"])?;
+        for args in [
+            vec!["edit", "demo", "--add-recipient", "r", "--to", "/mnt/a"],
+            vec!["edit", "demo", "--rm-recipient", "r", "--rm-id", "3"],
+            vec![
+                "edit",
+                "demo",
+                "--add-recipient",
+                "r",
+                "--rm-recipient",
+                "s",
+            ],
+        ] {
+            let err = command()
+                .try_get_matches_from(&args)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("{args:?} was taken"))?;
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        Ok(())
     }
 
     #[test]

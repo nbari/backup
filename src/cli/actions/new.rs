@@ -62,7 +62,10 @@ fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
     Ok(())
 }
 
-fn print_recovery_phrase(out: &mut impl Write, recovery_phrase: &str) -> std::io::Result<()> {
+pub(crate) fn print_recovery_phrase(
+    out: &mut impl Write,
+    recovery_phrase: &str,
+) -> std::io::Result<()> {
     let words: Vec<&str> = recovery_phrase.split_whitespace().collect();
 
     writeln!(out, "Your recovery phrase is:\n")?;

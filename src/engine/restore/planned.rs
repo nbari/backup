@@ -14,7 +14,6 @@ use crate::{
         scratch::ScratchDirectory,
     },
     storage::{BlobStore, spool::Scratch},
-    utils::crypto::backup_keys,
 };
 use anyhow::{Context as _, Result};
 use std::{
@@ -225,7 +224,7 @@ impl Execution<'_, '_> {
         reads: &mut packs::Reads<'_, '_>,
         version: i64,
     ) -> Result<Option<bool>> {
-        let keys = backup_keys(self.context.mnemonic)?;
+        let keys = &self.context.identity;
         let mut candidates = Vec::new();
         for source in self.context.sources {
             #[cfg(test)]
@@ -239,7 +238,7 @@ impl Execution<'_, '_> {
                         .find(|dest| dest.id == source.id)
                         .and_then(|dest| dest.ident);
                     if let Some(ident) = ident {
-                        match read_head(&source.store, &keys, ident, head).await {
+                        match read_head(&source.store, keys, ident, head).await {
                             Ok((head, _)) => candidates.push((head, source)),
                             Err(err) => tracing::debug!(destination = %source.name, error = %err,
                                 "cannot authenticate newer restore catalog"),
@@ -263,7 +262,8 @@ impl Execution<'_, '_> {
             }
             let found = stage_reader_image(
                 &source.store,
-                &keys,
+                keys,
+                &self.context.private_key,
                 self.context.temp_dir,
                 version,
                 head,

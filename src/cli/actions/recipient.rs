@@ -1,0 +1,140 @@
+use crate::{
+    cli::{
+        actions::{Action, new::print_recovery_phrase},
+        globals::GlobalArgs,
+    },
+    utils::{crypto::content_keypair, recipient::recipient_string},
+};
+use anyhow::{Result, anyhow};
+use bip39::{Language, Mnemonic};
+use std::io::Write;
+use zeroize::Zeroizing;
+
+/// What the recipient is told to do with the line.
+const ADVICE: &str = "Give this line to the owner of the backup. Keep your phrase offline; \
+                      never type it on their machine.";
+
+/// Handle the recipient action.
+///
+/// # Errors
+/// Returns an error if the phrase cannot be asked for or is not one, or the
+/// output cannot be written.
+pub fn handle(action: &Action, globals: &GlobalArgs) -> Result<()> {
+    if let Action::Recipient { new } = action {
+        handle_to(
+            *new,
+            globals.quiet,
+            &mut std::io::stdout().lock(),
+            ask_own_phrase,
+        )?;
+    }
+    Ok(())
+}
+
+/// Print the recipient string of the phrase `ask` gives, or of a new phrase
+/// (printed first) when `new`. Only the public key of the phrase is derived:
+/// a recipient's phrase is a phrase of its own.
+fn handle_to(
+    new: bool,
+    quiet: bool,
+    out: &mut impl Write,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<()> {
+    let phrase = if new {
+        let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
+        let phrase = Zeroizing::new(mnemonic.to_string());
+        print_recovery_phrase(out, &phrase)?;
+        writeln!(out)?;
+        phrase
+    } else {
+        ask()?
+    };
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
+        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+    let (_, public_key) = content_keypair(&mnemonic)?;
+    writeln!(out, "{}", recipient_string(&public_key))?;
+    if !quiet {
+        writeln!(out, "{ADVICE}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn ask_own_phrase() -> Result<Zeroizing<String>> {
+    rpassword::prompt_password("Enter your recovery phrase: ")
+        .map(Zeroizing::new)
+        .map_err(|err| {
+            anyhow!(
+                "The recovery phrase could not be asked for ({err}): run `backup recipient` \
+                 from a terminal, or `backup recipient --new` to make a phrase"
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::recipient::parse_recipient;
+
+    const PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    fn given(phrase: &str) -> impl FnOnce() -> Result<Zeroizing<String>> {
+        let phrase = Zeroizing::new(phrase.to_string());
+        move || Ok(phrase)
+    }
+
+    /// The string printed is the recipient string of the phrase given, and
+    /// the phrase is not printed.
+    #[test]
+    fn the_string_of_the_phrase_is_printed_and_not_the_phrase() -> Result<()> {
+        let mut out = Vec::new();
+        handle_to(false, false, &mut out, given(PHRASE))?;
+        let out = String::from_utf8(out)?;
+        let mut lines = out.lines();
+        let line = lines.next().ok_or_else(|| anyhow!("nothing printed"))?;
+        let (_, public_key) =
+            content_keypair(&Mnemonic::parse_in_normalized(Language::English, PHRASE)?)?;
+        assert_eq!(parse_recipient(line)?, public_key);
+        assert_eq!(lines.next(), Some(ADVICE));
+        assert!(!out.contains("legal"), "{out}");
+
+        // Quiet: the line alone.
+        let mut quiet = Vec::new();
+        handle_to(false, true, &mut quiet, given(PHRASE))?;
+        assert_eq!(String::from_utf8(quiet)?, format!("{line}\n"));
+        Ok(())
+    }
+
+    /// A new phrase is printed once, and the string printed is its own.
+    #[test]
+    fn a_new_phrase_is_printed_with_its_string() -> Result<()> {
+        let mut out = Vec::new();
+        handle_to(true, true, &mut out, || Err(anyhow!("not asked")))?;
+        let out = String::from_utf8(out)?;
+        let phrase = out
+            .lines()
+            .find_map(|line| line.strip_prefix("[ ")?.strip_suffix(" ]"))
+            .ok_or_else(|| anyhow!("no phrase printed: {out}"))?;
+        assert_eq!(phrase.split_whitespace().count(), 12);
+        let (_, public_key) =
+            content_keypair(&Mnemonic::parse_in_normalized(Language::English, phrase)?)?;
+        let line = out
+            .lines()
+            .find(|line| line.starts_with("backup-recipient-"))
+            .ok_or_else(|| anyhow!("no recipient string: {out}"))?;
+        assert_eq!(parse_recipient(line)?, public_key);
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_not_a_phrase_is_refused() {
+        let mut out = Vec::new();
+        let err = handle_to(false, false, &mut out, given("not a phrase at all"));
+        assert!(
+            err.is_err_and(|err| err.to_string() == "Invalid recovery mnemonic"),
+            "a phrase that is not one was taken"
+        );
+        assert_eq!(out, b"");
+    }
+}

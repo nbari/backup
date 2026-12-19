@@ -2,6 +2,7 @@ pub mod edit;
 pub mod export;
 pub mod new;
 pub mod prune;
+pub mod recipient;
 pub mod recover;
 pub mod restore;
 pub mod run;
@@ -143,6 +144,10 @@ pub enum Action {
         remove_files: Vec<PathBuf>,
         remove_destinations: Vec<String>,
         remove_destination_ids: Vec<i64>,
+        /// A recipient to add, by its recipient string.
+        add_recipient: Option<String>,
+        /// A recipient to remove, by its recipient string.
+        remove_recipient: Option<String>,
     },
     Export {
         name: String,
@@ -178,6 +183,12 @@ pub enum Action {
         /// The generation the catalog recovered must reach: below it nothing
         /// is installed, and once it is reached nothing is asked.
         at_least: Option<u64>,
+        /// The backup reference a recipient is given with their phrase.
+        reference: Option<String>,
+    },
+    Recipient {
+        /// Make a new phrase instead of asking for one.
+        new: bool,
     },
     Unseal {
         /// The sealed export to read.

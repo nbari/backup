@@ -21,6 +21,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         from,
         generation,
         at_least,
+        reference,
     } = action
     else {
         return Ok(());
@@ -32,32 +33,30 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         generation,
         at_least,
     };
-    let recovered = recovery
-        .recover(
-            &from,
-            selection,
-            move || {
-                rpassword::prompt_password(format!("Enter the recovery mnemonic for \"{asked}\": "))
-                    .map(Zeroizing::new)
-                    .map_err(|err| {
-                        anyhow!(
-                            "The recovery mnemonic could not be asked for ({err}): recover from a \
-                         terminal"
-                        )
-                    })
-            },
-            move |trusted| {
-                let console = Console {
-                    out_is_terminal: std::io::stdout().is_terminal(),
-                    out: std::io::stdout().lock(),
-                    err: std::io::stderr().lock(),
-                    quiet,
-                };
-                confirm_on(console, &shown, trusted, Tty::open)
-            },
-        )
-        .await
-        .inspect_err(|err| told_before_refusal(&mut std::io::stderr().lock(), err))?;
+    let recovered = match &reference {
+        Some(reference) => {
+            recovery
+                .recover_recipient(
+                    &from,
+                    reference,
+                    selection,
+                    ask(&asked, true),
+                    confirm_shown(&shown, quiet),
+                )
+                .await
+        }
+        None => {
+            recovery
+                .recover(
+                    &from,
+                    selection,
+                    ask(&asked, false),
+                    confirm_shown(&shown, quiet),
+                )
+                .await
+        }
+    }
+    .inspect_err(|err| told_before_refusal(&mut std::io::stderr().lock(), err))?;
     // Found only in the look after the answer: told also to a quiet command.
     warn_damaged(
         &mut std::io::stderr().lock(),
@@ -72,6 +71,38 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Ask for the phrase to recover with: the founding recipient's, or that of
+/// any recipient.
+fn ask(name: &str, recipient: bool) -> impl FnOnce() -> Result<Zeroizing<String>> + '_ {
+    let what = if recipient {
+        format!("Enter the recovery phrase of a recipient of \"{name}\": ")
+    } else {
+        format!("Enter the recovery mnemonic for \"{name}\": ")
+    };
+    move || {
+        rpassword::prompt_password(what)
+            .map(Zeroizing::new)
+            .map_err(|err| {
+                anyhow!(
+                    "The recovery phrase could not be asked for ({err}): recover from a terminal"
+                )
+            })
+    }
+}
+
+/// Ask whether to install what a recovery is about to trust.
+fn confirm_shown(shown: &str, quiet: bool) -> impl FnOnce(&Trusted) -> Result<bool> + '_ {
+    move |trusted| {
+        let console = Console {
+            out_is_terminal: std::io::stdout().is_terminal(),
+            out: std::io::stdout().lock(),
+            err: std::io::stderr().lock(),
+            quiet,
+        };
+        confirm_on(console, shown, trusted, Tty::open)
+    }
 }
 
 /// Where a recovery tells what it is about to trust: standard output (`out`,

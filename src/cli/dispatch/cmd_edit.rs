@@ -51,5 +51,8 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .unwrap_or_default()
             .copied()
             .collect(),
+
+        add_recipient: matches.get_one::<String>("add-recipient").cloned(),
+        remove_recipient: matches.get_one::<String>("rm-recipient").cloned(),
     })
 }

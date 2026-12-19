@@ -90,7 +90,12 @@ impl PackKey {
         Zeroizing::new(*blake3::keyed_hash(&self.bytes, &input).as_bytes())
     }
 
-    fn wrap(&self, recipient: &PublicKey) -> Result<PackKeyWrap> {
+    /// Wrap this key to `recipient`: a new pack's, or one unwrapped with
+    /// another recipient's private key, for a recipient being added.
+    ///
+    /// # Errors
+    /// Returns an error if the wrapping fails.
+    pub fn wrap(&self, recipient: &PublicKey) -> Result<PackKeyWrap> {
         let aad = [PACK_KEY_LABEL, &self.id].concat();
         let (wrapped, ephemeral_public_key) = encrypt(&self.bytes, recipient, &aad)?;
         Ok(PackKeyWrap {

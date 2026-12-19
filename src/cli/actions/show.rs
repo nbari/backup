@@ -36,6 +36,11 @@ pub fn handle(globals: &GlobalArgs) -> Result<()> {
             print_targets("Destinations", &backup.destinations, 2);
         }
 
+        if backup.note.is_none() {
+            println!();
+            println!("  Recipients: {}", backup.recipients);
+        }
+
         if backup_iter.peek().is_some() {
             println!();
         }

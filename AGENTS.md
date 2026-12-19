@@ -15,7 +15,7 @@ with shared modules exported from `src/lib.rs`.
   on its way, the filesystem backend, and the S3 backend (`storage::s3`, on
   s3m-core).
 - `src/utils`: crypto, chunk encodings, catalog framing and tags, hashing,
-  formatting, and small helpers.
+  recipient strings and backup references, formatting, and small helpers.
 
 Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
@@ -74,11 +74,13 @@ format of each is read and written. An envelope of another format is
 refused by its format byte. A head is refused by its length first:
 admission, verify and prune read only the lengths of a head of format 3
 (`HEAD_LENGTHS`) and refuse any other as a head they cannot read, without
-naming a format. Only recovery names an earlier head: it also reads the 145
+naming a format. The authenticated recovery reader also reads the 145
 bytes of a head of format 2 (`EARLIER_FORMAT_LEN`, 0.5.0) to refuse it by
-that format, and a 113-byte whole-file head is refused as "recovery needs
-a paged publication". A head of a length of format 3 with another format
-byte is refused by that byte. Keep the catalog mark, `Config(name, value)`
+that format, and refuses a 113-byte whole-file head as "recovery needs
+a paged publication". Recovery with an added recipient's phrase reads
+slots first and accepts only `HEAD_LENGTHS` in that read, so it refuses
+both older heads by length. A head of a length of format 3 with another
+format byte is refused by that byte. Keep the catalog mark, `Config(name, value)`
 and the base64 encoding of its 32-byte `public_key` fixed so recovery can
 identify other backups across releases: `recovery_public_key` reads them
 from every marked catalog of format `IDENTITY_FORMAT` (45, the first with
@@ -621,13 +623,58 @@ one for it), backup or lock. No command reads an export as a catalog.
 
 The backup's X25519 keypair, naming key and catalog key are derived from its
 mnemonic with HKDF-SHA256 over the BIP-39 seed. The labels stay fixed. Random
-pack keys are wrapped to the public key and stored as wraps in the catalog.
-The catalog holds the recipient's public key. `{name}.wkey` (`src/engine/wkey.rs`) caches
-the naming key and the catalog key, bound to the public key, written to a new
+pack keys are wrapped to every recipient being added or active and stored as
+wraps in the catalog.
+The catalog holds each recipient's public key. `{name}.wkey` (`src/engine/wkey.rs`) caches
+the naming key and the catalog key, bound to the founding public key, written to a new
 file and renamed under the lock; only a missing cache is a miss, and a run never
 scans a `.wkey` of the configuration directory. Catalog tags (`utils::tag`) are
 keyed BLAKE3 over length-prefixed fields and are compared only through their
 own `verify`.
+
+A backup has at most 16 recipients (`MAX_RECIPIENTS`), each with a phrase of
+its own; every recipient is a co-owner, never a reader. The strings are in
+`utils::recipient` (the recipient string `backup-recipient-`, a public key and
+a 4-byte check; the backup reference `backup-ref-`, the founding public key, a
+16-byte commitment to the naming and catalog keys, and a check; neither is
+secret, neither is taken for the other, and a refusal never quotes what was
+given), the slot in `catalog_pages::slot` (186 bytes: the naming key and the
+catalog key wrapped to the recipient, bound to the namespace; it names no
+recipient), the rows in `db::sqlite::recipients` (`Recipients.state` and
+`slot`, catalog format 46) and the commands in `engine::recipients` (`add`,
+`remove`, `unlock`, `listing`, `reference`) and `backup recipient`
+(`src/cli/actions/recipient.rs`). The founding recipient is the row without a
+slot: it is `Config.public_key`, always `active`, and cannot be removed.
+Another row is `adding` (its slot made, its wraps being written; new pack keys
+are wrapped to it, heads carry no slot for it), `active` (owed a wrap of every
+live key, `check` refuses a catalog where one lacks it; every publication is
+sealed to it and carries its slot), or `removing` (given nothing new, its
+wraps being deleted). A new pack key is wrapped to every `adding` or `active`
+recipient (`WRAP_RECIPIENTS`); a publication is sealed to the `active` ones,
+the founding one first, with the slots of the others in `recipient_id` order
+(`publication_recipients`, read once when the attempt is made). An add asks
+for the phrase of an active recipient (never the new one's), makes the row,
+rewraps a `PAGE` (1,024) of live keys per transaction, and activates once no
+live key lacks a wrap (`FIRST_UNWRAPPED`); activation owes every enrolled,
+attached destination a fresh publication and cancels every pending attempt.
+A removal asks for no phrase, sets `removing` (cancelling pending attempts
+when the row was active), deletes the wraps a page of keys at a time, then the
+row. Each step is one transaction; the same command resumes a stopped one, and
+a removal of an `adding` row abandons the add. Removing is not revocation
+(`NOT_REVOCATION`): never word it as more. A publication's head is made once
+with the slots of its attempt and kept as made; resume sends the kept bytes
+only (a head made again from the catalog could carry other slots), so a change
+of recipients gives up pending attempts rather than resending them. The phrases
+accepted: `recipients::unlock` (key cache, `run`, `verify --repair`, `prune`,
+`edit`, `restore`) takes the founding phrase (its public key compared byte for
+byte with `Config.public_key`) or the phrase of an `active` recipient, whose
+slot gives the keys; `adding` and `removing` are refused by name. `edit
+--add-recipient` takes an active recipient's phrase and checks it against the
+key cache when there is one. `recover` takes the founding phrase without
+`--reference`; with it, the founding phrase (checked against the reference)
+or a recipient's, whose slot in the head (`unauthenticated_slots`, before the
+tag) must open and give the keys the reference commits to, and whose row in
+the recovered catalog must be active with a slot that gives the same keys.
 
 Catalog commits are synced to disk (`synchronous = FULL`, `fullfsync`): the
 pack write is on record before the object is put, and a copy counts only by

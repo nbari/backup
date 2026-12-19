@@ -97,15 +97,7 @@ impl std::ops::Deref for BackupKeys {
 /// # Errors
 /// Returns an error if key derivation fails.
 pub fn backup_keys(mnemonic: &bip39::Mnemonic) -> Result<BackupKeys> {
-    let seed = Zeroizing::new(mnemonic.to_seed(""));
-    let hkdf = Hkdf::<Sha256>::new(None, seed.as_slice());
-    let expand = |info: &[u8]| -> Result<Zeroizing<[u8; 32]>> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        hkdf.expand(info, key.as_mut())
-            .map_err(|err| anyhow!("Error during key HKDF expansion: {err}"))?;
-        Ok(key)
-    };
-
+    let expand = seed_keys(mnemonic);
     let private_key = StaticSecret::from(*expand(CONTENT_KEY_INFO)?);
     let public_key = PublicKey::from(&private_key);
 
@@ -119,14 +111,28 @@ pub fn backup_keys(mnemonic: &bip39::Mnemonic) -> Result<BackupKeys> {
     })
 }
 
+/// The keys a mnemonic gives, each by its label, from its seed extracted once.
+fn seed_keys(mnemonic: &bip39::Mnemonic) -> impl Fn(&[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
+    let hkdf = Hkdf::<Sha256>::new(None, seed.as_slice());
+    move |info: &[u8]| {
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(info, key.as_mut())
+            .map_err(|err| anyhow!("Error during key HKDF expansion: {err}"))?;
+        Ok(key)
+    }
+}
+
 /// Derive the X25519 content keypair from a BIP-39 mnemonic (see
-/// [`backup_keys`]).
+/// [`backup_keys`]), and nothing else: this is all a recipient's phrase
+/// gives, which never derives the keys of the backups it is a recipient of.
 ///
 /// # Errors
 /// Returns an error if key derivation fails.
 pub fn content_keypair(mnemonic: &bip39::Mnemonic) -> Result<(StaticSecret, PublicKey)> {
-    let keys = backup_keys(mnemonic)?;
-    Ok((keys.private_key, keys.identity.public_key))
+    let private_key = StaticSecret::from(*seed_keys(mnemonic)(CONTENT_KEY_INFO)?);
+    let public_key = PublicKey::from(&private_key);
+    Ok((private_key, public_key))
 }
 
 /// The version byte a wrap starts with. A wrap of another version (the
@@ -364,9 +370,14 @@ mod tests {
         let mnemonic = Mnemonic::generate_in(Language::English, WordCount::Words12)?;
 
         let (_, pub_a) = content_keypair(&mnemonic)?;
-        let (_, pub_b) = content_keypair(&mnemonic)?;
+        let (secret, pub_b) = content_keypair(&mnemonic)?;
 
         assert_eq!(pub_a.to_bytes(), pub_b.to_bytes());
+        // The keypair of the phrase as a recipient is the one it founds a
+        // backup with.
+        let keys = backup_keys(&mnemonic)?;
+        assert_eq!(keys.public_key.to_bytes(), pub_b.to_bytes());
+        assert_eq!(keys.private_key.to_bytes(), secret.to_bytes());
 
         Ok(())
     }

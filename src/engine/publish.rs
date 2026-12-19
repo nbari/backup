@@ -2,7 +2,7 @@
 
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::write::Recorder,
+    engine::{catalog_pages::slot::Slot, write::Recorder},
     storage::{Store, spool::Scratch},
     utils::{format::escaped_path, tag::CatalogKey},
 };
@@ -87,6 +87,21 @@ pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) ->
 }
 
 impl Publisher<'_> {
+    /// What a publication is sealed to, as the catalog has it now: the
+    /// active recipients, the founding one first, and the slots its heads
+    /// carry, in their order. Read once, when an attempt is made: its head is
+    /// encoded then and kept, and a resume sends those bytes, so a change of
+    /// the recipients afterwards does not change what the attempt sends (and
+    /// that change gives up every pending attempt in the transaction that
+    /// makes it).
+    async fn sealed_to(&self) -> Result<(Vec<PublicKey>, Vec<Slot>)> {
+        let (keys, slots) = self
+            .recorder
+            .call(SqliteCatalog::publication_recipients)
+            .await?;
+        Ok((keys, slots.into_iter().map(Slot).collect()))
+    }
+
     async fn make_directory(&self) -> Result<Option<PublicationDir>> {
         let (config, name) = (self.config_dir.to_path_buf(), self.name.to_owned());
         self.recorder

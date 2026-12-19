@@ -5,8 +5,8 @@
 //! hold no founding phrase, and the tag: 146 + 186 bytes per slot. The tag
 //! covers every byte before it.
 //!
-//! A head of another format is refused by its format byte, before its
-//! length is looked at, so that the refusal names the format.
+//! Readers bound the lengths they fetch. Once fetched, an unsupported
+//! format byte is reported before decoding checks the current head length.
 
 use super::{
     array,
@@ -72,11 +72,10 @@ pub(crate) struct Head {
     pub(crate) image_commitment: [u8; 32],
 }
 
-/// A head whose tag checked: its fixed fields (`body`), and its slot count
-/// followed by the bytes of its slots.
+/// A head whose tag checked: its fixed fields (`body`); its slots are read
+/// with [`unauthenticated_slots`] before the key that checks the tag is known.
 pub(crate) struct AuthenticatedHead<'a> {
     body: &'a [u8],
-    slots: &'a [u8],
 }
 
 impl Head {
@@ -132,8 +131,12 @@ impl Head {
         ensure!(is_head_len(bytes.len() as u64), "invalid paged head length");
         let (tagged, mut tag) = bytes.split_at(bytes.len() - TAG_LEN);
         tag_fields(key, HEAD_DOMAIN, &[tagged]).verify(&Tag::from_bytes(array(&mut tag)?))?;
-        let (body, slots) = tagged.split_at(BODY_LEN);
-        Ok(AuthenticatedHead { body, slots })
+        unauthenticated_slots(bytes)?;
+        Ok(AuthenticatedHead {
+            body: tagged
+                .get(..BODY_LEN)
+                .context("the paged head is cut short")?,
+        })
     }
 
     fn check(self) -> Result<()> {
@@ -170,11 +173,6 @@ impl AuthenticatedHead<'_> {
             .body
             .get(MAGIC.len() + 1..)
             .context("short paged head")?;
-        let (count, slots) = self.slots.split_first().context("short paged head")?;
-        ensure!(
-            slots.len() == usize::from(*count) * SLOT_LEN,
-            "the slot count of the paged head differs from its length"
-        );
         ensure!(
             u64::from_be_bytes(array(&mut body)?) == named.get(),
             "paged head names another generation"
@@ -198,6 +196,34 @@ impl AuthenticatedHead<'_> {
     }
 }
 
+/// The slots a head carries, read before the head is authenticated: a
+/// recipient who holds no founding phrase needs the catalog key one of them
+/// gives to authenticate the head. Nothing in them is trusted until the
+/// head's tag checks with that key, and the keys are checked against the
+/// recipient's backup reference.
+///
+/// # Errors
+/// Returns an error if the bytes are not of a length a head has, not of
+/// format 3, or count other slots than they hold.
+pub(crate) fn unauthenticated_slots(bytes: &[u8]) -> Result<Vec<Slot>> {
+    ensure!(is_head_len(bytes.len() as u64), "invalid paged head length");
+    ensure!(
+        bytes.get(..MAGIC.len()) == Some(MAGIC.as_slice())
+            && bytes.get(MAGIC.len()) == Some(&FORMAT),
+        "unexpected paged head format"
+    );
+    let (count, slots) = bytes
+        .get(BODY_LEN..bytes.len() - TAG_LEN)
+        .and_then(<[u8]>::split_first)
+        .context("the paged head is cut short")?;
+    ensure!(
+        slots.len() == usize::from(*count) * SLOT_LEN,
+        "the slot count of the paged head differs from its length"
+    );
+    let (slots, _) = slots.as_chunks::<SLOT_LEN>();
+    Ok(slots.iter().map(|slot| Slot(*slot)).collect())
+}
+
 fn image_tag(key: &CatalogKey, generation: Generation, digest: &[u8; 32]) -> Tag {
     tag_fields(
         key,
@@ -212,19 +238,6 @@ fn tag_fields(key: &CatalogKey, domain: &[u8], fields: &[&[u8]]) -> Tag {
         field(&mut hasher, bytes);
     }
     Tag::from_bytes(*hasher.finalize().as_bytes())
-}
-
-#[cfg(test)]
-impl AuthenticatedHead<'_> {
-    /// The slots the head carries, in their order.
-    pub(crate) fn slots(&self) -> Result<Vec<Slot>> {
-        let Some((_, slots)) = self.slots.split_first() else {
-            return Ok(Vec::new());
-        };
-        let (slots, rest) = slots.as_chunks::<SLOT_LEN>();
-        anyhow::ensure!(rest.is_empty(), "the slots of a head are cut short");
-        Ok(slots.iter().map(|slot| Slot(*slot)).collect())
-    }
 }
 
 #[cfg(test)]
@@ -327,8 +340,14 @@ mod tests {
         assert_eq!(bytes.len(), head_len(2));
         assert_eq!(bytes.get(8), Some(&FORMAT));
         let authenticated = Head::authenticate(&key(), &bytes)?;
-        assert_eq!(authenticated.slots()?, slots);
+        assert_eq!(unauthenticated_slots(&bytes)?, slots.as_slice());
         assert_eq!(authenticated.bind(head.generation, head.destination)?, head);
+        // The slots are read before the head is authenticated, as a recipient
+        // reads them.
+        let mut miscounted = bytes.clone();
+        *miscounted.get_mut(BODY_LEN).context("short head")? = 1;
+        assert!(unauthenticated_slots(&miscounted).is_err());
+        assert!(unauthenticated_slots(bytes.get(1..).context("short head")?).is_err());
         assert!(
             head.encode(&key(), &vec![Slot([0; SLOT_LEN]); MAX_SLOTS + 1])
                 .is_err()

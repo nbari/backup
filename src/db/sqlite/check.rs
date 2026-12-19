@@ -28,8 +28,7 @@ fn check(conn: &Connection) -> Result<()> {
     check_packs(conn)
 }
 
-/// The most recipients a backup has: the founding one and 15 more.
-const MAX_RECIPIENTS: i64 = 16;
+use super::recipients::MAX_RECIPIENTS;
 /// How many recipients there are, and how many have no slot. At most a
 /// few rows, read whole.
 pub(super) const RECIPIENT_COUNTS: &str =
@@ -59,7 +58,7 @@ fn check_recipients(conn: &Connection) -> Result<()> {
     let (count, without_slot): (i64, i64) =
         conn.query_row(RECIPIENT_COUNTS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
     ensure!(
-        count <= MAX_RECIPIENTS,
+        usize::try_from(count)? <= MAX_RECIPIENTS,
         "The catalog has {count} recipients, more than {MAX_RECIPIENTS}"
     );
     ensure!(

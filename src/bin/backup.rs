@@ -33,6 +33,7 @@ async fn run() -> Result<()> {
         Action::Unseal { .. } => actions::unseal::handle(action, &globals)?,
         Action::Verify { .. } => actions::verify::handle(action, &globals).await?,
         Action::Recover { .. } => actions::recover::handle(action, &globals).await?,
+        Action::Recipient { .. } => actions::recipient::handle(&action, &globals)?,
     }
 
     Ok(())

@@ -36,11 +36,14 @@ Three choices define it:
 ## 2. Threat model
 
 - **Trusted:** the machine running `backup`, and the holder of the mnemonic.
+  Every recipient of a backup (§3) is a holder of the backup's keys and is
+  trusted as a co-owner: there is no recipient that can only read.
 - **Untrusted:** the remote store (S3 or a host you don't control) — it may read,
   tamper, reorder, roll back, truncate, or delete what it holds.
-- **Guarantees:** content is unreadable without the mnemonic; the store learns
-  opaque blobs and their count and sizes, and from the heads how many catalogs
-  were published and the latest version number (§7); tampering is detectable.
+- **Guarantees:** content is unreadable without the phrase of a recipient;
+  the store learns opaque blobs and their count and sizes, and from the heads
+  how many catalogs were published, the latest version number and how many
+  recipients have a slot (§7); tampering is detectable.
   **Rollback** of a destination is detected against what this host's catalog
   recorded of it: a writer refuses, and `verify` reports (status 1), a head
   below the floor, another head at it, or a newer one this catalog did not
@@ -106,16 +109,19 @@ destination (it exits 1; the other destinations are still supplied)
 | Actor | Can do | Stopped by | Not stopped |
 |---|---|---|---|
 | A store that lies or loses data | Serve an older genuine state, replay, delete selectively, truncate a listing, read what it holds | Sealed content and catalog (C); encoding digests, keyed content ids, head tags, manifest and image checks (I); the floor at each writer and at `verify` (H); `verify` finds losses, `verify --repair` refills them from other destinations (A) | A store that controls every reachable destination can serve a consistent older catalog to a fresh `recover`, which takes it unless `--at-least` is given or the time shown is rejected; data lost at every destination; counts, sizes, timing and the numbers in clear heads (M) |
-| A holder of the routine S3 key (no code on the host) | Read ciphertext; list; create objects; replace the current object at a name with a PUT without the create-only condition unless the provider refuses it by policy; delete, where its key's policy allows it | The key's policy, on any bucket: with the README's routine policy (no `s3:DeleteObject`, `s3:DeleteObjectVersion`, retention, lifecycle, versioning or policy rights) its deletes are refused, so it writes no delete marker and cannot unlock a version; on a protected bucket a PUT at an existing name makes the original a noncurrent version, which it cannot remove; restore detects damage and never returns it | A PUT without the create-only condition still replaces the current object unless the provider refuses it by policy (AWS `s3:if-none-match`; RustFS cannot); the original survives only as a noncurrent version, locked by inheritance only if it was written while a default retention was in force and its date has not passed (a later change or removal of the default leaves that retention as it was; an administrator can give a version a retention or a legal hold of its own); the README's lifecycle rules make it eligible for removal once both that date and their noncurrent days have passed, and a principal allowed to delete versions can remove it as soon as its retention has expired and no legal hold is on it; it is restored by hand; with create-only enforced it can still add names, take the names of future heads (blocking publications) and fill the bucket; locked garbage is paid for during the retention |
+| A holder of the routine S3 key (no code on the host) | Read ciphertext and the slots in heads (sealed to their recipients) and so the number of recipients; list; create objects; replace the current object at a name with a PUT without the create-only condition unless the provider refuses it by policy; delete, where its key's policy allows it | The key's policy, on any bucket: with the README's routine policy (no `s3:DeleteObject`, `s3:DeleteObjectVersion`, retention, lifecycle, versioning or policy rights) its deletes are refused, so it writes no delete marker and cannot unlock a version; without the catalog key it cannot change, strip, add or reorder a slot in a head that authenticates (the tag covers the slots), and a slot it seals to a recipient with other keys is refused by the reference check; on a protected bucket a PUT at an existing name makes the original a noncurrent version, which it cannot remove; restore detects damage and never returns it | A PUT without the create-only condition still replaces the current object unless the provider refuses it by policy (AWS `s3:if-none-match`; RustFS cannot); the original survives only as a noncurrent version, locked by inheritance only if it was written while a default retention was in force and its date has not passed (a later change or removal of the default leaves that retention as it was; an administrator can give a version a retention or a legal hold of its own); the README's lifecycle rules make it eligible for removal once both that date and their noncurrent days have passed, and a principal allowed to delete versions can remove it as soon as its retention has expired and no legal hold is on it; it is restored by hand; with create-only enforced it can still add names, take the names of future heads (blocking publications) and fill the bucket; locked garbage is paid for during the retention |
 | Code on the backup host (has `NAME.wkey`: naming and catalog keys, and the routine key) | All of the above; tag catalogs and heads, so publish a forged authentic catalog at a higher generation; read content keys if the mnemonic is typed there | The true host's `run` and `verify` refuse that destination as newer than they know of; on a protected bucket the earlier heads, manifests, pieces and packs stay; `recover --generation <known good>` reads the current version of that head and of what it names, so it works once those are the originals (reinstated by hand from their versions if they were replaced), and authenticates that head, its manifest and pieces, so it is the test of a candidate version of that head; `verify` reads the marker, the newest head, the credited catalog (whose head can be another than the newest) and the pack copies, and reads no other head, so it cannot tell whether an older head is sound: keep a known-good generation written down off the host and, after an attack, test its recovery with a new read key, from a catalog and key cache that were not on the compromised host; the newest generation is not trusted because it authenticates, and going on from the known-good one loses the versions recorded after it | A fresh `recover` takes the forged higher catalog by default (`--at-least` does not help); a head above what a recovered catalog published or was recovered from refuses that destination while it is the current object at its name: going on from the known-good generation takes an administrator hiding the newer heads (a delete marker on a versioned bucket; the versions stay, locked as they were), after which a generation number can be published a second time and no longer identifies one publication (the head's version ID does), or a new backup at another prefix; out of scope while it runs (§2) |
-| Someone who steals a disk destination | Read object counts, sizes and the clear heads | Sealed content; other destinations and this host's floors are untouched; a disk returned rolled back is refused by the fence | That copy is gone until it is replaced |
+| A recipient (any, the founding one included) | Recover and restore alone with its own phrase (and the backup reference for an added recipient); run, repair and prune as the writer; add and remove recipients; with the catalog key, tag heads, catalogs and markers, so publish at a destination it can write a forged catalog at a higher generation, a head without another recipient's slot, or a head that makes the writer refuse that destination | Nothing cryptographic: it holds the same keys as the founding host. The writer trusts its own catalog over the destinations and refuses a head it did not publish (§6.5). For recipients who are not writers, operators can choose read-only storage access (§9) | A fresh `recover` of another recipient takes its forged higher catalog by default, as for code on the backup host; heads that a recipient can verify but not make (signatures) are not implemented (§9) |
+| A removed recipient | Keep the catalog and naming keys, open retained heads with its slot and the catalogs they name, use pack keys already wrapped to it, and read anything it copied | Newly sealed chunks and new catalogs are not sealed to it. Reused pack keys and inherited catalog pieces can still be readable | Removal is not revocation. A new phrase gives a separate backup different keys (§9); old keys, copies and retained objects remain usable where the recipient already had access |
+| Someone who steals a disk destination | Read object counts, sizes and the clear heads (with the number of slots) | Sealed content; other destinations and this host's floors are untouched; a disk returned rolled back is refused by the fence | That copy is gone until it is replaced |
 | A second machine running the same backup | Publish its own catalogs at shared destinations | Each host's admission refuses heads the other published; `verify` on either reports it; neither deletes in `run` or `repair` | The two histories are not merged: the operator picks one |
 | Whoever can change the bucket's settings (root account, provider) | Anything, including removing Object Lock where the mode allows it | COMPLIANCE mode, as far as the provider honors it (AWS documents closing the account as an exception) | That the provider keeps its promises: trust, not something backup can check; `verify --protection` says so in every report |
 
 ## 3. Cryptography (implemented)
 
 - Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3, BIP-39.
-- A 12-word mnemonic is the only secret, and it is never stored. Its full
+- A 12-word mnemonic is the founding recipient's only secret, and it is
+  never stored (other recipients, below, have phrases of their own). Its full
   64-byte BIP-39 seed (empty passphrase) is extracted once with HKDF-SHA256,
   and three independent 32-byte keys are expanded from it, each under a label
   of its own (`utils::crypto::backup_keys`):
@@ -133,11 +139,77 @@ destination (it exits 1; the other destinations are still supplied)
   (key derivation) over the backup's public key and both keys, so the cache of
   another backup, or a damaged one, is refused, not used; it is written to a
   new file and renamed into place under the backup's lock. A missing `.wkey`
-  prompts for the mnemonic, which is taken only if the public key it gives is
-  the catalog's (also a recovery self-test). The cache is never uploaded, and a
-  run leaves the `.wkey` files of the configuration directory out of its
-  sources. `restore` derives what it needs from the mnemonic and does not use
-  the cache.
+  prompts for a phrase, which is taken only if the public key it gives is
+  the catalog's, or that of a recipient on record and active, whose slot
+  then gives the two keys (`engine::recipients::unlock`; also a recovery
+  self-test). The cache is the same bytes whichever recipient's phrase
+  wrote it. The cache is never uploaded, and a run leaves the `.wkey` files
+  of the configuration directory out of its sources. `restore` takes the
+  keys from the phrase in the same way (the founding phrase derives them, a
+  recipient's opens its slot in the catalog) and does not use the cache.
+- **Recipients (#45).** A backup has at most 16 recipients: the founding
+  one, whose phrase derives the keys above, and up to 15 more. Each has a
+  phrase of its own, from which `backup_keys`'s content label gives its
+  X25519 keypair; the catalog records its public key. Every recipient is a
+  co-owner: it holds the naming key and the catalog key, and can do
+  whatever the founding recipient can, but be removed. The keys a
+  recipient needs reach it in three ways:
+  - every pack key is wrapped to it (one `KeyWraps` row per key and
+    recipient, the wrap of version 2 below), so its private key opens the
+    packs;
+  - every catalog piece and manifest sealed while it is active carries a
+    wrap of the object key for it (envelope format 2, §7);
+  - its **slot** (`engine::catalog_pages::slot`, 186 bytes) carries the
+    naming key and the catalog key: `ephemeral (32) ‖ wrapped naming key
+    (61) ‖ ephemeral (32) ‖ wrapped catalog key (61)`, two wraps of version
+    2 to its public key, each with the associated data
+    `"backup recipient slot v1" ‖ kind ‖ namespace` (kind 1 for the naming
+    key, 2 for the catalog key; the namespace binds the backup's founding
+    public key). A slot names no recipient: a recipient finds its own by
+    the wrap that opens, at most 15 trials. The slot is sealed once, when
+    the recipient is added, kept in the catalog (`Recipients.slot`) and
+    copied into every head (§7), so the head is made of fixed bytes.
+  Why a slot in the head: it has to be readable before anything else at a
+  destination can be checked (the catalog key authenticates the marker and
+  the head), the marker is never replaced, and every publication writes a
+  head at each destination anyway, so a destination that was away gets the
+  slot with its next publication, and the head's tag authenticates the
+  slots for everyone.
+- **Backup reference** (`utils::recipient::Reference`): `backup-ref-` ‖
+  hex(founding public key) ‖ hex(16-byte commitment) ‖ hex(4-byte check).
+  The commitment is BLAKE3 in key-derivation mode (`backup 2026-12-19
+  backup reference v1`) over the founding public key, the naming key and
+  the catalog key; the check (`backup 2026-12-19 reference string v1`)
+  catches a mistyped string. It is not secret. Anyone can seal a slot to a
+  public key, so a recipient that recovers checks the keys its slot gives
+  against the commitment and refuses others; without the reference a
+  recipient could not tell the backup's own keys from keys a writer to the
+  destination made up. The founding public key in it gives the namespace,
+  so no listing of the destination is needed.
+- **Recipient string** (`utils::recipient::recipient_string`):
+  `backup-recipient-` ‖ hex(public key) ‖ hex(4-byte check), the check BLAKE3
+  in key-derivation mode (`backup 2026-12-19 recipient string v1`) over the
+  key. It tells only the public key. A string of one kind given for the
+  other, a wrong prefix, length or hex, a check that fails, and a key that
+  nothing can be wrapped to (a trial wrap fails on a low-order point) are
+  each refused with their own message, which never quotes what was given.
+  Hex rather than another encoding: no new dependency, and it can be read
+  aloud.
+- **Adding and removing** (`engine::recipients`). Adding needs the phrase
+  of an active recipient, never the new recipient's: only a private key
+  opens the pack keys to wrap them again. The row is made as `adding` with
+  its slot, every live key is wrapped to it a page of 1,024 keys at a time
+  (one transaction a page), and it is made `active` once no live key lacks
+  its wrap; activation owes every destination a fresh publication (one that
+  inherits no piece the recipient could not open) and gives up every
+  pending publication. Removing needs no phrase: the row is set `removing`
+  (a pending publication sealed to it is given up), its wraps are deleted a
+  page at a time, then the row. Each step is one transaction and the same
+  command goes on after a stop. Removal is not revocation: the removed
+  recipient keeps the naming key and the catalog key and can open what was
+  published while it was active and is still accessible to it. A new
+  phrase gives a separate backup different keys without invalidating
+  the old keys or copies (§9).
 - Per-unique-file: a random **content key** is generated and **wrapped** to the
   public key (`encrypted_key` + `ephemeral_public_key` in `Files`); the blob
   of the content is sealed under it (§6.3).
@@ -182,7 +254,19 @@ destination (it exits 1; the other destinations are still supplied)
   another format is refused (a backup made by an earlier release, 0.5.0
   included, is made again with `backup new`). Heads (format 3) and catalog
   envelopes (format 2) follow the same rule. Reads and ordinary opens
-  require the current format. Recovery identifies peer catalogs from the mark, format and
+  require the current format.
+- Format 46 gives `Recipients(recipient_id, public_key UNIQUE, state,
+  slot)` the recipient's state (`adding`, `active` or `removing`) and its
+  186-byte slot (§3), NULL only for the founding recipient. The catalog
+  check (`db::sqlite::check`) requires at most 16 rows, exactly one without
+  a slot, that one equal to `Config.public_key` and active, and a wrap in
+  `KeyWraps` of every live key for every active recipient. A recipient
+  being added or removed is owed no wrap, so a stopped add or removal still
+  publishes and verifies. A new pack key is wrapped to every recipient
+  being added or active (`WRAP_RECIPIENTS`), and a publication is sealed to
+  the active ones, the founding one first, with the slots of the others in
+  `recipient_id` order (`publication_recipients`, read once when the
+  attempt is made). `Keys`, `KeyWraps` and `Config` keep their shape. Recovery identifies peer catalogs from the mark, format and
   stable `Config.public_key` encoding in one snapshot.
 - The ordered migration list, empty while the oldest and current formats
   coincide and kept for the day formats have to be carried forward, has
@@ -228,7 +312,10 @@ Accepts (tradeoffs to keep in view):
   The residual is that filenames themselves can be sensitive.
 - **Asymmetric model** adds a wrapped key per unique chunk vs. a single symmetric
   master key.
-- **Single mnemonic** is the only recovery root (loss = total loss).
+- **Each recipient's phrase** is a recovery root, and with one recipient
+  it is the only one (loss = total loss). Recipients are co-owners: a
+  second phrase adds a way to recover, and the same power as the first
+  (only the founding recipient cannot be removed).
 - The snapshot/upload split introduces a **consistency window** to manage (§6.7).
 
 ## 6. Data-plane logic (partly built)
@@ -302,16 +389,27 @@ catalog + naming key); no round-trip to the store.
   HKDF-SHA256 using no salt, the X25519 shared secret as input key material,
   and `b"backup wrap v2" ‖ ephemeral_pub ‖ recipient_pub` as info. Each public
   key contributes its 32 raw bytes. Binding both keys ties the wrap to that exact
-  ephemeral key and recipient, preventing confusion across recipients when
-  multi-recipient support is added. The 61-byte wrap is
+  ephemeral key and recipient, so a wrap made for one recipient does not
+  open as a wrap for another. The 61-byte wrap is
   `0x02 ‖ nonce(12) ‖ ciphertext(48)`, including the ChaCha20-Poly1305 tag.
   The untagged 60-byte wrap of 0.1.x is not read. Wrapping and
   unwrapping reject non-contributory X25519 shared secrets before deriving the KEK.
-- **Multiple recipients (planned):** the content key may be wrapped to **several**
-  public keys, so a backup can be recovered by more than one keyholder (org
-  escrow, a second admin). Cheap in the asymmetric model — one extra wrapped-key
-  row per recipient (§6.6), no re-encryption of data. Recipients are configured
-  per backup.
+- **Multiple recipients (#45):** every pack key is wrapped to every
+  recipient that is active or being added: one `KeyWraps` row per key and
+  recipient, and no pack object holds a wrap, so a
+  recipient is added without sealing or sending any pack again. Adding one
+  unwraps each live key with the private key of an active recipient's
+  phrase and wraps it to the new one, a page of 1,024 keys per transaction;
+  restore with a recipient's phrase selects that recipient's wrap of each
+  key. Removing one deletes its rows and wraps nothing new to it, but a
+  chunk sealed before keeps its key wherever it is copied (a repack keeps
+  the encodings and the wraps), so removal protects only chunks first
+  sealed after it. One wrap per key and recipient was chosen over a single
+  wrap of a master key per recipient: it fits the tables the catalog
+  already had, and a stolen recipient key opens only what was wrapped to it
+  until its removal, not what is written later. The cost is linear in the
+  live keys when a recipient is added. The naming key and the catalog key
+  reach a recipient in its slot (§3).
 - This preserves the asymmetric property — the host stores chunks it cannot
   decrypt. No convergent encryption: dedup comes from the keyed id, not from
   deriving keys from content. (Key **rotation** is correspondingly expensive — it
@@ -851,8 +949,8 @@ including on resume. It authenticates both retained heads and
 checks their manifests and pieces before removing older heads (§8).
 
 **Authenticity and rollback (current rule, paged format, #32, #41).** A head
-(`heads/<g>`) is tagged with the catalog key, which only the mnemonic and a
-backup host's `.wkey` give, and binds its generation, the latest version,
+(`heads/<g>`) is tagged with the catalog key, which only the founding
+phrase, a recipient's slot and a backup host's `.wkey` give, and binds its generation, the latest version,
 the destination's identity, the manifest (length and hash) and the image
 commitment; the manifest and the pieces it maps are sealed and named by their
 hashes, and the assembled image is checked against the commitment before
@@ -893,6 +991,45 @@ consistent older catalog, which only `--at-least` or the time shown gives
 away. A `restore` needs no freshness: it checks content by digest and keyed
 id. Whoever holds the `.wkey` of a backup can tag catalogs for it (it can
 already add anything a run adds), but cannot decrypt any content.
+
+**Head format 3 and envelope format 2 (#45).** A head is `"backuph\0" ‖ 3
+‖ generation ‖ version ‖ destination (16) ‖ manifest length ‖ manifest
+hash ‖ image commitment ‖ n (one byte, 0 to 15) ‖ n slots of 186 bytes ‖
+tag (32)` (`catalog_pages::head`), numbers u64 big-endian: 146 + 186·n
+bytes, at most 2,936. The slots are those of the active recipients but
+the founding one, in `recipient_id` order, copied from the catalog. The
+tag is keyed BLAKE3 under the catalog key, domain `backup paged head with
+recipients v1`, over every byte before it, slots included: a slot cannot
+be changed, removed, added or reordered, and a head cannot be moved to
+another generation's name, without the catalog key. Admission, verify,
+prune and the initial slot read accept only the sixteen lengths of format
+3 (`HEAD_LENGTHS`); at one of those lengths an unsupported format byte is
+reported by its number. The authenticated recovery reader also reads a
+145-byte format-2 head to refuse it by format and a 113-byte whole-file
+head to say recovery needs a paged publication. An added recipient's
+recovery instead refuses those lengths on the initial read. It reads the
+slots before the tag can be checked (`unauthenticated_slots`), opens its
+own, checks the keys against the backup reference (§3), and only then
+authenticates the head with the catalog key the slot gave. A head is made
+once per attempt and kept as made (`{generation}.{dest}.head` in the
+publication directory): resume sends those bytes after their BLAKE3
+matches the digest on record, never a head made again from the catalog,
+whose recipients can have changed. Adding a recipient (at activation) and
+removing an active one give up every pending attempt for the same reason.
+
+A catalog piece or manifest is `magic ‖ 2 ‖ identity ‖ n (1 to 16) ‖ n ×
+(ephemeral 32 ‖ wrapped key 61) ‖ zstd v2 frames`: one object key, wrapped
+to each active recipient, the founding one first. The content id
+(`catalog piece v2 {namespace} {id}`, `catalog manifest v2 {namespace}
+{destination} {generation}`) is the associated data of every wrap and the
+context of every frame. The count and the order of the wraps are covered
+by the object's digest, which the manifest records for each piece and the
+tagged head for the manifest. A reader tries each wrap with its own
+private key. An envelope of another format is refused by its format byte.
+A publication after a recipient was added is a fresh one and inherits no
+piece, so it never maps a piece the new recipient cannot open; one after a
+removal inherits pieces still wrapped to the removed recipient, which hold
+only pages it could open before.
 
 The earlier format, a single sealed catalog object, is described below as it
 was, through **Catalog authenticity & rollback**; it is not what is
@@ -1062,7 +1199,11 @@ current format.
   that. On disk the separation depends on OS policy.
 - Inherent leak (all dedup tools): the store sees **blob (later chunk) count
   and size distribution**, and from the heads how many catalogs were published
-  and the number of the latest version.
+  and the number of the latest version. The length of a head tells how many
+  recipients have a slot, and the count byte of a catalog piece or manifest
+  how many recipients it is sealed to, so the store sees the number of
+  recipients and when it changes (not who they are: a slot and a wrap name
+  no recipient).
 
 ## 8. Restore, verify, prune & operations
 
@@ -1484,9 +1625,27 @@ current format.
 - **Nice-to-have (later):** snapshot tags/labels (name a version "pre-upgrade")
   alongside numeric versions; upload throttling, retry/backoff and parallelism
   knobs; S3 storage-class / lifecycle (cold tiers).
-- **Known limitation — key rotation:** the asymmetric model makes rotating the
-  keypair expensive (re-wrap every chunk key); multi-recipient (§6.3) covers the
-  "more than one keyholder" need without rotation.
+- **Known limitation — key rotation is a new backup.** Removing a
+  recipient (§3) stops wrapping new keys to it, but nothing takes back the
+  naming key and the catalog key it holds: they derive from the founding
+  phrase, which is the backup's identity (its namespace, its key cache).
+  To exclude a recipient from future backups, make a separate backup with
+  a new phrase (`backup new`). It has different keys; the old keys still
+  work on copies the recipient already has and on previously readable
+  objects they can still fetch. More than one keyholder is covered by
+  recipients (§6.3) without rotation.
+- **Deferred — signed heads.** Every recipient holds the catalog key, so
+  any of them can tag heads and catalogs that the others' `recover`
+  accepts; a recipient that can verify a head but not make one would need
+  a signature (for example an Ed25519 key from the founding seed under a
+  new label) and a new marker, since the marker is written once and never
+  replaced. For a recipient who does not write, read-only storage access
+  is recommended: recovery and restore write nothing at a destination.
+  The operator chooses that access; `backup` neither assigns credentials
+  nor enforces storage permissions. Recipients that can only read or only
+  verify, recovery by several phrases together, a label per recipient,
+  recipients given to `new`, and recovery without the backup reference
+  are not implemented either.
 - **Non-goal — cross-backup / cross-tenant global dedup:** rejected for privacy;
   dedup is per-backup, keyed by the naming key.
 - **Non-goal — OS-keyring / TPM-backed key-cache storage** (would harden against
@@ -1567,7 +1726,7 @@ the least risk; nothing in a later phase blocks an earlier one.
 - [ ] Pack files + index (§6.5, #43)
 
 ### Phase 5 — nice-to-have / later
-- [ ] Multi-recipient encryption (§6.3, #45)
+- [x] Multi-recipient encryption (§6.3, #45)
 - [ ] Async `watch` mode (§9, #6)
 - [ ] Snapshot tags/labels (§9)
 - [ ] Upload throttling / retry-backoff / parallelism; S3 storage classes (§9)

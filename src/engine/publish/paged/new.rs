@@ -11,6 +11,7 @@ use crate::{
             head::Head,
             plan::{Frozen, Plans, SealedPlan},
             send_list::PieceList,
+            slot::Slot,
             state::State,
             work::Work,
         },
@@ -65,11 +66,13 @@ pub(crate) async fn publish(
     let generation = Generation::new(reservation.generation())?;
     #[cfg(test)]
     testing::hit(testing::Event::Reserved)?;
+    let (recipients, slots) = publisher.sealed_to().await?;
     let inputs = Inputs {
         generation,
         version,
         namespace: Namespace::of(&publisher.public_key),
-        recipients: vec![publisher.public_key],
+        recipients,
+        slots,
         key: publisher.key.clone(),
         scratch: publisher.scratch.clone(),
         #[cfg(test)]
@@ -331,13 +334,14 @@ async fn snapshot(publisher: &Publisher<'_>) -> Result<(Snapshot, File)> {
 }
 
 /// What a draft is sealed with. The namespace comes from the backup's
-/// identity; the catalog objects are wrapped to each of `recipients`, for
-/// now the founding recipient alone, and its heads carry no slot.
+/// identity; the catalog objects are wrapped to each of `recipients` (the
+/// active ones, the founding one first), and its heads carry `slots`.
 struct Inputs {
     generation: Generation,
     version: u64,
     namespace: Namespace,
     recipients: Vec<PublicKey>,
+    slots: Vec<Slot>,
     key: std::sync::Arc<CatalogKey>,
     scratch: Scratch,
     #[cfg(test)]
@@ -486,7 +490,7 @@ impl Draft {
                 base,
             },
         };
-        let head = head(pending, destination)?.encode(&inputs.key, &[])?;
+        let head = head(pending, destination)?.encode(&inputs.key, &inputs.slots)?;
         pending.publication.head = *blake3::hash(&head).as_bytes();
         stage_bytes(
             &stage.join(state::head_name(dest_id, generation)),
@@ -666,6 +670,7 @@ mod tests {
             version: 1,
             namespace: Namespace::of(&recipient),
             recipients: vec![recipient],
+            slots: Vec::new(),
             key: Arc::new(CatalogKey::from(zeroize::Zeroizing::new([4; 32]))),
             scratch,
             hook: testing::hook(),

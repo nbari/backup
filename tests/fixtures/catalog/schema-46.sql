@@ -42,6 +42,7 @@ CREATE UNIQUE INDEX idx_entries_one_active ON Entries ( path_id , name ) WHERE l
 CREATE INDEX idx_entries_path_history ON Entries ( path_id , name , first_version , last_version );
 CREATE INDEX idx_entries_version ON Entries ( first_version , last_version );
 CREATE INDEX idx_heldversions_destination ON HeldVersions ( dest_id , version_id );
+CREATE INDEX idx_keywraps_recipient ON KeyWraps ( recipient_id );
 CREATE INDEX idx_packcopies_destination ON PackCopies ( dest_id , pack_id );
 CREATE UNIQUE INDEX idx_packentries_encoding ON PackEntries ( enc_id , pack_id );
 CREATE INDEX idx_packs_orphaned ON Packs ( pack_id ) WHERE orphaned = 1;
