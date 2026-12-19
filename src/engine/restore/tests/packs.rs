@@ -2066,6 +2066,7 @@ async fn run_recovered_writer(fx: &Fixture, cfg: &Path) -> Result<()> {
         rehash: false,
         unchecked: crate::utils::stat::Unchecked::NONE,
         accept_unmounted: Vec::new(),
+        allow_absent: false,
         temp_dir: None,
         progress: None,
         naming_key: fx.naming_key.clone(),

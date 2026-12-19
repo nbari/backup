@@ -359,7 +359,51 @@ contract tests (`storage::contract`).
   is not taken for one that is gone. A namespace that is not
   there is an error for a look as well as for a write: nothing can be told of
   what a disk that is not mounted holds, so a run reports it as failed and a
-  repair leaves its copies on record. Every write syncs every name on its way
+  repair leaves its copies on record. That error is typed
+  (`storage::NotMounted`) in two cases only, told where the store opens the
+  destination's directory and the namespace: nothing at the destination's
+  path (`Missing`: the open failed and a look without following a link at
+  its end finds no entry), or its directory, held open, with nothing mounted
+  on it (`utils::stat::mounted_on`: the mount root flag on Linux, the name
+  of the mount and then the device against that of `..` on macOS and
+  FreeBSD) and no entry of the namespace
+  (`EmptyMountPoint`: the open without following a link says there is none).
+  A file or a link that leads nowhere at the path, a path through a file, a
+  file or a link at the namespace, and a volume mounted at the path without
+  the namespace (a blank or another disk) are other errors. It cannot tell a
+  plain directory on its parent's volume whose namespace was removed from an
+  empty mount point. `run --allow-absent` takes that error, and nothing else,
+  for a disk rotated away: the destination is reported as absent
+  (`DestinationOutcome::Absent`) with the newest version sealed there and
+  when it was completed (`SqliteCatalog::latest_sealed`, by the
+  `VersionSeals` rule), it is left out of the run and marked for the history
+  check (`pack_hold_dirty`) as a failed one is. With the flag, a run that is
+  not a dry run succeeds only when one destination at least holds and seals
+  the version and none failed, also when none was absent (no destination,
+  all detached: status 1). A marker that is not the one on record, a head
+  below the floor or above the record, an unreadable head or marker, a write
+  error and any refusal of an S3 destination still fail the run; the stop
+  before the scan (no destination admitted, one holding a newer head) is
+  unchanged, with the flag too. A run supplies a disk that comes back with
+  what the version it records needs and seals there every earlier version
+  whose chunks it already holds. `verify --repair` fills the others only
+  where their bytes can be read, from a copy at a destination attached during
+  the repair or from the source where a file still has those bytes at the
+  offsets they were read from (`seal::chunks`): content first stored while
+  one disk was away reaches the other from that disk (both attached) or from
+  the source while it has those bytes, and a version stays incomplete while
+  a chunk it needs can be read from nowhere, as content new in a version
+  recorded with every disk away that the source no longer has (the repair
+  reports its missing chunks and exits 1 until a prune rule lets that
+  version go). Whether something is mounted on
+  the destination (`utils::stat::mounted_on`) is the mount root flag on
+  Linux, and an error where the kernel does not give it (the device of the
+  directory above tells nothing of a bind mount); on macOS and FreeBSD the
+  name of the mount, then the device against the directory above, which
+  misses a mount of the same device under another name. Only the final
+  component is looked at without following a link: a missing directory on
+  the way is "nothing at the path". `verify` and `prune` have no such option: a check names a
+  disk that is away and fails, and prune needs every destination. Every write syncs every name on its way
   below the destination's directory, each time (a directory found under a
   name may not be the one that was synced); an object that is created fails
   where a directory cannot be synced, a blob does not.
@@ -1166,7 +1210,8 @@ current format.
   chunks/packs exist on each destination (cheap), optionally re-download and
   re-hash (deep), and reconcile catalog↔store drift (e.g. catalog says uploaded
   but the object is missing). Essential against an untrusted/bit-rotting store.
-- **Status (C, built):** `status <name> [--json] [--max-age D]` reads the
+- **Status (C, built):** `status <name> [--json] [--max-age D]
+  [--allow-behind D]` reads the
   catalog alone, in one read transaction, under the readers' lock: no
   destination, no mnemonic, and it answers while a run works. It changes
   neither the catalog nor the key cache; as a first reader it can create the
@@ -1191,7 +1236,17 @@ current format.
   every call says so until a fresh publication is acknowledged), the version
   is not dated more than five minutes ahead of the clock, and it is not
   older than `--max-age`; exit 0 when ok, 1 when not (after the reasons), 75
-  while a migration runs. `--json` is a versioned object for monitoring
+  while a migration runs. A rotated disk that is away does not seal the
+  latest version: with `--allow-behind`, a destination that can hold records
+  (a disk or an S3 one: the rule reads the catalog alone) and does not seal
+  it is no reason while the newest version it seals (`LATEST_SEALED`, one
+  indexed statement per destination) completed no longer ago than the
+  duration, is not dated more than five minutes ahead of the clock, and
+  another destination seals the latest; otherwise its reason tells that
+  version and its age (or that its date is ahead of the clock). The waiver
+  applies to that reason alone (`Reason::Unsealed`); every other reason of
+  the destination (`Reason::Standing`: refused by its record, a fresh
+  publication owed, a credit without evidence) stands, sealed or not. `--json` is a versioned object for monitoring
   (`schema: 1`). See [step 7](docs/design/step-7-status.md).
 - **Prune + retention (C, built):** under the writer lock, admit every
   configured destination by marker and head. Before changing the catalog,

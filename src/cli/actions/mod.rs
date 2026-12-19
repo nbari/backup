@@ -91,6 +91,9 @@ pub enum Action {
         json: bool,
         /// A latest version older than this is not ok.
         max_age: Option<std::time::Duration>,
+        /// A destination may lag the latest version while the newest version
+        /// it seals is no older than this.
+        allow_behind: Option<std::time::Duration>,
     },
     Prune {
         name: String,
@@ -115,6 +118,8 @@ pub enum Action {
         ignore_ctime: bool,
         /// Mount points whose volumes are gone for good.
         accept_unmounted: Vec<PathBuf>,
+        /// A disk destination that is not there is absent, not failed.
+        allow_absent: bool,
         /// Where a pack that is too long for memory is kept while it is
         /// stored: the configuration directory when there is none.
         temp_dir: Option<PathBuf>,

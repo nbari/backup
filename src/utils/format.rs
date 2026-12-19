@@ -26,6 +26,16 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
+/// A time on record (Unix seconds) in UTC, to the second; one out of range
+/// as its number.
+#[must_use]
+pub fn utc(seconds: i64) -> String {
+    jiff::Timestamp::from_second(seconds).map_or_else(
+        |_| format!("at {seconds} (Unix seconds)"),
+        |time| time.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
+    )
+}
+
 /// Spell a path out for a message, a listing or a log line.
 ///
 /// Text is kept as it is, with three exceptions that make the spelling of every
@@ -147,6 +157,20 @@ pub fn unescaped_path(text: &OsStr) -> Result<Option<PathBuf>, String> {
     Ok(Some(PathBuf::from(OsString::from_vec(out))))
 }
 
+/// `word` as one word of a POSIX shell command line that a message suggests
+/// to run: as it is when it is not empty and every character is a letter or
+/// a digit of ASCII or one of `_ @ % + = : , . / -`, else in single quotes,
+/// with a single quote in it spelled `'\''`.
+#[must_use]
+pub fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !word.is_empty() && word.chars().all(safe) {
+        std::borrow::Cow::Borrowed(word)
+    } else {
+        std::borrow::Cow::Owned(format!("'{}'", word.replace('\'', "'\\''")))
+    }
+}
+
 /// The value of the hex digit `digit`, if it is one.
 fn hex_digit(digit: u8) -> Option<u8> {
     char::from(digit)
@@ -157,6 +181,25 @@ fn hex_digit(digit: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A word a shell would split or expand is quoted; one it takes as it is
+    /// is not.
+    #[test]
+    fn a_word_of_a_command_is_quoted_when_a_shell_needs_it() {
+        for (word, quoted) in [
+            ("/mnt/disk-0", "/mnt/disk-0"),
+            ("t", "t"),
+            ("disk 0", "'disk 0'"),
+            ("/mnt/new disk", "'/mnt/new disk'"),
+            ("/mnt/bob's disk", "'/mnt/bob'\\''s disk'"),
+            ("$HOME", "'$HOME'"),
+            ("a*", "'a*'"),
+            ("", "''"),
+            ("dé", "'dé'"),
+        ] {
+            assert_eq!(shell_word(word), quoted, "{word}");
+        }
+    }
 
     /// Text keeps its line: control characters are spelled as
     /// [`escaped_path`] spells them, and a backslash is kept, so text that

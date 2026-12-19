@@ -6,7 +6,7 @@ use crate::{
     db::sqlite::{CatalogStatus, DestinationStatus, LatestVersion, Publication, Tally},
     engine::prune::open_catalog,
     storage::DestinationKind,
-    utils::format::{escaped_text, format_duration},
+    utils::format::{escaped_text, format_duration, utc},
 };
 use anyhow::Result;
 use indicatif::BinaryBytes;
@@ -39,24 +39,39 @@ pub struct Report {
 }
 
 /// The status of backup `name` at `now` (Unix seconds); with `max_age`, a
-/// latest version that completed longer ago than that is not ok.
+/// latest version that completed longer ago than that is not ok; with
+/// `allow_behind`, a destination that does not seal the latest version is no
+/// reason while the newest version it seals completed no longer ago than that
+/// and another destination seals the latest (rotated disks, see [`Behind`]).
 ///
 /// # Errors
 /// Returns an error if the backup does not exist or its catalog cannot be
 /// read: [`crate::engine::lock::CatalogBusy`] while it is being brought to a
 /// newer format, the readers' refusal when it is in an older one.
-pub fn status(config: &Path, name: &str, now: i64, max_age: Option<Duration>) -> Result<Report> {
+pub fn status(
+    config: &Path,
+    name: &str,
+    now: i64,
+    max_age: Option<Duration>,
+    allow_behind: Option<Duration>,
+) -> Result<Report> {
     let catalog = open_catalog(config, name)?.status()?;
-    Ok(Report::new(name, catalog, now, max_age))
+    Ok(Report::new(name, catalog, now, max_age, allow_behind))
 }
 
 impl Report {
     #[must_use]
-    pub fn new(name: &str, catalog: CatalogStatus, now: i64, max_age: Option<Duration>) -> Self {
+    pub fn new(
+        name: &str,
+        catalog: CatalogStatus,
+        now: i64,
+        max_age: Option<Duration>,
+        allow_behind: Option<Duration>,
+    ) -> Self {
         let age = catalog
             .latest
             .map(|latest| now.saturating_sub(latest.completed_at).max(0));
-        let reasons = reasons(name, &catalog, now, max_age);
+        let reasons = reasons(name, &catalog, now, max_age, allow_behind);
         Self {
             name: name.to_owned(),
             catalog,
@@ -66,7 +81,9 @@ impl Report {
     }
 
     /// There is a completed version, at least one destination is configured,
-    /// the version is sealed at every one, none is refused by its record
+    /// the version is sealed at every one (or, with `--allow-behind`, at one
+    /// at least, and each other one seals a version recent enough), none is
+    /// refused by its record
     /// alone, none has credit without its evidence on record, no
     /// destination's published catalog is to be replaced by a fresh one, it
     /// is not dated ahead of the clock, and it is not older than the limit
@@ -168,7 +185,11 @@ impl Report {
             |value: Option<i64>| value.map_or_else(|| "none".to_owned(), |v| v.to_string());
         field(out, "  Enrolled", yes_no(destination.enrolled))?;
         field(out, "  Latest held", &version(destination.latest_held))?;
-        field(out, "  Latest sealed", &version(destination.latest_sealed))?;
+        let sealed = destination.latest_sealed.map_or_else(
+            || "none".to_owned(),
+            |sealed| format!("{}, completed {}", sealed.version, utc(sealed.completed_at)),
+        );
+        field(out, "  Latest sealed", &sealed)?;
         if let Some(latest) = self.catalog.latest {
             field(
                 out,
@@ -205,13 +226,6 @@ const FIELD: usize = 22;
 
 fn field(out: &mut impl Write, name: &str, value: &str) -> std::io::Result<()> {
     writeln!(out, "{:<FIELD$}{value}", format!("{name}:"))
-}
-
-fn utc(seconds: i64) -> String {
-    jiff::Timestamp::from_second(seconds).map_or_else(
-        |_| format!("at {seconds} (Unix seconds)"),
-        |time| time.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
-    )
 }
 
 fn bytes(count: u64) -> String {
@@ -302,18 +316,107 @@ fn named(destination: &DestinationStatus) -> String {
     )
 }
 
+/// What `--allow-behind` lets pass: a destination that does not seal the
+/// latest version, while the newest version it seals completed no longer ago
+/// than `limit` and another destination seals the latest. A disk that is
+/// rotated out seals the version of its last run there, and gets older until
+/// it comes back; one that never comes back (a disk that died) is told once
+/// the limit is past.
+#[derive(Clone, Copy, Debug)]
+struct Behind {
+    limit: Duration,
+    now: i64,
+    /// Whether one destination at least seals the latest version.
+    sealed_somewhere: bool,
+}
+
+impl Behind {
+    /// How long ago `version` was completed; nothing when it is dated ahead.
+    fn age(self, version: LatestVersion) -> Duration {
+        Duration::from_secs(
+            u64::try_from(self.now.saturating_sub(version.completed_at)).unwrap_or(0),
+        )
+    }
+
+    /// How far ahead of the clock `version` is dated, in seconds.
+    fn ahead(self, version: LatestVersion) -> i64 {
+        version.completed_at.saturating_sub(self.now)
+    }
+
+    /// Whether `destination` not sealing the latest version is no reason:
+    /// it can hold records (enrolled, not detached), another destination
+    /// seals the latest, and the newest version it seals is recent enough
+    /// and not dated more than [`CLOCK_TOLERANCE`] ahead of the clock (its
+    /// age would be nothing until the clock reaches it).
+    fn allows(self, destination: &DestinationStatus) -> bool {
+        self.sealed_somewhere
+            && destination.can_hold_records()
+            && destination.latest_sealed.is_some_and(|sealed| {
+                self.ahead(sealed) <= CLOCK_TOLERANCE && self.age(sealed) <= self.limit
+            })
+    }
+
+    /// What is added to the reason of a destination it does not let pass:
+    /// the newest version sealed there and its age.
+    fn told(self, destination: &DestinationStatus) -> String {
+        let limit = format_duration(self.limit);
+        match destination.latest_sealed {
+            None => format!("; no version is sealed there (--allow-behind {limit})"),
+            Some(sealed) if self.ahead(sealed) > CLOCK_TOLERANCE => format!(
+                "; the newest version sealed there is {}, dated {} in the future ({}): check the \
+                 clock (--allow-behind {limit})",
+                sealed.version,
+                format_duration(Duration::from_secs(
+                    u64::try_from(self.ahead(sealed)).unwrap_or(0)
+                )),
+                utc(sealed.completed_at)
+            ),
+            Some(sealed) if !self.sealed_somewhere => format!(
+                "; the newest version sealed there is {}, completed {} ago, and no destination \
+                 seals the latest",
+                sealed.version,
+                format_duration(self.age(sealed))
+            ),
+            Some(sealed) => format!(
+                "; the newest version sealed there is {}, completed {} ago (--allow-behind \
+                 {limit})",
+                sealed.version,
+                format_duration(self.age(sealed))
+            ),
+        }
+    }
+}
+
 fn reasons(
     name: &str,
     catalog: &CatalogStatus,
     now: i64,
     max_age: Option<Duration>,
+    allow_behind: Option<Duration>,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if catalog.latest.is_none() {
         reasons.push("No completed version".to_owned());
     }
+    let behind = allow_behind.map(|limit| Behind {
+        limit,
+        now,
+        sealed_somewhere: catalog
+            .destinations
+            .iter()
+            .any(|destination| destination.sealed_latest),
+    });
     for destination in &catalog.destinations {
-        destination_reasons(name, destination, catalog.latest, &mut reasons);
+        for reason in destination_reasons(name, destination, catalog.latest) {
+            match reason {
+                Reason::Standing(why) => reasons.push(why),
+                Reason::Unsealed(why) => match behind {
+                    None => reasons.push(why),
+                    Some(behind) if behind.allows(destination) => {}
+                    Some(behind) => reasons.push(format!("{why}{}", behind.told(destination))),
+                },
+            }
+        }
     }
     if catalog.destinations.is_empty() {
         reasons.push("No destination configured".to_owned());
@@ -343,52 +446,67 @@ fn reasons(
     reasons
 }
 
+/// One reason a destination gives why the backup is not ok.
+enum Reason {
+    /// The latest version is not sealed there: the one reason
+    /// `--allow-behind` can waive ([`Behind`]).
+    Unsealed(String),
+    /// Any other: it stands whatever `--allow-behind` says.
+    Standing(String),
+}
+
 /// Why the backup is not ok at one destination: its store is refused by its
-/// record alone; the latest version is not sealed there, or it is and a fresh
-/// publication is required; its credit has no evidence on record.
+/// record alone; the latest version is not sealed there; a fresh publication
+/// is required there; its credit has no evidence on record.
 fn destination_reasons(
     name: &str,
     destination: &DestinationStatus,
     latest: Option<LatestVersion>,
-    reasons: &mut Vec<String>,
-) {
+) -> Vec<Reason> {
+    let mut reasons = Vec::new();
     // What it holds on record is of no use while no command opens its store:
     // `verify` and `run` refuse it with the same words.
     if let Some(why) = destination.refused() {
-        reasons.push(format!("Not used: {}: {why}", named(destination)));
+        reasons.push(Reason::Standing(format!(
+            "Not used: {}: {why}",
+            named(destination)
+        )));
     }
     if let Some(latest) = latest {
         if !destination.sealed_latest {
-            reasons.push(format!(
+            reasons.push(Reason::Unsealed(format!(
                 "Not sealed at {}: {}",
                 named(destination),
                 not_sealed(name, destination, latest.version)
-            ));
-        } else if destination.publication.fresh_required {
+            )));
+        }
+        if destination.publication.fresh_required {
             // The seal goes by credit alone, which stays when the catalog
             // published there is found damaged or its local evidence lost,
             // until `verify --repair` withdraws it. What the catalog has on
-            // record against that copy is reason enough to say it is not ok.
+            // record against that copy is reason enough to say it is not ok,
+            // whether the latest version is sealed there or not.
             // Whether a command can publish there is up to its admission,
             // which reads the destination: status does not.
-            reasons.push(format!(
+            reasons.push(Reason::Standing(format!(
                 "Catalog at {} to be published afresh: the one there is distrusted or its \
                  local evidence is lost (the next run or `verify --repair` publishes a fresh \
                  one there once it admits the destination; `backup verify {name}` tells whether \
                  it is the one on record)",
                 named(destination)
-            ));
+            )));
         }
     }
     // The seal goes by the credited generation alone; with no acknowledged
     // head of it on record, `verify` cannot check that catalog there.
     if destination.publication.credit_without_evidence.is_some() {
-        reasons.push(format!(
+        reasons.push(Reason::Standing(format!(
             "Credit at {}: the catalog's record of its published catalog is inconsistent: \
              run `backup verify {name}`",
             named(destination)
-        ));
+        )));
     }
+    reasons
 }
 
 /// Why the latest version is not sealed at a destination: the first of what
@@ -533,7 +651,7 @@ impl<'a> JsonDestination<'a> {
             kind: destination.kind.tag(),
             enrolled: destination.enrolled,
             latest_held_version: destination.latest_held,
-            latest_sealed_version: destination.latest_sealed,
+            latest_sealed_version: destination.latest_sealed.map(|sealed| sealed.version),
             holds_latest: destination.holds_latest,
             sealed_latest: destination.sealed_latest,
             owed_chunks,

@@ -376,6 +376,7 @@ async fn s3_backup_run_twice() -> Result<(TempRoot, PathBuf, String, Keys)> {
             rehash: false,
             unchecked: crate::utils::stat::Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key.clone(),

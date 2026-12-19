@@ -16,8 +16,8 @@
 //! component below the root without following links.
 
 use super::{
-    AlreadyThere, BlobStore, CatalogObjects, Generation, InventoryEntry, Namespace, ObjectFamily,
-    ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided,
+    AlreadyThere, BlobStore, CatalogObjects, Generation, InventoryEntry, Namespace, NotMounted,
+    ObjectFamily, ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided,
     digest_from_name, pack_listing, spool::Spooled,
 };
 use crate::utils::{format::escaped_path, hash::BlobDigest};
@@ -69,7 +69,14 @@ pub struct LocalStore {
     /// ([`LocalStore::pinned`]): everything is then done in them, wherever
     /// their paths lead meanwhile.
     pinned: Option<Arc<Pinned>>,
+    /// Whether something is mounted on the destination's directory held
+    /// open: [`crate::utils::stat::mounted_on`], which a test can replace.
+    mounted: MountedOn,
 }
+
+/// The question whether something is mounted on a directory held open (at
+/// a path).
+type MountedOn = fn(&OwnedFd, &Path) -> rustix::io::Result<bool>;
 
 /// The directories a pinned store works in, held open.
 struct Pinned {
@@ -147,6 +154,7 @@ impl LocalStore {
             hold: None,
             names: Arc::default(),
             pinned: None,
+            mounted: crate::utils::stat::mounted_on,
         }
     }
 
@@ -161,7 +169,18 @@ impl LocalStore {
             hold: None,
             names: Arc::default(),
             pinned: None,
+            mounted: crate::utils::stat::mounted_on,
         }
+    }
+
+    /// This store, told by `mounted` whether something is mounted on the
+    /// destination's directory: a mount needs privileges a test does not
+    /// have.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_mounted_on(mut self, mounted: MountedOn) -> Self {
+        self.mounted = mounted;
+        self
     }
 
     /// The store of the backup of `namespace` at the destination `destination`,
@@ -331,17 +350,8 @@ impl LocalStore {
             .base
             .as_deref()
             .ok_or_else(|| anyhow!("a store without a destination's directory"))?;
-        let base_fd = open_directory_at(rustix::fs::CWD, base).map_err(|err| {
-            if matches!(err, Errno::NOENT | Errno::NOTDIR) {
-                anyhow!(
-                    "the destination {} is not there: is its disk mounted? A run does not make \
-                     it; it is made when the destination is added",
-                    base.display()
-                )
-            } else {
-                anyhow!("cannot open the destination {}: {err}", base.display())
-            }
-        })?;
+        let base_fd =
+            open_directory_at(rustix::fs::CWD, base).map_err(|err| base_refused(base, err))?;
         Ok((base_fd, base))
     }
 
@@ -395,6 +405,7 @@ impl LocalStore {
             hold: None,
             names: self.names.clone(),
             pinned: self.pinned.clone(),
+            mounted: self.mounted,
         }
     }
 
@@ -493,19 +504,39 @@ impl LocalStore {
             .root
             .file_name()
             .ok_or_else(|| anyhow!("a store root without a name"))?;
-        open_directory_below(base_fd, name).map_err(|err| {
-            if matches!(err, Errno::NOENT | Errno::NOTDIR) {
-                anyhow!(
-                    "the destination {} holds no directory of this backup ({}): is its disk \
-                     mounted? The directory is made when the destination is added; for a new \
-                     disk, remove the destination (`backup edit --rm-to`) and add it again \
-                     (`--to`), which forgets what the old one held",
+        // The namespace is the hex of the backup's key: text.
+        let namespace = || name.to_string_lossy().into_owned();
+        open_directory_below(base_fd, name).map_err(|err| match err {
+            // Nothing of that name (a link, even one that leads nowhere, is
+            // not followed and is refused otherwise): a mount point left
+            // empty, unless a volume is mounted on it.
+            Errno::NOENT => match (self.mounted)(base_fd, base) {
+                Ok(false) => anyhow::Error::new(NotMounted::EmptyMountPoint {
+                    destination: base.to_path_buf(),
+                    namespace: namespace(),
+                }),
+                Ok(true) => anyhow!(
+                    "a volume is mounted at {} but holds no directory of this backup ({}): a \
+                     blank or another disk?",
                     base.display(),
-                    name.to_string_lossy()
-                )
-            } else {
-                anyhow!("cannot open {}: {err}", self.root.display())
-            }
+                    namespace()
+                ),
+                Err(err) => anyhow!(
+                    "the destination {} holds no directory of this backup ({}), and whether a \
+                     volume is mounted there cannot be told: {err}",
+                    base.display(),
+                    namespace()
+                ),
+            },
+            // `ELOOP`, `EMLINK` on FreeBSD, `ENOTDIR` on Linux: a link or a
+            // file in its place.
+            Errno::NOTDIR | Errno::LOOP | Errno::MLINK => anyhow!(
+                "the destination {} holds something else than the directory of this backup \
+                 ({}): a link or a file is in its place",
+                base.display(),
+                namespace()
+            ),
+            err => anyhow!("cannot open {}: {err}", self.root.display()),
         })
     }
 
@@ -582,6 +613,30 @@ fn open_directory_at<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
+}
+
+/// Why the destination's directory `base` could not be opened (`err`). It
+/// is absent ([`NotMounted::Missing`]) only when nothing is at its path,
+/// looked at without following a link at its end: a link that leads nowhere,
+/// a file, or a path through something that is not a directory is another
+/// error.
+fn base_refused(base: &Path, err: Errno) -> anyhow::Error {
+    let refused = |why: &str| anyhow!("cannot open the destination {}: {why}", base.display());
+    match err {
+        Errno::NOENT => {
+            match rustix::fs::statat(rustix::fs::CWD, base, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => anyhow::Error::new(NotMounted::Missing {
+                    destination: base.to_path_buf(),
+                }),
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                    refused("it is a link that leads to nothing")
+                }
+                _ => refused(&err.to_string()),
+            }
+        }
+        Errno::NOTDIR => refused("it, or something on the way to it, is not a directory"),
+        err => refused(&err.to_string()),
+    }
 }
 
 /// Whether opening a directory with [`open_directory_below`] failed because
@@ -3196,6 +3251,7 @@ mod tests {
                 format!("{err:#}").contains("is its disk mounted?"),
                 "{err:#}"
             );
+            assert!(crate::storage::not_mounted(&err), "{err:#}");
         }
         assert!(!missing.exists());
         // Nothing can be told of what a disk that is not mounted holds: a
@@ -3234,6 +3290,7 @@ mod tests {
             format!("{err:#}").contains("holds no directory of this backup"),
             "{err:#}"
         );
+        assert!(crate::storage::not_mounted(&err), "{err:#}");
         assert!(store.head(&key).await.is_err());
         assert_eq!(std::fs::read_dir(&missing)?.count(), 0);
 
@@ -3242,6 +3299,148 @@ mod tests {
         store.create_spooled(&key, &pack).await?;
         assert!(store.head(&key).await?.is_some());
         assert_eq!(store.list_packs().await?.len(), 1);
+        Ok(())
+    }
+
+    /// Which of the two ways of being away `err` tells, if it tells one.
+    fn away(err: &anyhow::Error) -> Option<&NotMounted> {
+        err.chain()
+            .find_map(|cause| cause.downcast_ref::<NotMounted>())
+    }
+
+    /// A destination is away (what admission opens, [`LocalStore::pinned`])
+    /// in two cases only: nothing at its path, or its directory with nothing
+    /// mounted on it and no entry of the namespace. A file or a link that
+    /// leads nowhere at the destination, a file or a link at the namespace,
+    /// a path through a file, and a volume mounted there without the
+    /// namespace are refused otherwise, with what is in the way.
+    #[test]
+    fn only_nothing_there_or_an_empty_mount_point_is_away() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let dest = dir.path().join("disk");
+        let refused = |dest: &Path, mounted: MountedOn| -> Result<anyhow::Error> {
+            LocalStore::at(dest, &namespace)
+                .with_mounted_on(mounted)
+                .pinned()
+                .err()
+                .context("a store was pinned")
+        };
+        let nothing_mounted: MountedOn = |_, _| Ok(false);
+        let something_mounted: MountedOn = |_, _| Ok(true);
+        let cannot_tell: MountedOn = |_, _| Err(Errno::IO);
+
+        let err = refused(&dest, nothing_mounted)?;
+        assert_eq!(
+            away(&err),
+            Some(&NotMounted::Missing {
+                destination: dest.clone()
+            })
+        );
+        let err = refused(&dest.join("below"), nothing_mounted)?;
+        assert!(
+            matches!(away(&err), Some(NotMounted::Missing { .. })),
+            "{err:#}"
+        );
+
+        std::fs::write(&dest, b"in the way")?;
+        let err = refused(&dest, nothing_mounted)?;
+        assert_eq!(away(&err), None, "{err:#}");
+        assert!(format!("{err:#}").contains("is not a directory"), "{err:#}");
+        let err = refused(&dest.join("below"), nothing_mounted)?;
+        assert_eq!(away(&err), None, "{err:#}");
+        std::fs::remove_file(&dest)?;
+
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dest)?;
+        let err = refused(&dest, nothing_mounted)?;
+        assert_eq!(away(&err), None, "{err:#}");
+        assert!(
+            format!("{err:#}").contains("a link that leads to nothing"),
+            "{err:#}"
+        );
+        std::fs::remove_file(&dest)?;
+
+        std::fs::create_dir(&dest)?;
+        let err = refused(&dest, nothing_mounted)?;
+        assert_eq!(
+            away(&err),
+            Some(&NotMounted::EmptyMountPoint {
+                destination: dest.clone(),
+                namespace: namespace.as_str().to_owned()
+            })
+        );
+        let err = refused(&dest, something_mounted)?;
+        assert_eq!(away(&err), None, "{err:#}");
+        assert!(
+            format!("{err:#}").contains(&format!(
+                "a volume is mounted at {} but holds no directory of this backup",
+                dest.display()
+            )),
+            "{err:#}"
+        );
+        let err = refused(&dest, cannot_tell)?;
+        assert_eq!(away(&err), None, "{err:#}");
+
+        let at_namespace = dest.join(namespace.as_str());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere)?;
+        for (what, put) in [
+            (
+                "a file",
+                Box::new(|| std::fs::write(&at_namespace, b"x")) as Box<dyn Fn() -> _>,
+            ),
+            (
+                "a link to a directory",
+                Box::new(|| std::os::unix::fs::symlink(&elsewhere, &at_namespace)),
+            ),
+            (
+                "a link that leads nowhere",
+                Box::new(|| std::os::unix::fs::symlink(dir.path().join("none"), &at_namespace)),
+            ),
+        ] {
+            put()?;
+            let err = refused(&dest, nothing_mounted)?;
+            assert_eq!(away(&err), None, "{what}: {err:#}");
+            assert!(
+                format!("{err:#}").contains("a link or a file is in its place"),
+                "{what}: {err:#}"
+            );
+            std::fs::remove_file(&at_namespace)?;
+        }
+
+        // With the namespace there, the store is pinned, whatever is mounted.
+        std::fs::create_dir(&at_namespace)?;
+        LocalStore::at(&dest, &namespace)
+            .with_mounted_on(something_mounted)
+            .pinned()?;
+        Ok(())
+    }
+
+    /// The root directory is the root of a mount wherever the system tells:
+    /// a destination there without the namespace is refused as a volume
+    /// mounted without this backup, never taken for an empty mount point.
+    #[test]
+    fn a_mounted_volume_without_the_namespace_is_not_away() -> Result<()> {
+        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let root = open_directory_at(rustix::fs::CWD, "/")?;
+        if crate::utils::stat::is_mount_root(&root, Path::new("/")).is_none() {
+            // A system that does not tell; the device of `/` is that of `..`.
+            return Ok(());
+        }
+        assert!(crate::utils::stat::mounted_on(&root, Path::new("/"))?);
+        let err = LocalStore::at("/", &namespace)
+            .pinned()
+            .err()
+            .context("the root holds a namespace")?;
+        assert_eq!(away(&err), None, "{err:#}");
+        assert!(
+            format!("{err:#}").contains("a volume is mounted at / but holds no directory"),
+            "{err:#}"
+        );
+        // A directory below it on the same volume is no mount root.
+        let dir = tempfile::tempdir()?;
+        let held = open_directory_at(rustix::fs::CWD, dir.path())?;
+        assert!(!crate::utils::stat::mounted_on(&held, dir.path())?);
         Ok(())
     }
 

@@ -254,7 +254,7 @@ async fn status_tells_what_a_stopped_prune_left_to_do() -> Result<()> {
     deny.store(false, Relaxed);
 
     let report =
-        crate::engine::status::status(&backup.cfg, "t", Timestamp::now().as_second(), None)?;
+        crate::engine::status::status(&backup.cfg, "t", Timestamp::now().as_second(), None, None)?;
     let conn = backup.db()?;
     for at in &report.catalog.destinations {
         let (retiring, bytes): (i64, i64) = conn.query_row(

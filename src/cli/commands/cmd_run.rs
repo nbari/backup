@@ -1,6 +1,39 @@
 use super::validators;
 use clap::{Arg, ArgAction, Command};
 
+/// The long help of `--allow-absent`: what absent is, what it cannot tell,
+/// and what a run and a repair give a disk that comes back.
+const ALLOW_ABSENT_HELP: &str = "A disk destination that is away is reported as absent instead of failed, \
+     with the newest version sealed there and its age (`status \
+     --allow-behind` turns red when it stays away past its duration). It is \
+     absent only when nothing is at its path, or when its path is a directory \
+     with nothing mounted on it and no directory of the backup in it (an empty \
+     mount point). A file or a link that leads nowhere at the path, a file or \
+     a link in place of the backup's directory, and a volume mounted there \
+     without it (a blank or another disk) fail the run. A destination that is \
+     a plain directory on its parent's filesystem whose backup directory was \
+     removed looks like an empty mount point: use the flag for destinations \
+     that are mount points of their own. Where the system does not tell \
+     whether something is mounted there, the destination fails.\n\n\
+     The run exits with status 0 when one destination at least holds and \
+     seals the version and no other one failed; when none seals it (every \
+     disk away, none configured, all detached), the version is recorded and \
+     the run fails. Everything else still fails the run: a disk with another \
+     marker, a catalog head rolled back or newer than this catalog, a head or \
+     marker that cannot be read, a write error, and any refusal or error of \
+     an S3 destination. A run that admits no destination and finds a newer \
+     catalog at one still stops before its scan and records nothing.\n\n\
+     The next run that finds the disk stores there what its version needs \
+     and seals there the earlier versions whose chunks it already holds. \
+     `backup verify NAME --repair` fills the others only where their content \
+     can still be read: from a destination attached during the repair, or \
+     from the source where a file still has those bytes. What a version first \
+     stored while one disk was away reaches the other disk from that disk \
+     (both attached) or from the source; what was new in a version recorded \
+     with every disk away and is no longer in the source can be read from \
+     nowhere, and that version stays incomplete. Before a disk leaves, run a repair with \
+     both attached that exits with status 0.";
+
 pub fn command() -> Command {
     Command::new("run")
         .about("Run backup")
@@ -9,7 +42,14 @@ pub fn command() -> Command {
              Only one command changes a backup at a time. If another run, repair or \
              edit is still at work, this run changes nothing and exits with status \
              75, so a scheduled run that overlaps the previous one can be told from \
-             a failed run (status 1). Use --wait to wait for the other one instead.",
+             a failed run (status 1). Use --wait to wait for the other one instead.\n\n\
+             A destination that cannot be supplied fails the run (status 1), after the \
+             version is recorded and the other destinations are supplied. With \
+             --allow-absent, a disk destination with nothing at its path, or whose \
+             directory is an empty mount point (nothing mounted on it, no directory of \
+             the backup in it), is reported as absent with the newest version sealed \
+             there and its age, and is no failure as long as one destination at least \
+             holds and seals the version and no other one failed.",
         )
         .arg(
             Arg::new("name")
@@ -52,6 +92,13 @@ pub fn command() -> Command {
                 )
                 .value_parser(clap::value_parser!(std::path::PathBuf))
                 .action(ArgAction::Append),
+        )
+        .arg(
+            Arg::new("allow-absent")
+                .long("allow-absent")
+                .help("A disk destination that is not mounted is absent, not a failure, while another destination seals the version (rotated disks)")
+                .long_help(ALLOW_ABSENT_HELP)
+                .action(ArgAction::SetTrue),
         )
         .arg(
             Arg::new("temp-dir")
@@ -139,7 +186,15 @@ mod tests {
         assert!(!matches.get_flag("ignore-inode"));
         assert!(!matches.get_flag("ignore-ctime"));
         assert!(!matches.get_flag("wait"));
+        assert!(!matches.get_flag("allow-absent"));
         assert_eq!(matches.get_one::<std::path::PathBuf>("temp-dir"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_arguments_allow_absent() -> Result<()> {
+        let matches = matches_for(&["run", "test", "--allow-absent"])?;
+        assert!(matches.get_flag("allow-absent"));
         Ok(())
     }
 

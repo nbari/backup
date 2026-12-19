@@ -32,11 +32,12 @@ pub(crate) fn handle_to(
         name,
         json,
         max_age,
+        allow_behind,
     } = action
     else {
         return Err(anyhow!("Expected a status action"));
     };
-    let report = status::status(&globals.home, &name, now, max_age)?;
+    let report = status::status(&globals.home, &name, now, max_age, allow_behind)?;
     if json {
         writeln!(output, "{}", report.json()?)?;
     } else if !globals.quiet {

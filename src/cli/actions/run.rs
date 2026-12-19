@@ -3,6 +3,7 @@ use crate::{
         actions::{Action, lock_backup, migrate_backup},
         globals::GlobalArgs,
     },
+    db::sqlite::LatestVersion,
     engine::{
         run::{
             DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback, RunBackupRequest,
@@ -11,7 +12,7 @@ use crate::{
         wkey::{self, Keys},
     },
     utils::{
-        format::{escaped_path, format_duration},
+        format::{escaped_path, format_duration, utc},
         stat::Unchecked,
     },
 };
@@ -229,8 +230,10 @@ pub(crate) fn ask_phrase(
 
 /// One line per configured destination: what the run stored there, whether
 /// the version can be restored from it, and the catalog generation there
-/// (what `backup recover --at-least` takes), for a log to keep.
-fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<String> {
+/// (what `backup recover --at-least` takes), for a log to keep. A disk that
+/// is absent is told with the newest version sealed there and its age at
+/// `now` (Unix seconds), so that one that died does not pass for rotation.
+fn destination_lines(version: i64, destinations: &[DestinationReport], now: i64) -> Vec<String> {
     destinations
         .iter()
         .map(|destination| {
@@ -258,6 +261,7 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
                         .to_string()
                 }
                 DestinationOutcome::Failed(_) => format!("FAILED after {stored} pack(s) stored"),
+                DestinationOutcome::Absent { last_sealed, .. } => absent_state(*last_sealed, now),
             };
             match (outcome, generation) {
                 (DestinationOutcome::Supplied, Some(generation)) => {
@@ -269,17 +273,96 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
         .collect()
 }
 
+/// What the line of an absent disk says: nothing stored, and the newest
+/// version sealed there with when it was completed and how long ago that is.
+fn absent_state(last_sealed: Option<LatestVersion>, now: i64) -> String {
+    match last_sealed {
+        Some(sealed) => {
+            let age = u64::try_from(now.saturating_sub(sealed.completed_at)).unwrap_or(0);
+            format!(
+                "absent (its disk is not mounted), nothing stored; the newest version sealed \
+                 here is {}, completed {} ({} ago)",
+                sealed.version,
+                utc(sealed.completed_at),
+                format_duration(Duration::from_secs(age))
+            )
+        }
+        None => "absent (its disk is not mounted), nothing stored; no version is sealed here"
+            .to_string(),
+    }
+}
+
 /// The error of a run that recorded its version but could not store it in full
 /// at every destination it can write to; `None` when no destination failed.
-fn destination_failures(version: i64, destinations: &[DestinationReport]) -> Option<String> {
+/// With `needs_seal` (a run with `--allow-absent` that is not a dry run), the
+/// run fails too when no destination holds and seals the version, whatever
+/// the reason (every disk absent or failed, none configured, all detached),
+/// naming each destination and why it does not seal it; a disk that is
+/// absent is then no failure as long as one destination seals the version.
+fn destination_failures(
+    name: &str,
+    version: i64,
+    destinations: &[DestinationReport],
+    needs_seal: bool,
+) -> Option<String> {
+    let reason = |destination: &DestinationReport| match &destination.outcome {
+        DestinationOutcome::Failed(reason) | DestinationOutcome::Absent { reason, .. } => {
+            Some(format!("  {}: {reason}", destination.target))
+        }
+        DestinationOutcome::Supplied | DestinationOutcome::Detached => None,
+    };
+    // Why one does not seal the version, whatever its outcome.
+    let unsealed = |destination: &DestinationReport| match &destination.outcome {
+        DestinationOutcome::Supplied => format!(
+            "  {}: supplied, but version {version} is not sealed there",
+            destination.target
+        ),
+        DestinationOutcome::Detached => format!("  {}: detached, at no path", destination.target),
+        DestinationOutcome::Failed(reason) | DestinationOutcome::Absent { reason, .. } => {
+            format!("  {}: {reason}", destination.target)
+        }
+    };
+    let absent = |destination: &DestinationReport| {
+        matches!(destination.outcome, DestinationOutcome::Absent { .. })
+    };
+    let closing = format!(
+        "Once a destination can be used again (the reason says what that takes), the next run \
+         stores there what its version needs and seals there the earlier versions whose chunks \
+         it already holds; `backup verify {name} --repair` supplies the others where their \
+         content can still be read (from a destination attached then, or from the source)."
+    );
+    // A disk is absent only with `--allow-absent` in a run that is not a
+    // dry run: `needs_seal` then.
+    if needs_seal && !destinations.iter().any(|d| d.sealed) {
+        if destinations.is_empty() {
+            return Some(format!(
+                "Version {version} was recorded, but no destination is configured: \
+                 `--allow-absent` needs a destination that seals the version. Add one with \
+                 `backup edit {name} --to <path>`."
+            ));
+        }
+        let away = destinations.iter().all(|destination| {
+            !matches!(
+                destination.outcome,
+                DestinationOutcome::Supplied | DestinationOutcome::Detached
+            )
+        });
+        let which = if away {
+            "every destination was absent or failed"
+        } else {
+            "none was supplied in full and sealed"
+        };
+        let reasons: Vec<String> = destinations.iter().map(unsealed).collect();
+        return Some(format!(
+            "Version {version} was recorded, but no destination holds and seals it: {which}:\n\
+             {}\n{closing}",
+            reasons.join("\n")
+        ));
+    }
     let failed: Vec<String> = destinations
         .iter()
-        .filter_map(|destination| match &destination.outcome {
-            DestinationOutcome::Failed(reason) => {
-                Some(format!("  {}: {reason}", destination.target))
-            }
-            DestinationOutcome::Supplied | DestinationOutcome::Detached => None,
-        })
+        .filter(|destination| !absent(destination))
+        .filter_map(reason)
         .collect();
     if failed.is_empty() {
         return None;
@@ -287,8 +370,7 @@ fn destination_failures(version: i64, destinations: &[DestinationReport]) -> Opt
 
     Some(format!(
         "Version {version} was recorded, but {} destination(s) could not be supplied:\n{}\n\
-         Once a destination can be used again (the reason says what that takes), the next run \
-         stores there what is missing.",
+         {closing}",
         failed.len(),
         failed.join("\n")
     ))
@@ -333,6 +415,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         ignore_inode,
         ignore_ctime,
         accept_unmounted,
+        allow_absent,
         temp_dir,
         wait,
     } = action
@@ -362,6 +445,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             rehash,
             unchecked: unchecked(ignore_inode, ignore_ctime),
             accept_unmounted,
+            allow_absent,
             temp_dir,
             progress: progress_callback,
             naming_key: keys.naming_key,
@@ -389,7 +473,12 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             }
         }
 
-        let failures = destination_failures(result.version, &result.destinations);
+        let failures = destination_failures(
+            &backup_name,
+            result.version,
+            &result.destinations,
+            allow_absent && !dry_run,
+        );
 
         if !globals.quiet {
             if !dry_run {
@@ -399,7 +488,8 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                     );
                 } else {
                     println!("Stored {} pack(s).", result.stored_packs);
-                    for line in destination_lines(result.version, &result.destinations) {
+                    let now = jiff::Timestamp::now().as_second();
+                    for line in destination_lines(result.version, &result.destinations, now) {
                         println!("{line}");
                     }
                 }
@@ -525,6 +615,11 @@ mod tests {
     }
 
     fn run_action(wait: bool) -> Action {
+        run_action_with(wait, false)
+    }
+
+    /// A run of `t`, with `--allow-absent` when `allow_absent`.
+    fn run_action_with(wait: bool, allow_absent: bool) -> Action {
         Action::Run {
             name: "t".to_string(),
             gitignore: false,
@@ -534,9 +629,121 @@ mod tests {
             ignore_inode: false,
             ignore_ctime: false,
             accept_unmounted: Vec::new(),
+            allow_absent,
             temp_dir: None,
             wait,
         }
+    }
+
+    /// With `--allow-absent` a disk that is not mounted does not fail the
+    /// run while the other one holds and seals the version (status 0); with
+    /// both away the version is still recorded and the run fails with the
+    /// ordinary status, saying every destination was absent or failed.
+    #[tokio::test]
+    async fn an_absent_disk_fails_the_run_only_with_nothing_sealed() -> Result<()> {
+        let fx = forked([true, true]).await?;
+        let [one, two] = &fx.dests;
+        let globals = GlobalArgs::new(&fx.cfg, true);
+        fs::rename(two, fx.tmp.path().join("away-two"))?;
+        handle(run_action_with(false, true), globals.clone()).await?;
+        assert_eq!(versions(&fx.cfg)?, 3);
+
+        fs::rename(one, fx.tmp.path().join("away-one"))?;
+        let Err(err) = handle(run_action_with(false, true), globals).await else {
+            return Err(anyhow!("a run that sealed its version nowhere succeeded"));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        let told = format!("{err:#}");
+        assert!(
+            told.contains(
+                "Version 4 was recorded, but no destination holds and seals it: every \
+                 destination was absent or failed"
+            ),
+            "{told}"
+        );
+        assert_eq!(told.matches("is its disk mounted?").count(), 2, "{told}");
+        assert_eq!(versions(&fx.cfg)?, 4);
+        Ok(())
+    }
+
+    /// With `--allow-absent`, a run whose version no destination seals fails
+    /// also when no disk was absent: a backup with no destination, and one
+    /// whose destinations are all detached. Its version is recorded. Without
+    /// the flag, and in a dry run with it, both succeed as before.
+    #[tokio::test]
+    async fn allow_absent_fails_a_run_that_seals_nowhere() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("a.txt"), b"first")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+        handle(run_action(false), globals.clone()).await?;
+        assert_eq!(versions(&cfg)?, 1);
+        let mut dry = run_action_with(false, true);
+        if let Action::Run { dry_run, .. } = &mut dry {
+            *dry_run = true;
+        }
+        handle(dry, globals.clone()).await?;
+        let Err(err) = handle(run_action_with(false, true), globals).await else {
+            return Err(anyhow!("a run with no destination succeeded"));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        assert!(
+            format!("{err:#}").contains(
+                "no destination is configured: `--allow-absent` needs a destination that \
+                 seals the version"
+            ),
+            "{err:#}"
+        );
+        assert_eq!(versions(&cfg)?, 2);
+
+        let fx = forked([true, true]).await?;
+        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute(
+            "UPDATE Destinations SET kind = 'detached', target = 'detached:' || dest_id",
+            [],
+        )?;
+        let globals = GlobalArgs::new(&fx.cfg, true);
+        handle(run_action(false), globals.clone()).await?;
+        let Err(err) = handle(run_action_with(false, true), globals).await else {
+            return Err(anyhow!("a run with every destination detached succeeded"));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        let told = format!("{err:#}");
+        assert!(
+            told.contains("no destination holds and seals it: none was supplied in full"),
+            "{told}"
+        );
+        assert_eq!(told.matches("detached, at no path").count(), 2, "{told}");
+        Ok(())
+    }
+
+    /// `--allow-absent` leaves the stop before the scan as it is: a stale
+    /// catalog with one disk not mounted and the other ahead of it records
+    /// nothing.
+    #[tokio::test]
+    async fn allow_absent_keeps_the_stop_before_the_scan() -> Result<()> {
+        let fx = forked([true, true]).await?;
+        let [one, _] = &fx.dests;
+        fs::rename(one, fx.tmp.path().join("away"))?;
+        let action = run_action_with(false, true);
+        let Err(err) = handle(action, GlobalArgs::new(&fx.stale, true)).await else {
+            return Err(anyhow!("a stale catalog ran"));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        assert!(
+            format!("{err:#}").contains("No destination could be written"),
+            "{err:#}"
+        );
+        assert_eq!(versions(&fx.stale)?, 1);
+        Ok(())
     }
 
     /// A second `run` fails while another command holds the lock: with the status
@@ -926,7 +1133,7 @@ mod tests {
         ];
 
         assert_eq!(
-            destination_lines(7, &destinations),
+            destination_lines(7, &destinations, 0),
             vec![
                 "  /mnt/a: 2 pack(s) stored, version 7 can be recovered from here alone, \
                  catalog generation 9",
@@ -937,17 +1144,145 @@ mod tests {
                  alone, catalog generation 9",
             ]
         );
+        for needs_seal in [false, true] {
+            assert_eq!(
+                destination_failures("t", 7, &destinations, needs_seal).as_deref(),
+                Some(
+                    "Version 7 was recorded, but 1 destination(s) could not be supplied:\n  \
+                     /mnt/b: cannot store abc: disk full\n\
+                     Once a destination can be used again (the reason says what that takes), \
+                     the next run stores there what its version needs and seals there the \
+                     earlier versions whose chunks it already holds; `backup verify t --repair` \
+                     supplies the others where their content can still be read (from a \
+                     destination attached then, or from the source)."
+                )
+            );
+            assert_eq!(
+                destination_failures("t", 7, &destinations[..1], needs_seal),
+                None
+            );
+        }
+        // Without `--allow-absent`, a version sealed nowhere fails nothing.
         assert_eq!(
-            destination_failures(7, &destinations).as_deref(),
+            destination_failures("t", 7, &destinations[2..], false),
+            None
+        );
+        assert_eq!(destination_failures("t", 7, &[], false), None);
+    }
+
+    /// With `--allow-absent` a run fails whenever no destination seals its
+    /// version, also when none was absent: detached ones and ones supplied
+    /// but unsealed are named with why; a backup with no destination is told
+    /// that the flag needs one.
+    #[test]
+    fn allow_absent_needs_a_seal_whatever_the_destinations_are() {
+        let report = |target: &str, held, outcome| DestinationReport {
+            target: target.to_string(),
+            stored: 0,
+            held,
+            sealed: false,
+            generation: None,
+            outcome,
+        };
+        let unsealed = [
+            report("/mnt/c", false, DestinationOutcome::Detached),
+            report("/mnt/d", true, DestinationOutcome::Supplied),
+        ];
+        let told = destination_failures("t", 7, &unsealed, true);
+        assert!(
+            told.as_deref().is_some_and(|told| told.starts_with(
+                "Version 7 was recorded, but no destination holds and seals it: none was \
+                 supplied in full and sealed:\n  /mnt/c: detached, at no path\n  /mnt/d: \
+                 supplied, but version 7 is not sealed there\n"
+            )),
+            "{told:?}"
+        );
+        assert_eq!(
+            destination_failures("t", 7, &[], true).as_deref(),
             Some(
-                "Version 7 was recorded, but 1 destination(s) could not be supplied:\n  \
-                 /mnt/b: cannot store abc: disk full\n\
-                 Once a destination can be used again (the reason says what that takes), the \
-                 next run stores there what is missing."
+                "Version 7 was recorded, but no destination is configured: `--allow-absent` \
+                 needs a destination that seals the version. Add one with `backup edit t --to \
+                 <path>`."
             )
         );
-        assert_eq!(destination_failures(7, &destinations[..1]), None);
-        assert_eq!(destination_failures(7, &destinations[2..]), None);
+    }
+
+    /// A disk that is absent is told with the newest version sealed there
+    /// and its age, and is no failure while another destination seals the
+    /// version; when none does, the run fails and names each destination
+    /// that was absent or failed. A failed destination still fails the run
+    /// beside an absent one.
+    #[test]
+    fn an_absent_disk_fails_the_run_only_when_nothing_seals_the_version() {
+        let report = |target: &str, sealed, outcome| DestinationReport {
+            target: target.to_string(),
+            stored: 0,
+            held: sealed,
+            sealed,
+            generation: None,
+            outcome,
+        };
+        let completed = 1_700_000_000;
+        let away = |last_sealed| DestinationOutcome::Absent {
+            reason: "the destination /mnt/b is not there: is its disk mounted?".to_string(),
+            last_sealed,
+        };
+        let sealed_here = Some(LatestVersion {
+            version: 5,
+            completed_at: completed,
+        });
+        let attached = report("/mnt/a", true, DestinationOutcome::Supplied);
+        let absent = report("/mnt/b", false, away(sealed_here));
+        assert_eq!(
+            destination_lines(7, std::slice::from_ref(&absent), completed + 90_061),
+            [
+                "  /mnt/b: absent (its disk is not mounted), nothing stored; the newest version \
+              sealed here is 5, completed 2023-11-14 22:13:20 UTC (1d 1h 1m 1s ago)"
+            ]
+        );
+        assert_eq!(
+            destination_lines(7, &[report("/mnt/c", false, away(None))], completed),
+            [
+                "  /mnt/c: absent (its disk is not mounted), nothing stored; no version is sealed \
+              here"
+            ]
+        );
+        assert_eq!(
+            destination_failures("t", 7, &[attached.clone(), absent.clone()], true),
+            None
+        );
+
+        let unsealed = report(
+            "/mnt/a",
+            false,
+            DestinationOutcome::Failed("disk full".into()),
+        );
+        assert_eq!(
+            destination_failures("t", 7, &[unsealed, absent.clone()], true).as_deref(),
+            Some(
+                "Version 7 was recorded, but no destination holds and seals it: every \
+                 destination was absent or failed:\n  /mnt/a: disk full\n  /mnt/b: the \
+                 destination /mnt/b is not there: is its disk mounted?\n\
+                 Once a destination can be used again (the reason says what that takes), the \
+                 next run stores there what its version needs and seals there the earlier \
+                 versions whose chunks it already holds; `backup verify t --repair` supplies \
+                 the others where their content can still be read (from a destination attached \
+                 then, or from the source)."
+            )
+        );
+        let failed = report(
+            "/mnt/c",
+            false,
+            DestinationOutcome::Failed("disk full".into()),
+        );
+        let told = destination_failures("t", 7, &[attached, absent, failed], true);
+        assert!(
+            told.as_deref().is_some_and(|told| told.starts_with(
+                "Version 7 was recorded, but 1 destination(s) could not be supplied:\n  \
+                 /mnt/c: disk full\n"
+            )),
+            "{told:?}"
+        );
     }
 
     #[tokio::test]

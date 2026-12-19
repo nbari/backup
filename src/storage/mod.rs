@@ -720,6 +720,63 @@ impl fmt::Display for Absent {
 
 impl std::error::Error for Absent {}
 
+/// The error of a disk destination that is away, in one of two ways only,
+/// told from what the store opened: nothing can be told then of what it
+/// holds. `run --allow-absent` takes this refusal, and only this one, for a
+/// disk that is away. Anything else at the destination's path or at the
+/// namespace (a file, a link, a link that leads nowhere, a volume mounted
+/// there without the namespace) is another error.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotMounted {
+    /// Nothing is at the destination's path (looked at without following a
+    /// link at its end).
+    Missing { destination: std::path::PathBuf },
+    /// The destination's directory is there, nothing is mounted on it, and
+    /// there is no entry of the backup's namespace in it: a mount point that
+    /// is left empty. A plain directory on its parent's volume whose
+    /// namespace was removed looks the same.
+    EmptyMountPoint {
+        destination: std::path::PathBuf,
+        /// The name of the namespace (the hex of the backup's key).
+        namespace: String,
+    },
+}
+
+impl fmt::Display for NotMounted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A destination is text (its path as it was given), never a source
+        // path.
+        match self {
+            Self::Missing { destination } => write!(
+                f,
+                "the destination {} is not there: is its disk mounted? A run does not make \
+                 it; it is made when the destination is added",
+                destination.display()
+            ),
+            Self::EmptyMountPoint {
+                destination,
+                namespace,
+            } => write!(
+                f,
+                "the destination {} holds no directory of this backup ({namespace}): is its \
+                 disk mounted? The directory is made when the \
+                 destination is added; for a new disk, remove the destination (`backup edit \
+                 --rm-to`) and add it again (`--to`), which forgets what the old one held",
+                destination.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NotMounted {}
+
+/// Whether `err` says that a disk destination is not mounted, and nothing
+/// else ([`NotMounted`]).
+#[must_use]
+pub fn not_mounted(err: &anyhow::Error) -> bool {
+    err.chain().any(<dyn std::error::Error>::is::<NotMounted>)
+}
+
 /// The error of a read that says nothing about the object: a look at it
 /// would not tell more (a read that went on after it was cut and did not
 /// end as the object, a refusal, an answer that cannot be told). What it

@@ -321,7 +321,20 @@ or writes there (`admit`: the namespace held open for the command, the marker
 the one on record, the highest head fenced against the floor and raising
 it, and the temporary files that stopped writes left in its `.tmp` swept,
 `sweep_exclusive`); one that is refused is a failed destination, never "absent", and gains
-no holding. The fence is one rule, `destination::judge`, from the head's
+no holding. The one exception is `run --allow-absent` (rotated disks): a disk refused
+only for the typed `storage::NotMounted` (nothing at its path, or its directory with
+nothing mounted on it and no entry of the namespace; never a file, a link or a
+mounted volume without the namespace) is reported as `DestinationOutcome::Absent`
+with its newest sealed version (`SqliteCatalog::latest_sealed`), still left out and
+marked `pack_hold_dirty`; with the flag the command line fails a run when no
+destination seals its version (none configured or all detached too) and, as
+without it, when another destination failed. `status --allow-behind` waives one
+reason only, that a destination (enrolled, not detached) does not seal the latest
+version, while the newest version it seals is recent enough and not dated more than
+`CLOCK_TOLERANCE` ahead of the clock and another one seals the latest; every other
+reason stands. Whether something is mounted is `utils::stat::mounted_on`: the mount
+root flag on Linux (no flag is an error, never "nothing mounted"), the mount's name
+and then the device against the directory above on macOS and FreeBSD. The fence is one rule, `destination::judge`, from the head's
 digest, the floor and `head_evidence` alone (an image commitment once the
 head is authenticated): no head or one below the floor is rolled back,
 another at the floor replaced, above it only a head this catalog made or of

@@ -17,8 +17,17 @@ pub fn command() -> Command {
              (run `backup verify` then), no destination's published catalog is to be \
              replaced by a fresh one (told on every call until a fresh one is \
              acknowledged), it is not dated more than five minutes ahead of the clock, \
-             and, with --max-age, it completed no longer ago than that. The command exits \
-             with status 0 when it is ok and 1 when it is not, after the reasons (also on \
+             and, with --max-age, it completed no longer ago than that.\n\n\
+             A rotated disk that is away does not seal the latest version: with \
+             --allow-behind, a destination (enrolled and not detached, a disk or an S3 \
+             one) that does not seal it is no reason while the newest version it seals \
+             completed no longer ago than the duration given, is not dated more than five \
+             minutes ahead of the clock, and another destination seals the latest. A \
+             destination that seals nothing, or only something older, is still a reason, \
+             told with that version and its age; so is a disk that died and never comes \
+             back, once the duration is past. The flag waives that reason only: every \
+             other reason of the destination stays.\n\n\
+             The command exits with status 0 when it is ok and 1 when it is not, after the reasons (also on \
              standard error); 1 when the backup is missing or its catalog cannot be read, \
              2 on a wrong command line, 75 while another command brings the catalog to a \
              newer format. With --json, standard output is empty on such an error.\n\n\
@@ -48,11 +57,23 @@ pub fn command() -> Command {
                 .help("Not ok when the latest version completed longer ago (s, m, h, d, or w)")
                 .value_parser(validators::duration),
         )
+        .arg(
+            Arg::new("allow-behind")
+                .long("allow-behind")
+                .value_name("DURATION")
+                .help("A destination may lag the latest version while the newest it seals is no older (s, m, h, d, or w), for rotated disks")
+                .value_parser(validators::duration),
+        )
 }
 
 /// The limit `--max-age` gives, if any.
 pub fn max_age(matches: &clap::ArgMatches) -> Option<Duration> {
     matches.get_one::<Duration>("max-age").copied()
+}
+
+/// How far behind `--allow-behind` lets a destination be, if at all.
+pub fn allow_behind(matches: &clap::ArgMatches) -> Option<Duration> {
+    matches.get_one::<Duration>("allow-behind").copied()
 }
 
 #[cfg(test)]
@@ -66,6 +87,20 @@ mod tests {
         let matches = command().try_get_matches_from(["status", "t"])?;
         assert!(!matches.get_flag("json"));
         assert_eq!(max_age(&matches), None);
+        assert_eq!(allow_behind(&matches), None);
+        Ok(())
+    }
+
+    #[test]
+    fn allow_behind_takes_a_duration() -> Result<()> {
+        let matches = command().try_get_matches_from(["status", "t", "--allow-behind", "8d"])?;
+        assert_eq!(allow_behind(&matches), Some(Duration::from_hours(8 * 24)));
+        assert_eq!(max_age(&matches), None);
+        assert!(
+            command()
+                .try_get_matches_from(["status", "t", "--allow-behind", "8"])
+                .is_err()
+        );
         Ok(())
     }
 

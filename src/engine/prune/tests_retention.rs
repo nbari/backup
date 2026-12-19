@@ -64,6 +64,7 @@ impl Backup {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key,

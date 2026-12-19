@@ -54,8 +54,9 @@ pub struct DestinationStatus {
     pub enrolled: bool,
     /// The newest completed version it holds all the data of.
     pub latest_held: Option<i64>,
-    /// The newest completed version sealed there.
-    pub latest_sealed: Option<i64>,
+    /// The newest completed version sealed there, with when it was
+    /// completed ([`SqliteCatalog::latest_sealed`]).
+    pub latest_sealed: Option<LatestVersion>,
     /// Whether it holds the latest completed version, and whether that one
     /// is sealed there.
     pub holds_latest: bool,
@@ -175,6 +176,40 @@ impl SqliteCatalog {
         tx.commit()?;
         Ok(status)
     }
+
+    /// The newest completed version sealed at the destination `dest_id`, by
+    /// the rule of the `VersionSeals` view, with when its run completed it:
+    /// what a disk that is away still restores on its own, and how old that
+    /// is.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn latest_sealed(&self, dest_id: i64) -> Result<Option<LatestVersion>> {
+        let conn = self.pool.get()?;
+        latest_sealed_in(&conn, dest_id)
+    }
+}
+
+/// The newest completed version sealed at the destination `?1` (by the rule
+/// of the `VersionSeals` view), with its completion time. It goes down the
+/// versions held there from the newest (`idx_heldversions_destination`) and
+/// stops at the first one that is sealed and completed.
+pub(super) const LATEST_SEALED: &str = "SELECT s.version_id, v.completed_at
+    FROM VersionSeals AS s
+    CROSS JOIN Versions AS v ON v.version_id = s.version_id
+    WHERE s.dest_id = ?1 AND v.completed_at IS NOT NULL
+    ORDER BY s.version_id DESC LIMIT 1";
+
+fn latest_sealed_in(conn: &Connection, dest_id: i64) -> Result<Option<LatestVersion>> {
+    Ok(conn
+        .prepare_cached(LATEST_SEALED)?
+        .query_row([dest_id], |row| {
+            Ok(LatestVersion {
+                version: row.get(0)?,
+                completed_at: row.get(1)?,
+            })
+        })
+        .optional()?)
 }
 
 pub(super) const VERSION_COUNTS: &str =
@@ -184,8 +219,8 @@ pub(super) const LATEST: &str = "SELECT version_id, completed_at FROM Versions
     WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1";
 
 /// Each destination with its publication state, the newest completed version
-/// it holds and the newest sealed there (by the rule of the `VersionSeals`
-/// view), and its newest pending publication.
+/// it holds, and its newest pending publication. The newest sealed there is
+/// asked apart ([`LATEST_SEALED`]), with its completion time.
 pub(super) fn destinations_sql() -> String {
     format!(
         "SELECT d.dest_id, d.kind, d.target, d.ident, d.acked_gen, d.floor_gen,
@@ -196,11 +231,6 @@ pub(super) fn destinations_sql() -> String {
                      SELECT 1 FROM Versions AS v
                      WHERE v.version_id = h.version_id AND v.completed_at IS NOT NULL)
                  ORDER BY h.version_id DESC LIMIT 1),
-                (SELECT s.version_id FROM VersionSeals AS s
-                 WHERE s.dest_id = d.dest_id AND EXISTS (
-                     SELECT 1 FROM Versions AS v
-                     WHERE v.version_id = s.version_id AND v.completed_at IS NOT NULL)
-                 ORDER BY s.version_id DESC LIMIT 1),
                 (SELECT max(p.gen) FROM PublicationHeads AS p
                  WHERE p.dest_id = d.dest_id AND p.state = 'pending'),
                 EXISTS (SELECT 1 FROM PublicationHeads AS r
@@ -323,7 +353,7 @@ fn read_status(conn: &Connection) -> Result<CatalogStatus> {
             target: row.get(2)?,
             enrolled: ident.is_some(),
             latest_held: row.get(8)?,
-            latest_sealed: row.get(9)?,
+            latest_sealed: latest_sealed_in(conn, dest_id)?,
             holds_latest,
             sealed_latest: seal.is_some_and(|seal| seal.sealed),
             coverage: None,
@@ -359,7 +389,7 @@ fn read_status(conn: &Connection) -> Result<CatalogStatus> {
 fn publication(conn: &Connection, row: &rusqlite::Row<'_>, owed: bool) -> Result<Publication> {
     let credited_gen = generation(row.get(4)?)?;
     let floor_gen = generation(row.get(5)?)?;
-    let retained: bool = row.get(11)?;
+    let retained: bool = row.get(10)?;
     let recovered_gen = if credited_gen.is_none() && floor_gen.is_some() && !retained {
         conn.prepare_cached(RECOVERED)?
             .query_row([], |row| row.get::<_, i64>(0))
@@ -373,7 +403,7 @@ fn publication(conn: &Connection, row: &rusqlite::Row<'_>, owed: bool) -> Result
         credited_gen,
         floor_gen,
         pending_gen: row
-            .get::<_, Option<i64>>(10)?
+            .get::<_, Option<i64>>(9)?
             .map(u64::try_from)
             .transpose()?,
         fresh_required: row.get(6)?,

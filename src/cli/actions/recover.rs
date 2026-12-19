@@ -795,6 +795,7 @@ mod tests {
             rehash: false,
             unchecked: crate::utils::stat::Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key,

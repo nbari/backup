@@ -765,6 +765,7 @@ mod tests {
             ignore_inode: false,
             ignore_ctime: false,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             wait: false,
         };
@@ -819,6 +820,7 @@ mod tests {
                 ignore_inode: false,
                 ignore_ctime: false,
                 accept_unmounted: Vec::new(),
+                allow_absent: false,
                 temp_dir: None,
                 wait: false,
             };

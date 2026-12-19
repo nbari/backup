@@ -11,6 +11,8 @@ pub(crate) mod publish;
 pub mod published;
 pub mod recover;
 pub mod restore;
+#[cfg(test)]
+mod rotation_tests;
 pub mod run;
 #[cfg(test)]
 mod s3_tests;

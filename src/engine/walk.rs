@@ -12,7 +12,7 @@
 
 use crate::utils::{
     format::escaped_path,
-    stat::{Attributes, Observed},
+    stat::{Attributes, Observed, is_mount_root},
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustix::{
@@ -985,36 +985,6 @@ fn file_number_of(stat: &Stat) -> u64 {
     stat.st_ino as u64
 }
 
-/// Whether the directory `fd` (at `path`) is the root of a mount, where
-/// the system tells: on Linux by the mount root flag (a btrfs subvolume
-/// has a device of its own and is no mount point). `None`: it does not
-/// tell, and another device than the parent's is taken for one.
-#[cfg(target_os = "linux")]
-fn is_mount_root(fd: &OwnedFd, _path: &Path) -> Option<bool> {
-    use rustix::fs::{StatxAttributes, StatxFlags, statx};
-    let stat = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS).ok()?;
-    stat.stx_attributes_mask
-        .contains(StatxAttributes::MOUNT_ROOT)
-        .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
-}
-
-/// Whether the directory `fd` (at `path`) is the root of a mount: the
-/// filesystem it is on is mounted at `path` (a null mount included).
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
-fn is_mount_root(fd: &OwnedFd, path: &Path) -> Option<bool> {
-    let filesystem = rustix::fs::fstatfs(fd).ok()?;
-    Some({
-        #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
-        let on: Vec<u8> = filesystem
-            .f_mntonname
-            .iter()
-            .take_while(|&&byte| byte != 0)
-            .map(|&byte| byte as u8)
-            .collect();
-        on == path.as_os_str().as_bytes()
-    })
-}
-
 /// Whether the directory at `path` is the root of a mount (see
 /// [`is_mount_root`]).
 /// `Ok(None)`: the system does not tell; an error: the look failed.
@@ -1049,12 +1019,6 @@ fn mount_root_at(path: &Path) -> rustix::io::Result<Option<bool>> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 fn mount_root_at(_path: &Path) -> rustix::io::Result<Option<bool>> {
     Ok(None)
-}
-
-/// Whether the directory `fd` is the root of a mount: not told here.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
-fn is_mount_root(_fd: &OwnedFd, _path: &Path) -> Option<bool> {
-    None
 }
 
 /// Open the directory `name` (at `path`) in `parent`, never through a link

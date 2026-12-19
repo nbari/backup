@@ -640,6 +640,7 @@ async fn migration_show_and_dry_run_and_read_only_edit() -> Result<()> {
                 ignore_inode: false,
                 ignore_ctime: false,
                 accept_unmounted: vec![],
+                allow_absent: false,
                 temp_dir: None,
                 wait: false,
             },
@@ -692,6 +693,7 @@ async fn migration_copy_and_read_lock_are_reserved_in_a_run() -> Result<()> {
             ignore_inode: false,
             ignore_ctime: false,
             accept_unmounted: vec![],
+            allow_absent: false,
             temp_dir: None,
             wait: false,
         },
@@ -878,6 +880,7 @@ fn migration_status_refuses_an_older_catalog_and_is_busy_during_a_migration() ->
             name: "t".to_owned(),
             json: true,
             max_age: None,
+            allow_behind: None,
         };
         let mut out = Vec::new();
         let result = handle_to(action, &globals, 0, &mut out);
@@ -937,6 +940,7 @@ fn a_run() -> crate::cli::actions::Action {
         ignore_inode: false,
         ignore_ctime: false,
         accept_unmounted: vec![],
+        allow_absent: false,
         temp_dir: None,
         wait: false,
     }

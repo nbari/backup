@@ -23,7 +23,7 @@ use crate::{
         write::Recorder,
     },
     storage::{DestinationKind, Namespace},
-    utils::format::escaped_path,
+    utils::format::{escaped_path, shell_word},
 };
 use anyhow::{Result, anyhow, bail};
 use std::{
@@ -250,13 +250,28 @@ fn enroll_added(
     made.extend(remote);
     // A detached destination is not at a disk: the disk with its marker is
     // it, at its disk again (see `SqliteCatalog::set_destinations`).
-    let active: Vec<(String, [u8; 16])> = catalog
+    let active: Vec<destination::Kept> = catalog
         .destinations()?
         .into_iter()
         .filter(|kept| kept.kind != DestinationKind::Detached)
         .filter(|kept| destinations.contains(&kept.target))
-        // By their labels: they are only named, in an error.
-        .filter_map(|kept| kept.ident.map(|ident| (kept.label(), ident)))
+        // By their labels: they are only named, in an error. A disk shown
+        // by its path is given up by it, any other by its number.
+        .filter_map(|kept| {
+            let label = kept.label();
+            // A command to copy into a shell: each word quoted where it needs.
+            let backup = shell_word(name);
+            let give_up = if kept.kind == DestinationKind::Filesystem && label == kept.target {
+                format!("backup edit {backup} --rm-to {}", shell_word(&label))
+            } else {
+                format!("backup edit {backup} --rm-id {}", kept.id)
+            };
+            kept.ident.map(|ident| destination::Kept {
+                label,
+                give_up,
+                ident,
+            })
+        })
         .collect();
     destination::enroll(
         made,

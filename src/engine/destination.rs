@@ -38,8 +38,8 @@ use rand::Rng;
 /// Enroll the local destinations `made`, each with the store that making its
 /// directories gave (held to the namespace that was made): write a marker
 /// with a new identity at each, or adopt the marker that is there. `active`
-/// are the targets and identities of the destinations that stay configured.
-/// Returns the identity of each, by target.
+/// are the destinations that stay configured. Returns the identity of each,
+/// by target.
 ///
 /// The work is done on a thread of its own, with a runtime of its own, so a
 /// caller that is itself on a runtime can wait for it.
@@ -53,7 +53,7 @@ use rand::Rng;
 pub(crate) fn enroll(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
-    active: &[(String, [u8; 16])],
+    active: &[Kept],
     on_failure: OnFailure,
 ) -> Result<Idents> {
     enroll_written(made, key, active, on_failure).map(|(idents, _)| idents)
@@ -64,7 +64,7 @@ pub(crate) fn enroll(
 pub(crate) fn enroll_written(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
-    active: &[(String, [u8; 16])],
+    active: &[Kept],
     on_failure: OnFailure,
 ) -> Result<(Idents, Written)> {
     if made.is_empty() {
@@ -142,13 +142,30 @@ pub(crate) enum OnFailure {
     Remove,
 }
 
+/// A destination that stays configured in an edit, as an enrollment compares
+/// each one that is added with it.
+pub(crate) struct Kept {
+    /// What it is called in an error ([`Destination::label`]).
+    pub label: String,
+    /// The command that gives it up (`backup edit NAME --rm-to <path>` for a
+    /// disk, `--rm-id <number>` for one whose target is not a path that is
+    /// shown), to which `--to <path>` is added to move it with its records.
+    pub give_up: String,
+    pub ident: [u8; 16],
+}
+
 async fn enroll_all(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
-    active: &[(String, [u8; 16])],
+    active: &[Kept],
     on_failure: OnFailure,
 ) -> Result<(Idents, Written)> {
-    let mut known: Vec<(String, [u8; 16])> = active.to_vec();
+    // Each destination by its label, with the command that gives it up when
+    // it stays configured (not one added in this edit).
+    let mut known: Vec<(String, Option<&str>, [u8; 16])> = active
+        .iter()
+        .map(|kept| (kept.label.clone(), Some(kept.give_up.as_str()), kept.ident))
+        .collect();
     let mut idents = Idents::new();
     let mut written: Vec<(String, Store)> = Vec::new();
     let mut failed = None;
@@ -163,14 +180,21 @@ async fn enroll_all(
         if wrote {
             written.push((target.clone(), store.clone()));
         }
-        if let Some((other, _)) = known.iter().find(|(_, known)| *known == ident) {
+        if let Some((other, give_up, _)) = known.iter().find(|(_, _, known)| *known == ident) {
+            let moved = give_up.map_or_else(String::new, |give_up| {
+                format!(
+                    ". If it is that disk at a new path, move it there with its records in one \
+                     edit: `{give_up} --to {}`",
+                    crate::utils::format::shell_word(target)
+                )
+            });
             failed = Some(anyhow!(
                 "Cannot add the destination {target}: it is the destination {other} of this \
-                 backup (its marker says so), or a copy of it"
+                 backup (its marker says so), or a copy of it{moved}"
             ));
             break;
         }
-        known.push((target.clone(), ident));
+        known.push((target.clone(), None, ident));
         idents.insert(target.clone(), ident);
     }
     let Some(err) = failed else {

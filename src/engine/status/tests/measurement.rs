@@ -79,7 +79,7 @@ fn measure(cfg: &Path, case: &str) -> Result<Report> {
     reset_peak()?;
     let (before, _) = memory()?;
     let started = Instant::now();
-    let report = status(cfg, "t", 1_700_000_060, None)?;
+    let report = status(cfg, "t", 1_700_000_060, None, None)?;
     let elapsed = started.elapsed();
     let (_, peak) = memory()?;
     eprintln!(

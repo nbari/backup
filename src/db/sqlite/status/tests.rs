@@ -28,6 +28,7 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
         ),
         ("owed destinations", owed_destinations(), true, HELD_PATH),
         ("destinations", destinations_sql(), true, HELD_PATH),
+        ("latest sealed", LATEST_SEALED.to_owned(), true, HELD_PATH),
         ("credited evidence", CREDITED.to_owned(), true, HELD_PATH),
         ("pack copies", COPIES.to_owned(), true, HELD_PATH),
         ("pack writes", WRITES.to_owned(), true, HELD_PATH),
@@ -301,7 +302,13 @@ fn the_latest_sealed_version_follows_the_credit() -> Result<()> {
     let seals: Vec<_> = status
         .destinations
         .iter()
-        .map(|d| (d.holds_latest, d.sealed_latest, d.latest_sealed))
+        .map(|d| {
+            (
+                d.holds_latest,
+                d.sealed_latest,
+                d.latest_sealed.map(|sealed| sealed.version),
+            )
+        })
         .collect();
     assert_eq!(seals, [(true, true, Some(version)), (true, false, None)]);
     let expected: Vec<bool> = catalog

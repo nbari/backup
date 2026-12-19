@@ -6,8 +6,8 @@ pub(super) use packs::{RepairTarget, repair as repair_packs};
 
 use crate::{
     db::sqlite::{
-        CachedFiles, Carried, Destination, DestinationSeal, MountPoint, SCAN_BATCH, ScanFile,
-        ScanFiles, ScanRecord, ScannedEntry, ScannedFile, SqliteCatalog, UnreadRoot,
+        CachedFiles, Carried, Destination, DestinationSeal, LatestVersion, MountPoint, SCAN_BATCH,
+        ScanFile, ScanFiles, ScanRecord, ScannedEntry, ScannedFile, SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
@@ -105,6 +105,15 @@ pub struct RunBackupRequest {
     /// more, for good: the directories are walked as they are, and what was
     /// below them and is not there now ends.
     pub accept_unmounted: Vec<PathBuf>,
+    /// A disk destination refused only because its directory, or the
+    /// backup's namespace in it, is not there (a disk that is not mounted,
+    /// [`crate::storage::NotMounted`]) is reported as absent
+    /// ([`DestinationOutcome::Absent`]) instead of failed: a disk rotated
+    /// away. It is still left out of the run, and its history is checked
+    /// when it is next admitted, as for a failed one. Whether the run then
+    /// succeeds is the caller's to tell (one destination at least has to seal
+    /// the version).
+    pub allow_absent: bool,
     /// Where a pack that is too long for memory is kept while it is stored:
     /// the configuration directory when there is none.
     pub temp_dir: Option<PathBuf>,
@@ -179,6 +188,14 @@ pub enum DestinationOutcome {
     /// on with the others. A pack that could not be read from the destinations
     /// holding it is missing here alone: the run went on storing the rest.
     Failed(String),
+    /// With `allow_absent`: a disk that is not mounted (`reason`), so the run
+    /// left it alone, with the newest completed version sealed there and when
+    /// it was completed (none when nothing is sealed there): a disk that
+    /// died shows by how old that gets.
+    Absent {
+        reason: String,
+        last_sealed: Option<LatestVersion>,
+    },
 }
 
 /// A destination the run can write to.
@@ -202,6 +219,10 @@ struct Trouble {
     pack_reads: HashMap<usize, String>,
     /// The first reason a working target lacked a pack or chunk.
     incomplete: HashMap<usize, String>,
+    /// With `allow_absent`, the disks refused only for not being mounted,
+    /// with the newest completed version sealed at each. Each one is in
+    /// `failed` too, so nothing is planned for it.
+    absent: HashMap<usize, Option<LatestVersion>>,
 }
 
 impl Trouble {
@@ -395,8 +416,15 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         public_key: catalog.public_key()?,
         scratch: &scratch,
     };
-    let (scan, reported_entries, stored) =
-        scan_and_store(ctx, &publisher, &temp, request.dry_run, &nothing_to_let_go).await?;
+    let (scan, reported_entries, stored) = scan_and_store(
+        ctx,
+        &publisher,
+        &temp,
+        request.dry_run,
+        &nothing_to_let_go,
+        request.allow_absent,
+    )
+    .await?;
     let scanned_file_count = scan.file_count;
     let mut skipped_entries = scan.skipped_entries + stored.upload_skipped;
     // Counted after the decision to close deleted files, which they must not block.
@@ -427,6 +455,7 @@ async fn scan_and_store(
     temp: &Path,
     dry_run: bool,
     nothing_to_let_go: &[PathBuf],
+    allow_absent: bool,
 ) -> Result<(ScanResults, usize, Recorded)> {
     if dry_run {
         start_log(ctx.skipped_files_log, nothing_to_let_go).await?;
@@ -452,7 +481,7 @@ async fn scan_and_store(
     // local setup error below (the log or the scan database cannot be
     // opened) stops the run: both are work the next run would do, and
     // doing it again changes nothing.
-    let ready = ready_targets(catalog, lock, publisher).await?;
+    let ready = ready_targets(catalog, lock, publisher, allow_absent).await?;
     start_log(skipped_files_log, nothing_to_let_go).await?;
     let files = ScanWork::open(temp, lock.clone())?;
     ctx.live_scratch = files.directory_identity;
@@ -947,6 +976,7 @@ async fn ready_targets(
     catalog: &SqliteCatalog,
     lock: &LockShare,
     publisher: &Publisher<'_>,
+    allow_absent: bool,
 ) -> Result<PreparedTargets> {
     let destinations = catalog.destinations()?;
     let failures = Failures::default();
@@ -958,8 +988,9 @@ async fn ready_targets(
         &mut targets,
         publisher.key,
         &failures,
+        allow_absent,
     )
-    .await;
+    .await?;
     let admitted = active_target_ids(&targets, &failures);
     if admitted.is_empty() && newer {
         return Err(stopped(&targets, &unopened, &destinations, &failures));
@@ -1160,11 +1191,20 @@ fn destination_reports(
                     .map_or(DestinationOutcome::Detached, |(_, reason)| {
                         DestinationOutcome::Failed(reason.clone())
                     }),
-                Some(index) => failures
-                    .of(index)
-                    .map_or(DestinationOutcome::Supplied, |error| {
-                        DestinationOutcome::Failed(error.clone())
-                    }),
+                Some(index) => match (failures.of(index), failures.absent.get(&index)) {
+                    (None, _) => DestinationOutcome::Supplied,
+                    // Refused at admission for not being mounted, and given
+                    // nothing after: its first error is that refusal.
+                    (Some(reason), Some(last_sealed))
+                        if !failures.pack_reads.contains_key(&index) =>
+                    {
+                        DestinationOutcome::Absent {
+                            reason: reason.clone(),
+                            last_sealed: *last_sealed,
+                        }
+                    }
+                    (Some(error), _) => DestinationOutcome::Failed(error.clone()),
+                },
             };
             DestinationReport {
                 target: destination.label(),
@@ -1194,17 +1234,27 @@ fn destination_reports(
 /// failed even when it lacks nothing. Each one that is admitted is worked
 /// with in the namespace that was admitted.
 ///
+/// With `allow_absent`, a disk refused only because it is not mounted
+/// ([`crate::storage::not_mounted`]) is noted as absent too, with the newest
+/// version sealed there; any other refusal, and any refusal of an S3
+/// destination, is a failure as without it.
+///
 /// Returns whether a destination was refused for a head newer than this
 /// catalog knows of ([`destination::newer_head`]): one this catalog did not
 /// publish. It is refused as any other, and the others are still admitted;
 /// only a run that is left with no destination stops for it.
+///
+/// # Errors
+/// Returns an error if the catalog cannot be read for the version sealed at
+/// an absent disk.
 async fn admit_targets(
     catalog: &SqliteCatalog,
     destinations: &[Destination],
     targets: &mut [Target],
     key: &CatalogKey,
     failures: &Failures,
-) -> bool {
+    allow_absent: bool,
+) -> Result<bool> {
     let mut newer = false;
     for (index, target) in targets.iter_mut().enumerate() {
         let Some(destination) = destinations.iter().find(|d| d.id == target.id) else {
@@ -1219,10 +1269,21 @@ async fn admit_targets(
             Err(err) => {
                 newer |= destination::newer_head(&err).is_some();
                 fail(failures, index, &format!("{err:#}"));
+                if allow_absent
+                    && destination.kind == crate::storage::DestinationKind::Filesystem
+                    && crate::storage::not_mounted(&err)
+                {
+                    let last_sealed = catalog.latest_sealed(destination.id)?;
+                    failures
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .absent
+                        .insert(index, last_sealed);
+                }
             }
         }
     }
-    newer
+    Ok(newer)
 }
 
 /// Record the first failure that stops writing data at a target.
@@ -2940,6 +3001,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(config_dir, name)?,
             progress: None,
@@ -3631,6 +3693,7 @@ mod tests {
                     rehash,
                     unchecked: Unchecked::NONE,
                     accept_unmounted: Vec::new(),
+                    allow_absent: false,
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
                     progress: None,
@@ -3758,6 +3821,7 @@ mod tests {
                 rehash,
                 unchecked,
                 accept_unmounted: Vec::new(),
+                allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress: None,
@@ -4059,6 +4123,7 @@ mod tests {
                     rehash: false,
                     unchecked: Unchecked::NONE,
                     accept_unmounted: Vec::new(),
+                    allow_absent: false,
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
                     progress: None,
@@ -4326,6 +4391,7 @@ mod tests {
                 rehash: false,
                 unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
+                allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress,
@@ -4898,6 +4964,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             progress: Some(progress),
             naming_key: backup.naming_key.clone(),
@@ -4944,6 +5011,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             progress: None,
             naming_key: backup.naming_key.clone(),
@@ -5246,6 +5314,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
@@ -5330,6 +5399,7 @@ mod tests {
                 rehash: false,
                 unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
+                allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
                 progress: None,
@@ -5427,6 +5497,7 @@ mod tests {
                 rehash: false,
                 unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
+                allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
                 progress: None,

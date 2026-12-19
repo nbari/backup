@@ -17,6 +17,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         accept_unmounted: matches
             .get_many::<std::path::PathBuf>("accept-unmounted")
             .map_or_else(Vec::new, |paths| paths.cloned().collect()),
+        allow_absent: matches.get_flag("allow-absent"),
         temp_dir: matches.get_one("temp-dir").cloned(),
         wait: matches.get_flag("wait"),
     })

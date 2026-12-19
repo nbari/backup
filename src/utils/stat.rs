@@ -2,6 +2,7 @@
 //! stat signature that a later scan compares to tell whether the file has to be
 //! read again.
 
+use rustix::fd::OwnedFd;
 use std::{
     fs::Metadata,
     io,
@@ -314,6 +315,85 @@ fn nanos(seconds: i64, nanoseconds: i64) -> i64 {
         .saturating_add(nanoseconds)
 }
 
+/// Whether the directory `fd` (at `path`) is the root of a mount, where
+/// the system tells: on Linux by the mount root flag (a btrfs subvolume
+/// has a device of its own and is no mount point). `None`: it does not
+/// tell, and another device than the parent's is taken for one.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn is_mount_root(fd: &OwnedFd, _path: &Path) -> Option<bool> {
+    use rustix::fs::{AtFlags, StatxAttributes, StatxFlags, statx};
+    let stat = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS).ok()?;
+    stat.stx_attributes_mask
+        .contains(StatxAttributes::MOUNT_ROOT)
+        .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+}
+
+/// Whether the directory `fd` (at `path`) is the root of a mount: the
+/// filesystem it is on is mounted at `path` (a null mount included).
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[must_use]
+pub fn is_mount_root(fd: &OwnedFd, path: &Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let filesystem = rustix::fs::fstatfs(fd).ok()?;
+    Some({
+        #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+        let on: Vec<u8> = filesystem
+            .f_mntonname
+            .iter()
+            .take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8)
+            .collect();
+        on == path.as_os_str().as_bytes()
+    })
+}
+
+/// Whether the directory `fd` is the root of a mount: not told here.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[must_use]
+pub fn is_mount_root(_fd: &OwnedFd, _path: &Path) -> Option<bool> {
+    None
+}
+
+/// Whether something is mounted on the directory held open as `fd` (at
+/// `path`): it is the root of a mount ([`is_mount_root`]). On Linux only
+/// the mount root flag tells: a directory of the same filesystem mounted on
+/// another (a bind mount) has the device of the directory above it, so
+/// where the flag is not given the answer is an error, never "nothing". On
+/// macOS and FreeBSD, where the mount's name is not `path` (as when `path`
+/// goes through a link), something is mounted when the directory is on
+/// another device than the one above it, `..` of the one held, not of the
+/// path; a mount of the same device reached through another name is not
+/// told there.
+///
+/// # Errors
+/// Returns an error if the directory or the one above it cannot be looked
+/// at, or, on Linux, if the system does not tell whether it is a mount root.
+pub fn mounted_on(fd: &OwnedFd, path: &Path) -> rustix::io::Result<bool> {
+    use rustix::fs::{AtFlags, fstat, statat};
+    mounted_by(is_mount_root(fd, path), cfg!(target_os = "linux"), || {
+        let own = fstat(fd)?;
+        let above = statat(fd, "..", AtFlags::empty())?;
+        Ok(own.st_dev != above.st_dev)
+    })
+}
+
+/// [`mounted_on`] from what the system `told` of the mount root: a root is
+/// one; where only the flag tells (`flag_alone`, Linux) no answer is an
+/// error and "no root" is nothing mounted; elsewhere `other_device` decides.
+fn mounted_by(
+    told: Option<bool>,
+    flag_alone: bool,
+    other_device: impl FnOnce() -> rustix::io::Result<bool>,
+) -> rustix::io::Result<bool> {
+    match (told, flag_alone) {
+        (Some(true), _) => Ok(true),
+        (Some(false), true) => Ok(false),
+        (None, true) => Err(rustix::io::Errno::NOSYS),
+        (_, false) => other_device(),
+    }
+}
+
 /// An unsigned 64-bit value as the catalog keeps it: the same bits in a signed
 /// integer.
 #[must_use]
@@ -332,6 +412,25 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use std::os::unix::ffi::OsStrExt;
+
+    /// Where only the mount root flag tells (Linux), no answer is an error:
+    /// the device of the directory above says nothing of a bind mount, so it
+    /// is not asked. Elsewhere the device decides when the name does not.
+    #[test]
+    fn without_the_mount_root_flag_nothing_is_taken_for_unmounted() {
+        let never = || -> rustix::io::Result<bool> { Err(rustix::io::Errno::IO) };
+        assert_eq!(mounted_by(Some(true), true, never), Ok(true));
+        assert_eq!(mounted_by(Some(false), true, never), Ok(false));
+        assert_eq!(
+            mounted_by(None, true, || Ok(false)),
+            Err(rustix::io::Errno::NOSYS)
+        );
+        assert_eq!(mounted_by(Some(true), false, never), Ok(true));
+        assert_eq!(mounted_by(Some(false), false, || Ok(true)), Ok(true));
+        assert_eq!(mounted_by(Some(false), false, || Ok(false)), Ok(false));
+        assert_eq!(mounted_by(None, false, || Ok(true)), Ok(true));
+        assert_eq!(mounted_by(None, false, never), Err(rustix::io::Errno::IO));
+    }
 
     #[test]
     fn a_signature_is_what_a_stat_says() -> Result<()> {

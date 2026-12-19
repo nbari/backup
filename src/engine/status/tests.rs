@@ -67,6 +67,7 @@ impl Backup {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             progress: None,
             naming_key: keys.naming_key,
@@ -77,7 +78,7 @@ impl Backup {
     }
 
     fn status(&self, now: i64, max_age: Option<Duration>) -> Result<Report> {
-        status(&self.cfg, "t", now, max_age)
+        status(&self.cfg, "t", now, max_age, None)
     }
 
     fn completed_at(&self) -> Result<i64> {
@@ -123,7 +124,10 @@ async fn a_version_sealed_at_its_only_destination_is_ok() -> Result<()> {
     };
     assert!(destination.holds_latest && destination.sealed_latest);
     assert_eq!(
-        (destination.latest_held, destination.latest_sealed),
+        (
+            destination.latest_held,
+            destination.latest_sealed.map(|sealed| sealed.version)
+        ),
         (Some(version), Some(version))
     );
     // Held: nothing was counted.
@@ -161,11 +165,17 @@ async fn a_destination_left_behind_is_named_with_what_it_lacks() -> Result<()> {
         return Err(anyhow!("expected two destinations"));
     };
     assert_eq!(
-        (one.latest_held, one.latest_sealed),
+        (
+            one.latest_held,
+            one.latest_sealed.map(|sealed| sealed.version)
+        ),
         (Some(latest), Some(latest))
     );
     assert_eq!(
-        (two.latest_held, two.latest_sealed),
+        (
+            two.latest_held,
+            two.latest_sealed.map(|sealed| sealed.version)
+        ),
         (Some(first), Some(first))
     );
     let coverage = two.coverage.context("the disk behind is counted")?;
@@ -210,6 +220,7 @@ async fn a_destination_left_behind_is_named_with_what_it_lacks() -> Result<()> {
             name: "t".into(),
             json: true,
             max_age: None,
+            allow_behind: None,
         },
         &globals,
         backup.completed_at()?,
@@ -721,6 +732,7 @@ fn the_json_object_is_the_documented_one() -> Result<()> {
         "t",
         1_700_176_400,
         Some(Duration::from_hours(2)),
+        None,
     )?;
     let json: Value = serde_json::from_str(&report.json()?)?;
     assert_eq!(json, expected_json());
@@ -757,6 +769,7 @@ fn quiet_leaves_the_text_out_and_keeps_the_verdict() -> Result<()> {
                 name: "t".into(),
                 json,
                 max_age: None,
+                allow_behind: None,
             },
             &quiet,
             1_700_176_400,
@@ -794,7 +807,7 @@ fn text_escapes_control_characters() -> Result<()> {
         ["/mnt/b\nX"],
     )?;
     drop(conn);
-    let report = status(root.path(), "t", 1_700_176_400, None)?;
+    let report = status(root.path(), "t", 1_700_176_400, None, None)?;
     let shown = text(&report)?;
     assert!(!shown.contains('\u{1b}'), "{shown}");
     assert!(
@@ -824,6 +837,7 @@ fn text_escapes_control_characters() -> Result<()> {
             name: "t".into(),
             json: false,
             max_age: None,
+            allow_behind: None,
         },
         &GlobalArgs::new(root.path(), true),
         1_700_176_400,
@@ -849,7 +863,7 @@ fn a_backup_without_a_destination_is_not_ok() -> Result<()> {
         "INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
          VALUES (1, 1700000000, 1700000000, 1);",
     )?;
-    let report = status(root.path(), "t", 1_700_000_060, None)?;
+    let report = status(root.path(), "t", 1_700_000_060, None, None)?;
     assert!(!report.ok());
     assert_eq!(report.reasons, ["No destination configured"]);
     let json: Value = serde_json::from_str(&report.json()?)?;
@@ -934,9 +948,22 @@ async fn a_recovered_catalog_is_told_from_a_withdrawn_credit() -> Result<()> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let named = format!("destination {dest} (disk {target})");
+    // A recovery and a withdrawn credit both require a fresh publication
+    // there: a reason of its own, whether the version is sealed there or not.
+    let fresh_reason = format!(
+        "Catalog at {named} to be published afresh: the one there is distrusted or its local \
+         evidence is lost (the next run or `verify --repair` publishes a fresh one there once \
+         it admits the destination; `backup verify t` tells whether it is the one on record)"
+    );
     let told = |reason: &str, withdrawn: bool, recovered: Option<u64>| -> Result<()> {
         let report = backup.status(backup.completed_at()?, None)?;
-        assert_eq!(report.reasons, [format!("Not sealed at {named}: {reason}")]);
+        assert_eq!(
+            report.reasons,
+            [
+                format!("Not sealed at {named}: {reason}"),
+                fresh_reason.clone()
+            ]
+        );
         let json: Value = serde_json::from_str(&report.json()?)?;
         assert_eq!(
             (
@@ -1062,10 +1089,298 @@ async fn a_version_dated_ahead_of_the_clock() -> Result<()> {
 #[test]
 fn a_missing_backup_is_an_error() -> Result<()> {
     let root = TempRoot::new()?;
-    let err = status(root.path(), "t", 0, None)
+    let err = status(root.path(), "t", 0, None, None)
         .err()
         .context("a missing backup is refused")?;
     assert!(err.to_string().contains("No backup named \"t\""), "{err}");
     assert_eq!(exit::status(&err), exit::FAILURE);
+    Ok(())
+}
+
+/// A backup of two disks whose second one was away for the second run (the
+/// version is recorded and sealed at the first one alone), with the version
+/// sealed at both before that and when each run completed it.
+async fn rotated(both_away: bool) -> Result<(Backup, i64, i64, i64)> {
+    let backup = Backup::new(2)?;
+    fs::write(backup.src.join("a"), b"one")?;
+    let first = backup.run().await?.version;
+    let sealed_at = backup.completed_at()?;
+    let away: Vec<(PathBuf, PathBuf)> = backup
+        .disks
+        .iter()
+        .skip(usize::from(!both_away))
+        .map(|disk| (disk.clone(), disk.with_extension("away")))
+        .collect();
+    for (disk, moved) in &away {
+        fs::rename(disk, moved)?;
+    }
+    fs::write(backup.src.join("a"), b"two, longer")?;
+    let second = backup.run().await;
+    for (disk, moved) in &away {
+        fs::rename(moved, disk)?;
+    }
+    second?;
+    let latest_at = backup.completed_at()?;
+    Ok((backup, first, sealed_at, latest_at))
+}
+
+/// With `--allow-behind`, a rotated disk that does not seal the latest
+/// version is no reason while the newest version it seals is no older than
+/// the duration and the other disk seals the latest; past the duration it
+/// is a reason again, told with that version and its age. The JSON object
+/// keeps its fields: only `ok` and the reasons change.
+#[tokio::test]
+async fn allow_behind_lets_a_rotated_disk_lag_within_the_duration() -> Result<()> {
+    let (backup, first, sealed_at, latest_at) = rotated(false).await?;
+    let day = Some(Duration::from_hours(24));
+    let strict = backup.status(latest_at, None)?;
+    assert_eq!(strict.reasons.len(), 1, "{:?}", strict.reasons);
+
+    let within = status(&backup.cfg, "t", latest_at, None, day)?;
+    assert!(within.ok(), "{:?}", within.reasons);
+    let mut strict_json: Value = serde_json::from_str(&strict.json()?)?;
+    let within_json: Value = serde_json::from_str(&within.json()?)?;
+    assert_eq!(
+        within_json.pointer("/destinations/1/latest_sealed_version"),
+        Some(&json!(first))
+    );
+    *strict_json.pointer_mut("/ok").context("ok")? = json!(true);
+    *strict_json.pointer_mut("/reasons").context("reasons")? = json!([]);
+    assert_eq!(within_json, strict_json);
+    assert!(text(&within)?.contains(
+        "
+  Latest sealed:      1, completed "
+    ));
+
+    let beyond = status(&backup.cfg, "t", sealed_at + 86_460, None, day)?;
+    let [reason] = beyond.reasons.as_slice() else {
+        return Err(anyhow!("expected one reason: {:?}", beyond.reasons));
+    };
+    let label = backup
+        .disks
+        .get(1)
+        .and_then(|disk| disk.to_str())
+        .context("disk")?;
+    assert!(
+        reason.starts_with(&format!("Not sealed at destination 2 (disk {label}): ")),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with(&format!(
+            "; the newest version sealed there is {first}, completed 1d 0h 1m 0s ago \
+             (--allow-behind 1d 0h 0m 0s)"
+        )),
+        "{reason}"
+    );
+    Ok(())
+}
+
+/// `--allow-behind` lets no destination lag when none seals the latest
+/// version: each one is a reason, told with the version it seals.
+#[tokio::test]
+async fn allow_behind_needs_one_destination_that_seals_the_latest() -> Result<()> {
+    let (backup, first, _, latest_at) = rotated(true).await?;
+    let report = status(
+        &backup.cfg,
+        "t",
+        latest_at,
+        None,
+        Some(Duration::from_hours(24)),
+    )?;
+    assert!(!report.ok());
+    assert_eq!(report.reasons.len(), 2, "{:?}", report.reasons);
+    for reason in &report.reasons {
+        assert!(
+            reason.contains(&format!(
+                "; the newest version sealed there is {first}, completed "
+            )) && reason.ends_with(", and no destination seals the latest"),
+            "{reason}"
+        );
+    }
+    Ok(())
+}
+
+/// The JSON object of [`fixed_catalog`] with `--allow-behind`, compared
+/// whole: the disk that seals version 2 (completed 2d 1h before) is no
+/// reason with three days and is one with two, told with its age; the S3
+/// destination that seals nothing stays one.
+#[test]
+fn allow_behind_changes_only_ok_and_the_reasons_of_the_json_object() -> Result<()> {
+    let root = TempRoot::new()?;
+    fixed_catalog(root.path())?;
+    let never = "Not sealed at destination 3 (S3 s3://host/bucket/p): never enrolled, nothing \
+                 is on record there; no version is sealed there";
+    let lagging = "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (100 B) of version 3 \
+                   not stored there; the newest version sealed there is 2, completed 2d 1h 0m \
+                   0s ago";
+    for (days, reasons) in [
+        (3, vec![format!("{never} (--allow-behind 3d 0h 0m 0s)")]),
+        (
+            2,
+            vec![
+                format!("{lagging} (--allow-behind 2d 0h 0m 0s)"),
+                format!("{never} (--allow-behind 2d 0h 0m 0s)"),
+            ],
+        ),
+    ] {
+        let report = status(
+            root.path(),
+            "t",
+            1_700_176_400,
+            Some(Duration::from_hours(2)),
+            Some(Duration::from_hours(24 * days)),
+        )?;
+        let json: Value = serde_json::from_str(&report.json()?)?;
+        let mut expected = expected_json();
+        *expected.pointer_mut("/reasons").context("reasons")? = json!(reasons);
+        assert_eq!(json, expected, "{days}d");
+    }
+    Ok(())
+}
+
+/// The second disk of a [`rotated`] backup: its number and its label.
+fn second_disk(backup: &Backup) -> Result<(i64, String)> {
+    let label = backup
+        .disks
+        .get(1)
+        .and_then(|disk| disk.to_str())
+        .context("disk")?
+        .to_owned();
+    let dest = Connection::open(backup.cfg.join("t.db"))?.query_row(
+        "SELECT dest_id FROM Destinations WHERE target = ?1",
+        [&label],
+        |row| row.get(0),
+    )?;
+    Ok((dest, label))
+}
+
+/// A rotated disk whose newest seal is recent, with a fresh publication
+/// required there: `--allow-behind` waives that it does not seal the latest
+/// version, never the fresh publication, which is a reason with and without
+/// the flag.
+#[tokio::test]
+async fn allow_behind_keeps_the_reason_of_a_fresh_publication() -> Result<()> {
+    let (backup, _, _, latest_at) = rotated(false).await?;
+    let (dest, label) = second_disk(&backup)?;
+    SqliteCatalog::open(&backup.cfg.join("t.db"))?.require_fresh_publication(dest)?;
+    let fresh = format!(
+        "Catalog at destination {dest} (disk {label}) to be published afresh: the one there is \
+         distrusted or its local evidence is lost (the next run or `verify --repair` publishes \
+         a fresh one there once it admits the destination; `backup verify t` tells whether it \
+         is the one on record)"
+    );
+
+    let strict = backup.status(latest_at, None)?;
+    assert!(!strict.ok());
+    let [unsealed, told] = strict.reasons.as_slice() else {
+        return Err(anyhow!("expected two reasons: {:?}", strict.reasons));
+    };
+    assert!(unsealed.starts_with("Not sealed at "), "{unsealed}");
+    assert_eq!(told, &fresh);
+
+    let relaxed = status(
+        &backup.cfg,
+        "t",
+        latest_at,
+        None,
+        Some(Duration::from_hours(24 * 8)),
+    )?;
+    assert!(!relaxed.ok());
+    assert_eq!(relaxed.reasons, std::slice::from_ref(&fresh));
+    let json: Value = serde_json::from_str(&relaxed.json()?)?;
+    assert_eq!(json.pointer("/ok"), Some(&Value::Bool(false)));
+    assert_eq!(json.pointer("/reasons"), Some(&json!([fresh])));
+    Ok(())
+}
+
+/// Every reason of a rotated disk but that it does not seal the latest
+/// version stands with `--allow-behind`: its store refused by its record, a
+/// fresh publication required there, a credit without its evidence.
+#[tokio::test]
+async fn allow_behind_waives_no_other_reason_of_a_destination() -> Result<()> {
+    let day = Some(Duration::from_hours(24));
+    for case in ["refused", "fresh", "credit"] {
+        let (backup, _, _, latest_at) = rotated(false).await?;
+        let (dest, _) = second_disk(&backup)?;
+        let waived = status(&backup.cfg, "t", latest_at, None, day)?;
+        assert!(waived.ok(), "{case}: {:?}", waived.reasons);
+        let wanted = match case {
+            "refused" => {
+                Connection::open(backup.cfg.join("t.db"))?.execute(
+                    "UPDATE Destinations SET target = '/mnt/s3:AKID/disk' WHERE dest_id = ?1",
+                    [dest],
+                )?;
+                "Not used: "
+            }
+            "fresh" => {
+                SqliteCatalog::open(&backup.cfg.join("t.db"))?.require_fresh_publication(dest)?;
+                "Catalog at "
+            }
+            _ => {
+                let removed = Connection::open(backup.cfg.join("t.db"))?.execute(
+                    "DELETE FROM PublicationHeads WHERE dest_id = ?1 AND state = 'acknowledged'
+                       AND gen = (SELECT acked_gen FROM Destinations WHERE dest_id = ?1)",
+                    [dest],
+                )?;
+                assert_eq!(removed, 1, "{case}");
+                "Credit at "
+            }
+        };
+        let report = status(&backup.cfg, "t", latest_at, None, day)?;
+        assert!(!report.ok(), "{case}");
+        assert!(
+            report
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with(wanted)
+                    && reason.contains(&format!("destination {dest} "))),
+            "{case}: {:?}",
+            report.reasons
+        );
+        assert!(
+            !report
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("Not sealed at ")),
+            "{case}: {:?}",
+            report.reasons
+        );
+    }
+    Ok(())
+}
+
+/// The newest version sealed at a rotated disk is checked against the clock
+/// as the latest version is: dated more than [`CLOCK_TOLERANCE`] ahead (a
+/// clock that was corrected since), it is no seal to wait on, and the reason
+/// says its date is ahead of the clock; within the tolerance it is waived.
+#[tokio::test]
+async fn allow_behind_takes_no_seal_dated_ahead_of_the_clock() -> Result<()> {
+    let (backup, first, _, latest_at) = rotated(false).await?;
+    let minute = Some(Duration::from_secs(60));
+    let date = |completed_at: i64| -> Result<()> {
+        Connection::open(backup.cfg.join("t.db"))?.execute(
+            "UPDATE Versions SET completed_at = ?1 WHERE version_id = ?2",
+            params![completed_at, first],
+        )?;
+        Ok(())
+    };
+    date(latest_at + CLOCK_TOLERANCE)?;
+    let within = status(&backup.cfg, "t", latest_at, None, minute)?;
+    assert!(within.ok(), "{:?}", within.reasons);
+
+    date(latest_at + 3_600)?;
+    let ahead = status(&backup.cfg, "t", latest_at, None, minute)?;
+    let [reason] = ahead.reasons.as_slice() else {
+        return Err(anyhow!("expected one reason: {:?}", ahead.reasons));
+    };
+    assert!(
+        reason.starts_with("Not sealed at destination 2 ")
+            && reason.ends_with(&format!(
+                "; the newest version sealed there is {first}, dated 1h 0m 0s in the future \
+                 ({}): check the clock (--allow-behind 1m 0s)",
+                utc(latest_at + 3_600)
+            )),
+        "{reason}"
+    );
     Ok(())
 }

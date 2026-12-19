@@ -1608,6 +1608,7 @@ mod tests {
                 rehash: false,
                 unchecked,
                 accept_unmounted: Vec::new(),
+                allow_absent: false,
                 temp_dir: None,
                 progress: None,
                 naming_key: self.naming_key.clone(),

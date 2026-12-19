@@ -119,6 +119,7 @@ impl PackBackup {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            allow_absent: false,
             temp_dir: None,
             progress,
             naming_key: self.naming.clone(),
