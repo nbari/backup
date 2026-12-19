@@ -10,9 +10,12 @@
 //! ([`Output::stage`]), a part at a time, and the file is put in place only
 //! when whoever filled it says that it is the content ([`Staged::publish`]):
 //! it is synced, and put in place in one step that either leaves nothing or
-//! the whole file. Without `overwrite` that step is a hard link, which fails
-//! when the name is taken, so nothing that exists is replaced, also not
-//! something that appeared a moment ago. With it, the step is a rename, which
+//! the whole file. Without `overwrite` that step fails when the name is
+//! taken, so nothing that exists is replaced, also not something that
+//! appeared a moment ago: a rename that does not replace (Linux, macOS),
+//! which takes the temporary name away in the same step, or, where the
+//! system or the filesystem has none, a hard link, after which the
+//! temporary name is removed. With `overwrite`, the step is a rename, which
 //! replaces a file or a link, and nothing else. A temporary file that is not
 //! published is removed.
 //!
@@ -29,6 +32,15 @@
 //! The directories of the backup itself, and the links that lead to them, are
 //! known in the same way, not by how they are spelled: a file is refused when
 //! a directory on its way is one of them, or when its name is one of them.
+//!
+//! Nothing that is there is changed, but a selected directory that is the
+//! restorer's own: it is used, and settled as one that was made. A file, a
+//! link or a pipe that is there is in place only when it already is what
+//! this restore would have made there, its attributes included, and is then
+//! left as it is ([`Output::examine`], [`Output::keep`],
+//! [`Output::make_special`]); anything else is left alone and told. A
+//! restore gives what it makes its attributes before it puts it in place,
+//! so what a restore that was stopped put in place is in place.
 //!
 //! What this cannot do is hold the tree still. Someone else who may write
 //! below the root can move a directory that is held open here, or put another
@@ -75,9 +87,28 @@ const DIRECTORY_MODE: Mode = Mode::RWXU;
 /// How the name of every temporary file begins.
 const TEMPORARY_PREFIX: &str = ".backup-restore.";
 
+/// What a test runs at a point of a restore, once.
+#[cfg(test)]
+type Hook = std::cell::Cell<Option<Box<dyn FnOnce()>>>;
+
 #[cfg(test)]
 thread_local! {
-    static AFTER_MOVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = std::cell::Cell::new(None);
+    static AFTER_MOVE: Hook = std::cell::Cell::new(None);
+    /// Between the look at what has the place of a file and its opening.
+    static BEFORE_OPEN: Hook = std::cell::Cell::new(None);
+    /// Between the read of a link that is there and the look that ties
+    /// what was read to it.
+    static AFTER_READ_LINK: Hook = std::cell::Cell::new(None);
+}
+
+/// Run the test hook `hook` holds, once.
+#[cfg(test)]
+fn run_hook(hook: &'static std::thread::LocalKey<Hook>) {
+    hook.with(|hook| {
+        if let Some(action) = hook.take() {
+            action();
+        }
+    });
 }
 
 /// How many names are tried for a temporary file before giving up.
@@ -108,6 +139,40 @@ pub(super) struct Origin {
     name: OsString,
     inode: Inode,
     _held: File,
+}
+
+/// What became of a link or a pipe that was to be made.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Made {
+    /// It was made.
+    Restored,
+    /// It was there, as this restore would have made it (its attributes
+    /// included), and is left as it is.
+    InPlace,
+    /// Something else has its name, and was left alone.
+    Exists,
+}
+
+/// What has the place of a file, as [`Output::examine`] found it.
+pub(super) enum Examined {
+    /// Nothing: the file is to be written there.
+    Missing,
+    /// A regular file of the length on record, open to be looked at.
+    File(Box<Existing>),
+    /// Something else, which is left alone.
+    Other,
+}
+
+/// A file that has the place of a file of the restore, open to be read, and
+/// what its descriptor told of it when it was opened. Nothing of it is
+/// changed.
+pub(super) struct Existing {
+    /// The directory it is in, and its name there.
+    directory: OwnedFd,
+    name: OsString,
+    inode: Inode,
+    file: File,
+    stat: rustix::fs::Stat,
 }
 
 /// What became of another name of a file that is in place.
@@ -180,6 +245,14 @@ pub(super) struct Output {
     /// The stagings that could not be removed when their last file was
     /// closed: the path of the directory they are in below the root, and why.
     left_behind: Mutex<Vec<(PathBuf, String)>>,
+    /// Where a test stops this restore as a kill would (see
+    /// [`Output::killed`]).
+    #[cfg(test)]
+    stop: Option<Arc<super::stop::Stop>>,
+    /// Set by a test: the rename that does not replace answers that the
+    /// filesystem does not know it, so the hard link is used instead.
+    #[cfg(test)]
+    rename_refused: std::sync::atomic::AtomicBool,
 }
 
 /// A temporary file of the restore, open. Its staging is left only once it
@@ -210,6 +283,11 @@ struct StagingUse {
 
 impl Drop for StagingUse {
     fn drop(&mut self) {
+        // Stopped by a test as a kill would: the staging stays.
+        #[cfg(test)]
+        if self.output.killed() {
+            return;
+        }
         if self.remove.load(Ordering::Relaxed)
             && let Err(err) = self.output.leave_staging(&self.staging)
         {
@@ -247,13 +325,23 @@ struct Files {
     staged: HashSet<Inode>,
     /// The directories this restore made: they take the attributes on
     /// record, where one that was there already keeps its own (unless
-    /// `overwrite`).
+    /// `overwrite`, or it is in `taken`).
     made: HashSet<Inode>,
+    /// The selected directories that were there and are the restorer's own
+    /// ([`is_own`]), or any with `overwrite`: used, and settled as made ones
+    /// are. Each with whether it had the attributes a restore gives it when
+    /// it was found, before this restore opened it or wrote in it.
+    taken: HashMap<Inode, bool>,
     /// Each directory this restore went through, with its path below the
     /// root: a directory is reached by one path only, so two directories of
     /// the backup that a volume takes for one name (`A` and `a`) are not
     /// merged into one.
     directories: HashMap<Inode, PathBuf>,
+    /// The files that were there and were found to be the files on record
+    /// ([`Output::keep`]): one that is given another name is in
+    /// `published` as well, and its names that were there already are its
+    /// own, not another file of this restore.
+    found: HashSet<Inode>,
 }
 
 /// What an entry was given of the attributes on record.
@@ -357,14 +445,20 @@ fn is_of_group(gid: u32) -> bool {
 /// What a directory of the backup was found to be when it was settled.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Settled {
-    /// It took the attributes on record, or what of them it could.
+    /// Made by this restore: it took the attributes on record, or what of
+    /// them it could.
     Applied(Given),
-    /// It was there, and has the mode (and, when the owner is given, the
-    /// owner) on record, as this restore would give it: it is left as it is
-    /// (`Given::Less` when it is not its recorded owner's or group's).
+    /// It was there, and is the restorer's own (or `overwrite` was given):
+    /// it has the attributes on record, or what of them it could take, and
+    /// `changed` when it was given them now.
+    Found { given: Given, changed: bool },
+    /// It was there, of another owner, and has the mode (and, when the owner
+    /// is given, the owner) on record, as this restore would give it: it is
+    /// left as it is (`Given::Less` when it is not its recorded owner's or
+    /// group's).
     Kept(Given),
-    /// It was there with another mode or owner, and is left alone: only
-    /// `overwrite` gives it those on record.
+    /// It was there, of another owner, with another mode or owner, and is
+    /// left alone: only `overwrite` gives it those on record.
     Differs,
 }
 
@@ -443,7 +537,18 @@ impl Output {
             volume_owners: Mutex::new(HashMap::new()),
             stagings: Mutex::new(HashMap::new()),
             left_behind: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            stop: super::stop::current(),
+            #[cfg(test)]
+            rename_refused: false.into(),
         }))
+    }
+
+    /// Whether a test stopped this restore as a kill would: what is dropped
+    /// then leaves what it would remove, as a kill leaves it.
+    #[cfg(test)]
+    pub(super) fn killed(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.halted())
     }
 
     pub(super) fn note_left_behind(&self, path: &Path, reason: String) {
@@ -902,8 +1007,10 @@ impl Output {
     }
 
     /// Make the directory that `names` leads to from the root, and the
-    /// directories on the way that are missing. One that is there is used as
-    /// it is.
+    /// directories on the way that are missing. One that is there is used:
+    /// selected and the restorer's own ([`is_own`]), or with `overwrite`, it
+    /// takes its attributes when it is settled, and gives nobody more until
+    /// then; otherwise it is used as it is.
     ///
     /// # Errors
     /// Returns an error if a name on the way, or the name itself, is
@@ -927,7 +1034,8 @@ impl Output {
         }
         let now = permissions_of(&stat);
         let recorded = mode_for(attributes, stat.st_uid, stat.st_gid);
-        if !self.overwrite || !selected {
+        let taken = selected && (self.overwrite || is_own(&stat, attributes));
+        if !taken {
             // Kept as it is, it has to keep what is restored into it from
             // those it was kept from.
             // Above what is selected, with `wider_modes`, it is taken as it
@@ -959,7 +1067,7 @@ impl Output {
                 },
             ));
         }
-        // With `overwrite` it takes its attributes at the end. Until then it
+        // Taken, it takes its attributes at the end. Until then it
         // gives nobody but its owner more than the mode on record, with the
         // sticky bit it has or is to have; and its owner may write in it, so
         // that what is restored into it can be (a restore again into a tree
@@ -988,6 +1096,8 @@ impl Output {
                 ));
             }
         }
+        let had = as_restored(&stat, attributes, root, true);
+        self.files().taken.insert(inode, had);
         Ok((
             inode,
             Found::Existing {
@@ -1175,9 +1285,11 @@ impl Output {
 
     /// Give the directory that `names` leads to from the root, which
     /// [`Output::make_directory`] found to be `made`, its `attributes`, if
-    /// this restore made it, or with `overwrite`; `owner`: its owner and
-    /// group as well. It is reached as it was then, every directory on the
-    /// way checked again.
+    /// this restore made it, if it took it as the restorer's own, or with
+    /// `overwrite`; `owner`: its owner and group as well. It is reached as
+    /// it was then, every directory on the way checked again. With the
+    /// temporary directories of another restore in one that was there (one
+    /// that was stopped, or one that still runs): left as they are.
     ///
     /// # Errors
     /// Returns an error if it is not there, is another directory now, or
@@ -1188,7 +1300,7 @@ impl Output {
         made: Inode,
         attributes: &Attributes,
         owner: bool,
-    ) -> Result<Settled> {
+    ) -> Result<(Settled, Vec<OsString>)> {
         let (directory, _) = self.walk(names, false)?;
         let stat = fstat(&directory)?;
         if inode_of(&stat) != made {
@@ -1197,16 +1309,33 @@ impl Output {
                  restore"
             ));
         }
-        if !self.overwrite && !self.files().made.contains(&made) {
-            let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
+        let (found, taken) = {
+            let files = self.files();
+            (!files.made.contains(&made), files.taken.get(&made).copied())
+        };
+        // One made by this restore holds no temporary directory of another.
+        let stale = if found {
+            self.stale_in(&directory)?
+        } else {
+            Vec::new()
+        };
+        let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
+        if found && !self.overwrite && !(taken.is_some() && is_own(&stat, attributes)) {
             let as_recorded = (stat.st_uid, stat.st_gid) == (attributes.uid, attributes.gid);
-            return Ok(
-                if permissions_of(&stat) == wanted && (as_recorded || !owner) {
-                    Settled::Kept(given(&stat, wanted, (attributes.uid, attributes.gid)))
-                } else {
-                    Settled::Differs
-                },
-            );
+            let settled = if permissions_of(&stat) == wanted && (as_recorded || !owner) {
+                Settled::Kept(given(&stat, wanted, (attributes.uid, attributes.gid)))
+            } else {
+                Settled::Differs
+            };
+            return Ok((settled, stale));
+        }
+        // Given them now when it did not have them when it was found: what
+        // this restore changed in it meanwhile is not a change.
+        let changed = found && taken != Some(true);
+        // One of the restorer's own that has them is not touched.
+        if found && !self.overwrite && as_restored(&stat, attributes, owner, true) {
+            let given = given(&stat, wanted, (attributes.uid, attributes.gid));
+            return Ok((Settled::Found { given, changed }, stale));
         }
         let directory = File::from(directory);
         let applied = match apply(&directory, attributes, owner) {
@@ -1241,7 +1370,42 @@ impl Output {
                 narrow(&directory, taken.mode & 0o700)
             ));
         }
-        Ok(Settled::Applied(applied))
+        let settled = if found {
+            Settled::Found {
+                given: applied,
+                changed,
+            }
+        } else {
+            Settled::Applied(applied)
+        };
+        Ok((settled, stale))
+    }
+
+    /// The names in `directory` of the temporary directories of another
+    /// restore (see [`Output::temporary_name`]): one that was stopped left
+    /// them, or one that still runs has them. Nothing tells which, so they
+    /// are left as they are.
+    fn stale_in(&self, directory: &OwnedFd) -> Result<Vec<OsString>> {
+        let own = self.temporary_name(0);
+        let own = own
+            .as_bytes()
+            .get(..TEMPORARY_PREFIX.len() + 33)
+            .unwrap_or_default();
+        let mut stale = Vec::new();
+        for entry in rustix::fs::Dir::read_from(directory)? {
+            let entry = entry?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if !is_temporary_name(name) || name.as_bytes().starts_with(own) {
+                continue;
+            }
+            if statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+            {
+                stale.push(name.to_os_string());
+            }
+        }
+        stale.sort();
+        Ok(stale)
     }
 
     /// Make the link or the pipe `special` that `names` leads to from the
@@ -1250,6 +1414,8 @@ impl Output {
     /// its place, which nobody else may write in, given its attributes there,
     /// and put in place as a file is ([`Staged::publish`]): without
     /// `overwrite`, never over anything; with it, over a file or a link only.
+    /// Without `overwrite`, one that is there already as this restore would
+    /// have made it is in place, and left as it is ([`already_made`]).
     /// With what it was given of its attributes.
     ///
     /// # Errors
@@ -1262,7 +1428,7 @@ impl Output {
         special: &Special,
         attributes: &Attributes,
         owner: bool,
-    ) -> Result<(Written, Given)> {
+    ) -> Result<(Made, Given)> {
         let Some((name, parents)) = names.split_last() else {
             return Err(anyhow!("there is no file name"));
         };
@@ -1273,11 +1439,9 @@ impl Output {
             _ => FileType::Fifo,
         };
         if !self.overwrite
-            && self
-                .in_place(&directory, name, kind, &self.files())?
-                .is_some()
+            && let Some(stat) = self.in_place(&directory, name, kind, &self.files())?
         {
-            return Ok((Written::Exists, Given::Whole));
+            return already_made(&directory, name, &stat, special, attributes, owner);
         }
 
         let private = self.create_private(&directory)?;
@@ -1316,7 +1480,7 @@ impl Output {
         owner: bool,
         name: &OsStr,
         kind: FileType,
-    ) -> Result<(Written, Given)> {
+    ) -> Result<(Made, Given)> {
         let entry = OsStr::new(PRIVATE_ENTRY);
         match special {
             Special::Symlink(target) => symlinkat(target.as_os_str(), &private.fd, entry),
@@ -1346,8 +1510,8 @@ impl Output {
         let placed =
             self.put_in_place(private, directory, None, &temporary, name, kind, &mut moved)?;
         Ok(match placed {
-            Published::Taken => (Written::Exists, Given::Whole),
-            Published::Linked | Published::Renamed => (Written::Restored(0), whole),
+            Published::Taken => (Made::Exists, Given::Whole),
+            Published::Linked | Published::Renamed => (Made::Restored, whole),
         })
     }
 
@@ -1553,7 +1717,140 @@ impl Output {
         let Some((name, parents)) = names.split_last() else {
             return Err(anyhow!("there is no file name"));
         };
+        let Some(directory) = self.existing_directory(parents)? else {
+            return Ok(false);
+        };
 
+        // Nothing is left alone where everything may be replaced.
+        if self.overwrite {
+            return Ok(false);
+        }
+        Ok(self
+            .in_place(&directory, name, FileType::RegularFile, &self.files())?
+            .is_some())
+    }
+
+    /// What has the place of the file that `names` leads to from the root,
+    /// found without making or changing anything: nothing, a regular file of
+    /// `len` bytes, opened without following a link and checked to be the
+    /// one looked at (device and file number), to be compared with the file
+    /// on record, or something else, which is left alone (as is a file the
+    /// restorer may not read: it cannot be compared).
+    ///
+    /// # Errors
+    /// Returns an error if a directory on the way cannot be opened, if what
+    /// has the place is not to be taken (see [`Output::stage`]), or if the
+    /// file cannot be opened for another reason than that access is denied.
+    pub(super) fn examine(&self, names: &[OsString], len: u64) -> Result<Examined> {
+        let Some((name, parents)) = names.split_last() else {
+            return Err(anyhow!("there is no file name"));
+        };
+        let Some(directory) = self.existing_directory(parents)? else {
+            return Ok(Examined::Missing);
+        };
+        may_have_name(&self.kept_free, &directory, name)?;
+        let Some(stat) = self.in_place(&directory, name, FileType::RegularFile, &self.files())?
+        else {
+            return Ok(Examined::Missing);
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || u64::try_from(stat.st_size).ok() != Some(len)
+        {
+            return Ok(Examined::Other);
+        }
+        #[cfg(test)]
+        run_hook(&BEFORE_OPEN);
+        // Without waiting: a pipe that took its name since is not a file.
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let file = match openat(&directory, name, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT) => return Ok(Examined::Missing),
+            // A link took its name since; or it may not be read (a mode that
+            // gives the restorer no read): it cannot be compared, so it is
+            // not known to be the file, and is left alone.
+            Err(Errno::LOOP | Errno::MLINK | Errno::ACCESS | Errno::PERM) => {
+                return Ok(Examined::Other);
+            }
+            Err(err) => {
+                return Err(anyhow!(
+                    "cannot open what has its name to compare it with the backup: {err}"
+                ));
+            }
+        };
+        let opened = fstat(&file)?;
+        if inode_of(&opened) != inode_of(&stat)
+            || FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        {
+            return Ok(Examined::Other);
+        }
+        Ok(Examined::File(Box::new(Existing {
+            directory,
+            name: name.clone(),
+            inode: inode_of(&stat),
+            file,
+            stat: opened,
+        })))
+    }
+
+    /// Whether `existing`, whose content was read and found to be the one
+    /// on record, is in place: when its descriptor tells what it told when
+    /// it was opened (its attributes, its length, its number of names), and
+    /// its name still leads to it. Nothing of it is changed. Its names that
+    /// are there are its own from now (see [`Files::found`]).
+    ///
+    /// # Errors
+    /// Returns an error if it cannot be looked at.
+    pub(super) fn keep(&self, existing: &Existing) -> Result<bool> {
+        let now = fstat(&existing.file)?;
+        let told = |stat: &rustix::fs::Stat| {
+            (
+                stat.st_mode,
+                stat.st_uid,
+                stat.st_gid,
+                stat.st_size,
+                i128::from(stat.st_nlink),
+                i128::from(stat.st_mtime),
+                i128::from(stat.st_mtime_nsec),
+            )
+        };
+        if told(&now) != told(&existing.stat) || !existing.still_in_place()? {
+            return Ok(false);
+        }
+        self.files().found.insert(existing.inode);
+        Ok(true)
+    }
+
+    /// What has the place that `names` leads to from the root, found without
+    /// making anything or following a link: its device and number, if
+    /// anything has it.
+    ///
+    /// # Errors
+    /// Returns an error if a directory on the way cannot be opened, or what
+    /// has the place cannot be looked at.
+    pub(super) fn inode_at(&self, names: &[OsString]) -> Result<Option<Inode>> {
+        let Some((name, parents)) = names.split_last() else {
+            return Err(anyhow!("there is no file name"));
+        };
+        let Some(directory) = self.existing_directory(parents)? else {
+            return Ok(None);
+        };
+        match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(inode_of(&stat))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Whether everything that may be there is replaced (`overwrite`).
+    pub(super) fn overwrites(&self) -> bool {
+        self.overwrite
+    }
+
+    /// The directory that `parents` lead to from the root, if it is there:
+    /// opened one name at a time, without following a link, and not one of
+    /// the backup.
+    fn existing_directory(&self, parents: &[OsString]) -> Result<Option<OwnedFd>> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut directory = self.root.try_clone()?;
         let mut so_far = PathBuf::new();
@@ -1561,7 +1858,7 @@ impl Output {
             so_far.push(parent);
             directory = match openat(&directory, parent.as_os_str(), flags, Mode::empty()) {
                 Ok(next) => next,
-                Err(Errno::NOENT) => return Ok(false),
+                Err(Errno::NOENT) => return Ok(None),
                 Err(Errno::LOOP | Errno::NOTDIR | Errno::MLINK) => {
                     return Err(anyhow!(
                         "{}: is not a directory (a link is not followed)",
@@ -1582,14 +1879,7 @@ impl Output {
                 ));
             }
         }
-
-        // Nothing is left alone where everything may be replaced.
-        if self.overwrite {
-            return Ok(false);
-        }
-        Ok(self
-            .in_place(&directory, name, FileType::RegularFile, &self.files())?
-            .is_some())
+        Ok(Some(directory))
     }
 
     /// Write `bytes` to the file that `names` leads to from the root, as a
@@ -1727,15 +2017,44 @@ impl Output {
             Published::Renamed
         } else {
             // Fails when the name is taken, also by what appeared after the
-            // name was looked at: this is what keeps what exists.
-            match linkat(&from.fd, &temporary.name, directory, name, AtFlags::empty()) {
-                Ok(()) => Published::Linked,
+            // name was looked at: this is what keeps what exists. The rename
+            // takes the temporary name away in the same step, so a restore
+            // stopped right after leaves the file with the one name it has;
+            // the hard link, used where there is no such rename, leaves the
+            // temporary name until it is removed.
+            #[cfg(test)]
+            let refused = self.rename_refused.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let refused = false;
+            let renamed = if refused {
+                Err(Errno::NOSYS)
+            } else {
+                rename_new(&from.fd, &temporary.name, directory, name)
+            };
+            match renamed {
+                Ok(()) => {
+                    *moved = true;
+                    Published::Renamed
+                }
                 Err(Errno::EXIST) => return Ok(Published::Taken),
-                Err(err) => {
+                Err(err) if !renames_unknown(err) => {
                     return Err(anyhow!(
-                        "cannot put it in place without replacing anything: {err} (a filesystem \
-                         without hard links takes a restore only with `--overwrite`)"
+                        "cannot put it in place without replacing anything: {err}"
                     ));
+                }
+                Err(_) => {
+                    match linkat(&from.fd, &temporary.name, directory, name, AtFlags::empty()) {
+                        Ok(()) => Published::Linked,
+                        Err(Errno::EXIST) => return Ok(Published::Taken),
+                        Err(err) => {
+                            return Err(anyhow!(
+                                "cannot put it in place without replacing anything: {err} \
+                                 (where the system or the filesystem cannot rename without \
+                                 replacing, a filesystem without hard links takes a restore \
+                                 only with `--overwrite`)"
+                            ));
+                        }
+                    }
                 }
             }
         };
@@ -1743,11 +2062,7 @@ impl Output {
         // The public name can change during publication. Only the private
         // stage is used for file cleanup.
         #[cfg(test)]
-        AFTER_MOVE.with(|hook| {
-            if let Some(action) = hook.take() {
-                action();
-            }
-        });
+        run_hook(&AFTER_MOVE);
         let now = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if inode_of(&now) != temporary.inode {
             return Err(anyhow!(
@@ -1769,7 +2084,7 @@ impl Output {
         files: &Files,
     ) -> Result<()> {
         let identity = inode_of(in_place);
-        if files.published.contains(&identity) {
+        if files.published.contains(&identity) && !files.found.contains(&identity) {
             return Err(anyhow!(
                 "another file of this restore has this name on this filesystem"
             ));
@@ -1883,6 +2198,41 @@ struct Private {
     entry_inode: Mutex<Option<Inode>>,
 }
 
+/// Give `temporary` in `from` the name `name` in `directory` by a rename that
+/// fails, and leaves both names as they are, when `name` is taken.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new(
+    from: &OwnedFd,
+    temporary: &OsStr,
+    directory: &OwnedFd,
+    name: &OsStr,
+) -> std::result::Result<(), Errno> {
+    rustix::fs::renameat_with(
+        from,
+        temporary,
+        directory,
+        name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+}
+
+/// The system has no rename that does not replace: a hard link is used.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_new(
+    _from: &OwnedFd,
+    _temporary: &OsStr,
+    _directory: &OwnedFd,
+    _name: &OsStr,
+) -> std::result::Result<(), Errno> {
+    Err(Errno::NOSYS)
+}
+
+/// Whether `err`, from [`rename_new`], says that the system or the filesystem
+/// does not know a rename that does not replace, rather than that it failed.
+fn renames_unknown(err: Errno) -> bool {
+    [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&err)
+}
+
 fn remove_substitution(private: &Private, name: &OsStr, stat: &rustix::fs::Stat) -> Result<()> {
     let removed = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
         remove_directory(&private.fd, name, inode_of(stat))
@@ -1923,6 +2273,66 @@ fn remove_checked(
         Ok(_) => Err(Errno::EXIST),
         Err(err) => Err(err),
     }
+}
+
+/// Whether what `stat` tells of has what a restore gives an entry with
+/// `attributes` ([`apply`], [`give_attributes`]; `owner`: root restores, and
+/// gives the owner and group on record): the owner on record when root
+/// restores, the restorer otherwise; the group on record, unless the
+/// restorer may not give it; the mode [`mode_for`] gives for the owner and
+/// group it has (`mode`: not for a link, whose mode gives no access); and
+/// the modification time on record to the nanosecond.
+fn as_restored(stat: &rustix::fs::Stat, attributes: &Attributes, owner: bool, mode: bool) -> bool {
+    let user = if owner {
+        attributes.uid
+    } else {
+        rustix::process::geteuid().as_raw()
+    };
+    let group = stat.st_gid == attributes.gid || (!owner && !is_of_group(attributes.gid));
+    // The types of these differ from one system to the other.
+    let modified = (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec));
+    stat.st_uid == user
+        && group
+        && (!mode || permissions_of(stat) == mode_for(attributes, stat.st_uid, stat.st_gid))
+        && modified
+            == (
+                i128::from(attributes.mtime_sec),
+                i128::from(attributes.mtime_nsec),
+            )
+}
+
+/// Whether the directory that `stat` tells of, which was there, is the
+/// restorer's own, to be used and settled as one the restore made: the
+/// restorer's; for root, the owner's on record or root's.
+fn is_own(stat: &rustix::fs::Stat, attributes: &Attributes) -> bool {
+    let me = rustix::process::geteuid();
+    if me.is_root() {
+        stat.st_uid == attributes.uid || stat.st_uid == me.as_raw()
+    } else {
+        stat.st_uid == me.as_raw()
+    }
+}
+
+/// Whether `name` is one [`Output::temporary_name`] makes, or a directory a
+/// restore makes its files in: the prefix, 32 hexadecimal digits, a
+/// number, and `.tmp`.
+fn is_temporary_name(name: &OsStr) -> bool {
+    let Some(rest) = name.as_bytes().strip_prefix(TEMPORARY_PREFIX.as_bytes()) else {
+        return false;
+    };
+    let (nonce, rest) = rest.split_at(rest.len().min(32));
+    let Some(number) = rest
+        .strip_prefix(b".")
+        .and_then(|rest| rest.strip_suffix(b".tmp"))
+    else {
+        return false;
+    };
+    nonce.len() == 32
+        && nonce
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+        && !number.is_empty()
+        && number.iter().all(u8::is_ascii_digit)
 }
 
 /// The permission bits of `stat` (a `mode_t` is 32 bits on Linux, 16 on
@@ -1978,6 +2388,58 @@ impl Origin {
     /// The device the file is on: a link to it is made on that one alone.
     pub(super) fn device(&self) -> i128 {
         self.inode.0
+    }
+}
+
+impl Existing {
+    /// What it is: its device and its number there.
+    pub(super) fn inode(&self) -> Inode {
+        self.inode
+    }
+
+    /// The file, to read it.
+    pub(super) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// The file, to give another name: held open, as one this restore
+    /// put in place is.
+    ///
+    /// # Errors
+    /// Returns an error if it or its directory cannot be held open again.
+    pub(super) fn origin(&self) -> io::Result<Origin> {
+        Ok(Origin {
+            directory: self.directory.try_clone()?,
+            name: self.name.clone(),
+            inode: self.inode,
+            _held: self.file.try_clone()?,
+        })
+    }
+
+    /// Whether it has the attributes a restore gives a file with
+    /// `attributes` (`owner`: root restores), see [`as_restored`].
+    pub(super) fn as_restored(&self, attributes: &Attributes, owner: bool) -> bool {
+        as_restored(&self.stat, attributes, owner, true)
+    }
+
+    /// How many names it has.
+    pub(super) fn links(&self) -> i128 {
+        i128::from(self.stat.st_nlink)
+    }
+
+    /// What it has of `attributes`, as a restore tells what it gave.
+    pub(super) fn given(&self, attributes: &Attributes) -> Given {
+        let mode = mode_for(attributes, self.stat.st_uid, self.stat.st_gid);
+        given(&self.stat, mode, (attributes.uid, attributes.gid))
+    }
+
+    /// Whether its name still leads to it.
+    fn still_in_place(&self) -> Result<bool> {
+        match statat(&self.directory, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(inode_of(&stat) == self.inode),
+            Err(Errno::NOENT) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
@@ -2134,6 +2596,11 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        // Stopped by a test as a kill would: the temporary file stays.
+        #[cfg(test)]
+        if self.output.killed() {
+            return;
+        }
         if !self.settled {
             // Nothing is left to tell: what could not be removed stays known
             // as a temporary file.
@@ -2146,7 +2613,8 @@ impl Drop for Staged {
 enum Published {
     /// By a link: the temporary file is still there.
     Linked,
-    /// By a rename: the temporary file is the file now.
+    /// By a rename (one that replaces with `overwrite`, one that does not
+    /// without it): the temporary name is gone, the file has its name.
     Renamed,
     /// The name is taken, and nothing was put there.
     Taken,
@@ -2155,7 +2623,7 @@ enum Published {
 /// Whether `a` and `b` may be one name to a volume that does not tell some
 /// names apart: byte for byte, or, as text, once each is taken as such a
 /// volume may take it (see [`as_one_name`]). It errs on the side of "one".
-fn may_be_one_name(a: &OsStr, b: &OsStr) -> bool {
+pub(super) fn may_be_one_name(a: &OsStr, b: &OsStr) -> bool {
     if a == b {
         return true;
     }
@@ -2522,6 +2990,64 @@ fn set_mode(file: &File, mode: u32) -> Result<()> {
     })
 }
 
+/// Whether what `stat` tells of, `name` in `directory`, is `special` as a
+/// restore would have made it there, found without changing it: a link with
+/// the bytes on record (read from the link that was looked at), or a pipe,
+/// each with the owner, the time and (a pipe) the mode a restore gives
+/// ([`as_restored`]). A pipe is not opened. With what it has of the
+/// attributes on record, as a restore tells it.
+fn already_made(
+    directory: &OwnedFd,
+    name: &OsStr,
+    stat: &rustix::fs::Stat,
+    special: &Special,
+    attributes: &Attributes,
+    owner: bool,
+) -> Result<(Made, Given)> {
+    let link = matches!(special, Special::Symlink(_));
+    let now = match (special, FileType::from_raw_mode(stat.st_mode)) {
+        (Special::Symlink(target), FileType::Symlink) => {
+            let held = rustix::fs::readlinkat(directory, name, Vec::new())?;
+            #[cfg(test)]
+            run_hook(&AFTER_READ_LINK);
+            // The bytes read are those of the link that was looked at.
+            let after = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            (inode_of(&after) == inode_of(stat) && held.as_bytes() == target.as_os_str().as_bytes())
+                .then_some(after)
+        }
+        (Special::Fifo, FileType::Fifo) => Some(*stat),
+        _ => None,
+    };
+    let Some(now) = now.filter(|now| as_restored(now, attributes, owner, !link)) else {
+        return Ok((Made::Exists, Given::Whole));
+    };
+    let (mode, wanted) = (
+        mode_for(attributes, now.st_uid, now.st_gid),
+        (attributes.uid, attributes.gid),
+    );
+    let given = if link {
+        link_given(&now, mode, wanted)
+    } else {
+        given(&now, mode, wanted)
+    };
+    Ok((Made::InPlace, given))
+}
+
+/// What a link that `stat` tells of was given, when it was to have `mode`
+/// and the owner and group `wanted`. Its own mode gives no access; one the
+/// system does not keep (Linux) is told as not given.
+fn link_given(stat: &rustix::fs::Stat, mode: u32, wanted: (u32, u32)) -> Given {
+    let taken = Taken {
+        mode: permissions_of(stat),
+        owner: (stat.st_uid, stat.st_gid),
+    };
+    if taken.owner == wanted && taken.mode == mode {
+        Given::Whole
+    } else {
+        Given::Less(taken)
+    }
+}
+
 /// Give the link or the pipe `special`, made as `name` in `private`, a
 /// directory nobody else writes in, its `attributes`. A link is never
 /// followed: it takes its owner, its time, and its mode where the system
@@ -2580,18 +3106,8 @@ fn give_attributes(
             AtFlags::SYMLINK_NOFOLLOW,
         )
         .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
-        // A link's own mode gives no access; one the system does not keep
-        // (Linux) is told as not given.
         let now = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let taken = Taken {
-            mode: permissions_of(&now),
-            owner: (now.st_uid, now.st_gid),
-        };
-        return Ok(if taken.owner == wanted && taken.mode == mode {
-            Given::Whole
-        } else {
-            Given::Less(taken)
-        });
+        return Ok(link_given(&now, mode, wanted));
     }
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let opened = openat(private, name, flags, Mode::empty())?;
@@ -3070,59 +3586,151 @@ mod tests {
         Ok(())
     }
 
-    /// With `overwrite`, a directory that exists gives nobody but its owner
-    /// more than the mode on record from the moment it is used, and takes
-    /// that mode when it is settled.
+    /// A selected directory of the restorer's own that exists, or any with
+    /// `overwrite`, gives nobody but its owner more than the mode on record
+    /// from the moment it is used, and takes that mode when it is settled.
     #[test]
-    fn a_directory_replaced_is_narrowed_at_once() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let open_one = dir.path().join("open");
-        std::fs::create_dir(&open_one)?;
-        std::fs::set_permissions(&open_one, std::fs::Permissions::from_mode(0o1777))?;
-        let output = open(dir.path(), true)?;
-        let me = std::fs::metadata(&open_one)?;
-        let attributes = recorded(0o710, me.uid(), me.gid());
-        let made = output
-            .make_directory(&names(&["open"]), &attributes, None)?
-            .0;
-        // The sticky bit it had stays while it is filled.
-        assert_eq!(mode(&open_one)? & 0o1077, 0o1010);
-        output.write(&names(&["open", "secret"]), b"x")?;
-        let settled = output.settle_directory(&names(&["open"]), made, &attributes, false)?;
-        assert_eq!(settled, Settled::Applied(Given::Whole));
-        assert_eq!(mode(&open_one)?, 0o710);
+    fn a_directory_that_exists_is_narrowed_at_once() -> Result<()> {
+        for overwrite in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let open_one = dir.path().join("open");
+            std::fs::create_dir(&open_one)?;
+            std::fs::set_permissions(&open_one, std::fs::Permissions::from_mode(0o1777))?;
+            let output = open(dir.path(), overwrite)?;
+            let me = std::fs::metadata(&open_one)?;
+            let attributes = recorded(0o710, me.uid(), me.gid());
+            let made = output
+                .make_directory(&names(&["open"]), &attributes, None)?
+                .0;
+            // The sticky bit it had stays while it is filled.
+            assert_eq!(mode(&open_one)? & 0o1077, 0o1010);
+            output.write(&names(&["open", "secret"]), b"x")?;
+            let settled = output.settle_directory(&names(&["open"]), made, &attributes, false)?;
+            let found = Settled::Found {
+                given: Given::Whole,
+                changed: true,
+            };
+            assert_eq!(settled, (found, Vec::new()));
+            assert_eq!(mode(&open_one)?, 0o710);
+        }
 
         Ok(())
     }
 
-    /// A directory that exists is kept as it is when it has the mode this
-    /// restorer would give it, and told when it has another.
+    /// A directory of the restorer's own that exists takes the mode and the
+    /// time on record when it is settled, and one that has them is not
+    /// touched (its change time stays). The temporary directories of another
+    /// restore in it are told, and left; anything else is not one.
     #[test]
-    fn a_directory_that_exists_is_compared_with_what_it_would_get() -> Result<()> {
+    fn a_directory_that_exists_is_settled_and_its_leftovers_told() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let there = dir.path().join("there");
         std::fs::create_dir(&there)?;
         std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o700))?;
+        let stale = format!("{TEMPORARY_PREFIX}{:032x}.3.tmp", 0xabc_u128);
+        std::fs::create_dir(there.join(&stale))?;
+        std::fs::write(
+            there.join(format!("{TEMPORARY_PREFIX}{:032x}.4.tmp", 1)),
+            b"",
+        )?;
+        std::fs::create_dir(there.join(format!("{TEMPORARY_PREFIX}short.5.tmp")))?;
         let output = open(dir.path(), false)?;
         let me = std::fs::metadata(&there)?;
-        // Of another group: its members would get only what everyone does.
-        let attributes = recorded(0o750, me.uid(), me.gid().wrapping_add(1));
-        let made = output
-            .make_directory(&names(&["there"]), &attributes, None)?
-            .0;
-        let settled = output.settle_directory(&names(&["there"]), made, &attributes, false)?;
-        assert!(matches!(settled, Settled::Kept(Given::Less(_))));
         let mine = recorded(0o750, me.uid(), me.gid());
+        let made = output.make_directory(&names(&["there"]), &mine, None)?.0;
         let settled = output.settle_directory(&names(&["there"]), made, &mine, false)?;
-        assert_eq!(settled, Settled::Differs);
-        assert_eq!(mode(&there)?, 0o700);
+        let found = Settled::Found {
+            given: Given::Whole,
+            changed: true,
+        };
+        assert_eq!(settled, (found, vec![OsString::from(&stale)]));
+        let metadata = std::fs::metadata(&there)?;
+        assert_eq!(mode(&there)?, 0o750);
+        assert_eq!(
+            (metadata.mtime(), metadata.mtime_nsec()),
+            (1_600_000_000, 5)
+        );
+        assert!(there.join(&stale).is_dir());
+
+        let changed = (metadata.ctime(), metadata.ctime_nsec());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Another restore finds it with them.
+        let output = open(dir.path(), false)?;
+        let made = output.make_directory(&names(&["there"]), &mine, None)?.0;
+        let again = output.settle_directory(&names(&["there"]), made, &mine, false)?;
+        let found = Settled::Found {
+            given: Given::Whole,
+            changed: false,
+        };
+        assert_eq!(again.0, found);
+        let metadata = std::fs::metadata(&there)?;
+        assert_eq!((metadata.ctime(), metadata.ctime_nsec()), changed);
 
         Ok(())
     }
 
-    /// A directory that exists and gives others more than on record is not
-    /// restored into without `overwrite`; with it, it gives them no more
-    /// from the start (the sticky bit matters only where others may write).
+    /// As root, a selected directory of another owner than the one on record
+    /// (and than root) is used as it is and not settled: told when its mode
+    /// or owner differs from those on record, and not restored into when it
+    /// gives others more. With `overwrite`, it is settled.
+    #[test]
+    fn a_directory_of_another_owner_is_left_as_it_is() -> Result<()> {
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs)?;
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o750))?;
+        let other = Some(rustix::fs::Uid::from_raw(2000));
+        rustix::fs::chown(&theirs, other, Some(rustix::fs::Gid::from_raw(2000)))?;
+        let before = modified(&theirs)?;
+        let output = open(dir.path(), false)?;
+        let attributes = recorded(0o700, 1500, 1500);
+        let made = output
+            .make_directory(&names(&["theirs"]), &attributes, None)
+            .map(|(made, _)| made);
+        // Wider than on record: nothing is restored into it.
+        let Err(err) = made else {
+            return Err(anyhow!("restored into a wider directory of another owner"));
+        };
+        assert!(err.to_string().contains("--overwrite"), "{err:#}");
+        assert_eq!(mode(&theirs)?, 0o750);
+
+        // No wider than on record (for another owner and group, 0700).
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o700))?;
+        let attributes = recorded(0o750, 1500, 1500);
+        let made = output
+            .make_directory(&names(&["theirs"]), &attributes, None)?
+            .0;
+        let settled = output.settle_directory(&names(&["theirs"]), made, &attributes, true)?;
+        assert_eq!(settled, (Settled::Differs, Vec::new()));
+        let metadata = std::fs::metadata(&theirs)?;
+        assert_eq!((metadata.uid(), mode(&theirs)?), (2000, 0o700));
+        assert_eq!(modified(&theirs)?, before);
+        // Of the owner on record: the restorer's own.
+        let attributes = recorded(0o700, 2000, 2000);
+        assert!(is_own(&rustix::fs::stat(&theirs)?, &attributes));
+
+        let output = open(dir.path(), true)?;
+        let attributes = recorded(0o700, 1500, 1500);
+        let made = output
+            .make_directory(&names(&["theirs"]), &attributes, None)?
+            .0;
+        let settled = output.settle_directory(&names(&["theirs"]), made, &attributes, true)?;
+        let found = Settled::Found {
+            given: Given::Whole,
+            changed: true,
+        };
+        assert_eq!(settled, (found, Vec::new()));
+        assert_eq!(std::fs::metadata(&theirs)?.uid(), 1500);
+        Ok(())
+    }
+
+    /// A directory above what is selected that gives others more than on
+    /// record is not restored into as it is; a selected one gives them no
+    /// more from the start (the sticky bit matters only where others may
+    /// write).
     #[test]
     fn a_wider_directory_is_not_restored_into_as_it_is() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3131,17 +3739,25 @@ mod tests {
         std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o777))?;
         let me = std::fs::metadata(&wide)?;
         let attributes = recorded(0o1700, me.uid(), me.gid());
+        let below = Some(OsStr::new("below"));
         let Err(err) =
-            open(dir.path(), false)?.make_directory(&names(&["wide"]), &attributes, None)
+            open(dir.path(), false)?.make_directory(&names(&["wide"]), &attributes, below)
         else {
             return Err(anyhow!("restored into a directory wider than on record"));
         };
-        assert!(err.to_string().contains("--overwrite"), "{err:#}");
+        assert!(
+            err.to_string()
+                .contains("a restore of the directory itself with --overwrite gives it its own"),
+            "{err:#}"
+        );
         assert_eq!(mode(&wide)?, 0o777);
 
         // Nobody else may write in it: the sticky bit is left to the settle.
-        open(dir.path(), true)?.make_directory(&names(&["wide"]), &attributes, None)?;
-        assert_eq!(mode(&wide)?, 0o0700);
+        for overwrite in [false, true] {
+            std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o777))?;
+            open(dir.path(), overwrite)?.make_directory(&names(&["wide"]), &attributes, None)?;
+            assert_eq!(mode(&wide)?, 0o0700);
+        }
         assert!(!gives_more(0o1700, 0o1777) && gives_more(0o0777, 0o1777));
         assert!(gives_more(0o0750, 0o0700) && !gives_more(0o0700, 0o0750));
 
@@ -3540,6 +4156,143 @@ mod tests {
             assert_eq!(leftovers(root.path())?, Vec::<PathBuf>::new());
         }
         Ok(())
+    }
+
+    /// The temporary files below `root`, in any directory.
+    fn temporary_files(root: &Path) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    directories.push(entry.path());
+                } else if entry
+                    .file_name()
+                    .as_bytes()
+                    .starts_with(TEMPORARY_PREFIX.as_bytes())
+                {
+                    found.push(entry.path());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// What the next step that puts something in place leaves right after
+    /// it: the temporary files below `root`, and how many names `public`
+    /// has. Taken once the step is done.
+    type AfterTheStep = std::rc::Rc<std::cell::Cell<Option<Result<(Vec<PathBuf>, u64)>>>>;
+
+    fn watch_the_step(root: &Path, public: &Path) -> AfterTheStep {
+        let seen = AfterTheStep::default();
+        let (result, root, public) = (seen.clone(), root.to_path_buf(), public.to_path_buf());
+        AFTER_MOVE.set(Some(Box::new(move || {
+            let names = std::fs::metadata(&public).map(|metadata| metadata.nlink());
+            result.set(Some(
+                temporary_files(&root).and_then(|left| Ok((left, names?))),
+            ));
+        })));
+        seen
+    }
+
+    /// Without `overwrite`, a file is put in place by a rename that does
+    /// not replace: right after that step its temporary name is gone and it
+    /// has its one name, so a restore stopped there leaves nothing that a
+    /// restore run again tells as existing. So is another name of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_put_in_place_keeps_no_temporary_name() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let root = tempfile::tempdir()?;
+        // Where the filesystem of the test has no such rename, the hard link
+        // is the step, which another test looks at.
+        let (probe, probed) = (root.path().join("probe"), root.path().join("probed"));
+        std::fs::write(&probe, b"")?;
+        if rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &probe,
+            rustix::fs::CWD,
+            &probed,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
+        std::fs::remove_file(&probed)?;
+        let output = open(root.path(), false)?;
+        let Stage::At(staged) = output.stage(&names(&["file"]))? else {
+            return Err(anyhow!("nothing was staged"));
+        };
+        staged.file().write_all_at(b"restored", 0)?;
+        let origin = staged.origin()?;
+        let seen = watch_the_step(root.path(), &root.path().join("file"));
+        assert_eq!(staged.publish(8)?, Written::Restored(8));
+        let (left, links) = seen
+            .take()
+            .ok_or_else(|| anyhow!("publication did not reach the step"))??;
+        assert_eq!((left, links), (Vec::new(), 1));
+
+        let seen = watch_the_step(root.path(), &root.path().join("other"));
+        assert_eq!(output.link(&names(&["other"]), &origin)?, Linked::Restored);
+        let (left, links) = seen
+            .take()
+            .ok_or_else(|| anyhow!("the link did not reach the step"))??;
+        assert_eq!((left, links), (Vec::new(), 2));
+        assert_eq!(leftovers(root.path())?, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    /// Stage a file, give its name to another file, then put it in place:
+    /// the step finds the name taken, and what has it is left as it is.
+    fn taken_at_the_step(output: &Arc<Output>, root: &Path) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let Stage::At(staged) = output.stage(&names(&["taken"]))? else {
+            return Err(anyhow!("nothing was staged"));
+        };
+        staged.file().write_all_at(b"restored", 0)?;
+        std::fs::write(root.join("taken"), b"mine")?;
+        assert_eq!(staged.publish(8)?, Written::Exists);
+        assert_eq!(std::fs::read(root.join("taken"))?, b"mine");
+        assert_eq!(std::fs::metadata(root.join("taken"))?.nlink(), 1);
+        assert_eq!(leftovers(root)?, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    /// A name taken after it was looked at and before the file is put in
+    /// place is left to what took it.
+    #[test]
+    fn a_name_taken_before_the_step_is_left_alone() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        taken_at_the_step(&open(root.path(), false)?, root.path())
+    }
+
+    /// Where the filesystem does not know a rename that does not replace,
+    /// a file is put in place by a hard link, and its temporary name, a
+    /// name more of the file until then, is removed after; a name taken
+    /// before the step is left to what took it.
+    #[test]
+    fn without_a_rename_that_does_not_replace_a_hard_link_is_the_step() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let output = open(root.path(), false)?;
+        output.rename_refused.store(true, Ordering::Relaxed);
+        let file = root.path().join("file");
+        let seen = watch_the_step(root.path(), &file);
+        assert_eq!(
+            output.write(&names(&["file"]), b"restored")?,
+            Written::Restored(8)
+        );
+        let (left, links) = seen
+            .take()
+            .ok_or_else(|| anyhow!("publication did not reach the step"))??;
+        assert_eq!((left.len(), links), (1, 2));
+        assert_eq!(std::fs::read(&file)?, b"restored");
+        assert_eq!(std::fs::metadata(&file)?.nlink(), 1);
+        assert_eq!(leftovers(root.path())?, Vec::<PathBuf>::new());
+        taken_at_the_step(&output, root.path())
     }
 
     #[test]
@@ -4130,5 +4883,355 @@ mod tests {
         assert_eq!(leftovers(dir.path())?, Vec::<PathBuf>::new());
 
         Ok(())
+    }
+
+    /// The modification time of `path` itself, to the nanosecond.
+    fn modified(path: &Path) -> Result<(i64, i64)> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        Ok((metadata.mtime(), metadata.mtime_nsec()))
+    }
+
+    /// Give what is at `path` itself the modification time `seconds` and
+    /// `nanoseconds`, a link without following it.
+    fn date(path: &Path, seconds: i64, nanoseconds: u32) -> Result<()> {
+        let at = rustix::fs::Timespec {
+            tv_sec: seconds,
+            tv_nsec: nanoseconds.into(),
+        };
+        let omitted = rustix::fs::Timespec {
+            tv_sec: 0,
+            tv_nsec: rustix::fs::UTIME_OMIT,
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &rustix::fs::Timestamps {
+                last_access: omitted,
+                last_modification: at,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        Ok(())
+    }
+
+    /// What has the place of a file is a file to look at only when it is a
+    /// regular file of the length on record, opened without following a link
+    /// and checked to be the one that was looked at: a link put in its place
+    /// in between is not followed, and another file is not taken for it. It
+    /// is kept only while it is as it was when it was opened, and nothing of
+    /// it is changed.
+    #[test]
+    fn a_file_is_examined_as_it_was_looked_at() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root)?;
+        let file = root.join("file");
+        std::fs::write(&file, b"content")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))?;
+        let output = open(&root, false)?;
+
+        let before = (mode(&file)?, modified(&file)?);
+        let Examined::File(existing) = output.examine(&names(&["file"]), 7)? else {
+            return Err(anyhow!(
+                "a file of the length on record is not one to look at"
+            ));
+        };
+        assert!(output.keep(&existing)?);
+        assert_eq!((mode(&file)?, modified(&file)?), before);
+
+        // Changed once it was opened: its mode, then what its name leads to.
+        let Examined::File(existing) = output.examine(&names(&["file"]), 7)? else {
+            return Err(anyhow!("the file is not one to look at again"));
+        };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        assert!(!output.keep(&existing)?);
+        let Examined::File(existing) = output.examine(&names(&["file"]), 7)? else {
+            return Err(anyhow!("the file is not one to look at again"));
+        };
+        std::fs::rename(&file, root.join("aside"))?;
+        std::fs::write(&file, b"content")?;
+        assert!(!output.keep(&existing)?);
+
+        // Between the look and the open, the file is moved out and a link to
+        // it takes its name: the link is not followed.
+        let (name, outside) = (file.clone(), dir.path().join("outside"));
+        BEFORE_OPEN.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                let _ = std::fs::rename(&name, &outside);
+                let _ = std::os::unix::fs::symlink(&outside, &name);
+            })));
+        });
+        assert!(matches!(
+            output.examine(&names(&["file"]), 7)?,
+            Examined::Other
+        ));
+        // Another file of that length takes its name: it is not the one
+        // looked at.
+        std::fs::remove_file(&file)?;
+        std::fs::write(&file, b"content")?;
+        let (name, other) = (file.clone(), dir.path().join("other"));
+        std::fs::write(&other, b"content")?;
+        BEFORE_OPEN.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                let _ = std::fs::rename(&other, &name);
+            })));
+        });
+        assert!(matches!(
+            output.examine(&names(&["file"]), 7)?,
+            Examined::Other
+        ));
+
+        // Another length, nothing, a directory that is not there.
+        std::fs::write(root.join("longer"), b"content!")?;
+        assert!(matches!(
+            output.examine(&names(&["longer"]), 7)?,
+            Examined::Other
+        ));
+        assert!(matches!(
+            output.examine(&names(&["missing"]), 7)?,
+            Examined::Missing
+        ));
+        assert!(matches!(
+            output.examine(&names(&["absent", "file"]), 7)?,
+            Examined::Missing
+        ));
+        Ok(())
+    }
+
+    /// A name kept free next to the catalog is not taken for a file that is
+    /// there, whatever it holds.
+    #[test]
+    fn a_name_kept_free_is_not_examined() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("t.db-wal"), b"content")?;
+        let output = Output::open(
+            dir.path(),
+            OutputOptions {
+                kept_free: vec![dir.path().join("t.db-wal")],
+                ..OutputOptions::default()
+            },
+        )?;
+        assert!(output.examine(&names(&["t.db-wal"]), 7).is_err());
+        Ok(())
+    }
+
+    /// A pipe where a file is recorded is not opened: it is something else.
+    #[test]
+    fn a_pipe_in_the_place_of_a_file_is_not_opened() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // `mkfifo`, as `mknodat` is not there on every system.
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("file"))
+            .status()?;
+        assert!(made.success());
+        let output = open(dir.path(), false)?;
+        assert!(matches!(
+            output.examine(&names(&["file"]), 0)?,
+            Examined::Other
+        ));
+        Ok(())
+    }
+
+    /// A link or a pipe that is there is in place only as a restore leaves
+    /// it, and is left as it is: a link with the bytes on record, read from
+    /// the link that was looked at, its owner and time; a pipe with its
+    /// owner, mode and time. Anything else is left alone, and nothing of it,
+    /// nor of what a link leads to, is changed.
+    #[test]
+    fn a_link_or_a_pipe_is_in_place_only_as_a_restore_leaves_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"x")?;
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root)?;
+        let at = root.join("link");
+        std::os::unix::fs::symlink(&outside, &at)?;
+        std::os::unix::fs::symlink("elsewhere", root.join("other"))?;
+        let outside_before = (mode(&outside)?, modified(&outside)?);
+        let output = open(&root, false)?;
+        let me = std::fs::metadata(&outside)?;
+        let mine = recorded(0o640, me.uid(), me.gid());
+        let link = Special::Symlink(outside.clone());
+
+        // Not the time on record: left alone.
+        let before = modified(&at)?;
+        let (made, _) = output.make_special(&names(&["link"]), &link, &mine, false)?;
+        assert_eq!(made, Made::Exists);
+        assert_eq!(modified(&at)?, before);
+        date(&at, 1_600_000_000, 5)?;
+        let (made, _) = output.make_special(&names(&["link"]), &link, &mine, false)?;
+        assert_eq!(made, Made::InPlace);
+        assert_eq!(modified(&at)?, (1_600_000_000, 5));
+        let (made, _) = output.make_special(&names(&["other"]), &link, &mine, false)?;
+        assert_eq!(made, Made::Exists);
+        assert_eq!(
+            std::fs::read_link(root.join("other"))?,
+            Path::new("elsewhere")
+        );
+        // Read, and then another link (other bytes, the time on record)
+        // takes its name: the bytes read are not that link's.
+        let name = at.clone();
+        AFTER_READ_LINK.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                let _ = std::fs::remove_file(&name);
+                let _ = std::os::unix::fs::symlink("elsewhere", &name);
+                let _ = date(&name, 1_600_000_000, 5);
+            })));
+        });
+        let (made, _) = output.make_special(&names(&["link"]), &link, &mine, false)?;
+        assert_eq!(made, Made::Exists);
+        assert_eq!(outside_before, (mode(&outside)?, modified(&outside)?));
+
+        if !cfg!(target_vendor = "apple") {
+            let pipe = root.join("pipe");
+            let made = std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(&pipe)
+                .status()?;
+            assert!(made.success());
+            date(&pipe, 1_600_000_000, 5)?;
+            let (made, _) = output.make_special(&names(&["pipe"]), &Special::Fifo, &mine, false)?;
+            assert_eq!(made, Made::Exists);
+            assert_eq!(mode(&pipe)?, 0o600);
+            std::fs::set_permissions(&pipe, std::fs::Permissions::from_mode(0o640))?;
+            let made = output.make_special(&names(&["pipe"]), &Special::Fifo, &mine, false)?;
+            assert_eq!(made, (Made::InPlace, Given::Whole));
+            assert_eq!(
+                (mode(&pipe)?, modified(&pipe)?),
+                (0o640, (1_600_000_000, 5))
+            );
+        }
+        Ok(())
+    }
+
+    /// A link that is there with the bytes on record, given to another file
+    /// once it was read (a name of a file outside): nothing is given to
+    /// that file, and the link is not in place.
+    #[test]
+    fn a_link_swapped_after_its_check_gives_nothing_its_attributes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"x")?;
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600))?;
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root)?;
+        let at = root.join("link");
+        std::os::unix::fs::symlink("target", &at)?;
+        date(&at, 1_600_000_000, 5)?;
+        let me = std::fs::metadata(&outside)?;
+        let as_root = rustix::process::geteuid().is_root();
+        let attributes = recorded(0o777, me.uid(), me.gid());
+        let before = (mode(&outside)?, modified(&outside)?, me.uid());
+        let output = open(&root, false)?;
+        let (from, spare, to) = (outside.clone(), dir.path().join("spare"), at.clone());
+        AFTER_READ_LINK.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                let _ = std::fs::hard_link(&from, &spare);
+                let _ = std::fs::rename(&spare, &to);
+            })));
+        });
+        let made = output.make_special(
+            &names(&["link"]),
+            &Special::Symlink(PathBuf::from("target")),
+            &attributes,
+            as_root,
+        )?;
+        assert_eq!(made.0, Made::Exists);
+        let after = std::fs::metadata(&outside)?;
+        assert_eq!((mode(&outside)?, modified(&outside)?, after.uid()), before);
+        Ok(())
+    }
+
+    /// What is as a restore leaves it is told by its owner (the restorer's;
+    /// for root, the one on record), its group (the one on record where it
+    /// may be given), its mode (but a link's) and its time to the
+    /// nanosecond. A directory is the restorer's own by its owner alone.
+    #[test]
+    fn what_is_as_restored_is_told_by_its_owner_mode_and_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"x")?;
+        let me = std::fs::metadata(&path)?;
+        let as_root = rustix::process::geteuid().is_root();
+        let mine = recorded(0o640, me.uid(), me.gid());
+        apply(&File::open(&path)?, &mine, as_root)?;
+        let stat = rustix::fs::stat(&path)?;
+        assert!(as_restored(&stat, &mine, as_root, true));
+        assert!(is_own(&stat, &mine));
+        let later = Attributes {
+            mtime_nsec: 6,
+            ..mine
+        };
+        assert!(!as_restored(&stat, &later, as_root, true));
+        let wider = recorded(0o644, me.uid(), me.gid());
+        assert!(!as_restored(&stat, &wider, as_root, true));
+        // The mode of a link gives no access.
+        assert!(as_restored(&stat, &wider, as_root, false));
+
+        // Of another owner, with the mode a restore gives it: not the
+        // restorer's, nor the one on record.
+        let mut theirs = stat;
+        theirs.st_uid = stat.st_uid.wrapping_add(1);
+        assert!(!as_restored(&theirs, &mine, as_root, true));
+        assert!(!is_own(&theirs, &mine));
+        // Of another group, with the mode a restore gives it there: the
+        // restorer is of the group on record, which a restore gives.
+        let mut other_group = stat;
+        other_group.st_gid = stat.st_gid.wrapping_add(1);
+        other_group.st_mode = (stat.st_mode & !0o7777) | 0o600;
+        assert!(!as_restored(&other_group, &mine, as_root, true));
+        // Root gives the owner on record: one that is not it is not as
+        // restored, though it is root's own directory.
+        if as_root {
+            let recorded_other = recorded(0o640, me.uid().wrapping_add(1), me.gid());
+            assert!(!as_restored(&stat, &recorded_other, true, true));
+            assert!(is_own(&stat, &recorded_other));
+        }
+        Ok(())
+    }
+
+    /// A directory that was there and is swapped for a link before it is
+    /// settled is not settled, and what the link leads to keeps its own.
+    #[test]
+    fn a_directory_swapped_for_a_link_is_not_settled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside)?;
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o750))?;
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("d"))?;
+        let output = open(&root, false)?;
+        let me = std::fs::metadata(&outside)?;
+        let attributes = recorded(0o705, me.uid(), me.gid());
+        let (made, found) = output.make_directory(&names(&["d"]), &attributes, None)?;
+        assert!(matches!(found, Found::Existing { .. }), "{found:?}");
+        let before = modified(&outside)?;
+
+        std::fs::rename(root.join("d"), dir.path().join("moved"))?;
+        std::os::unix::fs::symlink(&outside, root.join("d"))?;
+        assert!(
+            output
+                .settle_directory(&names(&["d"]), made, &attributes, false)
+                .is_err()
+        );
+        assert_eq!(mode(&outside)?, 0o750);
+        assert_eq!(modified(&outside)?, before);
+        Ok(())
+    }
+
+    /// Only a name a restore makes is one of its temporary directories.
+    #[test]
+    fn a_temporary_name_is_told_by_its_form() {
+        let made = format!("{TEMPORARY_PREFIX}{:032x}.12.tmp", u128::MAX);
+        assert!(is_temporary_name(OsStr::new(&made)));
+        for name in [
+            format!("{TEMPORARY_PREFIX}{:031x}.1.tmp", 1),
+            format!("{TEMPORARY_PREFIX}{:032X}.1.tmp", u128::MAX),
+            format!("{TEMPORARY_PREFIX}{:032x}..tmp", 1),
+            format!("{TEMPORARY_PREFIX}{:032x}.1.tmp.old", 1),
+            "notes.txt".to_string(),
+        ] {
+            assert!(!is_temporary_name(OsStr::new(&name)), "{name}");
+        }
     }
 }

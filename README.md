@@ -910,12 +910,17 @@ What a restore writes is what was backed up, and it checks that:
 
 What is in the way stays, unless you say otherwise:
 
-- Whatever has the name of a restored file is left alone, the file is reported
-  as not restored, and the exit status is 1. With `--overwrite`, a file or a
+- Nothing that is there is changed, but a selected directory of your own
+  (see *A restore run again* below). What is there already exactly as this
+  restore would have made it is in place, and is left as it is. Anything else
+  that has the name of a restored file is left alone, the file is reported as
+  not restored, and the exit status is 1. With `--overwrite`, a file or a
   link is replaced: by a new file, so the old one's mode, owner and links are
   gone.
 - A directory that has the name of a restored file is never replaced, and
-  neither is a device, a pipe or a socket.
+  neither is a device, a pipe or a socket, except that with `--overwrite` a
+  pipe in the place of a pipe on record is replaced by a new one (as 0.5.0
+  does).
 - Below the directory given, a link is not followed: a file whose path would go
   through one is not restored. (The directory given may itself be a link.)
 - Nothing is written into the backup's own directories, the configuration
@@ -940,12 +945,112 @@ What is in the way stays, unless you say otherwise:
   `a` on a volume that ignores case) are not written over each other: the
   second is reported.
 
+A restore run again into the same directory finishes what is missing, and
+when nothing is, it is a check that reads only local files (this is without
+`--overwrite`, which fetches and replaces everything). Nothing that is there
+is changed, but a selected directory of your own. Not changed means its
+content, mode, owner, modification time and names. What a look or a new
+entry moves still moves: reading a file to compare it can move its access
+time; giving a missing name of a set of hard links to the file of the set
+that is there gives that file one more name (its link count and change time
+move); making or removing entries in a directory moves that directory's
+times (a selected directory of your own gets its recorded time again, one
+above the selection does not).
+
+- A regular file is in place only when it already is what this restore would
+  have made there: the recorded length; the mode and time a restore gives it
+  (the mode narrowed as described under *Owners* below when it is not its
+  recorded owner's or group's; the modification time to the nanosecond);
+  your own (when root restores: the recorded owner's), with the recorded
+  group where the restore could give it; and as many names (hard links) as
+  the names of its set selected in this restore that lead to it, one for a
+  file of no set. Only the selected names count: one name of a set restored
+  again on its own, while its other names are in place below the same
+  directory from a restore of more, is reported as existing. Such a file
+  is looked at by its name, then opened for reading (without following a
+  link, with `O_NONBLOCK` so that a pipe does not make it wait, without
+  taking a terminal), and checked to be that same regular file (what took
+  its name in between, unless it is a link, is opened before it is
+  refused); it is read once and compared with the backup by the same keyed
+  digest a restored file passes before it is put in place. When it matches, nothing is fetched for
+  it and nothing of it is changed. Anything else (another length, mode, time,
+  owner or number of names, or other bytes) is left alone, not read when its
+  attributes already differ, and reported, and the exit status is 1. A
+  restore gives what it makes these attributes before it puts it in place,
+  so what a stopped restore put in place passes. On a filesystem that keeps
+  coarser times (FAT, exFAT, HFS+), a file whose time on record it could
+  not keep exactly, or one whose mode on record it did not keep, differs
+  from the record and is reported as existing; `--overwrite` goes over it.
+  A file the restore is refused to open for reading (permission denied: a
+  file on record with a mode that gives you no read access, restored by you
+  and not as root) cannot be compared: it is reported as existing, the
+  other files go on, and `--overwrite` restores it again.
+- A missing file is given its content from a name of the same content that
+  is in place: as a hard link where the backup has the two as one file,
+  otherwise as a copy that is checked again. Its content is fetched only
+  when no name of it is in place. A name of a set of hard links that is
+  there as a file of its own, as a restore leaves it, counts as in place;
+  the summary tells how many such names are not one file with the others.
+- A link is in place when it holds the recorded bytes and has the owner and
+  the time a restore gives it; a pipe where a pipe is recorded, when it has
+  the owner, mode and time a restore gives it (it is not opened). Either is
+  left as it is. Anything else is left alone and reported.
+- A selected directory that is there (a directory, not a link to one) and is
+  your own (when root restores: the recorded owner's or root's) is used like
+  one the restore made: nobody but you gets more than its recorded mode while
+  it is filled, and it is given its recorded mode and time (and owner, for
+  root) after what is in it, also if you changed them since. So a restore
+  that was stopped, which leaves the directories it made its owner's alone
+  with the time they were made, is completed by running it again. The
+  summary tells how many directories that were there were given their mode
+  and time again. A directory of another owner is used as it is: it is
+  reported when its mode (or, when root restores, its owner) is not the one
+  this restore gives, and nothing is restored into it when it gives others
+  more than on record (`--overwrite` gives it its own). An existing
+  `--into` that stands for the source `/` (a backup of `/`) is used as it
+  is and never settled.
+- The summary tells the files restored apart from those that were in place
+  (with the bytes read to check them), and the directories, links and pipes
+  that were there already; what is there and differs is listed as before.
+  The exit status is 0 when every selected entry is in place and nothing
+  was left behind that the restore reports as a failure; sockets and
+  devices are left out as before.
+- A restore that is killed can leave its temporary directories
+  (`.backup-restore.<random>.<n>.tmp`) in the directories it was writing
+  to. A restore run again lists each one it finds in a directory of the
+  selection that was there, and only there (one left in a directory above
+  what is selected is not listed), and leaves it: it cannot tell whether
+  another restore into the same directory still uses it. They do not change
+  the exit status. Once no restore runs there, remove them (one in a
+  directory restored without write access for you needs that access given
+  back first), and run the restore again: that gives their directories
+  their mode and time back, and a file
+  that the killed restore had put in place while its temporary name was
+  still there (a second name of the file in that directory, so a name more
+  than the backup has) is in place then, where it was reported before.
+  That second name can be left in two cases. Where a file is put in place
+  by a hard link: where the system (FreeBSD) or the filesystem has no
+  rename that does not replace (on Linux and macOS that rename takes the
+  temporary name away in the same step). And, on every system, when the
+  restore was killed in the moment it gave a file another of its names
+  (hard links): the file is linked in the temporary directory first. A
+  restore run again before the temporary directories are removed reports
+  the names of such a file as existing and gives its missing names a file
+  of their own with the same content (a later run tells such names as in
+  place as a file of their own); `--overwrite` makes them one file again. To list what is left below the directory restored
+  into: `find DIR -type d -name '.backup-restore.*.tmp' -prune`.
+- A run again costs a read of every file that is there with its recorded
+  length and attributes, once, one file at a time, before anything is
+  fetched.
+
 Current limits of `restore`:
 
 - **Entries and their attributes.** Files, directories (empty ones too),
   links (the bytes they hold, whatever they lead to) and pipes are made with
   the mode and the modification time they had, as precisely as the
-  filesystem keeps a time (a volume with whole seconds keeps whole seconds).
+  filesystem keeps a time (a volume with whole seconds keeps whole seconds;
+  a restore run again then reports those files as existing, see *A restore
+  run again* above).
   A file is written for its owner alone (`0600`) and takes its mode only once
   it is whole; a link or a pipe is made in a directory of the restore's own
   next to its place (`.backup-restore.<random>.<n>.tmp`, mode `0700`), given
@@ -977,15 +1082,18 @@ Current limits of `restore`:
   volume.
 - **What is left as it is.** Sockets and devices are recorded and listed as
   left out, not made (a program makes its socket), and pipes are not made on
-  macOS. A directory that exists keeps its attributes unless `--overwrite` is
-  given, and is reported when its mode (or, for root, its owner) is not the
-  one on record; one that gives others more than on record (a permission, or
-  a sticky bit it lacks) is not restored into at all without `--overwrite`.
-  With `--overwrite` it gives nobody but its owner more than the recorded
-  mode while it is filled, and takes that mode at the end; a
-  restore that is stopped can leave it writable by its owner. The directories of the backup above what is
-  selected come with it (a single file is restored with the directories it
-  was in, made with their attributes, or checked when they exist); one made
+  macOS. A directory of the selection that exists and is your own (or any,
+  with `--overwrite`) gives nobody but its owner more than the recorded mode
+  while it is filled, and takes its attributes at the end, like one the
+  restore makes; a restore that is stopped can leave it writable by its
+  owner, until it is run again. One of another owner keeps its attributes
+  (see *A restore run again* above). The directories of
+  the backup above what is selected come with it (a single file is restored
+  with the directories it was in, made with their attributes, or checked
+  when they exist: one that exists keeps its own, and one that gives others
+  more than on record, a permission or a sticky bit it lacks, is not
+  restored into; a restore of the directory itself with `--overwrite` gives
+  it its own); one made
   on the way that is not in the backup (`--into` itself, the directories
   above a source) is its owner's alone (`0700`). A directory that exists and
   that the restoring user may not read (`0300` for its owner) is not restored
@@ -1012,12 +1120,17 @@ Current limits of `restore`:
   second, short name, as FAT does. There such a directory can be opened under
   its short name while files are written in it, and an entry of the backup
   that is named like that short name is reported and not restored.
-  Without `--overwrite`, the filesystem restored into has to support hard links
-  (that is how a file is put in place without replacing anything).
-- Leave the directory restored into alone while a restore runs. Someone else who
-  can write there can move a directory or swap a file under the restore; it does
-  not follow links and reports a file that is not the one it wrote, but it
-  cannot hold the tree still.
+  Without `--overwrite`, a file is put in place by a rename that does not
+  replace (Linux and macOS); where the system has none (FreeBSD) or the
+  filesystem refuses it, by a hard link, so there the filesystem restored
+  into has to support hard links.
+- The tree below `--into` has to stay as it is while a restore runs: this is
+  an assumption, not something the restore enforces. A restore holds
+  directories open, not the way to them, so a directory that another user
+  moves elsewhere during the restore takes what is restored into it along.
+  A restore into a directory others can write is not protected against them:
+  it does not follow links and reports a file that is not the one it wrote,
+  but it cannot hold the tree still.
 - A restore opens the catalog read-only, and so do `view`, `show`, `verify`
   without `--repair` and an `edit` that changes nothing: nothing in the catalog
   changes. (Where its directory can be written, SQLite may make its two helper
@@ -1030,9 +1143,9 @@ Current limits of `restore`:
 - Chunks are written to the file's temporary copy as they are opened, so the
   restore's memory use stays bounded even for large files. The temporary file
   is put in place after its complete content matches the catalog.
-- A file that exists is left alone (without `--overwrite`) before its content
-  is fetched, so a restore that is run again into the same directory reads
-  only what is still missing.
+- What is there is looked at (without `--overwrite`) before any content is
+  fetched, so a restore that is run again into the same directory fetches
+  only what is still missing (see *A restore run again* above).
 
 Metadata is stored in SQLite under `~/.backup/<name>.db`, with the key
 cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries

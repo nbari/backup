@@ -14,10 +14,13 @@
 //! file before publishing it. Other names with the same content are copied
 //! from a restored file and checked again before publishing.
 
+mod existing;
 mod output;
 mod packs;
 mod plan;
 mod planned;
+#[cfg(test)]
+mod stop;
 
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
@@ -33,8 +36,8 @@ use crate::{
 use anyhow::{Result, anyhow};
 use bip39::Mnemonic;
 use output::{
-    Found, Given, Inode, Linked, OpenFile, Origin, Output, OutputOptions, Settled, Stage, Staged,
-    Taken, Written, directory_names_of, names_of,
+    Found, Given, Inode, Linked, Made, OpenFile, Origin, Output, OutputOptions, Settled, Stage,
+    Staged, Taken, Written, directory_names_of, names_of,
 };
 use std::{
     collections::HashMap,
@@ -232,9 +235,20 @@ pub struct RestoreReport {
     pub selected: usize,
     /// The files that are in place now.
     pub restored: usize,
+    /// Those of them that were there already: a file as a restore leaves it
+    /// (its length, attributes and names), whose content was read and found
+    /// to be the content on record. Nothing was fetched or written for them,
+    /// and they were left as they are.
+    pub already: usize,
+    /// The bytes read to compare those files with the backup.
+    pub checked: u64,
     /// Those of them that are another name of a file restored before them
     /// (a hard link), as they were in the backup.
     pub linked: usize,
+    /// Those of them that are a name of a file of several names (hard
+    /// links) in the backup, and were there already as a file of their own
+    /// with its content: in place as content, not as one file.
+    pub apart: usize,
     /// The bytes written to those files: once for the names of one file.
     pub bytes: u64,
     /// The other entries that were to be restored: directories, links,
@@ -242,6 +256,18 @@ pub struct RestoreReport {
     pub others_selected: usize,
     /// Those of them that are in place now, with their attributes.
     pub others_made: usize,
+    /// Those of them that were there already: a directory, a link with the
+    /// bytes on record, a pipe. A link or a pipe is one only with the
+    /// attributes a restore gives it, and is left as it is.
+    pub others_already: usize,
+    /// Those of them that are directories of the restorer's own (or any,
+    /// with `--overwrite`) that were there with another mode, time or
+    /// owner, and were given those on record again.
+    pub others_given: usize,
+    /// The temporary directories of another restore found in a directory
+    /// that was there: one that was stopped left them, or one still running
+    /// into the same directory has them. They are left as they are.
+    pub stale: Vec<PathBuf>,
     /// The entries in place that were not given all that is on record: their
     /// owner or group (a restore that is not root's, or that the system did
     /// not let give them), or a set-id or sticky bit the system refused. They
@@ -309,7 +335,10 @@ struct Context<'a> {
 #[derive(Default)]
 struct ContentOutcome {
     restored: usize,
+    already: usize,
+    checked: u64,
     linked: usize,
+    apart: usize,
     bytes: u64,
     not_owned: Vec<(PathBuf, String)>,
     wider: Vec<(PathBuf, String)>,
@@ -479,6 +508,8 @@ pub async fn restore(
         None => Ok(()),
     };
 
+    #[cfg(test)]
+    stop::before_settle().await;
     // Settle directories after files, links, pipes and scratch cleanup.
     make_specials(&context, &specials, &mut report).await;
     settle_directories(&context, made, &mut report).await;
@@ -488,6 +519,7 @@ pub async fn restore(
     report.left_out.sort();
     report.not_owned.sort();
     report.wider.sort();
+    report.stale.sort();
 
     Ok(report)
 }
@@ -786,11 +818,12 @@ async fn make_specials(
         })
         .await;
         match outcome {
-            Ok(Ok((Written::Restored(_), as_recorded))) => {
+            Ok(Ok((made @ (Made::Restored | Made::InPlace), as_recorded))) => {
                 report.others_made += 1;
+                report.others_already += usize::from(made == Made::InPlace);
                 report.tally(&special.path, as_recorded, &special.attributes);
             }
-            Ok(Ok((Written::Exists, _))) => report.existing.push(special.path.clone()),
+            Ok(Ok((Made::Exists, _))) => report.existing.push(special.path.clone()),
             Ok(Err(err)) => report
                 .failed
                 .push((special.path.clone(), format!("{err:#}"))),
@@ -818,6 +851,9 @@ async fn settle_directories(
         report.left_behind.push((context.root.join(so_far), why));
     }
     for (directory, names, made) in prepared.into_iter().rev() {
+        let at = names
+            .iter()
+            .fold(context.root.to_path_buf(), |at, name| at.join(name));
         let output = context.output.clone();
         let (attributes, owner) = (directory.attributes, context.owner);
         let settled = tokio::task::spawn_blocking(move || {
@@ -825,11 +861,31 @@ async fn settle_directories(
         })
         .await;
         match settled {
-            Ok(Ok(Settled::Applied(as_recorded) | Settled::Kept(as_recorded))) => {
+            Ok(Ok((settled, stale))) => {
+                report
+                    .stale
+                    .extend(stale.into_iter().map(|name| at.join(name)));
+                let given = match settled {
+                    Settled::Applied(given) => given,
+                    Settled::Found { given, changed } => {
+                        report.others_given += usize::from(changed);
+                        report.others_already += 1;
+                        given
+                    }
+                    Settled::Kept(given) => {
+                        report.others_already += 1;
+                        given
+                    }
+                    Settled::Differs => {
+                        report.existing.push(directory.path.clone());
+                        continue;
+                    }
+                };
                 report.others_made += 1;
-                report.tally(&directory.path, as_recorded, &directory.attributes);
+                report.tally(&directory.path, given, &directory.attributes);
+                #[cfg(test)]
+                stop::after_settled().await;
             }
-            Ok(Ok(Settled::Differs)) => report.existing.push(directory.path.clone()),
             Ok(Err(err)) => report
                 .failed
                 .push((directory.path.clone(), format!("{err:#}"))),
@@ -1176,6 +1232,8 @@ async fn publish(
                     given,
                 });
             }
+            #[cfg(test)]
+            stop::after_placed().await;
         }
         Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
         Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
@@ -1411,6 +1469,7 @@ fn read_staged(
 
 #[cfg(test)]
 mod tests {
+    mod again;
     pub(super) mod packs;
 
     use super::*;
@@ -2254,9 +2313,9 @@ mod tests {
         );
         assert_eq!(fs::read_dir(restored.join("empty/and/deeper"))?.count(), 0);
 
-        // Nothing that is there is changed without `--overwrite`: a directory
-        // keeps its mode (and is told, its mode not being the one on record),
-        // a link stays the link it was.
+        // Without `--overwrite`, a directory that is there is used and takes
+        // its attributes; a link with other bytes stays the link it was, and
+        // is told.
         let again = fx.out("again");
         let there = fx.restored(&again, "empty");
         fs::create_dir_all(&there)?;
@@ -2264,11 +2323,8 @@ mod tests {
         let link = fx.restored(&again, "relative-link");
         symlink("elsewhere", &link)?;
         let report = fx.restore_all(&again).await?;
-        assert_eq!(
-            report.existing,
-            vec![fx.src.join("empty"), fx.src.join("relative-link")]
-        );
-        assert_eq!(look(&there)?.1, 0o700);
+        assert_eq!(report.existing, vec![fx.src.join("relative-link")]);
+        assert_eq!(look(&there)?, look(&fx.src.join("empty"))?);
         assert_eq!(look(&link)?.0, "link to elsewhere");
         // With it, both are as they were backed up.
         let report = fx.restore(&again, None, None, true).await?;
@@ -2820,6 +2876,10 @@ mod tests {
         let (a, group) = row("a")?;
         assert!(group.is_some());
         assert_eq!(row("c")?.1, group);
+        // No mode keeps root out of a directory.
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
 
         let closed = |mode| fs::set_permissions(fx.src.join("d"), fs::Permissions::from_mode(mode));
         closed(0o000)?;
@@ -3322,9 +3382,13 @@ mod tests {
         assert_eq!(report.failed, Vec::new());
         assert_eq!(fs::read(&existing)?, b"mine");
 
-        // Again: now both exist.
+        // Again: the file restored is in place, the other is still told.
         let report = fx.restore_all(&out).await?;
-        assert_eq!((report.restored, report.existing.len()), (0, 2));
+        assert_eq!(
+            (report.restored, report.already, report.existing.len()),
+            (1, 1, 1)
+        );
+        assert_eq!(report.existing, vec![fx.src.join("a.txt")]);
 
         let report = fx.restore(&out, None, None, true).await?;
         assert!(report.is_complete(), "{report:?}");

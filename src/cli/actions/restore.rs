@@ -155,6 +155,24 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
         .iter()
         .map(|why| format!("Not read from: {why}"))
         .collect();
+    // Not entries of the version: nothing tells whether the restore that
+    // made one still runs, so only the user can remove it.
+    for path in report.stale.iter().take(FAILURES_SHOWN) {
+        lines.push(format!(
+            "Left by another restore: {}: a restore that was stopped left it, or one still \
+             runs into this directory; once none does, remove it and run this restore again \
+             to give its directory its time",
+            escaped_path(path)
+        ));
+    }
+    if let Some(more) = report
+        .stale
+        .len()
+        .checked_sub(FAILURES_SHOWN)
+        .filter(|more| *more > 0)
+    {
+        lines.push(format!("(and {more} more left by another restore)"));
+    }
 
     let existing = report.existing.iter().map(|path| (path.as_path(), None));
     let failed = report
@@ -221,18 +239,47 @@ fn entries(count: usize) -> String {
 fn summary_lines(report: &RestoreReport) -> Vec<String> {
     let mut lines = vec![format!(
         "Restored {} of {} file(s) of version {} ({} bytes).",
-        report.restored, report.selected, report.version, report.bytes
+        report.restored - report.already,
+        report.selected,
+        report.version,
+        report.bytes
     )];
+    if report.already > 0 {
+        lines.push(format!(
+            "{} file(s) were in place already, as a restore leaves them: compared with the backup \
+             ({} bytes read), and left as they are.",
+            report.already, report.checked
+        ));
+    }
     if report.linked > 0 {
         lines.push(format!(
             "{} of them are other names of a file restored (hard links).",
             report.linked
         ));
     }
-    if report.others_selected > 0 {
+    if report.apart > 0 {
         lines.push(format!(
-            "{} of {} directories, links and other entries are in place.",
+            "{} name(s) of a file of several names (hard links) were in place as a file of their \
+             own with its content, not as one file. --overwrite makes them one.",
+            report.apart
+        ));
+    }
+    if report.others_selected > 0 {
+        let already = if report.others_already > 0 {
+            format!(" ({} of them were there already)", report.others_already)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "{} of {} directories, links and other entries are in place{already}.",
             report.others_made, report.others_selected
+        ));
+    }
+    if report.others_given > 0 {
+        lines.push(format!(
+            "{} of the directories that were there were given their mode and time on record \
+             again.",
+            report.others_given
         ));
     }
     if !report.left_out.is_empty() {
@@ -274,6 +321,150 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A file removed after a restore comes back when the restore is run
+    /// again: the summary tells what was restored apart from what was in
+    /// place and checked, nothing is told as left alone, the directory of
+    /// the file has its time again, and the command succeeds.
+    #[tokio::test]
+    async fn a_restore_run_again_brings_back_what_is_missing_and_succeeds() -> Result<()> {
+        use crate::{
+            cli::actions::run,
+            engine::{
+                create::{CreateBackupRequest, created},
+                restore::select,
+                testing::TempRoot,
+            },
+        };
+        use anyhow::Context;
+        use std::{fs, os::unix::fs::MetadataExt};
+
+        let tmp = TempRoot::new()?;
+        let (cfg, src, dest) = (
+            tmp.path().join("cfg"),
+            tmp.path().join("src"),
+            tmp.path().join("dest"),
+        );
+        fs::create_dir(&cfg)?;
+        fs::create_dir_all(src.join("sub"))?;
+        fs::write(src.join("sub/gone"), b"removed after the restore")?;
+        fs::write(src.join("kept"), b"in place")?;
+        let at = std::time::UNIX_EPOCH + std::time::Duration::new(1_600_000_000, 7);
+        fs::File::open(src.join("sub"))?.set_modified(at)?;
+        let backup = created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: vec![dest.to_str().context("non-utf8 destination")?.into()],
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+        run::handle(
+            Action::Run {
+                name: "t".into(),
+                gitignore: false,
+                no_ignore: false,
+                dry_run: false,
+                rehash: false,
+                ignore_inode: false,
+                ignore_ctime: false,
+                accept_unmounted: Vec::new(),
+                temp_dir: None,
+                wait: false,
+            },
+            globals.clone(),
+        )
+        .await?;
+        let mnemonic = Mnemonic::parse(backup.recovery_phrase)?;
+        let out = tmp.path().join("out");
+        let options = RestoreOptions {
+            temp_dir: None,
+            into: out.clone(),
+            overwrite: false,
+            wider_modes: false,
+        };
+        let selection = || select(&cfg, "t", None, None)?.context("no completed version");
+        conclude(&restore(selection()?, &mnemonic, &options).await?)?;
+        let restored = out.join(src.strip_prefix("/")?);
+        fs::remove_file(restored.join("sub/gone"))?;
+
+        let report = restore(selection()?, &mnemonic, &options).await?;
+        assert!(conclude(&report).is_ok(), "{report:?}");
+        assert_eq!(problem_lines(&report), Vec::<String>::new());
+        assert_eq!(
+            summary_lines(&report),
+            vec![
+                format!(
+                    "Restored 1 of 2 file(s) of version {} (25 bytes).",
+                    report.version
+                ),
+                "1 file(s) were in place already, as a restore leaves them: compared with the \
+                 backup (8 bytes read), and left as they are."
+                    .to_string(),
+                "2 of 2 directories, links and other entries are in place (2 of them were there \
+                 already)."
+                    .to_string(),
+                "1 of the directories that were there were given their mode and time on record \
+                 again."
+                    .to_string(),
+            ]
+        );
+        let time = |path: &Path| -> Result<(i64, i64)> {
+            let metadata = fs::metadata(path)?;
+            Ok((metadata.mtime(), metadata.mtime_nsec()))
+        };
+        assert_eq!(time(&restored.join("sub"))?, (1_600_000_000, 7));
+        assert_eq!(time(&restored)?, time(&src)?);
+        Ok(())
+    }
+
+    /// What was in place is told apart from what was restored, a name of a
+    /// set that is a file of its own is told, and so is a temporary
+    /// directory of another restore, also with `-q`; none of them makes the
+    /// command fail.
+    #[test]
+    fn what_was_in_place_and_what_another_restore_left_are_told() {
+        let report = RestoreReport {
+            version: 2,
+            selected: 4,
+            restored: 4,
+            already: 3,
+            checked: 300,
+            linked: 1,
+            apart: 1,
+            bytes: 10,
+            others_selected: 2,
+            others_made: 2,
+            others_already: 2,
+            others_given: 1,
+            stale: vec![PathBuf::from("/out/src/.backup-restore.x.0.tmp")],
+            ..RestoreReport::default()
+        };
+        assert!(conclude(&report).is_ok());
+        assert_eq!(
+            summary_lines(&report),
+            vec![
+                "Restored 1 of 4 file(s) of version 2 (10 bytes).",
+                "3 file(s) were in place already, as a restore leaves them: compared with the \
+                 backup (300 bytes read), and left as they are.",
+                "1 of them are other names of a file restored (hard links).",
+                "1 name(s) of a file of several names (hard links) were in place as a file of \
+                 their own with its content, not as one file. --overwrite makes them one.",
+                "2 of 2 directories, links and other entries are in place (2 of them were there \
+                 already).",
+                "1 of the directories that were there were given their mode and time on record \
+                 again.",
+            ]
+        );
+        assert_eq!(
+            problem_lines(&report),
+            vec![
+                "Left by another restore: /out/src/.backup-restore.x.0.tmp: a restore that was \
+                 stopped left it, or one still runs into this directory; once none does, remove \
+                 it and run this restore again to give its directory its time"
+            ]
+        );
+    }
 
     fn report() -> RestoreReport {
         RestoreReport {

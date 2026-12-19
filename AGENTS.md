@@ -453,7 +453,36 @@ and a temporary file that is not published is removed), which works relative to 
 `--into` directory, never follows a link below it, never writes into a
 directory of the backup or replaces a link that leads to one (known by device
 and file number), and never replaces what exists unless `--overwrite` is given
-(then a file or a link, nothing else).
+(then a file, a link, or a pipe where a pipe is recorded, by a rename).
+Without it, a file, a link or a pipe is put in place by a rename that does
+not replace (`renameat_with` and `NOREPLACE` on Linux and macOS), or by a
+hard link and the removal of the temporary name where the system (FreeBSD)
+or the filesystem has no such rename (`Output::put_in_place`); that
+fallback, and on every system the link in the staging that gives a file
+another name of its set (`Output::link`), can leave a second name of a file
+when a restore is killed.
+Without it, nothing that exists is changed (its content, mode, owner,
+modification time and names), but a selected directory of the restorer's
+own (root: the recorded owner's or root's), which is settled like one the
+restore made; an existing `--into` that stands for the source `/` is used
+as it is and never settled. Reading a file to compare it can move its
+access time, linking a missing name of a set to the file there moves that
+file's link count and change time, and making or removing entries moves a
+directory's times. A file, a link or a pipe that exists is in place only
+when it already is what the restore would have made there
+(`restore::existing`, `as_restored`, the time to the nanosecond): its
+attributes as a restore gives them and, for a file, its number of names
+those of its set among the selected names that lead to it, then its
+content read once from a descriptor opened (by name, without following a
+link, with `O_NONBLOCK`, without taking a terminal) and checked to be the
+regular file looked at, and compared by the keyed digest
+(`Output::examine`, `Output::keep`); it is used for the other names of its
+content, so nothing is fetched for it. Anything else, a file the restorer
+may not read included, is left alone and reported. The tree below
+`--into` has to stay as it is while a restore runs: the restore holds
+descriptors, not the way to them, so a directory another user moves
+elsewhere takes what is restored into it along, and a restore into a
+directory others can write is not protected against them.
 
 `export` (`src/engine/export`) writes a browse-only copy of a backup's history:
 a new SQLite file with a schema and a format number of its own (`build`),

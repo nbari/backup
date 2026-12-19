@@ -915,10 +915,14 @@ destination and `<g>.catalog` in the local publication directory.
     writer opens `DIR` once and works relative to open directories from there,
     never following a link below `DIR`; a path on record with a `.` or `..`
     name is refused. A file is written to a temporary file in its directory,
-    synced, and put in place by a hard link (which fails when the name is
-    taken, so nothing is replaced, also not what appeared a moment ago) or,
-    with `--overwrite`, by a rename (over a file or a link; never a directory
-    or a special file). The name of a temporary file carries 128 random bits
+    synced, and put in place by a rename that does not replace (Linux and
+    macOS: `RENAME_NOREPLACE`, `RENAME_EXCL`), which fails when the name is
+    taken, so nothing is replaced, also not what appeared a moment ago, and
+    takes the temporary name away in the same step; where the system
+    (FreeBSD) or the filesystem has none, by a hard link, which fails in the
+    same way, and the removal of the temporary name after it. With
+    `--overwrite` it is a rename that replaces (a file or a link, or a pipe
+    where a pipe is recorded; never a directory, a device or a socket). The name of a temporary file carries 128 random bits
     chosen after the selection is fixed, so no selected name is that name under
     the naming rules of the volume (except the short names that FAT derives
     from the start of a name, see below); and the temporary files that exist are
@@ -935,17 +939,69 @@ destination and `<g>.catalog` in the local publication directory.
     directory mounted elsewhere is not recognized, and neither is what a link
     inside a destination leads to; short names (FAT) of temporary files are
     not random, so a selected file with such a name fails. The tree below `DIR` has to
-    be left alone meanwhile: a directory moved by someone else is not detected;
-    a temporary file swapped by someone else is reported, not undone.
+    be left alone meanwhile: the writer holds descriptors, not the way to
+    them, so a directory moved elsewhere by someone else is not detected and
+    takes what is restored into it along; a restore into a directory others
+    can write is not protected against them. Something found under a
+    temporary name in the private staging directory instead of the entry
+    that was made there is removed (`remove_substitution`) and the entry
+    fails; a name in the place of the file that is not the file right after
+    it is put in place is reported and left.
   - Entries take their mode and modification time (and their owner, when
     root restores): a file once it is whole, before it is put in place; a
     link or a pipe under a temporary name, then put in place; a directory
-    last, what is in it first, deepest first. A directory that exists takes
-    them only with `--overwrite`. Sockets and devices are left out, and
-    reported apart.
-  - A file that is not restored (its content cannot be had, something has its
-    name, it cannot be written) is reported and the others go on; the command
-    exits 0 only when every selected file is in place.
+    last, what is in it first, deepest first. A selected directory that exists
+    and is the restorer's own (root: the recorded owner's or root's), or any
+    with `--overwrite`, is used and settled the same way, so a restore run
+    again after one that was stopped gives the directories it made their
+    attributes; one of another owner keeps its own and is reported when it
+    differs. Sockets and devices are left out, and reported apart.
+  - Without `--overwrite`, nothing that exists is changed, but a selected
+    directory of the restorer's own (`restore::existing`, issue #56); an
+    existing `DIR` that stands for the source `/` is used as it is and never
+    settled. Not changed means its content, mode, owner, modification time
+    and names: reading a file to compare it can move its access time,
+    linking a missing name of a set to the file there gives that file one
+    more name (its link count and change time move), and making or removing
+    entries in a directory moves that directory's times (a selected
+    directory of the restorer's own gets its recorded time again, one above
+    the selection does not). A file,
+    a link or a pipe that exists is in place only when it already is what
+    this restore would have made there, found without changing it, and
+    anything else is left alone and reported. A regular file has to have the
+    recorded length, the mode and time a restore gives (`mode_for`; the time
+    to the nanosecond, so on a filesystem with coarser times, or one that
+    did not keep a mode, it is reported as existing and `--overwrite` goes
+    over it), the restorer as owner (root: the recorded owner), the recorded
+    group where the restore gives it, and as many names as the selected
+    names of its set of hard links that lead to it (one for a file of no
+    set; a name of a set restored again alone, with its other names in place
+    from a restore of more, is reported as existing); it is looked at by
+    name, then opened without following a link, with `O_NONBLOCK` and without
+    taking a terminal (what took its name in between, unless it is a link,
+    is opened before it is refused), checked to be that regular file by device and file number (a
+    file the restorer may not open to read is left alone and reported), read once
+    and compared with the content id by the keyed digest a staged file
+    passes, and kept only if its descriptor tells the same afterwards. It
+    stands in for the destinations: nothing is fetched for its content, and
+    a missing name of that content is linked to it (its set of hard links) or
+    copied from it and checked again. A link needs the recorded bytes (read
+    from the inode that was looked at) and a restore's owner and time; a pipe
+    a restore's owner, mode and time, and is not opened. A restore gives a
+    file, a link or a pipe its attributes before it puts it in place, so what
+    a stopped restore put in place passes, except a file whose temporary
+    name a kill left beside it (where a hard link puts a file in place, and
+    on every system while another name of its set is linked in the staging):
+    it has a name too many until that temporary directory is removed, and a
+    restore run again before that gives its missing names a file of their
+    own. A temporary directory of another restore found in a
+    selected directory that was there is reported and left: nothing tells
+    whether that restore still runs.
+  - A file that is not restored (its content cannot be had, something else has
+    its name, it cannot be written) is reported and the others go on; the
+    command exits 0 when every selected entry is in place, whether it was
+    restored or found in place and checked, and nothing was left behind that
+    the restore reports as a failure; sockets and devices are left out.
 - **Verify / check (B):** `verify [--deep] [--repair]` — confirm referenced
   chunks/packs exist on each destination (cheap), optionally re-download and
   re-hash (deep), and reconcile catalog↔store drift (e.g. catalog says uploaded

@@ -2,6 +2,7 @@
 
 use super::{
     ContentOutcome, Context, RestoreReport, Stage, Staged, check_content, copy_extents, discarded,
+    existing::{Met, met},
     packs, place_of,
     plan::{FileState, PLAN_FILE, Plan},
     restore_content, unavailable,
@@ -72,18 +73,9 @@ pub(super) async fn restore_files(
     let mut index = 0;
     for names in files.chunk_by(|a, b| a.hash == b.hash) {
         if let Some(entry) = names.first() {
-            if names.iter().any(|name| {
-                matches!(
-                    place_of(context, &name.path).and_then(|names| context.output.is_taken(&names)),
-                    Ok(false)
-                )
-            }) {
-                plan.add(i64::try_from(index)?, entry.hash)?;
-            } else {
-                merge(
-                    report,
-                    unavailable(context, names, "no file could take this content").await,
-                );
+            match met(context, names).await {
+                Met::Fetch => plan.add(i64::try_from(index)?, entry.hash)?,
+                Met::Told(outcome) => merge(report, outcome),
             }
         }
         index += names.len();
@@ -109,7 +101,10 @@ pub(super) async fn restore_files(
 
 fn merge(report: &mut RestoreReport, outcome: ContentOutcome) {
     report.restored += outcome.restored;
+    report.already += outcome.already;
+    report.checked += outcome.checked;
     report.linked += outcome.linked;
+    report.apart += outcome.apart;
     report.bytes += outcome.bytes;
     report.not_owned.extend(outcome.not_owned);
     report.wider.extend(outcome.wider);
@@ -175,6 +170,8 @@ impl Execution<'_, '_> {
         loop {
             self.publish_ready(report).await?;
             while let Some(pack) = plan.peek_pack()? {
+                #[cfg(test)]
+                super::stop::before_pack().await;
                 plan.take_pack(&pack)?;
                 let next = plan.peek_pack()?;
                 let mut output = Stages {
@@ -425,6 +422,11 @@ impl Execution<'_, '_> {
 
 impl Drop for Execution<'_, '_> {
     fn drop(&mut self) {
+        // Stopped by a test as a kill would: the files put aside stay.
+        #[cfg(test)]
+        if self.context.output.killed() {
+            return;
+        }
         // Cleanup also runs when a plan read fails or the restore is cancelled.
         let mut cursor = -1;
         while let Ok(Some(file)) = self.plan.parked(cursor) {

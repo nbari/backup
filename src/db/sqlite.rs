@@ -612,6 +612,8 @@ impl Carried {
 pub struct RestoreEntry {
     pub path: PathBuf,
     pub hash: ContentId,
+    /// The length of its content.
+    pub size: u64,
     pub attributes: Attributes,
     /// The set of names of one file (hard links) it is in, in its version.
     pub link_group: Option<i64>,
@@ -2381,7 +2383,7 @@ impl SqliteCatalog {
     pub(crate) fn count_rows(&self, table: &str) -> Result<i64> {
         if !matches!(
             table,
-            "Contents" | "Entries" | "StatCache" | "Chunks" | "PackCopies"
+            "Contents" | "Entries" | "StatCache" | "Chunks" | "Packs" | "PackCopies"
         ) {
             return Err(anyhow!("Unsupported count table"));
         }
@@ -4072,7 +4074,7 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
     let mut stmt = conn.prepare(
         "SELECT Paths.path, Entries.name, Contents.hash,
                 Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec, Entries.mtime_nsec,
-                Entries.link_group
+                Entries.link_group, Contents.size
          FROM Entries
          JOIN Paths ON Paths.path_id = Entries.path_id
          JOIN Contents ON Contents.content_id = Entries.content_id
@@ -4090,6 +4092,14 @@ fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>>
             Ok(RestoreEntry {
                 path: joined_path(row.get(0)?, row.get(1)?),
                 hash: row.get(2)?,
+                // The schema keeps it at zero or more.
+                size: u64::try_from(row.get::<_, i64>(9)?).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        9,
+                        rusqlite::types::Type::Integer,
+                        err.into(),
+                    )
+                })?,
                 attributes: Attributes {
                     mode: row.get(3)?,
                     uid: row.get(4)?,
