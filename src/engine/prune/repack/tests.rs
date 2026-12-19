@@ -399,9 +399,12 @@ async fn prune_barrier_publishes_twice_per_admitted_marker_and_stops() -> Result
         let cfg = backup.root.path().join(format!("retained-{generation}"));
         fs::create_dir(&cfg)?;
         let recovered = Recovery::begin(&cfg, "t")?
-            .recover(&escaped_path(&backup.dest[0]), Some(generation), || {
-                Ok(Zeroizing::new(backup.mnemonic.to_string()))
-            })
+            .recover(
+                &escaped_path(&backup.dest[0]),
+                Some(generation),
+                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
+                crate::engine::recover::CONFIRMED,
+            )
             .await?;
         assert_eq!(recovered.generation, generation);
         let image = SqliteCatalog::open_to_read(&recovered.db_path)?;
@@ -461,9 +464,12 @@ async fn older_heads_are_removed_after_two_checked_witnesses() -> Result<()> {
             .join(format!("after-cleanup-{generation}"));
         fs::create_dir(&cfg)?;
         let recovered = Recovery::begin(&cfg, "t")?
-            .recover(&escaped_path(&backup.dest[0]), Some(generation), || {
-                Ok(Zeroizing::new(backup.mnemonic.to_string()))
-            })
+            .recover(
+                &escaped_path(&backup.dest[0]),
+                Some(generation),
+                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
+                crate::engine::recover::CONFIRMED,
+            )
             .await?;
         SqliteCatalog::open_to_read(&recovered.db_path)?.check()?;
     }
@@ -598,9 +604,12 @@ async fn sweep_keeps_pins_and_young_objects_and_resumes_old_intents() -> Result<
         let cfg = backup.root.path().join(format!("after-sweep-{generation}"));
         fs::create_dir(&cfg)?;
         let recovered = Recovery::begin(&cfg, "t")?
-            .recover(&escaped_path(&backup.dest[0]), Some(generation), || {
-                Ok(Zeroizing::new(backup.mnemonic.to_string()))
-            })
+            .recover(
+                &escaped_path(&backup.dest[0]),
+                Some(generation),
+                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
+                crate::engine::recover::CONFIRMED,
+            )
             .await?;
         SqliteCatalog::open_to_read(&recovered.db_path)?.check()?;
     }
@@ -1269,9 +1278,12 @@ async fn prune_repack_whole_retirement_set_restores_every_kept_version_on_either
         let cfg = backup.root.path().join(format!("recovered-{drive}"));
         fs::create_dir(&cfg)?;
         Recovery::begin(&cfg, "t")?
-            .recover(&escaped_path(online), None, || {
-                Ok(Zeroizing::new(backup.mnemonic.to_string()))
-            })
+            .recover(
+                &escaped_path(online),
+                None,
+                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
+                crate::engine::recover::CONFIRMED,
+            )
             .await?;
         backup.check_restore(&cfg, 2, drive, b"two").await?;
         backup.check_restore(&cfg, 3, drive, b"three").await?;

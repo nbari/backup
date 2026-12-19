@@ -3,7 +3,7 @@ use crate::{
         actions::{Action, lock_backup, migrate_backup, run::resolve_keys},
         globals::GlobalArgs,
     },
-    engine::verify::{Depth, Sample, VerifyReport, verify_to},
+    engine::verify::{Depth, HeadState, Sample, VerifyReport, verify_to},
 };
 use anyhow::{Result, anyhow};
 
@@ -74,6 +74,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Option<String> {
     let parts: Vec<String> = [
         trouble_summary(&report.troubles, repair),
+        heads_summary(name, report),
         lack_summary(name, repair, deep, report),
     ]
     .into_iter()
@@ -84,6 +85,143 @@ fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Optio
         None
     } else {
         Some(parts.join("\n"))
+    }
+}
+
+/// The destinations that are not the ones on record (their markers say so),
+/// those whose newest catalog head is not what this catalog knows of them,
+/// and those not checked for want of the key cache of the backup `name`,
+/// with what to do about each, if there are any. A repair does not put that
+/// right: it is told before the repair is suggested.
+fn heads_summary(name: &str, report: &VerifyReport) -> Option<String> {
+    let told = |pick: fn(&HeadState) -> Option<&String>, heading: fn(usize) -> String| {
+        let reasons: Vec<&String> = report
+            .heads
+            .iter()
+            .filter_map(|head| pick(&head.state))
+            .collect();
+        (!reasons.is_empty()).then(|| {
+            let mut summary = heading(reasons.len());
+            for reason in reasons {
+                summary.push_str("\n  ");
+                summary.push_str(reason);
+            }
+            summary
+        })
+    };
+    let parts: Vec<String> = [
+        told(
+            |state| match state {
+                HeadState::NotThisDestination(why) => Some(why),
+                _ => None,
+            },
+            |count| format!("{count} destination(s) are not the ones on record:"),
+        )
+        .map(|mut summary| {
+            summary.push_str(
+                "\nSettle the marker first: what is at that path is not this destination. Mount \
+                 the right disk there, or move the destination with `backup edit`; until then \
+                 `backup verify --repair` refuses it.",
+            );
+            summary
+        }),
+        told(
+            |state| match state {
+                HeadState::Refused { advice, .. } => Some(advice),
+                _ => None,
+            },
+            |count| {
+                format!(
+                    "The newest catalog head at {count} destination(s) is not one this catalog \
+                     knows:"
+                )
+            },
+        ),
+        key_cache_summary(name, report),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// What is missing when destinations were not checked for want of the key
+/// cache of the backup `name`, and what brings it back, told once.
+fn key_cache_summary(name: &str, report: &VerifyReport) -> Option<String> {
+    let mut unchecked = report.heads.iter().filter_map(|head| match &head.state {
+        HeadState::NoKeyCache(why) => Some(why),
+        _ => None,
+    });
+    let why = unchecked.next()?;
+    let count = 1 + unchecked.count();
+    // A cache that is there and was refused is never written over: it has
+    // to go before a command can write it again.
+    let why = why.as_ref().map_or_else(String::new, |why| {
+        format!(
+            "\n  {why}\nThe key cache that is there has to be corrected or removed before a \
+             command can write it again."
+        )
+    });
+    Some(format!(
+        "The marker and the newest head at {count} destination(s) were not checked: the key \
+         cache of \"{name}\" (`{name}.wkey` in the configuration directory) is missing or \
+         unusable.{why}\nA command that asks for the recovery mnemonic writes it: `backup run \
+         {name}` or `backup verify {name} --repair`, both of which write to the destinations. \
+         `verify` itself writes none and stays read-only; the pack copies and the credited \
+         catalogs were checked without the key cache."
+    ))
+}
+
+/// Whether a destination is not the one on record (its marker says so): a
+/// repair refuses it until its marker is settled.
+fn marker_unsettled(report: &VerifyReport) -> bool {
+    report
+        .heads
+        .iter()
+        .any(|head| matches!(head.state, HeadState::NotThisDestination(_)))
+}
+
+/// What a report says of the newest head at a destination.
+fn head_line(state: &HeadState) -> String {
+    let version = |version: &Option<u64>| {
+        version.map_or_else(String::new, |version| format!(" (version {version})"))
+    };
+    match state {
+        HeadState::Empty => "no catalog published there yet".to_string(),
+        HeadState::Current {
+            generation,
+            version: latest,
+            ahead: false,
+        } => format!("generation {generation}{}, as on record", version(latest)),
+        HeadState::Current {
+            generation,
+            version: latest,
+            ahead: true,
+        } => format!(
+            "generation {generation}{}, of this catalog, newer than the head on record",
+            version(latest)
+        ),
+        HeadState::NotAdmitted => "not admitted (see below)".to_string(),
+        HeadState::NotThisDestination(_) => {
+            "NOT THIS DESTINATION: its marker is not the one on record, and its newest head was \
+             not compared (see below)"
+                .to_string()
+        }
+        HeadState::NoKeyCache(_) => "NOT CHECKED: no key cache".to_string(),
+        HeadState::Refused { summary, .. } => summary.clone(),
+        HeadState::Unknown(_) => "NOT CHECKED (see below)".to_string(),
+    }
+}
+
+/// The catalog generation of each destination, as the command found it:
+/// the number to keep for `backup recover --at-least`.
+fn print_heads(report: &VerifyReport) {
+    if report.heads.is_empty() {
+        return;
+    }
+    println!("Catalog heads:");
+    for head in &report.heads {
+        println!("  {}: {}", head.name, head_line(&head.state));
     }
 }
 
@@ -123,8 +261,13 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
             || !report.retention_pending.is_empty())
     {
         lacks.push(format!(
-            "Run `{}` to repair the destination(s).",
-            repair_command(name, deep)
+            "Run `{}` to repair the destination(s){}.",
+            repair_command(name, deep),
+            if marker_unsettled(report) {
+                ", once the markers above are settled"
+            } else {
+                ""
+            }
         ));
     }
     (!lacks.is_empty()).then(|| lacks.join("\n"))
@@ -221,9 +364,14 @@ fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyRepo
     } else {
         println!(
             "What was backed up last cannot be recovered from {} destination(s) alone: the \
-             catalog published there is gone, damaged or older. Run `{}` to publish it:",
+             catalog published there is gone, damaged or older. Run `{}` to publish it{}:",
             report.lost_catalogs.len(),
-            repair_command(name, deep)
+            repair_command(name, deep),
+            if marker_unsettled(report) {
+                ", once the markers told below are settled"
+            } else {
+                ""
+            }
         );
     }
     for lost in &report.lost_catalogs {
@@ -278,6 +426,7 @@ fn print_packs(
 
 fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
     print_packs(name, repair, deep, report, &report.pack_copies);
+    print_heads(report);
 }
 
 fn print_unrecoverable_ids(report: &VerifyReport) {
@@ -358,7 +507,160 @@ mod tests {
             republish_requested: Vec::new(),
             troubles: Sample::default(),
             scratch_warnings: Vec::new(),
+            heads: Vec::new(),
         }
+    }
+
+    /// Each destination's catalog generation is told; a head this catalog
+    /// does not know fails the command with what to do about it, and a
+    /// repair, which would not put it right, is not suggested for it.
+    #[test]
+    fn heads_are_told_and_a_refused_one_fails() -> Result<()> {
+        use crate::engine::verify::HeadReport;
+        assert_eq!(
+            head_line(&HeadState::Current {
+                generation: 42,
+                version: Some(17),
+                ahead: false
+            }),
+            "generation 42 (version 17), as on record"
+        );
+        assert_eq!(
+            head_line(&HeadState::Empty),
+            "no catalog published there yet"
+        );
+        let head = |state| HeadReport {
+            name: "/mnt/a".to_string(),
+            state,
+        };
+        let current = VerifyReport {
+            heads: vec![head(HeadState::Current {
+                generation: 42,
+                version: None,
+                ahead: true,
+            })],
+            ..report()
+        };
+        assert_eq!(failure("t", false, false, &current), None);
+        let refused = VerifyReport {
+            heads: vec![head(HeadState::Refused {
+                summary: "ROLLED BACK".to_string(),
+                advice: "/mnt/a holds head 38: find out why".to_string(),
+            })],
+            ..report()
+        };
+        let said = failure("t", false, false, &refused).context("a check passed")?;
+        assert_eq!(
+            said,
+            "The newest catalog head at 1 destination(s) is not one this catalog knows:\n  \
+             /mnt/a holds head 38: find out why"
+        );
+        let swapped = VerifyReport {
+            heads: vec![head(HeadState::NotThisDestination(
+                "/mnt/a is not the destination on record".to_string(),
+            ))],
+            ..report()
+        };
+        assert!(
+            swapped
+                .heads
+                .first()
+                .is_some_and(|head| head_line(&head.state).starts_with("NOT THIS DESTINATION"))
+        );
+        let said = failure("t", false, false, &swapped).context("a check passed")?;
+        assert_eq!(
+            said,
+            "1 destination(s) are not the ones on record:\n  /mnt/a is not the destination on \
+             record\nSettle the marker first: what is at that path is not this destination. \
+             Mount the right disk there, or move the destination with `backup edit`; until \
+             then `backup verify --repair` refuses it."
+        );
+        Ok(())
+    }
+
+    /// A destination that is not the one on record: its line says its newest
+    /// head was not compared, and the repair that other troubles call for is
+    /// suggested only once its marker is settled.
+    #[test]
+    fn a_destination_not_on_record_is_settled_before_a_repair() -> Result<()> {
+        use crate::engine::verify::HeadReport;
+        let swapped = HeadState::NotThisDestination("/mnt/a is another one".to_string());
+        assert_eq!(
+            head_line(&swapped),
+            "NOT THIS DESTINATION: its marker is not the one on record, and its newest head \
+             was not compared (see below)"
+        );
+        let lost = VerifyReport {
+            lost_catalogs: vec!["/mnt/a: head 1 is damaged".into()],
+            ..report()
+        };
+        let said = failure("t", false, false, &lost).context("a check passed")?;
+        assert!(
+            said.ends_with("Run `backup verify t --repair` to repair the destination(s)."),
+            "{said}"
+        );
+        let lost = VerifyReport {
+            heads: vec![HeadReport {
+                name: "/mnt/a".to_string(),
+                state: swapped,
+            }],
+            ..lost
+        };
+        let said = failure("t", false, false, &lost).context("a check passed")?;
+        let (marker, repair) = (
+            said.find("Settle the marker first")
+                .context("no marker advice")?,
+            said.find(
+                "Run `backup verify t --repair` to repair the destination(s), once the \
+                       markers above are settled.",
+            )
+            .context("no repair advice after the marker")?,
+        );
+        assert!(marker < repair, "{said}");
+        Ok(())
+    }
+
+    /// Without a usable key cache each destination's line is short, and the
+    /// command fails once with what is missing and what writes it again (the
+    /// reason a cache there is refused told once, not per destination); it
+    /// is no trouble at the destinations.
+    #[test]
+    fn a_missing_key_cache_is_told_once() -> Result<()> {
+        use crate::engine::verify::HeadReport;
+        let head = |name: &str, why: Option<&str>| HeadReport {
+            name: name.to_string(),
+            state: HeadState::NoKeyCache(why.map(str::to_string)),
+        };
+        assert_eq!(
+            head_line(&HeadState::NoKeyCache(None)),
+            "NOT CHECKED: no key cache"
+        );
+        let missing = VerifyReport {
+            heads: vec![head("/mnt/a", None), head("/mnt/b", None)],
+            ..report()
+        };
+        let said = failure("t", false, false, &missing).context("a check passed")?;
+        assert_eq!(
+            said,
+            "The marker and the newest head at 2 destination(s) were not checked: the key cache \
+             of \"t\" (`t.wkey` in the configuration directory) is missing or unusable.\nA \
+             command that asks for the recovery mnemonic writes it: `backup run t` or `backup \
+             verify t --repair`, both of which write to the destinations. `verify` itself \
+             writes none and stays read-only; the pack copies and the credited catalogs were \
+             checked without the key cache."
+        );
+        let refused_one = "has to be corrected or removed before a command can write it again";
+        let open = "The key cache /c/t.wkey can be read or written by others than its owner";
+        let refused = VerifyReport {
+            heads: vec![head("/mnt/a", Some(open)), head("/mnt/b", Some(open))],
+            ..report()
+        };
+        let said = failure("t", false, false, &refused).context("a check passed")?;
+        assert_eq!(said.matches(open).count(), 1, "{said}");
+        assert_eq!(said.matches(refused_one).count(), 1, "{said}");
+        assert!(said.contains("at 2 destination(s)"), "{said}");
+        assert!(!said.contains("could not be checked:"), "{said}");
+        Ok(())
     }
 
     #[test]
@@ -581,7 +883,9 @@ mod tests {
         let globals = GlobalArgs::new(&cfg, true);
         // Without the key cache a repair has to ask for the mnemonic, which fails
         // here: the test has no terminal. A repair that is refused never gets there.
-        fs::remove_file(wkey::wkey_path(&cfg, "t"))?;
+        let cache = wkey::wkey_path(&cfg, "t");
+        let cached = fs::read(&cache)?;
+        fs::remove_file(&cache)?;
 
         let _held = CatalogLock::try_acquire(&cfg, "t")?;
 
@@ -590,6 +894,9 @@ mod tests {
         };
         assert_eq!(exit::status(&err), exit::BUSY, "{err:#}");
 
+        // A check takes no lock; it judges the marker with the key cache.
+        fs::write(&cache, cached)?;
+        fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         handle(verify_action(false), &globals).await?;
 
         Ok(())

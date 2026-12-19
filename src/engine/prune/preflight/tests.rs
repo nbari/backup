@@ -1212,7 +1212,12 @@ impl Fixture {
         let config = self.root.path().join(slot);
         fs::create_dir(&config)?;
         let recovered = Recovery::begin(&config, "t")?
-            .recover(target, None, || Ok(Zeroizing::new(self.phrase.clone())))
+            .recover(
+                target,
+                None,
+                || Ok(Zeroizing::new(self.phrase.clone())),
+                crate::engine::recover::CONFIRMED,
+            )
             .await?;
         assert_eq!(recovered.version, 3);
         assert!(select(&config, "t", None, Some(1)).is_err());

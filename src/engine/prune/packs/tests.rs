@@ -540,6 +540,7 @@ async fn check_recovery(backup: &Backup, generation: u64) -> Result<()> {
             backup.targets.first().context("target")?,
             Some(generation),
             || Ok(Zeroizing::new(backup.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
         )
         .await?;
     assert!(select(&cfg, "t", None, Some(1)).is_err());

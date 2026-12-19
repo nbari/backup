@@ -77,6 +77,16 @@ struct Pinned {
     root: OwnedFd,
 }
 
+/// Which directory (device and number) the held directory `held` is, as
+/// `Existing` takes it: one identity on every platform.
+fn identity_of(held: &OwnedFd) -> Result<(u64, u64)> {
+    let held = std::fs::File::from(held.try_clone()?).metadata()?;
+    Ok((
+        std::os::unix::fs::MetadataExt::dev(&held),
+        std::os::unix::fs::MetadataExt::ino(&held),
+    ))
+}
+
 /// What a store knows of the names of its directories.
 #[derive(Default)]
 struct Names {
@@ -208,15 +218,22 @@ impl LocalStore {
     /// # Errors
     /// Returns an error if the directory it holds cannot be looked at.
     pub fn held_identity(&self) -> Result<Option<(u64, u64)>> {
-        let Some(pinned) = &self.pinned else {
-            return Ok(None);
-        };
-        // As `Existing` takes it: one identity on every platform.
-        let held = std::fs::File::from(pinned.base.try_clone()?).metadata()?;
-        Ok(Some((
-            std::os::unix::fs::MetadataExt::dev(&held),
-            std::os::unix::fs::MetadataExt::ino(&held),
-        )))
+        self.pinned
+            .as_ref()
+            .map(|pinned| identity_of(&pinned.base))
+            .transpose()
+    }
+
+    /// Which directory (device and number) the namespace that this store
+    /// holds is, if it holds one ([`LocalStore::pinned`]).
+    ///
+    /// # Errors
+    /// Returns an error if the directory it holds cannot be looked at.
+    pub fn held_namespace(&self) -> Result<Option<(u64, u64)>> {
+        self.pinned
+            .as_ref()
+            .map(|pinned| identity_of(&pinned.root))
+            .transpose()
     }
 
     /// Tie `guard` to this store's writes: a share of it lives until each object

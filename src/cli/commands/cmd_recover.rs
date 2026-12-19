@@ -1,5 +1,5 @@
 use crate::cli::commands::validators;
-use clap::{Arg, Command};
+use clap::{Arg, ArgMatches, Command, error::ErrorKind};
 
 pub fn command() -> Command {
     Command::new("recover")
@@ -13,10 +13,20 @@ pub fn command() -> Command {
              The destination must hold a catalog that a run or a repair published \
              there. Nothing is written at the destination. The name must be free in \
              the configuration directory.\n\n\
+             Before anything is installed, what is about to be trusted is printed: \
+             the catalog generation, its latest version and when that version was \
+             completed (by the backup host's clock), and what each other destination \
+             on record shows. Nothing proves it is the newest catalog: a destination \
+             can show an older one. It is installed only when `yes` is typed on the \
+             terminal, or without asking when the generation given with --at-least \
+             (one that `run` or `verify` printed while the backup was healthy) is \
+             reached; below it nothing is installed. Another destination on record \
+             that holds a newer catalog refuses the recovery, unless --generation is \
+             given.\n\n\
              Stop the former host's scheduled runs before the recovered backup is run \
              or repaired: a backup has one writer. Then run `backup verify <name>` \
              (with --deep to read every pack) before relying on the other \
-             destinations.",
+             destinations, and before the first prune.",
         )
         .arg(
             Arg::new("name")
@@ -42,6 +52,37 @@ pub fn command() -> Command {
                 .help("Recover from the catalog of this publication instead of the latest one")
                 .value_parser(clap::value_parser!(u64).range(1..)),
         )
+        .arg(
+            Arg::new("at-least")
+                .long("at-least")
+                .value_name("GENERATION")
+                .help(
+                    "Refuse a catalog below this generation (one that `run` or `verify` \
+                     printed while the backup was healthy); install one that reaches it \
+                     without asking",
+                )
+                .value_parser(clap::value_parser!(u64).range(1..)),
+        )
+}
+
+/// The error of a `recover` command line that asks for a generation below
+/// the one it must reach: none for any other command line.
+#[must_use]
+pub fn conflict(matches: &ArgMatches) -> Option<clap::Error> {
+    let (_, recover) = matches
+        .subcommand()
+        .filter(|(name, _)| *name == "recover")?;
+    let asked = recover.get_one::<u64>("generation")?;
+    let least = recover.get_one::<u64>("at-least")?;
+    (asked < least).then(|| {
+        command().error(
+            ErrorKind::ArgumentConflict,
+            format!(
+                "--generation {asked} is below --at-least {least}: nothing below the \
+                 generation given with --at-least is installed"
+            ),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -75,6 +116,33 @@ mod tests {
                 .try_get_matches_from(vec!["recover", "t", "--from", "/a", "--generation", "0"])
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// `--at-least` takes a generation; a generation asked for below it is a
+    /// usage error (status 2), one at or above it is not.
+    #[test]
+    fn a_generation_below_at_least_is_a_usage_error() -> anyhow::Result<()> {
+        let parsed = |args: &[&str]| {
+            Command::new("backup")
+                .subcommand(command())
+                .try_get_matches_from(
+                    ["backup", "recover", "t", "--from", "/a"]
+                        .iter()
+                        .chain(args),
+                )
+        };
+        let matches = parsed(&["--at-least", "42"])?;
+        let (_, recover) = matches
+            .subcommand()
+            .ok_or_else(|| anyhow::anyhow!("no command"))?;
+        assert_eq!(recover.get_one::<u64>("at-least"), Some(&42));
+        assert!(conflict(&matches).is_none());
+        assert!(conflict(&parsed(&["--at-least", "42", "--generation", "42"])?).is_none());
+        let err = conflict(&parsed(&["--at-least", "42", "--generation", "38"])?)
+            .ok_or_else(|| anyhow::anyhow!("a generation below --at-least was taken"))?;
+        assert_eq!(err.exit_code(), 2);
+        assert!(parsed(&["--at-least", "0"]).is_err());
         Ok(())
     }
 }

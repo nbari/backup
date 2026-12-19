@@ -955,7 +955,7 @@ fn kept_path(fx: &Fixture, generation: u64, id: i64, suffix: &str) -> PathBuf {
 #[tokio::test]
 async fn paged_publication_lost_pending_state_preserves_reuse() -> Result<()> {
     for corrupt in [false, true] {
-        lost_state(false, corrupt).await?;
+        Box::pin(lost_state(false, corrupt)).await?;
     }
     Ok(())
 }
@@ -963,7 +963,7 @@ async fn paged_publication_lost_pending_state_preserves_reuse() -> Result<()> {
 #[tokio::test]
 async fn paged_publication_lost_credited_state_requires_fresh_pieces() -> Result<()> {
     for corrupt in [false, true] {
-        lost_state(true, corrupt).await?;
+        Box::pin(lost_state(true, corrupt)).await?;
     }
     Ok(())
 }

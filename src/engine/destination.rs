@@ -343,31 +343,99 @@ async fn pin_for(
     let ident = destination.ident.ok_or_else(|| {
         anyhow!("{target} was not enrolled: remove it (`backup edit --rm-to`) and add it again")
     })?;
-    let store = store.pinned().await?;
-
-    if store.head(&ObjectKey::Marker).await?.is_none() {
-        return Err(anyhow!(
-            "{target} holds no marker of this backup: it is not the destination on record (is \
-             another disk mounted there?). For a new disk in its place, remove the destination \
-             (`backup edit --rm-to`) and add it again (`--to`)"
-        ));
-    }
-    let bytes = read_marker_bytes(&store)
-        .await
-        .map_err(|err| anyhow!("{target}: {err:#}"))?;
-    let found = read_marker(key, &bytes).map_err(|err| anyhow!("{target}: {err:#}"))?;
-    if found != ident {
-        return Err(anyhow!(
-            "{target} is not the destination on record: its marker is that of another \
-             destination of this backup (are two disks swapped?)"
-        ));
-    }
+    let store = marked_as_on_record(target, ident, store, key).await?;
 
     match take_tip(catalog, destination, &store, key, ident, prune).await {
         Ok(tip) => Ok((store, tip)),
         Err(error) => Err(anyhow::Error::new(Identified { error, store })),
     }
 }
+
+/// `store`, the destination `target` on record with the identity `ident`,
+/// held to one namespace once its marker there is the one on record: of
+/// this backup (its tag made with `key`) and naming `ident`. Nothing is
+/// written. Admission and a check both judge the marker by this.
+///
+/// # Errors
+/// Returns [`NotOnRecord`] if the marker is missing, not one of this
+/// backup, of another length than a marker, or another destination's; any
+/// other error if the store cannot be held or the marker cannot be read.
+pub(crate) async fn marked_as_on_record(
+    target: &str,
+    ident: [u8; 16],
+    store: &Store,
+    key: &CatalogKey,
+) -> Result<Store> {
+    let store = store.pinned().await?;
+
+    if store.head(&ObjectKey::Marker).await?.is_none() {
+        return Err(NotOnRecord(format!(
+            "{target} holds no marker of this backup: it is not the destination on record (is \
+             another disk mounted there?). For a new disk in its place, remove the destination \
+             (`backup edit --rm-to`) and add it again (`--to`)"
+        ))
+        .into());
+    }
+    let bytes = match store
+        .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let why = format!("{target}: its marker cannot be read as a marker: {err:#}");
+            return Err(if err.is::<OtherLength>() {
+                NotOnRecord(why).into()
+            } else {
+                anyhow!(why)
+            });
+        }
+    };
+    match judge_marker(key, ident, &bytes) {
+        MarkerVerdict::Same => Ok(store),
+        MarkerVerdict::NotThisBackup(err) => Err(NotOnRecord(format!("{target}: {err:#}")).into()),
+        MarkerVerdict::Another => Err(NotOnRecord(format!(
+            "{target} is not the destination on record: its marker is that of another \
+             destination of this backup (are two disks swapped?)"
+        ))
+        .into()),
+    }
+}
+
+/// What a marker read whole says of the identity a destination is known by.
+pub(crate) enum MarkerVerdict {
+    /// A marker of this backup, naming that identity.
+    Same,
+    /// Not a marker of this backup (its tag does not hold), and why.
+    NotThisBackup(anyhow::Error),
+    /// A marker of this backup, naming another destination of it.
+    Another,
+}
+
+/// What the marker `bytes`, read whole, say of the identity `ident`: of
+/// this backup when its tag holds with `key`, and naming `ident` or another
+/// destination. The one rule a marker is judged by, whoever read it and
+/// however ([`marked_as_on_record`], a recovery's look at its source).
+pub(crate) fn judge_marker(key: &CatalogKey, ident: [u8; 16], bytes: &[u8]) -> MarkerVerdict {
+    match read_marker(key, bytes) {
+        Ok(found) if found == ident => MarkerVerdict::Same,
+        Ok(_) => MarkerVerdict::Another,
+        Err(err) => MarkerVerdict::NotThisBackup(err),
+    }
+}
+
+/// Why the marker at a destination is not the one on record (see
+/// [`marked_as_on_record`]): what was read there tells it, unlike a marker
+/// that could not be read.
+#[derive(Debug)]
+pub(crate) struct NotOnRecord(String);
+
+impl std::fmt::Display for NotOnRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotOnRecord {}
 
 /// A refusal of a destination that holds its own marker: it is the
 /// destination on record, held open for read-only checks after refusal.
@@ -419,7 +487,14 @@ async fn take_tip(
             if let Some((floor, _)) = floor
                 && generation.get() < floor
             {
-                return Err(rolled_back(target, &format!("head {generation}"), floor));
+                return Err(HeadRefusal::new(
+                    target,
+                    Refused::RolledBack {
+                        found: Some(generation.get()),
+                        floor,
+                    },
+                )
+                .into());
             }
             if prune
                 && let Some((floor, _)) = floor
@@ -558,62 +633,219 @@ async fn read_tip(
     })
 }
 
-/// Whether the tip of a destination may be taken as the one on record, given
-/// the `floor` that this catalog knows of it: at the floor it is the head on
-/// record, above it a head this catalog made or one of a catalog it
-/// published (`evidence`), never below it, and never none once there was one.
+/// The newest head at a destination, as the fence compares it with what the
+/// catalog knows of the destination.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    pub(crate) generation: u64,
+    /// The BLAKE3 of its bytes; none when the object in its place is not of
+    /// the length of a head.
+    pub(crate) digest: Option<[u8; 32]>,
+    /// Its image commitment, once its tag was checked with the catalog key.
+    pub(crate) image_commitment: Option<[u8; 32]>,
+}
+
+impl From<&Tip> for Seen {
+    fn from(tip: &Tip) -> Self {
+        Self {
+            generation: tip.generation.get(),
+            digest: Some(tip.digest),
+            image_commitment: Some(tip.image_commitment),
+        }
+    }
+}
+
+/// What the fence makes of the newest head at a destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Fenced {
+    /// There is none, and none is on record.
+    Empty,
+    /// The head on record.
+    OnRecord,
+    /// Above the floor: a head this catalog made there.
+    Ours,
+    /// Above the floor: a head of the catalog this one was recovered from,
+    /// published there too (its image commitment is the one recovered).
+    Sibling,
+    /// Above the floor, and not a head this catalog made there: only its
+    /// image commitment, once its tag is checked, tells whether it is a
+    /// sibling.
+    Unauthenticated,
+    /// It is not to be taken.
+    Refused(Refused),
+}
+
+/// Why the fence refuses the newest head at a destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Refused {
+    /// None (`found`), or one below the floor: the destination was rolled
+    /// back, or an older copy of it was put in its place.
+    RolledBack { found: Option<u64>, floor: u64 },
+    /// Another head at the generation on record.
+    Replaced { generation: u64 },
+    /// An authenticated head above the floor that this catalog did not
+    /// publish: another catalog of the backup published there.
+    Newer { generation: u64 },
+    /// An object above the floor, in the place of a head, that is not a head
+    /// of this destination.
+    NotAHead { generation: u64 },
+}
+
+impl Refused {
+    /// The refusal of `target`, in words, with what to do about it.
+    pub(crate) fn told(self, target: &str) -> String {
+        match self {
+            Self::RolledBack { found, floor } => {
+                let found = found.map_or_else(|| "no head".to_string(), |at| format!("head {at}"));
+                format!(
+                    "{target} holds {found}, below generation {floor} of the catalog that was \
+                     there: it was rolled back, or an older copy of it was put in its place. Do \
+                     not take it as it is before you know why: check it (`backup verify`), look \
+                     at the other destinations and, where the provider keeps the versions of \
+                     objects, at their history there. Only for a disk known to be lost or \
+                     replaced, remove the destination (`backup edit --rm-to`) and add it again \
+                     (`--to`) to take it as it is now"
+                )
+            }
+            Self::Replaced { generation } => format!(
+                "{target}: head {generation} is not the one on record: another host published \
+                 there, or it was replaced. Find out why before anything is written there: check \
+                 it (`backup verify`) and look at the other destinations"
+            ),
+            Self::Newer { generation } => format!(
+                "{target} holds generation {generation} of the catalog, newer than this catalog \
+                 knows of: a head that is authentic for this backup and that this catalog did \
+                 not publish. Either this catalog is stale (another host, or this one before it was \
+                 recovered from an older publication, published there), or someone who holds \
+                 the backup's keys wrote it. First find out which host runs this backup now. If \
+                 another one does, stop the runs of this host for good, and do not recover \
+                 here: two hosts that write one backup stop each other. If this host is the \
+                 only one, compare what `backup recover --from` that destination shows (run in \
+                 an empty configuration directory, and answered no: its generation, latest \
+                 version and time) with the latest version of this catalog before you set this \
+                 catalog aside. If this catalog was recovered on purpose from an older \
+                 generation, the heads above that generation at this destination (the objects \
+                 `heads/<generation>` in the backup's namespace there) have to be removed by \
+                 hand before it is written again. Removing the destination and adding it again \
+                 does not help: the head stays unknown to this catalog"
+            ),
+            Self::NotAHead { generation } => format!(
+                "{target}: what is in the place of head {generation} is not a head of this \
+                 destination of the backup. Find out what put it there (where the provider \
+                 keeps the versions of objects, from its history there). `backup run` and \
+                 `backup verify --repair` refuse this destination, with the error of the read \
+                 or of the tag, until that object is removed or the right head is back in its \
+                 place"
+            ),
+        }
+    }
+}
+
+/// A destination refused by the fence.
+#[derive(Debug)]
+pub(crate) struct HeadRefusal {
+    target: String,
+    refused: Refused,
+}
+
+impl HeadRefusal {
+    fn new(target: &str, refused: Refused) -> Self {
+        Self {
+            target: target.to_string(),
+            refused,
+        }
+    }
+}
+
+impl std::fmt::Display for HeadRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.refused.told(&self.target))
+    }
+}
+
+impl std::error::Error for HeadRefusal {}
+
+/// The generation of the head that `err`, a refusal of [`admit`] or
+/// [`pin_and_fence`], found newer than this catalog knows of: another
+/// catalog of the backup published there. None for any other refusal.
+pub(crate) fn newer_head(err: &anyhow::Error) -> Option<u64> {
+    let refusal = err.downcast_ref::<HeadRefusal>().or_else(|| {
+        err.downcast_ref::<Identified>()
+            .and_then(|identified| identified.error.downcast_ref::<HeadRefusal>())
+    })?;
+    match refusal.refused {
+        Refused::Newer { generation } => Some(generation),
+        Refused::RolledBack { .. } | Refused::Replaced { .. } | Refused::NotAHead { .. } => None,
+    }
+}
+
+/// What the newest head at a destination, `seen` (none when there is none),
+/// is to a catalog that knows the `floor` of the destination: at the floor
+/// it is the head on record, above it a head this catalog made or one of the
+/// catalog it was recovered from (`evidence`), never below it, and never none
+/// once there was one. Admission and a check both judge by this.
+///
+/// # Errors
+/// Returns an error if `evidence` cannot be read.
+pub(crate) fn judge(
+    floor: Option<(u64, [u8; 32])>,
+    seen: Option<Seen>,
+    evidence: impl FnOnce(u64) -> Result<crate::db::sqlite::HeadEvidence>,
+) -> Result<Fenced> {
+    let Some(seen) = seen else {
+        return Ok(match floor {
+            None => Fenced::Empty,
+            Some((floor, _)) => Fenced::Refused(Refused::RolledBack { found: None, floor }),
+        });
+    };
+    let generation = seen.generation;
+    match floor {
+        Some((floor, _)) if generation < floor => Ok(Fenced::Refused(Refused::RolledBack {
+            found: Some(generation),
+            floor,
+        })),
+        Some((floor, digest)) if generation == floor => Ok(if seen.digest == Some(digest) {
+            Fenced::OnRecord
+        } else {
+            Fenced::Refused(Refused::Replaced { generation })
+        }),
+        _ => {
+            let Some(digest) = seen.digest else {
+                return Ok(Fenced::Refused(Refused::NotAHead { generation }));
+            };
+            let known = evidence(generation)?;
+            if known.ours == Some(digest) {
+                return Ok(Fenced::Ours);
+            }
+            Ok(match seen.image_commitment {
+                None => Fenced::Unauthenticated,
+                Some(image) if known.ours.is_none() && known.image_commitment == Some(image) => {
+                    Fenced::Sibling
+                }
+                Some(_) => Fenced::Refused(Refused::Newer { generation }),
+            })
+        }
+    }
+}
+
+/// Whether the tip of a destination, authenticated, may be taken as the one
+/// on record (see [`judge`]).
 fn fence(
     target: &str,
     floor: Option<(u64, [u8; 32])>,
     tip: Option<&Tip>,
     evidence: impl FnOnce(u64) -> Result<crate::db::sqlite::HeadEvidence>,
 ) -> Result<()> {
-    let Some(tip) = tip else {
-        return match floor {
-            None => Ok(()),
-            Some((floor, _)) => Err(rolled_back(target, "no head", floor)),
-        };
+    let refused = match judge(floor, tip.map(Seen::from), evidence)? {
+        Fenced::Empty | Fenced::OnRecord | Fenced::Ours | Fenced::Sibling => return Ok(()),
+        Fenced::Refused(refused) => refused,
+        // A tip is authenticated: its commitment is known. Should it not be,
+        // it is no head that can be taken.
+        Fenced::Unauthenticated => Refused::NotAHead {
+            generation: tip.map_or(0, |tip| tip.generation.get()),
+        },
     };
-    let generation = tip.generation.get();
-    match floor {
-        Some((floor, _)) if generation < floor => {
-            Err(rolled_back(target, &format!("head {generation}"), floor))
-        }
-        Some((floor, digest)) if generation == floor => {
-            if tip.digest == digest {
-                Ok(())
-            } else {
-                Err(anyhow!(
-                    "{target}: head {generation} is not the one on record: another host \
-                     published there, or it was replaced"
-                ))
-            }
-        }
-        _ => {
-            let known = evidence(generation)?;
-            let known_image =
-                known.ours.is_none() && known.image_commitment == Some(tip.image_commitment);
-            if known.ours == Some(tip.digest) || known_image {
-                Ok(())
-            } else {
-                Err(anyhow!(
-                    "{target} holds generation {generation} of the catalog, newer than this \
-                     catalog knows of: a catalog of the backup other than this one published \
-                     there (on another host, or this one before it was recovered from an older \
-                     publication). Recover the backup from it (`backup recover`), or remove the \
-                     destination (`backup edit --rm-to`) and add it again"
-                ))
-            }
-        }
-    }
-}
-
-fn rolled_back(target: &str, found: &str, floor: u64) -> anyhow::Error {
-    anyhow!(
-        "{target} holds {found}, below generation {floor} of the catalog that was there: it \
-         was rolled back or replaced. Remove the destination (`backup edit --rm-to`) and add it \
-         again (`--to`) to take it as it is"
-    )
+    Err(HeadRefusal::new(target, refused).into())
 }
 
 #[cfg(test)]
@@ -929,6 +1161,118 @@ mod tests {
         Ok(())
     }
 
+    /// Record a publication of this catalog at `generation` whose head at
+    /// `path` is `head`, as a run that made it would.
+    fn publication(fx: &Fixture, path: &Path, generation: u64, head: &[u8]) -> Result<()> {
+        let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        db.execute(
+            "INSERT INTO Publications (gen, image_commitment, latest_version, state)
+             VALUES (?1, zeroblob(32), 1, 'published')",
+            [i64::try_from(generation)?],
+        )?;
+        db.execute(
+            "INSERT INTO PublicationHeads
+                 (gen, dest_id, head_digest, manifest_len, manifest_digest, state_digest, state)
+             VALUES (?1, ?2, ?3, 4096, zeroblob(32), zeroblob(32), 'pending')",
+            rusqlite::params![
+                i64::try_from(generation)?,
+                fx.record(path)?.id,
+                blake3::hash(head).as_bytes().as_slice()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A destination that serves an older genuine head of this catalog, the
+    /// newer ones taken away, is refused for it: the floor is the newest head
+    /// that was taken there, and it is not lowered. The advice is to find out
+    /// why before taking it as it is.
+    #[tokio::test]
+    async fn a_head_below_the_floor_is_refused() -> Result<()> {
+        let fx = Fixture::new()?;
+        let one = fx.dest(0)?;
+        let ident = fx
+            .record(one)?
+            .ident
+            .ok_or_else(|| anyhow!("not enrolled"))?;
+        for generation in [1, 2] {
+            let head = fx.head(generation, ident)?;
+            publication(&fx, one, generation, &head)?;
+            fx.put_head(one, generation, head).await?;
+        }
+        assert_eq!(fx.admit(one).await?.seen, 2);
+        let floor = fx.record(one)?.heads.floor;
+
+        fs::remove_file(namespace_dir(one)?.join("heads").join("2"))?;
+        let Err(err) = fx.admit(one).await else {
+            return Err(anyhow!("an older genuine head was taken"));
+        };
+        let told = format!("{err:#}");
+        assert!(told.contains("holds head 1, below generation 2"), "{told}");
+        assert!(told.contains("`backup verify`"), "{told}");
+        assert!(told.find("verify") < told.find("--rm-to"), "{told}");
+        assert_eq!(newer_head(&err), None);
+        assert_eq!(fx.record(one)?.heads.floor, floor);
+        Ok(())
+    }
+
+    /// A head newer than the catalog knows of is told apart from every other
+    /// refusal, through the refusal of a destination that holds its marker.
+    /// The advice does not take this catalog for the stale one: it gives both
+    /// explanations, and, in this order, finding the host that runs the
+    /// backup, comparing what a recovery shows, and removing the newer heads
+    /// by hand after a deliberate older recovery; never removing the
+    /// destination and adding it again.
+    #[tokio::test]
+    async fn a_newer_head_is_told_apart() -> Result<()> {
+        let fx = Fixture::new()?;
+        let one = fx.dest(0)?;
+        let ident = fx
+            .record(one)?
+            .ident
+            .ok_or_else(|| anyhow!("not enrolled"))?;
+        fx.put_head(one, 4, fx.head(4, ident)?).await?;
+        let Err(err) = fx.admit(one).await else {
+            return Err(anyhow!("a head this catalog does not know was taken"));
+        };
+        assert_eq!(newer_head(&err), Some(4));
+        assert!(identified_store(&err).is_some());
+        let told = format!("{err:#}");
+        assert!(!told.contains("is the stale one"), "{told}");
+        assert!(told.contains("Either this catalog is stale"), "{told}");
+        assert!(told.contains("holds the backup's keys"), "{told}");
+        let steps = [
+            "which host runs this backup now",
+            "do not recover here",
+            "`backup recover --from`",
+            "removed by hand",
+        ]
+        .map(|step| told.find(step));
+        assert!(steps.iter().all(Option::is_some), "{told}");
+        assert!(steps.is_sorted(), "{told}");
+        assert!(told.contains("does not help"), "{told}");
+        assert!(!told.contains("--rm-to"), "{told}");
+        assert_eq!(newer_head(&anyhow!("{told}")), None);
+        Ok(())
+    }
+
+    /// What is not a head in the place of one is told with what to do: find
+    /// out what put it there, and that the destination stays refused until
+    /// it is removed by hand.
+    #[test]
+    fn what_is_not_a_head_is_told_with_advice() {
+        let told = Refused::NotAHead { generation: 7 }.told("/mnt/d");
+        assert!(
+            told.starts_with("/mnt/d: what is in the place of head 7 is not a head"),
+            "{told}"
+        );
+        assert!(told.contains("Find out what put it there"), "{told}");
+        assert!(
+            told.contains("until that object is removed or the right head is back"),
+            "{told}"
+        );
+    }
+
     /// A destination refused for what it holds (its marker is its own) gives
     /// its store held to the namespace where the marker was found: what is
     /// looked at there after the refusal is on that disk, also once its path
@@ -1162,6 +1506,81 @@ mod tests {
             ours: ours.map(|byte| [byte; 32]),
             image_commitment: image.map(|byte| [byte; 32]),
         }
+    }
+
+    fn seen(generation: u64, digest: Option<u8>, image: Option<u8>) -> Seen {
+        Seen {
+            generation,
+            digest: digest.map(|byte| [byte; 32]),
+            image_commitment: image.map(|byte| [byte; 32]),
+        }
+    }
+
+    /// Every outcome of the fence comes from the digest, the floor and what
+    /// the catalog knows of the generation alone: a head above the floor
+    /// that is not this catalog's waits for its image commitment, and an
+    /// object of another length is no head.
+    #[test]
+    fn the_fence_judges_from_digests_and_evidence_alone() -> Result<()> {
+        let floor = Some((3, [7; 32]));
+        let none = |_| Ok(HeadEvidence::default());
+        let asked = |_| Err(anyhow!("evidence was read"));
+        assert_eq!(judge(None, None, asked)?, Fenced::Empty);
+        assert_eq!(
+            judge(floor, None, asked)?,
+            Fenced::Refused(Refused::RolledBack {
+                found: None,
+                floor: 3
+            })
+        );
+        assert_eq!(
+            judge(floor, Some(seen(2, Some(7), None)), asked)?,
+            Fenced::Refused(Refused::RolledBack {
+                found: Some(2),
+                floor: 3
+            })
+        );
+        assert_eq!(
+            judge(floor, Some(seen(3, Some(7), None)), asked)?,
+            Fenced::OnRecord
+        );
+        for digest in [Some(8), None] {
+            assert_eq!(
+                judge(floor, Some(seen(3, digest, None)), asked)?,
+                Fenced::Refused(Refused::Replaced { generation: 3 })
+            );
+        }
+        assert_eq!(
+            judge(floor, Some(seen(4, None, None)), asked)?,
+            Fenced::Refused(Refused::NotAHead { generation: 4 })
+        );
+        let ours = |_| Ok(evidence(Some(8), None));
+        assert_eq!(
+            judge(floor, Some(seen(4, Some(8), None)), ours)?,
+            Fenced::Ours
+        );
+        assert_eq!(
+            judge(floor, Some(seen(4, Some(9), None)), ours)?,
+            Fenced::Unauthenticated
+        );
+        assert_eq!(
+            judge(floor, Some(seen(4, Some(9), Some(5))), ours)?,
+            Fenced::Refused(Refused::Newer { generation: 4 })
+        );
+        let sibling = |_| Ok(evidence(None, Some(5)));
+        assert_eq!(
+            judge(floor, Some(seen(4, Some(9), Some(5))), sibling)?,
+            Fenced::Sibling
+        );
+        assert_eq!(
+            judge(floor, Some(seen(4, Some(9), Some(6))), sibling)?,
+            Fenced::Refused(Refused::Newer { generation: 4 })
+        );
+        assert_eq!(
+            judge(None, Some(seen(1, Some(9), Some(6))), none)?,
+            Fenced::Refused(Refused::Newer { generation: 1 })
+        );
+        Ok(())
     }
 
     #[test]

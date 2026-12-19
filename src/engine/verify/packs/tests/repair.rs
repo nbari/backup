@@ -2618,6 +2618,7 @@ async fn recovery_then_two_repairs_do_not_recount_a_retired_map() -> Result<()> 
             &escaped_path(fx.dests.first().context("destination path")?),
             None,
             || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
         )
         .await?;
     let objects = fx.store(0)?.list_packs().await?;
@@ -2674,6 +2675,7 @@ async fn recovered_retiring_map_supplies_debt_under_a_fresh_key() -> Result<()> 
             &escaped_path(fx.dests.first().context("destination path")?),
             None,
             || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
         )
         .await?;
 

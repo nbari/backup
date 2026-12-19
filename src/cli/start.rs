@@ -71,6 +71,9 @@ pub fn start() -> Result<(Action, GlobalArgs)> {
         eprintln!("{message}");
         std::process::exit(2);
     }
+    if let Some(err) = commands::cmd_recover::conflict(&matches) {
+        err.exit();
+    }
     let quiet = matches.get_flag("quiet");
 
     let config_dir = resolve_config_dir(&matches)?;

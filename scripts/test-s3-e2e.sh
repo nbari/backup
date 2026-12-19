@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # A backup at an S3-compatible service, end to end through the binary: `new`
 # with a disk and a bucket, `run`, `verify --deep`, `restore`, then, with the
-# configuration directory gone, `recover` from the bucket alone, `restore`
-# again and a `run` that publishes there again. Then a second backup, kept on
-# a disk alone for two runs, is given a destination in the bucket under a
-# prefix of its own: the next run fills it from the disk, `verify --deep`
-# finds it whole, and with the disk and the configuration gone it is
-# recovered from the bucket alone and restored.
+# configuration directory gone, `recover` from the bucket alone (confirmed
+# with `yes`), `restore` again, a `run` that publishes there again, and a
+# `recover` with `--at-least` the generation that run printed, which asks
+# nothing. Then a second backup, kept on a disk alone for two runs, is given
+# a destination in the bucket under a prefix of its own: the next run fills
+# it from the disk, `verify --deep` finds it whole, and with the disk and the
+# configuration gone it is recovered from the bucket alone and restored.
 #
 # It needs a service and a bucket of its own (RustFS in development, never a
 # bucket that holds anything else):
@@ -17,7 +18,8 @@
 #
 # Without those variables it says so and succeeds. The mnemonic is typed into
 # `restore` and `recover` through a terminal that `script` (util-linux 2.35 or
-# later) makes, without echo.
+# later) makes, without echo, and so is the `yes` that confirms a recovery,
+# once the question is on that terminal (what is typed before it is let go).
 # What it stores stays in the bucket, under a prefix of its own.
 set -euo pipefail
 
@@ -77,6 +79,40 @@ typed() {
   printf '%s\n' "$phrase" | script -q -E never -ec "$line" /dev/null
 }
 
+# The same, with `yes` typed once the question is on the terminal (a recovery
+# lets go of what was typed before it), waited for at most a minute: the
+# answer that confirms a recovery. What the terminal showed is printed.
+confirmed() {
+  local line answer="$work/answer" screen="$work/typescript" pid status=0 tries=0
+  printf -v line '%q ' "$@"
+  rm -f "$answer" "$screen"
+  mkfifo "$answer"
+  script -q -f -E never -ec "$line" "$screen" <"$answer" >/dev/null &
+  pid=$!
+  exec 3>"$answer"
+  printf '%s\n' "$phrase" >&3
+  until grep -q "Type yes to continue" "$screen" 2>/dev/null; do
+    tries=$((tries + 1))
+    if ((tries > 600)) || ! kill -0 "$pid" 2>/dev/null; then
+      exec 3>&-
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" || true
+      fail "recover did not ask: $(shown "$screen")"
+    fi
+    sleep 0.1
+  done
+  printf 'yes\n' >&3
+  exec 3>&-
+  wait "$pid" || status=$?
+  cat "$screen"
+  return "$status"
+}
+
+# The catalog generation a run or a check printed for the bucket.
+generation_of() {
+  sed -n "s|^  $target: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
+}
+
 # What a command printed, never with the mnemonic in it.
 shown() {
   sed "s/$phrase/[the mnemonic]/g" "$1"
@@ -93,9 +129,13 @@ grep -Eq "^Stored [1-9][0-9]* pack\(s\)\." "$work/first-run.log" ||
   fail "the first run said: $(shown "$work/first-run.log")"
 [[ -n "$(find "$work/disk" -path '*/packs/*' -type f -print -quit)" ]] ||
   fail "the local destination has no packs"
+[[ "$(generation_of "$work/first-run.log")" == 1 ]] ||
+  fail "the first run printed no catalog generation: $(shown "$work/first-run.log")"
 "$bin" -c "$cfg" verify e2e --deep >"$work/first-verify.log"
 grep -Eq "^Checked [1-9][0-9]* recorded pack copy" "$work/first-verify.log" ||
   fail "the first verify said: $(shown "$work/first-verify.log")"
+grep -q "^  $target: generation 1 (version 1), as on record$" "$work/first-verify.log" ||
+  fail "the first verify told no catalog head: $(shown "$work/first-verify.log")"
 
 typed "$bin" -c "$cfg" -q restore e2e --into "$work/out" >/dev/null
 diff -r "$src" "$work/out$src" || fail "the restored files differ"
@@ -104,9 +144,13 @@ diff -r "$src" "$work/out$src" || fail "the restored files differ"
 rm -rf "$cfg" "$work/disk"
 cfg="$work/recovered"
 mkdir -p "$cfg"
-typed "$bin" -c "$cfg" recover e2e --from "$target/" >"$work/recover.log"
+confirmed "$bin" -c "$cfg" recover e2e --from "$target/" >"$work/recover.log"
 grep -q "Recovered \"e2e\" from $target:" "$work/recover.log" ||
   fail "recover said: $(shown "$work/recover.log")"
+grep -q "^  catalog generation 1, latest version 1, completed .* UTC" "$work/recover.log" ||
+  fail "recover did not tell what it trusts: $(shown "$work/recover.log")"
+grep -q "Type yes to continue" "$work/recover.log" ||
+  fail "recover did not ask: $(shown "$work/recover.log")"
 
 typed "$bin" -c "$cfg" -q restore e2e --into "$work/again" >/dev/null
 diff -r "$src" "$work/again$src" || fail "the files restored after recover differ"
@@ -119,12 +163,29 @@ fi
 grep -q "^  $target: .*version 2 can be recovered from here alone" "$work/run.log" ||
   fail "the run said: $(cat "$work/run.log")"
 "$bin" -c "$cfg" verify e2e --deep >"$work/verify.log" 2>&1 || true
-if grep -Fq "$target" "$work/verify.log" ||
+# The bucket is named only by its catalog head, which is the one on record.
+grep -qFx "  $target: generation 2 (version 2), as on record" "$work/verify.log" ||
+  fail "verify told no catalog head of the bucket: $(cat "$work/verify.log")"
+if grep -F "$target" "$work/verify.log" |
+  grep -vqFx "  $target: generation 2 (version 2), as on record" ||
   grep -Eq '^(Gone or damaged pack copies|Missing chunk copies)' "$work/verify.log"; then
   fail "verify said: $(cat "$work/verify.log")"
 fi
 grep -q "across 2 destination(s)" "$work/verify.log" ||
   fail "verify said: $(cat "$work/verify.log")"
+
+# Another host recovers with the generation the run printed: it is reached,
+# so nothing is asked, and only the mnemonic is typed.
+reached="$(generation_of "$work/run.log")"
+[[ "$reached" == 2 ]] || fail "the run printed no catalog generation: $(cat "$work/run.log")"
+cfg="$work/at-least"
+mkdir -p "$cfg"
+typed "$bin" -c "$cfg" recover e2e --from "$target" --at-least "$reached" >"$work/at-least.log"
+grep -q "Recovered \"e2e\" from $target: version 2 is its latest" "$work/at-least.log" ||
+  fail "recover --at-least said: $(shown "$work/at-least.log")"
+if grep -q "Type yes" "$work/at-least.log"; then
+  fail "recover --at-least asked: $(shown "$work/at-least.log")"
+fi
 
 # A backup on a disk alone, for two runs; its third adds the bucket.
 second="$work/second"
@@ -157,7 +218,7 @@ grep -q "across 2 destination(s)" "$second/verify.log" ||
 rm -rf "$cfg" "$second/disk"
 cfg="$second/recovered"
 mkdir -p "$cfg"
-typed "$bin" -c "$cfg" recover added --from "$added" >"$second/recover.log"
+confirmed "$bin" -c "$cfg" recover added --from "$added" >"$second/recover.log"
 grep -q "Recovered \"added\" from $added:" "$second/recover.log" ||
   fail "recover said: $(shown "$second/recover.log")"
 typed "$bin" -c "$cfg" -q restore added --into "$second/out" >/dev/null

@@ -440,9 +440,12 @@ async fn a_two_destination_pack_backup_recovers_and_restores_from_b_alone() -> R
     let cfg = fx.out("recovered");
     fs::create_dir(&cfg)?;
     let recovered = Recovery::begin(&cfg, "t")?
-        .recover(&escaped_path(b), None, || {
-            Ok(Zeroizing::new(fx.mnemonic.to_string()))
-        })
+        .recover(
+            &escaped_path(b),
+            None,
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
+        )
         .await?;
     assert_eq!(recovered.rebound.held, Some(1));
     let fx = Fixture { cfg, ..fx };
@@ -1964,9 +1967,12 @@ async fn recovered_restore_replans_from_a_newer_authenticated_catalog() -> Resul
     let moved = fx.out("moved-destination");
     fs::rename(dest, &moved)?;
     Recovery::begin(&cfg, "t")?
-        .recover(&escaped_path(&moved), Some(1), || {
-            Ok(Zeroizing::new(fx.mnemonic.to_string()))
-        })
+        .recover(
+            &escaped_path(&moved),
+            Some(1),
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
+        )
         .await?;
 
     let selection = select(&cfg, "t", None, Some(1))?.context("selected old version")?;
@@ -2025,9 +2031,12 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
     let cfg = fx.out("recovered-before-two-heads");
     fs::create_dir(&cfg)?;
     Recovery::begin(&cfg, "t")?
-        .recover(&escaped_path(first), Some(1), || {
-            Ok(Zeroizing::new(fx.mnemonic.to_string()))
-        })
+        .recover(
+            &escaped_path(first),
+            Some(1),
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
+        )
         .await?;
     let selection = select(&cfg, "t", None, Some(1))?.context("old version")?;
     let out = fx.out("newest-head-output");
@@ -2082,18 +2091,24 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
     for (cfg, dest) in [(&writer_a, first), (&writer_b, second), (&reader, first)] {
         fs::create_dir(cfg)?;
         Recovery::begin(cfg, "t")?
-            .recover(&escaped_path(dest), Some(1), || {
-                Ok(Zeroizing::new(fx.mnemonic.to_string()))
-            })
+            .recover(
+                &escaped_path(dest),
+                Some(1),
+                || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+                crate::engine::recover::CONFIRMED,
+            )
             .await?;
     }
     if budget_chain {
         let third = fx.dests.get(2).context("third disk")?;
         fs::create_dir(&writer_c)?;
         Recovery::begin(&writer_c, "t")?
-            .recover(&escaped_path(third), Some(1), || {
-                Ok(Zeroizing::new(fx.mnemonic.to_string()))
-            })
+            .recover(
+                &escaped_path(third),
+                Some(1),
+                || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+                crate::engine::recover::CONFIRMED,
+            )
             .await?;
     }
     let hidden_c = if budget_chain {
@@ -2279,6 +2294,7 @@ async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
             &escaped_path(fx.dests.first().context("first disk")?),
             Some(1),
             || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
         )
         .await?;
     let selection = select(&cfg, "t", None, Some(1))?.context("old version")?;
@@ -2315,6 +2331,7 @@ async fn the_same_unhelpful_head_is_staged_once_across_three_disks() -> Result<(
             &escaped_path(fx.dests.first().context("first disk")?),
             Some(1),
             || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
         )
         .await?;
     for index in 0..3 {
@@ -2361,9 +2378,12 @@ async fn a_new_catalog_does_not_reuse_a_cached_numeric_pack_key() -> Result<()> 
     let cfg = fx.out("catalog-before-key-reuse");
     fs::create_dir(&cfg)?;
     Recovery::begin(&cfg, "t")?
-        .recover(&escaped_path(dest), Some(2), || {
-            Ok(Zeroizing::new(fx.mnemonic.to_string()))
-        })
+        .recover(
+            &escaped_path(dest),
+            Some(2),
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            crate::engine::recover::CONFIRMED,
+        )
         .await?;
 
     let catalog = fx.catalog()?;

@@ -940,7 +940,12 @@ async fn recovery_gets_the_latest_catalog_from_a_holder_that_lost_an_old_pack() 
     let config = backup.root.path().join("recovered");
     fs::create_dir(&config)?;
     let recovered = Recovery::begin(&config, "pack")?
-        .recover(&escaped_path(first), None, || Ok(backup.phrase.clone()))
+        .recover(
+            &escaped_path(first),
+            None,
+            || Ok(backup.phrase.clone()),
+            crate::engine::recover::CONFIRMED,
+        )
         .await?;
     assert_eq!(recovered.version, 3);
     let recovered_catalog = SqliteCatalog::open_to_read(&recovered.db_path)?;

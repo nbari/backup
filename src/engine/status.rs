@@ -369,10 +369,13 @@ fn destination_reasons(
             // published there is found damaged or its local evidence lost,
             // until `verify --repair` withdraws it. What the catalog has on
             // record against that copy is reason enough to say it is not ok.
+            // Whether a command can publish there is up to its admission,
+            // which reads the destination: status does not.
             reasons.push(format!(
                 "Catalog at {} to be published afresh: the one there is distrusted or its \
                  local evidence is lost (the next run or `verify --repair` publishes a fresh \
-                 one)",
+                 one there once it admits the destination; `backup verify {name}` tells whether \
+                 it is the one on record)",
                 named(destination)
             ));
         }
@@ -410,7 +413,9 @@ fn not_sealed(name: &str, destination: &DestinationStatus, version: i64) -> Stri
         format!("publication pending (generation {generation})")
     } else if destination.publication.recovered_gen.is_some() {
         format!(
-            "this catalog was recovered and has not published there yet: run `backup run {name}`"
+            "this catalog was recovered and has not published there yet (the next run or \
+             `verify --repair` publishes there once it admits the destination; `backup verify \
+             {name}` tells whether it is the one on record)"
         )
     } else if destination.publication.credit_withdrawn() {
         "catalog credit withdrawn".to_owned()

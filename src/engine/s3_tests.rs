@@ -383,7 +383,12 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     let given = Zeroizing::new(phrase.clone());
     let deny_metadata = refuse_head_metadata(&prefix);
     let recovered = Recovery::begin(&other, "t")?
-        .recover(&format!("{target}/"), None, move || Ok(given))
+        .recover(
+            &format!("{target}/"),
+            None,
+            move || Ok(given),
+            crate::engine::recover::CONFIRMED,
+        )
         .await;
     deny_metadata.store(false, std::sync::atomic::Ordering::Relaxed);
     let recovered = recovered?;
@@ -414,7 +419,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     );
 
     check_page_reads(&prefix, before);
-    explicit_recovery_reads_head_once(tmp.path(), &target, &phrase, &prefix).await?;
+    explicit_recovery_reads_its_head_at_each_check(tmp.path(), &target, &phrase, &prefix).await?;
     // The recovered catalog has no credit there: a run publishes again.
     let result = run(request(&other)?).await?;
     let report = result
@@ -426,7 +431,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     Ok(())
 }
 
-async fn explicit_recovery_reads_head_once(
+async fn explicit_recovery_reads_its_head_at_each_check(
     root: &std::path::Path,
     target: &str,
     phrase: &str,
@@ -439,7 +444,12 @@ async fn explicit_recovery_reads_head_once(
     std::fs::create_dir_all(&explicit_dir)?;
     let before = mock::shared().0.state().log.len();
     Recovery::begin(&explicit_dir, "t")?
-        .recover(target, Some(1), || Ok(Zeroizing::new(phrase.to_string())))
+        .recover(
+            target,
+            Some(1),
+            || Ok(Zeroizing::new(phrase.to_string())),
+            crate::engine::recover::CONFIRMED,
+        )
         .await?;
     let reads = mock::shared()
         .0
@@ -451,7 +461,9 @@ async fn explicit_recovery_reads_head_once(
             request.starts_with("GET ") && request.contains(prefix) && request.contains("/heads/1?")
         })
         .count();
-    assert_eq!(reads, 2);
+    // Once when it is selected, once in the final check of what was staged,
+    // and once more before the catalog is installed, after the answer.
+    assert_eq!(reads, 3);
     Ok(())
 }
 
@@ -483,11 +495,13 @@ fn check_head_read(prefix: &str, before: usize, generation: u64) {
         .skip(before)
         .filter(|request| request.contains(prefix) && request.contains("/heads/"))
         .collect();
+    // The head is read when it is selected, checked twice once the catalog
+    // is staged, and twice again once the recovery is confirmed.
     assert!(
-        matches!(reads.as_slice(), [first, checked, final_check]
-            if first.starts_with("GET ") && first.ends_with(&key)
-            && checked.starts_with("GET ") && checked.ends_with(&key)
-            && final_check.starts_with("GET ") && final_check.ends_with(&key)),
+        reads.len() == 5
+            && reads
+                .iter()
+                .all(|read| read.starts_with("GET ") && read.ends_with(&key)),
         "{reads:?}"
     );
 }
@@ -550,9 +564,12 @@ async fn retired_head_during_recovery(explicit: bool) -> Result<()> {
         None
     });
     let result = Recovery::begin(&other, "t")?
-        .recover(&target, explicit.then_some(1), move || {
-            Ok(Zeroizing::new(phrase))
-        })
+        .recover(
+            &target,
+            explicit.then_some(1),
+            move || Ok(Zeroizing::new(phrase)),
+            crate::engine::recover::CONFIRMED,
+        )
         .await;
     assert!(triggered.load(Ordering::SeqCst));
     assert!(result.is_err());
@@ -635,7 +652,12 @@ async fn final_head_check_failure(forbidden: bool) -> Result<()> {
         None
     });
     let result = Recovery::begin(&other, "t")?
-        .recover(&target, None, move || Ok(Zeroizing::new(phrase)))
+        .recover(
+            &target,
+            None,
+            move || Ok(Zeroizing::new(phrase)),
+            crate::engine::recover::CONFIRMED,
+        )
         .await;
     assert_eq!(gets.load(Ordering::SeqCst), 2);
     let error = result
@@ -723,8 +745,12 @@ async fn cancelling_recovery_removes_its_staged_catalog() -> Result<()> {
         None
     });
     {
-        let recovering = Recovery::begin(&other, "t")?
-            .recover(&target, None, move || Ok(Zeroizing::new(phrase)));
+        let recovering = Recovery::begin(&other, "t")?.recover(
+            &target,
+            None,
+            move || Ok(Zeroizing::new(phrase)),
+            crate::engine::recover::CONFIRMED,
+        );
         tokio::pin!(recovering);
         tokio::select! {
             biased;
@@ -797,7 +823,12 @@ async fn a_failed_final_head_list_removes_recovery_staging() -> Result<()> {
         None
     });
     let result = Recovery::begin(&other, "t")?
-        .recover(&target, None, move || Ok(Zeroizing::new(phrase)))
+        .recover(
+            &target,
+            None,
+            move || Ok(Zeroizing::new(phrase)),
+            crate::engine::recover::CONFIRMED,
+        )
         .await;
     assert!(result.is_err());
     assert!(listings.load(Ordering::SeqCst) >= 2);
@@ -893,7 +924,12 @@ async fn a_refused_fourth_recovery_advance_removes_staging() -> Result<()> {
         Some(reply.into())
     });
     let result = Recovery::begin(&other, "t")?
-        .recover(&target, None, move || Ok(Zeroizing::new(phrase)))
+        .recover(
+            &target,
+            None,
+            move || Ok(Zeroizing::new(phrase)),
+            crate::engine::recover::CONFIRMED,
+        )
         .await;
     assert!(result.is_err_and(|err| format!("{err:#}").contains("advanced too many")));
     assert!(!other.join("t.db").exists());
@@ -965,7 +1001,7 @@ fn check_page_reads(prefix: &str, before: usize) {
 /// its own again, is not detached.
 #[tokio::test]
 async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
-    use crate::engine::recover::Recovery;
+    use crate::engine::recover::{CONFIRMED, Recovery};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1041,7 +1077,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
     std::fs::create_dir_all(&other)?;
     let given = Zeroizing::new(phrase.clone());
     let Err(error) = Recovery::begin(&other, "t")?
-        .recover(&target, None, move || Ok(given))
+        .recover(&target, None, move || Ok(given), CONFIRMED)
         .await
     else {
         return Err(anyhow!("a recovery took a marker that changed"));
@@ -1056,7 +1092,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
     // Read again, the second destination is another place: it is kept.
     let given = Zeroizing::new(phrase);
     let recovered = Recovery::begin(&other, "t")?
-        .recover(&target, None, move || Ok(given))
+        .recover(&target, None, move || Ok(given), CONFIRMED)
         .await?;
     assert_eq!(recovered.generation, 1);
     assert!(
@@ -1721,7 +1757,12 @@ async fn recover_and_restore(
     std::fs::create_dir_all(&other)?;
     let given = Zeroizing::new(phrase.to_owned());
     let recovered = Recovery::begin(&other, "t")?
-        .recover(target, None, move || Ok(given))
+        .recover(
+            target,
+            None,
+            move || Ok(given),
+            crate::engine::recover::CONFIRMED,
+        )
         .await?;
     assert_eq!(recovered.at, target);
     assert_eq!(i64::try_from(recovered.version)?, version);
@@ -1835,5 +1876,288 @@ async fn an_s3_destination_added_later_is_backfilled_from_the_disk() -> Result<(
     );
     assert_eq!(std::fs::read(restored.join("changed.txt"))?, b"three");
     assert!(!restored.join("gone.txt").exists());
+    Ok(())
+}
+
+/// A recovery from a disk reads the newest head of the S3 destination on
+/// record as a witness, by its target, without writing there: the same
+/// catalog is told as such, and a newer one there refuses a recovery of the
+/// latest catalog of the disk.
+#[tokio::test]
+async fn an_s3_destination_witnesses_a_recovery_from_a_disk() -> Result<()> {
+    use crate::engine::recover::{Recovery, Selection, Trusted, Witnessed};
+    use std::sync::Mutex;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let (cfg, src, disk) = (
+        tmp.path().join("cfg"),
+        tmp.path().join("src"),
+        tmp.path().join("disk"),
+    );
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a"), b"witnessed")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![disk.to_string_lossy().into_owned(), target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    let run_once = || -> Result<_> {
+        Ok(run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: crate::utils::stat::Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+        }))
+    };
+    run_once()?.await?;
+    let recover = |host: &str, seen: Arc<Mutex<Option<Trusted>>>| -> Result<_> {
+        let other = tmp.path().join(host);
+        std::fs::create_dir_all(&other)?;
+        let phrase = Zeroizing::new(phrase.clone());
+        let from = disk.to_string_lossy().into_owned();
+        Ok(async move {
+            Recovery::begin(&other, "t")?
+                .recover(
+                    &from,
+                    Selection::default(),
+                    move || Ok(phrase),
+                    |trusted| {
+                        *seen.lock().map_err(|_| anyhow!("poisoned"))? = Some(trusted.clone());
+                        Ok(true)
+                    },
+                )
+                .await
+        })
+    };
+
+    let seen = Arc::new(Mutex::new(None));
+    let before = names_under(&prefix);
+    recover("first-host", seen.clone())?.await?;
+    let witnesses = seen
+        .lock()
+        .map_err(|_| anyhow!("poisoned"))?
+        .clone()
+        .ok_or_else(|| anyhow!("nothing shown"))?
+        .witnesses;
+    assert_eq!(witnesses.len(), 1, "{witnesses:?}");
+    assert!(
+        witnesses
+            .iter()
+            .all(|witness| witness.name == target && witness.seen == Witnessed::Same),
+        "{witnesses:?}"
+    );
+    assert_eq!(names_under(&prefix), before);
+
+    // The disk is away while the backup runs again: the bucket alone gets
+    // generation 2.
+    let away = tmp.path().join("away");
+    std::fs::rename(&disk, &away)?;
+    std::fs::write(src.join("a"), b"witnessed again")?;
+    run_once()?.await?;
+    std::fs::rename(&away, &disk)?;
+    let Err(err) = recover("second-host", Arc::new(Mutex::new(None)))?.await else {
+        return Err(anyhow!("an older catalog was installed beside a newer one"));
+    };
+    let told = format!("{err:#}");
+    assert!(
+        told.contains(&format!("{target} holds generation 2 of the catalog")),
+        "{told}"
+    );
+    assert!(!tmp.path().join("second-host").join("t.db").exists());
+    Ok(())
+}
+
+/// After the answer, the bindings and markers are looked at before the
+/// selected head, which is looked at last: a newer head that is published
+/// at the S3 destination recovered from while its marker is read again is
+/// seen, and nothing is installed.
+#[tokio::test]
+async fn a_head_published_during_the_marker_read_after_the_answer_is_seen() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let (cfg, src, out) = (
+        tmp.path().join("cfg"),
+        tmp.path().join("src"),
+        tmp.path().join("out"),
+    );
+    for path in [&cfg, &src, &out] {
+        std::fs::create_dir(path)?;
+    }
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    for payload in [b"one", b"two"] {
+        std::fs::write(src.join("a"), payload)?;
+        run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: crate::utils::stat::Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key.clone(),
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+        })
+        .await?;
+    }
+    // Head 2 is taken away, to come back during the first marker read after
+    // the answer.
+    let head = names_under(&prefix)
+        .into_iter()
+        .find(|name| name.ends_with("/heads/2"))
+        .ok_or_else(|| anyhow!("no second head"))?;
+    let bytes = mock::shared()
+        .0
+        .state()
+        .objects
+        .remove(&head)
+        .ok_or_else(|| anyhow!("no bytes of the second head"))?;
+    let armed = Arc::new(AtomicBool::new(false));
+    let arm = armed.clone();
+    let marker_prefix = format!("{prefix}/");
+    mock::shared().0.add_hook(move |request, state| {
+        if request.key.starts_with(&marker_prefix)
+            && request.key.ends_with("/destination")
+            && request.method == "GET"
+            && armed.swap(false, Ordering::Relaxed)
+        {
+            state.objects.insert(head.clone(), bytes.clone());
+        }
+        None
+    });
+    let result = Recovery::begin(&out, "t")?
+        .recover(
+            &target,
+            None,
+            || Ok(zeroize::Zeroizing::new(phrase)),
+            |trusted| {
+                assert_eq!(trusted.generation, 1);
+                arm.store(true, Ordering::Relaxed);
+                Ok(true)
+            },
+        )
+        .await;
+    assert!(
+        !arm.load(Ordering::Relaxed),
+        "the marker was not read again"
+    );
+    let Err(err) = result else {
+        return Err(anyhow!("a catalog was installed past a newer head"));
+    };
+    let told = format!("{err:#}");
+    assert!(told.starts_with("Nothing was installed"), "{told}");
+    assert!(
+        told.contains("changed while the recovery waited for its answer"),
+        "{told}"
+    );
+    assert!(!out.join("t.db").exists());
+    Ok(())
+}
+
+/// A recovery reads the source's marker whole, with no other request: a
+/// store that answers a read of the marker and refuses a HEAD of it is
+/// recovered from, as 0.5.0 recovered from it. The marker is read when the
+/// destination is selected, in the look once the catalog is staged, and in
+/// the look after the answer.
+#[tokio::test]
+async fn a_recovery_reads_the_source_marker_without_a_head_request() -> Result<()> {
+    use crate::engine::recover::Recovery;
+    use zeroize::Zeroizing;
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&cfg)?;
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join("a"), b"one")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let phrase = created(CreateBackupRequest {
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    run(RunBackupRequest {
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        ignore_rules: IgnoreRules::backupignore_only(),
+        dry_run: false,
+        rehash: false,
+        unchecked: crate::utils::stat::Unchecked::NONE,
+        accept_unmounted: Vec::new(),
+        temp_dir: None,
+        progress: None,
+        naming_key: keys.naming_key.clone(),
+        catalog_key: keys.catalog_key.clone(),
+        lock: CatalogLock::try_acquire(&cfg, "t")?,
+    })
+    .await?;
+    let marker = names_under(&prefix)
+        .into_iter()
+        .find(|name| name.ends_with("/destination"))
+        .ok_or_else(|| anyhow!("no marker under {prefix}"))?;
+    let refusing = Arc::new(AtomicBool::new(true));
+    let (deny, key) = (Arc::clone(&refusing), marker.clone());
+    mock::shared().0.add_hook(move |request, _| {
+        (deny.load(Ordering::Relaxed) && request.method == "HEAD" && request.key == key)
+            .then(|| mock::Answer::Reply(mock::Reply::error(403, "AccessDenied")))
+    });
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other)?;
+    let before = mock::shared().0.state().log.len();
+    let recovered = Recovery::begin(&other, "t")?
+        .recover(
+            &target,
+            None,
+            move || Ok(Zeroizing::new(phrase)),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await;
+    refusing.store(false, Ordering::Relaxed);
+    recovered?;
+    assert!(other.join("t.db").is_file());
+    let log = mock::shared().0.state().log.clone();
+    let on_marker: Vec<&String> = log
+        .iter()
+        .skip(before)
+        .filter(|request| request.contains(&marker))
+        .collect();
+    assert!(
+        on_marker.len() == 3 && on_marker.iter().all(|request| request.starts_with("GET ")),
+        "{on_marker:?}"
+    );
     Ok(())
 }

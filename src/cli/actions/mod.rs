@@ -170,6 +170,9 @@ pub enum Action {
         /// The generation of the publication to recover from: the latest
         /// when there is none.
         generation: Option<u64>,
+        /// The generation the catalog recovered must reach: below it nothing
+        /// is installed, and once it is reached nothing is asked.
+        at_least: Option<u64>,
     },
     Unseal {
         /// The sealed export to read.

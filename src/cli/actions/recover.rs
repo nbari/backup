@@ -1,10 +1,13 @@
 use crate::{
     cli::{actions::Action, globals::GlobalArgs},
-    engine::recover::{Recovered, Recovery},
+    engine::recover::{
+        AfterAnswer, Contradicted, InstallFailed, Recovered, Recovery, Selection, Trusted, Witness,
+        Witnessed,
+    },
     storage::DestinationKind,
 };
 use anyhow::{Result, anyhow};
-use std::io::Write;
+use std::io::{BufRead, IsTerminal, Write};
 use zeroize::Zeroizing;
 
 /// Handle the recover action.
@@ -17,30 +20,288 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         name,
         from,
         generation,
+        at_least,
     } = action
     else {
         return Ok(());
     };
     // The name is checked, and held, before the phrase is asked for.
     let recovery = Recovery::begin(&globals.home, &name)?;
-    let asked = name.clone();
+    let (asked, shown, quiet) = (name.clone(), name.clone(), globals.quiet);
+    let selection = Selection {
+        generation,
+        at_least,
+    };
     let recovered = recovery
-        .recover(&from, generation, move || {
-            rpassword::prompt_password(format!("Enter the recovery mnemonic for \"{asked}\": "))
-                .map(Zeroizing::new)
-                .map_err(|err| {
-                    anyhow!(
-                        "The recovery mnemonic could not be asked for ({err}): recover from a \
-                     terminal"
-                    )
-                })
-        })
-        .await?;
+        .recover(
+            &from,
+            selection,
+            move || {
+                rpassword::prompt_password(format!("Enter the recovery mnemonic for \"{asked}\": "))
+                    .map(Zeroizing::new)
+                    .map_err(|err| {
+                        anyhow!(
+                            "The recovery mnemonic could not be asked for ({err}): recover from a \
+                         terminal"
+                        )
+                    })
+            },
+            move |trusted| {
+                let console = Console {
+                    out_is_terminal: std::io::stdout().is_terminal(),
+                    out: std::io::stdout().lock(),
+                    err: std::io::stderr().lock(),
+                    quiet,
+                };
+                confirm_on(console, &shown, trusted, Tty::open)
+            },
+        )
+        .await
+        .inspect_err(|err| told_before_refusal(&mut std::io::stderr().lock(), err))?;
+    // Found only in the look after the answer: told also to a quiet command.
+    warn_damaged(
+        &mut std::io::stderr().lock(),
+        &recovered.damaged,
+        recovered.generation,
+    );
     if !globals.quiet {
         // Told once the backup is recovered; it is recovered all the same.
         let _ = report(&mut std::io::stdout().lock(), &name, &recovered);
     }
     Ok(())
+}
+
+/// Where a recovery tells what it is about to trust: standard output (`out`,
+/// and whether it is a terminal), standard error (`err`), and whether the
+/// command is quiet.
+struct Console<O, E> {
+    out: O,
+    out_is_terminal: bool,
+    err: E,
+    quiet: bool,
+}
+
+/// The terminal a recovery asks on: what it is about to trust and the
+/// question are written to it, and the answer is read from it.
+trait Terminal: Write {
+    /// Let go of what was typed on it and not read yet: an answer counts
+    /// only when it was typed after the question.
+    fn discard_typed(&mut self) -> std::io::Result<()>;
+    /// The line typed on it next.
+    fn answer(&mut self) -> std::io::Result<String>;
+}
+
+/// The controlling terminal, the one the mnemonic was asked on.
+struct Tty(std::fs::File);
+
+impl Tty {
+    fn open() -> Result<Self> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map(Self)
+            .map_err(|err| {
+                anyhow!(
+                    "Whether to install the catalog could not be asked ({err}): recover from a \
+                     terminal, or with --at-least. Nothing was installed"
+                )
+            })
+    }
+}
+
+impl Write for Tty {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Terminal for Tty {
+    fn discard_typed(&mut self) -> std::io::Result<()> {
+        rustix::termios::tcflush(&self.0, rustix::termios::QueueSelector::IFlush)
+            .map_err(std::io::Error::from)
+    }
+
+    fn answer(&mut self) -> std::io::Result<String> {
+        let mut line = String::new();
+        std::io::BufReader::new(&self.0).read_line(&mut line)?;
+        Ok(line)
+    }
+}
+
+/// Whether the catalog that `trusted` tells of may be installed as the
+/// backup `name`, told on `console`. A destination that shows a damaged head
+/// (rolled back or replaced) is told on standard error whatever else is
+/// done, also to a quiet command. Without a question (the generation given
+/// with --at-least is reached) the report goes to standard output, unless
+/// the command is quiet, and it is installed. With one, the report is
+/// written to the terminal the question is asked on (`open`), right before
+/// the question, and also to standard output unless that is a terminal,
+/// where it is not repeated (whichever terminal it is); a report that cannot
+/// be written to the terminal is no confirmation.
+///
+/// # Errors
+/// Returns an error if the terminal cannot be opened, the report or the
+/// question cannot be written to it, or the answer cannot be read.
+fn confirm_on<T: Terminal>(
+    mut console: Console<impl Write, impl Write>,
+    name: &str,
+    trusted: &Trusted,
+    open: impl FnOnce() -> Result<T>,
+) -> Result<bool> {
+    let damaged = trusted.witnesses.iter().filter(|witness| {
+        matches!(
+            witness.seen,
+            Witnessed::RolledBack { .. } | Witnessed::Replaced(_)
+        )
+    });
+    warn_damaged(&mut console.err, damaged, trusted.generation);
+    if !trusted.ask {
+        if !console.quiet {
+            let _ = told(&mut console.out, name, trusted);
+        }
+        return Ok(true);
+    }
+    if !console.out_is_terminal {
+        // Kept where standard output goes, as a record of what was trusted.
+        let _ = told(&mut console.out, name, trusted);
+    }
+    let mut terminal = open()?;
+    told(&mut terminal, name, trusted).map_err(|err| {
+        anyhow!(
+            "What is about to be installed could not be shown on the terminal ({err}), so it was \
+             not confirmed. Nothing was installed"
+        )
+    })?;
+    confirmed(&mut terminal)
+}
+
+/// Tell on `err` each of `damaged`, destinations that show a damaged head,
+/// against `generation`, the one about to be installed.
+fn warn_damaged<'a>(
+    err: &mut impl Write,
+    damaged: impl IntoIterator<Item = &'a Witness>,
+    generation: u64,
+) {
+    for witness in damaged {
+        let _ = writeln!(
+            err,
+            "Warning: {}: {}",
+            witness.name,
+            witnessed(&witness.seen, generation)
+        );
+    }
+}
+
+/// Tell on `err` the destinations with a damaged head that a refused
+/// recovery (`failed`) found and nothing told yet, before the refusal is
+/// printed: those of a refusal by another destination before the
+/// confirmation ([`Contradicted`]), which tells them otherwise, and those
+/// found only in the look after the answer, whether that look refused
+/// ([`AfterAnswer`]) or the installation then failed ([`InstallFailed`]).
+fn told_before_refusal(err: &mut impl Write, failed: &anyhow::Error) {
+    if let Some(refused) = failed.downcast_ref::<Contradicted>() {
+        warn_damaged(err, &refused.damaged, refused.generation);
+    }
+    if let Some(after) = failed.downcast_ref::<AfterAnswer>() {
+        warn_damaged(err, &after.damaged, after.generation);
+    }
+    if let Some(failed) = failed.downcast_ref::<InstallFailed>() {
+        warn_damaged(err, &failed.damaged, failed.generation);
+    }
+}
+
+/// Whether the line typed on `terminal` once the question is written there
+/// is `yes`. What was typed before the question is let go first: a `yes`
+/// typed ahead, with the mnemonic, answers nothing.
+fn confirmed(terminal: &mut impl Terminal) -> Result<bool> {
+    terminal.discard_typed()?;
+    write!(terminal, "Install it? Type yes to continue: ")?;
+    terminal.flush()?;
+    Ok(terminal.answer()?.trim() == "yes")
+}
+
+/// What a recovery of the backup `name` is about to trust, as `trusted`
+/// says, told before anything is installed.
+fn told(out: &mut impl Write, name: &str, trusted: &Trusted) -> std::io::Result<()> {
+    let completed = trusted
+        .completed_at
+        .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+        .map_or_else(
+            || "at a time not on record".to_string(),
+            |at| format!("{}", at.strftime("%Y-%m-%d %H:%M:%S UTC")),
+        );
+    writeln!(
+        out,
+        "About to install the catalog of \"{name}\" from {}:",
+        trusted.at
+    )?;
+    writeln!(
+        out,
+        "  catalog generation {}, latest version {}, completed {completed} (by the backup \
+         host's clock)",
+        trusted.generation, trusted.version
+    )?;
+    writeln!(out, "  completed versions: {}", trusted.completed_versions)?;
+    if trusted.witnesses.is_empty() {
+        writeln!(out, "  other destinations on record: none")?;
+    } else {
+        writeln!(out, "  other destinations on record:")?;
+    }
+    for witness in &trusted.witnesses {
+        writeln!(
+            out,
+            "    {}: {}",
+            witness.name,
+            witnessed(&witness.seen, trusted.generation)
+        )?;
+    }
+    writeln!(
+        out,
+        "Nothing here proves this is the newest catalog: a destination can show an older one."
+    )?;
+    if trusted.ask {
+        writeln!(
+            out,
+            "If you noted a generation while the backup was healthy, recover with --at-least \
+             GENERATION."
+        )?;
+    } else {
+        writeln!(
+            out,
+            "It reaches the generation given with --at-least: it is installed without asking."
+        )?;
+    }
+    out.flush()
+}
+
+/// What another destination shows, in words, against `generation`, the one
+/// about to be installed.
+fn witnessed(seen: &Witnessed, generation: u64) -> String {
+    match seen {
+        Witnessed::Same => format!("newest head generation {generation} (the same catalog)"),
+        Witnessed::Other => format!(
+            "generation {generation} of ANOTHER catalog of this backup: two catalogs were \
+             published"
+        ),
+        Witnessed::Older(older) => format!("newest head generation {older} (older)"),
+        Witnessed::Newer(newer) => format!("newest head generation {newer} (NEWER)"),
+        Witnessed::RolledBack { found, floor } => format!(
+            "ROLLED BACK: it holds {}, below generation {floor} this catalog knows of there \
+             (the next run refuses it)",
+            found.map_or_else(|| "no head".to_string(), |found| format!("head {found}"))
+        ),
+        Witnessed::Replaced(replaced) => format!(
+            "REPLACED: head {replaced} there is not the one this catalog knows of (the next run \
+             refuses it)"
+        ),
+        Witnessed::Empty => "no catalog published there".to_string(),
+        Witnessed::NotChecked(why) => format!("not checked: {why}"),
+    }
 }
 
 /// What a recovery says once the backup `name` was recovered.
@@ -121,4 +382,491 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
          all chunks) before relying on the other destinations."
     )?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{
+        create::{CreateBackupRequest, created},
+        lock::CatalogLock,
+        recover::Witness,
+        run::{IgnoreRules, RunBackupRequest, run},
+        testing::TempRoot,
+        wkey,
+    };
+    use std::fs;
+
+    /// A terminal of the tests: what was written to it (`shown`), what was
+    /// typed before the question (`ahead`) and after it (`typed`), where in
+    /// `shown` what was typed ahead was let go, and whether an answer was
+    /// read. Writes fail once `broken`.
+    #[derive(Default)]
+    struct Screen {
+        shown: Vec<u8>,
+        ahead: String,
+        typed: String,
+        discarded_at: Option<usize>,
+        read: bool,
+        broken: bool,
+    }
+
+    impl Screen {
+        fn answering(typed: &str) -> Self {
+            Self {
+                typed: typed.to_string(),
+                ..Self::default()
+            }
+        }
+
+        fn shown(&self) -> Result<&str> {
+            Ok(std::str::from_utf8(&self.shown)?)
+        }
+    }
+
+    impl Write for Screen {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::Error::other("the terminal is gone"));
+            }
+            self.shown.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Terminal for Screen {
+        fn discard_typed(&mut self) -> std::io::Result<()> {
+            self.ahead.clear();
+            self.discarded_at = Some(self.shown.len());
+            Ok(())
+        }
+
+        fn answer(&mut self) -> std::io::Result<String> {
+            self.read = true;
+            let source = if self.ahead.is_empty() {
+                &self.typed
+            } else {
+                &self.ahead
+            };
+            Ok(source
+                .split_inclusive('\n')
+                .next()
+                .unwrap_or("")
+                .to_string())
+        }
+    }
+
+    impl Terminal for &mut Screen {
+        fn discard_typed(&mut self) -> std::io::Result<()> {
+            (**self).discard_typed()
+        }
+
+        fn answer(&mut self) -> std::io::Result<String> {
+            (**self).answer()
+        }
+    }
+
+    const QUESTION: &str = "Install it? Type yes to continue: ";
+
+    /// Only a typed `yes` confirms, once the question was asked; what was
+    /// typed before the question is let go right before it.
+    #[test]
+    fn only_a_typed_yes_confirms() -> Result<()> {
+        for (typed, yes) in [
+            ("yes\n", true),
+            (" yes \n", true),
+            ("yes", true),
+            ("y\n", false),
+            ("YES\n", false),
+            ("yes please\n", false),
+            ("\n", false),
+            ("", false),
+        ] {
+            let mut terminal = Screen::answering(typed);
+            assert_eq!(confirmed(&mut terminal)?, yes, "{typed:?}");
+            assert_eq!(terminal.shown()?, QUESTION);
+        }
+        let mut terminal = Screen {
+            ahead: "yes\n".to_string(),
+            ..Screen::answering("\n")
+        };
+        assert!(!confirmed(&mut terminal)?, "a yes typed ahead confirmed");
+        assert_eq!(terminal.discarded_at, Some(0));
+        Ok(())
+    }
+
+    /// What a recovery that has just been staged trusts, with `witnesses`.
+    fn trusted(ask: bool, witnesses: Vec<Witness>) -> Trusted {
+        Trusted {
+            at: "/mnt/a".to_string(),
+            generation: 4,
+            version: 3,
+            completed_at: Some(0),
+            completed_versions: 3,
+            witnesses,
+            ask,
+        }
+    }
+
+    /// A terminal that must not be opened.
+    fn not_opened() -> Result<Screen> {
+        Err(anyhow!("the terminal was opened"))
+    }
+
+    /// The report of `trusted`, as it is told.
+    fn report_of(trusted: &Trusted) -> Result<String> {
+        let mut told_out = Vec::new();
+        told(&mut told_out, "t", trusted)?;
+        Ok(String::from_utf8(told_out)?)
+    }
+
+    /// A question is asked on the terminal, after the report written there,
+    /// also for a quiet command and whatever standard output is: only the
+    /// answer typed there confirms. Standard output keeps the report too,
+    /// unless it is a terminal, which shows it already.
+    #[test]
+    fn a_question_is_asked_after_the_report_on_its_terminal() -> Result<()> {
+        let asked = trusted(true, Vec::new());
+        let report = report_of(&asked)?;
+        for (answer, yes) in [("yes\n", true), ("no\n", false), ("", false)] {
+            for (quiet, out_is_terminal) in [(true, false), (false, false), (false, true)] {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let mut terminal = Screen::answering(answer);
+                let console = Console {
+                    out: &mut out,
+                    out_is_terminal,
+                    err: &mut err,
+                    quiet,
+                };
+                let confirmed = confirm_on(console, "t", &asked, || Ok(&mut terminal))?;
+                assert_eq!(confirmed, yes, "{answer:?}");
+                assert!(terminal.read);
+                assert_eq!(terminal.shown()?, format!("{report}{QUESTION}"));
+                assert_eq!(terminal.discarded_at, Some(report.len()));
+                let printed = if out_is_terminal { "" } else { report.as_str() };
+                assert_eq!(String::from_utf8(out)?, printed);
+                assert_eq!(err, Vec::<u8>::new());
+            }
+        }
+        Ok(())
+    }
+
+    /// A report that cannot be written to the terminal is no confirmation,
+    /// and no answer is read.
+    #[test]
+    fn a_report_not_shown_on_the_terminal_confirms_nothing() -> Result<()> {
+        let asked = trusted(true, Vec::new());
+        let mut terminal = Screen {
+            broken: true,
+            ..Screen::answering("yes\n")
+        };
+        let console = Console {
+            out: Vec::new(),
+            out_is_terminal: false,
+            err: Vec::new(),
+            quiet: false,
+        };
+        let Err(err) = confirm_on(console, "t", &asked, || Ok(&mut terminal)) else {
+            return Err(anyhow!("confirmed without the report on the terminal"));
+        };
+        assert!(format!("{err:#}").contains("not confirmed"), "{err:#}");
+        assert!(!terminal.read);
+        Ok(())
+    }
+
+    /// Once the generation given with --at-least is reached nothing is
+    /// asked and the terminal is not opened: the report goes to standard
+    /// output, and nothing at all to a quiet command.
+    #[test]
+    fn nothing_is_asked_once_at_least_is_reached() -> Result<()> {
+        let reached = trusted(false, Vec::new());
+        for quiet in [false, true] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let console = Console {
+                out: &mut out,
+                out_is_terminal: false,
+                err: &mut err,
+                quiet,
+            };
+            assert!(confirm_on(console, "t", &reached, not_opened)?);
+            let printed = if quiet {
+                String::new()
+            } else {
+                report_of(&reached)?
+            };
+            assert_eq!(String::from_utf8(out)?, printed);
+            assert_eq!(err, Vec::<u8>::new());
+        }
+        Ok(())
+    }
+
+    /// A destination that shows a damaged head is told on standard error,
+    /// also to a quiet command that is asked nothing; one that does not is
+    /// not.
+    #[test]
+    fn a_damaged_witness_is_always_told() -> Result<()> {
+        let witness = |name: &str, seen| Witness {
+            name: name.to_string(),
+            seen,
+        };
+        let reached = trusted(
+            false,
+            vec![
+                witness(
+                    "/mnt/b",
+                    Witnessed::RolledBack {
+                        found: Some(1),
+                        floor: 2,
+                    },
+                ),
+                witness("/mnt/c", Witnessed::Replaced(2)),
+                witness("/mnt/d", Witnessed::Older(3)),
+            ],
+        );
+        let mut err = Vec::new();
+        let console = Console {
+            out: Vec::new(),
+            out_is_terminal: false,
+            err: &mut err,
+            quiet: true,
+        };
+        assert!(confirm_on(console, "t", &reached, not_opened)?);
+        let warned = String::from_utf8(err)?;
+        let lines: Vec<&str> = warned.lines().collect();
+        assert_eq!(lines.len(), 2, "{warned}");
+        assert!(
+            lines
+                .first()
+                .is_some_and(|line| line.starts_with("Warning: /mnt/b: ROLLED BACK")),
+            "{warned}"
+        );
+        assert!(
+            lines
+                .get(1)
+                .is_some_and(|line| line.starts_with("Warning: /mnt/c: REPLACED")),
+            "{warned}"
+        );
+        Ok(())
+    }
+
+    /// A recovery refused for another destination (a newer one) tells the
+    /// destinations with a damaged head on standard error first, as the
+    /// confirmation would have; any other error tells nothing.
+    #[test]
+    fn a_refusal_does_not_hide_a_damaged_witness() -> Result<()> {
+        let witness = |name: &str, seen| Witness {
+            name: name.to_string(),
+            seen,
+        };
+        let witnesses = [
+            witness("/mnt/b", Witnessed::Newer(3)),
+            witness(
+                "/mnt/c",
+                Witnessed::RolledBack {
+                    found: None,
+                    floor: 1,
+                },
+            ),
+            witness("/mnt/d", Witnessed::Older(1)),
+        ];
+        let Err(refused) = crate::engine::recover::uncontradicted(&witnesses, 2, "/mnt/a") else {
+            return Err(anyhow!("a newer witness did not refuse"));
+        };
+        let mut err = Vec::new();
+        told_before_refusal(&mut err, &anyhow::Error::new(refused).context("staging"));
+        let warned = String::from_utf8(err)?;
+        assert_eq!(
+            warned,
+            "Warning: /mnt/c: ROLLED BACK: it holds no head, below generation 1 this catalog \
+             knows of there (the next run refuses it)\n",
+        );
+
+        let mut err = Vec::new();
+        told_before_refusal(&mut err, &anyhow!("another error"));
+        assert_eq!(err, Vec::<u8>::new());
+        Ok(())
+    }
+
+    /// A recovery refused in the look after the answer tells, before the
+    /// refusal, the destinations found damaged only in that look, whatever
+    /// the reason of the refusal.
+    #[test]
+    fn a_refusal_after_the_answer_tells_the_witnesses_damaged_meanwhile() -> Result<()> {
+        let after = |reason: anyhow::Error| {
+            reason.context(AfterAnswer {
+                damaged: vec![Witness {
+                    name: "/mnt/c".to_string(),
+                    seen: Witnessed::Replaced(2),
+                }],
+                generation: 2,
+            })
+        };
+        let Err(mut refused) = crate::engine::recover::uncontradicted(
+            &[Witness {
+                name: "/mnt/b".to_string(),
+                seen: Witnessed::Newer(3),
+            }],
+            2,
+            "/mnt/a",
+        ) else {
+            return Err(anyhow!("a newer witness did not refuse"));
+        };
+        refused.damaged.clear();
+        for reason in [
+            anyhow::Error::new(refused),
+            anyhow!("the selected head was retired during recovery"),
+        ] {
+            let failed = after(reason);
+            assert!(
+                format!("{failed:#}").starts_with("Nothing was installed"),
+                "{failed:#}"
+            );
+            let mut err = Vec::new();
+            told_before_refusal(&mut err, &failed);
+            assert_eq!(
+                String::from_utf8(err)?,
+                "Warning: /mnt/c: REPLACED: head 2 there is not the one this catalog knows of \
+                 (the next run refuses it)\n",
+            );
+        }
+        Ok(())
+    }
+
+    /// An installation that fails once the look after the answer found a
+    /// damaged destination tells it before the error, which stays the
+    /// installation's own.
+    #[test]
+    fn a_failed_installation_tells_the_witnesses_damaged_meanwhile() -> Result<()> {
+        let failed = anyhow::Error::new(InstallFailed {
+            damaged: vec![Witness {
+                name: "/mnt/c".to_string(),
+                seen: Witnessed::Replaced(2),
+            }],
+            generation: 2,
+            error: anyhow!("A backup with the name 't' already exists"),
+        });
+        assert_eq!(
+            format!("{failed:#}"),
+            "A backup with the name 't' already exists"
+        );
+        let mut err = Vec::new();
+        told_before_refusal(&mut err, &failed);
+        assert_eq!(
+            String::from_utf8(err)?,
+            "Warning: /mnt/c: REPLACED: head 2 there is not the one this catalog knows of (the \
+             next run refuses it)\n",
+        );
+        Ok(())
+    }
+
+    /// The issue's check: a recovery on a fresh host prints, before it
+    /// installs anything, the catalog generation, the latest version and the
+    /// time that version was completed (by the backup host's clock), which
+    /// it is about to trust.
+    #[tokio::test]
+    async fn a_recovery_on_a_fresh_host_prints_the_version_and_time_it_trusts() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let (cfg, src, dest) = (
+            tmp.path().join("cfg"),
+            tmp.path().join("src"),
+            tmp.path().join("dest"),
+        );
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("a.txt"), b"kept")?;
+        let phrase = created(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![dest.to_string_lossy().into_owned()],
+        })?
+        .recovery_phrase;
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        run(RunBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: crate::utils::stat::Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            temp_dir: None,
+            progress: None,
+            naming_key: keys.naming_key,
+            catalog_key: keys.catalog_key,
+            lock: CatalogLock::try_acquire(&cfg, "t")?,
+        })
+        .await?;
+        let completed: i64 = rusqlite::Connection::open(cfg.join("t.db"))?.query_row(
+            "SELECT completed_at FROM Versions WHERE version_id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let at = jiff::Timestamp::from_second(completed)?;
+
+        let fresh = tmp.path().join("fresh");
+        fs::create_dir_all(&fresh)?;
+        let mut printed = Vec::new();
+        Recovery::begin(&fresh, "t")?
+            .recover(
+                &dest.to_string_lossy(),
+                Selection::default(),
+                move || Ok(Zeroizing::new(phrase)),
+                |trusted| {
+                    told(&mut printed, "t", trusted)?;
+                    Ok(true)
+                },
+            )
+            .await?;
+        let printed = String::from_utf8(printed)?;
+        let expected = [
+            format!(
+                "About to install the catalog of \"t\" from {}:",
+                dest.to_string_lossy()
+            ),
+            format!(
+                "  catalog generation 1, latest version 1, completed {} (by the backup host's \
+                 clock)",
+                at.strftime("%Y-%m-%d %H:%M:%S UTC")
+            ),
+            "  completed versions: 1".to_string(),
+            "  other destinations on record: none".to_string(),
+            "Nothing here proves this is the newest catalog: a destination can show an older one."
+                .to_string(),
+            "If you noted a generation while the backup was healthy, recover with --at-least \
+             GENERATION."
+                .to_string(),
+        ];
+        assert_eq!(printed.lines().collect::<Vec<_>>(), expected, "{printed}");
+        Ok(())
+    }
+
+    /// What another destination shows is told in words, with the number to
+    /// compare.
+    #[test]
+    fn what_another_destination_shows_is_told() {
+        assert_eq!(
+            witnessed(&Witnessed::Newer(45), 42),
+            "newest head generation 45 (NEWER)"
+        );
+        assert_eq!(
+            witnessed(&Witnessed::Same, 42),
+            "newest head generation 42 (the same catalog)"
+        );
+        assert!(
+            witnessed(
+                &Witnessed::RolledBack {
+                    found: Some(38),
+                    floor: 41
+                },
+                42
+            )
+            .starts_with("ROLLED BACK: it holds head 38, below generation 41")
+        );
+    }
 }

@@ -87,7 +87,7 @@ rusqlite = { version = "0.43", features = ["hooks"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1.1", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["fs", "process", "termios"] }
 
 
 [package.metadata.generate-rpm]

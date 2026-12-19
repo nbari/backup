@@ -40,9 +40,37 @@ Three choices define it:
   tamper, reorder, roll back, truncate, or delete what it holds.
 - **Guarantees:** content is unreadable without the mnemonic; the store learns
   opaque blobs and their count and sizes, and from the heads how many catalogs
-  were published and the latest version number (§7); tampering is detectable,
-  and a writer refuses a head below the floor it recorded (§6.5 Admission;
-  rollback seen by a reader is #41). **Malicious deletion / ransomware** is to
+  were published and the latest version number (§7); tampering is detectable.
+  **Rollback** of a destination is detected against what this host's catalog
+  recorded of it: a writer refuses, and `verify` reports (status 1), a head
+  below the floor, another head at it, or a newer one this catalog did not
+  publish (§6.5 Admission, §7); `verify` also judges each destination's
+  marker as admission does. A run that can write at no destination, one at
+  least for such a newer head, stops before its scan: no scan, no version,
+  no pack or catalog published (its setup and the admission of each
+  destination ran before). A fresh `recover` shows the generation, the
+  latest version and its completion time it is about to trust, and installs
+  either on a `yes` typed after that report, on the terminal it was shown on,
+  or, with no question, when the generation reaches `--at-least` (a catalog
+  below it is refused). By default (not with `--generation`) it refuses one
+  that a witness contradicts: a destination on record in the recovered
+  catalog, enrolled and attached, at its recorded place (a disk at its
+  recorded path), with the marker on record, reachable from the fresh host
+  within 30 seconds, whose newest head authenticates and is newer, or of the
+  same generation and another catalog (#41). The witnesses are read before
+  the answer and again after it (not with `--generation`); each look, and the last one of the head
+  recovered from, is an observation of its own moment, not one view of the
+  stores and the install. **Not guaranteed:** a store that controls every reachable
+  destination can serve a consistent older genuine catalog to a fresh host,
+  which is taken unless the operator gives `--at-least` or rejects the time
+  shown; a destination the recovered catalog does not have on record, one
+  that cannot be reached, and one whose newest object does not authenticate
+  say nothing. Whoever holds the backup's keys (the catalog key, in the
+  `.wkey` of any backup host) can put one authentic head at any destination
+  it can write: that destination then refuses the true host as newer than it
+  knows of, a backup whose every destination it can write stops its runs, and
+  such a head is taken by neither `--at-least` nor the other destinations for
+  a forgery. **Malicious deletion / ransomware** is to
   be resisted by an append-only credential + Object Lock (planned, #39), so a
   compromised backup runner could add but not read or destroy history (§7).
   An export (§9) reveals the tree to whoever can read it (names, paths and
@@ -383,7 +411,29 @@ contract tests (`storage::contract`).
   floor (`acked_gen <= floor_gen`, a check), and a floor needs an identity.
   A destination that is refused is reported and not looked at further: a run
   supplies the others, records no new holding there, and fails; a repair
-  leaves its copies and their keys on record and fails.
+  leaves its copies and their keys on record and fails. A head above the
+  floor that this catalog did not publish, and that is not of the catalog it
+  was recovered from, is refused the same way, and is the one exception when
+  no destination is admitted: another catalog of the backup published there
+  (this one is stale), or whoever holds its keys wrote it, so a run that can
+  write nowhere stops before its scan without recording a version (or
+  resetting its log of skipped files, or making its scan scratch), and says
+  why: a version recorded then would be held nowhere and take the backup
+  further from what was published. The stop prevents the scan, the version
+  and any pack or catalog publication at any destination; the command's
+  setup (lock, key cache) and an attempt to admit each destination ran
+  before it (as far as each got: its marker and head read, at S3 the
+  create-only probe). Because
+  admission now comes before the log and the scan database, an admitted
+  destination's reconciliation and resumed publication can complete before
+  a local setup error stops the run: both are idempotent work the next run
+  would do. A dry run reads no destination. An object in the place of a head
+  that is not one (another length, a tag that does not authenticate) is
+  refused by admission with the error of that read or tag, until it is
+  removed or the right head is back; plain `verify` shows it as `NOT A HEAD`
+  with that advice. The marker rule (`destination::marked_as_on_record`)
+  and the head comparison (`destination::judge`) are the ones plain `verify`
+  applies too, without writing (§7).
 - Below a destination's own directory (which may be reached through a link)
   nothing is reached through a link: the namespace, a shard, `heads/`,
   `catalog/`, `.tmp/` and every object are opened without following one. A
@@ -721,9 +771,55 @@ the digest of inherited pieces before writing a head for such a publication,
 including on resume. It authenticates both retained heads and
 checks their manifests and pieces before removing older heads (§8).
 
-The whole-catalog implementation described below, through **Catalog
-authenticity & rollback**, is historical. It used `catalog/<g>` at the
-destination and `<g>.catalog` in the local publication directory.
+**Authenticity and rollback (current rule, paged format, #32, #41).** A head
+(`heads/<g>`) is tagged with the catalog key, which only the mnemonic and a
+backup host's `.wkey` give, and binds its generation, the latest version,
+the destination's identity, the manifest (length and hash) and the image
+commitment; the manifest and the pieces it maps are sealed and named by their
+hashes, and the assembled image is checked against the commitment before
+SQLite opens it. A tag gives authenticity only: an older genuine head still
+verifies, so rollback is told against what this host's catalog remembers of
+each destination, its floor (`floor_gen`, `floor_head`, the BLAKE3 of the
+head). One rule (`destination::judge`) compares the newest head with it:
+none, or one below it, is a rollback; another at it is a replacement; above
+it a head is taken only if this catalog made it there (`PublicationHeads`)
+or it carries the image commitment of the catalog it was recovered from.
+Writers apply it at admission, after the marker rule
+(`destination::marked_as_on_record`: the marker on record, its tag and
+identity) (§6.5); plain `verify` applies both read-only, without the writer
+lock, with the key cache (without it the destination is not checked), and
+fails for what they refuse: a destination whose marker is missing or another
+one's is not this destination, and its newest head is not compared (its
+credited catalog and pack copies are checked as anywhere; the summary tells
+to settle the marker before a repair, which refuses it). Without a usable
+key cache each destination is `NOT CHECKED: no key cache`, and the summary
+says once that it is missing or unusable, that a cache file there that was
+refused has to be corrected or removed first, and that a command asking for
+the mnemonic (`run`, `verify --repair`, which both write to the
+destinations) writes it; `verify` itself writes none, and checks the pack
+copies and the credited catalogs without it. A run that
+can write at no destination, one at least for a newer head, stops before its
+scan. The generation is printed by `run` and `verify`, so that a log keeps
+it. A fresh client has no state: `recover` prints the generation, latest
+version and completion time it is about to trust and installs only on a
+typed `yes`, or with no question once `--at-least` (a generation kept from
+such a log) is reached; below it nothing is installed. By default it also
+refuses when a witness (a destination on record in the recovered catalog,
+enrolled and attached, at its recorded place, with the marker on record and
+an authenticated newest head) is newer, or holds another catalog of the same
+generation; the witnesses are read before the answer and again after it (not
+with `--generation`), and the head recovered from last, each an observation of its own moment (§8). A
+store that controls every reachable destination can still serve one
+consistent older catalog, which only `--at-least` or the time shown gives
+away. A `restore` needs no freshness: it checks content by digest and keyed
+id. Whoever holds the `.wkey` of a backup can tag catalogs for it (it can
+already add anything a run adds), but cannot decrypt any content.
+
+The earlier format, a single sealed catalog object, is described below as it
+was, through **Catalog authenticity & rollback**; it is not what is
+published now. It used `catalog/<g>` at the destination and `<g>.catalog`
+in the local publication directory. The rollback rule above applies to the
+current format.
 
 - The store holds **only**: opaque whole-file blobs (packs later), the
   **encrypted catalogs** (sealed to the public key and tagged with the catalog
@@ -809,13 +905,8 @@ destination and `<g>.catalog` in the local publication directory.
   tagged as a stream, its length first (`utils::tag`). The tags come with the
   catalog upload and recovery of #35. A tag gives **authenticity** only: an
   older genuine catalog still verifies, so **rollback/truncation** detection
-  comes from **locally remembered trusted state**. Today a writer keeps, for
-  each destination, the floor it recorded (`floor_gen`, `floor_head`) and
-  refuses a head below it at admission (§6.5); a reader (`restore`) and a
-  fresh client have none, and the latter trusts the latest genuine catalog it
-  is given on first use (#41). Whoever holds the
-  `.wkey` of a backup can tag catalogs for it (it can already add anything a run
-  adds), but cannot decrypt any content.
+  comes from **locally remembered trusted state**, by the current rule stated
+  at the start of this section.
 - **Append-only / immutability (ransomware defense).** A run or repair
   creates a pack or catalog object only where its name is free. The store
   must enforce the routine client's inability to erase history. At S3, grant
@@ -831,7 +922,7 @@ destination and `<g>.catalog` in the local publication directory.
 ## 8. Restore, verify, prune & operations
 
 - **Recover** (`engine::recover`, `backup recover NAME --from
-  PATH|s3://host/bucket/prefix [--generation N]`): under the backup's lock and only where nothing of a
+  PATH|s3://host/bucket/prefix [--generation N] [--at-least G]`): under the backup's lock and only where nothing of a
   backup of the name is (the checks of `new`). The phrase gives the keys and
   the namespace. At the destination the marker, then the head (the highest, or
   `N`) are read and checked with the catalog key, and the head must name the
@@ -864,17 +955,86 @@ destination and `<g>.catalog` in the local publication directory.
   catalog put in place, under an exclusive lock of the configuration directory
   that only recoveries take. Which destinations on record are the disk read is
   told by the identity (device and number) of the directory the store holds,
-  not by where a path leads by then, and looked at again just before the
-  catalog is put in place (a path changed after that is told by the next run,
-  which refuses a destination whose marker is not its own). The configuration
-  directory is resolved to where it really is once, when the recovery begins. With `--generation`, a newer head there is
+  not by where a path leads by then, and looked at again once the catalog is
+  staged and once more first of all after the answer (a path changed after
+  that is told by the next run, which refuses a destination whose marker is
+  not its own). In that look the source is opened afresh from where the
+  catalog records it (its path, or its S3 target), never through the store
+  held so far (`Found::reopen`): a disk's namespace found there anew must be
+  the directory held when it was read (device and number, the destination's
+  own directory too), and its marker, read whole once with no other request
+  (a store that answers reads and refuses HEAD recovers, as with 0.5.0),
+  must be the one the staging authenticated, judged by the rule admission
+  and `verify` share (`destination::judge_marker`, bytes in, verdict out;
+  each reads the marker its own way). What follows, the selected head last,
+  is read through that fresh opening. One that cannot be opened or read, or
+  is another, installs nothing, in a recovery's words (`Unconfirmed`: could
+  not be read, or is not the one read; check that it is that destination and
+  that its marker can be read; run the recovery again). The
+  configuration directory is resolved to where it really is once, when the recovery begins.
+  A head below `--at-least` (selected or asked for) is refused before
+  anything is staged. Before the question, and again after the answer (not
+  with `--generation`), the newest head of every witness (each other destination the adopted catalog
+  has on record, enrolled and not detached) is read without writing (an S3
+  one by its target, a disk only where its path holds the namespace; its
+  marker must name its identity, and only an authenticated newest object
+  counts) and
+  compared with the recovered generation and its floor in the image: newer,
+  the same or another catalog at that generation, older, rolled back or
+  replaced, or not checked (unreachable, no namespace, another destination's
+  marker, no authentication, no answer within 30 seconds; never fatal). A
+  newer one, or another catalog at that generation, refuses a recovery
+  without `--generation`, also once `--at-least` is reached ("two catalogs
+  of this backup were published at generation G" for the second: the
+  refusal tells to find out which host writes this backup now, then to take
+  either catalog, by `--from` that destination or `--generation`); one
+  rolled back or replaced does not, and is told on standard error, also with
+  `-q`, before such a refusal (the refusal, `Contradicted`, carries them).
+  One found so only in the look after the answer is told too, whether the
+  catalog is then installed (`Recovered::damaged`) or not (`AfterAnswer`,
+  the context of the refusal, carries it; `InstallFailed`, around the error
+  of an installation that then fails, which keeps its words: nothing
+  installed, or the catalog in place without its key cache); one told
+  before the answer in the same state is not told twice.
+  The wait of 30 seconds bounds the wait for a witness, not the process: a
+  read stuck on a hung mount keeps its blocking thread, and the command may
+  not end after it has installed or refused and printed which (its report,
+  or the error); only its exit and status wait for that read. What
+  is about to be trusted (generation, latest version, its `completed_at` by
+  the backup host's clock, the number of completed versions, the other
+  destinations) is written to the terminal the question is asked on, right
+  before the question, and to standard output unless that is a terminal
+  (then it is not repeated there);
+  what was typed before the question is discarded (`tcflush`), and the
+  catalog is installed only on a `yes` typed then, or without asking once
+  `--at-least` is reached (the report printed unless `-q`); anything else,
+  and a report that cannot be written to the terminal, removes the staging
+  and installs nothing. After the answer (or without one) what was confirmed
+  is looked at again, in this order: the source opened afresh and the
+  bindings (`reopen`), then without `--generation` the witnesses (nothing is
+  asked again), and the selected head (`final_check`) last, through the
+  fresh opening, with nothing that waits on a destination between it and
+  `put_in_place`. It refuses, installing nothing and saying so ("Nothing
+  was installed", run the recovery again) with its reason, exactly when the
+  source cannot be opened afresh or read, or is another namespace or marker;
+  a binding changed (another path on record leads to the disk read or no
+  longer does, another S3 destination's marker answers otherwise); without
+  `--generation`, a witness now holds a newer catalog or another one at the
+  same generation; or the selected head is gone or another, or (without
+  `--generation`) a newer one is there. A witness that became rolled back or
+  replaced meanwhile is told and does not refuse. These are
+  observations at different times: there is no atomic view of a store and
+  the local install, and a head published after its look is told by the
+  next run. With `--generation`, a newer head there is
   reported only when it authenticates as one of the destination's; heads that
   cannot be listed or read do not stop the recovery (the fence of a later run
   refuses the destination all the same). Nothing is written at the
   destination. A destination
   recovered from an older generation still holds the newer heads, a history
-  this catalog does not know: runs and repairs refuse it (the fence), restores
-  from it work. That is what the fence is for: a catalog older than a
+  this catalog does not know: runs and repairs refuse it (the fence), and
+  every other destination that holds one, until those heads are removed by
+  hand, and a backup whose every destination holds one stops its runs;
+  restores from it work. That is what the fence is for: a catalog older than a
   destination does not write there.
 
 - **Restore**: resolve the target (file id /
@@ -1224,8 +1384,10 @@ the least risk; nothing in a later phase blocks an earlier one.
 ### Phase 3 — integrity & lifecycle
 - [x] Catalog and head tags with the mnemonic-derived catalog key (§7, #32)
 - [x] Tag the uploaded catalogs and check them at recovery (#35)
-- [~] Rollback state: a writer fences each destination's heads against the
-      floor it recorded (§6.5); a reader's check is #41 (§7)
+- [x] Rollback state: writers fence each destination's heads against the
+      floor they recorded (§6.5), `verify` reports the same, `run` and
+      `verify` print the generation, and `recover` shows what it trusts, asks,
+      takes `--at-least` and checks the other destinations (#41, §7)
 - [x] `verify`/`check` `--repair` — existence and size check + repair (copy from a
       healthy destination after comparing it with the recorded digest, else work
       from an unrecorded copy that matches, else re-seal from source); `--deep` reads

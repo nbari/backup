@@ -321,7 +321,26 @@ or writes there (`admit`: the namespace held open for the command, the marker
 the one on record, the highest head fenced against the floor and raising
 it, and the temporary files that stopped writes left in its `.tmp` swept,
 `sweep_exclusive`); one that is refused is a failed destination, never "absent", and gains
-no holding. Below a destination's own directory nothing is opened through a
+no holding. The fence is one rule, `destination::judge`, from the head's
+digest, the floor and `head_evidence` alone (an image commitment once the
+head is authenticated): no head or one below the floor is rolled back,
+another at the floor replaced, above it only a head this catalog made or of
+the catalog it was recovered from. A head above the floor that this catalog
+did not publish (`destination::newer_head`: another catalog, or whoever
+holds the backup's keys, published there) refuses that destination like any
+other refusal, and the run goes on with the others; only when no destination
+is admitted and one at least was refused for such a head does `run` stop
+before its scan (`ready_targets`, before the skipped-files log is reset and
+the scan scratch made), record no version, publish no pack or catalog
+anywhere and say why; its setup (lock, key cache) and an attempt to admit
+each destination (as far as it got: marker and head read, the S3
+create-only probe) ran before. An
+admitted destination's reconciliation and resumed publication can complete
+before a local setup error stops the run (idempotent work the next run would
+do). An object in the place of a head that is not one is refused by
+admission with the error of the read or the tag; plain `verify` shows it as
+`NOT A HEAD` with advice. `--dry-run` reads no destination. `run`
+reports the generation on record at each destination it supplied. Below a destination's own directory nothing is opened through a
 link: a link there is not an object. Heads, catalog manifests, catalog pieces and
 the destination marker are written only with `create_spooled`, which never
 replaces an object (`AlreadyThere`). The marker (`engine::published`) and
@@ -400,8 +419,57 @@ reads each mapped piece once, and writes its slots into the image in
 SQLite opens it. `adopt_recovered` rebinds the source by its marker, records
 its head and image commitment, preserves floors and clears credit and pending
 attempts. A sibling of the recovered generation can be admitted by that image
-commitment. `Found::unchanged` rechecks bindings before installation.
-Recovery writes nothing at the destination.
+commitment. `Found::reopen`, once staged and again after the answer, opens
+the source afresh from where the catalog records it (path or S3 target),
+never through the store held so far: a disk's namespace must be the
+directory held when it was read (device and file number, its parent too),
+and its marker, read whole with one GET (no HEAD), the one staged, by the
+shared pure rule `destination::judge_marker` (`marked_as_on_record`, for
+admission and verify, keeps its own reads and words); what follows, the
+selected head last, goes through that opening. A failure is `Unconfirmed`
+(could not be read, or is not the one read; no `edit` advice). It also
+rechecks the other bindings (disk aliases, S3 probes).
+Recovery writes nothing at the destination. A head below `--at-least` is
+refused before staging. Once staged, `Found::witnesses` reads the newest
+head of every witness: each other destination on record in the recovered
+catalog, enrolled and attached, at its recorded place (`marked`: an S3 one
+by its target, a disk only where its path holds the namespace), with the
+marker on record and an authenticated newest object, each under
+`WITNESS_WAIT` (30 seconds: the wait for a witness, not the process; a read
+stuck on a hung mount keeps its blocking thread and the runtime waits for it
+at exit, after the result is printed); a newer one, or another catalog at
+the same generation (`Witnessed::Other`), refuses a recovery without
+`--generation`, with or without `--at-least` (`uncontradicted`, the typed
+`Contradicted`, which carries the rolled-back and replaced witnesses so the
+command line tells them before the refusal); one that cannot be reached,
+answers too late, holds another destination's marker or does not
+authenticate is not checked, never fatal. What is about to be trusted
+(`Trusted`) goes to the `confirm` closure; once it confirms,
+`Found::still_as_staged` looks again, in order: `reopen` (the source afresh
+and the bindings), the witnesses without `--generation` (nothing asked
+again), then `final_check` last, with nothing that waits on a destination
+before `put_in_place`. These are observations at different times, not one
+view of the stores and the install. It refuses exactly when the source
+cannot be opened afresh or read, or is another namespace or marker; a
+binding changed; without `--generation`, a witness holds a newer catalog or
+another one at the same generation; or the selected head is gone or another
+(or, without `--generation`, a newer one is there). A failure installs
+nothing and carries the context `AfterAnswer` ("Nothing was installed ...
+Run the recovery again") over its reason, but for `Unconfirmed`, which says
+that itself. A witness found rolled back or replaced only in that look, not
+as told before the answer, does not refuse and is told on stderr (also with
+`-q`) whether it installs (`Recovered::damaged`), refuses
+(`AfterAnswer::damaged`) or the installation then fails (`InstallFailed`,
+which shows the installation's error and causes as they are). The command line
+decides in `confirm_on` (output and terminal injected): a rolled-back or
+replaced witness is told on stderr always; when asking, the report goes to
+the `/dev/tty` handle the question is written to (a failed write is no
+confirmation) and to stdout unless that is a terminal (not repeated there,
+whichever terminal it is), typed-ahead input is
+flushed (`tcflush`) right before the question, and only `yes` installs;
+once `--at-least` is reached nothing is asked and the report goes to stdout
+unless `-q`. Tests confirm through `recover::CONFIRMED`, beside the phrase
+closure.
 Recovery checks that the selected authenticated head still exists before
 installing the image. A default recovery follows higher authenticated heads
 and refuses an absent or lower final listing; an explicit generation is refused
@@ -687,9 +755,28 @@ nothing: once no other copy and no write of the pack is left, its map goes in
 that transaction with the encodings and wraps nothing else uses. The barrier clears after the last retiring copy and pending
 pack intent are settled. Run and repair do not send archival deletes.
 
-`verify` checks the credited head, manifest and mapped pieces
-(`check_credited`), by size with a read to confirm a mismatch, or by digest
-with `--deep`. A check rereads the credit and pending evidence across a
+`verify` checks the credited head by digest always, and the manifest and
+mapped pieces (`check_credited`) by size with a read to confirm a mismatch,
+or by digest with `--deep`. A check also judges the newest head at each
+destination with an identity (`verify::heads`): read-only, no writer lock,
+no mnemonic. It judges the marker first by admission's rule
+(`destination::marked_as_on_record`, with the key cache; `NotOnRecord` for a
+marker missing, of another length, not this backup's or another
+destination's: `HeadState::NotThisDestination`, its newest head not
+compared; the credited-head check is made as anywhere, and the summary tells
+to settle the marker before a repair), then the newest head, the key cache
+authenticating a newer one (without a usable key cache the destination is
+`HeadState::NoKeyCache`, told once in the summary, no trouble per
+destination), the floor reread around the look up
+to `PUBLISHED_TRIES` times. Not this destination, rolled back, replaced,
+newer, not a head or not checked fails the check; `verify` right after a
+recovery shows the source `as on record` (its head digest is the adopted
+floor) when it still shows the recovered head and its marker and head can
+be read, and still fails for want of credit until a run or repair admitted
+and published to every destination that owes it (after a recovery of an
+older `--generation`, the newer head still there is refused);
+a repair reports
+the generation on record at each destination it admitted. A check rereads the credit and pending evidence across a
 concurrent publication (`published_last`). Missing local state makes the
 check inconclusive and repair requests a fresh publication. An uncertain
 remote read preserves credit. On confirmed loss, `withdraw_credit` keeps

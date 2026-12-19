@@ -1227,6 +1227,18 @@ impl Store {
         }
     }
 
+    /// Which directory (device and number) the namespace that this store
+    /// holds is, if it holds one (see [`LocalStore::held_namespace`]).
+    ///
+    /// # Errors
+    /// Returns an error if the directory it holds cannot be looked at.
+    pub fn held_namespace(&self) -> Result<Option<(u64, u64)>> {
+        match self {
+            Self::Local(store) => store.held_namespace(),
+            Self::S3(_) => Ok(None),
+        }
+    }
+
     /// Prove that the place refuses to create an object where one is: what
     /// every write that must not replace rests on. A directory does (see
     /// [`LocalStore`]); a bucket's provider is asked

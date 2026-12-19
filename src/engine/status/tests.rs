@@ -900,7 +900,8 @@ async fn a_catalog_to_be_published_afresh_is_not_ok() -> Result<()> {
             [format!(
                 "Catalog at destination {dest} (disk {label}) to be published afresh: the one \
                  there is distrusted or its local evidence is lost (the next run or `verify \
-                 --repair` publishes a fresh one)"
+                 --repair` publishes a fresh one there once it admits the destination; `backup \
+                 verify t` tells whether it is the one on record)"
             )],
             "distrusted: {distrust}"
         );
@@ -965,7 +966,9 @@ async fn a_recovered_catalog_is_told_from_a_withdrawn_credit() -> Result<()> {
         latest_version: latest,
     })?;
     told(
-        "this catalog was recovered and has not published there yet: run `backup run t`",
+        "this catalog was recovered and has not published there yet (the next run or `verify \
+         --repair` publishes there once it admits the destination; `backup verify t` tells \
+         whether it is the one on record)",
         false,
         Some(generation),
     )?;

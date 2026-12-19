@@ -258,8 +258,9 @@ there. Missing kept bytes mean a new publication, and a missing
 confirmed map means sending every page again. A run skips this directory
 when backing up a source.
 
-`backup verify` checks the credited head, manifest and pieces by size, or
-reads and checks their bytes with `--deep`. This includes inherited pieces
+`backup verify` checks the credited head by its bytes (every head has the
+same length), and the manifest and pieces by size, or reads and checks their
+bytes with `--deep`. This includes inherited pieces
 lost or damaged since their confirmation. The check also fails when the
 latest version lacks publication credit.
 `verify --repair` publishes again where it can.
@@ -294,7 +295,45 @@ swapped). Either way it writes nothing there, reports the destination as
 failed and exits with status 1, and `verify` leaves what it holds on record.
 For a new disk in its place, remove the destination and add it again (`backup
 edit mybackup --rm-to <path>`, then `-t <path>`): the record of what the old
-disk held is forgotten, and the next run fills the new one. A
+disk held is forgotten, and the next run fills the new one.
+
+The heads there are checked too, against the newest one this catalog took or
+published there. No head, or an older one, means the destination was rolled
+back or an older copy of it was put in its place; another head at that
+generation means it was replaced. Find out why before anything else (run
+`backup verify`, look at the other destinations and, where the provider keeps
+versions of objects, at their history there); only for a disk known to be
+lost or replaced, remove the destination and add it again, which takes it as
+it is. A head newer than this catalog knows of is authentic for this backup,
+and this catalog did not publish it. Either **this catalog is stale** (another
+host, or this one before it was recovered from an older publication,
+published there), or someone who holds the backup's keys wrote it. The
+destination is refused like any other and the run goes on with the others; a
+run that can write at **no** destination, one at least for such a head, stops
+before its scan and says why (status 1): nothing is scanned, no version is
+recorded, and no pack or catalog is published at any destination. What ran
+before the stop still ran: the command's setup (its lock, the key cache) and
+an attempt to admit each destination, which, as far as it got there (a disk
+that is not mounted has nothing read, and a refused head ends it before the
+probe), read its marker and newest head and, at S3, made the create-only
+probe.
+First find out which host runs this backup now. If another one does, stop the
+runs of this host for good, and do not recover here: two hosts that write one
+backup stop each other. If this host is the only one, compare what `backup
+recover --from` that destination shows (in an empty configuration directory,
+answered no: its generation, latest version and time) with this catalog's
+latest version before you set this catalog aside. After a deliberate recovery
+of an older generation (`recover --generation`), each destination that holds
+a newer head stays refused until those heads (the objects `heads/<generation>`
+above the recovered one, in the backup's directory there) are removed by hand,
+and a backup whose every destination holds one stops its runs. Removing the
+destination and adding it again does not help: the head stays unknown to this
+catalog. Something in the place of a head that is not one (of another
+length, or a tag that does not authenticate) makes `run` and `verify
+--repair` refuse the destination too, with the error of the read or of the
+tag, until that object is removed or the right head is back in its place:
+first find out what put it there, from the provider's history where it keeps
+one (`backup verify` shows it as `NOT A HEAD`). A
 destination that is the directory of another one (a link to it), lies inside it
 or holds it is refused, like one whose path goes through a link to what is not
 there or goes up (`..`) below what is not there. The names of the directories
@@ -564,6 +603,105 @@ pieces to fetch from that destination and where their pages go. Recovery
 checks the pieces and the assembled catalog before opening it. Missing,
 damaged or mismatched objects stop recovery before installation.
 
+A genuine catalog is not necessarily the newest: a destination can serve an
+older one, which hides the versions after it. So before anything is
+installed, `recover` prints what it is about to trust, and asks:
+
+```text
+About to install the catalog of "mybackup" from s3://rustfs/backups:
+  catalog generation 42, latest version 17, completed 2026-12-17 02:14:09 UTC (by the backup host's clock)
+  completed versions: 15
+  other destinations on record:
+    /mnt/disk-b: not checked: not reachable from here, or no namespace of this backup there: …
+    s3://aws/b/p: newest head generation 42 (the same catalog)
+Nothing here proves this is the newest catalog: a destination can show an older one.
+If you noted a generation while the backup was healthy, recover with --at-least GENERATION.
+Install it? Type yes to continue:
+```
+
+The time is the one the backup host recorded when the version completed, not
+one the store gives. Only `yes`, typed on the terminal the mnemonic was asked
+on, installs the catalog; anything else installs nothing and exits with
+status 1. There is no flag that answers for you. What it trusts is written to
+that terminal right before the question (and to standard output too, unless
+standard output is a terminal, where it is not repeated even when that is
+another terminal than the question's), also with `-q`; what was typed before
+the question is
+discarded, so the answer counts only once the report is shown. A report that
+cannot be written to the terminal installs nothing.
+
+`--at-least GENERATION` takes a generation that `run` or `verify` printed
+while the backup was healthy. A catalog below it is refused before anything is
+fetched beyond its head, with status 1 and nothing installed; one that reaches
+it is installed without asking (what it trusts is printed, unless `-q`). A
+`--generation` below `--at-least` is a usage error (status 2).
+
+```bash
+backup recover mybackup --from /mnt/disk-a --at-least 42
+```
+
+Recovery also reads, without writing anything, the newest head of the other
+destinations, its **witnesses**: the destinations on record in the recovered
+catalog that were enrolled and are attached (not detached), each at its
+recorded place (an S3 destination by its target, a disk at its path on record
+when that path holds the backup's directory), with the marker on record
+there, whose newest head authenticates. They are read before the question and
+again after the answer (not with `--generation`). One that holds a **newer**
+catalog, or **another catalog of the same generation** (two catalogs of this
+backup were published at that generation), refuses a recovery without `--generation`, also when
+`--at-least` is reached. First find out which host writes this backup now;
+then take one of the catalogs: recover from that destination (`--from`), or
+take this one with `--generation`, which takes that side knowingly. One that
+cannot be reached, holds nothing of the backup, does not authenticate or gives
+no answer within 30 seconds is shown as not checked (a fresh host usually
+lacks the old disks). One below what the recovered catalog knows of it
+(rolled back), or with another head at that generation (replaced), does not
+refuse the recovery, and is told on standard error, also with `-q`, before
+any refusal; the next run refuses it. One found so only in the look after
+the answer is told there too, whether the catalog is then installed or not
+(also when installing it then fails);
+one told before the answer, and found as it was, is not told twice. A
+recorded path that now holds another destination of this backup is shown as
+not checked (its marker is another one's): its heads are not compared. A store that controls every destination
+you can reach can still serve one consistent older catalog: only
+`--at-least`, or a time you know is too old, tells.
+
+The 30 seconds bound the wait for a witness, not the process: a read stuck
+on a hung mount keeps its thread, and the command may not end after it has
+reported. By then it has installed the catalog or refused, and printed which
+(its report, or the error); only its exit, and its status, wait for the read
+to return.
+
+Once the answer is `yes` (or nothing is asked), what was confirmed is looked
+at again, each at its own time. First the destination recovered from is
+opened afresh from where the recovered catalog records it (its path, or its
+S3 target), not through anything the recovery held open: on a disk the
+backup's directory found there must be the very directory that was read, and
+its marker, read whole (one read, no other request), must be the one read.
+Then, without `--generation`, the witnesses' newest heads, without asking
+again; and last the selected head, read through that fresh opening, right
+before the catalog is installed, with nothing that waits on a destination in
+between. Nothing is installed, and the error says why and that the recovery
+is to be run again, when:
+
+- the destination recovered from cannot be opened afresh or its marker cannot
+  be read, or it is another directory or holds another marker (the error
+  tells which; check that it is the destination the recovery read and that
+  its marker can be read);
+- another destination on record now leads to the disk read, or no longer
+  does, or another S3 destination's marker answers otherwise than it did;
+- without `--generation`, a witness now holds a newer catalog, or another one
+  of the same generation;
+- the selected head is gone or is another one, or (without `--generation`) a
+  newer head is there.
+
+A witness that became rolled back or replaced meanwhile is told, and does not
+refuse; one that cannot be checked any more is not checked, as before the
+question. These looks are observations at different times: there is no
+single view of the stores and the local install at once, and a head
+published after its look is found by the next run, which refuses what this
+catalog does not know.
+
 The recovered catalog and key cache are installed under a free name in the
 configuration directory. If the same backup is already there under another
 name, recovery refuses it. Recovery reads catalog data only from the selected
@@ -593,13 +731,29 @@ at a path, an S3 destination at a target.
 
 A backup recovered from an older publication (`--generation`) restores what
 that publication has. Runs and repairs leave the destination it came from
-alone while it holds a newer head.
+alone while it holds a newer head, and so every destination that holds one:
+each stays refused until those heads are removed by hand, and a backup whose
+every destination holds one stops its runs (see the heads a run checks,
+above).
 
 Before the recovered backup runs, stop the former host's scheduled runs: a
 backup has one writer. The destination recovered from is not counted as
 holding a recoverable copy until the next `run` or `verify --repair` publishes
 the catalog there again. Run `backup verify mybackup` (with `--deep` to read
-every pack) before relying on the other destinations.
+every pack) before relying on the other destinations, and **before the first
+`prune`**: a catalog that is older than one a store hides knows nothing of the
+newer versions, and a prune with it could retire packs that only they still
+need. Right after the recovery, `Catalog heads` shows the destination
+recovered from `as on record` when it still shows the head that was
+recovered and its marker and head could be read (the digest of that head is
+the floor the recovery adopted), yet the check fails: the catalog has no
+credit there until it is published there again. After a recovery of an older
+generation chosen with `--generation`, the newer head still there is not
+this catalog's: the check refuses it, and so does a run. Another destination can show `of this catalog,
+newer than the head on record` (the catalog it was recovered from published
+there after the generation the recovered one knows of), or `as on record`.
+The check passes only once a `run` (or `verify --repair`) of the recovered
+backup has admitted and published to every destination that owes it.
 
 A version is marked **complete** only when its metadata is committed (after the
 run has stored what it could), so an **interrupted run is safe**: it leaves an
@@ -701,6 +855,37 @@ The check exits with status 1 for missing or damaged copies, including with
 `-q`. A pack can hold chunks needed by several files or versions. Every
 destination owes the chunks of every completed version, and a recorded pack
 copy is checked even when no version needs its chunks.
+
+`verify` also looks at the newest catalog head at each destination, as a run
+does before it writes there, and prints it with its generation:
+
+```text
+Catalog heads:
+  /mnt/disk-a: generation 42 (version 17), as on record
+  s3://rustfs/backups: ROLLED BACK: its newest head is generation 38, below generation 42 on record there
+```
+
+| Shown | Meaning |
+|---|---|
+| `as on record` | The newest head this catalog took or published there. |
+| `of this catalog, newer than the head on record` | A publication of this catalog not yet confirmed there, or of the catalog it was recovered from. |
+| `ROLLED BACK` | No head, or one below the generation on record: the destination was rolled back, or an older copy was put in its place. |
+| `REPLACED` | Another head at the generation on record. |
+| `NEWER` | A head of this backup that this catalog did not publish: another catalog published there (this one is stale), or someone who holds the backup's keys wrote it (see above). |
+| `NOT A HEAD` | Something in the place of a head that is not a head of this destination. Find out what put it there (the provider's history, where it keeps one): `run` and `verify --repair` refuse the destination, with the error of the read or of the tag, until that object is removed or the right head is back. |
+| `NOT THIS DESTINATION` | Its marker is missing or another one's (two disks swapped, another disk mounted there), judged as a run does: its newest head is not compared (the check of its credited catalog and pack copies is made as for any destination). Settle the marker first: mount the right disk, or move the destination with `edit`; `verify --repair` refuses it until then. |
+| `NOT CHECKED: no key cache` | The key cache (`NAME.wkey` in the configuration directory) is missing or unusable, so the marker could not be checked. Told once below the lines: `backup run NAME` or `backup verify NAME --repair` asks for the mnemonic and writes it, and both write to the destinations; a cache file that is there and was refused has to be corrected or removed first. `verify` itself writes none; the pack copies and the credited catalogs are checked without the key cache. |
+| `NOT CHECKED` | The marker or the heads could not be read, or the head on record changed while they were looked at (a run publishing). |
+
+Each of the last seven makes the check fail (status 1), with what to do. A
+destination that cannot be opened at all (an S3 host missing from s3m's
+configuration, for example) has no line there and fails the check among its
+troubles. A check takes no writer lock and asks for no mnemonic: it checks
+each destination's marker, and a newer head, with the key cache. `verify
+--repair` refuses such a destination as a run does, and prints the generation
+on record at each destination it admitted. `run` prints the catalog generation of each destination it
+supplied (`catalog generation 42`). Keep these numbers, in the log of a
+scheduled run for example: `recover --at-least` takes one.
 
 ```bash
 backup verify mybackup --repair
@@ -1180,7 +1365,9 @@ that.
   lost. Its credit stays until `verify --repair` withdraws it, so `view` still
   says the version is sealed there. `status` says not ok until the next run or
   `verify --repair` publishes a fresh catalog, because what the catalog has on
-  record against that copy is enough to doubt it. Every call says so again
+  record against that copy is enough to doubt it. Either publishes there only
+  once it admits the destination: `backup verify NAME` tells whether it is the
+  one on record. Every call says so again
   until a fresh publication there is acknowledged.
 - **A destination is not used.** A disk on record at a path that looks like
   an S3 target (one an earlier release took for a path) is refused by every
@@ -1230,7 +1417,9 @@ record of trouble there: pack writes that were not confirmed, conflicts (another
 object at the name of a pack), the published catalog (credited generation, a
 pending publication, a publication owed, a fresh publication required, a
 credit `verify` withdrew, a credit with no matching head on record, or no
-publication there since the catalog was recovered) and what prune left to do (retiring copies, pending deletes and the
+publication there since the catalog was recovered: the next run or `verify
+--repair` publishes there once it admits the destination, and `backup verify
+NAME` tells whether it is the one on record) and what prune left to do (retiring copies, pending deletes and the
 reason a delete was refused). Chunks and bytes owed are counted only at an
 enrolled destination that does not hold the latest version; bytes of chunks
 are their size before compression and encryption, bytes of packs what is
@@ -1375,7 +1564,7 @@ does not have is `null`.
 | `unconfirmed_writes`, `conflicts` | Pack writes on record and not confirmed, and those that found another object at the pack's name. |
 | `catalog.credited_generation`, `floor_generation`, `pending_generation` | The published catalog it has the credit of, the newest head known there, and a publication sent and not acknowledged. |
 | `catalog.publication_owed`, `fresh_publication_required`, `credit_withdrawn` | A publication would give it credit it lacks; the catalog published there is to be replaced by a fresh one that reuses nothing there (the backup is then not ok); a catalog was confirmed there and `verify` withdrew its credit. |
-| `catalog.recovered_generation` | The generation of the published catalog this catalog was recovered from, while it has not published there since (a run publishes there); `null` otherwise. |
+| `catalog.recovered_generation` | The generation of the published catalog this catalog was recovered from, while it has not published there since (the next run or `verify --repair` publishes there once it admits the destination; `backup verify NAME` tells whether it is the one on record); `null` otherwise. |
 | `prune.barrier_pending`, `retiring`, `pending_deletes`, `refused_deletes`, `refusals` | Prune waits for a publication there; copies it retires; deletes it recorded and has not settled, how many carry the reason their last attempt failed, and the first three of those reasons. |
 
 From `cron`, a check each morning that mails only when there is something to
@@ -1622,8 +1811,9 @@ content-decryption (private) key.
   plain by whoever has the file.
 - **Limitation:** because `<name>.wkey` is a persistent plaintext cache, a local
   root user can read the naming key and de-anonymize the identifiers, and could
-  tag a publication head for the backup. Content still needs the mnemonic
-  to decrypt. Keyring/TPM-backed key storage is future work.
+  tag a publication head for the backup: one such head at a destination it can
+  write makes runs refuse that destination, and one at every destination stops
+  the runs of the backup. Content still needs the mnemonic to decrypt. Keyring/TPM-backed key storage is future work.
 
 Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3 (keyed), and
 BIP-39. Keys, and the buffers that hold an opened frame or chunk, are wiped

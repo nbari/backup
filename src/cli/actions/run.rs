@@ -227,8 +227,9 @@ pub(crate) fn ask_phrase(
     }
 }
 
-/// One line per configured destination: what the run stored there, and whether
-/// the version can be restored from it.
+/// One line per configured destination: what the run stored there, whether
+/// the version can be restored from it, and the catalog generation there
+/// (what `backup recover --at-least` takes), for a log to keep.
 fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<String> {
     destinations
         .iter()
@@ -238,6 +239,7 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
                 stored,
                 held,
                 sealed,
+                generation,
                 outcome,
             } = destination;
             let state = match outcome {
@@ -257,7 +259,12 @@ fn destination_lines(version: i64, destinations: &[DestinationReport]) -> Vec<St
                 }
                 DestinationOutcome::Failed(_) => format!("FAILED after {stored} pack(s) stored"),
             };
-            format!("  {target}: {state}")
+            match (outcome, generation) {
+                (DestinationOutcome::Supplied, Some(generation)) => {
+                    format!("  {target}: {state}, catalog generation {generation}")
+                }
+                _ => format!("  {target}: {state}"),
+            }
         })
         .collect()
 }
@@ -654,6 +661,247 @@ mod tests {
         Ok(())
     }
 
+    /// A backup `t` at two destinations, run once, with a copy of its
+    /// configuration directory made then (`stale`): the catalog of a host
+    /// that stopped there while the backup went on from `cfg`, which ran
+    /// again and published past it at each destination `ahead` names (the
+    /// others were away for that run).
+    struct Forked {
+        tmp: TempRoot,
+        cfg: std::path::PathBuf,
+        stale: std::path::PathBuf,
+        dests: [std::path::PathBuf; 2],
+    }
+
+    async fn forked(ahead: [bool; 2]) -> Result<Forked> {
+        let tmp = TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        let dests = [tmp.path().join("one"), tmp.path().join("two")];
+        fs::create_dir_all(&cfg)?;
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("a.txt"), b"first")?;
+        create(CreateBackupRequest {
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: dests
+                .iter()
+                .map(|dest| dest.to_string_lossy().into_owned())
+                .collect(),
+        })?;
+        handle(run_action(false), GlobalArgs::new(&cfg, true)).await?;
+        let stale = tmp.path().join("stale");
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&cfg)
+            .arg(&stale)
+            .status()?;
+        assert!(copied.success());
+        fs::write(src.join("a.txt"), b"second")?;
+        let behind: Vec<(&Path, std::path::PathBuf)> = dests
+            .iter()
+            .zip(ahead)
+            .zip(["away-one", "away-two"])
+            .filter(|((_, ahead), _)| !ahead)
+            .map(|((dest, _), away)| (dest.as_path(), tmp.path().join(away)))
+            .collect();
+        for (dest, away) in &behind {
+            fs::rename(dest, away)?;
+        }
+        let second = handle(run_action(false), GlobalArgs::new(&cfg, true)).await;
+        for (dest, away) in &behind {
+            fs::rename(away, dest)?;
+        }
+        assert_eq!(second.is_ok(), behind.is_empty(), "{second:?}");
+        Ok(Forked {
+            tmp,
+            cfg,
+            stale,
+            dests,
+        })
+    }
+
+    /// How many versions the catalog in `cfg` has, completed or not.
+    fn versions(cfg: &Path) -> Result<i64> {
+        Ok(rusqlite::Connection::open(cfg.join("t.db"))?.query_row(
+            "SELECT count(*) FROM Versions",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The names in `cfg` of the private scratch directories a command makes.
+    fn scratch_in(cfg: &Path) -> Result<Vec<std::ffi::OsString>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(cfg)? {
+            let name = entry?.file_name();
+            if name.as_encoded_bytes().starts_with(b".backup-scratch-") {
+                found.push(name);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Run the backup `t` of `cfg` with an entry in its scan scratch that
+    /// stays (so a scan scratch that was made is left to be seen).
+    async fn run_keeping_scan_scratch(cfg: &Path) -> Result<()> {
+        crate::engine::run::HIDDEN_SCAN_ENTRY
+            .scope(
+                crate::engine::run::HiddenScanEntry::Persistent,
+                handle(run_action(false), GlobalArgs::new(cfg, true)),
+            )
+            .await
+    }
+
+    /// The run of a catalog that another copy of it published past at every
+    /// destination stops before its scan, with the ordinary failure status:
+    /// no destination could be written, and it says why, with the advice for
+    /// a head this catalog did not publish. It records no version, writes
+    /// nothing at the destinations, keeps the log of the last run, and makes
+    /// no scan scratch.
+    #[tokio::test]
+    async fn a_stale_catalog_stops_before_its_scan() -> Result<()> {
+        let fx = forked([true, true]).await?;
+        let trees = fx
+            .dests
+            .iter()
+            .map(|dest| crate::engine::testing::tree(dest))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(versions(&fx.stale)?, 1);
+        let log = fx.stale.join("t-skipped_files.log");
+        fs::write(&log, b"the log of the last run\n")?;
+
+        let Err(err) = run_keeping_scan_scratch(&fx.stale).await else {
+            return Err(anyhow!("a stale catalog ran"));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        let told = format!("{err:#}");
+        assert!(told.contains("No destination could be written"), "{told}");
+        assert!(told.contains("no version was recorded"), "{told}");
+        assert_eq!(
+            told.matches("Either this catalog is stale").count(),
+            2,
+            "{told}"
+        );
+        assert_eq!(versions(&fx.stale)?, 1);
+        for (dest, before) in fx.dests.iter().zip(&trees) {
+            assert_eq!(&crate::engine::testing::tree(dest)?, before);
+        }
+        assert_eq!(fs::read(&log)?, b"the log of the last run\n");
+        assert_eq!(scratch_in(&fx.stale)?, Vec::<std::ffi::OsString>::new());
+        Ok(())
+    }
+
+    /// A stale catalog stops before its scan also when the first destination
+    /// is not mounted and only the other one is ahead of it: neither could be
+    /// written.
+    #[tokio::test]
+    async fn a_stale_catalog_stops_with_one_destination_not_mounted() -> Result<()> {
+        let fx = forked([true, true]).await?;
+        let [one, two] = &fx.dests;
+        fs::rename(one, fx.tmp.path().join("away"))?;
+        let before = crate::engine::testing::tree(two)?;
+
+        let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.stale, true)).await else {
+            return Err(anyhow!("a stale catalog ran"));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        let told = format!("{err:#}");
+        assert!(told.contains("No destination could be written"), "{told}");
+        assert!(told.contains("Either this catalog is stale"), "{told}");
+        assert_eq!(versions(&fx.stale)?, 1);
+        assert_eq!(crate::engine::testing::tree(two)?, before);
+        assert!(!one.exists());
+        Ok(())
+    }
+
+    /// A catalog that another one published past at one destination only
+    /// still runs, as any run with a refused destination: the version is
+    /// recorded, the other destination is supplied, and the refused one is
+    /// reported as failed, with the advice, and left as it was.
+    #[tokio::test]
+    async fn a_stale_catalog_still_supplies_a_destination_it_can_write() -> Result<()> {
+        let fx = forked([true, false]).await?;
+        let [one, two] = &fx.dests;
+        let before = crate::engine::testing::tree(one)?;
+
+        let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.stale, true)).await else {
+            return Err(anyhow!("a refused destination did not fail the run"));
+        };
+        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
+        let told = format!("{err:#}");
+        assert!(
+            told.contains("Version 2 was recorded, but 1 destination(s) could not be supplied"),
+            "{told}"
+        );
+        assert!(told.contains("Either this catalog is stale"), "{told}");
+        assert!(!told.contains("No destination could be written"), "{told}");
+        assert_eq!(versions(&fx.stale)?, 2);
+        assert_eq!(crate::engine::testing::tree(one)?, before);
+        let heads = crate::engine::testing::namespace_dir(two)?.join("heads");
+        assert!(heads.join("2").is_file());
+        Ok(())
+    }
+
+    /// What is in the place of a newer head and is not one (it does not
+    /// authenticate) refuses that destination alone: the run goes on and
+    /// supplies the other one; with the other one not mounted, it is not a
+    /// reason to stop either, and the version is still recorded.
+    #[tokio::test]
+    async fn a_head_that_is_not_one_does_not_stop_the_run() -> Result<()> {
+        let fx = forked([true, true]).await?;
+        let [one, two] = &fx.dests;
+        let heads = crate::engine::testing::namespace_dir(one)?.join("heads");
+        fs::write(
+            heads.join("5"),
+            [7; crate::engine::catalog_pages::head::HEAD_LEN],
+        )?;
+
+        let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.cfg, true)).await else {
+            return Err(anyhow!("a refused destination did not fail the run"));
+        };
+        let told = format!("{err:#}");
+        assert!(
+            told.contains("Version 3 was recorded, but 1 destination(s) could not be supplied"),
+            "{told}"
+        );
+        assert!(told.contains("head 5"), "{told}");
+        assert_eq!(versions(&fx.cfg)?, 3);
+        let heads = crate::engine::testing::namespace_dir(two)?.join("heads");
+        assert!(heads.join("3").is_file());
+
+        fs::rename(two, fx.tmp.path().join("away"))?;
+        let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.cfg, true)).await else {
+            return Err(anyhow!("a run with no destination did not fail"));
+        };
+        let told = format!("{err:#}");
+        assert!(
+            told.contains("Version 4 was recorded, but 2 destination(s) could not be supplied"),
+            "{told}"
+        );
+        assert_eq!(versions(&fx.cfg)?, 4);
+        Ok(())
+    }
+
+    /// A destination that is merely not mounted does not stop a run: the
+    /// version is recorded and the other destination is supplied.
+    #[tokio::test]
+    async fn a_destination_not_mounted_still_records_the_version() -> Result<()> {
+        let fx = forked([true, true]).await?;
+        let [one, _] = &fx.dests;
+        fs::rename(one, fx.tmp.path().join("away"))?;
+        let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.cfg, true)).await else {
+            return Err(anyhow!("a run without its disk succeeded"));
+        };
+        assert!(
+            format!("{err:#}").contains("Version 3 was recorded"),
+            "{err:#}"
+        );
+        assert_eq!(versions(&fx.cfg)?, 3);
+        Ok(())
+    }
+
     #[test]
     fn each_destination_gets_a_line() {
         let report = |target: &str, stored, (held, sealed), outcome| DestinationReport {
@@ -661,6 +909,7 @@ mod tests {
             stored,
             held,
             sealed,
+            generation: (target != "/mnt/d").then_some(9),
             outcome,
         };
         let destinations = [
@@ -679,11 +928,13 @@ mod tests {
         assert_eq!(
             destination_lines(7, &destinations),
             vec![
-                "  /mnt/a: 2 pack(s) stored, version 7 can be recovered from here alone",
+                "  /mnt/a: 2 pack(s) stored, version 7 can be recovered from here alone, \
+                 catalog generation 9",
                 "  /mnt/b: FAILED after 1 pack(s) stored",
                 "  /mnt/c: detached, at no path: nothing stored (`backup edit` points it at one)",
                 "  /mnt/d: 0 pack(s) stored, version 7 is not complete here",
-                "  /mnt/e: 0 pack(s) stored, holds version 7 in full, not yet recoverable from here alone",
+                "  /mnt/e: 0 pack(s) stored, holds version 7 in full, not yet recoverable from here \
+                 alone, catalog generation 9",
             ]
         );
         assert_eq!(

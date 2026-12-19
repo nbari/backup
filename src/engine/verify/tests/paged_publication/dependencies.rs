@@ -128,6 +128,7 @@ async fn restore_from(fx: &Fixture, disk: &Path, generation: u64, latest: i64) -
             disk.to_str().context("test destination path")?,
             None,
             || Ok(phrase),
+            crate::engine::recover::CONFIRMED,
         )
         .await?;
     assert_eq!(

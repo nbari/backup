@@ -41,7 +41,10 @@ use anyhow::{Result, anyhow};
 use std::{collections::HashSet, io::Write as _, path::Path, sync::Arc};
 use x25519_dalek::PublicKey;
 
+mod heads;
 mod packs;
+
+pub use heads::{HeadReport, HeadState};
 
 #[cfg(not(test))]
 const CONTENTS_PAGE: usize = 4096;
@@ -82,6 +85,9 @@ pub struct VerifyReport {
     pub troubles: Sample,
     /// Scratch directories left in place and any trouble listing them.
     pub scratch_warnings: Vec<String>,
+    /// The newest head at each destination against what the catalog knows of
+    /// it (a check), or the generation on record once a repair is done.
+    pub heads: Vec<HeadReport>,
 }
 
 /// Copy counts for a pack catalog.
@@ -201,6 +207,7 @@ impl VerifyReport {
             republish_requested: Vec::new(),
             troubles: Sample::default(),
             scratch_warnings: Vec::new(),
+            heads: Vec::new(),
         }
     }
 }
@@ -305,6 +312,7 @@ pub async fn verify_to(
             scratch: &scratch,
         });
     let mut report = VerifyReport::of(stores.len() + refused.len());
+    heads::check(repair, &catalog, &stores, (&config_dir, name), &mut report).await?;
     let outlets = outlets(&stores, &publications.blocked);
     let (reconciled, resumed) = match &publisher {
         Some(publisher) => ready_stores(publisher, &stores, &outlets, &mut report).await?,
@@ -364,10 +372,11 @@ pub async fn verify_to(
     }
 
     if let Some(lock) = lock {
-        hold_checked(lock, catalog, &stores, &unresolved).await?;
+        hold_checked(lock, catalog.clone(), &stores, &unresolved).await?;
     }
     if let Some(publisher) = &publisher {
         publish_repair(publisher, &outlets, resumed, publications.lost, &mut report).await?;
+        report.heads = heads::admitted(&catalog, &configured, &stores)?;
     }
 
     Ok(report)
@@ -551,14 +560,17 @@ async fn check_credited(
             credit.manifest,
         )
         .await;
+    // A head is as long as any other head: it is told by its bytes, which
+    // are one small read.
     checked
-        .object(
+        .object_at(
             "head",
             &ObjectKey::Head(generation),
             BlobDigest {
                 len: PAGED_HEAD_LEN as u64,
                 hash: credit.head,
             },
+            Depth::Bytes,
         )
         .await;
     let missing_evidence = match credited_closure(local.0, local.1, credit).await {
@@ -660,7 +672,18 @@ impl ClosureCheck<'_> {
         key: &ObjectKey,
         digest: BlobDigest,
     ) -> bool {
-        let status = match look_at(&self.dest.store, key, digest, self.depth).await {
+        self.object_at(what, key, digest, self.depth).await
+    }
+
+    /// [`Self::object`], looked at as far as `depth` says.
+    async fn object_at(
+        &mut self,
+        what: impl std::fmt::Display + Send,
+        key: &ObjectKey,
+        digest: BlobDigest,
+        depth: Depth,
+    ) -> bool {
+        let status = match look_at(&self.dest.store, key, digest, depth).await {
             BlobCopy::Blob(()) => return false,
             BlobCopy::Gone => "gone",
             BlobCopy::Damaged => "damaged",
@@ -1176,6 +1199,7 @@ struct Repair<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod heads;
     mod paged_publication;
     use super::*;
     use crate::{

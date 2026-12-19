@@ -104,6 +104,7 @@ impl Backup {
                 self.targets.get(index).context("destination")?,
                 generation,
                 || Ok(Zeroizing::new(self.mnemonic.to_string())),
+                crate::engine::recover::CONFIRMED,
             )
             .await?;
         Ok(cfg)
@@ -951,7 +952,26 @@ async fn live_prune_keeps_disk_pack_when_s3_cannot_publish_the_mark() -> Result<
             .all(|&generation| generation >= u64::try_from(retirement).unwrap_or(u64::MAX)),
         "{pair:?}"
     );
-    let cfg = backup.recover_at(1, None).await?;
+    // The disk holds a newer catalog than the bucket, which could not publish
+    // the mark: the bucket's own is asked for by its generation.
+    let at_bucket = backup
+        .catalog()?
+        .retained_closures(remote)?
+        .iter()
+        .map(|head| head.publication.generation)
+        .max();
+    // A default recovery from the bucket takes that generation, and the
+    // disk's newer one refuses it.
+    let at = at_bucket.context("no generation at the bucket")?;
+    let Err(refused) = backup.recover_at(1, None).await else {
+        anyhow::bail!("a default recovery from the bucket was not refused");
+    };
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains(&format!("newer than generation {at} at")),
+        "{refused}"
+    );
+    let cfg = backup.recover_at(1, at_bucket).await?;
     keep_destination(&cfg.join("t.db"), backup.targets.first().context("disk")?)?;
     // Recovery binds the remote source. Reattach the disk at the same marker
     // before using its copy records alone.

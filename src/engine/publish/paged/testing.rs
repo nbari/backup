@@ -17,6 +17,7 @@ pub(in crate::engine) enum Event {
     Cleaned,
     CheckedCredit(i64, u64),
     WithdrewCredit(i64),
+    CheckedHead(i64),
 }
 
 pub(super) type Hook = Arc<dyn Fn(Event) -> Result<()> + Send + Sync>;

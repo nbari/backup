@@ -160,6 +160,10 @@ pub struct DestinationReport {
     /// version and the catalog published there has the version, so the version
     /// can be recovered from this destination alone.
     pub sealed: bool,
+    /// The generation of the newest head on record there once the run is
+    /// done: the one this run published there, or the one it found there.
+    /// The number `backup recover --at-least` takes.
+    pub generation: Option<u64>,
     pub outcome: DestinationOutcome,
 }
 
@@ -362,10 +366,6 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
     key_caches.scratch_base = tokio::fs::canonicalize(scratch.directory()).await.ok();
     let scratch_warnings = work_scratch::existing_warnings(scratch.directory());
 
-    // Start a new log only once there is a backup to run: a run that is refused
-    // keeps the log of the last one.
-    write(&skipped_files_log, "").await?;
-    tell_nothing_to_let_go(&skipped_files_log, &nothing_to_let_go).await?;
     let directories = catalog.configured_directories()?;
     let files = catalog.configured_files()?;
     let stop = Stop::default();
@@ -396,7 +396,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         scratch: &scratch,
     };
     let (scan, reported_entries, stored) =
-        scan_and_store(ctx, &publisher, &temp, request.dry_run).await?;
+        scan_and_store(ctx, &publisher, &temp, request.dry_run, &nothing_to_let_go).await?;
     let scanned_file_count = scan.file_count;
     let mut skipped_entries = scan.skipped_entries + stored.upload_skipped;
     // Counted after the decision to close deleted files, which they must not block.
@@ -426,8 +426,10 @@ async fn scan_and_store(
     publisher: &Publisher<'_>,
     temp: &Path,
     dry_run: bool,
+    nothing_to_let_go: &[PathBuf],
 ) -> Result<(ScanResults, usize, Recorded)> {
     if dry_run {
+        start_log(ctx.skipped_files_log, nothing_to_let_go).await?;
         let (scan, reported) = scan(ctx, None).await?;
         return Ok((scan, reported, Recorded::default()));
     }
@@ -442,9 +444,18 @@ async fn scan_and_store(
         stop,
         ..
     } = ctx;
+    // Destinations are admitted before the skipped-files log is started and
+    // the scan database is made: a run that can write at none of them, one
+    // at least for a head this catalog did not publish, stops here and
+    // leaves both as they were. So an admitted destination's reconciliation
+    // of stopped writes and its resumed publication can complete before a
+    // local setup error below (the log or the scan database cannot be
+    // opened) stops the run: both are work the next run would do, and
+    // doing it again changes nothing.
+    let ready = ready_targets(catalog, lock, publisher).await?;
+    start_log(skipped_files_log, nothing_to_let_go).await?;
     let files = ScanWork::open(temp, lock.clone())?;
     ctx.live_scratch = files.directory_identity;
-    let ready = ready_targets(catalog, lock, publisher).await?;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
     let writers = packs.start_scan(stop)?;
     ctx.packing = Some(writers.files());
@@ -513,6 +524,14 @@ fn scratch_of(temp: &Path, dry_run: bool) -> Result<Scratch> {
     } else {
         Scratch::ready(temp)?
     })
+}
+
+/// Start the skipped-files log of a run anew, with the paths given to let go
+/// that had no mount point at or below them. Only once there is a backup to
+/// run: a run that is refused keeps the log of the last one.
+async fn start_log(log: &Path, nothing_to_let_go: &[PathBuf]) -> Result<()> {
+    write(log, "").await?;
+    tell_nothing_to_let_go(log, nothing_to_let_go).await
 }
 
 /// Tell each path given to let go that had no mount point at or below it.
@@ -714,16 +733,19 @@ impl Drop for ScanDirectory {
     }
 }
 
+/// An entry the tests put in the scan scratch, as a filesystem that keeps a
+/// name for an unlinked file does: gone at close, or kept (which leaves the
+/// directory in place, so a test can tell the scan scratch was made).
 #[cfg(test)]
 #[derive(Clone, Copy)]
-enum HiddenScanEntry {
+pub(crate) enum HiddenScanEntry {
     UntilClose,
     Persistent,
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    static HIDDEN_SCAN_ENTRY: HiddenScanEntry;
+    pub(crate) static HIDDEN_SCAN_ENTRY: HiddenScanEntry;
 }
 
 impl ScanWork {
@@ -890,6 +912,7 @@ async fn store_and_record(
     let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
     let reports = destination_reports(
         destinations,
+        &catalog.destinations()?,
         targets,
         unopened,
         &copies,
@@ -929,7 +952,7 @@ async fn ready_targets(
     let failures = Failures::default();
     let (mut targets, unopened) =
         usable_targets(&destinations, &Namespace::of(&publisher.public_key), lock);
-    admit_targets(
+    let newer = admit_targets(
         catalog,
         &destinations,
         &mut targets,
@@ -938,6 +961,9 @@ async fn ready_targets(
     )
     .await;
     let admitted = active_target_ids(&targets, &failures);
+    if admitted.is_empty() && newer {
+        return Err(stopped(&targets, &unopened, &destinations, &failures));
+    }
     reconcile_targets(
         publisher.recorder,
         &targets,
@@ -955,6 +981,42 @@ async fn ready_targets(
         failures,
         resumed,
     })
+}
+
+/// Why a run that could write at no destination, one at least of which holds
+/// a head this catalog did not publish ([`admit_targets`]), stops before its
+/// scan: each destination, by its label, with why it was refused. A version
+/// recorded then would be held nowhere, and would take this catalog further
+/// from the one that published there.
+fn stopped(
+    targets: &[Target],
+    unopened: &[(i64, String)],
+    destinations: &[Destination],
+    failures: &Failures,
+) -> anyhow::Error {
+    let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
+    let refused = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, target)| {
+            failures
+                .failed
+                .get(&index)
+                .map(|why| format!("\n  {}: {why}", target.name))
+        })
+        .chain(unopened.iter().filter_map(|(id, why)| {
+            let destination = destinations.iter().find(|known| known.id == *id)?;
+            Some(format!("\n  {}: {why}", destination.label()))
+        }))
+        .collect::<String>();
+    anyhow!(
+        "No destination could be written, and one at least holds a catalog head this catalog \
+         did not publish, so the run stopped before its scan: nothing was scanned, no version \
+         was recorded, and no pack or catalog was published at any destination. What ran \
+         before the stop: the command's setup (its lock, the key cache) and an attempt to \
+         admit each destination, which, as far as it got there, read its marker and newest \
+         head and, at S3, made the create-only probe.{refused}"
+    )
 }
 
 /// The admitted targets, as a publication reaches them.
@@ -1072,9 +1134,10 @@ fn usable_targets(
 }
 
 /// What each configured destination got from the run, and whether it now holds
-/// the whole version.
+/// the whole version; with the generation on record there `now`.
 fn destination_reports(
     destinations: &[Destination],
+    now: &[Destination],
     targets: &[Target],
     unopened: &[(i64, String)],
     copies: &HashMap<i64, usize>,
@@ -1112,6 +1175,11 @@ fn destination_reports(
                 sealed: seals
                     .iter()
                     .any(|seal| seal.dest_id == destination.id && seal.sealed),
+                generation: now
+                    .iter()
+                    .find(|known| known.id == destination.id)
+                    .and_then(|known| known.heads.floor)
+                    .map(|(generation, _)| generation),
                 outcome,
             }
         })
@@ -1125,13 +1193,19 @@ fn destination_reports(
 /// its copies stay on record (and keep their keys), and the run reports it as
 /// failed even when it lacks nothing. Each one that is admitted is worked
 /// with in the namespace that was admitted.
+///
+/// Returns whether a destination was refused for a head newer than this
+/// catalog knows of ([`destination::newer_head`]): one this catalog did not
+/// publish. It is refused as any other, and the others are still admitted;
+/// only a run that is left with no destination stops for it.
 async fn admit_targets(
     catalog: &SqliteCatalog,
     destinations: &[Destination],
     targets: &mut [Target],
     key: &CatalogKey,
     failures: &Failures,
-) {
+) -> bool {
+    let mut newer = false;
     for (index, target) in targets.iter_mut().enumerate() {
         let Some(destination) = destinations.iter().find(|d| d.id == target.id) else {
             fail(failures, index, "it is not configured any more");
@@ -1142,9 +1216,13 @@ async fn admit_targets(
                 target.store = admitted.store;
                 target.seen = admitted.seen;
             }
-            Err(err) => fail(failures, index, &format!("{err:#}")),
+            Err(err) => {
+                newer |= destination::newer_head(&err).is_some();
+                fail(failures, index, &format!("{err:#}"));
+            }
         }
     }
+    newer
 }
 
 /// Record the first failure that stops writing data at a target.
@@ -4990,6 +5068,7 @@ mod tests {
                 stored: second.stored_packs,
                 held: true,
                 sealed: true,
+                generation: Some(1),
                 outcome: DestinationOutcome::Supplied,
             }]
         );

@@ -2356,6 +2356,40 @@ impl SqliteCatalog {
         )?)
     }
 
+    /// The latest version of the catalog published as generation
+    /// `generation`, when this catalog knows that publication.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn publication_version(&self, generation: u64) -> Result<Option<u64>> {
+        let conn = self.pool.get()?;
+        let version = conn
+            .query_row(
+                PUBLICATION_VERSION,
+                params![i64::try_from(generation)?],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(version.map(u64::try_from).transpose()?)
+    }
+
+    /// When `version` was completed (Unix seconds, by the clock of the host
+    /// that ran it), and how many versions are completed and not pruned.
+    ///
+    /// # Errors
+    /// Returns an error if the version metadata cannot be read.
+    pub fn completion(&self, version: i64) -> Result<(Option<i64>, u64)> {
+        let conn = self.pool.get()?;
+        let at = conn
+            .query_row(VERSION_COMPLETED_AT, params![version], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten();
+        let count: i64 = conn.query_row(COMPLETED_VERSIONS, [], |row| row.get(0))?;
+        Ok((at, u64::try_from(count)?))
+    }
+
     /// Return the unix timestamp (seconds) a version was recorded.
     ///
     /// # Errors
@@ -5109,6 +5143,9 @@ impl<'a> IndexedQuery<'a> for (&'a str, &'a str, bool) {
 }
 
 const CATALOG_GENERATION: &str = "SELECT catalog_gen FROM Generations";
+const PUBLICATION_VERSION: &str = "SELECT latest_version FROM Publications WHERE gen = ?1";
+const VERSION_COMPLETED_AT: &str = "SELECT completed_at FROM Versions WHERE version_id = ?1";
+const COMPLETED_VERSIONS: &str = "SELECT count(*) FROM Versions WHERE completed_at IS NOT NULL";
 
 const PRUNE_SEAL_SOURCE: &str = "SELECT version_id FROM HeldVersions
     WHERE dest_id = ?1 AND seal_gen = ?2 ORDER BY version_id LIMIT 1";
@@ -5744,6 +5781,20 @@ mod tests {
             Some(Some((7, paged(dest, 7).head)))
         );
         Ok(())
+    }
+
+    #[test]
+    fn head_report_and_recovery_queries_use_indexes() -> Result<()> {
+        let (_dir, catalog, _, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let conn = catalog.pool.get()?;
+        assert_indexed_queries(
+            &conn,
+            [
+                ("publication version", PUBLICATION_VERSION),
+                ("version completed at", VERSION_COMPLETED_AT),
+                ("completed versions", COMPLETED_VERSIONS),
+            ],
+        )
     }
 
     #[test]
